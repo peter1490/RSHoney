@@ -1,0 +1,84 @@
+# Lab reference: nginx 1.30.9 (stable branch), official image nginx:1.30.9-alpine.
+#
+# Instances (lab/refs/nginx-1.30.9/<variant>/target.yaml):
+#   a  persona northwind   web-a  10.231.1.10
+#   b  persona kestrel     web-b  10.231.1.11
+#
+# Published on 127.0.0.1 only, through the gateway (socat, byte-for-byte):
+#   18000 -> web-a:80  http        18001 -> web-a:443 https
+#   18010 -> web-b:80  http        18011 -> web-b:443 https
+#
+# Network "lab" is internal: no route out, no external DNS. Only the gateway is
+# also attached to "edge", which exists solely so Docker can publish its ports.
+# Start with lab/up.sh nginx-1.30.9, stop with lab/down.sh nginx-1.30.9.
+name: rshlab-nginx-1-30-9
+
+x-web: &web
+  image: nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+  restart: "no"
+  healthcheck:
+    test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/robots.txt"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 60s
+    start_interval: 2s
+
+services:
+  web-a:
+    <<: *web
+    hostname: nwt-web01
+    domainname: northwind-trading.example
+    environment:
+      NGINX_SERVER_NAME: "www.northwind-trading.example northwind-trading.example"
+    volumes:
+      - ./conf/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ../_shared/personas/northwind/site:/srv/www:ro
+      - ../../out/certs/northwind/www:/etc/nginx/tls:ro
+    networks:
+      lab:
+        ipv4_address: 10.231.1.10
+        aliases: [www.northwind-trading.example]
+
+  web-b:
+    <<: *web
+    hostname: lnx-prod-web-7
+    domainname: kestrel.test
+    environment:
+      NGINX_SERVER_NAME: "portal.kestrel.test www.kestrel.test"
+    volumes:
+      - ./conf/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ../_shared/personas/kestrel/site:/srv/www:ro
+      - ../../out/certs/kestrel/www:/etc/nginx/tls:ro
+    networks:
+      lab:
+        ipv4_address: 10.231.1.11
+        aliases: [portal.kestrel.test]
+
+  gateway:
+    image: alpine/socat:1.8.1.3@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+    entrypoint: ["/bin/sh", "/forward.sh"]
+    restart: "no"
+    environment:
+      FORWARDS: "18000=web-a:80 18001=web-a:443 18010=web-b:80 18011=web-b:443"
+    volumes:
+      - ../_shared/gateway/forward.sh:/forward.sh:ro
+    ports:
+      - "127.0.0.1:18000:18000"
+      - "127.0.0.1:18001:18001"
+      - "127.0.0.1:18010:18010"
+      - "127.0.0.1:18011:18011"
+    networks:
+      lab:
+        ipv4_address: 10.231.1.2
+      edge: {}
+    depends_on:
+      web-a: { condition: service_healthy }
+      web-b: { condition: service_healthy }
+
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{ subnet: 10.231.1.0/24 }]
+  edge: {}

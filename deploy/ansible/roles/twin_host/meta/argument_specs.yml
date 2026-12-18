@@ -1,0 +1,26 @@
+---
+argument_specs:
+  main:
+    short_description: Twin host (Z2)
+    description:
+      - Virtualisation prerequisites for the rsh-twin drivers, one isolated bridge per twin network
+        whose only next hop is the fake internet, a layer-2 guard, and an egress self-test that runs
+        before the twin agent and periodically; a failure stops the agent and takes the bridges down.
+      - The redirection and forward guard come from the zone ruleset installed by role base, so they
+        hold even if the twin agent or a hypervisor misconfigures networking.
+    options:
+      twin_host_networks: {type: list, elements: dict, required: true, description: "Twin networks (name rshtwN, subnet, gateway); must equal twin_networks of the environment file."}
+      twin_host_drivers: {type: list, elements: str, default: [qemu], description: "Drivers whose prerequisites are installed: qemu, firecracker, docker."}
+      twin_host_packages_qemu: {type: list, elements: str, description: Packages for the QEMU driver.}
+      twin_host_packages_docker: {type: list, elements: str, description: Packages for the Docker driver (daemon kept off the firewall and bridges).}
+      twin_host_firecracker_artifact: {type: path, default: "", description: Firecracker binary on the controller.}
+      twin_host_firecracker_sha256: {type: str, default: "", description: Its SHA-256.}
+      twin_host_require_kvm: {type: bool, default: true, description: Fail when /dev/kvm is absent.}
+      twin_host_sysctl: {type: dict, description: Kernel settings of a twin host (forwarding for the farm relay, bridge netfilter off).}
+      twin_host_selftest_enabled: {type: bool, default: true, description: Install and run the egress self-test.}
+      twin_host_selftest_interval: {type: str, default: 15min, description: Period of the self-test timer.}
+      twin_host_selftest_targets: {type: list, elements: dict, description: "Addresses (address, port) the self-test tries to reach; they must answer when reachable."}
+      twin_host_selftest_timeout: {type: int, default: 3, description: Seconds per probe.}
+      twin_host_status_file: {type: path, default: /run/rsh-twin/containment.json, description: JSON status read by the twin agent's containment probe.}
+      twin_host_agent_unit: {type: str, default: rsh-twin-agent.service, description: Unit of the twin agent gated by the self-test.}
+      twin_host_container_test: {type: bool, default: false, description: Skip what a container cannot do. Never set on a real host.}

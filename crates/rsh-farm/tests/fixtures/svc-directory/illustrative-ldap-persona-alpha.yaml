@@ -1,0 +1,240 @@
+# UNVERIFIED — not captured from a reference system.
+# Derived for the farm's svc-directory tests from rsh-proto-ldap/tests/fixtures/illustrative-dc-alpha.yaml:
+# the naming context comes from the decoy's facts (placeholder base_dn). Everything else is that invented persona.
+# Invented persona "alpha" for engine tests: every text, ordering and flag below is made up.
+# Result codes are the RFC 4511 values; control and extended-operation OIDs are the RFC ones
+# (paged results RFC 2696, sort RFC 2891, ManageDsaIT RFC 3296, StartTLS RFC 4511, who am I
+# RFC 4532, password modify RFC 3062) because clients send exactly those.
+name: illustrative-farm-dc-alpha
+root_dse:
+  anonymous_readable: true
+  attributes:
+    - name: currentTime
+      values: [{ rule: time, format: "%Y%m%d%H%M%S.0Z" }]
+    - name: subschemaSubentry
+      values: ["cn=schema"]
+    - name: namingContexts
+      values: ["{{base_dn}}"]
+    - name: supportedControl
+      values: [1.2.840.113556.1.4.319, 1.2.840.113556.1.4.473, 2.16.840.1.113730.3.4.2]
+    - name: supportedExtension
+      values: [1.3.6.1.4.1.1466.20037, 1.3.6.1.4.1.4203.1.11.3, 1.3.6.1.4.1.4203.1.11.1]
+    - name: supportedLDAPVersion
+      values: ["3"]
+    - name: supportedSASLMechanisms
+      values: [GSS-SPNEGO, PLAIN, X-ILLUSTRATIVE-REFUSED]
+    - name: vendorName
+      values: ["Illustrative Directory Works"]
+    - name: changeSequence
+      values: [{ rule: counter, base: 4000, per_hour: 360, reference_unix: 1767225600 }]
+    - name: serverMarker
+      on_request_only: true
+      values: [{ rule: text, text: "alpha-root-marker", honeytoken: tok-root-alpha }]
+encoding:
+  lengths: { message: minimal, protocol_op: minimal, constructed: minimal, primitive: minimal }
+  empty_sasl_creds_on_success: false
+  echo_unknown_extended_name: false
+  explicit_false_criticality: false
+tolerance:
+  non_minimal_length: true
+  non_minimal_integer: true
+  non_canonical_boolean: true
+limits:
+  decode:
+    max_message_bytes: 1048576
+    max_depth: 64
+    max_elements: 100000
+    max_filter_items: 1000
+    max_filter_depth: 32
+    max_attributes: 256
+    max_values: 10000
+    max_controls: 16
+  max_examined_entries: 500000
+  max_filter_steps: 5000000
+  max_event_bytes: 4096
+results:
+  success: { code: 0 }
+  compare_true: { code: 6 }
+  compare_false: { code: 5 }
+  bind_success: { code: 0 }
+  bind_no_such_user: { code: 49, message: "alpha-err 0x31: no account {user}" }
+  bind_wrong_password: { code: 49, message: "alpha-err 0x32: bad password for {user}" }
+  bind_account_disabled: { code: 49, message: "alpha-err 0x33: account disabled" }
+  bind_account_expired: { code: 49, message: "alpha-err 0x34: account expired" }
+  bind_password_expired: { code: 49, message: "alpha-err 0x35: password expired" }
+  bind_locked_out: { code: 49, message: "alpha-err 0x36: account locked" }
+  bind_must_change_password: { code: 49, message: "alpha-err 0x37: password must change" }
+  bind_restricted: { code: 49, message: "alpha-err 0x38: logon restricted" }
+  bind_anonymous_refused: { code: 48, message: "alpha: anonymous bind refused" }
+  bind_unauthenticated_refused: { code: 53, message: "alpha: unauthenticated bind refused" }
+  bind_version_unsupported: { code: 2, message: "alpha: protocol version not supported" }
+  bind_method_unsupported: { code: 7, message: "alpha: mechanism {mechanism} not supported" }
+  bind_sasl_in_progress: { code: 14 }
+  bind_sasl_failed: { code: 49, message: "alpha: token exchange failed" }
+  bind_invalid_dn: { code: 34, message: "alpha: invalid bind name" }
+  anonymous_denied: { code: 1, message: "alpha: bind required" }
+  insufficient_access: { code: 50, message: "alpha: access denied" }
+  no_such_object: { code: 32, message: "alpha: no object {dn}", matched_dn: closest }
+  invalid_dn_syntax: { code: 34, message: "alpha: invalid DN" }
+  outside_naming_contexts: { code: 32, message: "alpha: outside served contexts" }
+  referral: { code: 10, message: "alpha: referral" }
+  root_dse_non_base: { code: 32, message: "alpha: root entry needs base scope" }
+  size_limit_exceeded: { code: 4 }
+  time_limit_exceeded: { code: 3 }
+  admin_limit_exceeded: { code: 11, message: "alpha: administrative limit" }
+  unavailable_critical_extension: { code: 12, message: "alpha: critical extension {oid} unavailable" }
+  protocol_error: { code: 2, message: "alpha: protocol error" }
+  no_such_attribute: { code: 16, message: "alpha: no attribute {attribute}" }
+  undefined_attribute: { code: 17, message: "alpha: undefined attribute {attribute}" }
+  paging_invalid_cookie: { code: 53, message: "alpha: stale paging cookie" }
+  unwilling_to_perform: { code: 53, message: "alpha: unwilling" }
+  write_refused: { code: 50, message: "alpha: {op} refused on {dn}" }
+  write_accepted: { code: 0 }
+  entry_already_exists: { code: 68, message: "alpha: {dn} exists" }
+  not_allowed_on_non_leaf: { code: 66, message: "alpha: {dn} has children" }
+  overlay_full: { code: 51, message: "alpha: busy" }
+  extended_unsupported: { code: 2, message: "alpha: unknown extended operation {oid}" }
+  extended_success: { code: 0 }
+  start_tls_success: { code: 0 }
+  start_tls_unavailable: { code: 52, message: "alpha: TLS unavailable" }
+  start_tls_already_active: { code: 1, message: "alpha: TLS already active" }
+  password_modify_accepted: { code: 0 }
+  password_modify_refused: { code: 50, message: "alpha: password change refused" }
+  notice_of_disconnection: { code: 2, message: "alpha: closing after malformed input" }
+  busy: { code: 51, message: "alpha: too many operations" }
+  idle_timeout: { code: 3, message: "alpha: idle" }
+  sasl_layer_refused: { code: 1, message: "alpha: security layer refused" }
+  stronger_auth_required: { code: 8, message: "alpha: stronger authentication required" }
+  confidentiality_required: { code: 13, message: "alpha: confidentiality required" }
+bind:
+  versions: [3]
+  anonymous: allow
+  unauthenticated: refuse
+  identity:
+    - { form: dn }
+    - { form: down_level, attribute: uid, domains: [CORP] }
+    - { form: upn, attribute: userPrincipal }
+    - { form: plain, attribute: uid }
+  state_rules:
+    - { filter: "(accountState=locked)", outcome: bind_locked_out }
+    - { filter: "(accountFlags:1.3.6.1.4.1.55555.1.1:=2)", outcome: bind_account_disabled, requires_valid_password: true }
+    - { filter: "(accountState=expired)", outcome: bind_account_expired, requires_valid_password: true }
+    - { filter: "(accountState=pwexpired)", outcome: bind_password_expired, requires_valid_password: true }
+    - { filter: "(accountState=mustchange)", outcome: bind_must_change_password, requires_valid_password: true }
+    - { filter: "(accountState=restricted)", outcome: bind_restricted, requires_valid_password: true }
+sasl:
+  mechanisms:
+    - { name: GSS-SPNEGO, behaviour: exchange, mechanism: spnego, may_negotiate_layer: true }
+    - { name: X-ILLUSTRATIVE-NTLM, behaviour: exchange, mechanism: ntlm }
+    - { name: PLAIN, behaviour: plain }
+    - { name: X-ILLUSTRATIVE-REFUSED, behaviour: refuse, outcome: bind_method_unsupported }
+  other_auth:
+    - tag: 9
+      role: { role: discovery, packages: "X-PKG-A;X-PKG-B", outcome: success, field: matched_dn }
+    - tag: 10
+      role: { role: negotiate, mechanism: ntlm, continue_outcome: success, field: matched_dn }
+    - tag: 11
+      role: { role: response }
+  on_wrapped_traffic: { action: close }
+  max_legs: 4
+controls:
+  - { oid: 1.2.840.113556.1.4.319, kind: paged_results }
+  - oid: 1.2.840.113556.1.4.473
+    kind: server_sort
+    response_oid: 1.2.840.113556.1.4.474
+    max_entries: 1000
+    too_many_result: 11
+    bad_key_result: 18
+  - { oid: 2.16.840.1.113730.3.4.2, kind: manage_dsa_it }
+extended:
+  - { oid: 1.3.6.1.4.1.1466.20037, kind: start_tls, anonymous: true, response_name: true }
+  - oid: 1.3.6.1.4.1.4203.1.11.3
+    kind: who_am_i
+    template: "dn:{dn}"
+    anonymous_value: ""
+    anonymous: true
+    response_name: false
+  - { oid: 1.3.6.1.4.1.4203.1.11.1, kind: password_modify, accept: true, anonymous: false, response_name: false }
+access:
+  never_returned: [userPassword, quotedPassword]
+  privileged_filter: "(memberOf=cn=admins,ou=groups,{{base_dn}})"
+  anonymous:
+    search: false
+    compare: false
+    denied: anonymous_denied
+    size_limit: 0
+    time_limit_secs: 0
+  authenticated:
+    search: true
+    compare: true
+    denied: insufficient_access
+    hidden_attributes: [secretNote]
+    size_limit: 1000
+    time_limit_secs: 120
+  privileged:
+    search: true
+    compare: true
+    denied: insufficient_access
+    size_limit: 0
+    time_limit_secs: 0
+paging:
+  max_page_size: 500
+  max_concurrent: 4
+  cookie: { format: random, length: 8 }
+  report_total: false
+  bypasses_size_limit: true
+  strict_cookie: true
+malformed:
+  oversized: { action: notice, outcome: notice_of_disconnection }
+  undecodable: { action: notice, outcome: notice_of_disconnection }
+  bad_operation: { action: respond, outcome: protocol_error, then_close: false }
+  limit_exceeded: { action: respond, outcome: admin_limit_exceeded, then_close: false }
+  unknown_operation: { action: respond, outcome: protocol_error, then_close: false }
+  response_from_client: { action: close }
+  notice_name: 1.3.6.1.4.1.1466.20036
+start_tls:
+  pipelined: discard
+  allowed_after_bind: true
+connection:
+  idle_timeout_secs: 120
+  idle_reaction: { action: close }
+  max_connection_secs: 3600
+  max_operations: 10000
+  over_operations: { action: notice, outcome: busy }
+  max_read_ahead: 32
+referrals:
+  outside: { mode: no_such_object }
+writes:
+  mode: overlay
+  anonymous: anonymous_denied
+  max_entries_per_principal: 8
+  max_bytes_per_principal: 65536
+  max_principals: 16
+matching:
+  unknown_attribute: undefined
+  unsupported_rule: undefined
+  approx: evaluate
+  objectclass_always_present: true
+  hidden_is_undefined: true
+  max_chain_depth: 16
+  max_chain_nodes: 5000
+search:
+  selectors: { all_user: "*", all_operational: "+", no_attributes: "1.1" }
+  attribute_names: as_stored
+  attribute_order: entry
+  range: { max_values: 4, automatic: false }
+  work_exhausted: admin_limit_exceeded
+  bad_scope: protocol_error
+cldap:
+  max_request_bytes: 1024
+  max_response_bytes: 1400
+  max_amplification: 4
+  rate: { burst: 3, per_second: 1, max_peers: 64 }
+  filter_as_parameters: true
+  single_datagram: true
+  ping_attributes:
+    - name: serverPing
+      parts:
+        - hex: "17000000"
+        - assertion: { attribute: clientTag }
+        - value: "-alpha"

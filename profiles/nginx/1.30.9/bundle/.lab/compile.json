@@ -1,0 +1,2042 @@
+{
+  "schema": "rsh-lab/compile@1",
+  "profile": "nginx-1.30.9",
+  "digest": "8b6117a65c25f264c1fa663fffd2c3e6626a38fe2caeb67cbc2d36bc85aeb4a0",
+  "routes": 148,
+  "probes": [
+    {
+      "set": "http-core",
+      "probe": "half-close-after-request",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: the probe has no recv step, so no response is observed"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-get-root",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-head-root",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-get-robots",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-get-404",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-dir-redirect",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-autoindex",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-options",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-http10-no-host",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-host-mismatch",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-no-host",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-keepalive-two",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-sni-other",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: raw TCP to TLS service https (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-sni-addr-like",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: raw TCP to TLS service https (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-plain-http",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: raw TCP to TLS service https (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-plain-http10",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: raw TCP to TLS service https (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-clienthello-no-sni",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: raw TCP to TLS service https (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-garbage",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: raw TCP to TLS service https (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "tls-idle",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: raw TCP to TLS service https (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-root",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-root-minimal",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root-minimal.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-root-curl",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root-minimal.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "head-root",
+      "tier": "exact",
+      "routes": [
+        "http-core.head-root.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-index-html.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-about",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-about.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-contact",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-contact.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-robots",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-robots.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-favicon",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-favicon.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-sitemap",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-sitemap.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-css",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-css.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-js",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-js.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-svg",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-svg.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-csv",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-csv.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-txt.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-dir-no-slash",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-dir-no-slash.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-dir-no-slash-query",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-dir-no-slash-query.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-dir-index",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-dir-index.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-page-in-dir",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-page-in-dir.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-autoindex",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-autoindex.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-autoindex-sub",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-autoindex-sub.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-autoindex-no-slash",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-autoindex-no-slash.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-404-fixed",
+      "tier": "class",
+      "routes": [
+        "class.http-core.notfound-GET"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-404-dir",
+      "tier": "class",
+      "routes": [
+        "class.http-core.notfound-GET"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "head-404",
+      "tier": "exact",
+      "routes": [
+        "http-core.head-404.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-404-no-ext",
+      "tier": "class",
+      "routes": [
+        "class.http-core.notfound-GET"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-root-query",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root-query.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "inm-star",
+      "tier": "exact",
+      "routes": [
+        "http-core.inm-star.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "inm-wrong",
+      "tier": "exact",
+      "routes": [
+        "http-core.inm-wrong.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "inm-weak",
+      "tier": "exact",
+      "routes": [
+        "http-core.inm-weak.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "inm-list",
+      "tier": "exact",
+      "routes": [
+        "http-core.inm-list.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "inm-unquoted",
+      "tier": "exact",
+      "routes": [
+        "http-core.inm-unquoted.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-future",
+      "tier": "exact",
+      "routes": [
+        "http-core.ims-future.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-past",
+      "tier": "exact",
+      "routes": [
+        "http-core.ims-past.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-epoch",
+      "tier": "exact",
+      "routes": [
+        "http-core.ims-epoch.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-rfc850",
+      "tier": "exact",
+      "routes": [
+        "http-core.ims-rfc850.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-asctime",
+      "tier": "exact",
+      "routes": [
+        "http-core.ims-asctime.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-invalid",
+      "tier": "exact",
+      "routes": [
+        "http-core.ims-invalid.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-persona-a",
+      "tier": "exact",
+      "routes": [
+        "http-core.ims-persona-a.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-persona-b",
+      "tier": "exact",
+      "routes": [
+        "http-core.ims-persona-b.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-on-dir",
+      "tier": "exact",
+      "routes": [
+        "http-core.ims-on-dir.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ius-past",
+      "tier": "exact",
+      "routes": [
+        "http-core.ius-past.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ius-future",
+      "tier": "exact",
+      "routes": [
+        "http-core.ius-future.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "im-star",
+      "tier": "exact",
+      "routes": [
+        "http-core.im-star.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "im-wrong",
+      "tier": "exact",
+      "routes": [
+        "http-core.im-wrong.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "im-on-404",
+      "tier": "exact",
+      "routes": [
+        "http-core.im-on-404.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "range-first",
+      "tier": "exact",
+      "routes": [
+        "http-core.range-first.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "range-suffix",
+      "tier": "exact",
+      "routes": [
+        "http-core.range-suffix.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "range-open",
+      "tier": "exact",
+      "routes": [
+        "http-core.range-open.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "range-multi",
+      "tier": "exact",
+      "routes": [
+        "http-core.range-multi.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "range-many",
+      "tier": "exact",
+      "routes": [
+        "http-core.range-many.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "range-unsatisfiable",
+      "tier": "exact",
+      "routes": [
+        "http-core.range-unsatisfiable.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "range-invalid",
+      "tier": "exact",
+      "routes": [
+        "http-core.range-unsatisfiable.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "range-reversed",
+      "tier": "exact",
+      "routes": [
+        "http-core.range-unsatisfiable.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "range-unit",
+      "tier": "exact",
+      "routes": [
+        "http-core.range-many.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "range-head",
+      "tier": "exact",
+      "routes": [
+        "http-core.range-head.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "range-on-dir",
+      "tier": "exact",
+      "routes": [
+        "http-core.range-on-dir.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "range-on-404",
+      "tier": "exact",
+      "routes": [
+        "http-core.range-on-404.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "if-range-wrong",
+      "tier": "exact",
+      "routes": [
+        "http-core.range-many.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "if-range-date",
+      "tier": "exact",
+      "routes": [
+        "http-core.range-many.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "keepalive-two",
+      "tier": "exact",
+      "routes": [
+        "http-core.keepalive-two.0",
+        "http-core.keepalive-two.1"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "keepalive-default-11",
+      "tier": "exact",
+      "routes": [
+        "http-core.keepalive-default-11.0",
+        "http-core.keepalive-default-11.1"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "pipeline-two",
+      "tier": "exact",
+      "routes": [
+        "http-core.pipeline-two.0",
+        "http-core.pipeline-two.1"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "pipeline-three",
+      "tier": "exact",
+      "routes": [
+        "http-core.pipeline-two.0",
+        "http-core.pipeline-three.1",
+        "http-core.pipeline-three.2"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "pipeline-head-get",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-robots.0",
+        "http-core.pipeline-head-get.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "pipeline-120",
+      "tier": "exact",
+      "routes": [
+        "http-core.pipeline-120.0",
+        "http-core.pipeline-120.119"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "http10-no-host",
+      "tier": "exact",
+      "routes": [
+        "http-core.http10-no-host.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "http10-host",
+      "tier": "exact",
+      "routes": [
+        "http-core.http10-no-host.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "http10-keepalive",
+      "tier": "exact",
+      "routes": [
+        "http-core.http10-no-host.0",
+        "http-core.http10-keepalive.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "http09",
+      "tier": "exact",
+      "routes": [
+        "http-core.http09.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "http11-no-host",
+      "tier": "exact",
+      "routes": [
+        "http-core.http11-no-host.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "connection-upper",
+      "tier": "exact",
+      "routes": [
+        "http-core.connection-upper.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "connection-list",
+      "tier": "exact",
+      "routes": [
+        "http-core.connection-list.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "te-trailers",
+      "tier": "exact",
+      "routes": [
+        "http-core.te-trailers.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "keepalive-timeout",
+      "tier": "exact",
+      "routes": [
+        "http-core.keepalive-two.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-empty",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-empty.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-addr",
+      "tier": "exact",
+      "routes": [
+        "http-core.keepalive-default-11.1"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-addr-port",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-addr-port.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-localhost",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-localhost.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-unknown",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-unknown.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-random",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-random.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-port-mismatch",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-port-mismatch.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-port-empty",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-port-empty.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-port-invalid",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-port-invalid.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-trailing-dot",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-trailing-dot.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-upper",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-upper.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-userinfo",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-userinfo.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-ipv6",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-ipv6.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-ipv6-unbracketed",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-ipv6-unbracketed.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-space",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-space.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-underscore",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-underscore.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-slash",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-slash.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-dotdot",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-dotdot.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-long",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-random.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-duplicate",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-duplicate.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "host-duplicate-same",
+      "tier": "exact",
+      "routes": [
+        "http-core.host-duplicate.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "absolute-uri-self",
+      "tier": "exact",
+      "routes": [
+        "http-core.absolute-uri-self.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "absolute-uri-other-host",
+      "tier": "exact",
+      "routes": [
+        "http-core.absolute-uri-other-host.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "absolute-uri-proxy",
+      "tier": "exact",
+      "routes": [
+        "http-core.absolute-uri-proxy.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "absolute-uri-https",
+      "tier": "exact",
+      "routes": [
+        "http-core.absolute-uri-https.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "absolute-uri-ftp",
+      "tier": "exact",
+      "routes": [
+        "http-core.absolute-uri-ftp.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "absolute-uri-no-path",
+      "tier": "exact",
+      "routes": [
+        "http-core.absolute-uri-no-path.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "absolute-uri-host-missing",
+      "tier": "exact",
+      "routes": [
+        "http-core.absolute-uri-host-missing.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "authority-form-get",
+      "tier": "exact",
+      "routes": [
+        "http-core.authority-form-get.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "options-root",
+      "tier": "exact",
+      "routes": [
+        "http-core.options-root.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "options-star",
+      "tier": "exact",
+      "routes": [
+        "http-core.options-star.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "options-static",
+      "tier": "exact",
+      "routes": [
+        "http-core.options-static.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "post-root",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-root.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "post-static",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-static.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "post-404",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-404.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "post-no-length",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-no-length.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "post-empty",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-empty.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "post-chunked",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-chunked.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "post-expect-100",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-expect-100.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "put-file",
+      "tier": "exact",
+      "routes": [
+        "http-core.put-file.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "put-root",
+      "tier": "exact",
+      "routes": [
+        "http-core.put-root.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "delete-file",
+      "tier": "exact",
+      "routes": [
+        "http-core.delete-file.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "patch-root",
+      "tier": "exact",
+      "routes": [
+        "http-core.patch-root.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "trace-root",
+      "tier": "exact",
+      "routes": [
+        "http-core.trace-root.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "trace-max-forwards",
+      "tier": "exact",
+      "routes": [
+        "http-core.trace-max-forwards.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "connect-external",
+      "tier": "exact",
+      "routes": [
+        "http-core.connect-external.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "connect-self",
+      "tier": "exact",
+      "routes": [
+        "http-core.connect-self.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "propfind-root",
+      "tier": "exact",
+      "routes": [
+        "http-core.propfind-root.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "propfind-no-body",
+      "tier": "exact",
+      "routes": [
+        "http-core.propfind-root.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "mkcol",
+      "tier": "exact",
+      "routes": [
+        "http-core.mkcol.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "copy",
+      "tier": "exact",
+      "routes": [
+        "http-core.copy.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "move",
+      "tier": "exact",
+      "routes": [
+        "http-core.move.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "lock",
+      "tier": "exact",
+      "routes": [
+        "http-core.lock.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "unlock",
+      "tier": "exact",
+      "routes": [
+        "http-core.unlock.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "search",
+      "tier": "exact",
+      "routes": [
+        "http-core.search.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "method-unknown",
+      "tier": "exact",
+      "routes": [
+        "http-core.method-unknown.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "method-brew",
+      "tier": "exact",
+      "routes": [
+        "http-core.method-brew.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "method-lowercase",
+      "tier": "exact",
+      "routes": [
+        "http-core.method-lowercase.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "method-mixed-case",
+      "tier": "exact",
+      "routes": [
+        "http-core.method-mixed-case.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "method-digits",
+      "tier": "exact",
+      "routes": [
+        "http-core.method-digits.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "method-long",
+      "tier": "exact",
+      "routes": [
+        "http-core.method-long.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "get-with-body",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-with-body.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "head-with-body",
+      "tier": "exact",
+      "routes": [
+        "http-core.head-with-body.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ae-gzip",
+      "tier": "exact",
+      "routes": [
+        "http-core.ae-gzip.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ae-gzip-html",
+      "tier": "exact",
+      "routes": [
+        "http-core.ae-gzip-html.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ae-br",
+      "tier": "exact",
+      "routes": [
+        "http-core.ae-br.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ae-identity-refused",
+      "tier": "exact",
+      "routes": [
+        "http-core.ae-identity-refused.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "ae-star",
+      "tier": "exact",
+      "routes": [
+        "http-core.ae-star.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "accept-language-fr",
+      "tier": "exact",
+      "routes": [
+        "http-core.accept-language-fr.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "accept-json-404",
+      "tier": "exact",
+      "routes": [
+        "http-core.accept-json-404.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "accept-none",
+      "tier": "exact",
+      "routes": [
+        "http-core.accept-none.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "accept-bogus",
+      "tier": "exact",
+      "routes": [
+        "http-core.accept-bogus.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "upgrade-websocket",
+      "tier": "exact",
+      "routes": [
+        "http-core.upgrade-websocket.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "upgrade-h2c",
+      "tier": "exact",
+      "routes": [
+        "http-core.upgrade-h2c.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "upgrade-tls",
+      "tier": "exact",
+      "routes": [
+        "http-core.upgrade-tls.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "h2-prior-knowledge",
+      "tier": "exact",
+      "routes": [
+        "http-core.h2-prior-knowledge.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "cache-control-no-cache",
+      "tier": "exact",
+      "routes": [
+        "http-core.cache-control-no-cache.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "forwarded-headers",
+      "tier": "exact",
+      "routes": [
+        "http-core.forwarded-headers.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "cookie-sent",
+      "tier": "exact",
+      "routes": [
+        "http-core.cookie-sent.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "referer",
+      "tier": "exact",
+      "routes": [
+        "http-core.referer.0"
+      ]
+    },
+    {
+      "set": "http-core",
+      "probe": "dnt-gpc",
+      "tier": "exact",
+      "routes": [
+        "http-core.dnt-gpc.0"
+      ]
+    }
+  ],
+  "proposals": [
+    {
+      "kind": "class",
+      "family": "absolute-uri",
+      "route": "",
+      "members": [
+        "http-core/absolute-uri-self#0",
+        "http-core/absolute-uri-other-host#0",
+        "http-core/absolute-uri-proxy#0",
+        "http-core/absolute-uri-https#0",
+        "http-core/absolute-uri-ftp#0",
+        "http-core/absolute-uri-no-path#0",
+        "http-core/absolute-uri-host-missing#0",
+        "http-core/authority-form-get#0"
+      ],
+      "trained": [
+        "http-core/absolute-uri-no-path#0",
+        "http-core/absolute-uri-ftp#0",
+        "http-core/absolute-uri-https#0",
+        "http-core/absolute-uri-other-host#0",
+        "http-core/authority-form-get#0"
+      ],
+      "held_out": [
+        "http-core/absolute-uri-proxy#0",
+        "http-core/absolute-uri-host-missing#0",
+        "http-core/absolute-uri-self#0"
+      ],
+      "accepted": false,
+      "reason": "http-core/absolute-uri-other-host#0 answers differently from http-core/absolute-uri-no-path#0: first differing byte 95: \"plain\\\\r\\\\nContent-Length: 95\\\\r\\\\nLast-Modified…(+192 bytes)\" vs \"html\\\\r\\\\nContent-Length: 1380\\\\r\\\\nLast-Modifie…(+1479 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: text/plain'\" vs \"- raw: 'Content-Type: text/html'\""
+    },
+    {
+      "kind": "class",
+      "family": "absolute-uri path /",
+      "route": "class.http-core.absolute-uri.p8a5edab2",
+      "members": [
+        "http-core/absolute-uri-proxy#0",
+        "http-core/absolute-uri-https#0",
+        "http-core/absolute-uri-host-missing#0"
+      ],
+      "trained": [
+        "http-core/absolute-uri-https#0",
+        "http-core/absolute-uri-proxy#0"
+      ],
+      "held_out": [
+        "http-core/absolute-uri-host-missing#0"
+      ],
+      "accepted": false,
+      "reason": "held-out http-core/absolute-uri-host-missing is not predicted: m0/status : bytes differ at byte 0 (expected HTTP/1.1 400 Bad Request\\r\\n, got HTTP/1.1 200 OK\\r\\n)"
+    },
+    {
+      "kind": "class",
+      "family": "dir-redirect",
+      "route": "",
+      "members": [
+        "http-core/get-dir-no-slash#0",
+        "http-core/get-dir-no-slash-query#0",
+        "http-core/get-autoindex-no-slash#0"
+      ],
+      "trained": [
+        "http-core/get-dir-no-slash#0",
+        "http-core/get-dir-no-slash-query#0"
+      ],
+      "held_out": [
+        "http-core/get-autoindex-no-slash#0"
+      ],
+      "accepted": false,
+      "reason": "http-core/get-dir-no-slash-query#0 answers differently from http-core/get-dir-no-slash#0: first differing byte 189: \"?x=1\\\\r\\\\nConnection: close\\\\r\\\\n\\\\r\\\\n<html>\\\\r\\\\n<head…(+156 bytes)\" vs \"\\\\r\\\\nConnection: close\\\\r\\\\n\\\\r\\\\n<html>\\\\r\\\\n<head><ti…(+152 bytes)\"; generalised forms differ: \"- raw: 'Location: http://${v2}${req.path}/?x=1'\" vs \"- raw: 'Location: http://${v2}${req.path}/'\""
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET",
+      "route": "class.http-core.notfound-GET",
+      "members": [
+        "http-core/get-404-fixed#0",
+        "http-core/get-404-dir#0",
+        "http-core/get-404-no-ext#0"
+      ],
+      "trained": [
+        "http-core/get-404-no-ext#0",
+        "http-core/get-404-fixed#0"
+      ],
+      "held_out": [
+        "http-core/get-404-dir#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-core/get-root#0",
+        "http-core/get-root-minimal#0",
+        "http-core/get-root-curl#0",
+        "http-core/get-index-html#0",
+        "http-core/get-about#0",
+        "http-core/get-contact#0",
+        "http-core/get-robots#0",
+        "http-core/get-favicon#0",
+        "http-core/get-sitemap#0",
+        "http-core/get-security-txt#0",
+        "http-core/get-css#0",
+        "http-core/get-js#0",
+        "http-core/get-svg#0",
+        "http-core/get-csv#0",
+        "http-core/get-txt#0",
+        "http-core/get-dir-no-slash#0",
+        "http-core/get-dir-index#0",
+        "http-core/get-page-in-dir#0",
+        "http-core/get-autoindex#0",
+        "http-core/get-autoindex-sub#0",
+        "http-core/get-autoindex-no-slash#0",
+        "http-core/inm-star#0",
+        "http-core/inm-wrong#0",
+        "http-core/inm-weak#0",
+        "http-core/inm-list#0",
+        "http-core/inm-unquoted#0",
+        "http-core/ims-future#0",
+        "http-core/ims-past#0",
+        "http-core/ims-epoch#0",
+        "http-core/ims-rfc850#0",
+        "http-core/ims-asctime#0",
+        "http-core/ims-invalid#0",
+        "http-core/ims-persona-a#0",
+        "http-core/ims-persona-b#0",
+        "http-core/ims-on-dir#0",
+        "http-core/ius-past#0",
+        "http-core/ius-future#0",
+        "http-core/im-star#0",
+        "http-core/im-wrong#0",
+        "http-core/range-first#0",
+        "http-core/range-suffix#0",
+        "http-core/range-open#0",
+        "http-core/range-multi#0",
+        "http-core/range-many#0",
+        "http-core/range-unsatisfiable#0",
+        "http-core/range-invalid#0",
+        "http-core/range-reversed#0",
+        "http-core/range-unit#0",
+        "http-core/range-on-dir#0",
+        "http-core/if-range-wrong#0",
+        "http-core/if-range-date#0",
+        "http-core/connection-upper#0",
+        "http-core/connection-list#0",
+        "http-core/te-trailers#0",
+        "http-core/keepalive-timeout#0",
+        "http-core/host-empty#0",
+        "http-core/host-addr#0",
+        "http-core/host-addr-port#0",
+        "http-core/host-localhost#0",
+        "http-core/host-unknown#0",
+        "http-core/host-random#0",
+        "http-core/host-port-mismatch#0",
+        "http-core/host-port-empty#0",
+        "http-core/host-port-invalid#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "range@GET",
+      "route": "",
+      "members": [
+        "http-core/range-first#0",
+        "http-core/range-suffix#0",
+        "http-core/range-open#0",
+        "http-core/range-multi#0",
+        "http-core/range-many#0",
+        "http-core/range-unsatisfiable#0",
+        "http-core/range-invalid#0",
+        "http-core/range-reversed#0",
+        "http-core/range-unit#0",
+        "http-core/range-on-dir#0",
+        "http-core/range-on-404#0",
+        "http-core/if-range-wrong#0",
+        "http-core/if-range-date#0"
+      ],
+      "trained": [
+        "http-core/range-invalid#0",
+        "http-core/range-unsatisfiable#0",
+        "http-core/range-many#0",
+        "http-core/range-first#0",
+        "http-core/if-range-date#0",
+        "http-core/range-reversed#0",
+        "http-core/if-range-wrong#0",
+        "http-core/range-unit#0",
+        "http-core/range-multi#0"
+      ],
+      "held_out": [
+        "http-core/range-open#0",
+        "http-core/range-suffix#0",
+        "http-core/range-on-404#0",
+        "http-core/range-on-dir#0"
+      ],
+      "accepted": false,
+      "reason": "http-core/range-many#0 answers differently from http-core/range-invalid#0: first differing byte 9: \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+278 bytes)\" vs \"416 Requested Range Not Satisfiable\\\\r\\\\nSer…(+347 bytes)\"; generalised forms differ: \"status: HTTP/1.1 200 OK\" vs \"status: HTTP/1.1 416 Requested Range Not Satisfiable\""
+    },
+    {
+      "kind": "class",
+      "family": "range@GET path /robots.txt",
+      "route": "",
+      "members": [
+        "http-core/range-first#0",
+        "http-core/range-suffix#0",
+        "http-core/range-open#0",
+        "http-core/range-multi#0",
+        "http-core/range-many#0",
+        "http-core/range-unsatisfiable#0",
+        "http-core/range-invalid#0",
+        "http-core/range-reversed#0",
+        "http-core/range-unit#0",
+        "http-core/if-range-wrong#0",
+        "http-core/if-range-date#0"
+      ],
+      "trained": [
+        "http-core/range-invalid#0",
+        "http-core/range-unsatisfiable#0",
+        "http-core/range-many#0",
+        "http-core/range-first#0",
+        "http-core/if-range-date#0",
+        "http-core/range-reversed#0",
+        "http-core/if-range-wrong#0"
+      ],
+      "held_out": [
+        "http-core/range-unit#0",
+        "http-core/range-multi#0",
+        "http-core/range-open#0",
+        "http-core/range-suffix#0"
+      ],
+      "accepted": false,
+      "reason": "http-core/range-many#0 answers differently from http-core/range-invalid#0: first differing byte 9: \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+278 bytes)\" vs \"416 Requested Range Not Satisfiable\\\\r\\\\nSer…(+347 bytes)\"; generalised forms differ: \"status: HTTP/1.1 200 OK\" vs \"status: HTTP/1.1 416 Requested Range Not Satisfiable\""
+    },
+    {
+      "kind": "class",
+      "family": "root@GET",
+      "route": "",
+      "members": [
+        "http-core/get-root#0",
+        "http-core/get-root-minimal#0",
+        "http-core/get-root-curl#0",
+        "http-core/get-root-query#0"
+      ],
+      "trained": [
+        "http-core/get-root-query#0",
+        "http-core/get-root#0",
+        "http-core/get-root-minimal#0"
+      ],
+      "held_out": [
+        "http-core/get-root-curl#0"
+      ],
+      "accepted": false,
+      "reason": "http-core/get-root-minimal#0 answers differently from http-core/get-root-query#0: first differing byte 69: \"1 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent-…(+1510 bytes)\" vs \"4 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent-…(+1505 bytes)\"; generalised forms differ: \"- raw: 'Connection: keep-alive'\" vs \"- raw: 'Connection: close'\""
+    },
+    {
+      "kind": "class",
+      "family": "static",
+      "route": "",
+      "members": [
+        "http-core/get-index-html#0",
+        "http-core/get-about#0",
+        "http-core/get-contact#0",
+        "http-core/get-robots#0",
+        "http-core/get-favicon#0",
+        "http-core/get-sitemap#0",
+        "http-core/get-security-txt#0",
+        "http-core/get-css#0",
+        "http-core/get-js#0",
+        "http-core/get-svg#0",
+        "http-core/get-csv#0",
+        "http-core/get-txt#0",
+        "http-core/get-dir-index#0",
+        "http-core/get-page-in-dir#0"
+      ],
+      "trained": [
+        "http-core/get-dir-index#0",
+        "http-core/get-favicon#0",
+        "http-core/get-svg#0",
+        "http-core/get-txt#0",
+        "http-core/get-page-in-dir#0",
+        "http-core/get-security-txt#0",
+        "http-core/get-robots#0",
+        "http-core/get-index-html#0",
+        "http-core/get-js#0"
+      ],
+      "held_out": [
+        "http-core/get-csv#0",
+        "http-core/get-about#0",
+        "http-core/get-contact#0",
+        "http-core/get-sitemap#0",
+        "http-core/get-css#0"
+      ],
+      "accepted": false,
+      "reason": "http-core/get-favicon#0 answers differently from http-core/get-dir-index#0: first differing byte 90: \"image/x-icon\\\\r\\\\nContent-Length: 1150\\\\r\\\\nLast…(+1257 bytes)\" vs \"text/html\\\\r\\\\nContent-Length: 956\\\\r\\\\nLast-Mod…(+1059 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: image/x-icon'\" vs \"- raw: 'Content-Type: text/html'\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-core/get-root#0",
+        "http-core/get-root-minimal#0",
+        "http-core/get-root-curl#0",
+        "http-core/get-index-html#0",
+        "http-core/get-about#0",
+        "http-core/get-contact#0",
+        "http-core/get-robots#0",
+        "http-core/get-favicon#0",
+        "http-core/get-sitemap#0",
+        "http-core/get-dir-no-slash#0",
+        "http-core/get-autoindex-no-slash#0",
+        "http-core/inm-star#0",
+        "http-core/inm-wrong#0",
+        "http-core/inm-weak#0",
+        "http-core/inm-list#0",
+        "http-core/inm-unquoted#0",
+        "http-core/ims-future#0",
+        "http-core/ims-past#0",
+        "http-core/ims-epoch#0",
+        "http-core/ims-rfc850#0",
+        "http-core/ims-asctime#0",
+        "http-core/ims-invalid#0",
+        "http-core/ims-persona-a#0",
+        "http-core/ims-persona-b#0",
+        "http-core/ius-past#0",
+        "http-core/ius-future#0",
+        "http-core/im-star#0",
+        "http-core/im-wrong#0",
+        "http-core/im-on-404#0",
+        "http-core/range-first#0",
+        "http-core/range-suffix#0",
+        "http-core/range-open#0",
+        "http-core/range-multi#0",
+        "http-core/range-many#0",
+        "http-core/range-unsatisfiable#0",
+        "http-core/range-invalid#0",
+        "http-core/range-reversed#0",
+        "http-core/range-unit#0",
+        "http-core/range-on-404#0",
+        "http-core/if-range-wrong#0",
+        "http-core/if-range-date#0",
+        "http-core/http11-no-host#0",
+        "http-core/connection-upper#0",
+        "http-core/connection-list#0",
+        "http-core/te-trailers#0",
+        "http-core/keepalive-timeout#0",
+        "http-core/host-empty#0",
+        "http-core/host-addr#0",
+        "http-core/host-addr-port#0",
+        "http-core/host-localhost#0",
+        "http-core/host-unknown#0",
+        "http-core/host-random#0",
+        "http-core/host-port-mismatch#0",
+        "http-core/host-port-empty#0",
+        "http-core/host-port-invalid#0",
+        "http-core/host-trailing-dot#0",
+        "http-core/host-upper#0",
+        "http-core/host-userinfo#0",
+        "http-core/host-ipv6#0",
+        "http-core/host-ipv6-unbracketed#0",
+        "http-core/host-space#0",
+        "http-core/host-underscore#0",
+        "http-core/host-slash#0",
+        "http-core/host-dotdot#0",
+        "http-core/host-long#0",
+        "http-core/host-duplicate#0",
+        "http-core/host-duplicate-same#0",
+        "http-core/absolute-uri-other-host#0",
+        "http-core/absolute-uri-proxy#0",
+        "http-core/get-with-body#0",
+        "http-core/ae-gzip-html#0",
+        "http-core/accept-language-fr#0",
+        "http-core/accept-json-404#0",
+        "http-core/accept-none#0",
+        "http-core/accept-bogus#0",
+        "http-core/upgrade-websocket#0",
+        "http-core/upgrade-h2c#0",
+        "http-core/upgrade-tls#0",
+        "http-core/cache-control-no-cache#0",
+        "http-core/forwarded-headers#0",
+        "http-core/cookie-sent#0",
+        "http-core/referer#0",
+        "http-core/dnt-gpc#0"
+      ],
+      "trained": [
+        "http-core/host-port-mismatch#0",
+        "http-core/host-ipv6-unbracketed#0",
+        "http-core/range-invalid#0",
+        "http-core/im-on-404#0",
+        "http-core/ims-past#0",
+        "http-core/inm-list#0",
+        "http-core/host-upper#0",
+        "http-core/get-favicon#0",
+        "http-core/host-addr-port#0",
+        "http-core/te-trailers#0",
+        "http-core/connection-upper#0",
+        "http-core/get-dir-no-slash#0",
+        "http-core/range-unsatisfiable#0",
+        "http-core/range-many#0",
+        "http-core/upgrade-h2c#0",
+        "http-core/range-first#0",
+        "http-core/ius-past#0",
+        "http-core/ims-rfc850#0",
+        "http-core/referer#0",
+        "http-core/im-star#0",
+        "http-core/host-empty#0",
+        "http-core/host-trailing-dot#0",
+        "http-core/host-unknown#0",
+        "http-core/upgrade-tls#0",
+        "http-core/host-long#0",
+        "http-core/if-range-date#0",
+        "http-core/forwarded-headers#0",
+        "http-core/upgrade-websocket#0",
+        "http-core/ims-invalid#0",
+        "http-core/ims-persona-a#0",
+        "http-core/absolute-uri-other-host#0",
+        "http-core/host-port-empty#0",
+        "http-core/host-duplicate-same#0",
+        "http-core/im-wrong#0",
+        "http-core/ims-asctime#0",
+        "http-core/ims-epoch#0",
+        "http-core/host-ipv6#0",
+        "http-core/range-reversed#0",
+        "http-core/get-robots#0",
+        "http-core/inm-unquoted#0",
+        "http-core/get-index-html#0",
+        "http-core/host-userinfo#0",
+        "http-core/if-range-wrong#0",
+        "http-core/get-root#0",
+        "http-core/http11-no-host#0",
+        "http-core/absolute-uri-proxy#0",
+        "http-core/cookie-sent#0",
+        "http-core/keepalive-timeout#0",
+        "http-core/get-root-minimal#0",
+        "http-core/ius-future#0",
+        "http-core/get-autoindex-no-slash#0",
+        "http-core/get-root-curl#0",
+        "http-core/host-dotdot#0",
+        "http-core/cache-control-no-cache#0",
+        "http-core/accept-json-404#0"
+      ],
+      "held_out": [
+        "http-core/range-unit#0",
+        "http-core/connection-list#0",
+        "http-core/accept-none#0",
+        "http-core/host-random#0",
+        "http-core/accept-language-fr#0",
+        "http-core/get-about#0",
+        "http-core/host-port-invalid#0",
+        "http-core/host-space#0",
+        "http-core/host-localhost#0",
+        "http-core/host-underscore#0",
+        "http-core/inm-weak#0",
+        "http-core/dnt-gpc#0",
+        "http-core/get-contact#0",
+        "http-core/range-multi#0",
+        "http-core/ae-gzip-html#0",
+        "http-core/range-open#0",
+        "http-core/range-suffix#0",
+        "http-core/accept-bogus#0",
+        "http-core/range-on-404#0",
+        "http-core/inm-wrong#0",
+        "http-core/get-sitemap#0",
+        "http-core/host-addr#0",
+        "http-core/host-slash#0",
+        "http-core/get-with-body#0",
+        "http-core/ims-future#0",
+        "http-core/inm-star#0",
+        "http-core/ims-persona-b#0",
+        "http-core/host-duplicate#0"
+      ],
+      "accepted": false,
+      "reason": "http-core/host-ipv6-unbracketed#0 answers differently from http-core/host-port-mismatch#0: first differing byte 9: \"400 Bad Request\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nD…(+260 bytes)\" vs \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+1565 bytes)\"; generalised forms differ: \"status: HTTP/1.1 400 Bad Request\" vs \"status: HTTP/1.1 200 OK\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-core/head-root#0",
+        "http-core/head-404#0",
+        "http-core/range-head#0",
+        "http-core/head-with-body#0"
+      ],
+      "trained": [
+        "http-core/head-404#0",
+        "http-core/head-root#0",
+        "http-core/head-with-body#0"
+      ],
+      "held_out": [
+        "http-core/range-head#0"
+      ],
+      "accepted": false,
+      "reason": "http-core/head-root#0 answers differently from http-core/head-404#0: first differing byte 9: \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+185 bytes)\" vs \"404 Not Found\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDat…(+101 bytes)\"; generalised forms differ: \"status: HTTP/1.1 200 OK\" vs \"status: HTTP/1.1 404 Not Found\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-core/post-root#0",
+        "http-core/post-static#0",
+        "http-core/post-404#0",
+        "http-core/post-no-length#0",
+        "http-core/post-empty#0",
+        "http-core/post-chunked#0",
+        "http-core/post-expect-100#0"
+      ],
+      "trained": [
+        "http-core/post-static#0",
+        "http-core/post-expect-100#0",
+        "http-core/post-empty#0",
+        "http-core/post-404#0",
+        "http-core/post-root#0"
+      ],
+      "held_out": [
+        "http-core/post-no-length#0",
+        "http-core/post-chunked#0"
+      ],
+      "accepted": false,
+      "reason": "http-core/post-static#0 and http-core/post-expect-100#0 differ in when they are answered (before or after the body)"
+    }
+  ],
+  "flows": [
+    {
+      "kind": "history",
+      "detail": "route http-core.pipeline-three.2 answers only in state after-http-core-pipeline-three-1"
+    },
+    {
+      "kind": "history",
+      "detail": "route http-core.keepalive-default-11.1 answers only in state start or after-http-core-keepalive-default-11-0"
+    },
+    {
+      "kind": "history",
+      "detail": "route http-core.keepalive-two.1 answers only in state after-http-core-keepalive-two-0"
+    },
+    {
+      "kind": "history",
+      "detail": "route http-core.pipeline-two.1 answers only in state after-http-core-pipeline-two-0"
+    },
+    {
+      "kind": "connection-policy",
+      "detail": "keep-alive idle timeout 65008 ms (shortest gap from the last response byte to the server's FIN in http-core/keepalive-timeout)"
+    }
+  ],
+  "unproven": [],
+  "required_facts": [
+    {
+      "path": "admin_email",
+      "note": "persona fact admin_email"
+    },
+    {
+      "path": "canonical_host",
+      "note": "host name the reference names without reading it from the request"
+    },
+    {
+      "path": "city",
+      "note": "persona fact city"
+    },
+    {
+      "path": "content_mtime.epoch_hex",
+      "note": "persona fact content_mtime.epoch_hex"
+    },
+    {
+      "path": "content_mtime.http_date",
+      "note": "persona fact content_mtime.http_date"
+    },
+    {
+      "path": "content_mtime.nginx_autoindex",
+      "note": "persona fact content_mtime.nginx_autoindex"
+    },
+    {
+      "path": "domain",
+      "note": "persona fact domain"
+    },
+    {
+      "path": "organisation",
+      "note": "persona fact organisation"
+    },
+    {
+      "path": "phone",
+      "note": "persona fact phone"
+    },
+    {
+      "path": "server_names",
+      "note": "persona fact server_names"
+    },
+    {
+      "path": "site_title",
+      "note": "persona fact site_title"
+    },
+    {
+      "path": "tagline",
+      "note": "persona fact tagline"
+    }
+  ],
+  "warnings": [
+    "latency class host-addr merged into keepalive-default-11: the same answer, and no request feature tells http-core/host-addr#0 from http-core/keepalive-default-11#1",
+    "latency class host-duplicate-same merged into host-duplicate: the same answer, and no request feature tells http-core/host-duplicate-same#0 from http-core/host-duplicate#0",
+    "latency class host-long merged into host-random: the same answer, and no request feature tells http-core/host-long#0 from http-core/host-random#0",
+    "latency class static merged into pipeline-head-get: the same answer, and no request feature tells http-core/get-robots#0 from http-core/pipeline-head-get#1",
+    "latency class timeout merged into keepalive-two: the same answer, and no request feature tells http-core/keepalive-timeout#0 from http-core/keepalive-two#0",
+    "latency class pipeline-three merged into pipeline-two: the same answer, and no request feature tells http-core/pipeline-three#0 from http-core/pipeline-two#0"
+  ],
+  "errors": []
+}

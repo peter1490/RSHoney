@@ -1,0 +1,1204 @@
+//! IKEv2 responder: IKE_SA_INIT with real key exchange, decryption of IKE_AUTH (with RFC 7383
+//! reassembly), capture of identities and authentication material, EAP identity, then the
+//! persona's refusal. No child SA is ever built.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rsh_base::{CapturedCredential, CapturedSecret};
+
+use crate::codec::{
+    self, Anomaly, AuthV2, Body, Header, IdV2, IkeVersion, KeV2, Payload, SaV2, Writer, flags, pt,
+};
+use crate::crypto::ikev2::{self, V2Suite};
+use crate::crypto::{dh, sigauth};
+use crate::event::{
+    AnomalyDetail, CloseReason, ConfigRequestEvent, DropReason, IdentitySource, IkeEvent,
+    ProtocolAnomaly,
+};
+use crate::persona::{
+    CookieDemand, Reaction, ResponseKind, SignatureAnswer, V2Persona, V2Template,
+};
+
+use super::build::{self, ElemCtx};
+use super::select;
+use super::table::{Reassembly, Sa, SaKey, Stage, V2State};
+use super::{
+    Dest, Out, ReactExtras, Req, Responder, client_notifies, client_vids, critical_unknown,
+    has_certreq, is_malformed, missing,
+};
+
+pub(crate) const EXCH_SA_INIT: u8 = 34;
+pub(crate) const EXCH_AUTH: u8 = 35;
+pub(crate) const EXCH_CREATE_CHILD_SA: u8 = 36;
+pub(crate) const EXCH_INFORMATIONAL: u8 = 37;
+
+const N_NAT_DETECTION_SOURCE_IP: u16 = 16388;
+const N_NAT_DETECTION_DESTINATION_IP: u16 = 16389;
+const N_COOKIE: u16 = 16390;
+/// `IKEV2_FRAGMENTATION_SUPPORTED` (RFC 7383 §2.3).
+const N_FRAGMENTATION_SUPPORTED: u16 = 16430;
+
+const V2: IkeVersion = IkeVersion::V2;
+
+enum Reassembled {
+    Complete(u8, Vec<u8>),
+    Pending,
+    Rejected,
+}
+
+fn find_sa(msg: &codec::Message) -> Option<&SaV2> {
+    msg.payloads.iter().find_map(|p| match &p.body {
+        Body::SaV2(s) => Some(s),
+        _ => None,
+    })
+}
+
+fn find_ke(msg: &codec::Message) -> Option<&KeV2> {
+    msg.payloads.iter().find_map(|p| match &p.body {
+        Body::KeV2(k) => Some(k),
+        _ => None,
+    })
+}
+
+fn find_nonce(msg: &codec::Message) -> Option<Vec<u8>> {
+    msg.payloads
+        .iter()
+        .find_map(|p| match (&p.body, p.payload_type) {
+            (Body::Nonce { data }, pt::V2_NONCE) => Some(data.clone()),
+            _ => None,
+        })
+}
+
+impl Responder {
+    pub(crate) fn v2_handle(&mut self, req: &Req<'_>, out: &mut Out, anomalies: &[Anomaly]) {
+        let persona = Arc::clone(&self.persona);
+        let Some(p2) = persona.ikev2.as_ref() else {
+            return;
+        };
+        let rx = &persona.reactions.v2;
+        let h = &req.msg.header;
+        if h.flags & flags::V2_RESPONSE != 0 {
+            self.counters.drop(DropReason::UnexpectedResponse);
+            self.protocol_anomaly(req, V2, ProtocolAnomaly::UnexpectedResponse);
+            out.outcome = "dropped:response_flag".into();
+            return;
+        }
+        if h.exchange_type == EXCH_SA_INIT && h.responder_spi == [0u8; 8] {
+            self.v2_sa_init(req, out, p2, anomalies);
+            return;
+        }
+        if !matches!(
+            h.exchange_type,
+            EXCH_SA_INIT | EXCH_AUTH | EXCH_CREATE_CHILD_SA | EXCH_INFORMATIONAL
+        ) {
+            self.protocol_anomaly(
+                req,
+                V2,
+                ProtocolAnomaly::UnsupportedExchange {
+                    exchange_type: h.exchange_type,
+                },
+            );
+            self.react(
+                req,
+                out,
+                &rx.unsupported_exchange,
+                "unsupported_exchange",
+                ReactExtras::default(),
+            );
+            return;
+        }
+        let key = SaKey {
+            version: V2,
+            i_spi: h.initiator_spi,
+            r_spi: h.responder_spi,
+        };
+        let Some(mut sa) = self.take_sa(&key) else {
+            self.counters.drop(DropReason::UnknownSa);
+            self.protocol_anomaly(req, V2, ProtocolAnomaly::UnknownSa);
+            self.react(
+                req,
+                out,
+                &rx.invalid_spi,
+                "invalid_spi",
+                ReactExtras::default(),
+            );
+            return;
+        };
+        if self.v2_in_sa(req, out, p2, &mut sa) {
+            self.restore_sa(sa);
+        } else {
+            self.discard_sa(sa);
+        }
+    }
+
+    fn make_cookie(
+        &self,
+        p2: &V2Persona,
+        version: u32,
+        secret: &[u8],
+        ni: &[u8],
+        req: &Req<'_>,
+    ) -> Vec<u8> {
+        build::cookie(
+            &p2.cookies,
+            version,
+            secret,
+            ni,
+            req.peer,
+            req.local,
+            &req.msg.header.initiator_spi,
+        )
+    }
+
+    fn v2_sa_init(&mut self, req: &Req<'_>, out: &mut Out, p2: &V2Persona, anomalies: &[Anomaly]) {
+        let persona = Arc::clone(&self.persona);
+        let rx = &persona.reactions.v2;
+        let h = &req.msg.header;
+        let ik = Self::init_key(req.peer, V2, h.initiator_spi);
+        if let Some(k) = self.sas.by_init(&ik)
+            && let Some(mut sa) = self.take_sa(&k)
+        {
+            if sa.last_request == req.ike {
+                self.duplicate(req, out, &mut sa);
+                self.restore_sa(sa);
+                return;
+            }
+            self.close(&sa, CloseReason::Deleted);
+            self.discard_sa(sa);
+        }
+        if let Some(t) = critical_unknown(req.msg) {
+            self.protocol_anomaly(
+                req,
+                V2,
+                ProtocolAnomaly::UnsupportedCriticalPayload { payload_type: t },
+            );
+            let extras = ReactExtras {
+                offending_type: Some(t),
+                ..ReactExtras::default()
+            };
+            self.react(
+                req,
+                out,
+                &rx.unsupported_critical_payload,
+                "unsupported_critical_payload",
+                extras,
+            );
+            return;
+        }
+        if is_malformed(anomalies) {
+            self.react(
+                req,
+                out,
+                &rx.invalid_syntax,
+                "invalid_syntax",
+                ReactExtras::default(),
+            );
+            return;
+        }
+        if let Some(t) = missing(req.msg, &[pt::V2_SA, pt::V2_KE, pt::V2_NONCE]) {
+            self.protocol_anomaly(req, V2, ProtocolAnomaly::MissingPayload { payload_type: t });
+            self.react(
+                req,
+                out,
+                &rx.invalid_syntax,
+                "invalid_syntax",
+                ReactExtras::default(),
+            );
+            return;
+        }
+        let (Some(client_sa), Some(ke), Some(ni)) =
+            (find_sa(req.msg), find_ke(req.msg), find_nonce(req.msg))
+        else {
+            self.react(
+                req,
+                out,
+                &rx.invalid_syntax,
+                "invalid_syntax",
+                ReactExtras::default(),
+            );
+            return;
+        };
+        self.offer(req, V2);
+        let notifies = client_notifies(req.msg);
+        let vids = client_vids(req.msg);
+        let nat_detected = notifies.contains(&N_NAT_DETECTION_SOURCE_IP)
+            || notifies.contains(&N_NAT_DETECTION_DESTINATION_IP);
+        let fresh_cookie = self.make_cookie(
+            p2,
+            self.cookie_version,
+            self.cookie_secret.as_slice(),
+            &ni,
+            req,
+        );
+        let demanded = match p2.cookies.demand {
+            CookieDemand::Never => false,
+            CookieDemand::Always => true,
+            CookieDemand::HalfOpenAtLeast(n) => self.sas.v2_len() >= n,
+        };
+        if demanded {
+            let presented = req.msg.payloads.iter().find_map(|p| match &p.body {
+                Body::Notify(n) if n.notify_type == N_COOKIE => Some(n.data.clone()),
+                _ => None,
+            });
+            let extras = ReactExtras {
+                cookie: Some(fresh_cookie.clone()),
+                ..ReactExtras::default()
+            };
+            match presented {
+                None => {
+                    self.react(req, out, &p2.cookies.response, "cookie_demand", extras);
+                    return;
+                }
+                Some(v) => {
+                    let previous = p2.cookies.accept_previous_secret
+                        && self.cookie_prev.as_ref().is_some_and(|prev| {
+                            v == self.make_cookie(
+                                p2,
+                                self.cookie_version.wrapping_sub(1),
+                                prev.as_slice(),
+                                &ni,
+                                req,
+                            )
+                        });
+                    if v != fresh_cookie && !previous {
+                        self.protocol_anomaly(req, V2, ProtocolAnomaly::BadCookie);
+                        self.react(req, out, &rx.bad_cookie, "bad_cookie", extras);
+                        return;
+                    }
+                }
+            }
+        }
+        let Some(choice) = select::select_v2(p2, client_sa, Some(ke.group)) else {
+            self.react(
+                req,
+                out,
+                &rx.no_proposal_chosen,
+                "no_proposal_chosen",
+                ReactExtras::default(),
+            );
+            return;
+        };
+        let group = choice.dh.0;
+        if group.id() != ke.group {
+            let extras = ReactExtras {
+                preferred_group: Some(group.id()),
+                ..ReactExtras::default()
+            };
+            self.react(
+                req,
+                out,
+                &rx.invalid_ke_payload,
+                "invalid_ke_payload",
+                extras,
+            );
+            return;
+        }
+        if ke.data.len() != group.public_len() {
+            self.protocol_anomaly(
+                req,
+                V2,
+                ProtocolAnomaly::InvalidKeyExchange {
+                    group: ke.group,
+                    len: ke.data.len(),
+                },
+            );
+            self.react(
+                req,
+                out,
+                &rx.invalid_syntax,
+                "invalid_syntax",
+                ReactExtras::default(),
+            );
+            return;
+        }
+        if !self.source_may_open(req.peer) {
+            out.outcome = "dropped:source_half_open_cap".into();
+            return;
+        }
+        if !self.expensive_ok(req.now) {
+            let extras = ReactExtras {
+                cookie: Some(fresh_cookie),
+                ..ReactExtras::default()
+            };
+            self.react(req, out, &rx.overload, "overload", extras);
+            return;
+        }
+        let Ok(kp) = dh::generate(group, self.env.as_ref()) else {
+            return;
+        };
+        let Ok(shared) = kp.agree(&ke.data) else {
+            self.protocol_anomaly(
+                req,
+                V2,
+                ProtocolAnomaly::InvalidKeyExchange {
+                    group: ke.group,
+                    len: ke.data.len(),
+                },
+            );
+            self.react(
+                req,
+                out,
+                &rx.invalid_syntax,
+                "invalid_syntax",
+                ReactExtras::default(),
+            );
+            return;
+        };
+        let nr = self.random(p2.nonce_len);
+        let r_spi = self.gen_spi(req.peer, req.local, &h.initiator_spi);
+        let suite = V2Suite {
+            prf: choice.prf.0,
+            integ: choice.integ.map(|x| x.0),
+            encr: choice.encr.0,
+        };
+        let Ok(keys) = ikev2::derive(&suite, &ni, &nr, &shared, &h.initiator_spi, &r_spi) else {
+            return;
+        };
+        let Some(resp_sa) = select::v2_response_sa(p2, client_sa, &choice) else {
+            return;
+        };
+        let ctx = ElemCtx {
+            peer: Some(req.peer),
+            local: Some(req.local),
+            i_spi: h.initiator_spi,
+            r_spi,
+            client_vids: &vids,
+            client_notifies: &notifies,
+            client_certreq: has_certreq(req.msg),
+            nat_t: nat_detected,
+            sa_v2: Some(&resp_sa),
+            ke: Some(&kp.public),
+            ke_group: group.id(),
+            ke_reserved: p2.ke_reserved,
+            nonce: Some(&nr),
+            ..ElemCtx::default()
+        };
+        let tpl = &p2.sa_init_response;
+        let payloads = build::v2_payloads(&tpl.payloads, tpl.payload_header_byte, &ctx);
+        let header = Header {
+            initiator_spi: h.initiator_spi,
+            responder_spi: r_spi,
+            next_payload: 0,
+            version: tpl.version,
+            exchange_type: EXCH_SA_INIT,
+            flags: tpl.flags,
+            message_id: h.message_id,
+            length: 0,
+        };
+        let Some(bytes) = build::plain(header, payloads) else {
+            return;
+        };
+        let key = SaKey {
+            version: V2,
+            i_spi: h.initiator_spi,
+            r_spi,
+        };
+        let mut sa = self.new_sa(req, key, EXCH_SA_INIT, Stage::V2Init);
+        sa.v2 = Some(Box::new(V2State {
+            suite,
+            keys,
+            msg1: req.ike.to_vec(),
+            msg2: bytes.clone(),
+            ni,
+            nr,
+            next_msg_id: h.message_id.wrapping_add(1),
+            pending_msg_id: 0,
+            nat_detected,
+            client_vids: vids.clone(),
+            client_notifies: notifies.clone(),
+            fragments: None,
+        }));
+        if let Some((wire, delay)) = self.send(req, out, &mut sa.amp, bytes, ResponseKind::V2SaInit)
+        {
+            sa.set_last_response(wire);
+            self.arm_retransmit(&mut sa, req.now.saturating_add(delay));
+        }
+        out.outcome = "sa_init_sent".into();
+        self.insert_sa(sa);
+    }
+
+    fn v2_in_sa(&mut self, req: &Req<'_>, out: &mut Out, p2: &V2Persona, sa: &mut Sa) -> bool {
+        let persona = Arc::clone(&self.persona);
+        let rx = &persona.reactions.v2;
+        let h = &req.msg.header;
+        let floated = req.peer != sa.peer || req.local != sa.local;
+        if floated && !(persona.nat_traversal.port_float && req.peer.ip() == sa.peer.ip()) {
+            self.protocol_anomaly(req, V2, ProtocolAnomaly::UnknownSa);
+            self.react(
+                req,
+                out,
+                &rx.invalid_spi,
+                "invalid_spi",
+                ReactExtras::default(),
+            );
+            return true;
+        }
+        if sa.last_request == req.ike {
+            self.duplicate(req, out, sa);
+            return true;
+        }
+        let Some(mut st) = sa.v2.take() else {
+            return false;
+        };
+        if h.message_id != st.next_msg_id || sa.stage == Stage::V2AwaitAuth {
+            self.counters.drop(DropReason::OutOfSequence);
+            self.protocol_anomaly(req, V2, ProtocolAnomaly::OutOfSequence);
+            out.outcome = "dropped:out_of_sequence".into();
+            sa.v2 = Some(st);
+            return true;
+        }
+        let msg_end = req.ike.len().saturating_sub(req.msg.trailing.len());
+        let enc = req.msg.payloads.last().and_then(|last| match &last.body {
+            Body::Sk { data } => Some((data.len(), None, last.next_payload)),
+            Body::Skf(f) => Some((f.data.len(), Some((f.number, f.total)), last.next_payload)),
+            _ => None,
+        });
+        let Some((enc_len, frag, first_inner)) = enc else {
+            self.protocol_anomaly(
+                req,
+                V2,
+                ProtocolAnomaly::MissingPayload {
+                    payload_type: pt::V2_SK,
+                },
+            );
+            sa.v2 = Some(st);
+            self.react(
+                req,
+                out,
+                &rx.invalid_syntax,
+                "invalid_syntax",
+                ReactExtras::default(),
+            );
+            return true;
+        };
+        if !self.expensive_ok(req.now) {
+            sa.v2 = Some(st);
+            self.react(req, out, &rx.overload, "overload", ReactExtras::default());
+            return true;
+        }
+        let enc_start = msg_end.saturating_sub(enc_len);
+        let message = req.ike.get(..msg_end).unwrap_or(&[]);
+        let plain = match ikev2::open(
+            &st.suite,
+            &st.keys.sk_ei,
+            &st.keys.sk_ai,
+            message,
+            enc_start,
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                self.counters.drop(DropReason::Integrity);
+                self.protocol_anomaly(req, V2, ProtocolAnomaly::IntegrityFailed);
+                sa.v2 = Some(st);
+                self.react(
+                    req,
+                    out,
+                    &rx.integrity_failed,
+                    "integrity_failed",
+                    ReactExtras::default(),
+                );
+                return true;
+            }
+        };
+        if floated {
+            self.sas.repoint(&sa.key, sa.peer, req.peer);
+            sa.peer = req.peer;
+            sa.local = req.local;
+            sa.nat_t_port = req.nat_t_port;
+        }
+        let (first, plaintext) = match frag {
+            None => (first_inner, plain),
+            Some((number, total)) => {
+                match self.v2_reassemble(
+                    p2,
+                    &mut st,
+                    h.message_id,
+                    number,
+                    total,
+                    first_inner,
+                    plain,
+                ) {
+                    Reassembled::Complete(f, p) => (f, p),
+                    Reassembled::Pending => {
+                        sa.expires = req.now.saturating_add(self.lifetime());
+                        sa.v2 = Some(st);
+                        out.outcome = "fragment_stored".into();
+                        return true;
+                    }
+                    Reassembled::Rejected => {
+                        self.counters.drop(DropReason::Fragment);
+                        self.protocol_anomaly(req, V2, ProtocolAnomaly::BadFragment);
+                        sa.v2 = Some(st);
+                        out.outcome = "dropped:fragment".into();
+                        return true;
+                    }
+                }
+            }
+        };
+        self.refresh(sa, req);
+        let chain = codec::parse_chain(V2, first, &plaintext, 0, &self.config.limits.codec);
+        let conn = self.sa_conn(sa);
+        for a in &chain.anomalies {
+            self.anomaly(&conn, Some(V2), AnomalyDetail::Codec(a.clone()));
+        }
+        let inner = chain.payloads;
+        st.next_msg_id = st.next_msg_id.wrapping_add(1);
+        match (h.exchange_type, sa.stage) {
+            (EXCH_AUTH, Stage::V2Init) => self.v2_auth(req, out, p2, sa, st, &inner),
+            (EXCH_AUTH, Stage::V2Eap) => self.v2_eap(req, out, sa, st, &inner),
+            (EXCH_INFORMATIONAL, _) => self.v2_informational(req, out, p2, sa, st, &inner),
+            _ => {
+                self.protocol_anomaly(
+                    req,
+                    V2,
+                    ProtocolAnomaly::UnsupportedExchange {
+                        exchange_type: h.exchange_type,
+                    },
+                );
+                sa.v2 = Some(st);
+                self.v2_keyed_react(
+                    req,
+                    out,
+                    sa,
+                    &rx.unsupported_exchange,
+                    "unsupported_exchange",
+                );
+                true
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn v2_reassemble(
+        &self,
+        p2: &V2Persona,
+        st: &mut V2State,
+        msg_id: u32,
+        number: u16,
+        total: u16,
+        next: u8,
+        plain: Vec<u8>,
+    ) -> Reassembled {
+        if !p2.fragmentation.accept
+            || total == 0
+            || total > p2.fragmentation.max_fragments
+            || number == 0
+            || number > total
+        {
+            return Reassembled::Rejected;
+        }
+        let r = st.fragments.get_or_insert_with(|| Reassembly {
+            msg_id,
+            total,
+            first_inner: pt::NONE,
+            parts: BTreeMap::new(),
+            bytes: 0,
+        });
+        if r.msg_id != msg_id || r.total != total {
+            st.fragments = None;
+            return Reassembled::Rejected;
+        }
+        if r.parts.contains_key(&number) {
+            return Reassembled::Pending;
+        }
+        let bytes = r.bytes.saturating_add(plain.len());
+        if bytes > self.config.limits.max_reassembly_bytes {
+            st.fragments = None;
+            return Reassembled::Rejected;
+        }
+        if number == 1 {
+            r.first_inner = next;
+        }
+        r.bytes = bytes;
+        r.parts.insert(number, plain);
+        if r.parts.len() < usize::from(total) {
+            return Reassembled::Pending;
+        }
+        let first = r.first_inner;
+        let whole: Vec<u8> = r.parts.values().flatten().copied().collect();
+        st.fragments = None;
+        Reassembled::Complete(first, whole)
+    }
+
+    fn v2_auth(
+        &mut self,
+        req: &Req<'_>,
+        out: &mut Out,
+        p2: &V2Persona,
+        sa: &mut Sa,
+        st: Box<V2State>,
+        inner: &[Payload],
+    ) -> bool {
+        let persona = Arc::clone(&self.persona);
+        let rx = &persona.reactions.v2;
+        let conn = self.sa_conn(sa);
+        let idi = inner.iter().find_map(|p| match (&p.body, p.payload_type) {
+            (Body::IdV2(id), pt::V2_IDI) => p.encode_body().ok().map(|b| (id.clone(), b)),
+            _ => None,
+        });
+        let Some((idi, idi_b)) = idi else {
+            self.protocol_anomaly(
+                req,
+                V2,
+                ProtocolAnomaly::MissingPayload {
+                    payload_type: pt::V2_IDI,
+                },
+            );
+            sa.v2 = Some(st);
+            self.v2_keyed_react(req, out, sa, &rx.invalid_syntax, "invalid_syntax");
+            return true;
+        };
+        let identity =
+            self.emit_identity(&conn, IdentitySource::V2Initiator, idi.id_type, &idi.data);
+        for p in inner {
+            match (&p.body, p.payload_type) {
+                (Body::IdV2(id), pt::V2_IDR) => {
+                    self.emit_identity(
+                        &conn,
+                        IdentitySource::V2RequestedResponder,
+                        id.id_type,
+                        &id.data,
+                    );
+                }
+                (Body::Cp(cp), _) => self.emit(IkeEvent::ConfigRequest(ConfigRequestEvent {
+                    conn: conn.clone(),
+                    request: cp.clone(),
+                })),
+                _ => {}
+            }
+        }
+        let certs: Vec<Vec<u8>> = inner
+            .iter()
+            .filter_map(|p| match &p.body {
+                Body::Cert(c) => Some(c.data.clone()),
+                _ => None,
+            })
+            .collect();
+        let auth = inner.iter().find_map(|p| match &p.body {
+            Body::AuthV2(a) => Some(a.clone()),
+            _ => None,
+        });
+        let prf = st.suite.prf;
+        let msg_id = req.msg.header.message_id;
+        match auth {
+            Some(a) => {
+                let signed = ikev2::signed_octets(prf, &st.msg1, &st.nr, &st.keys.sk_pi, &idi_b);
+                let mut check = None;
+                let (credential, matches) = if a.method == 2 {
+                    let matches = self
+                        .lookup_psk(&p2.auth.psk, &identity)
+                        .map(|k| ikev2::psk_auth(prf, &k, &signed) == a.data);
+                    (
+                        CapturedCredential {
+                            mechanism: "ikev2-psk".into(),
+                            username: Some(identity),
+                            domain: None,
+                            workstation: None,
+                            secret: CapturedSecret::ChallengeResponse {
+                                scheme: "ikev2-psk".into(),
+                                crackable: Some(ikev2::psk_line(prf, &signed, &a.data)),
+                                challenge: signed,
+                                response: a.data.clone(),
+                            },
+                        },
+                        matches,
+                    )
+                } else {
+                    check = match &p2.auth.signature {
+                        Some(cfg) if self.expensive_ok(req.now) => Some(sigauth::check(
+                            sigauth::Proto::V2,
+                            u64::from(a.method),
+                            &a.data,
+                            &signed,
+                            &certs,
+                            cfg,
+                            rsh_base::unix_seconds(self.env.as_ref()),
+                        )),
+                        _ => None,
+                    };
+                    let matches = check.as_ref().and_then(|c| sigauth::matches(c.verdict));
+                    (
+                        CapturedCredential {
+                            mechanism: "ikev2-signature".into(),
+                            username: Some(identity),
+                            domain: None,
+                            workstation: None,
+                            secret: CapturedSecret::ChallengeResponse {
+                                scheme: format!("ikev2-auth-method-{}", a.method),
+                                challenge: signed,
+                                response: a.data.clone(),
+                                crackable: None,
+                            },
+                        },
+                        matches,
+                    )
+                };
+                let direct = match (&p2.auth.signature, &check) {
+                    (Some(cfg), Some(c)) => match sigauth::answer(cfg, c.verdict) {
+                        SignatureAnswer::Policy => None,
+                        SignatureAnswer::Reject => Some(false),
+                        SignatureAnswer::Accept => Some(true),
+                    },
+                    _ => None,
+                };
+                self.emit_credential_checked(&conn, &credential, matches, certs, check);
+                let mut st = st;
+                st.pending_msg_id = msg_id;
+                sa.v2 = Some(st);
+                self.disarm_retransmit(sa);
+                if let Some(accepted) = direct {
+                    // The persona answers the verdict itself: no question to the farm.
+                    self.v2_finish(req.now, sa, accepted, out);
+                    self.close(sa, CloseReason::Finished);
+                    return false;
+                }
+                sa.stage = Stage::V2AwaitAuth;
+                self.authorize(out, sa, credential);
+                out.outcome = "auth_captured".into();
+                true
+            }
+            None => match &p2.auth.eap {
+                Some(flow) => {
+                    let idr = IdV2 {
+                        id_type: p2.auth.responder_id.id_type,
+                        reserved: vec![0; 3],
+                        data: build::id_value(&p2.auth.responder_id.value, Some(sa.local)),
+                    };
+                    let idr_b = Payload::new(pt::V2_IDR, 0, Body::IdV2(idr.clone()))
+                        .encode_body()
+                        .unwrap_or_default();
+                    let auth_r = self.lookup_psk(&p2.auth.psk, &identity).map(|k| {
+                        let signed_r =
+                            ikev2::signed_octets(prf, &st.msg2, &st.ni, &st.keys.sk_pr, &idr_b);
+                        AuthV2 {
+                            method: 2,
+                            reserved: vec![0; 3],
+                            data: ikev2::psk_auth(prf, &k, &signed_r),
+                        }
+                    });
+                    let ctx = ElemCtx {
+                        peer: Some(sa.peer),
+                        local: Some(sa.local),
+                        i_spi: sa.key.i_spi,
+                        r_spi: sa.key.r_spi,
+                        client_vids: &st.client_vids,
+                        client_notifies: &st.client_notifies,
+                        nat_t: st.nat_detected,
+                        id_v2: Some(&idr),
+                        auth_v2: auth_r.as_ref(),
+                        eap_identifier: rsh_base::random_array::<1>(self.env.as_ref())[0],
+                        ..ElemCtx::default()
+                    };
+                    let tpl = &flow.first_response;
+                    let payloads = build::v2_payloads(&tpl.payloads, tpl.payload_header_byte, &ctx);
+                    let parts = self.v2_sealed_parts(sa, &st, EXCH_AUTH, msg_id, tpl, payloads);
+                    sa.v2 = Some(st);
+                    sa.stage = Stage::V2Eap;
+                    if let Some(parts) = parts
+                        && let Some((wires, delay)) = self.send_all_to(
+                            &Dest::from_req(req),
+                            out,
+                            &mut sa.amp,
+                            parts,
+                            ResponseKind::V2Auth,
+                        )
+                    {
+                        sa.set_last_responses(wires);
+                        self.arm_retransmit(sa, req.now.saturating_add(delay));
+                    }
+                    out.outcome = "eap_request_sent".into();
+                    true
+                }
+                None => {
+                    let tpl = &p2.auth.no_auth_payload;
+                    let payloads = build::v2_payloads(
+                        &tpl.payloads,
+                        tpl.payload_header_byte,
+                        &ElemCtx::default(),
+                    );
+                    if let Some(parts) =
+                        self.v2_sealed_parts(sa, &st, EXCH_AUTH, msg_id, tpl, payloads)
+                    {
+                        self.send_all_to(
+                            &Dest::from_req(req),
+                            out,
+                            &mut sa.amp,
+                            parts,
+                            ResponseKind::V2Auth,
+                        );
+                    }
+                    sa.v2 = Some(st);
+                    out.outcome = "no_auth_payload".into();
+                    self.close(sa, CloseReason::Finished);
+                    false
+                }
+            },
+        }
+    }
+
+    fn v2_eap(
+        &mut self,
+        req: &Req<'_>,
+        out: &mut Out,
+        sa: &mut Sa,
+        st: Box<V2State>,
+        inner: &[Payload],
+    ) -> bool {
+        let persona = Arc::clone(&self.persona);
+        let rx = &persona.reactions.v2;
+        let conn = self.sa_conn(sa);
+        let Some(eap) = inner.iter().find_map(|p| match &p.body {
+            Body::Eap(e) => Some(e.clone()),
+            _ => None,
+        }) else {
+            self.protocol_anomaly(
+                req,
+                V2,
+                ProtocolAnomaly::MissingPayload {
+                    payload_type: pt::V2_EAP,
+                },
+            );
+            sa.v2 = Some(st);
+            self.v2_keyed_react(req, out, sa, &rx.invalid_syntax, "invalid_syntax");
+            return true;
+        };
+        let credential = match (eap.code, eap.eap_type) {
+            (2, Some(1)) => {
+                let identity = self.emit_identity(&conn, IdentitySource::Eap, 0, &eap.data);
+                CapturedCredential {
+                    mechanism: "eap-identity".into(),
+                    username: Some(identity),
+                    domain: None,
+                    workstation: None,
+                    secret: CapturedSecret::None,
+                }
+            }
+            (2, Some(t)) => CapturedCredential {
+                mechanism: format!("eap-{t}"),
+                username: None,
+                domain: None,
+                workstation: None,
+                secret: CapturedSecret::ChallengeResponse {
+                    scheme: format!("eap-type-{t}"),
+                    challenge: Vec::new(),
+                    response: eap.data.clone(),
+                    crackable: None,
+                },
+            },
+            _ => CapturedCredential {
+                mechanism: "eap".into(),
+                username: None,
+                domain: None,
+                workstation: None,
+                secret: CapturedSecret::None,
+            },
+        };
+        self.emit_credential(&conn, &credential, None, Vec::new());
+        let mut st = st;
+        st.pending_msg_id = req.msg.header.message_id;
+        sa.v2 = Some(st);
+        self.disarm_retransmit(sa);
+        sa.stage = Stage::V2AwaitAuth;
+        self.authorize(out, sa, credential);
+        out.outcome = "eap_response_captured".into();
+        true
+    }
+
+    fn v2_informational(
+        &mut self,
+        req: &Req<'_>,
+        out: &mut Out,
+        p2: &V2Persona,
+        sa: &mut Sa,
+        st: Box<V2State>,
+        inner: &[Payload],
+    ) -> bool {
+        let delete = inner.iter().any(|p| matches!(p.body, Body::Delete(_)));
+        let tpl = &p2.informational_response;
+        let payloads =
+            build::v2_payloads(&tpl.payloads, tpl.payload_header_byte, &ElemCtx::default());
+        if let Some(parts) = self.v2_sealed_parts(
+            sa,
+            &st,
+            EXCH_INFORMATIONAL,
+            req.msg.header.message_id,
+            tpl,
+            payloads,
+        ) {
+            self.send_all_to(
+                &Dest::from_req(req),
+                out,
+                &mut sa.amp,
+                parts,
+                ResponseKind::V2Informational,
+            );
+        }
+        sa.v2 = Some(st);
+        if delete {
+            out.outcome = "informational:delete".into();
+            self.close(sa, CloseReason::Deleted);
+            return false;
+        }
+        out.outcome = "informational".into();
+        true
+    }
+
+    /// Sends the persona's final IKEv2 answer.
+    pub(crate) fn v2_finish(&mut self, now: Duration, sa: &mut Sa, accepted: bool, out: &mut Out) {
+        let persona = Arc::clone(&self.persona);
+        let Some(p2) = persona.ikev2.as_ref() else {
+            return;
+        };
+        let tpl = if accepted {
+            &p2.auth.on_accept
+        } else {
+            &p2.auth.on_reject
+        };
+        let Some(st) = sa.v2.take() else {
+            return;
+        };
+        let ctx = ElemCtx {
+            peer: Some(sa.peer),
+            local: Some(sa.local),
+            i_spi: sa.key.i_spi,
+            r_spi: sa.key.r_spi,
+            client_vids: &st.client_vids,
+            client_notifies: &st.client_notifies,
+            nat_t: st.nat_detected,
+            eap_identifier: rsh_base::random_array::<1>(self.env.as_ref())[0],
+            ..ElemCtx::default()
+        };
+        let payloads = build::v2_payloads(&tpl.payloads, tpl.payload_header_byte, &ctx);
+        let bytes = self.v2_sealed_parts(sa, &st, EXCH_AUTH, st.pending_msg_id, tpl, payloads);
+        let dest = Dest {
+            now,
+            peer: sa.peer,
+            local: sa.local,
+            nat_t_port: sa.nat_t_port,
+            i_spi: sa.key.i_spi,
+        };
+        let label = if accepted {
+            "auth_accepted"
+        } else {
+            "auth_rejected"
+        };
+        out.outcome = match bytes {
+            Some(b) => match self.send_all_to(&dest, out, &mut sa.amp, b, ResponseKind::V2Auth) {
+                Some(_) => label.to_owned(),
+                None => format!("{label}:withheld"),
+            },
+            None => format!("{label}:nothing_to_send"),
+        };
+        sa.v2 = Some(st);
+    }
+
+    /// A reaction inside an IKE SA: encrypted when the persona says so.
+    fn v2_keyed_react(
+        &mut self,
+        req: &Req<'_>,
+        out: &mut Out,
+        sa: &mut Sa,
+        reaction: &Reaction,
+        label: &str,
+    ) {
+        let Reaction::NotifyV2(spec) = reaction else {
+            self.react(req, out, reaction, label, ReactExtras::default());
+            return;
+        };
+        if !spec.encrypted {
+            self.react(req, out, reaction, label, ReactExtras::default());
+            return;
+        }
+        let Some(st) = sa.v2.take() else {
+            return;
+        };
+        let ctx = ElemCtx {
+            peer: Some(sa.peer),
+            local: Some(sa.local),
+            i_spi: sa.key.i_spi,
+            r_spi: sa.key.r_spi,
+            ..ElemCtx::default()
+        };
+        let sent =
+            build::v2_notify_parts(spec, &req.msg.header, sa.key.r_spi, &ctx, self.env.as_ref())
+                .and_then(|(h, p)| {
+                    let tpl = V2Template {
+                        version: h.version,
+                        flags: h.flags,
+                        payload_header_byte: spec.payload_header_byte,
+                        payloads: Vec::new(),
+                    };
+                    self.v2_sealed_parts(sa, &st, h.exchange_type, h.message_id, &tpl, vec![p])
+                })
+                .and_then(|b| {
+                    self.send_all_to(
+                        &Dest::from_req(req),
+                        out,
+                        &mut sa.amp,
+                        b,
+                        ResponseKind::Reaction,
+                    )
+                });
+        sa.v2 = Some(st);
+        out.outcome = if sent.is_some() {
+            format!("reaction:{label}")
+        } else {
+            format!("reaction:{label}:withheld")
+        };
+    }
+
+    /// [`Responder::v2_sealed`], as RFC 7383 fragments (`HDR, SKF { inner part }` each) when
+    /// the persona fragments responses this long and the initiator sent
+    /// `IKEV2_FRAGMENTATION_SUPPORTED` in its IKE_SA_INIT request.
+    fn v2_sealed_parts(
+        &self,
+        sa: &Sa,
+        st: &V2State,
+        exchange_type: u8,
+        message_id: u32,
+        tpl: &V2Template,
+        inner: Vec<Payload>,
+    ) -> Option<Vec<Vec<u8>>> {
+        let p2 = self.persona.ikev2.as_ref()?;
+        let whole = self.v2_sealed(sa, st, exchange_type, message_id, tpl, inner.clone())?;
+        let Some(limit) = p2.fragmentation.fragment_responses_over else {
+            return Some(vec![whole]);
+        };
+        if whole.len() <= limit
+            || inner.is_empty()
+            || !st.client_notifies.contains(&N_FRAGMENTATION_SUPPORTED)
+        {
+            return Some(vec![whole]);
+        }
+        let (first, inner_bytes) = build::encode_chain(inner)?;
+        let encr = st.suite.encr;
+        let iv_len = encr.iv_len();
+        let icv_len = st.suite.icv_len();
+        let aligned = encr.needs_alignment();
+        let unit = if aligned { encr.block_len() } else { 4 };
+        let extra = usize::from(p2.padding.extra_blocks).saturating_mul(unit);
+        let overhead = codec::HEADER_LEN
+            .saturating_add(8)
+            .saturating_add(iv_len)
+            .saturating_add(icv_len);
+        let Some(room) = limit.checked_sub(overhead) else {
+            return Some(vec![whole]);
+        };
+        let room = if aligned {
+            room / encr.block_len().max(1) * encr.block_len()
+        } else {
+            room
+        };
+        let chunk = room.saturating_sub(extra.saturating_add(1));
+        if chunk == 0 {
+            return Some(vec![whole]);
+        }
+        let count = inner_bytes.len().div_ceil(chunk);
+        let total = u16::try_from(count).ok()?;
+        let mut out = Vec::with_capacity(count);
+        for (i, part) in inner_bytes.chunks(chunk).enumerate() {
+            let number = u16::try_from(i.saturating_add(1)).ok()?;
+            let plaintext = build::v2_plaintext(
+                part,
+                &p2.padding,
+                encr.block_len(),
+                !aligned,
+                self.env.as_ref(),
+            );
+            let iv = self.random(iv_len);
+            let skf_len = 8usize
+                .saturating_add(iv.len())
+                .saturating_add(plaintext.len())
+                .saturating_add(icv_len);
+            let header = Header {
+                initiator_spi: sa.key.i_spi,
+                responder_spi: sa.key.r_spi,
+                next_payload: pt::V2_SKF,
+                version: tpl.version,
+                exchange_type,
+                flags: tpl.flags,
+                message_id,
+                length: u32::try_from(codec::HEADER_LEN.saturating_add(skf_len)).ok()?,
+            };
+            let mut w = Writer::new();
+            header.encode(&mut w);
+            w.u8(if number == 1 { first } else { pt::NONE });
+            w.u8(tpl.payload_header_byte);
+            w.u16(u16::try_from(skf_len).ok()?);
+            w.u16(number);
+            w.u16(total);
+            let prefix = w.into_vec();
+            out.push(
+                ikev2::seal(
+                    &st.suite,
+                    &st.keys.sk_er,
+                    &st.keys.sk_ar,
+                    &prefix,
+                    &iv,
+                    &plaintext,
+                )
+                .ok()?,
+            );
+        }
+        Some(out)
+    }
+
+    /// An encrypted IKEv2 message: `HDR, SK { inner }`, header fields from `tpl`.
+    fn v2_sealed(
+        &self,
+        sa: &Sa,
+        st: &V2State,
+        exchange_type: u8,
+        message_id: u32,
+        tpl: &V2Template,
+        inner: Vec<Payload>,
+    ) -> Option<Vec<u8>> {
+        let p2 = self.persona.ikev2.as_ref()?;
+        let (first, inner_bytes) = if inner.is_empty() {
+            (pt::NONE, Vec::new())
+        } else {
+            build::encode_chain(inner)?
+        };
+        let encr = st.suite.encr;
+        let plaintext = build::v2_plaintext(
+            &inner_bytes,
+            &p2.padding,
+            encr.block_len(),
+            !encr.needs_alignment(),
+            self.env.as_ref(),
+        );
+        let iv = self.random(encr.iv_len());
+        let sk_len = 4usize
+            .saturating_add(iv.len())
+            .saturating_add(plaintext.len())
+            .saturating_add(st.suite.icv_len());
+        let total = codec::HEADER_LEN.saturating_add(sk_len);
+        let header = Header {
+            initiator_spi: sa.key.i_spi,
+            responder_spi: sa.key.r_spi,
+            next_payload: pt::V2_SK,
+            version: tpl.version,
+            exchange_type,
+            flags: tpl.flags,
+            message_id,
+            length: u32::try_from(total).ok()?,
+        };
+        let mut w = Writer::new();
+        header.encode(&mut w);
+        w.u8(first);
+        w.u8(tpl.payload_header_byte);
+        w.u16(u16::try_from(sk_len).ok()?);
+        let prefix = w.into_vec();
+        ikev2::seal(
+            &st.suite,
+            &st.keys.sk_er,
+            &st.keys.sk_ar,
+            &prefix,
+            &iv,
+            &plaintext,
+        )
+        .ok()
+    }
+}

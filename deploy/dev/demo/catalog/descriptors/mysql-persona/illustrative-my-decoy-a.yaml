@@ -1,0 +1,276 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative MySQL engine persona "my-decoy-a" for the farm's service tests, adapted from the
+# engine's illustrative persona "alpha": caching_sha2_password by default, mysql_native_password
+# for `legacy`, mysql_clear_password for `clearuser`, sha256_password for `shauser`, TLS offered
+# (ssl capability), plus the error keys the service descriptor names (captured statements,
+# statement budget, shutdown). Every version, code, text and value is invented. Do not deploy.
+facts:
+  version: "7.3.0-illustrative-alpha"
+  comment: "Illustrative Alpha Server"
+greeting:
+  layout:
+    - u8: 10
+    - cstr: "{fact.version}"
+    - conn_id
+    - scramble: [0, 8]
+    - u8: 0
+    - caps_low
+    - charset
+    - status
+    - caps_high
+    - scramble_len_plus_one
+    - zeros: 10
+    - scramble: [8, 20]
+    - u8: 0
+    - default_plugin
+  capabilities:
+    - long_password
+    - found_rows
+    - long_flag
+    - connect_with_db
+    - no_schema
+    - compress
+    - odbc
+    - local_files
+    - ignore_space
+    - protocol_41
+    - interactive
+    - ssl
+    - ignore_sigpipe
+    - transactions
+    - reserved
+    - secure_connection
+    - multi_statements
+    - multi_results
+    - ps_multi_results
+    - plugin_auth
+    - connect_attrs
+    - plugin_auth_lenenc_client_data
+    - can_handle_expired_passwords
+    - session_track
+    - deprecate_eof
+    - query_attributes
+  charset: 255
+  status: 2
+  scramble:
+    len: 20
+    min: 1
+    max: 127
+    exclude: [36]
+  connection_id:
+    min: 1000
+    max: 1999
+tls:
+  early_data:
+    action: reject
+auth:
+  default_plugin: caching_sha2_password
+  rules:
+    - users: [legacy]
+      plugin: mysql_native_password
+    - users: [clearuser]
+      plugin: mysql_clear_password
+    - users: [shauser]
+      plugin: sha256_password
+    - plugin: caching_sha2_password
+  switch_scramble: same
+  fast_auth: when_verified
+  key_pair:
+    private_key_pem: |
+      -----BEGIN PRIVATE KEY-----
+      MIICdwIBADANBgkqhkiG9w0BAQEFAASCAmEwggJdAgEAAoGBALrwZW0JAX98WDx0
+      xFtTj99TepMuxKegrlSXXiV5wpuSXKOD7j9iSH45NANC3qHSQocfN8w4rN7kxim3
+      inqokjZ0JJhb4v5WmY9Ojbr/LMA6FxrN+aVat7j3NwpOwSJJjTXD7PDgWpXJJaWt
+      P6noF59UN/hiVyu5pIJC6DhOhRHXAgMBAAECgYEAkJMtDfeiFfOX1iHEXpEwuto3
+      +S55Xt7xFHEAmeEiNekrBjcZgiHDyQL6i+8ieWpAk3n8UFAguj2aWFcfnR9T+7/o
+      3za5JzT4YiRZxHKczAv8n3AliKN/9P+CA9mu5KvbVvwnuH/btVEcKjMcaYQg5JTR
+      drepPxLwUBW2eCmDdykCQQDrhNKmGYpbsQCoaQtl3FUX0Fi2t0t1x/bduaEEOM52
+      FMIpTWBuwPeBzrM/MWV372e4JuSL+rdd81sZs9uswRs1AkEAyzIUDNSkFAsVfd0U
+      6oUMse7bXHcnQTd/T3kKYMHidkcv1G5leotDVGs1kaAdwZ6USILS7cgrV8KxvV9D
+      lcWOWwJBALOD1Q/XzdbfznGPR6nHTHDPVJ9IjNLkrO0KDYnrRqtIXUof+U3R9ZXS
+      mFulagMFztfVhUSQwG1zDVBFAD7oHbUCQE4SrsuDRIwC+j4DHU9C0e7oJNbxXV7c
+      kQkbK9ajiH0Duyf3Rvx/193u14VdrTFA2h7GTX9ZgvXUc/CcUt6QKrMCQGP666iG
+      sVqOyYepDld6Spg3DZI5T9JI6RWG7TN0sePudGy5GZwOER9w9gc6J4Rz9/oO8iIV
+      F/atekYS1MG64Xw=
+      -----END PRIVATE KEY-----
+    public_key_pem: |
+      -----BEGIN PUBLIC KEY-----
+      MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC68GVtCQF/fFg8dMRbU4/fU3qT
+      LsSnoK5Ul14lecKbklyjg+4/Ykh+OTQDQt6h0kKHHzfMOKze5MYpt4p6qJI2dCSY
+      W+L+VpmPTo26/yzAOhcazfmlWre49zcKTsEiSY01w+zw4FqVySWlrT+p6BefVDf4
+      YlcruaSCQug4ToUR1wIDAQAB
+      -----END PUBLIC KEY-----
+compression:
+  zlib: true
+  min_length: 50
+  level: 6
+session:
+  databases: [app, shop, information_schema]
+  autocommit: true
+  variables:
+    - { name: autocommit, value: "1", track: true }
+    - { name: version, value: "{fact.version}", read_only: true }
+    - { name: version_comment, value: "{fact.comment}", read_only: true }
+    - { name: max_allowed_packet, value: "4194304" }
+    - { name: wait_timeout, value: "600" }
+    - { name: interactive_timeout, value: "600" }
+    - { name: sql_mode, value: "ILLUSTRATIVE_STRICT", track: true }
+    - { name: time_zone, value: "SYSTEM", track: true }
+    - { name: character_set_client, value: "utf8mb4", track: true }
+    - { name: character_set_connection, value: "utf8mb4", track: true }
+    - { name: character_set_results, value: "utf8mb4", track: true }
+    - { name: collation_connection, value: "utf8mb4_illustrative_ci" }
+    - { name: transaction_isolation, value: "REPEATABLE-READ" }
+    - { name: lower_case_table_names, value: "0", read_only: true }
+    - { name: hostname, value: "alpha-db-07", read_only: true }
+  track:
+    schema: true
+    state_change: true
+    system_variables: true
+  set_option_reply: eof
+  statistics: "Illustrative uptime: 4242  Threads: 3  Questions: {conn_id}"
+  param_column:
+    catalog: def
+    name: "?"
+    charset: 63
+    length: 0
+    type: var_string
+    flags: 128
+  prepare_miss: error
+limits:
+  max_payload: 1048576
+  oversized:
+    action: error
+    error: packet_too_large
+  max_attrs: 64
+  max_statements: 16
+  max_tokens: 4096
+  max_prepared: 8
+  max_params: 64
+  max_upload_bytes: 65536
+  max_input_bytes: 16777216
+  max_event_bytes: 4096
+  max_auth_rounds: 6
+timeouts:
+  connect:
+    ms: 10000
+  wait:
+    ms: 60000
+    error: wait_timeout
+  interactive:
+    ms: 120000
+  session_ms: 3600000
+pacing:
+  auth_ok_ms: 0
+  auth_failure_ms: 0
+  query_ms: [0, 0]
+clock:
+  utc_offset_minutes: 0
+
+errors:
+  access_denied:
+    code: 7001
+    state: "28000"
+    message: "Illustrative refusal for '{user}'@'{host}' (password supplied: {using_password})"
+    fatal: true
+  unknown_database:
+    code: 7002
+    state: "42000"
+    message: "Illustrative: no schema named '{database}'"
+  too_many_connections:
+    code: 7003
+    state: "08004"
+    message: "Illustrative: connection slots exhausted"
+    fatal: true
+  handshake_error:
+    code: 7004
+    state: "08S01"
+    message: "Illustrative: unreadable handshake"
+    fatal: true
+  unknown_command:
+    code: 7005
+    state: "08S01"
+    message: "Illustrative: command {command} not understood"
+  malformed_packet:
+    code: 7006
+    state: "HY000"
+    message: "Illustrative: malformed packet"
+  miss:
+    code: 7007
+    state: "42000"
+    message: "Illustrative syntax complaint near '{statement}'"
+  packet_too_large:
+    code: 7008
+    state: "08S01"
+    message: "Illustrative: packet above {max} bytes"
+    fatal: true
+  local_infile_refused:
+    code: 7009
+    state: "42000"
+    message: "Illustrative: local file transfer to '{name}' is disabled"
+  unknown_statement:
+    code: 7010
+    state: "HY000"
+    message: "Illustrative: unknown statement handler ({name}) given to {command}"
+  statement_param_count:
+    code: 7011
+    state: "HY000"
+    message: "Illustrative: wrong parameter count for {command}"
+  unknown_variable:
+    code: 7012
+    state: "HY000"
+    message: "Illustrative: no variable named '{name}'"
+  read_only_variable:
+    code: 7013
+    state: "HY000"
+    message: "Illustrative: variable '{name}' is read only"
+  cursor_unsupported:
+    code: 7014
+    state: "HY000"
+    message: "Illustrative: cursors are not available"
+  unsupported_command:
+    code: 7015
+    state: "42000"
+    message: "Illustrative: {command} needs more privileges"
+  empty_query:
+    code: 7016
+    state: "42000"
+    message: "Illustrative: empty query"
+  too_many_prepared:
+    code: 7017
+    state: "42000"
+    message: "Illustrative: more than {max} prepared statements"
+  public_key_unavailable:
+    code: 7018
+    state: "HY000"
+    message: "Illustrative: no key for password exchange"
+    fatal: true
+  wait_timeout:
+    code: 7019
+    state: "HY000"
+    message: "Illustrative: idle for too long"
+    fatal: true
+  tls_required:
+    code: 7020
+    state: "HY000"
+    message: "Illustrative: plain connections are refused for '{user}'"
+    fatal: true
+  file_not_permitted:
+    code: 7101
+    state: "HY000"
+    message: "Illustrative: the file privilege is restricted on this server"
+  code_not_permitted:
+    code: 7102
+    state: "HY000"
+    message: "Illustrative: loading code is disabled on this server"
+  too_many_statements:
+    code: 7103
+    state: "HY000"
+    message: "Illustrative: statement limit reached for this connection"
+    fatal: true
+  shutdown:
+    code: 7104
+    state: "08S01"
+    message: "Illustrative: server shutting down"
+    fatal: true

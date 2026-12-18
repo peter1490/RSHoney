@@ -1,0 +1,1213 @@
+//! Catch-all HTTP sink: records every request and answers from the persona's rules, or with
+//! content retrieved by the fetch proxy when policy allows. HTTP/1.x byte for byte; HTTP/2
+//! (prior knowledge, or `h2` chosen in TLS) through the `h2` crate. DNS-over-HTTPS
+//! (RFC 8484) requests on the configured paths are answered by the fake DNS.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use rsh_base::BoxedIo;
+use serde::{Deserialize, Serialize};
+
+use crate::config::{ConfigError, HeaderSpec, NamePattern, Payload};
+use crate::events::{Answer, FakeNetEvent, HttpRequestRecord, PayloadSummary, Protocol};
+use crate::fetch::{FetchOutcome, FetchRequest};
+use crate::io::{Head, Line, LineIo, Prefixed};
+use crate::server::{ConnState, Shared};
+use crate::sinks::ArtifactKind;
+use crate::util::{lossy, truncate_str};
+
+/// A canned response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpResponseSpec {
+    pub status: u16,
+    pub reason: String,
+    /// Headers in order. `Content-Length`, `Transfer-Encoding` and `Connection` are computed
+    /// and ignored here.
+    pub headers: Vec<HeaderSpec>,
+    pub body: Payload,
+}
+
+impl Default for HttpResponseSpec {
+    fn default() -> Self {
+        Self {
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![HeaderSpec {
+                name: "Content-Type".into(),
+                value: "text/html".into(),
+            }],
+            body: Payload::Text("<html><body></body></html>\n".into()),
+        }
+    }
+}
+
+impl HttpResponseSpec {
+    fn check(&self, what: &str) -> Result<(), ConfigError> {
+        if !(100..=999).contains(&self.status) {
+            return Err(ConfigError::new(format!(
+                "{what}: bad status {}",
+                self.status
+            )));
+        }
+        if self.reason.bytes().any(|b| b == b'\r' || b == b'\n') {
+            return Err(ConfigError::new(format!("{what}: bad reason phrase")));
+        }
+        for h in &self.headers {
+            h.check(what)?;
+        }
+        self.body.check(what)
+    }
+}
+
+/// A response rule. All non-empty criteria must match (ASCII case-insensitive).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpRule {
+    pub methods: Vec<String>,
+    pub hosts: Vec<NamePattern>,
+    pub path_prefixes: Vec<String>,
+    /// Matched against the path without its query (for example `.exe`).
+    pub path_suffixes: Vec<String>,
+    pub response: HttpResponseSpec,
+    /// Whether a `GET` matching this rule may be passed to the fetch proxy.
+    pub fetch: bool,
+}
+
+impl Default for HttpRule {
+    fn default() -> Self {
+        Self {
+            methods: Vec::new(),
+            hosts: Vec::new(),
+            path_prefixes: Vec::new(),
+            path_suffixes: Vec::new(),
+            response: HttpResponseSpec::default(),
+            fetch: true,
+        }
+    }
+}
+
+impl HttpRule {
+    fn matches(&self, method: &str, host: &str, path: &str) -> bool {
+        let lpath = path.to_ascii_lowercase();
+        (self.methods.is_empty() || self.methods.iter().any(|m| m.eq_ignore_ascii_case(method)))
+            && (self.hosts.is_empty() || self.hosts.iter().any(|h| h.matches(host)))
+            && (self.path_prefixes.is_empty()
+                || self
+                    .path_prefixes
+                    .iter()
+                    .any(|p| lpath.starts_with(&p.to_ascii_lowercase())))
+            && (self.path_suffixes.is_empty()
+                || self
+                    .path_suffixes
+                    .iter()
+                    .any(|s| lpath.ends_with(&s.to_ascii_lowercase())))
+    }
+}
+
+/// HTTP persona.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpPersona {
+    /// `Server` header (omitted when `None`).
+    pub server_header: Option<String>,
+    /// Send a `Date` header.
+    pub send_date: bool,
+    /// Headers added to every response, after `Server` and `Date`.
+    pub common_headers: Vec<HeaderSpec>,
+    /// First matching rule wins.
+    pub rules: Vec<HttpRule>,
+    /// Response when no rule matches.
+    pub default_response: HttpResponseSpec,
+    /// Whether the default response may be replaced by fetched content.
+    pub default_fetch: bool,
+    /// Response to unparsable requests (the connection is then closed).
+    pub bad_request: HttpResponseSpec,
+    /// Response to bodies over `max_body_bytes` (the connection is then closed).
+    pub payload_too_large: HttpResponseSpec,
+    /// Raw bytes sent to accept a `CONNECT` before tunnelling; `None` answers `CONNECT`
+    /// like any other request.
+    pub connect_established: Option<String>,
+    pub max_header_bytes: usize,
+    pub max_headers: usize,
+    pub max_body_bytes: usize,
+    pub max_requests_per_connection: u32,
+    /// HTTP/2 settings.
+    pub h2: H2Settings,
+    /// DNS over HTTPS.
+    pub doh: DohSettings,
+}
+
+/// HTTP/2 settings (SETTINGS frame values are visible to the client).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct H2Settings {
+    /// Answer HTTP/2 (connection preface). Off: the preface is recorded as a malformed
+    /// HTTP/1 request.
+    pub enabled: bool,
+    pub max_concurrent_streams: u32,
+    pub initial_window_size: u32,
+    pub max_frame_size: u32,
+    /// Bound on the decoded header list of one request.
+    pub max_header_list_size: u32,
+    /// Pseudo-header order and other client details are not exposed by the decoder; the
+    /// raw stream recorded by the caller keeps them.
+    pub handshake_timeout_ms: u64,
+}
+
+impl Default for H2Settings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_concurrent_streams: 100,
+            initial_window_size: 65_535,
+            max_frame_size: 16_384,
+            max_header_list_size: 16 * 1024,
+            handshake_timeout_ms: 10_000,
+        }
+    }
+}
+
+/// DNS over HTTPS (RFC 8484): `GET <path>?dns=<base64url>` and `POST <path>` with an
+/// `application/dns-message` body, answered by the fake DNS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DohSettings {
+    /// Paths answered as DoH (exact match, without the query). Empty: no DoH.
+    pub paths: Vec<String>,
+    /// Response headers, in order (the body is the DNS message).
+    pub headers: Vec<HeaderSpec>,
+    /// Largest DNS message accepted.
+    pub max_message_bytes: usize,
+}
+
+impl Default for DohSettings {
+    fn default() -> Self {
+        Self {
+            paths: vec!["/dns-query".into()],
+            headers: vec![HeaderSpec {
+                name: "Content-Type".into(),
+                value: "application/dns-message".into(),
+            }],
+            max_message_bytes: 4096,
+        }
+    }
+}
+
+impl Default for HttpPersona {
+    fn default() -> Self {
+        Self {
+            server_header: None,
+            send_date: true,
+            common_headers: Vec::new(),
+            rules: Vec::new(),
+            default_response: HttpResponseSpec::default(),
+            default_fetch: true,
+            bad_request: HttpResponseSpec {
+                status: 400,
+                reason: "Bad Request".into(),
+                ..HttpResponseSpec::default()
+            },
+            payload_too_large: HttpResponseSpec {
+                status: 413,
+                reason: "Payload Too Large".into(),
+                ..HttpResponseSpec::default()
+            },
+            connect_established: Some("HTTP/1.1 200 Connection established\r\n\r\n".into()),
+            max_header_bytes: 16 * 1024,
+            max_headers: 100,
+            max_body_bytes: 8 << 20,
+            max_requests_per_connection: 100,
+            h2: H2Settings::default(),
+            doh: DohSettings::default(),
+        }
+    }
+}
+
+impl HttpPersona {
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_headers == 0 || self.max_headers > 1_000 {
+            return Err(ConfigError::new("http.max_headers must be in 1..=1000"));
+        }
+        if self.max_header_bytes < 256 {
+            return Err(ConfigError::new("http.max_header_bytes must be >= 256"));
+        }
+        for h in &self.common_headers {
+            h.check("http.common_headers")?;
+        }
+        if let Some(s) = &self.server_header
+            && s.bytes().any(|b| b == b'\r' || b == b'\n')
+        {
+            return Err(ConfigError::new("http.server_header: bad value"));
+        }
+        self.default_response.check("http.default_response")?;
+        self.bad_request.check("http.bad_request")?;
+        self.payload_too_large.check("http.payload_too_large")?;
+        for (i, r) in self.rules.iter().enumerate() {
+            r.response.check(&format!("http.rules[{i}]"))?;
+        }
+        let h = &self.h2;
+        if h.max_concurrent_streams == 0
+            || h.max_concurrent_streams > 1_000
+            || !(16_384..=16_777_215).contains(&h.max_frame_size)
+            || h.initial_window_size == 0
+            || h.initial_window_size > 2_147_483_647
+            || h.max_header_list_size < 256
+            || h.handshake_timeout_ms == 0
+        {
+            return Err(ConfigError::new(
+                "http.h2: max_concurrent_streams 1..=1000, max_frame_size 16384..=16777215, \
+                 initial_window_size 1..=2^31-1, max_header_list_size >= 256, handshake_timeout_ms > 0",
+            ));
+        }
+        for p in &self.doh.paths {
+            if !p.starts_with('/') || p.len() > 256 || p.bytes().any(|b| b <= b' ' || b == b'?') {
+                return Err(ConfigError::new(format!("http.doh.paths: bad path {p:?}")));
+            }
+        }
+        for h in &self.doh.headers {
+            h.check("http.doh.headers")?;
+        }
+        if !(12..=65_535).contains(&self.doh.max_message_bytes) {
+            return Err(ConfigError::new(
+                "http.doh.max_message_bytes must be 12..=65535",
+            ));
+        }
+        Ok(())
+    }
+
+    fn select(&self, method: &str, host: &str, path: &str) -> (&HttpResponseSpec, bool) {
+        match self.rules.iter().find(|r| r.matches(method, host, path)) {
+            Some(r) => (&r.response, r.fetch),
+            None => (&self.default_response, self.default_fetch),
+        }
+    }
+}
+
+/// How an HTTP session ended.
+pub(crate) enum HttpExit {
+    Done,
+    /// The client sent `CONNECT host:port` and the tunnel was accepted.
+    Tunnel {
+        host: String,
+        port: u16,
+        io: BoxedIo,
+    },
+}
+
+/// Status line, headers and body to send.
+struct Outgoing {
+    status: u16,
+    reason: String,
+    headers: Vec<(String, String)>,
+    body: Bytes,
+}
+
+fn http_date(shared: &Shared) -> String {
+    let fmt = time::macros::format_description!(
+        "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+    );
+    time::OffsetDateTime::from(shared.env.now())
+        .to_offset(time::UtcOffset::UTC)
+        .format(&fmt)
+        .unwrap_or_default()
+}
+
+fn is_computed_header(name: &str) -> bool {
+    ["content-length", "transfer-encoding", "connection"]
+        .iter()
+        .any(|h| name.eq_ignore_ascii_case(h))
+}
+
+fn render(
+    shared: &Shared,
+    out: &Outgoing,
+    head_only: bool,
+    close: bool,
+    keep_alive_10: bool,
+) -> Vec<u8> {
+    let p = &shared.cfg.http;
+    let mut text = format!("HTTP/1.1 {} {}\r\n", out.status, out.reason);
+    if let Some(s) = &p.server_header {
+        text.push_str(&format!("Server: {s}\r\n"));
+    }
+    if p.send_date {
+        text.push_str(&format!("Date: {}\r\n", http_date(shared)));
+    }
+    for h in &p.common_headers {
+        if !is_computed_header(&h.name) {
+            text.push_str(&format!("{}: {}\r\n", h.name, h.value));
+        }
+    }
+    for (name, value) in &out.headers {
+        if !is_computed_header(name) {
+            text.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    let bodyless = head_only || out.status == 204 || out.status == 304 || out.status < 200;
+    if out.status != 204 && out.status >= 200 {
+        text.push_str(&format!("Content-Length: {}\r\n", out.body.len()));
+    }
+    if close {
+        text.push_str("Connection: close\r\n");
+    } else if keep_alive_10 {
+        text.push_str("Connection: keep-alive\r\n");
+    }
+    text.push_str("\r\n");
+    let mut bytes = text.into_bytes();
+    if !bodyless {
+        bytes.extend_from_slice(&out.body);
+    }
+    bytes
+}
+
+fn from_spec(spec: &HttpResponseSpec) -> Outgoing {
+    Outgoing {
+        status: spec.status,
+        reason: spec.reason.clone(),
+        headers: spec
+            .headers
+            .iter()
+            .map(|h| (h.name.clone(), h.value.clone()))
+            .collect(),
+        body: spec.body.bytes(),
+    }
+}
+
+enum Body {
+    None,
+    Data(Vec<u8>, u64),
+    TooLarge(u64),
+    Malformed(String),
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+async fn read_chunked(r: &mut LineIo, max: usize) -> std::io::Result<Body> {
+    let mut body = Vec::new();
+    let mut total: u64 = 0;
+    for _ in 0..100_000u32 {
+        let line = match r.read_line(1024).await? {
+            Line::Complete(l) => l,
+            Line::TooLong(_) => return Ok(Body::Malformed("chunk size line too long".into())),
+            Line::Eof(_) => return Ok(Body::Malformed("eof in chunked body".into())),
+        };
+        let size_text = lossy(&line, 1024);
+        let size_hex = size_text.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            return Ok(Body::Malformed(format!("bad chunk size {size_hex:?}")));
+        };
+        if size == 0 {
+            // Trailer section, bounded.
+            for _ in 0..64u32 {
+                match r.read_line(8 * 1024).await? {
+                    Line::Complete(l) if l.is_empty() => return Ok(Body::Data(body, total)),
+                    Line::Complete(_) | Line::TooLong(_) => {}
+                    Line::Eof(_) => return Ok(Body::Data(body, total)),
+                }
+            }
+            return Ok(Body::Malformed("too many trailers".into()));
+        }
+        total = total.saturating_add(size as u64);
+        if total > max as u64 {
+            return Ok(Body::TooLarge(total));
+        }
+        let data = r.read_up_to(size).await?;
+        if data.len() < size {
+            return Ok(Body::Malformed("eof in chunk".into()));
+        }
+        body.extend_from_slice(&data);
+        match r.read_line(16).await? {
+            Line::Complete(l) if l.is_empty() => {}
+            _ => return Ok(Body::Malformed("missing CRLF after chunk".into())),
+        }
+    }
+    Ok(Body::Malformed("too many chunks".into()))
+}
+
+fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
+    let a = authority.trim();
+    if let Some(rest) = a.strip_prefix('[') {
+        if let Some((h, tail)) = rest.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(default_port);
+            return (h.to_owned(), port);
+        }
+        return (a.to_owned(), default_port);
+    }
+    match a.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h.to_owned(), p.parse().unwrap_or(default_port)),
+        _ => (a.to_owned(), default_port),
+    }
+}
+
+/// The first "head" of the HTTP/2 connection preface (RFC 9113 §3.4).
+const H2_PREFACE_HEAD: &[u8] = b"PRI * HTTP/2.0\r\n\r\n";
+
+/// Headers HTTP/2 forbids (RFC 9113 §8.2.2), never sent on a stream.
+fn is_connection_specific(name: &str) -> bool {
+    [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+    ]
+    .iter()
+    .any(|h| name.eq_ignore_ascii_case(h))
+}
+
+/// Serves HTTP/2 on `io` (the preface not yet consumed) until the client closes, a limit is
+/// reached, or the connection idles. Streams are answered one at a time, in arrival order.
+async fn serve_h2(shared: &Shared, st: &mut ConnState, io: BoxedIo) -> HttpExit {
+    let persona = &shared.cfg.http;
+    let h = &persona.h2;
+    let idle = Duration::from_millis(shared.cfg.limits.idle_timeout_ms);
+    let mut builder = h2::server::Builder::new();
+    builder
+        .max_concurrent_streams(h.max_concurrent_streams)
+        .initial_window_size(h.initial_window_size)
+        .max_frame_size(h.max_frame_size)
+        .max_header_list_size(h.max_header_list_size)
+        .max_send_buffer_size(persona.max_body_bytes.clamp(64 * 1024, 16 << 20));
+    let handshake = builder.handshake::<_, Bytes>(io);
+    let mut conn = match tokio::time::timeout(
+        Duration::from_millis(h.handshake_timeout_ms),
+        handshake,
+    )
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            shared.anomaly(
+                st,
+                Protocol::Http,
+                crate::events::AnomalyKind::Malformed,
+                &format!("HTTP/2 handshake failed: {e}"),
+            );
+            return HttpExit::Done;
+        }
+        Err(_) => return HttpExit::Done,
+    };
+    let mut served: u32 = 0;
+    loop {
+        if served >= persona.max_requests_per_connection {
+            break;
+        }
+        let deadline = st.deadline.min(tokio::time::Instant::now() + idle);
+        let (req, respond) = match tokio::time::timeout_at(deadline, conn.accept()).await {
+            Ok(Some(Ok(pair))) => pair,
+            Ok(Some(Err(e))) => {
+                if !e.is_io() && !e.is_go_away() {
+                    shared.anomaly(
+                        st,
+                        Protocol::Http,
+                        crate::events::AnomalyKind::Malformed,
+                        &format!("HTTP/2 protocol error: {e}"),
+                    );
+                }
+                return HttpExit::Done;
+            }
+            Ok(None) | Err(_) => return HttpExit::Done,
+        };
+        served = served.saturating_add(1);
+        let handled = {
+            let stream = h2_stream(shared, st, req, respond);
+            tokio::pin!(stream);
+            let deadline = st.deadline.min(tokio::time::Instant::now() + idle);
+            tokio::select! {
+                () = &mut stream => true,
+                // Keep the connection moving (body frames, window updates) meanwhile.
+                _ = std::future::poll_fn(|cx| conn.poll_closed(cx)) => false,
+                () = tokio::time::sleep_until(deadline) => false,
+            }
+        };
+        if !handled {
+            return HttpExit::Done;
+        }
+    }
+    conn.graceful_shutdown();
+    let deadline = st.deadline.min(tokio::time::Instant::now() + idle);
+    let _ =
+        tokio::time::timeout_at(deadline, std::future::poll_fn(|cx| conn.poll_closed(cx))).await;
+    HttpExit::Done
+}
+
+/// Reads an HTTP/2 request body up to `max` bytes.
+async fn h2_body(body: &mut h2::RecvStream, max: usize, idle: Duration) -> Body {
+    let mut data: Vec<u8> = Vec::new();
+    let mut total: u64 = 0;
+    loop {
+        let chunk = match tokio::time::timeout(idle, body.data()).await {
+            Err(_) => return Body::Malformed("body timed out".into()),
+            Ok(None) => break,
+            Ok(Some(Err(e))) => return Body::Malformed(format!("body: {e}")),
+            Ok(Some(Ok(c))) => c,
+        };
+        let _ = body.flow_control().release_capacity(chunk.len());
+        total = total.saturating_add(chunk.len() as u64);
+        if total > max as u64 {
+            return Body::TooLarge(total);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    if data.is_empty() {
+        Body::None
+    } else {
+        Body::Data(data, total)
+    }
+}
+
+/// Answers one HTTP/2 stream.
+async fn h2_stream(
+    shared: &Shared,
+    st: &ConnState,
+    req: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<Bytes>,
+) {
+    let persona = &shared.cfg.http;
+    let idle = Duration::from_millis(shared.cfg.limits.idle_timeout_ms);
+    let in_before = st.counters.inbound();
+    let out_before = st.counters.outbound();
+    let (parts, mut recv) = req.into_parts();
+    let method = parts.method.as_str().to_owned();
+    let headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .take(persona.max_headers)
+        .map(|(n, v)| (n.as_str().to_owned(), lossy(v.as_bytes(), 8 * 1024)))
+        .collect();
+    let target = parts
+        .uri
+        .path_and_query()
+        .map(|p| truncate_str(p.as_str(), 8 * 1024))
+        .unwrap_or_else(|| "/".to_owned());
+    let authority = parts
+        .uri
+        .authority()
+        .map(|a| a.as_str().to_owned())
+        .or_else(|| header(&headers, "host").map(str::to_owned));
+    let default_port = if st.ctx.tls { 443 } else { 80 };
+    let host = authority
+        .as_deref()
+        .map(|a| split_host_port(a, default_port).0)
+        .filter(|h| !h.is_empty())
+        .or_else(|| st.ctx.destination_name.clone())
+        .unwrap_or_else(|| st.ctx.destination.ip().to_string());
+    let host = truncate_str(&host, 255);
+    let scheme = parts
+        .uri
+        .scheme_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| if st.ctx.tls { "https" } else { "http" }.to_owned());
+    let host_part = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    let url = format!("{scheme}://{host_part}{target}");
+    let body = h2_body(&mut recv, persona.max_body_bytes, idle).await;
+    let mut head_raw = format!("{method} {target} HTTP/2\r\n").into_bytes();
+    for (n, v) in &headers {
+        head_raw.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
+    }
+    head_raw.extend_from_slice(b"\r\n");
+    let mut notes = vec!["http/2 (head reconstructed from decoded headers)".to_owned()];
+    let mut body_summary = None;
+    match &body {
+        Body::Data(data, total) => {
+            body_summary = Some(shared.summarize(data, *total));
+            shared
+                .store(
+                    st,
+                    Bytes::from(data.clone()),
+                    ArtifactKind::HttpRequestBody {
+                        method: method.clone(),
+                        url: url.clone(),
+                    },
+                )
+                .await;
+        }
+        Body::TooLarge(n) => notes.push(format!("body of {n} bytes over limit")),
+        Body::Malformed(why) => notes.push(why.clone()),
+        Body::None => {}
+    }
+    let mut ctx = st.ctx_now(shared);
+    ctx.destination_name = Some(host.clone());
+    shared.emit(FakeNetEvent::HttpRequest {
+        ctx,
+        request: HttpRequestRecord {
+            method: method.clone(),
+            target: target.clone(),
+            version: None,
+            host: Some(host.clone()),
+            headers: headers.clone(),
+            head_raw,
+            body: body_summary.clone(),
+            malformed: match &body {
+                Body::Malformed(why) => Some(why.clone()),
+                _ => None,
+            },
+        },
+    });
+    let (out, answer) = decide(
+        shared, st, &method, &host, &target, &url, &headers, &body, &mut notes,
+    )
+    .await;
+    let status = http::StatusCode::from_u16(out.status)
+        .ok()
+        .filter(|s| s.as_u16() >= 200)
+        .unwrap_or(http::StatusCode::BAD_GATEWAY);
+    let mut builder = http::Response::builder().status(status);
+    let mut add = |name: &str, value: &str| {
+        if is_computed_header(name) || is_connection_specific(name) {
+            return;
+        }
+        if let (Ok(n), Ok(v)) = (
+            http::header::HeaderName::from_bytes(name.as_bytes()),
+            http::header::HeaderValue::from_str(value),
+        ) {
+            builder = std::mem::take(&mut builder).header(n, v);
+        }
+    };
+    if let Some(s) = &persona.server_header {
+        add("server", s);
+    }
+    if persona.send_date {
+        add("date", &http_date(shared));
+    }
+    for h in &persona.common_headers {
+        add(&h.name, &h.value);
+    }
+    for (n, v) in &out.headers {
+        add(n, v);
+    }
+    let bodyless = method.eq_ignore_ascii_case("HEAD")
+        || status == http::StatusCode::NO_CONTENT
+        || status == http::StatusCode::NOT_MODIFIED;
+    if status != http::StatusCode::NO_CONTENT {
+        builder = builder.header(http::header::CONTENT_LENGTH, out.body.len());
+    }
+    let sent = match builder.body(()) {
+        Ok(resp) => match respond.send_response(resp, bodyless || out.body.is_empty()) {
+            Ok(mut send) if !bodyless && !out.body.is_empty() => {
+                send.reserve_capacity(out.body.len());
+                send.send_data(out.body.clone(), true).is_ok()
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        },
+        Err(_) => {
+            respond.send_reset(h2::Reason::INTERNAL_ERROR);
+            false
+        }
+    };
+    if !sent {
+        notes.push("response not sent".into());
+    }
+    let summary = format!("{method} {}", truncate_str(&format!("{host}{target}"), 512));
+    let mut v = shared.verdict(st, Protocol::Http, summary, answer);
+    v.ctx.destination_name = Some(host);
+    v.bytes_in = st.counters.inbound().saturating_sub(in_before);
+    v.bytes_out = st.counters.outbound().saturating_sub(out_before);
+    v.payload = body_summary;
+    v.notes = notes;
+    shared.emit(FakeNetEvent::Verdict(v));
+}
+
+/// Serves HTTP on `io` until the client closes, a limit is reached, or a tunnel starts.
+pub(crate) async fn serve(shared: &Shared, st: &mut ConnState, io: BoxedIo) -> HttpExit {
+    let persona = &shared.cfg.http;
+    let idle = Duration::from_millis(shared.cfg.limits.idle_timeout_ms);
+    let mut r = LineIo::new(io, idle);
+    let mut served: u32 = 0;
+    loop {
+        if served >= persona.max_requests_per_connection {
+            return HttpExit::Done;
+        }
+        let in_before = st.counters.inbound();
+        let out_before = st.counters.outbound();
+        let head = match r.read_head(persona.max_header_bytes).await {
+            Ok(Head::Complete(h)) if served == 0 && persona.h2.enabled && h == H2_PREFACE_HEAD => {
+                let (io, rest) = r.into_parts();
+                let mut replay = h;
+                replay.extend_from_slice(&rest);
+                return serve_h2(shared, st, Box::new(Prefixed::new(replay, io))).await;
+            }
+            Ok(Head::Complete(h)) => h,
+            Ok(Head::Eof(rest)) if rest.is_empty() => return HttpExit::Done,
+            Ok(Head::Eof(rest)) => {
+                malformed(
+                    shared,
+                    st,
+                    &mut r,
+                    rest,
+                    "connection closed mid-head",
+                    false,
+                )
+                .await;
+                return HttpExit::Done;
+            }
+            Ok(Head::TooLarge(head)) => {
+                malformed(shared, st, &mut r, head, "request head too large", true).await;
+                return HttpExit::Done;
+            }
+            Err(_) => return HttpExit::Done,
+        };
+        served = served.saturating_add(1);
+
+        let mut slots = vec![httparse::EMPTY_HEADER; persona.max_headers];
+        let mut req = httparse::Request::new(&mut slots);
+        match req.parse(&head) {
+            Ok(httparse::Status::Complete(_)) => {}
+            Ok(httparse::Status::Partial) => {
+                malformed(shared, st, &mut r, head, "incomplete request head", true).await;
+                return HttpExit::Done;
+            }
+            Err(e) => {
+                malformed(
+                    shared,
+                    st,
+                    &mut r,
+                    head,
+                    &format!("unparsable request: {e}"),
+                    true,
+                )
+                .await;
+                return HttpExit::Done;
+            }
+        }
+        let method = req.method.unwrap_or("").to_owned();
+        let target = req.path.unwrap_or("").to_owned();
+        let version = req.version;
+        let headers: Vec<(String, String)> = req
+            .headers
+            .iter()
+            .map(|h| (h.name.to_owned(), lossy(h.value, 8 * 1024)))
+            .collect();
+
+        let host_header = header(&headers, "host").map(str::to_owned);
+        let default_port = if st.ctx.tls { 443 } else { 80 };
+        let absolute = target.starts_with("http://") || target.starts_with("https://");
+        let host = if absolute {
+            url::Url::parse(&target)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+        } else {
+            host_header
+                .as_deref()
+                .map(|h| split_host_port(h, default_port).0)
+        }
+        .filter(|h| !h.is_empty())
+        .or_else(|| st.ctx.destination_name.clone())
+        .unwrap_or_else(|| st.ctx.destination.ip().to_string());
+        let host = truncate_str(&host, 255);
+        if !host.is_empty() {
+            st.ctx.destination_name = Some(host.clone());
+        }
+
+        // CONNECT tunnels.
+        if method.eq_ignore_ascii_case("CONNECT")
+            && let Some(established) = &persona.connect_established
+        {
+            let (thost, tport) = split_host_port(&target, 443);
+            let record = HttpRequestRecord {
+                method: method.clone(),
+                target: target.clone(),
+                version,
+                host: Some(thost.clone()),
+                headers,
+                head_raw: head,
+                body: None,
+                malformed: None,
+            };
+            shared.emit(FakeNetEvent::HttpRequest {
+                ctx: st.ctx_now(shared),
+                request: record,
+            });
+            if r.write_all(established.as_bytes()).await.is_err() {
+                return HttpExit::Done;
+            }
+            let mut v = shared.verdict(
+                st,
+                Protocol::Http,
+                format!("CONNECT {target}"),
+                Answer::Sinkholed,
+            );
+            v.bytes_in = st.counters.inbound().saturating_sub(in_before);
+            v.bytes_out = st.counters.outbound().saturating_sub(out_before);
+            v.notes.push("tunnel accepted".into());
+            shared.emit(FakeNetEvent::Verdict(v));
+            let (io, rest) = r.into_parts();
+            let io: BoxedIo = Box::new(Prefixed::new(rest, io));
+            return HttpExit::Tunnel {
+                host: thost,
+                port: tport,
+                io,
+            };
+        }
+
+        // Body.
+        let te_chunked = header(&headers, "transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let content_length = header(&headers, "content-length").map(|v| v.trim().parse::<u64>());
+        let expects_continue =
+            header(&headers, "expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
+        let body = if te_chunked {
+            if expects_continue && r.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err() {
+                return HttpExit::Done;
+            }
+            match read_chunked(&mut r, persona.max_body_bytes).await {
+                Ok(b) => b,
+                Err(_) => Body::Malformed("read error in body".into()),
+            }
+        } else {
+            match content_length {
+                None => Body::None,
+                Some(Err(_)) => Body::Malformed("bad Content-Length".into()),
+                Some(Ok(0)) => Body::None,
+                Some(Ok(n)) if n > persona.max_body_bytes as u64 => Body::TooLarge(n),
+                Some(Ok(n)) => {
+                    if expects_continue
+                        && r.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err()
+                    {
+                        return HttpExit::Done;
+                    }
+                    let want = usize::try_from(n).unwrap_or(usize::MAX);
+                    match r.read_up_to(want).await {
+                        Ok(data) if data.len() == want => Body::Data(data, n),
+                        Ok(_) => Body::Malformed("connection closed mid-body".into()),
+                        Err(_) => Body::Malformed("read error in body".into()),
+                    }
+                }
+            }
+        };
+
+        let url_for_record = if absolute {
+            target.clone()
+        } else {
+            let authority = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.clone()
+            };
+            format!(
+                "{}://{}{}",
+                if st.ctx.tls { "https" } else { "http" },
+                authority,
+                target
+            )
+        };
+        let mut body_summary: Option<PayloadSummary> = None;
+        let mut notes = Vec::new();
+        let mut close = false;
+        match &body {
+            Body::Data(data, total) => {
+                let mut s = shared.summarize(data, *total);
+                s.truncated = false;
+                body_summary = Some(s);
+                shared
+                    .store(
+                        st,
+                        Bytes::from(data.clone()),
+                        ArtifactKind::HttpRequestBody {
+                            method: method.clone(),
+                            url: url_for_record.clone(),
+                        },
+                    )
+                    .await;
+            }
+            Body::TooLarge(n) => {
+                notes.push(format!("body of {n} bytes over limit"));
+                close = true;
+            }
+            Body::Malformed(why) => {
+                notes.push(why.clone());
+                close = true;
+            }
+            Body::None => {}
+        }
+        let record = HttpRequestRecord {
+            method: method.clone(),
+            target: target.clone(),
+            version,
+            host: Some(host.clone()),
+            headers: headers.clone(),
+            head_raw: head,
+            body: body_summary.clone(),
+            malformed: match &body {
+                Body::Malformed(why) => Some(why.clone()),
+                _ => None,
+            },
+        };
+        shared.emit(FakeNetEvent::HttpRequest {
+            ctx: st.ctx_now(shared),
+            request: record,
+        });
+
+        let conn_hdr = header(&headers, "connection").map(str::to_ascii_lowercase);
+        let keep_alive_10 = version == Some(0)
+            && conn_hdr
+                .as_deref()
+                .is_some_and(|c| c.contains("keep-alive"));
+        if conn_hdr.as_deref().is_some_and(|c| c.contains("close"))
+            || (version == Some(0) && !keep_alive_10)
+            || served >= persona.max_requests_per_connection
+        {
+            close = true;
+        }
+
+        let (outgoing, answer) = decide(
+            shared,
+            st,
+            &method,
+            &host,
+            &target,
+            &url_for_record,
+            &headers,
+            &body,
+            &mut notes,
+        )
+        .await;
+        let head_only = method.eq_ignore_ascii_case("HEAD");
+        let bytes = render(shared, &outgoing, head_only, close, keep_alive_10 && !close);
+        let write_ok = r.write_all(&bytes).await.is_ok();
+
+        let summary = format!("{method} {}", truncate_str(&format!("{host}{target}"), 512));
+        let mut v = shared.verdict(st, Protocol::Http, summary, answer);
+        v.bytes_in = st.counters.inbound().saturating_sub(in_before);
+        v.bytes_out = st.counters.outbound().saturating_sub(out_before);
+        v.payload = body_summary;
+        v.notes = notes;
+        shared.emit(FakeNetEvent::Verdict(v));
+        if close || !write_ok {
+            return HttpExit::Done;
+        }
+    }
+}
+
+/// The DNS query of a DoH request, if `path` is a DoH path: `Ok(None)` when it is not DoH,
+/// `Err(why)` when it is DoH but unusable.
+fn doh_query(
+    persona: &HttpPersona,
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: &Body,
+) -> Result<Option<Vec<u8>>, String> {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if !persona.doh.paths.iter().any(|p| p == path) {
+        return Ok(None);
+    }
+    let max = persona.doh.max_message_bytes;
+    if method.eq_ignore_ascii_case("GET") {
+        let param = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("dns="))
+            .ok_or_else(|| "DoH GET without dns=".to_owned())?;
+        // base64url without padding (RFC 8484 §4.1); 4/3 expansion bounds the decoded size.
+        if param.len() > max.saturating_mul(4) / 3 + 4 {
+            return Err("DoH query too large".into());
+        }
+        use base64::Engine as _;
+        let q = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(param.trim_end_matches('='))
+            .map_err(|_| "DoH dns= is not base64url".to_owned())?;
+        return Ok(Some(q));
+    }
+    if method.eq_ignore_ascii_case("POST") {
+        let ct_ok = header(headers, "content-type").is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/dns-message"))
+        });
+        if !ct_ok {
+            return Err("DoH POST without application/dns-message".into());
+        }
+        return match body {
+            Body::Data(d, _) if d.len() <= max => Ok(Some(d.clone())),
+            Body::Data(..) | Body::TooLarge(_) => Err("DoH query too large".into()),
+            _ => Err("DoH POST without a body".into()),
+        };
+    }
+    Err(format!("DoH with method {method}"))
+}
+
+/// The response to one request (both HTTP versions): rule, fetch or DoH.
+#[allow(clippy::too_many_arguments)]
+async fn decide(
+    shared: &Shared,
+    st: &ConnState,
+    method: &str,
+    host: &str,
+    target: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &Body,
+    notes: &mut Vec<String>,
+) -> (Outgoing, Answer) {
+    let persona = &shared.cfg.http;
+    match body {
+        Body::TooLarge(_) => return (from_spec(&persona.payload_too_large), Answer::Sinkholed),
+        Body::Malformed(_) => return (from_spec(&persona.bad_request), Answer::Sinkholed),
+        _ => {}
+    }
+    match doh_query(persona, method, target, headers, body) {
+        Ok(None) => {}
+        Ok(Some(query)) => {
+            let out = shared.dns.respond(&query, rsh_base::Transport::Tcp);
+            let response = out.response.clone().unwrap_or_default();
+            let sent = response.len() as u64;
+            let mut ctx = st.ctx_now(shared);
+            ctx.transport = rsh_base::Transport::Tcp;
+            let answer = out.answer.clone();
+            crate::server::emit_dns_ctx(shared, ctx, &query, out, sent);
+            notes.push("dns over https".into());
+            if response.is_empty() {
+                return (from_spec(&persona.bad_request), answer);
+            }
+            let reply = Outgoing {
+                status: 200,
+                reason: "OK".into(),
+                headers: persona
+                    .doh
+                    .headers
+                    .iter()
+                    .map(|h| (h.name.clone(), h.value.clone()))
+                    .collect(),
+                body: Bytes::from(response),
+            };
+            return (reply, answer);
+        }
+        Err(why) => {
+            notes.push(why);
+            return (from_spec(&persona.bad_request), Answer::Sinkholed);
+        }
+    }
+    let path = target.split('?').next().unwrap_or("");
+    let (spec, may_fetch) = persona.select(method, host, path);
+    let mut out = from_spec(spec);
+    let mut answer = Answer::Sinkholed;
+    if may_fetch
+        && method.eq_ignore_ascii_case("GET")
+        && shared.fetch.is_enabled_for(st.ctx.session.as_ref())
+    {
+        let req = FetchRequest {
+            url: url.to_owned(),
+            session: st.ctx.session.clone(),
+            client: st.ctx.client,
+        };
+        match shared.fetch.fetch(req, &st.ctx_now(shared)).await {
+            FetchOutcome::Fetched(obj) => {
+                answer = Answer::Fetched {
+                    url: obj.url.clone(),
+                    final_url: obj.final_url.clone(),
+                    status: obj.status,
+                    sha256: obj.sha256.clone(),
+                    size: obj.body.len() as u64,
+                };
+                out = Outgoing {
+                    status: obj.status,
+                    reason: obj.reason.clone(),
+                    headers: obj.replay_headers.clone(),
+                    body: obj.body.clone(),
+                };
+            }
+            FetchOutcome::Refused(why) => notes.push(format!("fetch refused: {why}")),
+        }
+    }
+    (out, answer)
+}
+
+async fn malformed(
+    shared: &Shared,
+    st: &ConnState,
+    r: &mut LineIo,
+    raw: Vec<u8>,
+    why: &str,
+    respond: bool,
+) {
+    let record = HttpRequestRecord {
+        method: String::new(),
+        target: String::new(),
+        version: None,
+        host: None,
+        headers: Vec::new(),
+        head_raw: raw.clone(),
+        body: None,
+        malformed: Some(why.to_owned()),
+    };
+    shared.emit(FakeNetEvent::HttpRequest {
+        ctx: st.ctx_now(shared),
+        request: record,
+    });
+    shared.anomaly(
+        st,
+        Protocol::Http,
+        crate::events::AnomalyKind::Malformed,
+        why,
+    );
+    if respond {
+        let out = from_spec(&shared.cfg.http.bad_request);
+        let bytes = render(shared, &out, false, true, false);
+        let _ = r.write_all(&bytes).await;
+    }
+    let mut v = shared.verdict(
+        st,
+        Protocol::Http,
+        format!("malformed request: {why}"),
+        Answer::Refused {
+            reason: why.to_owned(),
+        },
+    );
+    v.payload = Some(shared.summarize(&raw, raw.len() as u64));
+    shared.emit(FakeNetEvent::Verdict(v));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_port_split() {
+        assert_eq!(
+            split_host_port("a.example:8080", 80),
+            ("a.example".into(), 8080)
+        );
+        assert_eq!(split_host_port("a.example", 80), ("a.example".into(), 80));
+        assert_eq!(
+            split_host_port("[2001:db8::1]:8443", 443),
+            ("2001:db8::1".into(), 8443)
+        );
+        assert_eq!(
+            split_host_port("2001:db8::1", 443),
+            ("2001:db8::1".into(), 443)
+        );
+    }
+
+    #[test]
+    fn rules_match() {
+        let rule = HttpRule {
+            methods: vec!["get".into()],
+            path_suffixes: vec![".EXE".into()],
+            ..HttpRule::default()
+        };
+        assert!(rule.matches("GET", "x", "/a/b/payload.exe"));
+        assert!(!rule.matches("POST", "x", "/a/b/payload.exe"));
+        assert!(!rule.matches("GET", "x", "/a/b/payload.dll"));
+        let host_rule = HttpRule {
+            hosts: vec![NamePattern::parse("*.example.net")],
+            ..HttpRule::default()
+        };
+        assert!(host_rule.matches("GET", "cdn.example.net", "/"));
+        assert!(!host_rule.matches("GET", "example.org", "/"));
+    }
+}

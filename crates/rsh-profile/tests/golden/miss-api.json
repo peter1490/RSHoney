@@ -1,0 +1,59 @@
+{
+  "miss": {
+    "reason": {
+      "reason": "unvalidated_class",
+      "rule": "api-error"
+    },
+    "layer": "framework",
+    "degraded": {
+      "message": {
+        "http": {
+          "status_line": "HTTP/1.1 404 Not Found",
+          "status_code": 404,
+          "headers": [
+            {
+              "pair": {
+                "name": "Content-Type",
+                "separator": ": ",
+                "value": "application/json"
+              }
+            },
+            {
+              "pair": {
+                "name": "Content-Length",
+                "separator": ": ",
+                "value": "21"
+              }
+            }
+          ],
+          "line_ending": "crlf",
+          "body": "{\"error\":\"not found\"}",
+          "framing": "content_length"
+        }
+      },
+      "connection": "keep_alive",
+      "delay": {
+        "secs": 0,
+        "nanos": 800000
+      },
+      "annotations": {
+        "profile": "illustrative-gateway",
+        "route_id": "api-error",
+        "source": "degraded",
+        "tier": "class",
+        "layer": "framework",
+        "params": [],
+        "vuln": null,
+        "signature": null,
+        "handoff": null,
+        "honeytokens": [],
+        "state_changes": [],
+        "credentials": [],
+        "handler": null,
+        "evidence": null
+      }
+    },
+    "near": [],
+    "credentials": []
+  }
+}

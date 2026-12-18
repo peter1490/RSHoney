@@ -1,0 +1,44 @@
+# Lab target (redis-8.12.2, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh redis-8.12.2; see lab/refs/redis-8.12.2/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: redis-8.12.2
+variant: A
+description: "redis 8.12.2, persona northwind (cache01.northwind-trading.example)"
+product:
+  name: redis
+  version: "8.12.2"
+  image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+  os: "Alpine Linux, container"
+  config: "image default command (no config file, no password, protected mode off in the official build)"
+  run_id: "random per start (INFO server)"
+  deployment:
+    compose: lab/refs/redis-8.12.2/compose.yaml
+    service: cache
+    network: rshlab-redis-8-12-2_lab
+    published_via: "socat gateway; the server sees every client as the gateway address"
+    internal_redis: cache:6379
+host: cache01.northwind-trading.example
+services:
+  redis: { host: "127.0.0.1", port: 18170 }
+facts:
+  hostname: nwt-cache01
+  fqdn: nwt-cache01.northwind-trading.example
+  domain: northwind-trading.example
+  service_name: cache01.northwind-trading.example
+  organisation: "Northwind Trading Ltd"
+  keys:
+    - session:3f9c2b1e7d4a
+    - config:maintenance
+    - user:1001
+    - user:1002
+    - queue:invoices
+    - feature:flags
+  values:
+    - "John Smith"
+    - "Maria Lopez"
+    - john.smith@northwind-trading.example
+    - maria.lopez@northwind-trading.example
+    - INV-2026-0312
+    - INV-2026-0313
+  addresses: { server: "10.231.12.10", client_seen_by_server: "10.231.12.2" }

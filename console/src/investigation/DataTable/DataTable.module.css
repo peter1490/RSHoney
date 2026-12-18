@@ -1,0 +1,181 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  overflow: hidden;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-height: 44px;
+  padding: var(--space-3) var(--space-5);
+  border-bottom: 1px solid var(--color-border);
+  flex-wrap: wrap;
+}
+
+.toolbarStart {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.count {
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.scroller {
+  position: relative;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.table {
+  table-layout: fixed;
+  width: max-content;
+  min-width: 100%;
+  font-size: var(--text-md);
+}
+
+.table:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+.th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  height: 34px;
+  padding: 0 var(--space-4);
+  background: var(--color-surface-2);
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sortButton {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.sortButton:hover {
+  color: var(--color-text);
+}
+
+.sortIcon {
+  flex: none;
+  opacity: 0.35;
+}
+
+.sorted .sortIcon {
+  opacity: 1;
+  color: var(--color-accent);
+}
+
+.row {
+  cursor: default;
+}
+
+.row:hover {
+  background: var(--color-surface-hover);
+}
+
+.clickable {
+  cursor: pointer;
+}
+
+.td {
+  padding: 0 var(--space-4);
+  border-bottom: 1px solid var(--color-border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
+.end {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.center {
+  text-align: center;
+}
+
+.selected {
+  background: var(--color-surface-selected);
+}
+
+.selected:hover {
+  background: var(--color-surface-selected);
+}
+
+.active td:first-child {
+  box-shadow: inset 3px 0 0 var(--color-accent);
+}
+
+.focusRing td {
+  border-top: 1px dashed var(--color-accent);
+  border-bottom: 1px dashed var(--color-accent);
+}
+
+.toneDanger td:first-child {
+  box-shadow: inset 3px 0 0 var(--color-danger-fg);
+}
+
+.toneWarning td:first-child {
+  box-shadow: inset 3px 0 0 var(--color-warning-fg);
+}
+
+.checkboxCell {
+  width: 36px;
+  padding: 0 0 0 var(--space-5);
+}
+
+.checkboxCell input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--color-accent);
+  cursor: pointer;
+}
+
+.spacer td {
+  padding: 0;
+  border: 0;
+}
+
+.empty {
+  padding: var(--space-6);
+}
+
+.loadingOverlay {
+  position: absolute;
+  inset: 34px 0 0 0;
+  background: color-mix(in srgb, var(--color-surface) 55%, transparent);
+  pointer-events: none;
+}

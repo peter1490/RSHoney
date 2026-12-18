@@ -1,0 +1,15 @@
+# Deliberately bad: the API may open connections to the farm's private address.
+fixture: k8s
+env: prod
+documents:
+  - apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata: { name: api-to-farm, namespace: rsh-control }
+    spec:
+      podSelector: { matchLabels: { app.kubernetes.io/name: rsh-api } }
+      policyTypes: [Ingress, Egress]
+      egress:
+        - to: [{ ipBlock: { cidr: 10.66.1.10/31 } }]
+          ports: [{ protocol: TCP, port: 22 }]
+expect:
+  - "permits z1_farm <- z3_api tcp/22, which no flow lists"

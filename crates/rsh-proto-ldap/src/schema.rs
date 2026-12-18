@@ -1,0 +1,597 @@
+//! Attribute types and matching rules as data.
+//!
+//! The schema says, for each attribute type, which syntax its values have (and therefore how
+//! equality, ordering and substring assertions compare), whether it is operational, single
+//! valued, sensitive (reported in telemetry when returned) or a password. Matching rules
+//! usable in extensible matches are declared by OID and names, each mapped to a built-in
+//! comparison kind. Nothing here is product knowledge: it is all loaded from a descriptor.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::dn;
+
+/// Value syntax of an attribute, which selects its comparison functions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Syntax {
+    /// Unicode case-folded, surrounding spaces removed, inner runs of spaces collapsed.
+    CaseIgnore,
+    /// As `case_ignore` without case folding.
+    CaseExact,
+    /// Distinguished name, compared in normalised form.
+    Dn,
+    /// Signed decimal integer.
+    Integer,
+    /// Byte-for-byte.
+    Octet,
+    /// `TRUE` / `FALSE`, case-insensitive.
+    Boolean,
+    /// Generalized time, compared as upper-cased text.
+    GeneralizedTime,
+    /// Digits and spaces; spaces ignored.
+    Numeric,
+    /// Telephone number: spaces and hyphens ignored, case-insensitive.
+    Telephone,
+}
+
+/// What a matching rule does in an extensible match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleKind {
+    /// Equality under a syntax.
+    Equality(Syntax),
+    /// Ordering (greater-or-equal) under a syntax.
+    Ordering(Syntax),
+    /// All bits of the assertion set in the value.
+    BitAnd,
+    /// Any bit of the assertion set in the value.
+    BitOr,
+    /// The value chain reaches the asserted DN, following the same attribute through the
+    /// referenced entries (a bounded transitive closure).
+    InChain,
+}
+
+/// How a password attribute's written values are decoded for credential capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasswordEncoding {
+    /// The value is the password.
+    Plain,
+    /// UTF-16LE text surrounded by double quotes.
+    Utf16leQuoted,
+}
+
+/// An attribute type definition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttributeTypeDef {
+    /// Primary name, in the case the directory displays it.
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub oid: Option<String>,
+    /// Defaults to the schema's `default_syntax`.
+    #[serde(default)]
+    pub syntax: Option<Syntax>,
+    #[serde(default)]
+    pub single_valued: bool,
+    /// Returned only when requested by name or by the all-operational selector.
+    #[serde(default)]
+    pub operational: bool,
+    /// Reported in search telemetry when returned.
+    #[serde(default)]
+    pub sensitive: bool,
+    /// Written values are captured as credentials.
+    #[serde(default)]
+    pub password: Option<PasswordEncoding>,
+    /// The type has an equality matching rule (otherwise equality assertions are Undefined
+    /// and compare is refused).
+    #[serde(default = "yes")]
+    pub equality: bool,
+    /// The type has an ordering matching rule (otherwise `>=` and `<=` are Undefined).
+    #[serde(default = "yes")]
+    pub ordering: bool,
+    /// The type has a substrings matching rule (otherwise substring assertions are
+    /// Undefined).
+    #[serde(default = "yes")]
+    pub substrings: bool,
+    /// Clients may not write it (schema checks refuse writes of it).
+    #[serde(default)]
+    pub no_user_modification: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl AttributeTypeDef {
+    /// A definition with the given name and every other field at its default.
+    pub fn named(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            aliases: Vec::new(),
+            oid: None,
+            syntax: None,
+            single_valued: false,
+            operational: false,
+            sensitive: false,
+            password: None,
+            equality: true,
+            ordering: true,
+            substrings: true,
+            no_user_modification: false,
+        }
+    }
+}
+
+/// Kind of an object class (RFC 4512 §2.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectClassKind {
+    #[default]
+    Structural,
+    Auxiliary,
+    Abstract,
+}
+
+/// An object class definition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectClassDef {
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub oid: Option<String>,
+    #[serde(default)]
+    pub kind: ObjectClassKind,
+    /// Superclasses.
+    #[serde(default)]
+    pub sup: Vec<String>,
+    /// Required attribute types.
+    #[serde(default)]
+    pub must: Vec<String>,
+    /// Allowed attribute types.
+    #[serde(default)]
+    pub may: Vec<String>,
+}
+
+/// Attribute requirements of a set of object classes, superclasses included.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClassRequirements {
+    /// Canonical keys of required attributes.
+    pub must: Vec<String>,
+    /// Canonical keys of allowed attributes (required ones included).
+    pub may: Vec<String>,
+    /// Any attribute is allowed (an object class listing none, such as extensibleObject,
+    /// is named in `open_classes`).
+    pub open: bool,
+    /// Number of structural classes named directly (superclasses not counted).
+    pub structural: usize,
+    /// Object class values that the schema does not define.
+    pub unknown: Vec<String>,
+}
+
+/// A matching rule definition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchingRuleDef {
+    pub oid: String,
+    #[serde(default)]
+    pub names: Vec<String>,
+    pub kind: RuleKind,
+}
+
+/// The schema section of a directory descriptor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchemaDescriptor {
+    /// Syntax of attributes the schema does not list.
+    pub default_syntax: Syntax,
+    #[serde(default)]
+    pub attributes: Vec<AttributeTypeDef>,
+    #[serde(default)]
+    pub matching_rules: Vec<MatchingRuleDef>,
+    /// Object classes, for schema checks on writes.
+    #[serde(default)]
+    pub object_classes: Vec<ObjectClassDef>,
+    /// Object classes that allow any attribute (such as extensibleObject).
+    #[serde(default)]
+    pub open_classes: Vec<String>,
+    /// DNs naming attribute types the schema does not list are invalid.
+    #[serde(default)]
+    pub strict_dn_attribute_types: bool,
+}
+
+impl SchemaDescriptor {
+    /// An empty schema with `default_syntax`.
+    pub fn new(default_syntax: Syntax) -> Self {
+        Self {
+            default_syntax,
+            attributes: Vec::new(),
+            matching_rules: Vec::new(),
+            object_classes: Vec::new(),
+            open_classes: Vec::new(),
+            strict_dn_attribute_types: false,
+        }
+    }
+}
+
+/// A schema problem.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("schema: {0}")]
+pub struct SchemaError(pub String);
+
+/// A compiled schema.
+#[derive(Clone, Debug)]
+pub struct Schema {
+    default_syntax: Syntax,
+    attrs: Vec<AttributeTypeDef>,
+    /// Lower-cased name, alias or OID → index into `attrs`.
+    by_name: HashMap<String, usize>,
+    /// Lower-cased rule OID or name → kind.
+    rules: HashMap<String, RuleKind>,
+    classes: Vec<ObjectClassDef>,
+    /// Lower-cased class name, alias or OID → index into `classes`.
+    class_by_name: HashMap<String, usize>,
+    open_classes: Vec<String>,
+    strict_dn: bool,
+}
+
+/// Lower-cased attribute description without options (`member;range=0-9` → `member`).
+pub fn base_name(desc: &str) -> String {
+    desc.split(';')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+impl Schema {
+    /// Compiles a schema descriptor.
+    pub fn from_descriptor(d: &SchemaDescriptor) -> Result<Schema, SchemaError> {
+        let mut by_name = HashMap::new();
+        for (i, a) in d.attributes.iter().enumerate() {
+            if a.name.is_empty() || a.name.contains(';') {
+                return Err(SchemaError(format!("bad attribute name {:?}", a.name)));
+            }
+            let mut names = vec![a.name.to_ascii_lowercase()];
+            names.extend(a.aliases.iter().map(|n| n.to_ascii_lowercase()));
+            if let Some(oid) = &a.oid {
+                names.push(oid.to_ascii_lowercase());
+            }
+            for n in names {
+                if by_name.insert(n.clone(), i).is_some() {
+                    return Err(SchemaError(format!("attribute name {n} defined twice")));
+                }
+            }
+        }
+        let mut rules = HashMap::new();
+        for r in &d.matching_rules {
+            if !crate::persona::is_oid(&r.oid) {
+                return Err(SchemaError(format!("bad matching rule OID {:?}", r.oid)));
+            }
+            rules.insert(r.oid.to_ascii_lowercase(), r.kind);
+            for n in &r.names {
+                rules.insert(n.to_ascii_lowercase(), r.kind);
+            }
+        }
+        let mut class_by_name = HashMap::new();
+        for (i, c) in d.object_classes.iter().enumerate() {
+            if c.name.is_empty() {
+                return Err(SchemaError("object class with an empty name".into()));
+            }
+            let mut names = vec![c.name.to_ascii_lowercase()];
+            names.extend(c.aliases.iter().map(|n| n.to_ascii_lowercase()));
+            if let Some(oid) = &c.oid {
+                names.push(oid.to_ascii_lowercase());
+            }
+            for n in names {
+                if class_by_name.insert(n.clone(), i).is_some() {
+                    return Err(SchemaError(format!("object class {n} defined twice")));
+                }
+            }
+        }
+        Ok(Schema {
+            default_syntax: d.default_syntax,
+            attrs: d.attributes.clone(),
+            by_name,
+            rules,
+            classes: d.object_classes.clone(),
+            class_by_name,
+            open_classes: d
+                .open_classes
+                .iter()
+                .map(|c| c.to_ascii_lowercase())
+                .collect(),
+            strict_dn: d.strict_dn_attribute_types,
+        })
+    }
+
+    /// Whether the schema defines object classes (schema checks are possible).
+    pub fn has_object_classes(&self) -> bool {
+        !self.classes.is_empty()
+    }
+
+    /// Object class by name, alias or OID.
+    pub fn object_class(&self, name: &str) -> Option<&ObjectClassDef> {
+        self.class_by_name
+            .get(&name.trim().to_ascii_lowercase())
+            .and_then(|&i| self.classes.get(i))
+    }
+
+    /// Requirements of the object classes `values` (an entry's objectClass values),
+    /// following superclasses (bounded).
+    pub fn requirements(&self, values: &[&[u8]]) -> ClassRequirements {
+        let mut req = ClassRequirements::default();
+        let mut seen: Vec<usize> = Vec::new();
+        let mut stack: Vec<(usize, bool)> = Vec::new();
+        for v in values {
+            let name = String::from_utf8_lossy(v);
+            if self
+                .open_classes
+                .contains(&name.trim().to_ascii_lowercase())
+            {
+                req.open = true;
+            }
+            match self.class_by_name.get(&name.trim().to_ascii_lowercase()) {
+                Some(&i) => stack.push((i, true)),
+                None => req.unknown.push(name.into_owned()),
+            }
+        }
+        while let Some((i, direct)) = stack.pop() {
+            if seen.contains(&i) || seen.len() > 256 {
+                continue;
+            }
+            seen.push(i);
+            let Some(c) = self.classes.get(i) else {
+                continue;
+            };
+            if direct && c.kind == ObjectClassKind::Structural {
+                req.structural += 1;
+            }
+            if self.open_classes.contains(&c.name.to_ascii_lowercase()) {
+                req.open = true;
+            }
+            for m in &c.must {
+                let k = self.canonical(m);
+                if !req.must.contains(&k) {
+                    req.must.push(k.clone());
+                }
+                if !req.may.contains(&k) {
+                    req.may.push(k);
+                }
+            }
+            for m in &c.may {
+                let k = self.canonical(m);
+                if !req.may.contains(&k) {
+                    req.may.push(k);
+                }
+            }
+            for s in &c.sup {
+                if let Some(&j) = self.class_by_name.get(&s.to_ascii_lowercase()) {
+                    stack.push((j, false));
+                }
+            }
+        }
+        req
+    }
+
+    /// Whether `desc` has an equality rule (unknown attributes do, under the default
+    /// syntax).
+    pub fn has_equality(&self, desc: &str) -> bool {
+        self.attr(desc).is_none_or(|a| a.equality)
+    }
+
+    /// Whether `desc` has an ordering rule.
+    pub fn has_ordering(&self, desc: &str) -> bool {
+        self.attr(desc).is_none_or(|a| a.ordering)
+    }
+
+    /// Whether `desc` has a substrings rule.
+    pub fn has_substrings(&self, desc: &str) -> bool {
+        self.attr(desc).is_none_or(|a| a.substrings)
+    }
+
+    /// Definition of attribute `desc` (options ignored, case-insensitive).
+    pub fn attr(&self, desc: &str) -> Option<&AttributeTypeDef> {
+        self.by_name
+            .get(&base_name(desc))
+            .and_then(|&i| self.attrs.get(i))
+    }
+
+    /// Canonical key of `desc`: the primary name lower-cased, or `desc` lower-cased without
+    /// options when the schema does not list it.
+    pub fn canonical(&self, desc: &str) -> String {
+        match self.attr(desc) {
+            Some(a) => a.name.to_ascii_lowercase(),
+            None => base_name(desc),
+        }
+    }
+
+    /// Whether the schema lists `desc`.
+    pub fn is_known(&self, desc: &str) -> bool {
+        self.attr(desc).is_some()
+    }
+
+    /// Syntax of `desc`.
+    pub fn syntax(&self, desc: &str) -> Syntax {
+        self.attr(desc)
+            .and_then(|a| a.syntax)
+            .unwrap_or(self.default_syntax)
+    }
+
+    /// Whether `desc` is operational.
+    pub fn is_operational(&self, desc: &str) -> bool {
+        self.attr(desc).is_some_and(|a| a.operational)
+    }
+
+    /// Whether `desc` is sensitive.
+    pub fn is_sensitive(&self, desc: &str) -> bool {
+        self.attr(desc).is_some_and(|a| a.sensitive)
+    }
+
+    /// Matching rule by OID or name.
+    pub fn rule(&self, oid_or_name: &str) -> Option<RuleKind> {
+        self.rules.get(&oid_or_name.to_ascii_lowercase()).copied()
+    }
+
+    /// Normalises a DN, mapping attribute types to canonical keys.
+    pub fn normalize_dn(&self, s: &[u8]) -> Result<String, dn::DnError> {
+        if self.strict_dn {
+            let parsed = dn::Dn::parse(s)?;
+            for rdn in &parsed.rdns {
+                for ava in rdn {
+                    if !self.is_known(&ava.attr) {
+                        return Err(dn::DnError(format!(
+                            "unknown attribute type {:?}",
+                            ava.attr
+                        )));
+                    }
+                }
+            }
+        }
+        dn::normalize_with(s, &|t| self.canonical(t))
+    }
+
+    /// Normalised form of `v` under the syntax of `desc`, or `None` if `v` is not a valid
+    /// value of that syntax. Used for equality, substrings, ordering and index keys.
+    pub fn normalize(&self, desc: &str, v: &[u8]) -> Option<Vec<u8>> {
+        self.normalize_syntax(self.syntax(desc), v)
+    }
+
+    /// Normalised form of `v` under `syntax`.
+    pub fn normalize_syntax(&self, syntax: Syntax, v: &[u8]) -> Option<Vec<u8>> {
+        normalize_value(syntax, v, &|t| self.canonical(t))
+    }
+}
+
+fn collapse(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for ch in s.trim().chars() {
+        if ch.is_whitespace() {
+            space = true;
+        } else {
+            if space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Normalised form of `v` under `syntax`.
+pub fn normalize_value(
+    syntax: Syntax,
+    v: &[u8],
+    canon: &dyn Fn(&str) -> String,
+) -> Option<Vec<u8>> {
+    match syntax {
+        Syntax::CaseIgnore => Some(match std::str::from_utf8(v) {
+            Ok(s) => collapse(s).to_lowercase().into_bytes(),
+            Err(_) => v.to_ascii_lowercase(),
+        }),
+        Syntax::CaseExact => Some(match std::str::from_utf8(v) {
+            Ok(s) => collapse(s).into_bytes(),
+            Err(_) => v.to_vec(),
+        }),
+        Syntax::Dn => dn::normalize_with(v, canon).ok().map(String::into_bytes),
+        Syntax::Integer => parse_int(v).map(|i| i.to_string().into_bytes()),
+        Syntax::Octet => Some(v.to_vec()),
+        Syntax::Boolean => {
+            let s = std::str::from_utf8(v).ok()?.trim().to_ascii_uppercase();
+            (s == "TRUE" || s == "FALSE").then(|| s.into_bytes())
+        }
+        Syntax::GeneralizedTime => {
+            let s = std::str::from_utf8(v).ok()?.trim().to_ascii_uppercase();
+            (!s.is_empty()).then(|| s.into_bytes())
+        }
+        Syntax::Numeric => {
+            let s: String = std::str::from_utf8(v)
+                .ok()?
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            s.chars()
+                .all(|c| c.is_ascii_digit())
+                .then(|| s.into_bytes())
+        }
+        Syntax::Telephone => {
+            let s: String = std::str::from_utf8(v)
+                .ok()?
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '-')
+                .collect::<String>()
+                .to_lowercase();
+            Some(s.into_bytes())
+        }
+    }
+}
+
+/// Parses a decimal integer (surrounding spaces allowed).
+pub fn parse_int(v: &[u8]) -> Option<i128> {
+    let s = std::str::from_utf8(v).ok()?.trim();
+    if s.is_empty() || s.len() > 40 {
+        return None;
+    }
+    s.parse::<i128>().ok()
+}
+
+/// Orders two normalised values of `syntax`; `None` when they are not comparable.
+pub fn compare_normalized(syntax: Syntax, a: &[u8], b: &[u8]) -> Option<Ordering> {
+    match syntax {
+        Syntax::Integer => Some(parse_int(a)?.cmp(&parse_int(b)?)),
+        Syntax::Boolean => None,
+        _ => Some(a.cmp(b)),
+    }
+}
+
+/// Whether `syntax` supports substring assertions.
+pub fn supports_substrings(syntax: Syntax) -> bool {
+    matches!(
+        syntax,
+        Syntax::CaseIgnore
+            | Syntax::CaseExact
+            | Syntax::Numeric
+            | Syntax::Telephone
+            | Syntax::Octet
+            | Syntax::Dn
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalisation() {
+        let c = |t: &str| t.to_owned();
+        assert_eq!(
+            normalize_value(Syntax::CaseIgnore, b"  Hello   World ", &c),
+            Some(b"hello world".to_vec())
+        );
+        assert_eq!(
+            normalize_value(Syntax::Integer, b" 0042 ", &c),
+            Some(b"42".to_vec())
+        );
+        assert_eq!(normalize_value(Syntax::Integer, b"x", &c), None);
+        assert_eq!(
+            normalize_value(Syntax::Boolean, b"true", &c),
+            Some(b"TRUE".to_vec())
+        );
+        assert_eq!(
+            normalize_value(Syntax::Telephone, b"+33 1-23", &c),
+            Some(b"+33123".to_vec())
+        );
+        assert_eq!(
+            compare_normalized(Syntax::Integer, b"9", b"10"),
+            Some(Ordering::Less)
+        );
+    }
+}

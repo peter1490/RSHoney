@@ -1,0 +1,234 @@
+# UNVERIFIED — not captured from a reference system
+# Illustrative persona "beta": every text, value and number below is invented for tests.
+# RESP2 only (no HELLO), no password, protected mode for non-loopback clients, CONFIG renamed
+# and FLUSHALL disabled, small limits and short timeouts.
+server:
+  version: "4.4.4-beta"
+  run_id: "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+  port: 7379
+  databases: 16
+  protected_mode:
+    reply: { error: "DENIED beta: protected mode, connect from loopback" }
+    close: true
+protocol:
+  max_proto: 2
+  hello: []
+  noproto: { error: "ERR beta: protocol unsupported" }
+  inline: true
+  pubsub_allowed: [SUBSCRIBE, PSUBSCRIBE, UNSUBSCRIBE, PUNSUBSCRIBE, PING, QUIT]
+  verbatim_resp3: false
+auth:
+  required: false
+  users: false
+  default_user: default
+  allowed_unauthenticated: []
+  noauth: { error: "NOAUTH beta: authenticate" }
+  wrongpass: { error: "ERR beta: invalid password" }
+  not_configured: { error: "ERR beta: client sent AUTH but no password is set" }
+  ok: { simple: "OK" }
+  hello_noauth: { error: "NOAUTH beta: authenticate" }
+errors:
+  args_format: { item: "`{arg}`, ", max_items: 2, max_len: 16 }
+  unknown_command: { error: "ERR beta unknown command `{command}`, with args beginning with: {args}" }
+  wrong_arity: { error: "ERR beta wrong number of arguments for '{command}'" }
+  unknown_subcommand: { error: "ERR beta unknown subcommand '{subcommand}'" }
+  wrong_type: { error: "WRONGTYPE beta operation against a key of the wrong kind" }
+  syntax: { error: "ERR beta syntax error" }
+  not_integer: { error: "ERR beta value is not an integer" }
+  db_out_of_range: { error: "ERR beta invalid DB index" }
+  pubsub_context: { error: "ERR beta only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT allowed in this context" }
+  nested_multi: { error: "ERR beta MULTI calls can not be nested" }
+  exec_without_multi: { error: "ERR beta EXEC without MULTI" }
+  discard_without_multi: { error: "ERR beta DISCARD without MULTI" }
+  exec_abort: { error: "EXECABORT beta transaction discarded because of previous errors" }
+  noscript: { error: "NOSCRIPT beta no matching script" }
+  oom: { error: "OOM beta command not allowed when used memory is too high" }
+  no_such_key: { error: "ERR beta no such key" }
+  config_unknown: { error: "ERR beta unsupported CONFIG parameter: {param}" }
+  config_immutable: { error: "ERR beta unsupported CONFIG parameter: {param}" }
+  config_bad_dir: { error: "ERR beta changing directory failed" }
+  invalid_expire: { error: "ERR beta invalid expire time in {command}" }
+  invalid_cursor: { error: "ERR beta invalid cursor" }
+  numkeys_negative: { error: "ERR beta number of keys can't be negative" }
+  numkeys_too_large: { error: "ERR beta number of keys can't be greater than number of args" }
+  client_name: { error: "ERR beta client names cannot contain spaces" }
+  protocol:
+    invalid_multibulk_length: { error: "ERR beta Protocol error: invalid multibulk length" }
+    invalid_bulk_length: { error: "ERR beta Protocol error: invalid bulk length" }
+    expected_dollar: { error: "ERR beta Protocol error: expected '$', got '{arg}'" }
+    unbalanced_quotes: { error: "ERR beta Protocol error: unbalanced quotes in request" }
+    inline_too_big: { error: "ERR beta Protocol error: too big inline request" }
+    bad_terminator: { error: "ERR beta Protocol error: bulk not terminated" }
+    query_buffer_exceeded: { error: "ERR beta query buffer full" }
+commands:
+  - { name: get, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: set, arity: -3, flags: [write, denyoom], first_key: 1, last_key: 1, step: 1 }
+  - { name: setnx, arity: 3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: setex, arity: 4, flags: [write, denyoom], first_key: 1, last_key: 1, step: 1 }
+  - { name: psetex, arity: 4, flags: [write, denyoom], first_key: 1, last_key: 1, step: 1 }
+  - { name: getset, arity: 3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: mget, arity: -2, flags: [readonly, fast], first_key: 1, last_key: -1, step: 1 }
+  - { name: mset, arity: -3, flags: [write, denyoom], first_key: 1, last_key: -1, step: 2 }
+  - { name: strlen, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: append, arity: 3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: incr, arity: 2, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: decr, arity: 2, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: incrby, arity: 3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: decrby, arity: 3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: del, arity: -2, flags: [write], first_key: 1, last_key: -1, step: 1 }
+  - { name: exists, arity: -2, flags: [readonly, fast], first_key: 1, last_key: -1, step: 1 }
+  - { name: type, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: keys, arity: 2, flags: [readonly], first_key: 0, last_key: 0, step: 0 }
+  - { name: scan, arity: -2, flags: [readonly], first_key: 0, last_key: 0, step: 0 }
+  - { name: randomkey, arity: 1, flags: [readonly], first_key: 0, last_key: 0, step: 0 }
+  - { name: dbsize, arity: 1, flags: [readonly, fast], first_key: 0, last_key: 0, step: 0 }
+  - { name: select, arity: 2, flags: [loading, stale, fast], first_key: 0, last_key: 0, step: 0 }
+  - { name: flushdb, arity: -1, flags: [write], first_key: 0, last_key: 0, step: 0 }
+  - { name: flushall, arity: -1, flags: [write], first_key: 0, last_key: 0, step: 0 }
+  - { name: rename, arity: 3, flags: [write], first_key: 1, last_key: 2, step: 1 }
+  - { name: renamenx, arity: 3, flags: [write, fast], first_key: 1, last_key: 2, step: 1 }
+  - { name: expire, arity: -3, flags: [write, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: pexpire, arity: -3, flags: [write, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: expireat, arity: -3, flags: [write, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: pexpireat, arity: -3, flags: [write, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: ttl, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: pttl, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: persist, arity: 2, flags: [write, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: hset, arity: -4, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: hmset, arity: -4, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: hsetnx, arity: 4, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: hget, arity: 3, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: hmget, arity: -3, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: hgetall, arity: 2, flags: [readonly], first_key: 1, last_key: 1, step: 1 }
+  - { name: hdel, arity: -3, flags: [write, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: hexists, arity: 3, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: hkeys, arity: 2, flags: [readonly], first_key: 1, last_key: 1, step: 1 }
+  - { name: hvals, arity: 2, flags: [readonly], first_key: 1, last_key: 1, step: 1 }
+  - { name: hlen, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: hincrby, arity: 4, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: lpush, arity: -3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: rpush, arity: -3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: lpop, arity: -2, flags: [write, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: rpop, arity: -2, flags: [write, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: lrange, arity: 4, flags: [readonly], first_key: 1, last_key: 1, step: 1 }
+  - { name: llen, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: lindex, arity: 3, flags: [readonly], first_key: 1, last_key: 1, step: 1 }
+  - { name: sadd, arity: -3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: srem, arity: -3, flags: [write, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: smembers, arity: 2, flags: [readonly], first_key: 1, last_key: 1, step: 1 }
+  - { name: sismember, arity: 3, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: scard, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1 }
+  - { name: ping, arity: -1, flags: [fast, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: echo, arity: 2, flags: [fast], first_key: 0, last_key: 0, step: 0 }
+  - { name: quit, arity: -1, flags: [fast, stale, loading], first_key: 0, last_key: 0, step: 0 }
+  - { name: auth, arity: -2, flags: [noscript, loading, stale, fast], first_key: 0, last_key: 0, step: 0 }
+  - { name: info, arity: -1, flags: [loading, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: command, arity: -1, flags: [loading, stale], first_key: 0, last_key: 0, step: 0, subcommands: [{ name: COUNT, arity: 2 }, { name: INFO, arity: -2 }, { name: LIST, arity: -2 }, { name: DOCS, arity: -2 }, { name: GETKEYS, arity: -3 }] }
+  - { name: config, arity: -2, flags: [admin, noscript, loading, stale], first_key: 0, last_key: 0, step: 0, subcommands: [{ name: GET, arity: -3 }, { name: SET, arity: -4 }, { name: RESETSTAT, arity: 2 }, { name: REWRITE, arity: 2 }] }
+  - { name: client, arity: -2, flags: [admin, noscript, loading, stale], first_key: 0, last_key: 0, step: 0, subcommands: [{ name: ID, arity: 2 }, { name: GETNAME, arity: 2 }, { name: SETNAME, arity: 3 }, { name: SETINFO, arity: 4 }, { name: INFO, arity: 2 }, { name: LIST, arity: -2 }, { name: KILL, arity: -3 }, { name: NO-EVICT, arity: 3 }, { name: REPLY, arity: 3 }] }
+  - { name: time, arity: 1, flags: [loading, stale, fast], first_key: 0, last_key: 0, step: 0 }
+  - { name: lastsave, arity: 1, flags: [loading, stale, fast], first_key: 0, last_key: 0, step: 0 }
+  - { name: role, arity: 1, flags: [noscript, loading, stale, fast], first_key: 0, last_key: 0, step: 0 }
+  - { name: save, arity: 1, flags: [admin, noscript], first_key: 0, last_key: 0, step: 0 }
+  - { name: bgsave, arity: -1, flags: [admin, noscript], first_key: 0, last_key: 0, step: 0 }
+  - { name: bgrewriteaof, arity: 1, flags: [admin, noscript], first_key: 0, last_key: 0, step: 0 }
+  - { name: replicaof, arity: 3, flags: [admin, noscript, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: slaveof, arity: 3, flags: [admin, noscript, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: module, arity: -2, flags: [admin, noscript], first_key: 0, last_key: 0, step: 0, subcommands: [{ name: LOAD, arity: -3 }, { name: LOADEX, arity: -3 }, { name: LIST, arity: 2 }, { name: UNLOAD, arity: 3 }] }
+  - { name: eval, arity: -3, flags: [noscript, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: evalsha, arity: -3, flags: [noscript, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: script, arity: -2, flags: [noscript], first_key: 0, last_key: 0, step: 0, subcommands: [{ name: LOAD, arity: 3 }, { name: EXISTS, arity: -3 }, { name: FLUSH, arity: -2 }, { name: KILL, arity: 2 }] }
+  - { name: debug, arity: -2, flags: [admin, noscript, loading, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: monitor, arity: 1, flags: [admin, noscript, loading, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: subscribe, arity: -2, flags: [pubsub, noscript, loading, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: psubscribe, arity: -2, flags: [pubsub, noscript, loading, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: unsubscribe, arity: -1, flags: [pubsub, noscript, loading, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: punsubscribe, arity: -1, flags: [pubsub, noscript, loading, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: publish, arity: 3, flags: [pubsub, loading, stale, fast], first_key: 0, last_key: 0, step: 0 }
+  - { name: multi, arity: 1, flags: [noscript, loading, stale, fast], first_key: 0, last_key: 0, step: 0 }
+  - { name: exec, arity: 1, flags: [noscript, loading, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: discard, arity: 1, flags: [noscript, loading, stale, fast], first_key: 0, last_key: 0, step: 0 }
+  - { name: watch, arity: -2, flags: [noscript, loading, stale, fast], first_key: 1, last_key: -1, step: 1 }
+  - { name: unwatch, arity: 1, flags: [noscript, loading, stale, fast], first_key: 0, last_key: 0, step: 0 }
+  - { name: shutdown, arity: -1, flags: [admin, noscript, loading, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: migrate, arity: -6, flags: [write], first_key: 3, last_key: 3, step: 1 }
+  - { name: sync, arity: 1, flags: [admin, noscript], first_key: 0, last_key: 0, step: 0 }
+  - { name: psync, arity: -3, flags: [admin, noscript], first_key: 0, last_key: 0, step: 0 }
+  - { name: swapdb, arity: 3, flags: [write, fast], first_key: 0, last_key: 0, step: 0 }
+  - { name: acl, arity: -2, flags: [noscript], first_key: 0, last_key: 0, step: 0 }
+  - { name: object, arity: -2, flags: [readonly], first_key: 2, last_key: 2, step: 1 }
+  - { name: slowlog, arity: -2, flags: [admin, loading, stale], first_key: 0, last_key: 0, step: 0 }
+  - { name: wait, arity: 3, flags: [noscript], first_key: 0, last_key: 0, step: 0 }
+command_info: { acl_categories: false, extended: false }
+renamed:
+  - { from: config, to: "cfg-7f3a" }
+  - { from: flushall, to: "" }
+config:
+  - { name: dir, value: /data, settable: true }
+  - { name: dbfilename, value: beta-dump.rdb, settable: true }
+  - { name: maxmemory, value: "268435456", settable: true }
+  - { name: requirepass, value: "", settable: true }
+  - { name: slave-read-only, value: "yes", settable: true }
+info:
+  header: "# {arg}"
+  default_sections: [Server, Clients, Keyspace]
+  sections:
+    - name: Server
+      lines: ["beta_version:{version}", "tcp_port:{port}", "uptime_in_seconds:{uptime_in_seconds}"]
+    - name: Clients
+      lines: ["connected_clients:{connected_clients}"]
+    - name: Keyspace
+      keyspace: true
+  keyspace_line: "db{db}:keys={keys},expires={expires}"
+dynamics:
+  uptime_offset_secs: 3600
+  base_clients: 0
+  base_memory: 500000
+  memory_per_key: 100
+  base_commands: 0
+  base_connections: 7
+replies:
+  pong: { simple: "PONG" }
+  pubsub_ping: { array: [{ bulk: "pong" }, { bulk: "{arg}" }] }
+  ok: { simple: "OK" }
+  queued: { simple: "QUEUED" }
+  reset: { simple: "RESET" }
+  save: { simple: "OK" }
+  bgsave: { simple: "Background saving started (beta)" }
+  bgrewriteaof: { simple: "Background rewriting started (beta)" }
+  replicaof: { simple: "OK" }
+  replicaof_no_one: { simple: "OK" }
+  module_load: { simple: "OK" }
+  module_list: { array: [] }
+  debug: []
+  debug_default: { simple: "OK" }
+  shutdown: { error: "ERR beta errors trying to SHUTDOWN" }
+  monitor: { simple: "OK" }
+  role: { array: [{ bulk: "master" }, { int: 0 }, { array: [] }] }
+  client_info: "id={client_id} addr={client_ip}:{client_port} name={client_name} db={db}"
+  lastsave: "{unix_time}"
+recorded: []
+miss: { error: "ERR beta unknown command '{command}'" }
+persistence:
+  rdb_version: "0009"
+  aux:
+    - ["beta-ver", "{version}"]
+  checksum: false
+limits:
+  max_bulk_len: 4096
+  max_multibulk_len: 64
+  max_inline_len: 1024
+  max_query_buffer: 16384
+  max_output_buffer: 65536
+  max_input_bytes: 1048576
+  max_commands: 200
+  max_recorded_arg: 64
+  max_recorded_args: 8
+  max_multi_queue: 4
+  max_subscriptions: 4
+  max_persist_bytes: 64
+  max_scripts: 2
+timeouts: { idle_secs: 30, session_secs: 600, write_secs: 5 }
+pacing:
+  command: { min_ms: 2, max_ms: 2 }
+  miss: { min_ms: 20, max_ms: 20 }

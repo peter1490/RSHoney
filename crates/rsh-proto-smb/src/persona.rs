@@ -1,0 +1,1655 @@
+//! The SMB persona: every wire-visible choice the engine makes, as data.
+//!
+//! Nothing in here has a product default (rule R1). A persona is loaded from a profile compiled
+//! from captures, or — in tests only — from an `illustrative-*` fixture.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use uuid::Uuid;
+
+/// Opaque bytes carried in the persona as a hexadecimal string (whitespace ignored).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HexBytes(pub Vec<u8>);
+
+impl Serialize for HexBytes {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for HexBytes {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        hex::decode(compact)
+            .map(HexBytes)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Everything the SMB engine needs to know to impersonate one server.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmbPersona {
+    pub identity: IdentityPersona,
+    pub transport: TransportPersona,
+    pub smb1: Smb1Persona,
+    pub negotiate: NegotiatePersona,
+    pub session: SessionPersona,
+    pub tree: TreePersona,
+    pub shares: Vec<SharePersona>,
+    pub files: FilePersona,
+    pub pipes: Vec<PipePersona>,
+    pub rpc: RpcPersona,
+    pub ioctl: IoctlPersona,
+    pub credits: CreditPersona,
+    pub status: StatusTable,
+    pub limits: SmbLimits,
+    /// Request header flags copied into every response (for example the priority bits 0x70).
+    /// Zero copies nothing.
+    #[serde(default)]
+    pub echo_request_flags: u32,
+    /// The per-user home share (Samba `[homes]`), listed and served under the session's user
+    /// name. `None` serves no home share.
+    #[serde(default)]
+    pub homes: Option<HomesPersona>,
+}
+
+/// Host identity, shared with the persona fact sheet of the other protocols (layer L9).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityPersona {
+    /// NetBIOS computer name, upper case (for example `FS-STORE-012`).
+    pub netbios_name: String,
+    /// NetBIOS domain or workgroup name.
+    pub domain: String,
+    /// Fully qualified DNS name, when the host has one.
+    #[serde(default)]
+    pub dns_name: Option<String>,
+    /// SMB2 `ServerGuid`.
+    pub server_guid: Uuid,
+    /// Boot time of the host, Unix seconds. `ServerStartTime` and every uptime derive from it.
+    pub boot_time_unix_secs: u64,
+    /// Offset applied to the environment's clock for `SystemTime` fields, seconds.
+    #[serde(default)]
+    pub clock_offset_secs: i64,
+    /// SMB1 `NativeOS` string (session setup response).
+    pub native_os: String,
+    /// SMB1 `NativeLanMan` string.
+    pub native_lan_manager: String,
+    /// SMB1 `PrimaryDomain` string, when the server sends one.
+    #[serde(default)]
+    pub primary_domain: Option<String>,
+    /// `srvsvc` / `wkssvc` platform id (500 for NT).
+    pub platform_id: u32,
+    /// Operating-system major version as reported by `srvsvc` / `wkssvc`.
+    pub version_major: u32,
+    /// Operating-system minor version as reported by `srvsvc` / `wkssvc`.
+    pub version_minor: u32,
+    /// `SV_TYPE_*` bit mask reported by `NetrServerGetInfo`.
+    pub server_type: u32,
+    /// Server comment reported by `NetrServerGetInfo`.
+    pub server_comment: String,
+}
+
+/// Transport-level behaviour.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportPersona {
+    /// Answer to a NetBIOS `SESSION REQUEST` (type 0x81) received as the first message.
+    pub netbios_session_request: NetbiosSessionPolicy,
+    /// Read the 24-bit length of every frame, whatever its type, before acting on the type:
+    /// an unknown type is then judged only once its declared length has arrived.
+    #[serde(default)]
+    pub read_length_before_type: bool,
+    /// For a session message (type 0x00), read its first four bytes and judge the protocol
+    /// identifier before waiting for the rest of a long body: an unknown identifier closes the
+    /// connection even when most of the declared length is still to come.
+    #[serde(default)]
+    pub check_protocol_first: bool,
+    /// Before closing the connection, read and discard what the client has already sent
+    /// (up to 64 KiB, without waiting), so the close is a FIN rather than a reset.
+    #[serde(default)]
+    pub drain_before_close: bool,
+    /// What to do with a frame longer than `limits.max_frame_bytes`.
+    #[serde(default)]
+    pub oversized_frame: OversizedFrame,
+    /// What to do with a NetBIOS keep-alive (type 0x85) received as the very first frame.
+    #[serde(default)]
+    pub keepalive_first: KeepaliveFirst,
+}
+
+/// Reaction to a frame longer than the frame limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OversizedFrame {
+    /// Close at once.
+    #[default]
+    Close,
+    /// Read and discard the declared number of bytes without keeping them (the peer sees a
+    /// server that waits for the rest of the frame), then close.
+    Drain,
+}
+
+/// Reaction to a keep-alive received as the first frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepaliveFirst {
+    /// Ignore it, as any later keep-alive.
+    #[default]
+    Ignore,
+    /// Close the connection without answering.
+    Close,
+}
+
+/// Answer to a NetBIOS session request.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NetbiosSessionPolicy {
+    /// Positive response (0x82) if the called name matches one of `called_names`
+    /// (case-insensitive, trailing spaces and suffix byte ignored); empty list accepts any name.
+    /// Otherwise a negative response (0x83) with `reject_error_code`.
+    Accept {
+        called_names: Vec<String>,
+        reject_error_code: u8,
+    },
+    /// Always answer with a negative response carrying `error_code`.
+    Reject { error_code: u8 },
+    /// Close the connection without answering.
+    Close,
+}
+
+/// What happens when a client opens with an SMB1 `NEGOTIATE`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Smb1Persona {
+    /// When the client offers `SMB 2.???`, answer with an SMB2 `NEGOTIATE` response carrying
+    /// dialect 0x02FF (the multi-protocol upgrade). Uses the dialect entry 0x02FF.
+    pub upgrade_wildcard: bool,
+    /// When the client offers `SMB 2.002` but not the wildcard, answer with an SMB2 `NEGOTIATE`
+    /// response selecting 2.0.2 (requires a 0x0202 dialect entry).
+    pub upgrade_2002: bool,
+    /// Behaviour when no upgrade applies.
+    pub fallback: Smb1Fallback,
+}
+
+/// SMB1 behaviour when no SMB2 upgrade applies.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Smb1Fallback {
+    /// Close the connection (SMB1 removed).
+    Close,
+    /// Answer with an SMB1 error response carrying `status`, then close.
+    Error { status: u32 },
+    /// Answer the `NEGOTIATE` with `DialectIndex` 0xFFFF ("no dialect acceptable", status 0,
+    /// `WordCount` 1, `ByteCount` 0), echoing `TID`, `PID`, `UID` and `MID`, then close. Any
+    /// other first SMB1 command closes the connection silently.
+    NoDialect {
+        /// `Flags` of the response.
+        flags: u8,
+        /// `Flags2` bits always set in the response.
+        flags2: u16,
+        /// `Flags2` bits copied from the request.
+        #[serde(default)]
+        flags2_echo_mask: u16,
+    },
+    /// Answer as an SMB1 server for `NT LM 0.12`: negotiate and session setup, to expose the
+    /// native OS strings, then echo and tree connect when the persona enables them; any other
+    /// SMB1 command is refused with its `command_statuses` entry or `unsupported_status`.
+    Legacy(Box<Smb1Legacy>),
+}
+
+/// SMB1 `NT LM 0.12` negotiate answer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Smb1Legacy {
+    /// Dialect string selected (normally `NT LM 0.12`).
+    pub dialect: String,
+    pub flags: u8,
+    pub flags2: u16,
+    pub security_mode: u8,
+    pub max_mpx_count: u16,
+    pub max_number_vcs: u16,
+    pub max_buffer_size: u32,
+    pub max_raw_size: u32,
+    pub session_key: u32,
+    pub capabilities: u32,
+    /// Time-zone offset in minutes, as sent in `ServerTimeZone`.
+    pub server_time_zone: i16,
+    /// SMB1 `UID` assigned on session setup.
+    pub uid: u16,
+    /// `Action` field of a successful session setup for a guest session.
+    pub guest_action: u16,
+    /// Status for every SMB1 command this engine does not serve (and for `ECHO` and
+    /// `TREE_CONNECT_ANDX` when the fields below leave them off).
+    pub unsupported_status: u32,
+    /// Most responses an `ECHO` gets (one per `EchoCount`, numbered from 1). 0: `ECHO` is
+    /// answered with `unsupported_status`.
+    #[serde(default)]
+    pub echo_max_count: u16,
+    /// `TREE_CONNECT_ANDX` and `TREE_DISCONNECT` against the persona's shares; absent: they are
+    /// answered with `unsupported_status`.
+    #[serde(default)]
+    pub tree: Option<Smb1TreePersona>,
+    /// Status of other commands, per command code, instead of `unsupported_status`.
+    #[serde(default)]
+    pub command_statuses: Vec<Smb1CommandStatus>,
+    /// File and named-pipe commands on the trees of `tree` (`NT_CREATE_ANDX`, `READ_ANDX`,
+    /// `WRITE_ANDX`, `CLOSE`, `TRANSACTION` named-pipe calls, `TRANSACTION2` queries and
+    /// searches, `FIND_CLOSE2`), served from the SMB2 shares, filesystems, pipes and RPC
+    /// services. Absent: those commands are answered like any other unserved command
+    /// (the earlier behaviour).
+    #[serde(default)]
+    pub files: Option<Smb1FilesPersona>,
+}
+
+/// SMB1 file and named-pipe commands (MS-CIFS 2.2.4 and 2.2.6). Access, dispositions,
+/// statuses of the open itself, directory contents and volume data come from the SMB2
+/// sections (`files`, `shares`, `status`); this section holds what only SMB1 has.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Smb1FilesPersona {
+    /// `FID`s handed out, in order (low 16 bits; 0 and `0xFFFF` are skipped).
+    pub fid: IdScheme,
+    /// Search handles (`SID`) of `TRANS2_FIND_FIRST2`, in order (low 16 bits).
+    pub sid: IdScheme,
+    /// Status for a `FID` or `SID` that names nothing open on the tree.
+    pub bad_fid_status: u32,
+    /// Status for an information level that is not served.
+    pub invalid_level_status: u32,
+    /// Status of `TRANSACTION` and `TRANSACTION2` subcommands that are not served, and of a
+    /// transaction whose parameters or data continue in secondary requests.
+    pub unsupported_transaction_status: u32,
+    /// `ResourceType` of a named-pipe open in the `NT_CREATE_ANDX` response.
+    pub pipe_resource_type: u16,
+    /// `NMPipeStatus` of a named-pipe open in the `NT_CREATE_ANDX` response.
+    pub pipe_status: u16,
+    /// Most entries in one `FIND_FIRST2` / `FIND_NEXT2` response (the client's
+    /// `SearchCount` and `MaxDataCount` may lower it).
+    pub max_search_entries: u16,
+    /// Searches kept open on the connection; a further `FIND_FIRST2` gets
+    /// `status.insufficient_resources`.
+    pub max_searches: u16,
+    /// Alignment of the entries of a find response (1, 2, 4 or 8).
+    pub find_entry_alignment: u8,
+    /// Alignment of `READ_ANDX` data relative to the SMB header (1, 2, 4 or 8).
+    pub read_data_alignment: u8,
+    /// Alignment of transaction parameter and data blocks relative to the SMB header
+    /// (1, 2, 4 or 8).
+    pub transaction_alignment: u8,
+    /// `READ_ANDX` of a pipe with nothing to read: absent, a success with no data; a
+    /// status, that error.
+    #[serde(default)]
+    pub empty_pipe_read_status: Option<u32>,
+    /// `idFileSystem` of `SMB_INFO_ALLOCATION` (the other fields come from the share's
+    /// `volume`).
+    #[serde(default)]
+    pub allocation_file_system_id: u32,
+}
+
+/// Status of one SMB1 command code.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Smb1CommandStatus {
+    pub command: u8,
+    pub status: u32,
+}
+
+/// SMB1 `TREE_CONNECT_ANDX` answers (share access rules are those of SMB2: `shares[].access`,
+/// `valid_users`, `tree.strict_name_checking`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Smb1TreePersona {
+    /// `TID` of the trees connected, in order.
+    pub tid: IdScheme,
+    /// `OptionalSupport` of the response.
+    pub optional_support: u16,
+    /// Answer with the extended (7-word) response when the client sets
+    /// `TREE_CONNECT_ANDX_EXTENDED_RESPONSE`.
+    pub extended_response: bool,
+    /// `Service` per share kind.
+    pub disk_service: String,
+    pub ipc_service: String,
+    pub print_service: String,
+    /// `NativeFileSystem` of disk shares (pipes and printers send an empty string).
+    pub native_file_system: String,
+    /// Align a Unicode `NativeFileSystem` on an even offset.
+    pub align_native_file_system: bool,
+    /// Status for a request whose `UID` names no session.
+    pub bad_uid_status: u32,
+    /// Status for a request whose `TID` names no tree.
+    pub bad_tid_status: u32,
+}
+
+/// SMB2 `NEGOTIATE` answer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NegotiatePersona {
+    /// Dialects the server supports, with per-dialect fields.
+    pub dialects: Vec<DialectPersona>,
+    pub selection: DialectSelection,
+    /// `SecurityMode` (bit 0x1 signing enabled, 0x2 signing required).
+    pub security_mode: u16,
+    /// `Buffer` of the negotiate response (normally a SPNEGO `negTokenInit2`).
+    pub security_blob: HexBytes,
+    /// Source of `ServerStartTime`.
+    pub server_start_time: StartTimeSource,
+    /// Negotiate contexts for 3.1.1, in response order.
+    #[serde(default)]
+    pub contexts: Vec<ContextRule>,
+    /// Keep the connection open after answering a negotiate that has no common dialect
+    /// (default: close it).
+    #[serde(default)]
+    pub keep_open_on_no_common_dialect: bool,
+    /// Changes applied when the connection arrived on a NetBIOS session-service port.
+    #[serde(default)]
+    pub netbios_transport: Option<NetbiosTransportOverride>,
+}
+
+/// Negotiate fields that differ on the NetBIOS session service (TCP 139).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetbiosTransportOverride {
+    /// Local ports (as in `ConnInfo::local`) that count as NetBIOS session service.
+    pub ports: Vec<u16>,
+    /// Upper bound of `MaxTransactSize`, `MaxReadSize` and `MaxWriteSize`.
+    pub max_size: u32,
+    /// Capability bits removed.
+    #[serde(default)]
+    pub clear_capabilities: u32,
+}
+
+/// One supported dialect and the fields of a negotiate response that selects it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DialectPersona {
+    /// Dialect revision: 0x0202, 0x0210, 0x0300, 0x0302, 0x0311, or 0x02FF for the SMB1 upgrade.
+    pub dialect: u16,
+    pub capabilities: u32,
+    pub max_transact_size: u32,
+    pub max_read_size: u32,
+    pub max_write_size: u32,
+    /// Capability bits copied from the client's `Capabilities` when it sets them.
+    #[serde(default)]
+    pub echo_client_capabilities: u32,
+    /// Capability bits removed when the client sent an `SMB2_ENCRYPTION_CAPABILITIES` context.
+    #[serde(default)]
+    pub clear_capabilities_with_encryption_context: u32,
+}
+
+/// How the server picks a dialect among those offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialectSelection {
+    /// The numerically highest dialect both sides support.
+    HighestCommon,
+    /// The first dialect of the persona list that the client offered.
+    PersonaOrder,
+    /// The first dialect of the client list that the persona supports.
+    ClientOrder,
+}
+
+/// Source of `ServerStartTime` in the negotiate response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartTimeSource {
+    /// Always zero.
+    Zero,
+    /// The persona's boot time.
+    Boot,
+}
+
+/// One 3.1.1 negotiate context of the response.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ContextRule {
+    /// `SMB2_PREAUTH_INTEGRITY_CAPABILITIES`; always sent. The first algorithm of `hash_algorithms`
+    /// that the client offered is selected; the salt is `salt_length` random bytes.
+    PreauthIntegrity {
+        hash_algorithms: Vec<u16>,
+        salt_length: u16,
+    },
+    /// `SMB2_ENCRYPTION_CAPABILITIES`, sent when the client offered it.
+    Encryption {
+        /// Ciphers in server preference order.
+        ciphers: Vec<u16>,
+        /// Use the client's order instead of the persona's.
+        #[serde(default)]
+        client_order: bool,
+        /// What to answer when nothing is common.
+        on_no_common: NoCommon,
+    },
+    /// `SMB2_COMPRESSION_CAPABILITIES`, sent when the client offered it.
+    Compression {
+        algorithms: Vec<u16>,
+        flags: u32,
+        #[serde(default)]
+        client_order: bool,
+        on_no_common: NoCommon,
+    },
+    /// `SMB2_SIGNING_CAPABILITIES`, sent when the client offered it.
+    Signing {
+        algorithms: Vec<u16>,
+        #[serde(default)]
+        client_order: bool,
+        on_no_common: NoCommon,
+    },
+    /// Any other context, sent verbatim.
+    Raw {
+        context_type: u16,
+        data: HexBytes,
+        /// Send only if the client sent a context of the same type.
+        only_if_offered: bool,
+    },
+}
+
+/// Answer of a negotiate context when no value is common.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoCommon {
+    /// Leave the context out of the response.
+    Omit,
+    /// Send the context with a single zero value.
+    Zero,
+}
+
+/// `SESSION_SETUP` behaviour.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionPersona {
+    /// Accept anonymous (null) sessions.
+    pub allow_anonymous: bool,
+    /// Accept a rejected, non-anonymous credential as a guest session ("map to guest").
+    pub guest_fallback: bool,
+    /// Final security token sent when the engine itself accepts an anonymous or guest session
+    /// (normally a SPNEGO `negTokenResp` with `accept-completed`). Empty sends no token.
+    pub accept_token: HexBytes,
+    /// `SessionId` allocation.
+    pub session_id: IdScheme,
+    /// Sign the final successful `SESSION_SETUP` response of an authenticated session when the
+    /// dialect is at least this value (0x0300 follows MS-SMB2 3.x); otherwise only when signing
+    /// is required.
+    pub sign_final_response_min_dialect: u16,
+    /// With `guest_fallback`, map only credentials naming an account that does not exist to a
+    /// guest session (Samba `map to guest = Bad User`); a wrong password for an existing account
+    /// is a logon failure. Existence is asked of [`crate::SmbHandler::account_exists`].
+    #[serde(default)]
+    pub guest_unknown_accounts_only: bool,
+    /// `SessionFlags` of an accepted anonymous session (default `SMB2_SESSION_FLAG_IS_NULL`).
+    #[serde(default)]
+    pub anonymous_session_flags: Option<u16>,
+    /// Status of a `SESSION_SETUP` whose security buffer is empty, answered before any session
+    /// is created (`SessionId` echoed from the request). `None` passes the empty token to the
+    /// token exchange.
+    #[serde(default)]
+    pub empty_token_status: Option<u32>,
+    /// Answer a failed first leg (no session yet) with `SessionId` 0 instead of the allocated id.
+    #[serde(default)]
+    pub first_leg_failure_session_id_zero: bool,
+    /// Look the `SessionId` up before refusing a binding request, so an unknown session is
+    /// answered with `status.user_session_deleted`.
+    #[serde(default)]
+    pub binding_checks_session_first: bool,
+    /// Close the connection when a `SESSION_SETUP` arrives as a related member of a compound.
+    #[serde(default)]
+    pub close_on_related_session_setup: bool,
+    /// Status of a `LOGOFF` on a session whose authentication is still in progress (default
+    /// `status.access_denied`, as for any other request on such a session).
+    #[serde(default)]
+    pub in_progress_logoff_status: Option<u32>,
+    /// Status of a signed request on a session that has no signing key (guest and anonymous
+    /// sessions). `None` ignores the signature.
+    #[serde(default)]
+    pub signed_request_without_key_status: Option<u32>,
+    /// How the `Nonce` of an encrypted response is chosen (SMB 3.x encryption).
+    #[serde(default)]
+    pub encryption_nonce: EncryptionNonce,
+    /// Require encryption of authenticated sessions (MS-SMB2 global `EncryptData`): when the
+    /// connection negotiated a cipher, the final `SESSION_SETUP` response carries
+    /// `SMB2_SESSION_FLAG_ENCRYPT_DATA` and every later response of the session is encrypted.
+    /// Per-share encryption is the share's `SMB2_SHAREFLAG_ENCRYPT_DATA` (0x8000) flag.
+    #[serde(default)]
+    pub encrypt_data: bool,
+    /// `RejectUnencryptedAccess`: with `encrypt_data`, a `SESSION_SETUP` on a connection without
+    /// a cipher fails with `status.access_denied`; a `TREE_CONNECT` to an encrypted share from a
+    /// session that cannot encrypt fails the same way; and an unencrypted request on a session or
+    /// tree that requires encryption is refused with `status.access_denied`. Without it such
+    /// sessions and trees are served in clear (the share flag is then cleared in the answer).
+    #[serde(default)]
+    pub reject_unencrypted: bool,
+}
+
+/// How the server fills the `Nonce` of the transform header of an encrypted response.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncryptionNonce {
+    /// Random bytes for every message.
+    #[default]
+    Random,
+    /// An 8-byte little-endian counter starting at 1, then random bytes fixed for the session
+    /// filling the rest of the cipher's nonce (3 bytes for CCM, 4 for GCM).
+    Counter,
+}
+
+/// `TREE_CONNECT` behaviour.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreePersona {
+    /// `TreeId` allocation.
+    pub tree_id: IdScheme,
+    /// When set, a tree connect whose server part is neither one of `server_names`, the
+    /// persona's names, nor an IP address fails with `status.bad_network_name`.
+    pub strict_name_checking: bool,
+    /// Extra names the server answers to.
+    #[serde(default)]
+    pub server_names: Vec<String>,
+}
+
+/// Kind of share, as sent in `TREE_CONNECT` responses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareKind {
+    Disk,
+    Pipe,
+    Print,
+}
+
+impl ShareKind {
+    /// `ShareType` byte of the tree connect response.
+    pub fn wire(self) -> u8 {
+        match self {
+            ShareKind::Disk => 0x01,
+            ShareKind::Pipe => 0x02,
+            ShareKind::Print => 0x03,
+        }
+    }
+}
+
+/// One share.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharePersona {
+    pub name: String,
+    pub kind: ShareKind,
+    /// `STYPE_*` value reported by `srvsvc` (with 0x80000000 for special shares).
+    pub srvsvc_type: u32,
+    pub remark: String,
+    /// Included in `NetrShareEnum` answers.
+    pub listed: bool,
+    /// `ShareFlags` of the tree connect response. `SMB2_SHAREFLAG_ENCRYPT_DATA` (0x8000) makes
+    /// the share require encryption (see `session.reject_unencrypted`).
+    pub flags: u32,
+    /// `Capabilities` of the tree connect response.
+    pub capabilities: u32,
+    /// `MaximalAccess` per kind of session; `None` refuses the tree connect.
+    pub access: ShareAccess,
+    /// Accept writes into the filesystem when it supports them; otherwise refuse with
+    /// `status.write_refused`.
+    #[serde(default)]
+    pub writable: bool,
+    /// Volume information for disk shares.
+    #[serde(default)]
+    pub volume: Option<VolumePersona>,
+    /// Self-relative security descriptor returned for objects of this share when the
+    /// filesystem has none.
+    #[serde(default)]
+    pub security_descriptor: HexBytes,
+    /// `shi1005_flags` reported by `NetrShareGetInfo` level 1005.
+    #[serde(default)]
+    pub shi1005_flags: u32,
+    /// Self-relative share security descriptor reported by `NetrShareGetInfo` level 502
+    /// (empty: a NULL descriptor).
+    #[serde(default)]
+    pub share_security_descriptor: HexBytes,
+    /// Local path reported by `srvsvc` levels 2 and 502.
+    #[serde(default)]
+    pub path: String,
+    /// When set, only authenticated sessions of these users (case-insensitive) may connect;
+    /// other authenticated sessions are refused with `status.access_denied`. Anonymous and guest
+    /// sessions follow `access`.
+    #[serde(default)]
+    pub valid_users: Option<Vec<String>>,
+}
+
+/// A home share served under the session's user name (Samba `[homes]`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomesPersona {
+    /// Name used for anonymous and guest sessions (the guest account, such as `nobody`).
+    pub guest_name: String,
+    /// Path reported for anonymous and guest sessions.
+    pub guest_path: String,
+    /// Path reported for an authenticated user; `{user}` is replaced by the user name.
+    pub path_template: String,
+    pub remark: String,
+    /// `STYPE_*` value reported by `srvsvc`.
+    pub srvsvc_type: u32,
+    /// Position of the share in `NetrShareEnum` answers (0 = first; past the end = last).
+    pub list_position: usize,
+    pub flags: u32,
+    pub capabilities: u32,
+    /// `MaximalAccess` per session kind; `None` refuses the tree connect.
+    pub access: ShareAccess,
+    /// Volume information (required by disk shares).
+    pub volume: VolumePersona,
+    #[serde(default)]
+    pub security_descriptor: HexBytes,
+    #[serde(default)]
+    pub writable: bool,
+    /// Share security descriptor for `NetrShareGetInfo` level 502.
+    #[serde(default)]
+    pub share_security_descriptor: HexBytes,
+}
+
+/// Maximal access granted per session kind; `None` denies the tree connect.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShareAccess {
+    pub anonymous: Option<u32>,
+    pub guest: Option<u32>,
+    pub authenticated: Option<u32>,
+}
+
+/// File-system information of a disk share.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumePersona {
+    pub label: String,
+    pub serial_number: u32,
+    pub creation_time_unix_secs: u64,
+    pub supports_objects: bool,
+    /// File-system name, such as `NTFS`.
+    pub fs_name: String,
+    pub fs_attributes: u32,
+    pub max_component_name_length: u32,
+    pub total_allocation_units: u64,
+    pub available_allocation_units: u64,
+    pub sectors_per_allocation_unit: u32,
+    pub bytes_per_sector: u32,
+    pub device_type: u32,
+    pub device_characteristics: u32,
+    /// The seven `u32` fields of `FileFsSectorSizeInformation`.
+    pub sector_size_information: [u32; 7],
+    /// `FileFsObjectIdInformation` (64 bytes); empty refuses the class.
+    #[serde(default)]
+    pub object_id: HexBytes,
+    /// `VolumeId` half of the `QFid` create context answer.
+    pub volume_id: u64,
+}
+
+/// Handles, listings and file information.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilePersona {
+    /// Persistent half of `FileId`.
+    pub persistent_id: IdScheme,
+    /// Volatile half of `FileId`.
+    pub volatile_id: IdScheme,
+    /// Include `.` and `..` in directory listings.
+    pub dot_entries: bool,
+    /// Include them at the root of a share too.
+    pub dot_entries_at_root: bool,
+    /// `OplockLevel` granted on every open.
+    pub oplock_level: u8,
+    /// Answer the `MxAc` create context.
+    pub answer_maximal_access_context: bool,
+    /// Answer the `QFid` create context.
+    pub answer_query_on_disk_id_context: bool,
+    /// Name of the default data stream in `FileStreamInformation`.
+    pub default_stream_name: String,
+    /// `FileAlignmentInformation`.
+    pub alignment_requirement: u32,
+    /// `FileModeInformation` for a handle opened without options.
+    pub mode: u32,
+    /// Fields of an open on a named pipe.
+    pub pipe_open: PipeOpenInfo,
+    /// Granted access of a `MAXIMUM_ALLOWED` open on a pipe.
+    pub pipe_maximal_access: u32,
+    /// Oplock and lease grants decided per open (MS-SMB2 3.3.5.9). `None` answers every open
+    /// with `oplock_level` and ignores lease requests.
+    #[serde(default)]
+    pub oplocks: Option<OplockPersona>,
+    /// Answers to durable-handle create contexts (`DHnQ`, `DH2Q`, `DHnC`, `DH2C`). `None`
+    /// ignores them.
+    #[serde(default)]
+    pub durable: Option<DurablePersona>,
+}
+
+/// Oplock and lease policy.
+///
+/// The level granted is the lower of what the client asked and what the persona allows, and
+/// drops to what can coexist with the other opens of the same file on the connection: a
+/// second open gets at most Level II (or a lease without write caching), and an open holding
+/// an exclusive or batch oplock, or a lease with write caching, is broken (when `send_breaks`).
+/// A write breaks the Level II oplocks and read leases of the file's other opens to none.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OplockPersona {
+    /// Highest oplock level granted on a file: 0 none, 1 Level II, 8 exclusive, 9 batch.
+    /// Directories never get an oplock.
+    pub max_level: u8,
+    /// Lease states that may be granted on a file (bits read 0x1, handle 0x2, write 0x4); 0
+    /// grants no lease. Leases need dialect 2.1 or later and `SMB2_GLOBAL_CAP_LEASING` in the
+    /// negotiated capabilities.
+    #[serde(default)]
+    pub file_lease_states: u32,
+    /// Lease states that may be granted on a directory (read and handle only); 0 grants none.
+    /// Needs a version 2 lease request and `SMB2_GLOBAL_CAP_DIRECTORY_LEASING`.
+    #[serde(default)]
+    pub directory_lease_states: u32,
+    /// Send oplock and lease break notifications to the opens that must give up caching.
+    /// Otherwise the existing grants stay and the new open gets no caching that conflicts.
+    pub send_breaks: bool,
+}
+
+/// Durable handle policy (MS-SMB2 3.3.5.9.6 to 3.3.5.9.12). A durable request is granted only
+/// to an open that got a batch oplock or a lease with handle caching.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DurablePersona {
+    /// Answer `SMB2_CREATE_DURABLE_HANDLE_REQUEST` (`DHnQ`).
+    pub v1: bool,
+    /// Answer `SMB2_CREATE_DURABLE_HANDLE_REQUEST_V2` (`DH2Q`, dialect 3.0 and later).
+    pub v2: bool,
+    /// `Timeout` (milliseconds) of a `DH2Q` answer when the client asked for 0.
+    pub default_timeout_ms: u32,
+    /// Largest `Timeout` granted.
+    pub max_timeout_ms: u32,
+    /// Status of a reconnect request (`DHnC`, `DH2C`): no durable open survives a connection
+    /// here (default `status.object_name_not_found`).
+    #[serde(default)]
+    pub reconnect_status: Option<u32>,
+}
+
+/// Create response fields of a named-pipe open.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipeOpenInfo {
+    pub allocation_size: u64,
+    pub end_of_file: u64,
+    pub attributes: u32,
+    /// FILETIME reported for the four times of a pipe open (Samba reports the Unix epoch).
+    #[serde(default)]
+    pub time: u64,
+}
+
+/// RPC service behind a named pipe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipeService {
+    /// Server service: share enumeration and server information.
+    Srvsvc,
+    /// Workstation service: workstation information.
+    Wkssvc,
+    /// Binds per persona; every call is answered with `rpc.fault_unimplemented`.
+    Generic,
+    /// Answers from the pipe's recorded `transcript`.
+    Transcript,
+    /// Local security authority (`lsarpc`): policy information and SID / name translation,
+    /// from `rpc.directory`.
+    Lsarpc,
+    /// Security account manager (`samr`): domains, users, groups and aliases, from
+    /// `rpc.directory`.
+    Samr,
+}
+
+/// A named pipe on `IPC$`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipePersona {
+    /// Pipe name without `\PIPE\` (for example `srvsvc`).
+    pub name: String,
+    pub service: PipeService,
+    /// Interfaces accepted in a bind on this pipe.
+    pub interfaces: Vec<RpcInterface>,
+    /// Recorded calls answered by a `transcript` pipe.
+    #[serde(default)]
+    pub transcript: Vec<RpcCall>,
+    /// Name of a pipe this one shares its transcript with (for aliases such as `lsass`).
+    #[serde(default)]
+    pub transcript_of: Option<String>,
+}
+
+/// One recorded RPC call: the request stub a reference server received and the stub (or
+/// fault) it answered.
+///
+/// Context handles are translated: a 20-byte handle the reference returned at one of
+/// `response_handles` is replaced by a fresh handle, and a request carrying that fresh handle
+/// is matched as if it carried the recorded one. A request matches the first call with the
+/// same operation number whose stub is equal after translation; failing that, the first call
+/// with the same operation number and the same input handles; failing that, the first call
+/// with the same operation number marked `default`; failing that, the pipe answers
+/// `rpc.fault_op_range` when no call has the number and `rpc.fault_unimplemented` otherwise.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpcCall {
+    /// Index of the interface (in `interfaces`) the call belongs to.
+    #[serde(default)]
+    pub interface: usize,
+    pub opnum: u16,
+    /// Request stub as received.
+    pub request: HexBytes,
+    /// Offsets of context handles in `request`.
+    #[serde(default)]
+    pub request_handles: Vec<usize>,
+    /// Response stub; ignored when `fault` is set.
+    #[serde(default)]
+    pub response: HexBytes,
+    /// Offsets of context handles in `response`.
+    #[serde(default)]
+    pub response_handles: Vec<usize>,
+    /// Answer with a fault PDU carrying this status instead of a response.
+    #[serde(default)]
+    pub fault: Option<u32>,
+    /// Use this call for requests with this operation number that match no other call.
+    #[serde(default)]
+    pub default: bool,
+}
+
+/// An RPC interface identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpcInterface {
+    pub uuid: Uuid,
+    pub version_major: u16,
+    pub version_minor: u16,
+}
+
+/// DCE/RPC over named pipes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpcPersona {
+    /// Upper bound of `max_xmit_frag` in a bind acknowledgement.
+    pub max_xmit_frag: u16,
+    /// Upper bound of `max_recv_frag` in a bind acknowledgement.
+    pub max_recv_frag: u16,
+    /// Association group allocation.
+    pub assoc_group_id: IdScheme,
+    /// Secondary address template; `{pipe}` is replaced by the pipe name.
+    pub secondary_address: String,
+    /// `reason` of a presentation context whose transfer syntaxes are all unsupported (this
+    /// engine marshals NDR only, so NDR64 is always refused with it).
+    pub reject_reason_transfer_syntax: u16,
+    /// `reason` of a presentation context whose abstract syntax is not served on the pipe.
+    pub reject_reason_abstract_syntax: u16,
+    /// Answer to a bind-time feature negotiation context: the `reason` (feature flags) of a
+    /// `negotiate_ack`; `None` treats it as an unknown syntax.
+    #[serde(default)]
+    pub bind_time_features: Option<u16>,
+    /// `reject_reason` of a `bind_nak`, sent for an undecodable bind.
+    pub bind_nak_reason: u16,
+    /// `pfc_flags` of a fault PDU.
+    pub fault_flags: u8,
+    /// Fault status for an operation number outside the interface.
+    pub fault_op_range: u32,
+    /// Fault status for an implemented interface operation this engine does not serve.
+    pub fault_unimplemented: u32,
+    /// Fault status for undecodable stub data.
+    pub fault_bad_stub: u32,
+    /// Fault status for a request on an unknown context.
+    pub fault_unknown_context: u32,
+    /// First NDR referent id and step.
+    pub referent_base: u32,
+    pub referent_step: u32,
+    /// `WERROR` for an unknown information level.
+    pub werr_invalid_level: u32,
+    /// `WERROR` for a level the session may not read.
+    pub werr_access_denied: u32,
+    /// `WERROR` (NERR) for an unknown share name.
+    pub werr_net_name_not_found: u32,
+    /// Share-enumeration and server-info levels restricted to authenticated sessions.
+    pub admin_levels: Vec<u32>,
+    /// Which `FSCTL_PIPE_TRANSCEIVE` requests are answered with an interim `STATUS_PENDING`
+    /// response (`AsyncId` = `MessageId`, `CreditCharge` 0) followed by the result as an
+    /// asynchronous response granting no credit.
+    #[serde(default)]
+    pub transceive_interim: TransceiveInterim,
+    /// Value of the single byte of an interim response's error body (`ErrorData` padding).
+    #[serde(default)]
+    pub interim_pad: u8,
+    /// Report share paths and permissions in `NetrShareEnum` level 2 answers.
+    #[serde(default)]
+    pub share_level_2: bool,
+    /// NDR referent ids of a response continue the count of non-NULL pointers the request
+    /// carried (`referent_base + referent_step * n`) instead of starting at `referent_base`.
+    #[serde(default)]
+    pub referents_follow_request: bool,
+    /// `NetrShareGetInfo` levels 2 and 502 report this connection's tree count across all
+    /// shares as `current_uses`, instead of the trees connected to that share.
+    #[serde(default)]
+    pub get_info_uses_all_trees: bool,
+    /// How long a `READ` on a pipe with nothing queued waits (interim `STATUS_PENDING`, then
+    /// the data once a write produces some, or `status.pipe_empty` when the time is up),
+    /// milliseconds. 0 answers `status.pipe_empty` at once.
+    #[serde(default)]
+    pub empty_read_wait_ms: u64,
+    /// Account database answered by `lsarpc` and `samr` pipes. Absent: their calls fault
+    /// with `fault_unimplemented`.
+    #[serde(default)]
+    pub directory: Option<DirectoryPersona>,
+}
+
+/// A security identifier, written `S-1-5-21-…` in a persona.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Sid {
+    pub revision: u8,
+    /// 48-bit identifier authority.
+    pub authority: u64,
+    /// At most 15 sub-authorities.
+    pub sub_authorities: Vec<u32>,
+}
+
+impl Sid {
+    /// Parses `S-R-A-S1-S2…` (authority decimal or `0x` hexadecimal).
+    pub fn parse(s: &str) -> Option<Self> {
+        let mut parts = s
+            .strip_prefix("S-")
+            .or_else(|| s.strip_prefix("s-"))?
+            .split('-');
+        let revision = parts.next()?.parse().ok()?;
+        let a = parts.next()?;
+        let authority = match a.strip_prefix("0x").or_else(|| a.strip_prefix("0X")) {
+            Some(h) => u64::from_str_radix(h, 16).ok()?,
+            None => a.parse().ok()?,
+        };
+        if authority >= 1 << 48 {
+            return None;
+        }
+        let sub_authorities = parts
+            .map(|p| p.parse().ok())
+            .collect::<Option<Vec<u32>>>()?;
+        if sub_authorities.len() > 15 {
+            return None;
+        }
+        Some(Self {
+            revision,
+            authority,
+            sub_authorities,
+        })
+    }
+
+    /// This SID with `rid` appended, when there is room for it.
+    pub fn with_rid(&self, rid: u32) -> Option<Self> {
+        if self.sub_authorities.len() >= 15 {
+            return None;
+        }
+        let mut s = self.clone();
+        s.sub_authorities.push(rid);
+        Some(s)
+    }
+
+    /// The SID without its last sub-authority, and that sub-authority.
+    pub fn split_rid(&self) -> Option<(Self, u32)> {
+        let (&rid, rest) = self.sub_authorities.split_last()?;
+        Some((
+            Self {
+                revision: self.revision,
+                authority: self.authority,
+                sub_authorities: rest.to_vec(),
+            },
+            rid,
+        ))
+    }
+}
+
+impl std::fmt::Display for Sid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "S-{}-", self.revision)?;
+        if self.authority >= 1 << 32 {
+            write!(f, "0x{:012X}", self.authority)?;
+        } else {
+            write!(f, "{}", self.authority)?;
+        }
+        for s in &self.sub_authorities {
+            write!(f, "-{s}")?;
+        }
+        Ok(())
+    }
+}
+
+impl TryFrom<String> for Sid {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        Self::parse(&s).ok_or_else(|| format!("invalid SID {s:?}"))
+    }
+}
+
+impl From<Sid> for String {
+    fn from(s: Sid) -> Self {
+        s.to_string()
+    }
+}
+
+/// A domain as LSA and SAMR name it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryDomain {
+    pub name: String,
+    /// Absent for a workgroup (LSA primary domain of a server that is not joined).
+    #[serde(default)]
+    pub sid: Option<Sid>,
+}
+
+/// LSA `PolicyDnsDomainInformation`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsDomainPersona {
+    pub name: String,
+    pub dns_domain: String,
+    pub dns_forest: String,
+    pub guid: Uuid,
+    #[serde(default)]
+    pub sid: Option<Sid>,
+}
+
+/// Kind of a directory account (`SID_NAME_USE` 1, 2 and 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountKind {
+    User,
+    Group,
+    Alias,
+}
+
+/// Account times, FILETIME values (0: never).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AccountTimes {
+    pub last_logon: u64,
+    pub last_logoff: u64,
+    pub password_last_set: u64,
+    pub account_expires: u64,
+    pub password_can_change: u64,
+    pub password_must_change: u64,
+}
+
+/// One account of a directory domain.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryAccount {
+    pub name: String,
+    pub rid: u32,
+    pub kind: AccountKind,
+    #[serde(default)]
+    pub full_name: String,
+    /// Admin comment (description).
+    #[serde(default)]
+    pub description: String,
+    /// `UserAccountControl` (users) or group attributes (groups and aliases).
+    #[serde(default)]
+    pub account_control: u32,
+    /// Primary group of a user; absent: `directory.default_primary_group`.
+    #[serde(default)]
+    pub primary_group: Option<u32>,
+    #[serde(default)]
+    pub home_directory: String,
+    #[serde(default)]
+    pub home_drive: String,
+    #[serde(default)]
+    pub script_path: String,
+    #[serde(default)]
+    pub profile_path: String,
+    #[serde(default)]
+    pub times: AccountTimes,
+    #[serde(default)]
+    pub bad_password_count: u16,
+    #[serde(default)]
+    pub logon_count: u16,
+}
+
+/// Another SID that LSA lookups translate (well-known SIDs such as `S-1-1-0`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WellKnownSid {
+    pub sid: Sid,
+    pub name: String,
+    /// `SID_NAME_USE` reported for it.
+    pub sid_type: u16,
+    /// Referenced domain the lookup names, and its SID.
+    pub domain: String,
+    pub domain_sid: Sid,
+}
+
+/// Name an LSA lookup gives a SID it cannot translate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnmappedName {
+    /// Empty.
+    #[default]
+    Empty,
+    /// The last sub-authority in decimal.
+    Rid,
+    /// The SID string.
+    Sid,
+}
+
+/// SAMR domain information (`SamrQueryInformationDomain` levels 1, 2, 3 and 12, and
+/// `SamrGetDomainPasswordInformation`). Durations are 100 ns units, negative as on the wire.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DomainInfoPersona {
+    pub min_password_length: u16,
+    pub password_history_length: u16,
+    pub password_properties: u32,
+    pub max_password_age: i64,
+    pub min_password_age: i64,
+    pub force_logoff: i64,
+    #[serde(default)]
+    pub oem_information: String,
+    #[serde(default)]
+    pub replica_source: String,
+    pub modified_count: u64,
+    pub server_state: u32,
+    pub server_role: u32,
+    pub uas_compatibility_required: bool,
+    pub lockout_duration: i64,
+    pub lockout_observation_window: i64,
+    pub lockout_threshold: u16,
+}
+
+/// NT statuses of `lsarpc` and `samr` answers.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DirectoryStatus {
+    pub access_denied: u32,
+    pub invalid_handle: u32,
+    pub invalid_info_class: u32,
+    pub invalid_parameter: u32,
+    pub none_mapped: u32,
+    pub some_not_mapped: u32,
+    pub no_such_domain: u32,
+    pub no_such_user: u32,
+    pub more_entries: u32,
+}
+
+impl Default for DirectoryStatus {
+    /// The MS-ERREF values.
+    fn default() -> Self {
+        Self {
+            access_denied: 0xC000_0022,
+            invalid_handle: 0xC000_0008,
+            invalid_info_class: 0xC000_0003,
+            invalid_parameter: 0xC000_000D,
+            none_mapped: 0xC000_0073,
+            some_not_mapped: 0x0000_0107,
+            no_such_domain: 0xC000_00DF,
+            no_such_user: 0xC000_0064,
+            more_entries: 0x0000_0105,
+        }
+    }
+}
+
+/// The account database behind native `lsarpc` and `samr` pipes: what RID cycling, user
+/// enumeration and policy queries see.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryPersona {
+    /// The server's own account domain (LSA `PolicyAccountDomainInformation`, first SAMR
+    /// domain). Needs a SID.
+    pub account_domain: DirectoryDomain,
+    /// LSA `PolicyPrimaryDomainInformation`.
+    pub primary_domain: DirectoryDomain,
+    /// LSA `PolicyDnsDomainInformation`; absent: that level is refused.
+    #[serde(default)]
+    pub dns_domain: Option<DnsDomainPersona>,
+    /// Second SAMR domain (`Builtin`, `S-1-5-32`). Needs a SID.
+    pub builtin_domain: DirectoryDomain,
+    #[serde(default)]
+    pub accounts: Vec<DirectoryAccount>,
+    /// Aliases of the builtin domain.
+    #[serde(default)]
+    pub builtin_aliases: Vec<DirectoryAccount>,
+    #[serde(default)]
+    pub well_known: Vec<WellKnownSid>,
+    pub domain_info: DomainInfoPersona,
+    /// Primary group of users that name none.
+    pub default_primary_group: u32,
+    /// Null sessions may open policies and SAM servers.
+    pub allow_anonymous: bool,
+    /// Guest sessions may.
+    pub allow_guest: bool,
+    #[serde(default)]
+    pub unmapped_name: UnmappedName,
+    /// `MaxEntries` of a referenced domain list; absent: the number of entries.
+    #[serde(default)]
+    pub referenced_domains_max_entries: Option<u32>,
+    /// `SamrConnect5` revision information.
+    pub samr_revision: u32,
+    pub samr_supported_features: u32,
+    /// `WhichFields` of a `UserAllInformation` answer.
+    #[serde(default)]
+    pub user_all_which_fields: u32,
+    /// `UnitsPerWeek` of logon hours (every hour allowed).
+    pub logon_units_per_week: u16,
+    /// Highest operation number of each interface; above it calls fault with
+    /// `fault_op_range`, below it unimplemented calls with `fault_unimplemented`.
+    pub lsarpc_max_opnum: u16,
+    pub samr_max_opnum: u16,
+    /// Most entries in one SAMR enumeration or display-information answer.
+    pub enum_page: u32,
+    /// Most names or SIDs translated by one call; above it the call is refused with
+    /// `status.invalid_parameter`.
+    #[serde(default = "default_max_lookup")]
+    pub max_lookup: u32,
+    /// Most context handles one pipe holds; the oldest is forgotten first.
+    #[serde(default = "default_max_directory_handles")]
+    pub max_handles: u32,
+    /// A call naming an unknown or wrong context handle faults with this status (the RPC
+    /// runtime's context mismatch); absent: it is answered with `status.invalid_handle`.
+    #[serde(default)]
+    pub bad_handle_fault: Option<u32>,
+    #[serde(default)]
+    pub status: DirectoryStatus,
+}
+
+fn default_max_lookup() -> u32 {
+    1000
+}
+
+fn default_max_directory_handles() -> u32 {
+    64
+}
+
+/// Transceive requests answered asynchronously.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransceiveInterim {
+    /// None: every transceive is answered at once.
+    #[default]
+    Never,
+    /// Those carrying a bind or alter-context PDU.
+    Bind,
+    /// All.
+    Always,
+}
+
+/// `IOCTL` behaviour.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IoctlPersona {
+    /// `FSCTL_VALIDATE_NEGOTIATE_INFO` on dialects below 3.1.1.
+    pub validate_negotiate: ValidateNegotiatePolicy,
+    /// `FSCTL_VALIDATE_NEGOTIATE_INFO` on 3.1.1.
+    pub validate_negotiate_311: ValidateNegotiatePolicy,
+    /// Status per control code for codes this engine does not implement.
+    #[serde(default)]
+    pub statuses: Vec<IoctlStatus>,
+    /// Status for any other control code.
+    pub default_status: u32,
+    /// Answer `FSCTL_VALIDATE_NEGOTIATE_INFO` even on a request with no session.
+    #[serde(default)]
+    pub validate_negotiate_without_session: bool,
+}
+
+/// Answer to `FSCTL_VALIDATE_NEGOTIATE_INFO`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ValidateNegotiatePolicy {
+    /// Validate and answer; disconnect on mismatch.
+    Respond,
+    /// Fail with `status`.
+    Status { status: u32 },
+    /// Close the connection.
+    Disconnect,
+}
+
+/// Status of one control code.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IoctlStatus {
+    pub ctl_code: u32,
+    pub status: u32,
+}
+
+/// Credit granting.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreditPersona {
+    /// Credits granted by a `NEGOTIATE` response.
+    pub negotiate_grant: u16,
+    /// Lowest grant of any other response.
+    pub min_grant: u16,
+    /// Highest grant of a single response.
+    pub max_grant: u16,
+    /// Highest number of credits the client may hold.
+    pub max_outstanding: u32,
+    /// How each response's grant is computed.
+    #[serde(default)]
+    pub scheme: CreditScheme,
+    /// Close the connection on a request whose `MessageId` was not granted or was already used.
+    #[serde(default)]
+    pub enforce_sequence_window: bool,
+}
+
+/// Credit grant computation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CreditScheme {
+    /// The requested number, clamped to `[min_grant, max_grant]` and to the window.
+    #[default]
+    Clamped,
+    /// `max(charge, 1) + (max(requested, 1) - 1)`, limited by the window (`max_outstanding`).
+    /// `NEGOTIATE` grants only the charge; so does a `SESSION_SETUP` that does not succeed when
+    /// `session_setup_extra_only_on_success` is set; the final response of an asynchronous
+    /// operation grants nothing.
+    ChargePlusRequested {
+        session_setup_extra_only_on_success: bool,
+    },
+}
+
+/// Allocation of an identifier: `start + n * step`, OR-ed with random bits under `random_mask`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdScheme {
+    pub start: u64,
+    pub step: u64,
+    #[serde(default)]
+    pub random_mask: u64,
+}
+
+impl IdScheme {
+    /// The `n`th identifier with `random` applied under the mask.
+    pub fn nth(&self, n: u64, random: u64) -> u64 {
+        self.start.wrapping_add(n.wrapping_mul(self.step)) | (random & self.random_mask)
+    }
+}
+
+/// NT status codes, one per failure condition.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusTable {
+    /// Rejected credential.
+    pub logon_failure: u32,
+    /// Malformed or out-of-sequence security token.
+    pub auth_malformed: u32,
+    /// Request on a session that does not exist.
+    pub user_session_deleted: u32,
+    /// Request on a tree that does not exist.
+    pub network_name_deleted: u32,
+    /// Request on a file id that does not exist.
+    pub file_closed: u32,
+    /// Unknown share in a tree connect.
+    pub bad_network_name: u32,
+    /// Access refused (share, file or unsigned request when signing is required).
+    pub access_denied: u32,
+    /// Malformed request or invalid field.
+    pub invalid_parameter: u32,
+    /// Command or class not served.
+    pub not_supported: u32,
+    pub invalid_device_request: u32,
+    pub invalid_info_class: u32,
+    pub info_length_mismatch: u32,
+    pub buffer_too_small: u32,
+    pub object_name_not_found: u32,
+    pub object_path_not_found: u32,
+    pub object_name_invalid: u32,
+    pub object_path_syntax_bad: u32,
+    pub object_name_collision: u32,
+    pub not_a_directory: u32,
+    pub file_is_a_directory: u32,
+    pub directory_not_empty: u32,
+    pub end_of_file: u32,
+    pub no_such_file: u32,
+    pub no_more_files: u32,
+    /// Write, create, delete or rename refused on a read-only share.
+    pub write_refused: u32,
+    /// Filesystem out of space or over its configured size.
+    pub disk_full: u32,
+    /// Read on a pipe with nothing to return.
+    pub pipe_empty: u32,
+    /// `ACCESS_SYSTEM_SECURITY` requested.
+    pub privilege_not_held: u32,
+    /// Too many sessions, trees or opens.
+    pub insufficient_resources: u32,
+    /// Session binding or other unsupported session setup.
+    pub request_not_accepted: u32,
+    /// No common dialect.
+    pub no_common_dialect: u32,
+    /// Lock request outside the file.
+    pub lock_not_granted: u32,
+    /// Oplock break acknowledgement for an oplock that was never granted.
+    pub invalid_oplock_protocol: u32,
+    /// Internal filesystem failure.
+    pub unexpected_io_error: u32,
+    /// 3.1.1 negotiate whose pre-authentication hash algorithms are all unknown (default
+    /// `invalid_parameter`).
+    #[serde(default)]
+    pub no_preauth_hash_overlap: Option<u32>,
+    /// Unknown SMB2 command (default `not_supported`).
+    #[serde(default)]
+    pub unknown_command: Option<u32>,
+    /// `CREATE` of an empty name on a pipe share (default `object_name_not_found`).
+    #[serde(default)]
+    pub empty_pipe_name: Option<u32>,
+    /// Lease break acknowledgement for a lease that is not breaking (default
+    /// `invalid_oplock_protocol`).
+    #[serde(default)]
+    pub lease_not_breaking: Option<u32>,
+    /// Final status of a pending pipe `READ` whose open is closed (default `pipe_empty`).
+    #[serde(default)]
+    pub pending_read_closed: Option<u32>,
+}
+
+/// Bounds on memory and time per connection.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmbLimits {
+    /// Largest transport frame accepted, bytes.
+    pub max_frame_bytes: u32,
+    /// Connection closed after this many seconds without a complete frame.
+    pub idle_timeout_secs: u64,
+    /// Connection closed after this many seconds in total.
+    pub max_connection_secs: u64,
+    /// Connection closed after this many SMB requests.
+    pub max_requests: u64,
+    /// Largest number of messages in a compound frame.
+    pub max_compound: u32,
+    pub max_sessions: u32,
+    pub max_trees: u32,
+    pub max_opens: u32,
+    /// Largest number of legs of one authentication.
+    pub max_auth_legs: u32,
+    /// Largest number of entries kept for one directory enumeration.
+    pub max_directory_entries: u32,
+    /// Largest number of bytes buffered on one named pipe, each direction.
+    pub max_pipe_buffer: u32,
+    /// Largest number of bytes of raw protocol material copied into one event.
+    pub max_event_bytes: u32,
+    /// Largest number of change-notify requests kept pending.
+    pub max_pending_notifies: u32,
+    /// Largest number of pipe reads kept pending (see `rpc.empty_read_wait_ms`).
+    #[serde(default = "default_max_pending_reads")]
+    pub max_pending_reads: u32,
+}
+
+fn default_max_pending_reads() -> u32 {
+    64
+}
+
+/// A persona that cannot be served.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("invalid SMB persona: {0}")]
+pub struct PersonaError(pub String);
+
+/// Dialects this engine implements.
+pub const SUPPORTED_DIALECTS: [u16; 5] = [0x0202, 0x0210, 0x0300, 0x0302, 0x0311];
+
+/// Dialect revision of the SMB1-to-SMB2 upgrade answer.
+pub const DIALECT_WILDCARD: u16 = 0x02FF;
+
+impl SmbPersona {
+    /// Checks the persona for values the engine cannot serve.
+    pub fn validate(&self) -> Result<(), PersonaError> {
+        let err = |m: String| Err(PersonaError(m));
+        if self.negotiate.dialects.is_empty() {
+            return err("no dialect".into());
+        }
+        for d in &self.negotiate.dialects {
+            if d.dialect != DIALECT_WILDCARD && !SUPPORTED_DIALECTS.contains(&d.dialect) {
+                return err(format!("unsupported dialect {:#06x}", d.dialect));
+            }
+            if d.max_read_size == 0 || d.max_write_size == 0 || d.max_transact_size == 0 {
+                return err(format!("zero size limit for dialect {:#06x}", d.dialect));
+            }
+        }
+        if self.smb1.upgrade_wildcard && self.dialect(DIALECT_WILDCARD).is_none() {
+            return err("smb1.upgrade_wildcard needs a 0x02ff dialect entry".into());
+        }
+        if self.smb1.upgrade_2002 && self.dialect(0x0202).is_none() {
+            return err("smb1.upgrade_2002 needs a 0x0202 dialect entry".into());
+        }
+        if let Smb1Fallback::Legacy(l) = &self.smb1.fallback
+            && let Some(f) = &l.files
+        {
+            if l.tree.is_none() {
+                return err("smb1 legacy files needs tree".into());
+            }
+            let aligned = |a: u8| matches!(a, 1 | 2 | 4 | 8);
+            if !aligned(f.find_entry_alignment)
+                || !aligned(f.read_data_alignment)
+                || !aligned(f.transaction_alignment)
+            {
+                return err("smb1 legacy files alignments must be 1, 2, 4 or 8".into());
+            }
+            if f.max_search_entries == 0 || f.max_searches == 0 {
+                return err("smb1 legacy files search limits must be positive".into());
+            }
+        }
+        for c in &self.negotiate.contexts {
+            match c {
+                ContextRule::PreauthIntegrity {
+                    hash_algorithms,
+                    salt_length,
+                } => {
+                    if hash_algorithms.iter().any(|a| *a != 0x0001) || hash_algorithms.is_empty() {
+                        return err("only SHA-512 (1) pre-authentication integrity".into());
+                    }
+                    if *salt_length > 1024 {
+                        return err("pre-authentication salt longer than 1024".into());
+                    }
+                }
+                ContextRule::Signing { algorithms, .. } if algorithms.iter().any(|a| *a > 2) => {
+                    return err(
+                        "only HMAC-SHA256 (0), AES-CMAC (1) and AES-GMAC (2) signing".into(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let mut names = HashSet::new();
+        for s in &self.shares {
+            if s.name.is_empty() || s.name.contains(['\\', '/']) {
+                return err(format!("invalid share name {:?}", s.name));
+            }
+            if !names.insert(s.name.to_uppercase()) {
+                return err(format!("duplicate share {:?}", s.name));
+            }
+            if s.kind == ShareKind::Disk && s.volume.is_none() {
+                return err(format!("disk share {:?} without volume", s.name));
+            }
+            if let Some(v) = &s.volume
+                && !v.object_id.0.is_empty()
+                && v.object_id.0.len() != 64
+            {
+                return err(format!("share {:?}: object_id must be 64 bytes", s.name));
+            }
+        }
+        if let Some(h) = &self.homes
+            && (h.guest_name.is_empty() || h.guest_name.contains(['\\', '/']))
+        {
+            return err("invalid homes guest_name".into());
+        }
+        if let Some(o) = &self.files.oplocks {
+            if !matches!(o.max_level, 0 | 1 | 8 | 9) {
+                return err(format!("oplock max_level {:#04x}", o.max_level));
+            }
+            if o.file_lease_states & !0x7 != 0 || o.directory_lease_states & !0x3 != 0 {
+                return err("lease states outside read, handle and write caching".into());
+            }
+        }
+        if let Some(d) = &self.rpc.directory {
+            if d.account_domain.sid.is_none() || d.builtin_domain.sid.is_none() {
+                return err("directory account and builtin domains need a SID".into());
+            }
+            if d.enum_page == 0 || d.max_handles == 0 {
+                return err("directory enum_page and max_handles must be positive".into());
+            }
+            if d.account_domain
+                .sid
+                .as_ref()
+                .is_some_and(|s| s.sub_authorities.len() >= 15)
+            {
+                return err("directory account domain SID has no room for a RID".into());
+            }
+        }
+        for p in &self.pipes {
+            if matches!(p.service, PipeService::Lsarpc | PipeService::Samr)
+                && self.rpc.directory.is_none()
+            {
+                return err(format!("pipe {:?} needs rpc.directory", p.name));
+            }
+            for c in &p.transcript {
+                if c.interface >= p.interfaces.len() {
+                    return err(format!(
+                        "pipe {:?}: transcript interface out of range",
+                        p.name
+                    ));
+                }
+                let fits = |b: &HexBytes, offs: &[usize]| {
+                    offs.iter()
+                        .all(|o| o.checked_add(20).is_some_and(|e| e <= b.0.len()))
+                };
+                if !fits(&c.request, &c.request_handles) || !fits(&c.response, &c.response_handles)
+                {
+                    return err(format!("pipe {:?}: handle offset past the stub", p.name));
+                }
+            }
+        }
+        for scheme in [
+            self.session.session_id,
+            self.tree.tree_id,
+            self.files.persistent_id,
+            self.files.volatile_id,
+        ] {
+            if scheme.step == 0 && scheme.random_mask == 0 {
+                return err("identifier scheme with zero step and no randomness".into());
+            }
+        }
+        let l = &self.limits;
+        if l.max_frame_bytes < 1024 || l.max_compound == 0 || l.max_auth_legs == 0 {
+            return err("limits too small".into());
+        }
+        if self.credits.max_grant == 0 || self.credits.max_outstanding == 0 {
+            return err("credit grant of zero".into());
+        }
+        if self.rpc.max_xmit_frag < 64 || self.rpc.max_recv_frag < 64 {
+            return err("RPC fragment sizes below 64".into());
+        }
+        Ok(())
+    }
+
+    /// The dialect entry for `dialect`.
+    pub fn dialect(&self, dialect: u16) -> Option<&DialectPersona> {
+        self.negotiate
+            .dialects
+            .iter()
+            .find(|d| d.dialect == dialect)
+    }
+
+    /// The share named `name` (case-insensitive).
+    pub fn share(&self, name: &str) -> Option<(usize, &SharePersona)> {
+        self.shares.iter().enumerate().find(|(_, s)| {
+            s.name.eq_ignore_ascii_case(name) || s.name.to_uppercase() == name.to_uppercase()
+        })
+    }
+
+    /// The pipe named `name` (case-insensitive).
+    pub fn pipe(&self, name: &str) -> Option<(usize, &PipePersona)> {
+        self.pipes
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.name.to_uppercase() == name.to_uppercase())
+    }
+}

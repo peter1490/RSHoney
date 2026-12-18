@@ -1,0 +1,199 @@
+# UNVERIFIED — not captured from a reference system
+#
+# A fictional Windows-style command interpreter written to exercise the `cmd` engine (webshell
+# sessions). Every text, status, layout and default below is illustrative and must not be
+# deployed: a real dialect is compiled from lab captures of the target Windows build.
+#
+# Facts the templates read from the persona: hostname, domain, tz_offset, volume_label,
+# volume_serial, free_bytes, os_name, os_version, users[{name, full_name, active, groups}],
+# processes[{name, pid, session, mem_kb}], interfaces[{name, ipv4, mask, gateway}].
+name: illustrative-cmd
+provenance:
+  source: "UNVERIFIED — not captured from a reference system"
+  verified: false
+terminal:
+  newline: "\r\n"
+  submit_echo: "\r\n"
+  swallow_after_cr: [10, 0]
+  keymap:
+    "\r": submit
+    "\n": submit
+    "\b": erase
+    "\x7f": erase
+    "\e[D": left
+    "\e[C": right
+    "\e[A": history_prev
+    "\e[B": history_next
+    "\x03": interrupt
+    "\x1a": eof
+  texts:
+    erase: "\b \b"
+    left: "\b"
+    bell: "\a"
+    interrupt: "^C\r\n"
+    eof: "\r\n"
+  default_size: {cols: 120, rows: 30}
+prompt: "{{ cwd }}>"
+banner: "Illustrative Command Shell [Version 0.0.illustrative]\n(i) Illustrative fixture. Not a real product.\n\n"
+newline: "\r\n"
+drives:
+  C: /c
+env:
+  COMPUTERNAME: "{{ facts.hostname | upper }}"
+  USERNAME: "{{ user }}"
+  USERDOMAIN: "{{ facts.domain | upper }}"
+  OS: Illustrative_NT
+  PATH: "C:\\Windows\\system32;C:\\Windows"
+  PATHEXT: ".COM;.EXE;.BAT;.CMD"
+  SystemRoot: "C:\\Windows"
+  windir: "C:\\Windows"
+  TEMP: "C:\\Windows\\Temp"
+  TMP: "C:\\Windows\\Temp"
+  ComSpec: "C:\\Windows\\system32\\cmd.exe"
+commands:
+  dir: {kind: builtin}
+  type: {kind: builtin}
+  cd: {kind: builtin}
+  chdir: {kind: builtin, impl: cd}
+  echo: {kind: builtin}
+  set: {kind: builtin}
+  whoami: {kind: builtin}
+  hostname: {kind: builtin}
+  ipconfig: {kind: builtin}
+  systeminfo: {kind: builtin}
+  tasklist: {kind: builtin}
+  net: {kind: builtin}
+  ver: {kind: builtin}
+  copy: {kind: builtin}
+  del: {kind: builtin}
+  erase: {kind: builtin, impl: del}
+  mkdir: {kind: builtin}
+  md: {kind: builtin, impl: mkdir}
+  more: {kind: builtin}
+  findstr: {kind: builtin}
+  where: {kind: builtin}
+  cls: {kind: builtin}
+  exit: {kind: builtin}
+  rem: {kind: builtin}
+  cmd: {kind: builtin}
+  setlocal: {kind: builtin}
+  endlocal: {kind: builtin}
+  powershell: {kind: miss}
+  certutil: {kind: miss}
+  ping:
+    kind: template
+    variants:
+      - template: ping_unreachable
+        status: 1
+templates:
+  ping_unreachable: "\nPing request could not find host {{ args | last }}. (illustrative)\n"
+options:
+  date_format: "%a %m/%d/%Y"
+  time_format: "%H:%M:%S.00"
+  dir.dot_entries: true
+  dir.digit_group_separator: ","
+statuses:
+  not_recognized: 9009
+  set.no_input: 1
+  findstr.bad_command_line: 2
+texts:
+  # Generic messages (looked up after `<command>.<key>`).
+  not_recognized: "'{{ name }}' is not recognized as a command here (illustrative).\n"
+  unexpected_token: "{{ token }} was unexpected at this time.\n"
+  unbalanced_parenthesis: "Unbalanced parenthesis (illustrative).\n"
+  syntax_incorrect: "The syntax of the command is incorrect.\n"
+  file_not_found: "The system cannot find the file specified.\n"
+  path_not_found: "The system cannot find the path specified.\n"
+  drive_not_found: "The system cannot find the drive specified.\n"
+  invalid_directory: "The directory name is invalid.\n"
+  invalid_name: "The filename, directory name, or volume label syntax is incorrect.\n"
+  access_denied: "Access is denied.\n"
+  already_exists: "A subdirectory or file {{ path }} already exists.\n"
+  directory_not_empty: "The directory is not empty.\n"
+  disk_full: "There is not enough space on the disk.\n"
+  # echo
+  echo.state: "ECHO is {{ 'on' if on else 'off' }}.\n"
+  # dir
+  dir.header: " Volume in drive {{ drive }} is {{ facts.volume_label }}\n Volume Serial Number is {{ facts.volume_serial }}\n"
+  dir.directory_of: "\n Directory of {{ path }}\n\n"
+  dir.entry: "{{ mtime | strftime('%m/%d/%Y  %I:%M %p', facts.tz_offset) }}    {{ '<DIR>         ' if is_dir else size_grouped | rjust(14) }} {{ name }}\n"
+  dir.dir_summary: "{{ files | string | rjust(16) }} File(s) {{ bytes_grouped | rjust(14) }} bytes\n"
+  dir.footer: "{% if recursive %}\n     Total Files Listed:\n{{ files | string | rjust(16) }} File(s) {{ bytes_grouped | rjust(14) }} bytes\n{% endif %}{{ dirs | string | rjust(16) }} Dir(s) {{ facts.free_bytes | rjust(15) }} bytes free\n"
+  dir.bare_entry: "{{ path if recursive else name }}\n"
+  dir.file_not_found: "File Not Found\n"
+  # type
+  type.file_header: "\n{{ path }}\n\n\n"
+  # copy
+  copy.copied: "{{ count | string | rjust(9) }} file(s) copied.\n"
+  copy.same_file: "The file cannot be copied onto itself.\n"
+  copy.file_not_found: "The system cannot find the file specified.\n"
+  # del
+  del.could_not_find: "Could Not Find {{ path }}\n"
+  del.confirm: "{{ path }}\\*, Are you sure (Y/N)? "
+  # findstr
+  findstr.match: "{% if show_file %}{{ file }}:{% endif %}{% if show_number %}{{ number }}:{% endif %}{{ line }}\n"
+  findstr.file_match: "{{ file }}\n"
+  findstr.cannot_open: "FINDSTR: Cannot open {{ path }}\n"
+  findstr.bad_command_line: "FINDSTR: Bad command line\n"
+  # where
+  where.match: "{{ path }}\n"
+  where.not_found: "INFO: Could not find files for the given pattern(s).\n"
+  # set
+  set.entry: "{{ name }}={{ value }}\n"
+  set.not_defined: "Environment variable {{ name }} not defined\n"
+  set.missing_operand: "Missing operand.\n"
+  set.missing_operator: "Missing operator.\n"
+  set.divide_by_zero: "Divide by zero error.\n"
+  set.invalid_number: "Invalid number.\n"
+  set.unbalanced_parenthesis: "Unbalanced parenthesis.\n"
+  # for /f
+  for.cannot_find_file: "The system cannot find the file {{ path }}.\n"
+  # identity and inventory
+  whoami.output: "{{ facts.domain | lower }}\\{{ user | lower }}\n"
+  hostname.output: "{{ facts.hostname }}\n"
+  ver.output: "\n{{ facts.os_name }} [Version {{ facts.os_version }}]\n"
+  ipconfig.output: |+
+
+    Illustrative IP Configuration
+
+    {% for i in facts.interfaces %}
+    Ethernet adapter {{ i.name }}:
+
+       IPv4 Address. . . . . . . . . . . : {{ i.ipv4 }}
+       Subnet Mask . . . . . . . . . . . : {{ i.mask }}
+       Default Gateway . . . . . . . . . : {{ i.gateway }}
+
+    {% endfor %}
+  systeminfo.output: |+
+
+    Host Name:                 {{ facts.hostname | upper }}
+    OS Name:                   {{ facts.os_name }}
+    OS Version:                {{ facts.os_version }}
+    Domain:                    {{ facts.domain }}
+
+  tasklist.output: |+
+
+    Image Name                     PID Session Name        Session#    Mem Usage
+    ========================= ======== ================ =========== ============
+    {% for p in facts.processes %}
+    {{ p.name | ljust(25) }} {{ p.pid | string | rjust(8) }} {{ p.session | ljust(16) }} {{ '0' | rjust(11) }} {{ (p.mem_kb | string ~ ' K') | rjust(12) }}
+    {% endfor %}
+  net.user: |+
+
+    User accounts for \\{{ facts.hostname | upper }}
+
+    -------------------------------------------------------------------------------
+    {% for u in facts.users %}{{ u.name | ljust(25) }}{% if loop.index % 3 == 0 or loop.last %}
+
+    {% endif %}{% endfor %}
+    The command completed successfully.
+
+  net.user_detail: |+
+    User name                    {{ account.name }}
+    Full Name                    {{ account.full_name }}
+    Account active               {{ 'Yes' if account.active else 'No' }}
+    Local Group Memberships      {% for g in account.groups %}*{{ g }} {% endfor %}
+
+    The command completed successfully.
+
+  net.user_not_found: "The user name could not be found.\n\nMore help is available by typing NET HELPMSG 2221.\n\n"

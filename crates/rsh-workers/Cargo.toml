@@ -1,13 +1,79 @@
 [package]
 name = "rsh-workers"
-description = "RSHoney: rsh-workers"
+description = "RSHoney: data pipeline between the decoys and everything the security team sees"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/it/main.rs): every file under tests/ linked once.
+autotests = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "rsh-workers"
+path = "src/main.rs"
 
 [dependencies]
+rsh-base = { workspace = true }
+rsh-core = { workspace = true }
+rsh-bus = { workspace = true }
+rsh-enrich = { workspace = true }
+rsh-fingerprint = { workspace = true }
+rsh-credintel = { workspace = true }
+rsh-honeytoken = { workspace = true }
+# Storage: events (ClickHouse), state (PostgreSQL), objects (S3), keyed documents.
+rsh-store = { workspace = true }
+# The analysis libraries behind the analysis stages (src/stages/<name>/ adapts each one).
+rsh-attrib = { workspace = true }
+rsh-novelty = { workspace = true }
+rsh-cluster = { workspace = true }
+rsh-alert = { workspace = true }
+rsh-malware = { workspace = true }
+rsh-publish = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+# Address prefixes in enrichment lists (same crate and version as rsh-enrich; MIT OR Apache-2.0).
+ipnet = { version = "2.12", features = ["serde"] }
+# Wiping clear secrets held during credential intake (same crate as rsh-credintel; Apache-2.0 OR MIT).
+zeroize = { version = "1.9", features = ["std"] }
+# HTTPS client of the enrichment list fetcher (operator-configured URLs only): rustls with the
+# ring provider and web PKI roots, no OpenSSL; same crates and versions as rsh-store.
+reqwest = { workspace = true, features = ["rustls-no-provider", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
+webpki-roots = "1.0"
+url = "2.5"
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+async-nats = { workspace = true }
+# Validates every output event against rsh-core's published JSON Schema (MIT).
+jsonschema = { version = "0.66.1", default-features = false }
 
 [lints]
 workspace = true

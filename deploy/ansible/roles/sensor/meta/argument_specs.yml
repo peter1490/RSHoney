@@ -1,0 +1,76 @@
+---
+argument_specs:
+  main:
+    short_description: rsh-edge sensor (Z0)
+    description:
+      - Installs rsh-edge as a systemd service running as an unprivileged user
+        with CAP_NET_RAW and CAP_NET_ADMIN only, and checks that nothing listens.
+      - Apply after the base role with base_ssh_enabled false.
+    options:
+      sensor_mode:
+        type: str
+        choices: [host, image]
+        default: host
+        description: "host: configure a running host. image: bake an image; configuration and key arrive at first boot."
+      sensor_edge_artifact:
+        type: path
+        description: Release artefact of rsh-edge on the controller (verified against sensor_edge_sha256).
+      sensor_edge_version:
+        type: str
+        description: Version of the release artefact.
+      sensor_edge_sha256:
+        type: str
+        description: SHA-256 of the release artefact (from the signed release manifest).
+      sensor_install_binary:
+        type: bool
+        default: true
+        description: Install the binary (tests set false).
+      sensor_user:
+        type: str
+        default: rsh-edge
+        description: Unprivileged account of the service.
+      sensor_uid:
+        type: int
+        default: 65532
+        description: UID of that account (the same as in the container images).
+      sensor_config_dir:
+        type: path
+        default: /etc/rsh/edge
+        description: Configuration directory.
+      sensor_state_dir:
+        type: path
+        default: /var/lib/rsh-edge
+        description: State directory (holds the generated key).
+      sensor_config_file:
+        type: path
+        description: Path of the SensorConfig YAML.
+      sensor_key_source:
+        type: str
+        choices: [generate, secret_store, delivered]
+        default: generate
+        description: Where the tunnel private key comes from.
+      sensor_key_ref:
+        type: str
+        description: Secret store reference of the key (sensor_key_source secret_store).
+      sensor_key_file:
+        type: path
+        description: Path of the private key (mode 0600, owned by the service account).
+      sensor_config:
+        type: dict
+        description: rsh-edge SensorConfig rendered as YAML in host mode (see crates/rsh-edge/src/config.rs).
+      sensor_network:
+        type: dict
+        default: {}
+        description: Static addressing (interface, addresses, gateway). Empty keeps the provider's configuration.
+      sensor_assert_no_listeners:
+        type: bool
+        default: true
+        description: Fail when any socket listens on the host.
+      sensor_memory_max:
+        type: str
+        default: 512M
+        description: systemd MemoryMax of the service.
+      sensor_tasks_max:
+        type: int
+        default: 64
+        description: systemd TasksMax of the service.

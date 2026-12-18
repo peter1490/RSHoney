@@ -1,0 +1,12 @@
+# Deliberately bad: default deny turned into default accept.
+fixture: nft
+env: prod
+zone: z1_farm
+inject:
+  chain: input
+  rule: 'ip saddr @z5_bastion_prv4 tcp dport { 22 } accept comment "flow:bastion-ssh-hosts"'
+replace:
+  old: "type filter hook input priority filter; policy drop;"
+  new: "type filter hook input priority filter; policy accept;"
+expect:
+  - "chain input must be 'type filter hook input' with policy drop"

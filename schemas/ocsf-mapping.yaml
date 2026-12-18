@@ -1,0 +1,335 @@
+# OCSF mapping of RSHoney events (schemas/event.schema.json).
+#
+# UNVERIFIED — class UIDs, activity IDs and attribute names were written from knowledge of the
+# OCSF 1.3 schema, not checked against the OCSF schema server. Check every class and attribute
+# against https://schema.ocsf.io before an exporter relies on this file.
+#
+# Rules for an exporter:
+# * `common.fields` applies to every dataset, then the dataset's `fields`, then the fields of the
+#   first matching `variants` entry (which may also override the class).
+# * Left-hand side: dotted path in the RSHoney event (checked by `tests/ocsf_mapping.rs`).
+#   Right-hand side: dotted path in the OCSF event; `[]` marks an array of objects.
+# * Every event field with no mapping goes to OCSF `unmapped` under its RSHoney path, so nothing
+#   is lost.
+# * `class_uid: null` means no OCSF class fits; such events are exported as `unmapped` only, or
+#   not exported.
+ocsf_version: "1.3.0"
+status: unverified
+
+# OCSF severity_id for RSHoney severities (alerts and findings).
+severity_id:
+  informational: 1
+  low: 2
+  medium: 3
+  high: 4
+  critical: 5
+
+common:
+  fields:
+    "@timestamp": time
+    event.id: metadata.uid
+    event.created: metadata.logged_time
+    event.ingested: metadata.processed_time
+    event.duration: duration
+    event.outcome: status
+    event.reason: status_detail
+    source.ip: src_endpoint.ip
+    source.port: src_endpoint.port
+    source.domain: src_endpoint.hostname
+    source.as.number: src_endpoint.autonomous_system.number
+    source.as.organization.name: src_endpoint.autonomous_system.name
+    source.geo.country_iso_code: src_endpoint.location.country
+    source.geo.city_name: src_endpoint.location.city
+    destination.ip: dst_endpoint.ip
+    destination.port: dst_endpoint.port
+    destination.domain: dst_endpoint.hostname
+    source.bytes: traffic.bytes_out
+    destination.bytes: traffic.bytes_in
+    source.packets: traffic.packets_out
+    destination.packets: traffic.packets_in
+    network.transport: connection_info.protocol_name
+    network.direction: connection_info.direction
+    network.community_id: connection_info.community_uid
+    tls.version: tls.version
+    tls.cipher: tls.cipher
+    tls.client.server_name: tls.sni
+    tls.client.ja3: tls.ja3_hash.value
+    tls.server.ja3s: tls.ja3s_hash.value
+    rshoney.decoy.id: dst_endpoint.uid
+    rshoney.session.id: metadata.correlation_uid
+
+datasets:
+  rshoney.connection:
+    class_uid: 4001
+    class_name: Network Activity
+    category_uid: 4
+    activity: "rshoney.connection.phase: open -> 1 Open, close -> 2 Close"
+    fields:
+      rshoney.connection.phase: activity_id
+      rshoney.connection.close_reason: status_detail
+
+  rshoney.tls:
+    class_uid: 4001
+    class_name: Network Activity
+    category_uid: 4
+    activity: "6 Traffic"
+    fields:
+      tls.next_protocol: tls.alpn
+      tls.client.supported_ciphers: tls.client_ciphers
+      tls.server.subject: tls.certificate.subject
+      tls.server.issuer: tls.certificate.issuer
+      tls.server.not_before: tls.certificate.created_time
+      tls.server.not_after: tls.certificate.expiration_time
+
+  rshoney.http:
+    class_uid: 4002
+    class_name: HTTP Activity
+    category_uid: 4
+    activity: "http.request.method: CONNECT 1, DELETE 2, GET 3, HEAD 4, OPTIONS 5, POST 6, PUT 7, TRACE 8, other 99"
+    fields:
+      http.version: http_request.version
+      http.request.method: http_request.http_method
+      http.request.referrer: http_request.referrer
+      http.response.status_code: http_response.code
+      http.response.mime_type: http_response.content_type
+      url.original: http_request.url.url_string
+      url.scheme: http_request.url.scheme
+      url.domain: http_request.url.hostname
+      url.port: http_request.url.port
+      url.path: http_request.url.path
+      url.query: http_request.url.query_string
+      user_agent.original: http_request.user_agent
+      rshoney.http.request_headers: http_request.http_headers[]
+
+  rshoney.line:
+    class_uid: 4001
+    class_name: Network Activity
+    category_uid: 4
+    activity: "6 Traffic"
+    fields:
+      rshoney.line.protocol: app_name
+    variants:
+      - when: { field: rshoney.line.protocol, equals: smtp }
+        class_uid: 4009
+        class_name: Email Activity
+        category_uid: 4
+        fields:
+          email.from.address: email.from
+          email.to.address: email.to
+          email.subject: email.subject
+          email.message_id: email.message_uid
+          email.x_mailer: email.x_mailer
+      - when: { field: rshoney.line.protocol, equals: ftp }
+        class_uid: 4008
+        class_name: FTP Activity
+        category_uid: 4
+        fields:
+          rshoney.line.verb: command
+          rshoney.line.argument: name
+          rshoney.line.reply_code: codes
+
+  rshoney.ssh:
+    class_uid: 4007
+    class_name: SSH Activity
+    category_uid: 4
+    activity: "1 Open on key exchange, 6 Traffic otherwise"
+    fields:
+      rshoney.ssh.client_version: protocol_ver
+      rshoney.ssh.hassh: client_hassh.fingerprint.value
+      rshoney.ssh.hassh_server: server_hassh.fingerprint.value
+      rshoney.ssh.auth.method: auth_type
+      rshoney.ssh.channel.request: unmapped.ssh_channel_request
+
+  rshoney.rdp:
+    class_uid: 4005
+    class_name: RDP Activity
+    category_uid: 4
+    activity: "1 Initial Request on negotiation, 2 Initial Response, 3 Connect Request…"
+    fields:
+      rshoney.rdp.client_version: protocol_ver
+      rshoney.rdp.keyboard_layout: keyboard_info.keyboard_layout
+      rshoney.rdp.desktop_width: remote_display.physical_width
+      rshoney.rdp.desktop_height: remote_display.physical_height
+      rshoney.rdp.client_name: device.hostname
+      rshoney.rdp.requested_protocols: capabilities
+
+  rshoney.smb:
+    class_uid: 4006
+    class_name: SMB Activity
+    category_uid: 4
+    activity: "rshoney.smb.file_action: open -> 3 File Open, read -> 1 File Supersede…, other 99"
+    fields:
+      rshoney.smb.dialect: dialect
+      rshoney.smb.command: command
+      rshoney.smb.share: share
+      rshoney.smb.path: file.path
+      rshoney.smb.dialects_offered: client_dialects
+
+  rshoney.ike:
+    class_uid: 4014
+    class_name: Tunnel Activity
+    category_uid: 4
+    activity: "1 Open"
+    note: "OCSF has no IKE-specific attributes; vendor IDs and proposals go to unmapped."
+    fields:
+      rshoney.ike.id_value: user.name
+
+  rshoney.snmp:
+    class_uid: 4001
+    class_name: Network Activity
+    category_uid: 4
+    activity: "6 Traffic"
+    note: "No SNMP class in OCSF."
+    fields:
+      rshoney.snmp.version: app_name
+
+  rshoney.ldap:
+    class_uid: 4001
+    class_name: Network Activity
+    category_uid: 4
+    activity: "6 Traffic"
+    note: "No LDAP class in OCSF; binds are also exported as rshoney.credential (Authentication)."
+    fields:
+      rshoney.ldap.operation: app_name
+
+  rshoney.db:
+    class_uid: 6005
+    class_name: Datastore Activity
+    category_uid: 6
+    activity: "2 Read for queries, 99 Other"
+    fields:
+      rshoney.db.system: database.type
+      rshoney.db.database: database.name
+      rshoney.db.statement: query_info.query_string
+      rshoney.db.error_code: status_code
+
+  rshoney.dns:
+    class_uid: 4003
+    class_name: DNS Activity
+    category_uid: 4
+    activity: "1 Query, 2 Response"
+    fields:
+      dns.id: query.packet_uid
+      dns.op_code: query.opcode
+      dns.question.name: query.hostname
+      dns.question.type: query.type
+      dns.question.class: query.class
+      dns.response_code: rcode
+      dns.answers.data: answers[].rdata
+      dns.answers.type: answers[].type
+      dns.answers.class: answers[].class
+      dns.answers.ttl: answers[].ttl
+
+  rshoney.credential:
+    class_uid: 3002
+    class_name: Authentication
+    category_uid: 3
+    activity: "1 Logon"
+    note: "The secret is never exported; only rshoney.credential.secret_hash."
+    fields:
+      user.name: user.name
+      user.domain: user.domain
+      rshoney.credential.mechanism: auth_protocol
+      rshoney.credential.service: service.name
+      rshoney.credential.workstation: src_endpoint.hostname
+      rshoney.credential.result: status
+
+  rshoney.command:
+    class_uid: 1007
+    class_name: Process Activity
+    category_uid: 1
+    activity: "1 Launch"
+    fields:
+      process.command_line: process.cmd_line
+      process.name: process.name
+      process.executable: process.file.path
+      process.pid: process.pid
+      process.working_directory: process.working_directory
+      process.exit_code: exit_code
+
+  rshoney.file:
+    class_uid: 1001
+    class_name: File System Activity
+    category_uid: 1
+    activity: "1 Create"
+    fields:
+      file.name: file.name
+      file.path: file.path
+      file.size: file.size
+      file.mime_type: file.mime_type
+      file.hash.md5: file.hashes[].value
+      file.hash.sha1: file.hashes[].value
+      file.hash.sha256: file.hashes[].value
+      rshoney.artifact.source_url: file.url
+
+  rshoney.outbound:
+    class_uid: 4001
+    class_name: Network Activity
+    category_uid: 4
+    activity: "1 Open; 5 Refuse when denied"
+    fields:
+      rshoney.outbound.verdict: disposition
+      rshoney.outbound.url: url.url_string
+
+  rshoney.honeytoken:
+    class_uid: null
+    note: "Emission has no OCSF class; trips are findings (see variant)."
+    fields: {}
+    variants:
+      - when: { field: rshoney.honeytoken.action, equals: tripped }
+        class_uid: 2004
+        class_name: Detection Finding
+        category_uid: 2
+        fields:
+          rshoney.honeytoken.id: finding_info.uid
+          rshoney.honeytoken.kind: finding_info.types
+
+  rshoney.twin:
+    class_uid: null
+    note: "Internal platform lifecycle; not exported to OCSF consumers."
+    fields: {}
+
+  rshoney.alert:
+    class_uid: 2004
+    class_name: Detection Finding
+    category_uid: 2
+    activity: "1 Create"
+    fields:
+      rshoney.alert.id: finding_info.uid
+      rshoney.alert.title: finding_info.title
+      rshoney.alert.severity: severity_id
+      rshoney.alert.reasons: finding_info.desc
+      rule.id: finding_info.analytic.uid
+      rule.name: finding_info.analytic.name
+
+  rshoney.tunnel:
+    class_uid: 4014
+    class_name: Tunnel Activity
+    category_uid: 4
+    activity: "rshoney.tunnel.action: sensor_up, host_started -> 1 Open; sensor_down, sensor_revoked, host_stopped -> 2 Close; sensor_roamed, hub_restarted -> 3 Renew; other 99"
+    note: "Platform lifecycle of sensor tunnels and decoy addresses. Heartbeat counters, origin, persona and ports go to unmapped. Sensor-reported values are data."
+    fields:
+      rshoney.sensor.id: device.uid
+      rshoney.tunnel.action: activity_id
+      rshoney.tunnel.reason: status_detail
+      rshoney.tunnel.address: dst_endpoint.ip
+      rshoney.tunnel.farm_node: unmapped.farm_node
+      rshoney.tunnel.heartbeat.tunnel_state: unmapped.tunnel_state
+    variants:
+      - when: { field: rshoney.tunnel.action, equals: address_conflict }
+        class_uid: 2004
+        class_name: Detection Finding
+        category_uid: 2
+        fields:
+          rshoney.tunnel.address: finding_info.title
+          rshoney.tunnel.sensors: unmapped.claiming_sensors
+
+  rshoney.anomaly:
+    class_uid: 4001
+    class_name: Network Activity
+    category_uid: 4
+    activity: "99 Other"
+    note: "Protocol anomalies have no dedicated class."
+    fields:
+      rshoney.anomaly.code: status_detail
+      rshoney.anomaly.protocol: app_name

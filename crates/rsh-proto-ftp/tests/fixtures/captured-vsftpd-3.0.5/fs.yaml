@@ -1,0 +1,1145 @@
+# Filesystem of the vsftpd-3.0.5 lab reference (Debian 13 container), captured with
+# `docker exec rshlab-vsftpd-3-0-5-ftp-1 find ... -printf` and `cat` on 2026-12-16.
+# See PROVENANCE.md. Only the paths below exist; everything else of the real image is absent.
+defaults:
+  owner: root
+  group: root
+  uid: 0
+  gid: 0
+  dir_mode: "0755"
+  file_mode: "0644"
+  mtime: 1797400979
+entries:
+  - path: "/"
+    type: dir
+    order: ["dev", "lib", "mnt", ".", "var", "root", "bin", "..", "media", "etc", "run", "opt", "sbin", "tmp", "boot", "sys", "srv", "usr", "home", "proc"]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797400979
+    nlink: 1
+  - path: "/bin"
+    type: symlink
+    mode: "0777"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1794169200
+    nlink: 1
+    target: "usr/bin"
+  - path: "/boot"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1794169200
+    nlink: 2
+  - path: "/dev"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797400979
+    nlink: 5
+    size: 340
+  - path: "/etc"
+    type: dir
+    order: ["bindresvport.blacklist", "systemd", "group", "profile", "subuid", "motd", "skel", "shells", "subgid", "libaudit.conf", "alternatives", "ld.so.conf", "gshadow", "gai.conf", "issue.net", "rc6.d", "kernel", ".", "dpkg", ".pwd.lock", "terminfo", "..", "os-release", "pam.conf", "resolv.conf", "cron.daily", "host.conf", "opt", "debconf.conf", "localtime", "logrotate.d", "passwd", "apt", "group-", "rc1.d", "bash.bashrc", "fstab", "update-motd.d", "selinux", "rc3.d", "passwd-", "rcS.d", "rc5.d", "ld.so.conf.d", "hostname", "xattr.conf", "profile.d", "rc4.d", "debian_version", "ld.so.cache", "rmt", "issue", "rc0.d", "shadow", "rc2.d", "default", "environment", "nsswitch.conf", "login.defs", "pam.d", "security", "vsftpd.conf", "vsftpd", "hosts", "mtab", "subuid-", "shadow-", "subgid-", "gshadow-", "networks", "adduser.conf", "ftpusers", "deluser.conf", "ethertypes", "ssl", "hosts.deny", "vsftpd.conf.debian", "rpc", "protocols", "init.d", "hosts.allow", "sysctl.d", "services"]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797400979
+    nlink: 1
+  - path: "/home"
+    type: dir
+    order: [".", "..", "upload", "jsmith"]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399466
+    nlink: 1
+  - path: "/lib"
+    type: symlink
+    mode: "0777"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1794169200
+    nlink: 1
+    target: "usr/lib"
+  - path: "/media"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 2
+  - path: "/mnt"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 2
+  - path: "/opt"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 2
+  - path: "/proc"
+    type: dir
+    order: [".", ".."]
+    mode: "0555"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797400979
+    nlink: 245
+    size: 0
+  - path: "/root"
+    type: dir
+    order: [".", ".."]
+    mode: "0700"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 2
+  - path: "/run"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797400979
+    nlink: 1
+  - path: "/sbin"
+    type: symlink
+    mode: "0777"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1794169200
+    nlink: 1
+    target: "usr/sbin"
+  - path: "/srv"
+    type: dir
+    order: [".", "..", "ftp"]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+  - path: "/sys"
+    type: dir
+    order: [".", ".."]
+    mode: "0555"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399605
+    nlink: 11
+    size: 0
+  - path: "/tmp"
+    type: dir
+    order: [".", ".."]
+    mode: "1777"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 2
+  - path: "/usr"
+    type: dir
+    order: ["lib", ".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 1
+  - path: "/var"
+    type: dir
+    order: [".", "..", "tmp"]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 1
+  - path: "/etc/.pwd.lock"
+    mode: "0600"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 1
+    size: 0
+    pattern: "\0"
+  - path: "/etc/adduser.conf"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1746555946
+    nlink: 1
+    content: "# /etc/adduser.conf: `adduser' configuration.\n# See adduser(8) and adduser.conf(5) for full documentation.\n\n# A commented out setting indicates that this is the default in the\n# code. If you need to change those settings, remove the comment and\n# make your intended change.\n\n# STDERRMSGLEVEL, STDOUTMSGLEVEL, and LOGMSGLEVEL set the minimum\n# priority for messages logged to syslog/journal and the console,\n# respectively.\n# Values are trace, debug, info, warn, err, and fatal.\n# Messages with the set priority or higher get logged to the\n# respective medium.\n#STDOUTMSGLEVEL=warn\n#STDERRMSGLEVEL=warn\n#LOGMSGLEVEL=info\n\n# The login shell to be used for all new users.\n# Default: DSHELL=/bin/bash\n#DSHELL=/bin/bash\n\n# The directory in which new home directories should  be  created.\n# Default: DHOME=/home\n# DHOME=/home\n\n# The directory from which skeletal user configuration files\n# will be copied.\n# Default: SKEL=/etc/skel\n#SKEL=/etc/skel\n\n# Specify inclusive ranges of UIDs and GIDs from which UIDs and GIDs\n# for system users, system groups, non-system users and non-system groups\n# can be dynamically allocated.\n# Default: FIRST_SYSTEM_UID=100, LAST_SYSTEM_UID=999\n#FIRST_SYSTEM_UID=100\n#LAST_SYSTEM_UID=999\n\n# Default: FIRST_SYSTEM_GID=100, LAST_SYSTEM_GID=999\n#FIRST_SYSTEM_GID=100\n#LAST_SYSTEM_GID=999\n\n# Default: FIRST_UID=1000, LAST_UID=59999\n#FIRST_UID=1000\n#LAST_UID=59999\n\n# Default: FIRST_GID=1000, LAST_GID=59999\n#FIRST_GID=1000\n#LAST_GID=59999\n\n# Specify a file or a directory containing UID and GID pool.\n#UID_POOL=/etc/adduser-pool.conf\n#UID_POOL=/etc/adduser-pool.d/\n#GID_POOL=/etc/adduser-pool.conf\n#GID_POOL=/etc/adduser-pool.d/\n#RESERVE_UID_POOL=yes\n#RESERVE_GID_POOL=yes\n\n# Specify whether each created non-system user will be\n# given their own group to use.\n# Default: USERGROUPS=yes\n#USERGROUPS=yes\n\n# Defines the groupname or GID of the group all newly-created\n# non-system users are placed into.\n# It is a configuration error to define both variables\n# even if the values are consistent.\n# Default: USERS_GID=undefined, USERS_GROUP=users\n#USERS_GID=100\n#USERS_GROUP=users\n\n# The permissions mode for home directories of non-system users.\n# Default: DIR_MODE=0700\n#DIR_MODE=0700\n\n# The permissions mode for home directories of system users.\n# Default: SYS_DIR_MODE=0755\n#SYS_DIR_MODE=0755\n\n# If set to a nonempty value, new users will have quotas copied\n# from that user with `edquota -p QUOTAUSER newuser'\n# Default: QUOTAUSER=\"\"\n#QUOTAUSER=\"\"\n\n# Non-system user- and groupnames are checked against this regular\n# expression. RFC8265 would allow all codepoints U+0021 through U+007E\n# meaning: !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ plus digits, lower case and\n# capital letters. ., / and : clash with special file names, path separator\n# and /etc/passwd format, many other characters might cause issues in shell\n# scripts. Therefore, the default is more restrictive than RFC8265 would\n# allow. Local administrators might relax this regexp as far as useradd\n# will allow.\n# Default: NAME_REGEX=\"^[a-zA-Z][a-zA-Z0-9_-]*\\$?$\"\n#NAME_REGEX=\"^[a-zA-Z][a-zA-Z0-9_-]*\\$?$\"\n\n# System user- and groupnames are checked against this regular\n# expression. Comments from above apply as well, but changes here may\n# affect package installation.\n# Default: SYS_NAME_REGEX=\"^[a-zA-Z_][a-zA-Z0-9_-]*\\$?$\"\n#SYS_NAME_REGEX=\"^[a-zA-Z_][a-zA-Z0-9_-]*\\$?$\"\n\n# When populating the newly created home directory of a non-system user,\n# files in SKEL matching this regex are not copied.\n# Default: SKEL_IGNORE_REGEX=\"\\.(dpkg|ucf)-(old|new|dist|save)$\"\n#SKEL_IGNORE_REGEX=\"\\.(dpkg|ucf)-(old|new|dist|save)$\"\n\n# list of groups that new non-system users will be added to\n# if ADD_EXTRA_GROUPS is non-zero or set on the command line.\n# Default: EXTRA_GROUPS=\"users\"\n#EXTRA_GROUPS=\"users\"\n\n# Setting this to something other than 0 will cause adduser to add\n# newly created non-system users to the list of groups defined by\n# EXTRA_GROUPS.\n# Default: ADD_EXTRA_GROUPS=0\n#ADD_EXTRA_GROUPS=0\n\n"
+  - path: "/etc/alternatives"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 2
+  - path: "/etc/apt"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 1
+  - path: "/etc/bash.bashrc"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1783875498
+    nlink: 1
+    content: "# System-wide .bashrc file for interactive bash(1) shells.\n\n# To enable the settings / commands in this file for login shells as well,\n# this file has to be sourced in /etc/profile.\n\n# If not running interactively, don't do anything\n[ -z \"${PS1-}\" ] && return\n\n# check the window size after each command and, if necessary,\n# update the values of LINES and COLUMNS.\nshopt -s checkwinsize\n\n# set variable identifying the chroot you work in (used in the prompt below)\nif [ -z \"${debian_chroot:-}\" ] && [ -r /etc/debian_chroot ]; then\n    debian_chroot=$(< /etc/debian_chroot)\nfi\n\n# set a fancy prompt (non-color, overwrite the one in /etc/profile)\n# but only if not SUDOing and have SUDO_PS1 set; then assume smart user.\nif ! [ -n \"${SUDO_USER-}\" -a -n \"${SUDO_PS1-}\" ]; then\n  PS1='${debian_chroot:+($debian_chroot)}\\u@\\h:\\w\\$ '\nfi\n\n# Commented out, don't overwrite xterm -T \"title\" -n \"icontitle\" by default.\n# If this is an xterm set the title to user@host:dir\n#case \"$TERM\" in\n#xterm*|rxvt*)\n#    PROMPT_COMMAND='echo -ne \"\\033]0;${USER}@${HOSTNAME}: ${PWD}\\007\"'\n#    ;;\n#*)\n#    ;;\n#esac\n\n# enable bash completion in interactive shells\n#if ! shopt -oq posix; then\n#  if [ -f /usr/share/bash-completion/bash_completion ]; then\n#    . /usr/share/bash-completion/bash_completion\n#  elif [ -f /etc/bash_completion ]; then\n#    . /etc/bash_completion\n#  fi\n#fi\n\n# if the command-not-found package is installed, use it\nif [ -x /usr/lib/command-not-found -o -x /usr/share/command-not-found/command-not-found ]; then\n\tfunction command_not_found_handle {\n\t        # check because c-n-f could've been removed in the meantime\n                if [ -x /usr/lib/command-not-found ]; then\n\t\t   /usr/lib/command-not-found -- \"$1\"\n                   return $?\n                elif [ -x /usr/share/command-not-found/command-not-found ]; then\n\t\t   /usr/share/command-not-found/command-not-found -- \"$1\"\n                   return $?\n\t\telse\n\t\t   printf \"%s: command not found\\n\" \"$1\" >&2\n\t\t   return 127\n\t\tfi\n\t}\nfi\n"
+  - path: "/etc/bindresvport.blacklist"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1791654999
+    nlink: 1
+    content: "#\n# This file contains a list of port numbers between 600 and 1024,\n# which should not be used by bindresvport. bindresvport is mostly\n# called by RPC services. This mostly solves the problem, that a\n# RPC service uses a well known port of another service.\n#\n631\t# cups\n636\t# ldaps\n655\t# tinc\n774\t# rpasswd\n783\t# spamd\n873\t# rsync\n921\t# lwresd\n993\t# imaps\n995\t# pops\n"
+  - path: "/etc/cron.daily"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 2
+  - path: "/etc/debconf.conf"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1741608435
+    nlink: 1
+    content: "# This is the main config file for debconf. It tells debconf where to\n# store data. The format of this file is a set of stanzas. Each stanza\n# except the first sets up a database for debconf to use. For details, see\n# debconf.conf(5) (in the debconf-doc package).\n#\n# So first things first. This first stanza gives the names of two databases.\n\n# Debconf will use this database to store the data you enter into it,\n# and some other dynamic data.\nConfig: configdb\n# Debconf will use this database to store static template data.\nTemplates: templatedb\n\n# World-readable, and accepts everything but passwords.\nName: config\nDriver: File\nMode: 644\nReject-Type: password\nFilename: /var/cache/debconf/config.dat\n\n# Not world readable (the default), and accepts only passwords.\nName: passwords\nDriver: File\nMode: 600\nBackup: false\nRequired: false\nAccept-Type: password\nFilename: /var/cache/debconf/passwords.dat\n\n# Set up the configdb database. By default, it consists of a stack of two\n# databases, one to hold passwords and one for everything else.\nName: configdb\nDriver: Stack\nStack: config, passwords\n\n# Set up the templatedb database, which is a single flat text file\n# by default.\nName: templatedb\nDriver: File\nMode: 644\nFilename: /var/cache/debconf/templates.dat\n\n# Well that was pretty straightforward, and it will be enough for most\n# people's needs, but debconf's database drivers can be used to do much\n# more interesting things. For example, suppose you want to use config\n# data from another host, which is mounted over nfs or perhaps the database\n# is accessed via LDAP. You don't want to write to the remote debconf database,\n# just read from it, so you still need a local database for local changes.\n#\n# A remote NFS mounted database, read-only. It is optional; if debconf\n# fails to use it it will not abort.\n#Name: remotedb\n#Driver: DirTree\n#Directory: /mnt/otherhost/var/cache/debconf/config\n#Readonly: true\n#Required: false\n#\n# A remote LDAP database. It is also read-only. The password is really\n# only necessary if the database is not accessible anonymously.\n# Option KeyByKey instructs the backend to retrieve keys from the LDAP\n# server individually (when they are requested), instead of loading all\n# keys at startup. The default is 0, and should only be enabled if you\n# want to track accesses to individual keys on the LDAP server side.\n#Name: remotedb\n#Driver: LDAP\n#Server: remotehost\n#BaseDN: cn=debconf,dc=domain,dc=com\n#BindDN: uid=admin,dc=domain,dc=com\n#BindPasswd: secret\n#KeyByKey: 0\n#\n# A stack consisting of two databases. Values will be read from\n# the first database in the stack to contain a value. In this example,\n# writes always go to the first database.\n#Name: fulldb\n#Driver: Stack\n#Stack: configdb, remotedb\n#\n# In this example, we'd use Config: fulldb at the top of the file\n# to make it use the combination of the databases.\n#\n# Even more complex and interesting setups are possible, see the\n# debconf.conf(5) page for details.\n"
+  - path: "/etc/debian_version"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1794169200
+    nlink: 1
+    content: "13.8\n"
+  - path: "/etc/default"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 2
+  - path: "/etc/deluser.conf"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1746555946
+    nlink: 1
+    content: "# /etc/deluser.conf: `deluser' configuration.\n# See deluser(8) and deluser.conf(5) for full documentation.\n\n# A commented out setting indicates that this is the default in the\n# code. If you need to change those settings, remove the comment and\n# make your intended change.\n\n# Remove home directory and mail spool when user is removed\n# Default: REMOVE_HOME = 0\n#REMOVE_HOME = 0\n\n# Remove all files on the system owned by the user to be removed\n# Default: REMOVE_ALL_FILES = 0\n#REMOVE_ALL_FILES = 0\n\n# Backup files before removing them. This options has only an effect if\n# REMOVE_HOME or REMOVE_ALL_FILES is set.\n# Default: BACKUP = 0\n#BACKUP = 0\n\n# Target directory for the backup file\n# Default: BACKUP_TO = \".\"\n#BACKUP_TO = \".\"\n\n# Select compression (from tar --auto-compress) for backups\n# Default: BACKUP_SUFFIX = .gz\n#BACKUP_SUFFIX = .gz\n\n# Space-Separated list of regular expressions. Do not delete files\n# matching any of these.\n# Default: NO_DEL_PATHS=\"^/bin\\$ ^/boot\\$ ^/dev\\$ ^/etc\\$ ^/initrd ^/lib ^/lost+found\\$ ^/media\\$ ^/mnt\\$ ^/opt\\$ ^/proc\\$ ^/root\\$ ^/run\\$ ^/sbin\\$ ^/srv\\$ ^/sys\\$ ^/tmp\\$ ^/usr\\$ ^/var\\$ ^/vmlinu\"\n#NO_DEL_PATHS=\"^/bin\\$ ^/boot\\$ ^/dev\\$ ^/etc\\$ ^/initrd ^/lib ^/lost+found\\$ ^/media\\$ ^/mnt\\$ ^/opt\\$ ^/proc\\$ ^/root\\$ ^/run\\$ ^/sbin\\$ ^/srv\\$ ^/sys\\$ ^/tmp\\$ ^/usr\\$ ^/var\\$ ^/vmlinu\"\n\n# Only delete a group if there are no users belonging to this group.\n# Default: ONLY_IF_EMPTY = 0\n#ONLY_IF_EMPTY = 0\n\n# Single regular expression which describes filesystems types which should\n# be excluded when looking for files of a user to be deleted.\n# Default: EXCLUDE_FSTYPES = \"(proc|sysfs|usbfs|devpts|tmpfs|afs)\"\n#EXCLUDE_FSTYPES = \"(proc|sysfs|usbfs|devpts|tmpfs|afs)\"\n"
+  - path: "/etc/dpkg"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 4
+  - path: "/etc/environment"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 1
+    content: ""
+  - path: "/etc/ethertypes"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1742080810
+    nlink: 1
+    content: "# Ethernet frame types\n#\n# The EtherType is a two-octet field of Ethernet frames used to indicate\n# which protocol is contained in their payload.\n#\n# More entries, mostly historical, can be found on:\n#\thttps://www.iana.org/assignments/ieee-802-numbers/\n#\thttp://standards-oui.ieee.org/ethertype/eth.txt\n#\n# <name>\t<hexnumber> <alias1>...<alias35> # Comment\n#\nIPv4\t\t0800\tip ip4\t# IP (IPv4)\nX25\t\t0805\nARP\t\t0806\tether-arp # Address Resolution Protocol\nFR_ARP\t\t0808\t\t# Frame Relay ARP [RFC1701]\nBPQ\t\t08FF\t\t# G8BPQ AX.25 over Ethernet\nTRILL\t\t22F3\t\t# TRILL [RFC6325]\nL2-IS-IS\t22F4\t\t# TRILL IS-IS [RFC6325]\nTEB\t\t6558\t\t# Transparent Ethernet Bridging [RFC1701]\nRAW_FR\t\t6559\t\t# Raw Frame Relay [RFC1701]\nRARP\t\t8035\t\t# Reverse ARP [RFC903]\nATALK\t\t809B\t\t# Appletalk\nAARP\t\t80F3\t\t# Appletalk Address Resolution Protocol\n802_1Q\t\t8100\t8021q 1q 802.1q\tdot1q # VLAN tagged frame [802.1q]\nIPX\t\t8137\t\t# Novell IPX\nNetBEUI\t\t8191\t\t# NetBEUI\nIPv6\t\t86DD\tip6\t# IP version 6\nSLOW\t\t8809\t\t# Slow Protocols (LACP, OAM...) [802.3ad]\nPPP\t\t880B\t\t# Point-to-Point Protocol\nMPLS\t\t8847\t\t# MPLS [RFC5332]\nMPLS_MULTI\t8848\t\t# MPLS with upstream-assigned label [RFC5332]\nATMMPOA\t\t884C\t\t# MultiProtocol over ATM\nPPP_DISC\t8863\t\t# PPP over Ethernet discovery stage\nPPP_SES\t\t8864\t\t# PPP over Ethernet session stage\nATMFATE\t\t8884\t\t# Frame-based ATM Transport over Ethernet\nEAPOL\t\t888E\t\t# EAP over LAN [802.1x]\nEtherCAT\t88A4\t\t# [IEC 61158]\nS-TAG\t\t88A8\t\t# QinQ Service VLAN tag identifier [802.1q]\nEAP_PREAUTH\t88C7\t\t# EAPOL Pre-Authentication [802.11i]\nLLDP\t\t88CC\t\t# Link Layer Discovery Protocol [802.1ab]\nMACSEC\t\t88E5\t\t# Media Access Control Security [802.1ae]\nPBB\t\t88E7\tmacinmac # Provider Backbone Bridging [802.1ah]\nMVRP\t\t88F5\t\t# Multiple VLAN Registration Protocol [802.1q]\nPTP\t\t88F7\t\t# Precision Time Protocol\nFCOE\t\t8906\t\t# Fibre Channel over Ethernet\nFIP\t\t8914\t\t# FCoE Initialization Protocol\nROCE\t\t8915\t\t# RDMA over Converged Ethernet\nLoWPAN\t\tA0ED\t\t# LoWPAN encapsulation\n"
+  - path: "/etc/fstab"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 1
+    content: "# UNCONFIGURED FSTAB FOR BASE SYSTEM\n"
+  - path: "/etc/ftpusers"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1746184632
+    nlink: 1
+    content: "# /etc/ftpusers: list of users disallowed FTP access. See ftpusers(5).\n\nroot\ndaemon\nbin\nsys\nsync\ngames\nman\nlp\nmail\nnews\nuucp\nnobody\n"
+  - path: "/etc/gai.conf"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1738085493
+    nlink: 1
+    content: "# Configuration for getaddrinfo(3).\n#\n# So far only configuration for the destination address sorting is needed.\n# RFC 3484 governs the sorting.  But the RFC also says that system\n# administrators should be able to overwrite the defaults.  This can be\n# achieved here.\n#\n# All lines have an initial identifier specifying the option followed by\n# up to two values.  Information specified in this file replaces the\n# default information.  Complete absence of data of one kind causes the\n# appropriate default information to be used.  The supported commands include:\n#\n# reload  <yes|no>\n#    If set to yes, each getaddrinfo(3) call will check whether this file\n#    changed and if necessary reload.  This option should not really be\n#    used.  There are possible runtime problems.  The default is no.\n#\n# label   <mask>   <value>\n#    Add another rule to the RFC 3484 label table.  See section 2.1 in\n#    RFC 3484.  The default is:\n#\n#label ::1/128       0\n#label ::/0          1\n#label 2002::/16     2\n#label ::/96         3\n#label ::ffff:0:0/96 4\n#label fec0::/10     5\n#label fc00::/7      6\n#label 2001:0::/32   7\n#\n#    This default differs from the tables given in RFC 3484 by handling\n#    (now obsolete) site-local IPv6 addresses and Unique Local Addresses.\n#    The reason for this difference is that these addresses are never\n#    NATed while IPv4 site-local addresses most probably are.  Given\n#    the precedence of IPv6 over IPv4 (see below) on machines having only\n#    site-local IPv4 and IPv6 addresses a lookup for a global address would\n#    see the IPv6 be preferred.  The result is a long delay because the\n#    site-local IPv6 addresses cannot be used while the IPv4 address is\n#    (at least for the foreseeable future) NATed.  We also treat Teredo\n#    tunnels special.\n#\n# precedence  <mask>   <value>\n#    Add another rule to the RFC 3484 precedence table.  See section 2.1\n#    and 10.3 in RFC 3484.  The default is:\n#\n#precedence  ::1/128       50\n#precedence  ::/0          40\n#precedence  2002::/16     30\n#precedence ::/96          20\n#precedence ::ffff:0:0/96  10\n#\n#    For sites which prefer IPv4 connections change the last line to\n#\n#precedence ::ffff:0:0/96  100\n\n#\n# scopev4  <mask>  <value>\n#    Add another rule to the RFC 6724 scope table for IPv4 addresses.\n#    By default the scope IDs described in section 3.2 in RFC 6724 are\n#    used.  Changing these defaults should hardly ever be necessary.\n#    The defaults are equivalent to:\n#\n#scopev4 ::ffff:169.254.0.0/112  2\n#scopev4 ::ffff:127.0.0.0/104    2\n#scopev4 ::ffff:0.0.0.0/96       14\n"
+  - path: "/etc/group"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399466
+    nlink: 1
+    content: "root:x:0:\ndaemon:x:1:\nbin:x:2:\nsys:x:3:\nadm:x:4:\ntty:x:5:\ndisk:x:6:\nlp:x:7:\nmail:x:8:\nnews:x:9:\nuucp:x:10:\nman:x:12:\nproxy:x:13:\nkmem:x:15:\ndialout:x:20:\nfax:x:21:\nvoice:x:22:\ncdrom:x:24:\nfloppy:x:25:\ntape:x:26:\nsudo:x:27:\naudio:x:29:\ndip:x:30:\nwww-data:x:33:\nbackup:x:34:\noperator:x:37:\nlist:x:38:\nirc:x:39:\nsrc:x:40:\nshadow:x:42:\nutmp:x:43:\nvideo:x:44:\nsasl:x:45:\nplugdev:x:46:\nstaff:x:50:\ngames:x:60:\nusers:x:100:\nnogroup:x:65534:\nssl-cert:x:101:\nftp:x:102:\njsmith:x:1000:\nupload:x:1001:\n"
+  - path: "/etc/group-"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399466
+    nlink: 1
+    content: "root:x:0:\ndaemon:x:1:\nbin:x:2:\nsys:x:3:\nadm:x:4:\ntty:x:5:\ndisk:x:6:\nlp:x:7:\nmail:x:8:\nnews:x:9:\nuucp:x:10:\nman:x:12:\nproxy:x:13:\nkmem:x:15:\ndialout:x:20:\nfax:x:21:\nvoice:x:22:\ncdrom:x:24:\nfloppy:x:25:\ntape:x:26:\nsudo:x:27:\naudio:x:29:\ndip:x:30:\nwww-data:x:33:\nbackup:x:34:\noperator:x:37:\nlist:x:38:\nirc:x:39:\nsrc:x:40:\nshadow:x:42:\nutmp:x:43:\nvideo:x:44:\nsasl:x:45:\nplugdev:x:46:\nstaff:x:50:\ngames:x:60:\nusers:x:100:\nnogroup:x:65534:\nssl-cert:x:101:\nftp:x:102:\njsmith:x:1000:\n"
+  - path: "/etc/gshadow"
+    mode: "0640"
+    owner: root
+    group: shadow
+    uid: 0
+    gid: 42
+    mtime: 1797399466
+    nlink: 1
+    size: 407
+    pattern: "\0"
+  - path: "/etc/gshadow-"
+    mode: "0640"
+    owner: root
+    group: shadow
+    uid: 0
+    gid: 42
+    mtime: 1797399466
+    nlink: 1
+    size: 396
+    pattern: "\0"
+  - path: "/etc/host.conf"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1794169200
+    nlink: 1
+    content: "multi on\n"
+  - path: "/etc/hostname"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797400979
+    nlink: 1
+    content: "nwt-ftp01\n"
+  - path: "/etc/hosts"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797400979
+    nlink: 1
+    content: "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\nfe00::\tip6-localnet\nff00::\tip6-mcastprefix\nff02::1\tip6-allnodes\nff02::2\tip6-allrouters\n10.231.9.10\tnwt-ftp01.northwind-trading.example nwt-ftp01\n"
+  - path: "/etc/hosts.allow"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+    content: "# /etc/hosts.allow: list of hosts that are allowed to access the system.\n#                   See the manual pages hosts_access(5) and hosts_options(5).\n#\n# Example:    ALL: LOCAL @some_netgroup\n#             ALL: .foobar.edu EXCEPT terminalserver.foobar.edu\n#\n# If you're going to protect the portmapper use the name \"rpcbind\" for the\n# daemon name. See rpcbind(8) and rpc.mountd(8) for further information.\n#\n\n"
+  - path: "/etc/hosts.deny"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+    content: "# /etc/hosts.deny: list of hosts that are _not_ allowed to access the system.\n#                  See the manual pages hosts_access(5) and hosts_options(5).\n#\n# Example:    ALL: some.host.name, .some.domain\n#             ALL EXCEPT in.fingerd: other.host.name, .other.domain\n#\n# If you're going to protect the portmapper use the name \"rpcbind\" for the\n# daemon name. See rpcbind(8) and rpc.mountd(8) for further information.\n#\n# The PARANOID wildcard matches any host whose name does not match its\n# address.\n#\n# You may wish to enable this to ensure any programs that don't\n# validate looked up hostnames still leave understandable logs. In past\n# versions of Debian this has been the default.\n# ALL: PARANOID\n\n"
+  - path: "/etc/init.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 2
+  - path: "/etc/issue"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1794169200
+    nlink: 1
+    content: "Debian GNU/Linux 13 \\n \\l\n\n"
+  - path: "/etc/issue.net"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1794169200
+    nlink: 1
+    content: "Debian GNU/Linux 13\n"
+  - path: "/etc/kernel"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1793626894
+    nlink: 3
+  - path: "/etc/ld.so.cache"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399466
+    nlink: 1
+    size: 4583
+    pattern: "\0"
+  - path: "/etc/ld.so.conf"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1791654999
+    nlink: 1
+    content: "include /etc/ld.so.conf.d/*.conf\n\n"
+  - path: "/etc/ld.so.conf.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 2
+  - path: "/etc/libaudit.conf"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1787993676
+    nlink: 1
+    content: "# This is the configuration file for libaudit tunables.\n# It is currently only used for the failure_action tunable.\n\n# failure_action can be: log, ignore, terminate\nfailure_action = ignore\n\n\n"
+  - path: "/etc/localtime"
+    type: symlink
+    mode: "0777"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 1
+    target: "/usr/share/zoneinfo/Etc/UTC"
+  - path: "/etc/login.defs"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1745058028
+    nlink: 1
+    content: "#\n# /etc/login.defs - Configuration control definitions for the shadow package.\n#\n\n# REQUIRED for useradd/userdel/usermod\n#   Directory where mailboxes reside, _or_ name of file, relative to the\n#   home directory.  If you _do_ define MAIL_DIR and MAIL_FILE,\n#   MAIL_DIR takes precedence.\n#\n#   Essentially:\n#      - MAIL_DIR defines the location of users mail spool files\n#        (for mbox use) by appending the username to MAIL_DIR as defined\n#        below.\n#      - MAIL_FILE defines the location of the users mail spool files as the\n#        fully-qualified filename obtained by prepending the user home\n#        directory before $MAIL_FILE\n#\n# NOTE: This is no more used for setting up users MAIL environment variable\n#       which is, starting from shadow 4.0.12-1 in Debian, entirely the\n#       job of the pam_mail PAM modules\n#       See default PAM configuration files provided for\n#       login, su, etc.\n#\n# This is a temporary situation: setting these variables will soon\n# move to /etc/default/useradd and the variables will then be\n# no more supported\nMAIL_DIR        /var/mail\n#MAIL_FILE      .mail\n\n#\n# Enable display of unknown usernames when login(1) failures are recorded.\n#\n# WARNING: Unknown usernames may become world readable.\n# See #290803 and #298773 for details about how this could become a security\n# concern\nLOG_UNKFAIL_ENAB\tno\n\n#\n# Enable logging of successful logins\n#\nLOG_OK_LOGINS\t\tno\n\n#\n# If defined, file which maps tty line to TERM environment parameter.\n# Each line of the file is in a format similar to \"vt100  tty01\".\n#\n#TTYTYPE_FILE\t/etc/ttytype\n\n#\n# If defined, file which inhibits all the usual chatter during the login\n# sequence.  If a full pathname, then hushed mode will be enabled if the\n# user's name or shell are found in the file.  If not a full pathname, then\n# hushed mode will be enabled if the file exists in the user's home directory.\n#\nHUSHLOGIN_FILE\t.hushlogin\n#HUSHLOGIN_FILE\t/etc/hushlogins\n\n#\n# *REQUIRED*  The default PATH settings, for superuser and normal users.\n#\n# (they are minimal, add the rest in the shell startup files)\nENV_SUPATH\tPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nENV_PATH\tPATH=/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games\n\n#\n# Terminal permissions for terminals after login(1).\n# These settings are ignored for remote and other logins.\n#\n#\tTTYGROUP\tLogin tty will be assigned this group ownership.\n#\tTTYPERM\t\tLogin tty will be set to this permission.\n#\n#TTYGROUP\ttty\nTTYPERM\t\t0600\n\n#\n# Login configuration initializations:\n#\n#\tERASECHAR\tTerminal ERASE character ('\\010' = backspace).\n#\tKILLCHAR\tTerminal KILL character ('\\025' = CTRL/U).\n#\n# The ERASECHAR and KILLCHAR are used only on System V machines.\n#\nERASECHAR\t0177\nKILLCHAR\t025\n\n# HOME_MODE is used by useradd(8) and newusers(8) to set the mode for new\n# home directories.\nHOME_MODE\t0700\n\n#\n# Password aging controls:\n#\n#\tPASS_MAX_DAYS\tMaximum number of days a password may be used.\n#\tPASS_MIN_DAYS\tMinimum number of days allowed between password changes.\n#\tPASS_WARN_AGE\tNumber of days warning given before a password expires.\n#\nPASS_MAX_DAYS\t99999\nPASS_MIN_DAYS\t0\nPASS_WARN_AGE\t7\n\n#\n# Min/max values for automatic uid selection in useradd(8)\n#\nUID_MIN\t\t\t 1000\nUID_MAX\t\t\t60000\n# System accounts\n#SYS_UID_MIN\t\t  101\n#SYS_UID_MAX\t\t  999\n# Extra per user uids\nSUB_UID_MIN\t\t   100000\nSUB_UID_MAX\t\t600100000\nSUB_UID_COUNT\t\t    65536\n\n#\n# Min/max values for automatic gid selection in groupadd(8)\n#\nGID_MIN\t\t\t 1000\nGID_MAX\t\t\t60000\n# System accounts\n#SYS_GID_MIN\t\t  101\n#SYS_GID_MAX\t\t  999\n# Extra per user group ids\nSUB_GID_MIN\t\t   100000\nSUB_GID_MAX\t\t600100000\nSUB_GID_COUNT\t\t    65536\n\n#\n# Max number of login(1) retries if password is bad\n# This will most likely be overriden by PAM, since the default pam_unix module\n# has it's own built in of 3 retries. However, this is a safe fallback in case\n# you are using an authentication module that does not enforce PAM_MAXTRIES.\n#\nLOGIN_RETRIES\t\t5\n\n#\n# Max time in seconds for login(1)\n#\nLOGIN_TIMEOUT\t\t60\n\n#\n# Which fields may be changed by regular users using chfn(1) - use\n# any combination of letters \"frwh\" (full name, room number, work\n# phone, home phone).  If not defined, no changes are allowed.\n# For backward compatibility, \"yes\" = \"rwh\" and \"no\" = \"frwh\".\n#\nCHFN_RESTRICT\t\trwh\n\n#\n# If set to MD5, MD5-based algorithm will be used for encrypting password\n# If set to SHA256, SHA256-based algorithm will be used for encrypting password\n# If set to SHA512, SHA512-based algorithm will be used for encrypting password\n# If set to BCRYPT, BCRYPT-based algorithm will be used for encrypting password\n# If set to YESCRYPT, YESCRYPT-based algorithm will be used for encrypting password\n# If set to DES, DES-based algorithm will be used for encrypting password (default)\n# MD5 and DES should not be used for new hashes, see crypt(5) for recommendations.\n# Overrides the MD5_CRYPT_ENAB option\n#\n# Note: It is recommended to use a value consistent with\n# the PAM modules configuration.\n#\nENCRYPT_METHOD YESCRYPT\n\n#\n# Should login be allowed if we can't cd to the home directory?\n# Default is no.\n#\nDEFAULT_HOME\tyes\n\n#\n# The pwck(8) utility emits a warning for any system account with a home\n# directory that does not exist.  Some system accounts intentionally do\n# not have a home directory.  Such accounts may have this string as\n# their home directory in /etc/passwd to avoid a spurious warning.\n#\nNONEXISTENT\t/nonexistent\n\n#\n# If defined, this command is run when removing a user.\n# It should remove any at/cron/print jobs etc. owned by\n# the user to be removed (passed as the first argument).\n#\n#USERDEL_CMD\t/usr/sbin/userdel_local\n\n#\n# If set to yes, userdel(8) will remove the user's group if it contains no more\n# members, and useradd(8) will create by default a group with the name of the\n# user.\n#\n# Other former uses of this variable are not used in PAM environments, such as\n# Debian.\n#\nUSERGROUPS_ENAB yes\n"
+  - path: "/etc/logrotate.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+  - path: "/etc/motd"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1794169200
+    nlink: 1
+    content: "\nThe programs included with the Debian GNU/Linux system are free software;\nthe exact distribution terms for each program are described in the\nindividual files in /usr/share/doc/*/copyright.\n\nDebian GNU/Linux comes with ABSOLUTELY NO WARRANTY, to the extent\npermitted by applicable law.\n"
+  - path: "/etc/mtab"
+    type: symlink
+    mode: "0777"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797400979
+    nlink: 1
+    target: "/proc/mounts"
+  - path: "/etc/networks"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+    content: "default\t\t0.0.0.0\nloopback\t127.0.0.0\nlink-local\t169.254.0.0\n\n"
+  - path: "/etc/nsswitch.conf"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1791654999
+    nlink: 1
+    content: "# /etc/nsswitch.conf\n#\n# Example configuration of GNU Name Service Switch functionality.\n# If you have the `glibc-doc-reference' and `info' packages installed, try:\n# `info libc \"Name Service Switch\"' for information about this file.\n\npasswd:         files\ngroup:          files\nshadow:         files\ngshadow:        files\n\nhosts:          files dns\nnetworks:       files\n\nprotocols:      db files\nservices:       db files\nethers:         db files\nrpc:            db files\n\nnetgroup:       nis\n"
+  - path: "/etc/opt"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 2
+  - path: "/etc/os-release"
+    type: symlink
+    mode: "0777"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1794169200
+    nlink: 1
+    target: "../usr/lib/os-release"
+  - path: "/etc/pam.conf"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1751218846
+    nlink: 1
+    content: "# ---------------------------------------------------------------------------#\n# /etc/pam.conf\t\t\t\t\t\t\t\t     #\n# ---------------------------------------------------------------------------#\n#\n# NOTE\n# ----\n#\n# NOTE: Most program use a file under the /etc/pam.d/ directory to setup their\n# PAM service modules. This file is used only if that directory does not exist.\n# ---------------------------------------------------------------------------#\n\n# Format:\n# serv.\tmodule\t   ctrl\t      module [path]\t...[args..]\t\t     #\n# name\ttype\t   flag\t\t\t\t\t\t\t     #\n\n"
+  - path: "/etc/pam.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+  - path: "/etc/passwd"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399466
+    nlink: 1
+    content: "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\nsys:x:3:3:sys:/dev:/usr/sbin/nologin\nsync:x:4:65534:sync:/bin:/bin/sync\ngames:x:5:60:games:/usr/games:/usr/sbin/nologin\nman:x:6:12:man:/var/cache/man:/usr/sbin/nologin\nlp:x:7:7:lp:/var/spool/lpd:/usr/sbin/nologin\nmail:x:8:8:mail:/var/mail:/usr/sbin/nologin\nnews:x:9:9:news:/var/spool/news:/usr/sbin/nologin\nuucp:x:10:10:uucp:/var/spool/uucp:/usr/sbin/nologin\nproxy:x:13:13:proxy:/bin:/usr/sbin/nologin\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\nbackup:x:34:34:backup:/var/backups:/usr/sbin/nologin\nlist:x:38:38:Mailing List Manager:/var/list:/usr/sbin/nologin\nirc:x:39:39:ircd:/run/ircd:/usr/sbin/nologin\n_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\nftp:x:100:102:ftp daemon:/srv/ftp:/usr/sbin/nologin\njsmith:x:1000:1000:John Smith:/home/jsmith:/bin/bash\nupload:x:1001:1001:Upload account:/home/upload:/bin/bash\n"
+  - path: "/etc/passwd-"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399466
+    nlink: 1
+    content: "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\nsys:x:3:3:sys:/dev:/usr/sbin/nologin\nsync:x:4:65534:sync:/bin:/bin/sync\ngames:x:5:60:games:/usr/games:/usr/sbin/nologin\nman:x:6:12:man:/var/cache/man:/usr/sbin/nologin\nlp:x:7:7:lp:/var/spool/lpd:/usr/sbin/nologin\nmail:x:8:8:mail:/var/mail:/usr/sbin/nologin\nnews:x:9:9:news:/var/spool/news:/usr/sbin/nologin\nuucp:x:10:10:uucp:/var/spool/uucp:/usr/sbin/nologin\nproxy:x:13:13:proxy:/bin:/usr/sbin/nologin\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\nbackup:x:34:34:backup:/var/backups:/usr/sbin/nologin\nlist:x:38:38:Mailing List Manager:/var/list:/usr/sbin/nologin\nirc:x:39:39:ircd:/run/ircd:/usr/sbin/nologin\n_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\nftp:x:100:102:ftp daemon:/srv/ftp:/usr/sbin/nologin\njsmith:x:1000:1000:John Smith:/home/jsmith:/bin/bash\n"
+  - path: "/etc/profile"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1794169200
+    nlink: 1
+    content: "# /etc/profile: system-wide .profile file for the Bourne shell (sh(1))\n# and Bourne compatible shells (bash(1), ksh(1), ash(1), ...).\n\nif [ \"$(id -u)\" -eq 0 ]; then\n  PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\nelse\n  PATH=\"/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games\"\nfi\nexport PATH\n\nif [ \"${PS1-}\" ]; then\n  if [ \"${BASH-}\" ] && [ \"$BASH\" != \"/bin/sh\" ]; then\n    # The file bash.bashrc already sets the default PS1.\n    # PS1='\\h:\\w\\$ '\n    if [ -f /etc/bash.bashrc ]; then\n      . /etc/bash.bashrc\n    fi\n  else\n    if [ \"$(id -u)\" -eq 0 ]; then\n      PS1='# '\n    else\n      PS1='$ '\n    fi\n  fi\nfi\n\nif [ -d /etc/profile.d ]; then\n  for i in $(run-parts --list --regex '^[a-zA-Z0-9_][a-zA-Z0-9._-]*\\.sh$' /etc/profile.d); do\n    if [ -r $i ]; then\n      . $i\n    fi\n  done\n  unset i\nfi\n"
+  - path: "/etc/profile.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1794169200
+    nlink: 2
+  - path: "/etc/protocols"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1666045145
+    nlink: 1
+    content: "# Internet (IP) protocols\n#\n# Updated from http://www.iana.org/assignments/protocol-numbers and other\n# sources.\n# New protocols will be added on request if they have been officially\n# assigned by IANA and are not historical.\n# If you need a huge list of used numbers please install the nmap package.\n\nip\t0\tIP\t\t# internet protocol, pseudo protocol number\nhopopt\t0\tHOPOPT\t\t# IPv6 Hop-by-Hop Option [RFC1883]\nicmp\t1\tICMP\t\t# internet control message protocol\nigmp\t2\tIGMP\t\t# Internet Group Management\nggp\t3\tGGP\t\t# gateway-gateway protocol\nipencap\t4\tIP-ENCAP\t# IP encapsulated in IP (officially ``IP'')\nst\t5\tST\t\t# ST datagram mode\ntcp\t6\tTCP\t\t# transmission control protocol\negp\t8\tEGP\t\t# exterior gateway protocol\nigp\t9\tIGP\t\t# any private interior gateway (Cisco)\npup\t12\tPUP\t\t# PARC universal packet protocol\nudp\t17\tUDP\t\t# user datagram protocol\nhmp\t20\tHMP\t\t# host monitoring protocol\nxns-idp\t22\tXNS-IDP\t\t# Xerox NS IDP\nrdp\t27\tRDP\t\t# \"reliable datagram\" protocol\niso-tp4\t29\tISO-TP4\t\t# ISO Transport Protocol class 4 [RFC905]\ndccp\t33\tDCCP\t\t# Datagram Congestion Control Prot. [RFC4340]\nxtp\t36\tXTP\t\t# Xpress Transfer Protocol\nddp\t37\tDDP\t\t# Datagram Delivery Protocol\nidpr-cmtp 38\tIDPR-CMTP\t# IDPR Control Message Transport\nipv6\t41\tIPv6\t\t# Internet Protocol, version 6\nipv6-route 43\tIPv6-Route\t# Routing Header for IPv6\nipv6-frag 44\tIPv6-Frag\t# Fragment Header for IPv6\nidrp\t45\tIDRP\t\t# Inter-Domain Routing Protocol\nrsvp\t46\tRSVP\t\t# Reservation Protocol\ngre\t47\tGRE\t\t# General Routing Encapsulation\nesp\t50\tIPSEC-ESP\t# Encap Security Payload [RFC2406]\nah\t51\tIPSEC-AH\t# Authentication Header [RFC2402]\nskip\t57\tSKIP\t\t# SKIP\nipv6-icmp 58\tIPv6-ICMP\t# ICMP for IPv6\nipv6-nonxt 59\tIPv6-NoNxt\t# No Next Header for IPv6\nipv6-opts 60\tIPv6-Opts\t# Destination Options for IPv6\nrspf\t73\tRSPF CPHB\t# Radio Shortest Path First (officially CPHB)\nvmtp\t81\tVMTP\t\t# Versatile Message Transport\neigrp\t88\tEIGRP\t\t# Enhanced Interior Routing Protocol (Cisco)\nospf\t89\tOSPFIGP\t\t# Open Shortest Path First IGP\nax.25\t93\tAX.25\t\t# AX.25 frames\nipip\t94\tIPIP\t\t# IP-within-IP Encapsulation Protocol\netherip\t97\tETHERIP\t\t# Ethernet-within-IP Encapsulation [RFC3378]\nencap\t98\tENCAP\t\t# Yet Another IP encapsulation [RFC1241]\n#\t99\t\t\t# any private encryption scheme\npim\t103\tPIM\t\t# Protocol Independent Multicast\nipcomp\t108\tIPCOMP\t\t# IP Payload Compression Protocol\nvrrp\t112\tVRRP\t\t# Virtual Router Redundancy Protocol [RFC5798]\nl2tp\t115\tL2TP\t\t# Layer Two Tunneling Protocol [RFC2661]\nisis\t124\tISIS\t\t# IS-IS over IPv4\nsctp\t132\tSCTP\t\t# Stream Control Transmission Protocol\nfc\t133\tFC\t\t# Fibre Channel\nmobility-header 135 Mobility-Header # Mobility Support for IPv6 [RFC3775]\nudplite\t136\tUDPLite\t\t# UDP-Lite [RFC3828]\nmpls-in-ip 137\tMPLS-in-IP\t# MPLS-in-IP [RFC4023]\nmanet\t138\t\t\t# MANET Protocols [RFC5498]\nhip\t139\tHIP\t\t# Host Identity Protocol\nshim6\t140\tShim6\t\t# Shim6 Protocol [RFC5533]\nwesp\t141\tWESP\t\t# Wrapped Encapsulating Security Payload\nrohc\t142\tROHC\t\t# Robust Header Compression\nethernet 143\tEthernet\t# Ethernet encapsulation for SRv6 [RFC8986]\n# The following entries have not been assigned by IANA but are used\n# internally by the Linux kernel.\nmptcp\t262\tMPTCP\t\t# Multipath TCP connection\n"
+  - path: "/etc/rc0.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+  - path: "/etc/rc1.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+  - path: "/etc/rc2.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+  - path: "/etc/rc3.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+  - path: "/etc/rc4.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+  - path: "/etc/rc5.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+  - path: "/etc/rc6.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+  - path: "/etc/rcS.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+  - path: "/etc/resolv.conf"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797400979
+    nlink: 1
+    size: 312
+    pattern: "\0"
+  - path: "/etc/rmt"
+    type: symlink
+    mode: "0777"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1734532634
+    nlink: 1
+    target: "/usr/sbin/rmt"
+  - path: "/etc/rpc"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1666045462
+    nlink: 1
+    content: "# This file contains user readable names that can be used in place of rpc\n# program numbers.\n\nportmapper\t100000\tportmap sunrpc rpcbind\nrstatd\t\t100001\trstat rstat_svc rup perfmeter\nrusersd\t\t100002\trusers\nnfs\t\t100003\tnfsprog\nypserv\t\t100004\typprog\nmountd\t\t100005\tmount showmount\nypbind\t\t100007\nwalld\t\t100008\trwall shutdown\nyppasswdd\t100009\typpasswd\netherstatd\t100010\tetherstat\nrquotad\t\t100011\trquotaprog quota rquota\nsprayd\t\t100012\tspray\n3270_mapper\t100013\nrje_mapper\t100014\nselection_svc\t100015\tselnsvc\ndatabase_svc\t100016\nrexd\t\t100017\trex\nalis\t\t100018\nsched\t\t100019\nllockmgr\t100020\nnlockmgr\t100021\nx25.inr\t\t100022\nstatmon\t\t100023\nstatus\t\t100024\nbootparam\t100026\nypupdated\t100028\typupdate\nkeyserv\t\t100029\tkeyserver\ntfsd\t\t100037 \nnsed\t\t100038\nnsemntd\t\t100039\nypxfrd\t\t100069\nnfs_acl\t\t100227\npcnfsd\t\t150001\namd\t\t300019\tamq\nsgi_fam\t\t391002\nugidd\t\t545580417\nfypxfrd\t\t600100069\tfreebsd-ypxfrd\nbwnfsd          788585389\n"
+  - path: "/etc/security"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 4
+  - path: "/etc/selinux"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 2
+  - path: "/etc/services"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1742079322
+    nlink: 1
+    content: "# Network services, Internet style\n#\n# Updated from https://www.iana.org/assignments/service-names-port-numbers/service-names-port-numbers.xhtml .\n#\n# New ports will be added on request if they have been officially assigned\n# by IANA and used in the real-world or are needed by a debian package.\n# If you need a huge list of used numbers please install the nmap package.\n\ntcpmux\t\t1/tcp\t\t\t\t# TCP port service multiplexer\necho\t\t7/tcp\necho\t\t7/udp\ndiscard\t\t9/tcp\t\tsink null\ndiscard\t\t9/udp\t\tsink null\nsystat\t\t11/tcp\t\tusers\ndaytime\t\t13/tcp\ndaytime\t\t13/udp\nnetstat\t\t15/tcp\nqotd\t\t17/tcp\t\tquote\nchargen\t\t19/tcp\t\tttytst source\nchargen\t\t19/udp\t\tttytst source\nftp-data\t20/tcp\nftp\t\t21/tcp\nfsp\t\t21/udp\t\tfspd\nssh\t\t22/tcp\t\t\t\t# SSH Remote Login Protocol\ntelnet\t\t23/tcp\nsmtp\t\t25/tcp\t\tmail\ntime\t\t37/tcp\t\ttimserver\ntime\t\t37/udp\t\ttimserver\nwhois\t\t43/tcp\t\tnicname\ntacacs\t\t49/tcp\t\t\t\t# Login Host Protocol (TACACS)\ntacacs\t\t49/udp\ndomain\t\t53/tcp\t\t\t\t# Domain Name Server\ndomain\t\t53/udp\nbootps\t\t67/udp\nbootpc\t\t68/udp\ntftp\t\t69/udp\ngopher\t\t70/tcp\t\t\t\t# Internet Gopher\nfinger\t\t79/tcp\nhttp\t\t80/tcp\t\twww\t\t# WorldWideWeb HTTP\nkerberos\t88/tcp\t\tkerberos5 krb5 kerberos-sec\t# Kerberos v5\nkerberos\t88/udp\t\tkerberos5 krb5 kerberos-sec\t# Kerberos v5\niso-tsap\t102/tcp\t\ttsap\t\t# part of ISODE\nacr-nema\t104/tcp\t\tdicom\t\t# Digital Imag. & Comm. 300\npop3\t\t110/tcp\t\tpop-3\t\t# POP version 3\nsunrpc\t\t111/tcp\t\tportmapper\t# RPC 4.0 portmapper\nsunrpc\t\t111/udp\t\tportmapper\nauth\t\t113/tcp\t\tauthentication tap ident\nnntp\t\t119/tcp\t\treadnews untp\t# USENET News Transfer Protocol\nntp\t\t123/udp\t\t\t\t# Network Time Protocol\nepmap\t\t135/tcp\t\tloc-srv\t\t# DCE endpoint resolution\nnetbios-ns\t137/udp\t\t\t\t# NETBIOS Name Service\nnetbios-dgm\t138/udp\t\t\t\t# NETBIOS Datagram Service\nnetbios-ssn\t139/tcp\t\t\t\t# NETBIOS session service\nimap2\t\t143/tcp\t\timap\t\t# Interim Mail Access P 2 and 4\nsnmp\t\t161/tcp\t\t\t\t# Simple Net Mgmt Protocol\nsnmp\t\t161/udp\nsnmp-trap\t162/tcp\t\tsnmptrap\t# Traps for SNMP\nsnmp-trap\t162/udp\t\tsnmptrap\ncmip-man\t163/tcp\t\t\t\t# ISO mgmt over IP (CMOT)\ncmip-man\t163/udp\ncmip-agent\t164/tcp\ncmip-agent\t164/udp\nmailq\t\t174/tcp\t\t\t# Mailer transport queue for Zmailer\nxdmcp\t\t177/udp\t\t\t# X Display Manager Control Protocol\nbgp\t\t179/tcp\t\t\t\t# Border Gateway Protocol\nsmux\t\t199/tcp\t\t\t\t# SNMP Unix Multiplexer\nqmtp\t\t209/tcp\t\t\t\t# Quick Mail Transfer Protocol\nz3950\t\t210/tcp\t\twais\t\t# NISO Z39.50 database\nipx\t\t213/udp\t\t\t\t# IPX [RFC1234]\nptp-event\t319/udp\nptp-general\t320/udp\npawserv\t\t345/tcp\t\t\t\t# Perf Analysis Workbench\nzserv\t\t346/tcp\t\t\t\t# Zebra server\nrpc2portmap\t369/tcp\nrpc2portmap\t369/udp\t\t\t\t# Coda portmapper\ncodaauth2\t370/tcp\ncodaauth2\t370/udp\t\t\t\t# Coda authentication server\nclearcase\t371/udp\t\tClearcase\nldap\t\t389/tcp\t\t\t# Lightweight Directory Access Protocol\nldap\t\t389/udp\nsvrloc\t\t427/tcp\t\t\t\t# Server Location\nsvrloc\t\t427/udp\nhttps\t\t443/tcp\t\t\t\t# http protocol over TLS/SSL\nhttps\t\t443/udp\t\t\t\t# HTTP/3\nsnpp\t\t444/tcp\t\t\t\t# Simple Network Paging Protocol\nmicrosoft-ds\t445/tcp\t\t\t\t# Microsoft Naked CIFS\nkpasswd\t\t464/tcp\nkpasswd\t\t464/udp\nsubmissions\t465/tcp\t\tssmtp smtps urd # Submission over TLS [RFC8314]\nsaft\t\t487/tcp\t\t\t# Simple Asynchronous File Transfer\nisakmp\t\t500/udp\t\t\t\t# IPSEC key management\nrtsp\t\t554/tcp\t\t\t# Real Time Stream Control Protocol\nrtsp\t\t554/udp\nnqs\t\t607/tcp\t\t\t\t# Network Queuing system\nasf-rmcp\t623/udp\t\t# ASF Remote Management and Control Protocol\nqmqp\t\t628/tcp\nipp\t\t631/tcp\t\t\t\t# Internet Printing Protocol\nldp\t\t646/tcp\t\t\t\t# Label Distribution Protocol\nldp\t\t646/udp\n#\n# UNIX specific services\n#\nexec\t\t512/tcp\nbiff\t\t512/udp\t\tcomsat\nlogin\t\t513/tcp\nwho\t\t513/udp\t\twhod\nshell\t\t514/tcp\t\tcmd syslog\t# no passwords used\nsyslog\t\t514/udp\nprinter\t\t515/tcp\t\tspooler\t\t# line printer spooler\ntalk\t\t517/udp\nntalk\t\t518/udp\nroute\t\t520/udp\t\trouter routed\t# RIP\ngdomap\t\t538/tcp\t\t\t\t# GNUstep distributed objects\ngdomap\t\t538/udp\nuucp\t\t540/tcp\t\tuucpd\t\t# uucp daemon\nklogin\t\t543/tcp\t\t\t\t# Kerberized `rlogin' (v5)\nkshell\t\t544/tcp\t\tkrcmd\t\t# Kerberized `rsh' (v5)\ndhcpv6-client\t546/udp\ndhcpv6-server\t547/udp\nafpovertcp\t548/tcp\t\t\t\t# AFP over TCP\nnntps\t\t563/tcp\t\tsnntp\t\t# NNTP over SSL\nsubmission\t587/tcp\t\t\t\t# Submission [RFC4409]\nldaps\t\t636/tcp\t\t\t\t# LDAP over SSL\nldaps\t\t636/udp\ntinc\t\t655/tcp\t\t\t\t# tinc control port\ntinc\t\t655/udp\nsilc\t\t706/tcp\nkerberos-adm\t749/tcp\t\t\t\t# Kerberos `kadmin' (v5)\n#\ndomain-s\t853/tcp\t\t\t\t# DNS over TLS [RFC7858]\ndomain-s\t853/udp\t\t\t\t# DNS over DTLS [RFC8094]\nrsync\t\t873/tcp\nftps-data\t989/tcp\t\t\t\t# FTP over SSL (data)\nftps\t\t990/tcp\ntelnets\t\t992/tcp\t\t\t\t# Telnet over SSL\nimaps\t\t993/tcp\t\t\t\t# IMAP over SSL\npop3s\t\t995/tcp\t\t\t\t# POP-3 over SSL\n#\n# From ``Assigned Numbers'':\n#\n#> The Registered Ports are not controlled by the IANA and on most systems\n#> can be used by ordinary user processes or programs executed by ordinary\n#> users.\n#\n#> Ports are used in the TCP [45,106] to name the ends of logical\n#> connections which carry long term conversations.  For the purpose of\n#> providing services to unknown callers, a service contact port is\n#> defined.  This list specifies the port used by the server process as its\n#> contact port.  While the IANA can not control uses of these ports it\n#> does register or list uses of these ports as a convienence to the\n#> community.\n#\nsocks\t\t1080/tcp\t\t\t# socks proxy server\nproofd\t\t1093/tcp\nrootd\t\t1094/tcp\nopenvpn\t\t1194/tcp\nopenvpn\t\t1194/udp\nrmiregistry\t1099/tcp\t\t\t# Java RMI Registry\nlotusnote\t1352/tcp\tlotusnotes\t# Lotus Note\nms-sql-s\t1433/tcp\t\t\t# Microsoft SQL Server\nms-sql-m\t1434/udp\t\t\t# Microsoft SQL Monitor\ningreslock\t1524/tcp\ndatametrics\t1645/tcp\told-radius\ndatametrics\t1645/udp\told-radius\nsa-msg-port\t1646/tcp\told-radacct\nsa-msg-port\t1646/udp\told-radacct\nkermit\t\t1649/tcp\ngroupwise\t1677/tcp\nl2f\t\t1701/udp\tl2tp\nradius\t\t1812/tcp\nradius\t\t1812/udp\nradius-acct\t1813/tcp\tradacct\t\t# Radius Accounting\nradius-acct\t1813/udp\tradacct\ncisco-sccp\t2000/tcp\t\t\t# Cisco SCCP\nnfs\t\t2049/tcp\t\t\t# Network File System\nnfs\t\t2049/udp\t\t\t# Network File System\ngnunet\t\t2086/tcp\ngnunet\t\t2086/udp\nrtcm-sc104\t2101/tcp\t\t\t# RTCM SC-104 IANA 1/29/99\nrtcm-sc104\t2101/udp\ngsigatekeeper\t2119/tcp\ngris\t\t2135/tcp\t\t# Grid Resource Information Server\ncvspserver\t2401/tcp\t\t\t# CVS client/server operations\nvenus\t\t2430/tcp\t\t\t# codacon port\nvenus\t\t2430/udp\t\t\t# Venus callback/wbc interface\nvenus-se\t2431/tcp\t\t\t# tcp side effects\nvenus-se\t2431/udp\t\t\t# udp sftp side effect\ncodasrv\t\t2432/tcp\t\t\t# not used\ncodasrv\t\t2432/udp\t\t\t# server port\ncodasrv-se\t2433/tcp\t\t\t# tcp side effects\ncodasrv-se\t2433/udp\t\t\t# udp sftp side effect\nmon\t\t2583/tcp\t\t\t# MON traps\nmon\t\t2583/udp\ndict\t\t2628/tcp\t\t\t# Dictionary server\nf5-globalsite\t2792/tcp\ngsiftp\t\t2811/tcp\ngpsd\t\t2947/tcp\ngds-db\t\t3050/tcp\tgds_db\t\t# InterBase server\nicpv2\t\t3130/udp\ticp\t\t# Internet Cache Protocol\nisns\t\t3205/tcp\t\t\t# iSNS Server Port\nisns\t\t3205/udp\t\t\t# iSNS Server Port\niscsi-target\t3260/tcp\nmysql\t\t3306/tcp\nms-wbt-server\t3389/tcp\nnut\t\t3493/tcp\t\t\t# Network UPS Tools\nnut\t\t3493/udp\ndistcc\t\t3632/tcp\t\t\t# distributed compiler\ndaap\t\t3689/tcp\t\t\t# Digital Audio Access Protocol\nsvn\t\t3690/tcp\tsubversion\t# Subversion protocol\nsuucp\t\t4031/tcp\t\t\t# UUCP over SSL\nsysrqd\t\t4094/tcp\t\t\t# sysrq daemon\nsieve\t\t4190/tcp\t\t\t# ManageSieve Protocol\nepmd\t\t4369/tcp\t\t\t# Erlang Port Mapper Daemon\nremctl\t\t4373/tcp\t\t# Remote Authenticated Command Service\nf5-iquery\t4353/tcp\t\t\t# F5 iQuery\nntske\t\t4460/tcp\t# Network Time Security Key Establishment\nipsec-nat-t\t4500/udp\t\t\t# IPsec NAT-Traversal [RFC3947]\niax\t\t4569/udp\t\t\t# Inter-Asterisk eXchange\nmtn\t\t4691/tcp\t\t\t# monotone Netsync Protocol\nradmin-port\t4899/tcp\t\t\t# RAdmin Port\nsip\t\t5060/tcp\t\t\t# Session Initiation Protocol\nsip\t\t5060/udp\nsip-tls\t\t5061/tcp\nsip-tls\t\t5061/udp\nxmpp-client\t5222/tcp\tjabber-client\t# Jabber Client Connection\nxmpp-server\t5269/tcp\tjabber-server\t# Jabber Server Connection\ncfengine\t5308/tcp\nmdns\t\t5353/udp\t\t\t# Multicast DNS\npostgresql\t5432/tcp\tpostgres\t# PostgreSQL Database\nfreeciv\t\t5556/tcp\trptp\t\t# Freeciv gameplay\namqps\t\t5671/tcp\t\t\t# AMQP protocol over TLS/SSL\namqp\t\t5672/tcp\namqp\t\t5672/sctp\ncoap\t\t5683/tcp\t\t# Constrained Application Protocol\ncoap\t\t5683/udp\t\t# Constrained Application Protocol\ncoaps\t\t5684/tcp\t\t\t# TLS-secured CoAP\ncoaps\t\t5684/udp\t\t\t# DTLS-secured CoAP\nx11\t\t6000/tcp\tx11-0\t\t# X Window System\nx11-1\t\t6001/tcp\nx11-2\t\t6002/tcp\nx11-3\t\t6003/tcp\nx11-4\t\t6004/tcp\nx11-5\t\t6005/tcp\nx11-6\t\t6006/tcp\nx11-7\t\t6007/tcp\ngnutella-svc\t6346/tcp\t\t\t# gnutella\ngnutella-svc\t6346/udp\ngnutella-rtr\t6347/tcp\t\t\t# gnutella\ngnutella-rtr\t6347/udp\nredis\t\t6379/tcp\nsge-qmaster\t6444/tcp\tsge_qmaster\t# Grid Engine Qmaster Service\nsge-execd\t6445/tcp\tsge_execd\t# Grid Engine Execution Service\nmysql-proxy\t6446/tcp\t\t\t# MySQL Proxy\nbabel\t\t6696/udp\t\t\t# Babel Routing Protocol\nircs-u\t\t6697/tcp\t\t# Internet Relay Chat via TLS/SSL\nbbs\t\t7000/tcp\nafs3-fileserver 7000/udp\nafs3-callback\t7001/udp\t\t\t# callbacks to cache managers\nafs3-prserver\t7002/udp\t\t\t# users & groups database\nafs3-vlserver\t7003/udp\t\t\t# volume location database\nafs3-kaserver\t7004/udp\t\t\t# AFS/Kerberos authentication\nafs3-volser\t7005/udp\t\t\t# volume managment server\nafs3-bos\t7007/udp\t\t\t# basic overseer process\nafs3-update\t7008/udp\t\t\t# server-to-server updater\nafs3-rmtsys\t7009/udp\t\t\t# remote cache manager service\nfont-service\t7100/tcp\txfs\t\t# X Font Service\nhttp-alt\t8080/tcp\twebcache\t# WWW caching service\npuppet\t\t8140/tcp\t\t\t# The Puppet master service\nbacula-dir\t9101/tcp\t\t\t# Bacula Director\nbacula-fd\t9102/tcp\t\t\t# Bacula File Daemon\nbacula-sd\t9103/tcp\t\t\t# Bacula Storage Daemon\nxmms2\t\t9667/tcp\t# Cross-platform Music Multiplexing System\nnbd\t\t10809/tcp\t\t\t# Linux Network Block Device\nzabbix-agent\t10050/tcp\t\t\t# Zabbix Agent\nzabbix-trapper\t10051/tcp\t\t\t# Zabbix Trapper\namanda\t\t10080/tcp\t\t\t# amanda backup services\ndicom\t\t11112/tcp\nhkp\t\t11371/tcp\t\t\t# OpenPGP HTTP Keyserver\ndb-lsp\t\t17500/tcp\t\t\t# Dropbox LanSync Protocol\ndcap\t\t22125/tcp\t\t\t# dCache Access Protocol\ngsidcap\t\t22128/tcp\t\t\t# GSI dCache Access Protocol\nwnn6\t\t22273/tcp\t\t\t# wnn6\n\n#\n# Datagram Delivery Protocol services\n#\nrtmp\t\t1/ddp\t\t\t# Routing Table Maintenance Protocol\nnbp\t\t2/ddp\t\t\t# Name Binding Protocol\necho\t\t4/ddp\t\t\t# AppleTalk Echo Protocol\nzip\t\t6/ddp\t\t\t# Zone Information Protocol\n\n#=========================================================================\n# The remaining port numbers are not as allocated by IANA.\n#=========================================================================\n\n# Kerberos (Project Athena/MIT) services\nkerberos4\t750/udp\t\tkerberos-iv kdc\t# Kerberos (server)\nkerberos4\t750/tcp\t\tkerberos-iv kdc\nkerberos-master\t751/udp\t\tkerberos_master\t# Kerberos authentication\nkerberos-master\t751/tcp\npasswd-server\t752/udp\t\tpasswd_server\t# Kerberos passwd server\nkrb-prop\t754/tcp\t\tkrb_prop krb5_prop hprop # Kerberos slave propagation\nzephyr-srv\t2102/udp\t\t\t# Zephyr server\nzephyr-clt\t2103/udp\t\t\t# Zephyr serv-hm connection\nzephyr-hm\t2104/udp\t\t\t# Zephyr hostmanager\niprop\t\t2121/tcp\t\t\t# incremental propagation\nsupfilesrv\t871/tcp\t\t\t# Software Upgrade Protocol server\nsupfiledbg\t1127/tcp\t\t# Software Upgrade Protocol debugging\n\n#\n# Services added for the Debian GNU/Linux distribution\n#\npoppassd\t106/tcp\t\t\t\t# Eudora\nmoira-db\t775/tcp\t\tmoira_db\t# Moira database\nmoira-update\t777/tcp\t\tmoira_update\t# Moira update protocol\nmoira-ureg\t779/udp\t\tmoira_ureg\t# Moira user registration\nspamd\t\t783/tcp\t\t\t\t# spamassassin daemon\nskkserv\t\t1178/tcp\t\t\t# skk jisho server port\npredict\t\t1210/udp\t\t\t# predict -- satellite tracking\nrmtcfg\t\t1236/tcp\t\t\t# Gracilis Packeten remote config server\nxtel\t\t1313/tcp\t\t\t# french minitel\nxtelw\t\t1314/tcp\t\t\t# french minitel\nzebrasrv\t2600/tcp\t\t\t# zebra service\nzebra\t\t2601/tcp\t\t\t# zebra vty\nripd\t\t2602/tcp\t\t\t# ripd vty (zebra)\nripngd\t\t2603/tcp\t\t\t# ripngd vty (zebra)\nospfd\t\t2604/tcp\t\t\t# ospfd vty (zebra)\nbgpd\t\t2605/tcp\t\t\t# bgpd vty (zebra)\nospf6d\t\t2606/tcp\t\t\t# ospf6d vty (zebra)\nospfapi\t\t2607/tcp\t\t\t# OSPF-API\nisisd\t\t2608/tcp\t\t\t# ISISd vty (zebra)\nfax\t\t4557/tcp\t\t\t# FAX transmission service (old)\nhylafax\t\t4559/tcp\t\t\t# HylaFAX client-server protocol (new)\nmunin\t\t4949/tcp\tlrrd\t\t# Munin\nrplay\t\t5555/udp\t\t\t# RPlay audio service\nnrpe\t\t5666/tcp\t\t\t# Nagios Remote Plugin Executor\nnsca\t\t5667/tcp\t\t\t# Nagios Agent - NSCA\ncanna\t\t5680/tcp\t\t\t# cannaserver\nsyslog-tls\t6514/tcp\t\t\t# Syslog over TLS [RFC5425]\nsane-port\t6566/tcp\tsane saned\t# SANE network scanner daemon\nircd\t\t6667/tcp\t\t\t# Internet Relay Chat\nzope-ftp\t8021/tcp\t\t\t# zope management by ftp\ntproxy\t\t8081/tcp\t\t\t# Transparent Proxy\nomniorb\t\t8088/tcp\t\t\t# OmniORB\nclc-build-daemon 8990/tcp\t\t\t# Common lisp build daemon\nxinetd\t\t9098/tcp\ngit\t\t9418/tcp\t\t\t# Git Version Control System\nzope\t\t9673/tcp\t\t\t# zope server\nwebmin\t\t10000/tcp\nkamanda\t\t10081/tcp\t\t\t# amanda backup services (Kerberos)\namandaidx\t10082/tcp\t\t\t# amanda backup services\namidxtape\t10083/tcp\t\t\t# amanda backup services\nsgi-cmsd\t17001/udp\t\t# Cluster membership services daemon\nsgi-crsd\t17002/udp\nsgi-gcd\t\t17003/udp\t\t\t# SGI Group membership daemon\nsgi-cad\t\t17004/tcp\t\t\t# Cluster Admin daemon\nbinkp\t\t24554/tcp\t\t\t# binkp fidonet protocol\nasp\t\t27374/tcp\t\t\t# Address Search Protocol\nasp\t\t27374/udp\ncsync2\t\t30865/tcp\t\t\t# cluster synchronization tool\ndircproxy\t57000/tcp\t\t\t# Detachable IRC Proxy\ntfido\t\t60177/tcp\t\t\t# fidonet EMSI over telnet\nfido\t\t60179/tcp\t\t\t# fidonet EMSI over TCP\n\n# Local services\n"
+  - path: "/etc/shadow"
+    mode: "0640"
+    owner: root
+    group: shadow
+    uid: 0
+    gid: 42
+    mtime: 1797399466
+    nlink: 1
+    size: 692
+    pattern: "\0"
+  - path: "/etc/shadow-"
+    mode: "0640"
+    owner: root
+    group: shadow
+    uid: 0
+    gid: 42
+    mtime: 1797399466
+    nlink: 1
+    size: 520
+    pattern: "\0"
+  - path: "/etc/shells"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 1
+    content: "# /etc/shells: valid login shells\n/bin/sh\n/usr/bin/sh\n/bin/bash\n/usr/bin/bash\n/bin/rbash\n/usr/bin/rbash\n/usr/bin/dash\n"
+  - path: "/etc/skel"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 2
+  - path: "/etc/ssl"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 4
+  - path: "/etc/subgid"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399466
+    nlink: 1
+    content: "jsmith:100000:65536\nupload:165536:65536\n"
+  - path: "/etc/subgid-"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399466
+    nlink: 1
+    content: "jsmith:100000:65536\n"
+  - path: "/etc/subuid"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399466
+    nlink: 1
+    content: "jsmith:100000:65536\nupload:165536:65536\n"
+  - path: "/etc/subuid-"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399466
+    nlink: 1
+    content: "jsmith:100000:65536\n"
+  - path: "/etc/sysctl.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 2
+  - path: "/etc/systemd"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1755697141
+    nlink: 1
+  - path: "/etc/terminfo"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 2
+  - path: "/etc/update-motd.d"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1795392000
+    nlink: 2
+  - path: "/etc/vsftpd"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797400979
+    nlink: 3
+  - path: "/etc/vsftpd.conf"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797400979
+    nlink: 1
+    content: "# Example config file /etc/vsftpd.conf\n#\n# The default compiled in settings are fairly paranoid. This sample file\n# loosens things up a bit, to make the ftp daemon more usable.\n# Please see vsftpd.conf.5 for all compiled in defaults.\n#\n# READ THIS: This example file is NOT an exhaustive list of vsftpd options.\n# Please read the vsftpd.conf.5 manual page to get a full idea of vsftpd's\n# capabilities.\n#\n#\n# Run standalone?  vsftpd can run either from an inetd or as a standalone\n# daemon started from an initscript.\nlisten=YES\n#\n# This directive enables listening on IPv6 sockets. By default, listening\n# on the IPv6 \"any\" address (::) will accept connections from both IPv6\n# and IPv4 clients. It is not necessary to listen on *both* IPv4 and IPv6\n# sockets. If you want that (perhaps because you want to listen on specific\n# addresses) then you must run two copies of vsftpd with two configuration\n# files.\nlisten_ipv6=NO\n#\n# Allow anonymous FTP? (Disabled by default).\nanonymous_enable=NO\n#\n# Uncomment this to allow local users to log in.\nlocal_enable=YES\n#\n# Uncomment this to enable any form of FTP write command.\n#write_enable=YES\n#\n# Default umask for local users is 077. You may wish to change this to 022,\n# if your users expect that (022 is used by most other ftpd's)\n#local_umask=022\n#\n# Uncomment this to allow the anonymous FTP user to upload files. This only\n# has an effect if the above global write enable is activated. Also, you will\n# obviously need to create a directory writable by the FTP user.\n#anon_upload_enable=YES\n#\n# Uncomment this if you want the anonymous FTP user to be able to create\n# new directories.\n#anon_mkdir_write_enable=YES\n#\n# Activate directory messages - messages given to remote users when they\n# go into a certain directory.\ndirmessage_enable=YES\n#\n# If enabled, vsftpd will display directory listings with the time\n# in  your  local  time  zone.  The default is to display GMT. The\n# times returned by the MDTM FTP command are also affected by this\n# option.\nuse_localtime=YES\n#\n# Activate logging of uploads/downloads.\nxferlog_enable=YES\n#\n# Make sure PORT transfer connections originate from port 20 (ftp-data).\nconnect_from_port_20=YES\n#\n# If you want, you can arrange for uploaded anonymous files to be owned by\n# a different user. Note! Using \"root\" for uploaded files is not\n# recommended!\n#chown_uploads=YES\n#chown_username=whoever\n#\n# You may override where the log file goes if you like. The default is shown\n# below.\n#xferlog_file=/var/log/vsftpd.log\n#\n# If you want, you can have your log file in standard ftpd xferlog format.\n# Note that the default log file location is /var/log/xferlog in this case.\n#xferlog_std_format=YES\n#\n# You may change the default value for timing out an idle session.\n#idle_session_timeout=600\n#\n# You may change the default value for timing out a data connection.\n#data_connection_timeout=120\n#\n# It is recommended that you define on your system a unique user which the\n# ftp server can use as a totally isolated and unprivileged user.\n#nopriv_user=ftpsecure\n#\n# Enable this and the server will recognise asynchronous ABOR requests. Not\n# recommended for security (the code is non-trivial). Not enabling it,\n# however, may confuse older FTP clients.\n#async_abor_enable=YES\n#\n# By default the server will pretend to allow ASCII mode but in fact ignore\n# the request. Turn on the below options to have the server actually do ASCII\n# mangling on files when in ASCII mode.\n# Beware that on some FTP servers, ASCII support allows a denial of service\n# attack (DoS) via the command \"SIZE /big/file\" in ASCII mode. vsftpd\n# predicted this attack and has always been safe, reporting the size of the\n# raw file.\n# ASCII mangling is a horrible feature of the protocol.\n#ascii_upload_enable=YES\n#ascii_download_enable=YES\n#\n# You may fully customise the login banner string:\n#ftpd_banner=Welcome to blah FTP service.\n#\n# You may specify a file of disallowed anonymous e-mail addresses. Apparently\n# useful for combatting certain DoS attacks.\n#deny_email_enable=YES\n# (default follows)\n#banned_email_file=/etc/vsftpd.banned_emails\n#\n# You may restrict local users to their home directories.  See the FAQ for\n# the possible risks in this before using chroot_local_user or\n# chroot_list_enable below.\n#chroot_local_user=YES\n#\n# You may specify an explicit list of local users to chroot() to their home\n# directory. If chroot_local_user is YES, then this list becomes a list of\n# users to NOT chroot().\n# (Warning! chroot'ing can be very dangerous. If using chroot, make sure that\n# the user does not have write access to the top level directory within the\n# chroot)\n#chroot_local_user=YES\n#chroot_list_enable=YES\n# (default follows)\n#chroot_list_file=/etc/vsftpd.chroot_list\n#\n# You may activate the \"-R\" option to the builtin ls. This is disabled by\n# default to avoid remote users being able to cause excessive I/O on large\n# sites. However, some broken FTP clients such as \"ncftp\" and \"mirror\" assume\n# the presence of the \"-R\" option, so there is a strong case for enabling it.\n#ls_recurse_enable=YES\n#\n# Customization\n#\n# Some of vsftpd's settings don't fit the filesystem layout by\n# default.\n#\n# This option should be the name of a directory which is empty.  Also, the\n# directory should not be writable by the ftp user. This directory is used\n# as a secure chroot() jail at times vsftpd does not require filesystem\n# access.\nsecure_chroot_dir=/var/run/vsftpd/empty\n#\n# This string is the name of the PAM service vsftpd will use.\npam_service_name=vsftpd\n#\n# This option specifies the location of the RSA certificate to use for SSL\n# encrypted connections.\nrsa_cert_file=/etc/vsftpd/tls/cert.pem\nrsa_private_key_file=/etc/vsftpd/tls/key.pem\nssl_enable=YES\n\n#\n# Uncomment this to indicate that vsftpd use a utf8 filesystem.\n#utf8_filesystem=YES\n# rshlab\npasv_enable=YES\npasv_min_port=18141\npasv_max_port=18144\npasv_address=127.0.0.1\nallow_anon_ssl=NO\nforce_local_data_ssl=NO\nforce_local_logins_ssl=NO\nisolate=NO\nisolate_network=NO\nseccomp_sandbox=NO\n"
+  - path: "/etc/vsftpd.conf.debian"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399466
+    nlink: 1
+    content: "# Example config file /etc/vsftpd.conf\n#\n# The default compiled in settings are fairly paranoid. This sample file\n# loosens things up a bit, to make the ftp daemon more usable.\n# Please see vsftpd.conf.5 for all compiled in defaults.\n#\n# READ THIS: This example file is NOT an exhaustive list of vsftpd options.\n# Please read the vsftpd.conf.5 manual page to get a full idea of vsftpd's\n# capabilities.\n#\n#\n# Run standalone?  vsftpd can run either from an inetd or as a standalone\n# daemon started from an initscript.\nlisten=NO\n#\n# This directive enables listening on IPv6 sockets. By default, listening\n# on the IPv6 \"any\" address (::) will accept connections from both IPv6\n# and IPv4 clients. It is not necessary to listen on *both* IPv4 and IPv6\n# sockets. If you want that (perhaps because you want to listen on specific\n# addresses) then you must run two copies of vsftpd with two configuration\n# files.\nlisten_ipv6=YES\n#\n# Allow anonymous FTP? (Disabled by default).\nanonymous_enable=NO\n#\n# Uncomment this to allow local users to log in.\nlocal_enable=YES\n#\n# Uncomment this to enable any form of FTP write command.\n#write_enable=YES\n#\n# Default umask for local users is 077. You may wish to change this to 022,\n# if your users expect that (022 is used by most other ftpd's)\n#local_umask=022\n#\n# Uncomment this to allow the anonymous FTP user to upload files. This only\n# has an effect if the above global write enable is activated. Also, you will\n# obviously need to create a directory writable by the FTP user.\n#anon_upload_enable=YES\n#\n# Uncomment this if you want the anonymous FTP user to be able to create\n# new directories.\n#anon_mkdir_write_enable=YES\n#\n# Activate directory messages - messages given to remote users when they\n# go into a certain directory.\ndirmessage_enable=YES\n#\n# If enabled, vsftpd will display directory listings with the time\n# in  your  local  time  zone.  The default is to display GMT. The\n# times returned by the MDTM FTP command are also affected by this\n# option.\nuse_localtime=YES\n#\n# Activate logging of uploads/downloads.\nxferlog_enable=YES\n#\n# Make sure PORT transfer connections originate from port 20 (ftp-data).\nconnect_from_port_20=YES\n#\n# If you want, you can arrange for uploaded anonymous files to be owned by\n# a different user. Note! Using \"root\" for uploaded files is not\n# recommended!\n#chown_uploads=YES\n#chown_username=whoever\n#\n# You may override where the log file goes if you like. The default is shown\n# below.\n#xferlog_file=/var/log/vsftpd.log\n#\n# If you want, you can have your log file in standard ftpd xferlog format.\n# Note that the default log file location is /var/log/xferlog in this case.\n#xferlog_std_format=YES\n#\n# You may change the default value for timing out an idle session.\n#idle_session_timeout=600\n#\n# You may change the default value for timing out a data connection.\n#data_connection_timeout=120\n#\n# It is recommended that you define on your system a unique user which the\n# ftp server can use as a totally isolated and unprivileged user.\n#nopriv_user=ftpsecure\n#\n# Enable this and the server will recognise asynchronous ABOR requests. Not\n# recommended for security (the code is non-trivial). Not enabling it,\n# however, may confuse older FTP clients.\n#async_abor_enable=YES\n#\n# By default the server will pretend to allow ASCII mode but in fact ignore\n# the request. Turn on the below options to have the server actually do ASCII\n# mangling on files when in ASCII mode.\n# Beware that on some FTP servers, ASCII support allows a denial of service\n# attack (DoS) via the command \"SIZE /big/file\" in ASCII mode. vsftpd\n# predicted this attack and has always been safe, reporting the size of the\n# raw file.\n# ASCII mangling is a horrible feature of the protocol.\n#ascii_upload_enable=YES\n#ascii_download_enable=YES\n#\n# You may fully customise the login banner string:\n#ftpd_banner=Welcome to blah FTP service.\n#\n# You may specify a file of disallowed anonymous e-mail addresses. Apparently\n# useful for combatting certain DoS attacks.\n#deny_email_enable=YES\n# (default follows)\n#banned_email_file=/etc/vsftpd.banned_emails\n#\n# You may restrict local users to their home directories.  See the FAQ for\n# the possible risks in this before using chroot_local_user or\n# chroot_list_enable below.\n#chroot_local_user=YES\n#\n# You may specify an explicit list of local users to chroot() to their home\n# directory. If chroot_local_user is YES, then this list becomes a list of\n# users to NOT chroot().\n# (Warning! chroot'ing can be very dangerous. If using chroot, make sure that\n# the user does not have write access to the top level directory within the\n# chroot)\n#chroot_local_user=YES\n#chroot_list_enable=YES\n# (default follows)\n#chroot_list_file=/etc/vsftpd.chroot_list\n#\n# You may activate the \"-R\" option to the builtin ls. This is disabled by\n# default to avoid remote users being able to cause excessive I/O on large\n# sites. However, some broken FTP clients such as \"ncftp\" and \"mirror\" assume\n# the presence of the \"-R\" option, so there is a strong case for enabling it.\n#ls_recurse_enable=YES\n#\n# Customization\n#\n# Some of vsftpd's settings don't fit the filesystem layout by\n# default.\n#\n# This option should be the name of a directory which is empty.  Also, the\n# directory should not be writable by the ftp user. This directory is used\n# as a secure chroot() jail at times vsftpd does not require filesystem\n# access.\nsecure_chroot_dir=/var/run/vsftpd/empty\n#\n# This string is the name of the PAM service vsftpd will use.\npam_service_name=vsftpd\n#\n# This option specifies the location of the RSA certificate to use for SSL\n# encrypted connections.\nrsa_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem\nrsa_private_key_file=/etc/ssl/private/ssl-cert-snakeoil.key\nssl_enable=NO\n\n#\n# Uncomment this to indicate that vsftpd use a utf8 filesystem.\n#utf8_filesystem=YES\n"
+  - path: "/etc/xattr.conf"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1740133751
+    nlink: 1
+    content: "# /etc/xattr.conf\n#\n# Format:\n# <pattern> <action>\n#\n# Actions:\n#   permissions - copy when trying to preserve permissions.\n#   skip - do not copy.\n\nsystem.nfs4_acl\t\t\tpermissions\nsystem.nfs4acl\t\t\tpermissions\nsystem.posix_acl_access\t\tpermissions\nsystem.posix_acl_default\tpermissions\ntrusted.SGI_ACL_DEFAULT\t\tskip\t\t# xfs specific\ntrusted.SGI_ACL_FILE\t\tskip\t\t# xfs specific\ntrusted.SGI_CAP_FILE\t\tskip\t\t# xfs specific\ntrusted.SGI_DMI_*\t\tskip\t\t# xfs specific\ntrusted.SGI_MAC_FILE\t\tskip\t\t# xfs specific\nxfsroot.*\t\t\tskip\t\t# xfs specific; obsolete\nuser.Beagle.*\t\t\tskip\t\t# ignore Beagle index data\nsecurity.evm\t\t\tskip\t\t# may only be written by kernel\nafs.*\t\t\t\tskip\t\t# AFS metadata and ACLs\n"
+  - path: "/home/jsmith"
+    type: dir
+    order: [".profile", ".bash_logout", ".", "..", ".bashrc", "reports"]
+    mode: "0700"
+    owner: jsmith
+    group: jsmith
+    uid: 1000
+    gid: 1000
+    mtime: 1772210530
+    nlink: 3
+  - path: "/home/upload"
+    type: dir
+    order: ["incoming", "README.txt", ".profile", ".bash_logout", ".", "..", ".bashrc"]
+    mode: "0700"
+    owner: upload
+    group: upload
+    uid: 1001
+    gid: 1001
+    mtime: 1772210530
+    nlink: 3
+  - path: "/srv/ftp"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: root
+    group: ftp
+    uid: 0
+    gid: 102
+    mtime: 1797399465
+    nlink: 2
+  - path: "/usr/lib"
+    type: dir
+    order: [".", "..", "os-release", "aarch64-linux-gnu"]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+  - path: "/var/tmp"
+    type: dir
+    order: [".", ".."]
+    mode: "1777"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1794169200
+    nlink: 2
+  - path: "/home/jsmith/.bash_logout"
+    mode: "0644"
+    owner: jsmith
+    group: jsmith
+    uid: 1000
+    gid: 1000
+    mtime: 1772210530
+    nlink: 1
+    content: "# ~/.bash_logout: executed by bash(1) when login shell exits.\n\n# when leaving the console clear the screen to increase privacy\n\nif [ \"$SHLVL\" = 1 ]; then\n    [ -x /usr/bin/clear_console ] && /usr/bin/clear_console -q\nfi\n"
+  - path: "/home/jsmith/.bashrc"
+    mode: "0644"
+    owner: jsmith
+    group: jsmith
+    uid: 1000
+    gid: 1000
+    mtime: 1772210530
+    nlink: 1
+    content: "# ~/.bashrc: executed by bash(1) for non-login shells.\n# see /usr/share/doc/bash/examples/startup-files (in the package bash-doc)\n# for examples\n\n# If not running interactively, don't do anything\ncase $- in\n    *i*) ;;\n      *) return;;\nesac\n\n# don't put duplicate lines or lines starting with space in the history.\n# See bash(1) for more options\nHISTCONTROL=ignoreboth\n\n# append to the history file, don't overwrite it\nshopt -s histappend\n\n# for setting history length see HISTSIZE and HISTFILESIZE in bash(1)\nHISTSIZE=1000\nHISTFILESIZE=2000\n\n# check the window size after each command and, if necessary,\n# update the values of LINES and COLUMNS.\nshopt -s checkwinsize\n\n# If set, the pattern \"**\" used in a pathname expansion context will\n# match all files and zero or more directories and subdirectories.\n#shopt -s globstar\n\n# make less more friendly for non-text input files, see lesspipe(1)\n#[ -x /usr/bin/lesspipe ] && eval \"$(SHELL=/bin/sh lesspipe)\"\n\n# set variable identifying the chroot you work in (used in the prompt below)\nif [ -z \"${debian_chroot:-}\" ] && [ -r /etc/debian_chroot ]; then\n    debian_chroot=$(cat /etc/debian_chroot)\nfi\n\n# set a fancy prompt (non-color, unless we know we \"want\" color)\ncase \"$TERM\" in\n    xterm-color|*-256color) color_prompt=yes;;\nesac\n\n# uncomment for a colored prompt, if the terminal has the capability; turned\n# off by default to not distract the user: the focus in a terminal window\n# should be on the output of commands, not on the prompt\n#force_color_prompt=yes\n\nif [ -n \"$force_color_prompt\" ]; then\n    if [ -x /usr/bin/tput ] && tput setaf 1 >&/dev/null; then\n\t# We have color support; assume it's compliant with Ecma-48\n\t# (ISO/IEC-6429). (Lack of such support is extremely rare, and such\n\t# a case would tend to support setf rather than setaf.)\n\tcolor_prompt=yes\n    else\n\tcolor_prompt=\n    fi\nfi\n\nif [ \"$color_prompt\" = yes ]; then\n    PS1='${debian_chroot:+($debian_chroot)}\\[\\033[01;32m\\]\\u@\\h\\[\\033[00m\\]:\\[\\033[01;34m\\]\\w\\[\\033[00m\\]\\$ '\nelse\n    PS1='${debian_chroot:+($debian_chroot)}\\u@\\h:\\w\\$ '\nfi\nunset color_prompt force_color_prompt\n\n# If this is an xterm set the title to user@host:dir\ncase \"$TERM\" in\nxterm*|rxvt*)\n    PS1=\"\\[\\e]0;${debian_chroot:+($debian_chroot)}\\u@\\h: \\w\\a\\]$PS1\"\n    ;;\n*)\n    ;;\nesac\n\n# enable color support of ls and also add handy aliases\nif [ -x /usr/bin/dircolors ]; then\n    test -r ~/.dircolors && eval \"$(dircolors -b ~/.dircolors)\" || eval \"$(dircolors -b)\"\n    alias ls='ls --color=auto'\n    #alias dir='dir --color=auto'\n    #alias vdir='vdir --color=auto'\n\n    #alias grep='grep --color=auto'\n    #alias fgrep='fgrep --color=auto'\n    #alias egrep='egrep --color=auto'\nfi\n\n# colored GCC warnings and errors\n#export GCC_COLORS='error=01;31:warning=01;35:note=01;36:caret=01;32:locus=01:quote=01'\n\n# some more ls aliases\n#alias ll='ls -l'\n#alias la='ls -A'\n#alias l='ls -CF'\n\n# Alias definitions.\n# You may want to put all your additions into a separate file like\n# ~/.bash_aliases, instead of adding them here directly.\n# See /usr/share/doc/bash-doc/examples in the bash-doc package.\n\nif [ -f ~/.bash_aliases ]; then\n    . ~/.bash_aliases\nfi\n\n# enable programmable completion features (you don't need to enable\n# this, if it's already enabled in /etc/bash.bashrc and /etc/profile\n# sources /etc/bash.bashrc).\nif ! shopt -oq posix; then\n  if [ -f /usr/share/bash-completion/bash_completion ]; then\n    . /usr/share/bash-completion/bash_completion\n  elif [ -f /etc/bash_completion ]; then\n    . /etc/bash_completion\n  fi\nfi\n"
+  - path: "/home/jsmith/.profile"
+    mode: "0644"
+    owner: jsmith
+    group: jsmith
+    uid: 1000
+    gid: 1000
+    mtime: 1772210530
+    nlink: 1
+    content: "# ~/.profile: executed by the command interpreter for login shells.\n# This file is not read by bash(1), if ~/.bash_profile or ~/.bash_login\n# exists.\n# see /usr/share/doc/bash/examples/startup-files for examples.\n# the files are located in the bash-doc package.\n\n# the default umask is set in /etc/profile; for setting the umask\n# for ssh logins, install and configure the libpam-umask package.\n#umask 022\n\n# if running bash\nif [ -n \"$BASH_VERSION\" ]; then\n    # include .bashrc if it exists\n    if [ -f \"$HOME/.bashrc\" ]; then\n\t. \"$HOME/.bashrc\"\n    fi\nfi\n\n# set PATH so it includes user's private bin if it exists\nif [ -d \"$HOME/bin\" ] ; then\n    PATH=\"$HOME/bin:$PATH\"\nfi\n\n# set PATH so it includes user's private bin if it exists\nif [ -d \"$HOME/.local/bin\" ] ; then\n    PATH=\"$HOME/.local/bin:$PATH\"\nfi\n"
+  - path: "/home/jsmith/reports"
+    type: dir
+    order: [".", "..", "stock-2026-02.csv"]
+    mode: "0755"
+    owner: jsmith
+    group: jsmith
+    uid: 1000
+    gid: 1000
+    mtime: 1772210530
+    nlink: 2
+  - path: "/home/upload/.bash_logout"
+    mode: "0644"
+    owner: upload
+    group: upload
+    uid: 1001
+    gid: 1001
+    mtime: 1772210530
+    nlink: 1
+    content: "# ~/.bash_logout: executed by bash(1) when login shell exits.\n\n# when leaving the console clear the screen to increase privacy\n\nif [ \"$SHLVL\" = 1 ]; then\n    [ -x /usr/bin/clear_console ] && /usr/bin/clear_console -q\nfi\n"
+  - path: "/home/upload/.bashrc"
+    mode: "0644"
+    owner: upload
+    group: upload
+    uid: 1001
+    gid: 1001
+    mtime: 1772210530
+    nlink: 1
+    content: "# ~/.bashrc: executed by bash(1) for non-login shells.\n# see /usr/share/doc/bash/examples/startup-files (in the package bash-doc)\n# for examples\n\n# If not running interactively, don't do anything\ncase $- in\n    *i*) ;;\n      *) return;;\nesac\n\n# don't put duplicate lines or lines starting with space in the history.\n# See bash(1) for more options\nHISTCONTROL=ignoreboth\n\n# append to the history file, don't overwrite it\nshopt -s histappend\n\n# for setting history length see HISTSIZE and HISTFILESIZE in bash(1)\nHISTSIZE=1000\nHISTFILESIZE=2000\n\n# check the window size after each command and, if necessary,\n# update the values of LINES and COLUMNS.\nshopt -s checkwinsize\n\n# If set, the pattern \"**\" used in a pathname expansion context will\n# match all files and zero or more directories and subdirectories.\n#shopt -s globstar\n\n# make less more friendly for non-text input files, see lesspipe(1)\n#[ -x /usr/bin/lesspipe ] && eval \"$(SHELL=/bin/sh lesspipe)\"\n\n# set variable identifying the chroot you work in (used in the prompt below)\nif [ -z \"${debian_chroot:-}\" ] && [ -r /etc/debian_chroot ]; then\n    debian_chroot=$(cat /etc/debian_chroot)\nfi\n\n# set a fancy prompt (non-color, unless we know we \"want\" color)\ncase \"$TERM\" in\n    xterm-color|*-256color) color_prompt=yes;;\nesac\n\n# uncomment for a colored prompt, if the terminal has the capability; turned\n# off by default to not distract the user: the focus in a terminal window\n# should be on the output of commands, not on the prompt\n#force_color_prompt=yes\n\nif [ -n \"$force_color_prompt\" ]; then\n    if [ -x /usr/bin/tput ] && tput setaf 1 >&/dev/null; then\n\t# We have color support; assume it's compliant with Ecma-48\n\t# (ISO/IEC-6429). (Lack of such support is extremely rare, and such\n\t# a case would tend to support setf rather than setaf.)\n\tcolor_prompt=yes\n    else\n\tcolor_prompt=\n    fi\nfi\n\nif [ \"$color_prompt\" = yes ]; then\n    PS1='${debian_chroot:+($debian_chroot)}\\[\\033[01;32m\\]\\u@\\h\\[\\033[00m\\]:\\[\\033[01;34m\\]\\w\\[\\033[00m\\]\\$ '\nelse\n    PS1='${debian_chroot:+($debian_chroot)}\\u@\\h:\\w\\$ '\nfi\nunset color_prompt force_color_prompt\n\n# If this is an xterm set the title to user@host:dir\ncase \"$TERM\" in\nxterm*|rxvt*)\n    PS1=\"\\[\\e]0;${debian_chroot:+($debian_chroot)}\\u@\\h: \\w\\a\\]$PS1\"\n    ;;\n*)\n    ;;\nesac\n\n# enable color support of ls and also add handy aliases\nif [ -x /usr/bin/dircolors ]; then\n    test -r ~/.dircolors && eval \"$(dircolors -b ~/.dircolors)\" || eval \"$(dircolors -b)\"\n    alias ls='ls --color=auto'\n    #alias dir='dir --color=auto'\n    #alias vdir='vdir --color=auto'\n\n    #alias grep='grep --color=auto'\n    #alias fgrep='fgrep --color=auto'\n    #alias egrep='egrep --color=auto'\nfi\n\n# colored GCC warnings and errors\n#export GCC_COLORS='error=01;31:warning=01;35:note=01;36:caret=01;32:locus=01:quote=01'\n\n# some more ls aliases\n#alias ll='ls -l'\n#alias la='ls -A'\n#alias l='ls -CF'\n\n# Alias definitions.\n# You may want to put all your additions into a separate file like\n# ~/.bash_aliases, instead of adding them here directly.\n# See /usr/share/doc/bash-doc/examples in the bash-doc package.\n\nif [ -f ~/.bash_aliases ]; then\n    . ~/.bash_aliases\nfi\n\n# enable programmable completion features (you don't need to enable\n# this, if it's already enabled in /etc/bash.bashrc and /etc/profile\n# sources /etc/bash.bashrc).\nif ! shopt -oq posix; then\n  if [ -f /usr/share/bash-completion/bash_completion ]; then\n    . /usr/share/bash-completion/bash_completion\n  elif [ -f /etc/bash_completion ]; then\n    . /etc/bash_completion\n  fi\nfi\n"
+  - path: "/home/upload/.profile"
+    mode: "0644"
+    owner: upload
+    group: upload
+    uid: 1001
+    gid: 1001
+    mtime: 1772210530
+    nlink: 1
+    content: "# ~/.profile: executed by the command interpreter for login shells.\n# This file is not read by bash(1), if ~/.bash_profile or ~/.bash_login\n# exists.\n# see /usr/share/doc/bash/examples/startup-files for examples.\n# the files are located in the bash-doc package.\n\n# the default umask is set in /etc/profile; for setting the umask\n# for ssh logins, install and configure the libpam-umask package.\n#umask 022\n\n# if running bash\nif [ -n \"$BASH_VERSION\" ]; then\n    # include .bashrc if it exists\n    if [ -f \"$HOME/.bashrc\" ]; then\n\t. \"$HOME/.bashrc\"\n    fi\nfi\n\n# set PATH so it includes user's private bin if it exists\nif [ -d \"$HOME/bin\" ] ; then\n    PATH=\"$HOME/bin:$PATH\"\nfi\n\n# set PATH so it includes user's private bin if it exists\nif [ -d \"$HOME/.local/bin\" ] ; then\n    PATH=\"$HOME/.local/bin:$PATH\"\nfi\n"
+  - path: "/home/upload/README.txt"
+    mode: "0644"
+    owner: upload
+    group: upload
+    uid: 1001
+    gid: 1001
+    mtime: 1772210530
+    nlink: 1
+    content: "Northwind Trading - FTP drop. Files are collected nightly.\n"
+  - path: "/home/upload/incoming"
+    type: dir
+    order: [".", ".."]
+    mode: "0755"
+    owner: upload
+    group: upload
+    uid: 1001
+    gid: 1001
+    mtime: 1772210530
+    nlink: 2
+  - path: "/usr/lib/aarch64-linux-gnu"
+    type: dir
+    order: [".", "..", "libcrypto.so.3"]
+    mode: "0755"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1797399465
+    nlink: 1
+  - path: "/usr/lib/os-release"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1794169200
+    nlink: 1
+    content: "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nNAME=\"Debian GNU/Linux\"\nVERSION_ID=\"13\"\nVERSION=\"13 (trixie)\"\nVERSION_CODENAME=trixie\nDEBIAN_VERSION_FULL=13.8\nID=debian\nHOME_URL=\"https://www.debian.org/\"\nSUPPORT_URL=\"https://www.debian.org/support\"\nBUG_REPORT_URL=\"https://bugs.debian.org/\"\n"
+  - path: "/home/jsmith/reports/stock-2026-02.csv"
+    mode: "0644"
+    owner: jsmith
+    group: jsmith
+    uid: 1000
+    gid: 1000
+    mtime: 1772210530
+    nlink: 1
+    content: "sku,product,qty\n0001,Arabica Supremo 1kg,120\n"
+  - path: "/usr/lib/aarch64-linux-gnu/libcrypto.so.3"
+    mode: "0644"
+    owner: root
+    group: root
+    uid: 0
+    gid: 0
+    mtime: 1791043250
+    nlink: 1
+    size: 6302952
+    pattern: "\0"

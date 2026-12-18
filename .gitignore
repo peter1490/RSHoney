@@ -20,6 +20,9 @@ lab/out/
 *.pcap
 *.pcapng
 
+# Run-time state of the local demo (process ids, logs, the development API key)
+deploy/dev/.run/
+
 # Secrets and local settings
 .env
 .env.*

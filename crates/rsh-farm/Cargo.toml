@@ -1,13 +1,124 @@
 [package]
 name = "rsh-farm"
-description = "RSHoney: rsh-farm"
+description = "RSHoney: the farm node, the process that is the decoys (desired state, listeners, session pipeline, services, twins, safety)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/it/main.rs): see the note there.
+autotests = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "rsh-farm"
+path = "src/main.rs"
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[features]
+default = []
+# One feature per service group (see SERVICES.md). `http` is always compiled.
+svc-shell = []      # ssh, telnet
+svc-ftp = []        # ftp
+svc-mail = []       # smtp, imap, pop3
+svc-windows = []    # smb, rdp
+svc-directory = []  # ldap, cldap, kerberos
+svc-datagram = []   # snmp, ike
+# The database services, one feature each, so two authors can build apart.
+svc-postgres = []
+svc-mysql = []
+svc-tds = []        # mssql
+svc-redis = []
+svc-db = ["svc-postgres", "svc-mysql", "svc-tds", "svc-redis"]
+all-services = ["svc-shell", "svc-ftp", "svc-mail", "svc-windows", "svc-directory", "svc-datagram", "svc-db"]
 
 [dependencies]
+rsh-base = { workspace = true }
+rsh-core = { workspace = true }
+rsh-tls = { workspace = true }
+rsh-http = { workspace = true }
+rsh-http2 = { workspace = true }
+rsh-profile = { workspace = true }
+rsh-script = { workspace = true }
+rsh-recorder = { workspace = true }
+rsh-bus = { workspace = true }
+rsh-twin = { workspace = true }
+# The tunnel frontend: the hub end of the sensor tunnel and the userspace stack behind it.
+rsh-edge = { workspace = true }
+rsh-netstack = { workspace = true }
+rsh-fakenet = { workspace = true }
+rsh-fingerprint = { workspace = true }
+rsh-proto-ntlm = { workspace = true }
+# Engines and building blocks of the services under `src/services/`. They are always
+# dependencies, whatever features are on, so that every build resolves the same dependency
+# graph; the `svc-*` features below only select which service modules are compiled.
+rsh-proto-ssh = { workspace = true }
+rsh-proto-telnet = { workspace = true }
+rsh-proto-ftp = { workspace = true }
+rsh-proto-smtp = { workspace = true }
+rsh-proto-mailbox = { workspace = true }
+rsh-proto-smb = { workspace = true }
+rsh-proto-rdp = { workspace = true }
+rsh-proto-ldap = { workspace = true }
+rsh-proto-kerberos = { workspace = true }
+rsh-proto-snmp = { workspace = true }
+rsh-proto-ike = { workspace = true }
+rsh-proto-postgres = { workspace = true }
+rsh-proto-tds = { workspace = true }
+rsh-proto-mysql = { workspace = true }
+rsh-proto-redis = { workspace = true }
+rsh-vfs = { workspace = true }
+rsh-clishell = { workspace = true }
+rsh-world = { workspace = true }
+rsh-honeytoken = { workspace = true }
+# Object store client (S3-compatible) for recordings and captured files.
+rsh-store = { workspace = true }
+
+async-trait = { workspace = true }
+# Not `workspace = true`: a member cannot turn off default features the workspace entry leaves on.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = { workspace = true }
+bytes = { workspace = true }
+ed25519-dalek = "3.0.0"
+clap = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+# Challenge-response verification in HoneyAuth (CRAM-MD5, APOP).
+hmac = { workspace = true }
+md-5 = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+# Control-plane pull: rustls with the ring provider (no OpenSSL, no aws-lc).
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1.0"
+# The MySQL service generates each decoy's RSA key pair (password exchange without TLS);
+# same version and features as rsh-proto-mysql. The tests encrypt passwords under it.
+rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+# The engines' reference-conversation runners, included in place by the replay tests.
+regex = { workspace = true }
+tempfile = { workspace = true }
+rcgen = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+h2 = "0.4"
+http = "1"
+jsonschema = { version = "0.66.1", default-features = false }
 
 [lints]
 workspace = true

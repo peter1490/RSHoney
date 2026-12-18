@@ -1,0 +1,6 @@
+HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 62
+X-Query-Url: a+b%3C%22x%22%3E
+
+{"query":"a b<\"x\">","attr":"a b&lt;&quot;x&quot;>","ua":"-"}

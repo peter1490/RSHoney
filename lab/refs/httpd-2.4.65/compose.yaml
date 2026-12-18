@@ -1,0 +1,88 @@
+# Lab reference: Apache httpd 2.4.65 (July 2025 release, image of October 2025), official image httpd:2.4.65-alpine.
+#
+# Instances (lab/refs/httpd-2.4.65/<variant>/target.yaml):
+#   a  persona northwind   web-a  10.231.4.10
+#   b  persona kestrel     web-b  10.231.4.11
+#
+# Published on 127.0.0.1 only, through the gateway (socat, byte-for-byte):
+#   18060 -> web-a:80  http        18061 -> web-a:443 https
+#   18070 -> web-b:80  http        18071 -> web-b:443 https
+#
+# Network "lab" is internal: no route out, no external DNS. Only the gateway is
+# also attached to "edge", which exists solely so Docker can publish its ports.
+# Start with lab/up.sh httpd-2.4.65, stop with lab/down.sh httpd-2.4.65.
+name: rshlab-httpd-2-4-65
+
+x-web: &web
+  image: httpd:2.4.65-alpine@sha256:07b2fabb7029a0b8aeb2e0fd02651c28fe22c21c5b5a59d6ff5b022791fcd89e
+  restart: "no"
+  healthcheck:
+    test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/robots.txt"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 60s
+    start_interval: 2s
+
+services:
+  web-a:
+    <<: *web
+    hostname: nwt-web02
+    domainname: northwind-trading.example
+    environment:
+      HTTPD_SERVER_NAME: www.northwind-trading.example
+      HTTPD_SERVER_ADMIN: webmaster@northwind-trading.example
+    volumes:
+      - ./conf/httpd.conf:/usr/local/apache2/conf/httpd.conf:ro
+      - ./conf/extra/httpd-ssl.conf:/usr/local/apache2/conf/extra/httpd-ssl.conf:ro
+      - ../_shared/personas/northwind/site:/usr/local/apache2/htdocs:ro
+      - ../../out/certs/northwind/www:/usr/local/apache2/conf/tls:ro
+    networks:
+      lab:
+        ipv4_address: 10.231.4.10
+        aliases: [www.northwind-trading.example]
+
+  web-b:
+    <<: *web
+    hostname: lnx-prod-web-9
+    domainname: kestrel.test
+    environment:
+      HTTPD_SERVER_NAME: portal.kestrel.test
+      HTTPD_SERVER_ADMIN: it-ops@kestrel.test
+    volumes:
+      - ./conf/httpd.conf:/usr/local/apache2/conf/httpd.conf:ro
+      - ./conf/extra/httpd-ssl.conf:/usr/local/apache2/conf/extra/httpd-ssl.conf:ro
+      - ../_shared/personas/kestrel/site:/usr/local/apache2/htdocs:ro
+      - ../../out/certs/kestrel/www:/usr/local/apache2/conf/tls:ro
+    networks:
+      lab:
+        ipv4_address: 10.231.4.11
+        aliases: [portal.kestrel.test]
+
+  gateway:
+    image: alpine/socat:1.8.1.3@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+    entrypoint: ["/bin/sh", "/forward.sh"]
+    restart: "no"
+    environment:
+      FORWARDS: "18060=web-a:80 18061=web-a:443 18070=web-b:80 18071=web-b:443"
+    volumes:
+      - ../_shared/gateway/forward.sh:/forward.sh:ro
+    ports:
+      - "127.0.0.1:18060:18060"
+      - "127.0.0.1:18061:18061"
+      - "127.0.0.1:18070:18070"
+      - "127.0.0.1:18071:18071"
+    networks:
+      lab:
+        ipv4_address: 10.231.4.2
+      edge: {}
+    depends_on:
+      web-a: { condition: service_healthy }
+      web-b: { condition: service_healthy }
+
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{ subnet: 10.231.4.0/24 }]
+  edge: {}

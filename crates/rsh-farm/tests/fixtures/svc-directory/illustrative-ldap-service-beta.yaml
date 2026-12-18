@@ -1,0 +1,18 @@
+# UNVERIFIED — not captured from a reference system.
+# A second illustrative LDAP service descriptor: the invented "beta" persona over the same
+# directory. Used to show that what a client sees comes from the descriptor, not from code.
+persona: illustrative-farm-dc-beta
+directory: illustrative-farm-directory
+facts:
+  base_dn: { derived: { from: host.dns_domain, transform: dn_lower } }
+  first_label: { derived: { from: host.dns_domain, transform: first_label } }
+  dns_domain: { decoy_fact: host.dns_domain }
+  netbios: { decoy_fact: host.netbios_domain }
+  host_fqdn: { decoy_fact: host.fqdn }
+  host_short: { decoy_fact: host.hostname }
+  domain_id: { kept: { octets: 16 } }
+  referral_host: { value: elsewhere.example }
+tls: { tls_persona: illustrative-modern, certificate: ldap }
+ntlm_persona: illustrative-standalone-server
+accounts:
+  dn_attribute: uid

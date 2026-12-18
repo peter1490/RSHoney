@@ -1,0 +1,16 @@
+---
+- name: Verify role fetch_proxy
+  hosts: rsh-deploy-target-fetch_proxy
+  become: true
+  gather_facts: false
+  tasks:
+    - name: tinyproxy listens on the private address only
+      ansible.builtin.command: ss -H -l -n -t
+      register: v
+      changed_when: false
+      failed_when: "'10.66.1.30:3128' not in v.stdout or '0.0.0.0:3128' in v.stdout"
+    - name: Only the tinyproxy account may reach the internet
+      ansible.builtin.command: nft list chain inet rsh_zone output
+      register: v
+      changed_when: false
+      failed_when: "'meta skuid \"tinyproxy\"' not in v.stdout"

@@ -1,0 +1,167 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative fake-internet descriptor: shows every section of FakeNetConfig with
+# plausible values written by hand. Banners, texts and codes here are placeholders and
+# must be replaced by reviewed values before any deployment. Listen addresses use
+# 127.0.0.1 and port 0 so that the test suite can start it as-is.
+
+listen:
+  dns_udp: ["127.0.0.1:0"]
+  dns_tcp: ["127.0.0.1:0"]
+  ntp: ["127.0.0.1:0"]
+  tcp:
+    - address: 127.0.0.1
+      ports: [0]
+  udp:
+    - address: 127.0.0.1
+      ports: [0]
+
+dns:
+  ttl: 300
+  negative_ttl: 60
+  sink:
+    mode: per_name
+    v4_pool: 198.18.0.0/16
+    v6_pool: "fd00:5ee::/112"
+    max_names: 50000
+  nxdomain:
+    - "*.nonexistent.example"
+  overrides:
+    - name: connectivity-check.example
+      v4: ["198.51.100.10"]
+  templates:
+    mx_exchange: "mail.{zone}"
+    mx_preference: 10
+    ns: ["ns1.{zone}", "ns2.{zone}"]
+    soa_mname: "ns1.{zone}"
+    soa_rname: "hostmaster.{zone}"
+    soa_serial: 2026010101
+    soa_refresh: 7200
+    soa_retry: 3600
+    soa_expire: 1209600
+    soa_zone_labels: 2
+    ptr: "host-{ip_dashed}.example.net"
+  txt: ["v=spf1 -all"]
+  authoritative: false
+  recursion_available: true
+  edns_udp_payload: 1232
+  any_returns_addresses: true
+  refuse_rcode: 5
+
+tcp:
+  sniff_timeout_ms: 1500
+  sniff_max_bytes: 64
+  rules:
+    - ports: [25, 465, 587, 2525]
+      idle: smtp
+      server_first: false
+    - ports: ["6660-6669", 6697]
+      idle: generic
+      label: irc
+    - ports: [21]
+      idle: generic
+      server_first: true
+      banner: "220 FTP server ready.\r\n"
+  default_behaviour:
+    idle: generic
+
+http:
+  server_header: "Apache"
+  send_date: true
+  common_headers:
+    - { name: X-Frame-Options, value: SAMEORIGIN }
+  rules:
+    - path_suffixes: [".exe", ".dll", ".bin", ".scr"]
+      response:
+        status: 200
+        reason: OK
+        headers: [{ name: Content-Type, value: application/octet-stream }]
+        body: { base64: "TVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAAAAAA=" }
+    - path_suffixes: [".ps1", ".sh", ".js", ".vbs", ".hta"]
+      response:
+        status: 200
+        reason: OK
+        headers: [{ name: Content-Type, value: text/plain }]
+        body: ""
+    - hosts: [connectivity-check.example]
+      fetch: false
+      response:
+        status: 200
+        reason: OK
+        headers: [{ name: Content-Type, value: text/plain }]
+        body: "OK"
+  default_response:
+    status: 200
+    reason: OK
+    headers: [{ name: Content-Type, value: "text/html; charset=UTF-8" }]
+    body: "<html><head><title>Welcome</title></head><body><h1>It works</h1></body></html>\n"
+  default_fetch: true
+  connect_established: "HTTP/1.1 200 Connection established\r\n\r\n"
+  max_header_bytes: 16384
+  max_headers: 100
+  max_body_bytes: 8388608
+  max_requests_per_connection: 100
+
+smtp:
+  hostname: mail.example.net
+  ehlo_lines: ["{hostname}", "PIPELINING", "SIZE 10240000", "8BITMIME", "STARTTLS", "AUTH PLAIN LOGIN CRAM-MD5"]
+  accept_auth: true
+  starttls: true
+  max_message_bytes: 10485760
+  max_recipients: 100
+  queue_id_len: 10
+  replies:
+    greeting: "220 {hostname} ESMTP"
+    queued: "250 2.0.0 Ok: queued as {id}"
+
+tls:
+  enabled: true
+  ca:
+    mode: generate
+    common_name: "Example Internal Root CA"
+    organization: "Example Corp"
+    country: "US"
+    validity_days: 3650
+    backdate_days: 400
+  key_algorithm: ecdsa_p256
+  leaf_validity_days: 90
+  leaf_backdate_days: 7
+  alpn: []
+  tls12: true
+  tls13: true
+
+ntp:
+  leap: 0
+  stratum: 2
+  reference_id: "192.0.2.123"
+  precision: -23
+  root_delay_us: 15000
+  root_dispersion_us: 30000
+  reference_age_secs: 64
+
+fetch:
+  enabled: false
+  decoys: none
+  sessions: none
+  schemes: [http, https]
+  ports: [80, 443]
+  deny_hosts: ["*.example.org"]
+  deny_cidrs: ["203.0.113.0/24"]
+  allow_query: false
+  verify_tls: true
+  max_bytes: 16777216
+  max_redirects: 5
+  timeout_ms: 30000
+  rate_per_minute: 10
+  burst: 5
+  max_fetches_per_session: 10
+  max_bytes_per_session: 67108864
+  egress:
+    user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+    accept: "*/*"
+
+limits:
+  max_connections: 1024
+  idle_timeout_ms: 30000
+  max_connection_ms: 300000
+  max_record_bytes: 1048576
+  shutdown_grace_ms: 5000

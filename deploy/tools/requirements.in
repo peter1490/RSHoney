@@ -1,0 +1,6 @@
+# Python tools for deploy/validate.sh (ansible-tools image). Pinned with hashes
+# in requirements.lock: regenerate with deploy/tools/lock-requirements.sh.
+ansible==15.1.0
+ansible-lint==26.11.1
+pyyaml==6.0.4
+docker==7.2.0

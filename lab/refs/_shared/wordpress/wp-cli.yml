@@ -1,0 +1,4 @@
+# Lets "wp rewrite structure --hard" write .htaccess itself (WP-CLI cannot
+# detect mod_rewrite from the command line).
+apache_modules:
+  - mod_rewrite

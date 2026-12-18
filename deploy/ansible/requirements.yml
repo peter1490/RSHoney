@@ -1,0 +1,14 @@
+---
+# Collections the roles use, at the versions bundled in the `ansible` 15.1.0
+# package pinned in deploy/tools/requirements.lock (the tools image and the
+# bastion use that package). On a controller with ansible-core only:
+#   ansible-galaxy collection install -r requirements.yml
+collections:
+  - name: ansible.posix
+    version: "2.2.2"
+  - name: community.general
+    version: "14.1.0"
+  - name: community.crypto
+    version: "3.6.0"
+  - name: community.docker
+    version: "5.4.1"

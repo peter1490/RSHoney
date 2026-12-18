@@ -1,0 +1,30 @@
+# {{ ansible_managed }} (role base)
+# Everything (including audit records via the audispd syslog plugin) goes
+# off-host over TLS, with a disk-assisted queue so nothing is lost while the
+# target is unreachable. The target authenticates by certificate name.
+{% if base_log_forward_enabled %}
+global(
+  DefaultNetstreamDriver="gtls"
+  DefaultNetstreamDriverCAFile="/etc/rsh/pki/log-ca.pem"
+  DefaultNetstreamDriverCertFile="/etc/rsh/pki/log-client.pem"
+  DefaultNetstreamDriverKeyFile="/etc/rsh/pki/log-client.key"
+)
+action(
+  type="omfwd"
+  target="{{ base_log_target_host }}"
+  port="{{ base_log_target_port }}"
+  protocol="tcp"
+  StreamDriver="gtls"
+  StreamDriverMode="1"
+  StreamDriverAuthMode="x509/name"
+  StreamDriverPermittedPeers="{{ base_log_target_name }}"
+  template="RSYSLOG_SyslogProtocol23Format"
+  queue.type="LinkedList"
+  queue.filename="rsh-forward"
+  queue.maxDiskSpace="{{ base_log_queue_max_disk }}"
+  queue.saveOnShutdown="on"
+  action.resumeRetryCount="-1"
+)
+{% else %}
+# Forwarding disabled for this host (base_log_forward_enabled: false).
+{% endif %}

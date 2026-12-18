@@ -1,0 +1,130 @@
+# UNVERIFIED — not captured from a reference system.
+# Invented directory for the farm's svc-directory tests. The schema (attribute names,
+# matching rules under the invented 1.3.6.1.4.1.55555 arc) is the one of
+# rsh-proto-ldap/tests/fixtures/illustrative-directory.yaml; the entries use the decoy's facts
+# through placeholders filled by the service descriptor.
+schema:
+  default_syntax: case_ignore
+  attributes:
+    - { name: objectClass, oid: 2.5.4.0 }
+    - { name: cn, aliases: [commonName] }
+    - { name: sn }
+    - { name: uid }
+    - { name: dc }
+    - { name: ou }
+    - { name: mail }
+    - { name: userPrincipal }
+    - { name: description }
+    - { name: dnsHostName }
+    - { name: domainId }
+    - { name: member, syntax: dn }
+    - { name: memberOf, syntax: dn }
+    - { name: manager, syntax: dn }
+    - { name: accountFlags, syntax: integer, single_valued: true }
+    - { name: accountState }
+    - { name: employeeNumber, syntax: integer }
+    - { name: servicePrincipal, sensitive: true }
+    - { name: secretNote, sensitive: true }
+    - { name: userPassword, syntax: octet, sensitive: true, password: plain }
+    - { name: quotedPassword, syntax: octet, sensitive: true, password: utf16le_quoted }
+    - { name: hasChildren, syntax: boolean, operational: true }
+    - { name: entryDN, syntax: dn, operational: true }
+    - { name: allGroups, syntax: dn, operational: true }
+  matching_rules:
+    - { oid: 1.3.6.1.4.1.55555.1.1, names: [bitAnd], kind: bit_and }
+    - { oid: 1.3.6.1.4.1.55555.1.2, names: [bitOr], kind: bit_or }
+    - { oid: 1.3.6.1.4.1.55555.1.3, names: [inChain], kind: in_chain }
+    - { oid: 2.5.13.5, names: [caseExactMatch], kind: { equality: case_exact } }
+    - { oid: 2.5.13.2, names: [caseIgnoreMatch], kind: { equality: case_ignore } }
+naming_contexts: ["{{base_dn}}"]
+indexes: [objectClass, uid, cn, userPrincipal, member, servicePrincipal]
+constructed:
+  - { kind: back_link, attribute: memberOf, forward: member }
+  - { kind: transitive, attribute: allGroups, via: memberOf, collect: entryDN, max_depth: 8, operational: true }
+  - { kind: dn, attribute: entryDN, operational: true }
+  - { kind: has_subordinates, attribute: hasChildren, true_value: "TRUE", false_value: "FALSE", operational: true }
+entries:
+  - dn: "{{base_dn}}"
+    attributes:
+      objectClass: [top, domain]
+      dc: "{{first_label}}"
+      description: "{{netbios}} directory (invented)"
+      domainId: "{{domain_id}}"
+  - dn: "ou=people,{{base_dn}}"
+    attributes: { objectClass: [top, organizationalUnit], ou: people }
+  - dn: "ou=groups,{{base_dn}}"
+    attributes: { objectClass: [top, organizationalUnit], ou: groups }
+  - dn: "ou=services,{{base_dn}}"
+    attributes: { objectClass: [top, organizationalUnit], ou: services }
+  - dn: "ou=computers,{{base_dn}}"
+    attributes: { objectClass: [top, organizationalUnit], ou: computers }
+  - dn: "uid=alice,ou=people,{{base_dn}}"
+    attributes:
+      objectClass: [top, person, account]
+      uid: alice
+      cn: Alice Example
+      sn: Example
+      mail: "alice@{{dns_domain}}"
+      userPrincipal: "alice@{{dns_domain}}"
+      accountFlags: "512"
+      employeeNumber: "1001"
+  - dn: "uid=bob,ou=people,{{base_dn}}"
+    attributes:
+      objectClass: [top, person, account]
+      uid: bob
+      cn: Bob Example
+      sn: Example
+      mail: "bob@{{dns_domain}}"
+      userPrincipal: "bob@{{dns_domain}}"
+      accountFlags: "512"
+      employeeNumber: "1002"
+  - dn: "uid=carol,ou=people,{{base_dn}}"
+    attributes:
+      objectClass: [top, person, account]
+      uid: carol
+      cn: Carol Example
+      accountFlags: "512"
+      accountState: locked
+      employeeNumber: "1003"
+  - dn: "uid=heidi,ou=people,{{base_dn}}"
+    honeytoken: tok-entry-heidi
+    attributes:
+      objectClass: [top, person, account]
+      uid: heidi
+      cn: Heidi Example
+      userPrincipal: "heidi@{{dns_domain}}"
+      accountFlags: "512"
+      employeeNumber: "1008"
+      secretNote:
+        - { rule: text, text: "vault code 7731", honeytoken: tok-note-heidi }
+  - dn: "cn=svc-backup,ou=services,{{base_dn}}"
+    attributes:
+      objectClass: [top, person, serviceAccount]
+      cn: svc-backup
+      uid: svc-backup
+      accountFlags: "66048"
+      servicePrincipal:
+        - { rule: text, text: "backup/files01.{{dns_domain}}", honeytoken: tok-spn-backup }
+      description:
+        - { rule: text, text: "backup job account, rotate yearly", honeytoken: tok-desc-backup }
+  - dn: "cn={{host_short}},ou=computers,{{base_dn}}"
+    attributes:
+      objectClass: [top, computer]
+      cn: "{{host_short}}"
+      dnsHostName: "{{host_fqdn}}"
+      servicePrincipal: ["ldap/{{host_fqdn}}", "host/{{host_fqdn}}"]
+  - dn: "cn=admins,ou=groups,{{base_dn}}"
+    attributes:
+      objectClass: [top, groupOfNames]
+      cn: admins
+      member: ["uid=alice,ou=people,{{base_dn}}"]
+  - dn: "cn=staff,ou=groups,{{base_dn}}"
+    attributes:
+      objectClass: [top, groupOfNames]
+      cn: staff
+      member:
+        - "uid=alice,ou=people,{{base_dn}}"
+        - "uid=bob,ou=people,{{base_dn}}"
+        - "uid=carol,ou=people,{{base_dn}}"
+        - "uid=heidi,ou=people,{{base_dn}}"
+        - "cn=svc-backup,ou=services,{{base_dn}}"

@@ -1,0 +1,24 @@
+---
+- name: Verify role base
+  hosts: rsh-deploy-target-base
+  become: true
+  gather_facts: false
+  tasks:
+    - name: The zone table is loaded with policy drop
+      ansible.builtin.command: nft list chain inet rsh_zone input
+      register: v
+      changed_when: false
+      failed_when: "'policy drop' not in v.stdout"
+    - name: The kill table exists and is empty of kills
+      ansible.builtin.command: nft list table inet rsh_kill
+      changed_when: false
+    - name: sshd refuses passwords and plain keys
+      ansible.builtin.command: sshd -T
+      register: v
+      changed_when: false
+      failed_when: "'passwordauthentication no' not in v.stdout or 'authorizedkeysfile none' not in v.stdout"
+    - name: Nothing flushes the ruleset
+      ansible.builtin.command: grep -q "flush ruleset" /etc/nftables.conf
+      register: v
+      changed_when: false
+      failed_when: v.rc == 0

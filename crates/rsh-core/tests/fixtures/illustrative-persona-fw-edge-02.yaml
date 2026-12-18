@@ -1,0 +1,61 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative persona for tests: a fictional organisation, documentation address ranges, and
+# product facts (OS name, version, build, release dates) written from memory, not observed.
+persona: fw-edge-02
+world:
+  id: northwind-retail
+  organisation: Northwind Retail (fictional)
+host:
+  hostname: fw-edge-02
+  fqdn: fw-edge-02.corp.northwind.example
+  dns_domain: corp.northwind.example
+os:
+  family: fortios
+  name: FortiOS
+  version: "7.2.4"
+  build: "1396"
+  release_date: 2023-01-26T00:00:00Z
+addresses:
+  - ip: 198.51.100.20
+    interface: wan1
+    prefix_len: 24
+  - ip: 10.20.0.1
+    interface: internal
+    prefix_len: 16
+timezone: Europe/Paris
+install_date: 2023-04-17T08:31:05Z
+patch:
+  level: "7.2.4 build1396"
+  installed: 2023-04-17T09:02:44Z
+  released: 2023-01-26T00:00:00Z
+last_boot: 2026-09-30T02:14:51Z
+certificates:
+  - id: gui
+    usage: [https-admin, sslvpn]
+    template: appliance-factory-self-signed
+    subject_cn: fw-edge-02.corp.northwind.example
+    self_signed: true
+    not_before: 2023-04-17T08:35:12Z
+    not_after: 2033-04-14T08:35:12Z
+    key_algorithm: rsa
+    key_bits: 2048
+accounts:
+  - username: admin
+    password: "Northwind2023!"
+    role: administrator
+    honey: true
+    services: [https-admin, ssh]
+  - username: vpn.contractor
+    password: "Summer2024"
+    role: user
+    honey: true
+    services: [sslvpn]
+    email: vpn.contractor@northwind.example
+content_roots:
+  - name: sslvpn-portal
+    source: profiles/fortinet-fortigate/content/portal
+facts:
+  appliance:
+    serial: FGT60FTK00000000
+    model: FortiGate-60F
+    vdom_mode: no-vdom

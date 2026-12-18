@@ -1,0 +1,9 @@
+# Deliberately bad: twin traffic forwarded to the object store instead of the fake internet.
+fixture: nft
+env: prod
+zone: z2_twin_host
+inject:
+  chain: forward
+  rule: 'ip saddr @z2_twin_loc4 ip daddr @objstore_pub4 tcp dport { 443 } accept comment "flow:data-plane-objects"'
+expect:
+  - "permits z2_twin -> objstore tcp/443, which no flow of the model lists"

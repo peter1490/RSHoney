@@ -1,6 +1,6 @@
 [package]
 name = "rsh-clishell"
-description = "RSHoney: rsh-clishell"
+description = "RSHoney: data-driven appliance CLI and Unix shell emulator over a virtual filesystem"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,26 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rsh-base = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+indexmap = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["preserve_order"] }
+serde_yaml_ng = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+# Template engine for dialect output, prompts and error texts. Apache-2.0, pure Rust.
+# `fuel` bounds render time and memory; `preserve_order` keeps configuration trees in the
+# order the persona declares them.
+minijinja = { version = "3.1", features = ["serde", "fuel", "preserve_order"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

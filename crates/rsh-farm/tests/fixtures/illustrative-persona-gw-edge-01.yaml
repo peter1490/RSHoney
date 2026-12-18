@@ -1,0 +1,37 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative persona for the farm's tests: a fictional gateway whose free facts match the
+# profile runtime's golden harness (crates/rsh-profile/tests/common), so that the farm's
+# answers can be compared with the profile's golden bytes. Nothing here was observed.
+persona: gw-edge-01
+host:
+  hostname: gw-edge-01
+  fqdn: gw-edge-01.example.test
+os:
+  family: linux
+  name: Illustrative Gateway OS
+  version: "4.2.1"
+timezone: UTC
+install_date: 2025-11-02T10:00:00Z
+last_boot: 2026-02-27T08:00:00Z
+certificates:
+  - id: web
+    template: illustrative-chain-rsa
+    subject_cn: localhost
+    subject_alt_names: [localhost, 127.0.0.1]
+    not_before: 2026-01-01T00:00:00Z
+    not_after: 2030-01-01T00:00:00Z
+accounts:
+  - username: admin
+    password: correct-horse
+    role: administrator
+    honey: true
+    services: [http, https]
+facts:
+  host:
+    name: gw-edge-01
+    boot_time: "2026-02-27T08:00:00Z"
+  files:
+    index_mtime: 1767225600
+  product:
+    version_label: "4.2.1 (build 1187)"
+    ssh_version: "4.2"

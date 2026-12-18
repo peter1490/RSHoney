@@ -1,0 +1,62 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative NTLM persona of the fictional store file server of the farm's Windows tests,
+# derived from rsh-proto-ntlm's illustrative-domain-member.yaml with the identity of
+# illustrative-smb-persona-a.yaml. Do not ship it as a product profile.
+identity:
+  nb_computer_name: FS-STORE-012
+  nb_domain_name: RETAIL
+  dns_computer_name: fs-store-012.retail.example
+  dns_domain_name: retail.example
+  dns_tree_name: retail.example
+  os_version: { major: 10, minor: 0, build: 17763, revision: 15 }
+flags:
+  echo:
+    - NEGOTIATE_UNICODE
+    - NEGOTIATE_OEM
+    - REQUEST_TARGET
+    - NEGOTIATE_SIGN
+    - NEGOTIATE_SEAL
+    - NEGOTIATE_LM_KEY
+    - NEGOTIATE_ALWAYS_SIGN
+    - NEGOTIATE_EXTENDED_SESSIONSECURITY
+    - NEGOTIATE_IDENTIFY
+    - NEGOTIATE_VERSION
+    - NEGOTIATE_128
+    - NEGOTIATE_KEY_EXCH
+    - NEGOTIATE_56
+  always: [NEGOTIATE_NTLM, NEGOTIATE_TARGET_INFO]
+  rules:
+    - client_has: [NEGOTIATE_UNICODE]
+      clear: [NEGOTIATE_OEM]
+    - client_has: [NEGOTIATE_EXTENDED_SESSIONSECURITY]
+      clear: [NEGOTIATE_LM_KEY]
+target_name:
+  source: { kind: nb_domain_name }
+  when: always
+  target_type: domain
+target_info:
+  - kind: nb_domain_name
+  - kind: nb_computer_name
+  - kind: dns_domain_name
+  - kind: dns_computer_name
+  - kind: dns_tree_name
+  - kind: timestamp
+layout:
+  version_field: when_negotiated
+  payload_order: [target_name, target_info]
+  alignment: 1
+  empty_field_offset: position
+spnego:
+  hint_mechs:
+    - "1.3.6.1.4.1.311.2.2.30"
+    - "1.2.840.48018.1.2.2"
+    - "1.2.840.113554.1.2.2"
+    - "1.2.840.113554.1.2.2.3"
+    - "1.3.6.1.4.1.311.2.2.10"
+  hint_name: not_defined_in_RFC4178@please_ignore
+  supported_mech_in_first_response: true
+  non_preferred_state: accept_incomplete
+  mech_list_mic: if_client_sent
+  reject_token: true
+  raw_ntlm_passthrough: true

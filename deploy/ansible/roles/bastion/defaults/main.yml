@@ -1,0 +1,27 @@
+---
+# Role `bastion`: the single administration path (zone z5_bastion, docs/07
+# §2.1 Z5). Administrators arrive from the zero-trust gateway (zone
+# admin_clients) with an SSH certificate issued after SSO + MFA; the console
+# and API are relayed to the cluster gateway, where SSO + MFA is enforced
+# again. Every variable is documented in meta/argument_specs.yml.
+
+# Hosts and ports administrators may jump to (flow bastion-ssh-hosts and
+# bastion-kube-api); everything else is refused by sshd and by the ruleset.
+bastion_permit_open:
+  - "10.66.1.10:22"
+  - "10.66.1.11:22"
+  - "10.66.1.20:22"
+  - "10.66.1.21:22"
+  - "10.66.1.30:22"
+  - "10.66.2.1:6443"
+bastion_ssh_principals: ["rsh-admin"]
+
+# Console and API relay (flow admin-console-bastion → bastion-gateway).
+bastion_relay_enabled: true
+bastion_relay_listen: "0.0.0.0:443"
+bastion_relay_backend: "10.66.3.13:10443"
+bastion_relay_max_conn: 512
+
+# Ansible controller tooling installed from the pinned lock file.
+bastion_controller_enabled: true
+bastion_controller_packages: [python3-venv, git]

@@ -1,0 +1,240 @@
+# UNVERIFIED — not captured from a reference system
+# Derived for the farm's svc-directory tests from rsh-proto-kerberos/tests/fixtures/illustrative-persona-a.yaml:
+# the realm, its accepted aliases, the partner realm and the datagram reply limit are placeholders the
+# service descriptor fills per decoy. Everything else is that invented persona.
+# Illustrative persona "A" for tests: invented values under a reserved example domain. It
+# describes no real product; every code, text, ordering and limit here was chosen only to
+# exercise the engine.
+realm:
+  name: "{{realm}}"
+  accepted: ["{{dns_domain}}", "{{netbios}}"]
+  case_insensitive: true
+  referrals:
+    - { realm: "{{partner_realm}}", target: "{{partner_realm}}" }
+served: { as_req: true, tgs_req: true, kpasswd: true }
+encoding:
+  string_tag: 27
+  time_precision: seconds
+  susec: random
+  enc_as_rep_part_tag: 26
+  ticket_kvno: true
+  as_rep_enc_part_kvno: true
+  tgs_rep_enc_part_kvno: false
+decoding:
+  limits: { max_depth: 32, max_elements: 512, max_string_octets: 1024, max_octet_string: 65536, max_length_octets: 4 }
+  tolerances:
+    non_minimal_length: accept
+    indefinite_length: reject
+    non_minimal_integer: accept
+    string_tag: accept
+    time_format: accept
+    short_bit_string: accept
+    unknown_field: accept
+    field_order: reject
+    trailing_bytes: reject
+    negative_unsigned: accept
+    bad_pvno: reject
+    msg_type_mismatch: reject
+    empty_sequence: accept
+    boolean_encoding: accept
+encryption:
+  supported: [18, 17, 23]
+  reply_etype: client
+  session_etype: client
+  ticket_etype: client_preference
+names:
+  case_insensitive: true
+  enterprise_names: true
+  service_by_account_name: true
+  unknown_client: distinguishable
+  phantom: { etypes: [18, 17, 23] }
+  reply_cname: canonical_if_requested
+  krbtgt_name_type: 2
+clock_skew_secs: 300
+as_exchange:
+  state_check: before_preauth
+  unsupported_preauth: padata_unsupported
+  service_tickets: false
+  reply_padata:
+    - { kind: etype_info2, pa_type: 19, etypes: reply, salt: always, s2kparams: non_default }
+tickets:
+  tgt_lifetime_secs: 36000
+  service_lifetime_secs: 36000
+  max_renew_secs: 604800
+  tgt_flags: { always: [9], on_request: [1, 8], on_preauth: [10], on_canonicalize: [15] }
+  service_flags: { always: [], on_request: [1, 8], on_preauth: [10], on_canonicalize: [] }
+  starttime: true
+  caddr: false
+  authorization_data: []
+  transited_type: 1
+  transited_hex: ""
+  last_req:
+    - { lr_type: 0, value: now }
+  key_expiration: omit
+tgs_exchange:
+  renew: allow
+  forward: allow
+  require_checksum: true
+  accept_unverifiable_checksum: false
+  reply_padata: []
+errors:
+  layout: { echo_ctime: false, crealm: true, cname: true, sname: request, realm: canonical }
+  outcomes:
+    client_unknown:
+      code: 6
+      text: "A: no such client"
+    server_unknown:
+      code: 7
+      text: "A: no such service"
+    preauth_required:
+      code: 25
+      text: "A: preauthentication needed"
+      e_data:
+        kind: method_data
+        entries:
+          - { kind: etype_info2, pa_type: 19, etypes: server_order, salt: always, s2kparams: non_default }
+          - { kind: empty, pa_type: 2 }
+          - { kind: empty, pa_type: 16 }
+          - { kind: empty, pa_type: 15 }
+    preauth_failed:
+      code: 24
+      text: "A: preauthentication failed"
+      e_data:
+        kind: method_data
+        entries:
+          - { kind: etype_info2, pa_type: 19, etypes: server_order, salt: always, s2kparams: non_default }
+    client_disabled:
+      code: 18
+      text: "A: client revoked"
+    client_locked:
+      code: 18
+      text: "A: client locked"
+    client_expired:
+      code: 1
+      text: "A: client expired"
+    password_expired:
+      code: 23
+      text: "A: password expired"
+    clock_skew:
+      code: 37
+      text: "A: clock skew"
+    never_valid:
+      code: 11
+      text: "A: never valid"
+    wrong_realm:
+      code: 68
+      text: "A: wrong realm"
+    wrong_realm_referral:
+      code: 68
+      text: "A: referral"
+    policy:
+      code: 12
+      text: "A: policy"
+      e_data:
+        kind: der
+        value: { t: seq, items: [ { t: ctx, n: 1, inner: { t: int, v: 4242 } }, { t: ctx, n: 2, inner: { t: octets, hex: "0102" } } ] }
+    bad_option:
+      code: 13
+      text: "A: bad option"
+    etype_unsupported:
+      code: 14
+      text: "A: no common etype"
+    padata_unsupported:
+      code: 16
+      text: "A: padata type not supported"
+    malformed:
+      code: 60
+      text: "A: malformed"
+    bad_pvno:
+      code: 3
+      text: "A: bad pvno"
+    msg_type_unsupported:
+      code: 40
+      text: "A: message type"
+    response_too_big:
+      code: 52
+    rate_limited:
+      code: 60
+      action: silence
+    request_too_large:
+      code: 61
+      text: "A: too long"
+      action: reply_close
+    length_high_bit:
+      code: 61
+      action: reply_close
+    service_not_served:
+      code: 60
+      text: "A: not served"
+    client_without_key:
+      code: 14
+      text: "A: no usable key"
+    service_without_key:
+      code: 14
+      text: "A: no usable key"
+    service_disabled:
+      code: 7
+      text: "A: no such service"
+    ticket_invalid:
+      code: 31
+      text: "A: integrity"
+    ticket_expired:
+      code: 32
+      text: "A: ticket expired"
+    ticket_not_tgt:
+      code: 35
+      text: "A: not us"
+    authenticator_invalid:
+      code: 31
+      text: "A: integrity"
+    client_mismatch:
+      code: 36
+      text: "A: mismatch"
+    checksum_invalid:
+      code: 41
+      text: "A: modified"
+    checksum_unsupported:
+      code: 15
+      text: "A: checksum type"
+    renew_refused:
+      code: 13
+      text: "A: bad option"
+    validate_refused:
+      code: 13
+      text: "A: bad option"
+    forward_refused:
+      code: 13
+      text: "A: bad option"
+    s4u_refused:
+      code: 13
+      text: "A: bad option"
+    delegation_refused:
+      code: 13
+      text: "A: bad option"
+    user_to_user_refused:
+      code: 13
+      text: "A: bad option"
+    cross_realm_refused:
+      code: 7
+      text: "A: no such service"
+transport:
+  stream: { max_request_bytes: 65536, idle_timeout_ms: 30000, max_session_ms: 300000, max_requests: 64, close_after_reply: false }
+  datagram:
+    max_request_bytes: 8192
+    max_reply_bytes: {{udp_max_reply}}
+    rate:
+      per_source: { burst: 20, per_second: 10 }
+      global: { burst: 500, per_second: 200 }
+      max_sources: 4096
+      over_budget: silence
+pacing:
+  success: { min_ms: 0, max_ms: 0 }
+  error: { min_ms: 0, max_ms: 0 }
+lockout: { threshold: 5, window_secs: 600, duration_secs: 900, max_tracked: 10000 }
+kpasswd:
+  reply_version: 1
+  error_code: 60
+  error_text: "A: password change refused"
+  error_framing: framed
+  malformed: { code: 1, text: "A: malformed" }
+  auth_error: { code: 3, text: "A: authentication error" }

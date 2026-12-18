@@ -1,0 +1,55 @@
+{
+  "answer": {
+    "message": {
+      "http": {
+        "status_line": "HTTP/1.1 200 OK",
+        "status_code": 200,
+        "headers": [
+          {
+            "pair": {
+              "name": "Content-Type",
+              "separator": ": ",
+              "value": "application/javascript"
+            }
+          },
+          {
+            "pair": {
+              "name": "Content-Length",
+              "separator": ": ",
+              "value": "52"
+            }
+          }
+        ],
+        "line_ending": "crlf",
+        "body": "/* app-main */\nwindow.build = \"4.2.1 (build 1187)\";\n",
+        "framing": "content_length"
+      }
+    },
+    "connection": "keep_alive",
+    "delay": {
+      "secs": 0,
+      "nanos": 800000
+    },
+    "annotations": {
+      "profile": "illustrative-gateway",
+      "route_id": "static-script",
+      "source": "exact",
+      "tier": "parametric",
+      "layer": "webserver",
+      "params": [
+        [
+          "name",
+          "app-main"
+        ]
+      ],
+      "vuln": null,
+      "signature": null,
+      "handoff": null,
+      "honeytokens": [],
+      "state_changes": [],
+      "credentials": [],
+      "handler": null,
+      "evidence": null
+    }
+  }
+}

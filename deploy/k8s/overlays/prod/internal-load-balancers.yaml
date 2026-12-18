@@ -1,0 +1,42 @@
+# Private addresses the hosts of Z1/Z2 use (deploy/zones/environments/prod.yaml):
+# internal load balancers that keep the client address so the generated
+# NetworkPolicies can match the farm's and hosts' private ranges.
+# ASSUMED annotation of the Scaleway cloud controller for a private LB.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rsh-api-nodes-lb
+  namespace: rsh-control
+  annotations:
+    service.beta.kubernetes.io/scw-loadbalancer-private: "true"
+spec:
+  type: LoadBalancer
+  loadBalancerIP: 10.66.3.11
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: rsh-api
+  ports:
+    - name: nodes
+      port: 8443
+      targetPort: nodes
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rsh-intake-lb
+  namespace: rsh-data
+  annotations:
+    service.beta.kubernetes.io/scw-loadbalancer-private: "true"
+spec:
+  type: LoadBalancer
+  loadBalancerIP: 10.66.3.12
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: rsh-intake
+  ports:
+    - name: syslog-tls
+      port: 6514
+      targetPort: syslog-tls
+    - name: otlp
+      port: 4317
+      targetPort: otlp

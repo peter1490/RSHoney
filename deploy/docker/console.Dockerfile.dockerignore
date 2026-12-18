@@ -1,0 +1,13 @@
+# Build context for deploy/docker/console.Dockerfile. Allow-list: the console
+# sources and the web server configuration, nothing else.
+*
+!console/
+!deploy/docker/console/
+
+console/node_modules/
+console/dist/
+console/.vite/
+console/coverage/
+**/.env
+**/.env.*
+**/.DS_Store

@@ -1,0 +1,63 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative decoy persona for the farm's PostgreSQL and MySQL service tests: a fictional
+# database host with accounts for the `postgresql` service (one per authentication method the
+# engine persona assigns: SCRAM, MD5, clear text) and the `mysql` service (caching_sha2,
+# native, clear text, sha256). Nothing here was observed.
+persona: db-01
+host:
+  hostname: db-01
+  fqdn: db-01.example.test
+os:
+  family: linux
+  name: Illustrative DB OS
+  version: "3.1"
+timezone: UTC
+install_date: 2025-10-01T09:00:00Z
+last_boot: 2026-03-02T05:00:00Z
+certificates:
+  - id: db
+    template: illustrative-chain-rsa
+    subject_cn: localhost
+    subject_alt_names: [localhost, 127.0.0.1]
+    not_before: 2026-01-01T00:00:00Z
+    not_after: 2030-01-01T00:00:00Z
+accounts:
+  - username: dbadmin
+    password: "Tr0ub4dor&3-db"
+    role: administrator
+    honey: true
+    services: [postgresql]
+  - username: legacy
+    password: "legacy-md5-pass"
+    role: service
+    honey: true
+    services: [postgresql, mysql]
+  - username: report
+    password: "report-clear-pass"
+    role: user
+    honey: false
+    services: [postgresql]
+  - username: appuser
+    password: "S3cure-app-2026"
+    role: service
+    honey: true
+    services: [mysql]
+  - username: clearuser
+    password: "clear-text-pass"
+    role: user
+    honey: false
+    services: [mysql]
+  - username: shauser
+    password: "sha-two-five-six"
+    role: user
+    honey: true
+    services: [mysql]
+facts:
+  host:
+    name: db-01
+    boot_time: "2026-03-02T05:00:00Z"
+  files:
+    index_mtime: 1767225600
+  product:
+    version_label: "3.1"
+    ssh_version: "3.1"

@@ -1,0 +1,39 @@
+---
+argument_specs:
+  main:
+    short_description: rsh-farm node (Z1)
+    description:
+      - Installs rsh-farm as a sandboxed systemd service (one capability, CAP_NET_BIND_SERVICE),
+        the decoy-plane TUN with policy routing, spool and recording storage with quotas,
+        write-only bus credentials and the sensor log relay.
+    options:
+      farm_farm_artifact: {type: path, description: Release artefact of rsh-farm on the controller.}
+      farm_version: {type: str, description: Version of the release artefact.}
+      farm_sha256: {type: str, description: SHA-256 of the release artefact (from the signed release manifest).}
+      farm_install_binary: {type: bool, default: true, description: Install the binary (tests set false).}
+      farm_user: {type: str, default: rsh-farm, description: Unprivileged service account.}
+      farm_uid: {type: int, default: 65533, description: UID of the service account.}
+      farm_config_dir: {type: path, default: /etc/rsh/farm, description: Configuration directory.}
+      farm_state_dir: {type: path, default: /var/lib/rsh-farm, description: State directory.}
+      farm_spool_dir: {type: path, default: /var/spool/rsh-farm, description: Event spool (bus outage buffer).}
+      farm_recordings_dir: {type: path, default: /var/lib/rsh-farm/recordings, description: Session recordings before upload.}
+      farm_hub_port: {type: int, default: 51820, description: UDP port of the tunnel hub (zone model service wg_hub).}
+      farm_hub_key_ref: {type: str, description: Secret store reference of the hub private key.}
+      farm_tun_name: {type: str, default: rshtun0, description: TUN interface of the decoy plane (matches rshtun* in the zone model).}
+      farm_decoy_prefixes: {type: list, elements: str, default: [], description: Decoy prefixes delivered through the TUN (zone z1_decoys).}
+      farm_decoy_route_table: {type: int, default: 100, description: Routing table for replies from decoy addresses.}
+      farm_bus_url: {type: str, description: NATS URL (zone z3_nats).}
+      farm_bus_creds_ref: {type: str, description: Secret store reference of publish-only NATS credentials.}
+      farm_bus_ca_ref: {type: str, description: Secret store reference of the bus CA certificate.}
+      farm_storage_device: {type: str, default: "", description: Block device of the encrypted data volume; empty for plain directories.}
+      farm_storage_mount: {type: path, default: /var/lib/rsh-farm, description: Mount point of the data volume.}
+      farm_quotas: {type: list, elements: dict, description: "XFS project quotas: name, id, path, hard."}
+      farm_log_relay_enabled: {type: bool, default: true, description: Accept sensor logs on tcp/6514 (flow sensor-log-relay).}
+      farm_log_relay_port: {type: int, default: 6514, description: Port of the relay.}
+      farm_log_relay_cert_ref: {type: str, description: Secret store reference of the relay certificate.}
+      farm_log_relay_key_ref: {type: str, description: Secret store reference of the relay key.}
+      farm_log_relay_client_ca_ref: {type: str, description: Secret store reference of the CA that signs sensor client certificates.}
+      farm_config: {type: dict, description: Non-secret rsh-farm settings rendered to farm.yaml.}
+      farm_memory_max: {type: str, default: 8G, description: systemd MemoryMax.}
+      farm_tasks_max: {type: int, default: 4096, description: systemd TasksMax.}
+      farm_container_test: {type: bool, default: false, description: Skip what a container cannot do. Never set on a real host.}

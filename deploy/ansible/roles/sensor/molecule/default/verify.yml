@@ -1,0 +1,23 @@
+---
+- name: Verify role sensor
+  hosts: rsh-deploy-target-sensor
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Nothing listens
+      ansible.builtin.command: ss -H -l -n -t -u -w
+      register: v
+      changed_when: false
+      failed_when: v.stdout | trim | length > 0
+    - name: No SSH server
+      ansible.builtin.command: dpkg -s openssh-server
+      register: v
+      changed_when: false
+      failed_when: v.rc == 0
+    - name: The service has exactly two capabilities and an unprivileged user
+      ansible.builtin.command: systemctl show rsh-edge.service -p User -p CapabilityBoundingSet -p AmbientCapabilities
+      register: v
+      changed_when: false
+      failed_when: >-
+        'User=rsh-edge' not in v.stdout or
+        (v.stdout | regex_search('CapabilityBoundingSet=(.*)', '\1') | first | split | sort) != ['cap_net_admin', 'cap_net_raw']

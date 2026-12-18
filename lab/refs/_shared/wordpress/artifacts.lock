@@ -1,0 +1,11 @@
+# Pinned downloads for the WordPress references, fetched on the host by
+# prepare.sh into lab/out/cache/wordpress/ and mounted read-only into the
+# containers (the lab network itself has no internet access).
+# file                       sha256                                                            url
+wordpress-7.2.tar.gz         acacf7a3a824549863e0815ad0f6b2733af8e57483957d44144bf1ba0fa8fc40  https://wordpress.org/wordpress-7.2.tar.gz
+wordpress-7.1.5.tar.gz       053857d980eaee8702c617c685948becb9be2523ba0dcbc98e4dbb2300367c79  https://wordpress.org/wordpress-7.1.5.tar.gz
+contact-form-7.6.2.6.zip     888061ac9498860ea6576ef1f82548e2ecbf55bb8dfaa0631f16149605d1247a  https://downloads.wordpress.org/plugin/contact-form-7.6.2.6.zip
+wordpress-seo.29.1.zip       7fbb05fc35ff841f314d41d8e5b1d72e585036a31f8187891d0823e4c75cdc07  https://downloads.wordpress.org/plugin/wordpress-seo.29.1.zip
+classic-editor.1.7.0.zip     7cc7799b0b7d820fbb7528dbff8027c736e52513992416cb37279f44d3d9dd77  https://downloads.wordpress.org/plugin/classic-editor.1.7.0.zip
+astra.4.14.4.zip             b0640c339fbc1897ec235e3412e798e5dc2a004bf56821527954a18c0c1dbe22  https://downloads.wordpress.org/theme/astra.4.14.4.zip
+wp-cli-3.0.1.phar            9fa301a5a49818abc77f5a0c70656978487cefc53150c1abc3ac2562d733a161  https://github.com/wp-cli/wp-cli/releases/download/v3.0.1/wp-cli-3.0.1.phar

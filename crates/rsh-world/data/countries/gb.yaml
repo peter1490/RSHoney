@@ -1,0 +1,31 @@
+# Country pack: United Kingdom (England and Wales calendar). Public calendar facts and common
+# given names and surnames; combinations are random and checked against the operator's deny
+# lists. Bank holidays that move to a substitute weekday are not modelled. See data/NOTICE.md.
+code: gb
+name: United Kingdom
+languages: [en]
+zone:
+  iana: Europe/London
+  standard_offset_minutes: 0
+  dst:
+    save_minutes: 60
+    start: { month: 3, nth: last, weekday: sunday, minutes: 60, basis: utc }
+    end: { month: 10, nth: last, weekday: sunday, minutes: 60, basis: utc }
+working_days: [monday, tuesday, wednesday, thursday, friday]
+day_start_minutes: [480, 570]
+day_end_minutes: [1020, 1110]
+maintenance_minutes: [60, 300]
+holidays:
+  - { rule: fixed, name: "New Year's Day", month: 1, day: 1 }
+  - { rule: easter, name: "Good Friday", offset_days: -2 }
+  - { rule: easter, name: "Easter Monday", offset_days: 1 }
+  - { rule: nth_weekday, name: "Early May bank holiday", month: 5, nth: first, weekday: monday }
+  - { rule: nth_weekday, name: "Spring bank holiday", month: 5, nth: last, weekday: monday }
+  - { rule: nth_weekday, name: "Summer bank holiday", month: 8, nth: last, weekday: monday }
+  - { rule: fixed, name: "Christmas Day", month: 12, day: 25 }
+  - { rule: fixed, name: "Boxing Day", month: 12, day: 26 }
+phone_extension_digits: 4
+cities: [London, Manchester, Birmingham, Leeds, Bristol, Glasgow, Edinburgh, Liverpool, Sheffield, Nottingham, Cardiff, Newcastle, Leicester, Southampton, Reading, Coventry]
+legal_forms: [Ltd, plc]
+given_names: [Oliver, George, Harry, Jack, Jacob, Charlie, Thomas, James, William, Daniel, Samuel, Joseph, Matthew, Benjamin, Adam, Luke, Ryan, Andrew, Mark, Paul, Stephen, Richard, David, Michael, Christopher, Olivia, Amelia, Isla, Emily, Ava, Jessica, Sophie, Charlotte, Grace, Lucy, Hannah, Rebecca, Laura, Rachel, Emma, Sarah, Katie, Claire, Helen, Joanne, Victoria, Natalie, Gemma, Amy, Fiona, Priya, Aisha, Imran, Rhys]
+surnames: [Smith, Jones, Williams, Taylor, Brown, Davies, Evans, Wilson, Thomas, Johnson, Roberts, Robinson, Thompson, Wright, Walker, White, Edwards, Hughes, Green, Hall, Lewis, Harris, Clarke, Patel, Jackson, Wood, Turner, Martin, Cooper, Hill, Ward, Morris, Moore, Clark, Lee, King, Baker, Harrison, Morgan, Allen, James, Scott, Phillips, Watson, Davis, Parker, Price, Bennett, Young, Griffiths, Mitchell, Kelly, Cook, Carter, Richardson, Bailey, Collins, Bell, Shaw, Murphy, Miller, Cox, Richards, Khan, Marshall, Anderson, Simpson, Ellis, Adams, Singh, Begum, Wilkinson, Foster, Chapman, Powell, Webb, Rogers, Gray, Mason, Ali, Hunt, Hussain, Campbell, Matthews, Owen, Palmer, Holmes, Mills, Barnes, Knight, Lloyd, Butler, Russell, Barker, Fisher, Stevens, Jenkins, Murray, Dixon, Harvey]

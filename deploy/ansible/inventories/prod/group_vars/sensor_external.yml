@@ -1,0 +1,12 @@
+---
+rsh_zone: z0_sensor
+base_ssh_enabled: false
+base_ip_forward: false
+# Logs go to the farm relay (flow sensor-log-relay) with material delivered at
+# first boot.
+base_log_tls_source: delivered
+base_log_target_host: "203.0.113.10"
+base_log_target_name: "relay.rsh.internal.example"
+sensor_mode: image
+sensor_key_source: delivered
+sensor_key_file: /etc/rsh/edge/tunnel.key

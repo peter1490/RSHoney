@@ -1,0 +1,2922 @@
+//! The exchange engine: one request in, one answer out.
+//!
+//! Transports ([`crate::stream`], [`crate::datagram`]) hand complete messages to
+//! [`process`] (KDC requests) or [`process_kpasswd`] (password change) and send what comes
+//! back. Everything written comes from the persona; everything encrypted is encrypted under
+//! a planted key or under this decoy's own generated ticket-granting keys.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
+
+use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret, ConnInfo, Env};
+
+use crate::crackable;
+use crate::crypto::{self, Etype, Key};
+use crate::der::{DecodeError, Decoder, Deviation};
+use crate::events::{
+    AnomalyKind, AnomalyRecord, CredentialRecord, CredentialVerdict, ExtensionRecord,
+    HoneytokenRecord, HoneytokenUsage, IssuedKind, KdcEvent, KdcEventKind, KpasswdRecord,
+    PadataDetail, PadataSummary, PresentedRecord, ReplyRecord, RequestKind, RequestRecord,
+    TicketRecord, TicketRejection,
+};
+use crate::handler::KdcHandler;
+use crate::heuristics::SignalKind;
+use crate::msg::error::encode_typed_data;
+use crate::msg::padata::{self as pa, EtypeInfo2Entry, EtypeInfoEntry, PaEncTsEnc, PaForUser};
+use crate::msg::types::{encode_padata, escape};
+use crate::msg::{
+    ApReq, AuthDataEntry, Authenticator, EncKdcRepPart, EncTicketPart, EncryptedData,
+    EncryptionKey, HostAddress, KString, KdcRep, KdcReq, KerberosFlags, KrbError, LastReqEntry,
+    Message, PaData, PrincipalName, Ticket, TransitedEncoding, TypedDataEntry, app, decode_message,
+    flags,
+};
+use crate::persona::{
+    Delay, EData, ErrorAction, FlagRules, HintEtypes, KdcPersona, KeyExpiration, LastReqValue,
+    Outcome, PaHint, Preference, Presence, RealmSource, ReplyName, SnameSource, StateCheck,
+    TicketEtypeChoice, UnknownClient, UsecMode,
+};
+use crate::principal::{
+    KeySource, Lookup, PlantedKeys, PlantedPassword, Principal, PrincipalKind, PrincipalState,
+};
+use crate::state::{IssuedTicket, ticket_fingerprint};
+use crate::time::KerberosTime;
+
+/// Protocol name passed to `AuthPolicy`.
+pub const SERVICE: &str = "kerberos";
+
+/// NT-ENTERPRISE name type.
+const NT_ENTERPRISE: i32 = 10;
+/// Pre-authentication types that authenticate but that the façade does not implement
+/// (PKINIT old and new, FAST, encrypted challenge, PKINIT-KX, SPAKE).
+const UNSUPPORTED_AUTH: [i32; 6] = [14, 16, 136, 138, 147, 151];
+/// Deviation anomalies reported individually per request.
+const MAX_DEVIATION_EVENTS: usize = 16;
+
+/// The request being served.
+pub(crate) struct Ctx<'a> {
+    pub persona: &'a KdcPersona,
+    pub handler: &'a dyn KdcHandler,
+    pub env: &'a dyn Env,
+    pub conn: &'a ConnInfo,
+    /// Monotonic time (budgets, lockouts, facts).
+    pub mono: Duration,
+    /// Credentials captured, for the session summary.
+    pub credentials: &'a AtomicU32,
+}
+
+impl Ctx<'_> {
+    pub(crate) fn emit(&self, kind: KdcEventKind) {
+        let at_unix_ms = self
+            .env
+            .now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        self.handler
+            .on_event(self.conn, &KdcEvent { at_unix_ms, kind });
+    }
+
+    pub(crate) fn anomaly(&self, kind: AnomalyKind, detail: impl Into<String>) {
+        let mut detail = detail.into();
+        if detail.len() > 1024 {
+            let mut cut = 1024;
+            while !detail.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            detail.truncate(cut);
+        }
+        self.emit(KdcEventKind::Anomaly(AnomalyRecord { kind, detail }));
+    }
+
+    fn now(&self) -> (i64, u32) {
+        match self.env.now().duration_since(UNIX_EPOCH) {
+            Ok(d) => (
+                i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                d.subsec_micros(),
+            ),
+            Err(_) => (0, 0),
+        }
+    }
+
+    fn mono_secs(&self) -> u64 {
+        self.mono.as_secs()
+    }
+
+    fn source(&self) -> IpAddr {
+        self.conn.peer.ip()
+    }
+
+    fn signal(&self, kind: SignalKind, value: &str) {
+        for f in self
+            .handler
+            .state()
+            .signal(self.mono_secs(), self.source(), kind, value)
+        {
+            self.emit(KdcEventKind::Fact(f));
+        }
+    }
+
+    fn time(&self, unix: i64) -> KerberosTime {
+        KerberosTime::format(unix, 0, self.persona.encoding.time_precision)
+    }
+
+    fn kstr(&self, b: &[u8]) -> KString {
+        KString::with_tag(self.persona.encoding.string_tag, b)
+    }
+
+    fn realm(&self) -> KString {
+        self.kstr(self.persona.realm.name.as_bytes())
+    }
+
+    fn krbtgt(&self) -> PrincipalName {
+        let tag = self.persona.encoding.string_tag;
+        PrincipalName {
+            name_type: self.persona.names.krbtgt_name_type,
+            components: vec![
+                KString::with_tag(tag, b"krbtgt"),
+                KString::with_tag(tag, self.persona.realm.name.as_bytes()),
+            ],
+            extra: Vec::new(),
+        }
+    }
+
+    fn random_u32(&self) -> u32 {
+        let mut b = [0u8; 4];
+        self.env.fill_random(&mut b);
+        u32::from_le_bytes(b)
+    }
+
+    fn draw_delay(&self, d: &Delay) -> u64 {
+        let lo = u64::from(d.min_ms);
+        let span = u64::from(d.max_ms).saturating_sub(lo);
+        if span == 0 {
+            return lo;
+        }
+        lo.saturating_add(u64::from(self.random_u32()) % span.saturating_add(1))
+    }
+
+    fn decoder(&self) -> Decoder<'_> {
+        Decoder::new(
+            &self.persona.decoding.limits,
+            &self.persona.decoding.tolerances,
+        )
+    }
+
+    fn capture(&self, rec: CredentialRecord) {
+        self.credentials.fetch_add(1, Ordering::Relaxed);
+        self.emit(KdcEventKind::Credential(Box::new(rec)));
+    }
+}
+
+/// The answer to one request.
+#[derive(Debug)]
+pub(crate) struct Answer {
+    /// Octets to send (without stream framing); `None`: nothing is sent.
+    pub bytes: Option<Vec<u8>>,
+    /// `None` for success.
+    pub outcome: Option<Outcome>,
+    /// What the transport does.
+    pub action: ErrorAction,
+    pub message: &'static str,
+    pub error_code: Option<i32>,
+    pub delay_ms: u64,
+    pub too_big: bool,
+    pub dropped: bool,
+    /// A ticket was issued and is in `bytes`.
+    pub issued: bool,
+    /// Events that are true only if `bytes` is delivered.
+    pub on_sent: Vec<KdcEventKind>,
+}
+
+impl Answer {
+    fn success(bytes: Vec<u8>, message: &'static str, on_sent: Vec<KdcEventKind>) -> Self {
+        Self {
+            bytes: Some(bytes),
+            outcome: None,
+            action: ErrorAction::Reply,
+            message,
+            error_code: None,
+            delay_ms: 0,
+            too_big: false,
+            dropped: false,
+            issued: true,
+            on_sent,
+        }
+    }
+}
+
+/// Emits the reply record and the events that depend on delivery.
+pub(crate) fn report(ctx: &Ctx<'_>, ans: &mut Answer) {
+    ctx.emit(KdcEventKind::Reply(ReplyRecord {
+        outcome: ans.outcome,
+        message: if ans.bytes.is_some() {
+            ans.message
+        } else {
+            "none"
+        },
+        error_code: ans.error_code.filter(|_| ans.bytes.is_some()),
+        bytes: ans.bytes.as_ref().map_or(0, Vec::len),
+        delay_ms: ans.delay_ms,
+        too_big: ans.too_big,
+        dropped_amplification: ans.dropped,
+    }));
+    if ans.bytes.is_some() {
+        for e in std::mem::take(&mut ans.on_sent) {
+            ctx.emit(e);
+        }
+    }
+}
+
+/// Material for KRB-ERROR fields and hints.
+#[derive(Clone, Default)]
+pub(crate) struct ErrCtx {
+    realm: Option<Vec<u8>>,
+    cname: Option<PrincipalName>,
+    crealm: Option<Vec<u8>>,
+    sname: Option<PrincipalName>,
+    ctime: Option<(KerberosTime, Option<u32>)>,
+    crealm_override: Option<String>,
+    subject: Option<HintSubject>,
+    client_etypes: Vec<i32>,
+}
+
+/// Whose key material hints describe.
+#[derive(Clone, Debug)]
+struct HintSubject {
+    salt: Vec<u8>,
+    default_salt: bool,
+    etypes: Vec<Etype>,
+    iterations: Option<u32>,
+}
+
+impl HintSubject {
+    fn of(p: &Principal) -> Self {
+        Self {
+            salt: p.salt.clone(),
+            default_salt: p.default_salt,
+            etypes: p.etypes.clone(),
+            iterations: p.iterations,
+        }
+    }
+
+    fn phantom(persona: &KdcPersona, parts: &[&[u8]]) -> Self {
+        Self {
+            salt: crate::principal::default_salt(persona.realm.name.as_bytes(), parts),
+            default_salt: true,
+            etypes: persona.names.phantom.etypes.clone(),
+            iterations: persona.names.phantom.iterations,
+        }
+    }
+}
+
+fn bit(n: u32) -> u32 {
+    0x8000_0000u32.checked_shr(n).unwrap_or(0)
+}
+
+/// First qualifying type by the given preference.
+fn choose(
+    pref: Preference,
+    supported: &[Etype],
+    client: &[i32],
+    ok: impl Fn(Etype) -> bool,
+) -> Option<Etype> {
+    match pref {
+        Preference::Client => client
+            .iter()
+            .filter_map(|i| Etype::from_id(*i))
+            .find(|e| supported.contains(e) && ok(*e)),
+        Preference::Server => supported
+            .iter()
+            .copied()
+            .find(|e| client.contains(&e.id()) && ok(*e)),
+    }
+}
+
+fn hint_etypes(ctx: &Ctx<'_>, which: HintEtypes, subj: &HintSubject, client: &[i32]) -> Vec<Etype> {
+    let sup = &ctx.persona.encryption.supported;
+    let has = |e: Etype| subj.etypes.contains(&e);
+    match which {
+        HintEtypes::ServerOrder => sup
+            .iter()
+            .copied()
+            .filter(|e| has(*e) && client.contains(&e.id()))
+            .collect(),
+        HintEtypes::ClientOrder => {
+            let mut v: Vec<Etype> = Vec::new();
+            for e in client.iter().filter_map(|i| Etype::from_id(*i)) {
+                if sup.contains(&e) && has(e) && !v.contains(&e) {
+                    v.push(e);
+                }
+            }
+            v
+        }
+        HintEtypes::AllServerOrder => sup.iter().copied().filter(|e| has(*e)).collect(),
+        HintEtypes::Reply => choose(ctx.persona.encryption.reply_etype, sup, client, has)
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn s2kparams(e: Etype, subj: &HintSubject, p: Presence) -> Option<Vec<u8>> {
+    let default = e.default_iterations()?;
+    let n = subj.iterations.unwrap_or(default);
+    match p {
+        Presence::Always => Some(n.to_be_bytes().to_vec()),
+        Presence::NonDefault if n != default => Some(n.to_be_bytes().to_vec()),
+        _ => None,
+    }
+}
+
+fn salt_for(e: Etype, subj: &HintSubject, p: Presence) -> Option<Vec<u8>> {
+    if !e.uses_salt() {
+        return None;
+    }
+    match p {
+        Presence::Always => Some(subj.salt.clone()),
+        Presence::NonDefault if !subj.default_salt => Some(subj.salt.clone()),
+        _ => None,
+    }
+}
+
+/// Builds PA-DATA from persona hints, in persona order.
+fn build_hints(
+    ctx: &Ctx<'_>,
+    hints: &[PaHint],
+    subj: Option<&HintSubject>,
+    client: &[i32],
+) -> Vec<PaData> {
+    let mut out = Vec::new();
+    for h in hints {
+        match h {
+            PaHint::EtypeInfo2 {
+                pa_type,
+                etypes,
+                salt,
+                s2kparams: sp,
+                omit_if_empty,
+            } => {
+                let Some(s) = subj else { continue };
+                let list = hint_etypes(ctx, *etypes, s, client);
+                if list.is_empty() && *omit_if_empty {
+                    continue;
+                }
+                let entries: Vec<EtypeInfo2Entry> = list
+                    .iter()
+                    .map(|e| EtypeInfo2Entry {
+                        etype: e.id(),
+                        salt: salt_for(*e, s, *salt).map(|v| ctx.kstr(&v)),
+                        s2kparams: s2kparams(*e, s, *sp),
+                    })
+                    .collect();
+                out.push(PaData::new(*pa_type, pa::encode_etype_info2(&entries)));
+            }
+            PaHint::EtypeInfo {
+                pa_type,
+                etypes,
+                salt,
+                omit_if_empty,
+            } => {
+                let Some(s) = subj else { continue };
+                let list = hint_etypes(ctx, *etypes, s, client);
+                if list.is_empty() && *omit_if_empty {
+                    continue;
+                }
+                let entries: Vec<EtypeInfoEntry> = list
+                    .iter()
+                    .map(|e| EtypeInfoEntry {
+                        etype: e.id(),
+                        salt: salt_for(*e, s, *salt),
+                    })
+                    .collect();
+                out.push(PaData::new(*pa_type, pa::encode_etype_info(&entries)));
+            }
+            PaHint::PwSalt { pa_type } => {
+                if let Some(s) = subj {
+                    out.push(PaData::new(*pa_type, s.salt.clone()));
+                }
+            }
+            PaHint::Empty { pa_type } => out.push(PaData::new(*pa_type, Vec::new())),
+            PaHint::Raw { pa_type, hex } => {
+                out.push(PaData::new(*pa_type, hex::decode(hex).unwrap_or_default()))
+            }
+            PaHint::Der { pa_type, value } => out.push(PaData::new(*pa_type, value.encode())),
+        }
+    }
+    out
+}
+
+/// The persona's answer for `outcome`.
+pub(crate) fn error(ctx: &Ctx<'_>, ectx: &ErrCtx, outcome: Outcome) -> Answer {
+    let p = ctx.persona;
+    let mut ans = Answer {
+        bytes: None,
+        outcome: Some(outcome),
+        action: ErrorAction::Silence,
+        message: "krb_error",
+        error_code: None,
+        delay_ms: 0,
+        too_big: false,
+        dropped: false,
+        issued: false,
+        on_sent: Vec::new(),
+    };
+    let Some(spec) = p.error(outcome) else {
+        return ans;
+    };
+    ans.action = spec.action;
+    ans.error_code = Some(spec.code);
+    if matches!(spec.action, ErrorAction::Silence | ErrorAction::Close) {
+        return ans;
+    }
+    let layout = spec.layout.as_ref().unwrap_or(&p.errors.layout);
+    let (now, micros) = ctx.now();
+    let susec = match p.encoding.susec {
+        UsecMode::Zero => 0,
+        UsecMode::Random => ctx.random_u32() % 1_000_000,
+        UsecMode::Clock => micros,
+    };
+    let req_realm = ectx.realm.as_deref().map(|r| ctx.kstr(r));
+    let realm = match layout.realm {
+        RealmSource::Canonical => ctx.realm(),
+        RealmSource::Request => req_realm.clone().unwrap_or_else(|| ctx.realm()),
+    };
+    let crealm = if layout.crealm && ectx.cname.is_some() {
+        Some(match &ectx.crealm_override {
+            Some(t) => ctx.kstr(t.as_bytes()),
+            None => match (&ectx.crealm, layout.realm) {
+                (Some(c), RealmSource::Request) => ctx.kstr(c),
+                _ => realm.clone(),
+            },
+        })
+    } else {
+        None
+    };
+    let sname = match layout.sname {
+        SnameSource::Request => ectx.sname.clone().unwrap_or_else(|| ctx.krbtgt()),
+        SnameSource::Krbtgt => ctx.krbtgt(),
+    };
+    let (ctime, cusec) = match (&ectx.ctime, layout.echo_ctime) {
+        (Some((t, u)), true) => (Some(t.clone()), Some(u.unwrap_or(0))),
+        _ => (None, None),
+    };
+    let e_data = match &spec.e_data {
+        EData::None => None,
+        EData::MethodData { entries } => Some(encode_padata(&build_hints(
+            ctx,
+            entries,
+            ectx.subject.as_ref(),
+            &ectx.client_etypes,
+        ))),
+        EData::TypedData { entries } => Some(encode_typed_data(
+            &entries
+                .iter()
+                .map(|e| TypedDataEntry {
+                    data_type: e.data_type,
+                    data_value: e.hex.as_ref().map(|h| hex::decode(h).unwrap_or_default()),
+                })
+                .collect::<Vec<_>>(),
+        )),
+        EData::Der { value } => Some(value.encode()),
+        EData::Raw { hex } => Some(hex::decode(hex).unwrap_or_default()),
+    };
+    let err = KrbError {
+        pvno: 5,
+        msg_type: i64::from(app::KRB_ERROR),
+        ctime,
+        cusec,
+        stime: KerberosTime::format(now, micros, p.encoding.time_precision),
+        susec,
+        error_code: spec.code,
+        crealm,
+        cname: if layout.cname {
+            ectx.cname.clone()
+        } else {
+            None
+        },
+        realm,
+        sname,
+        e_text: spec.text.as_ref().map(|t| ctx.kstr(t.as_bytes())),
+        e_data,
+        extra: Vec::new(),
+    };
+    ans.bytes = Some(err.encode());
+    ans
+}
+
+/// Replaces an answer larger than `max` by the `response_too_big` outcome, or drops it.
+pub(crate) fn fit(ctx: &Ctx<'_>, ectx: &ErrCtx, ans: Answer, max: Option<usize>) -> Answer {
+    let Some(max) = max else { return ans };
+    if ans.bytes.as_ref().is_none_or(|b| b.len() <= max) {
+        return ans;
+    }
+    let mut alt = error(ctx, ectx, Outcome::ResponseTooBig);
+    alt.too_big = true;
+    if alt.bytes.as_ref().is_some_and(|b| b.len() > max) {
+        alt.bytes = None;
+        alt.dropped = true;
+    }
+    alt
+}
+
+fn finish(ctx: &Ctx<'_>, ectx: &ErrCtx, ans: Answer, max: Option<usize>) -> Answer {
+    let mut ans = fit(ctx, ectx, ans, max);
+    ans.delay_ms = if ans.bytes.is_some() {
+        ctx.draw_delay(ctx.persona.delay(ans.outcome))
+    } else {
+        0
+    };
+    ans
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request telemetry
+// ---------------------------------------------------------------------------------------------
+
+fn padata_summaries(ctx: &Ctx<'_>, req: &KdcReq) -> Vec<PadataSummary> {
+    let Some(list) = &req.padata else {
+        return Vec::new();
+    };
+    list.iter()
+        .take(64)
+        .map(|d| {
+            let mut dec = ctx.decoder();
+            let detail = match d.padata_type {
+                pa::PA_ENC_TIMESTAMP => Some(match pa::decode_encrypted(&mut dec, &d.value) {
+                    Ok(e) => PadataDetail::EncTimestamp {
+                        etype: e.etype,
+                        kvno: e.kvno,
+                        cipher_len: e.cipher.len(),
+                    },
+                    Err(e) => PadataDetail::Undecodable {
+                        error: e.to_string(),
+                    },
+                }),
+                pa::PA_PAC_REQUEST => Some(match pa::decode_pac_request(&mut dec, &d.value) {
+                    Ok(include_pac) => PadataDetail::PacRequest { include_pac },
+                    Err(e) => PadataDetail::Undecodable {
+                        error: e.to_string(),
+                    },
+                }),
+                pa::PA_PAC_OPTIONS => Some(match pa::decode_pac_options(&mut dec, &d.value) {
+                    Ok(f) => PadataDetail::PacOptions {
+                        flags: hex::encode(&f.bits),
+                    },
+                    Err(e) => PadataDetail::Undecodable {
+                        error: e.to_string(),
+                    },
+                }),
+                pa::PA_FOR_USER => Some(match PaForUser::decode(&mut dec, &d.value) {
+                    Ok(f) => PadataDetail::ForUser {
+                        user: f.user_name.display(),
+                        realm: f.user_realm.display(),
+                        auth_package: f.auth_package.display(),
+                        cksumtype: f.cksum.cksumtype,
+                    },
+                    Err(e) => PadataDetail::Undecodable {
+                        error: e.to_string(),
+                    },
+                }),
+                pa::PA_FX_FAST => Some(
+                    match crate::msg::fast::decode_fast_request(&mut dec, &d.value) {
+                        Ok(f) => {
+                            let ap = f.armor_ap_req(&mut dec);
+                            PadataDetail::FastArmored {
+                                armor_type: f.armor.as_ref().map(|a| a.armor_type),
+                                armor_ticket: ap.as_ref().map(|a| {
+                                    format!(
+                                        "{}@{}",
+                                        a.ticket.sname.display(),
+                                        a.ticket.realm.display()
+                                    )
+                                }),
+                                armor_ticket_etype: ap.as_ref().map(|a| a.ticket.enc_part.etype),
+                                armor_ticket_kvno: ap.as_ref().and_then(|a| a.ticket.enc_part.kvno),
+                                req_checksum_type: f.req_checksum.cksumtype,
+                                enc_fast_req_etype: f.enc_fast_req.etype,
+                                enc_fast_req_len: f.enc_fast_req.cipher.len(),
+                            }
+                        }
+                        Err(e) => PadataDetail::Undecodable {
+                            error: e.to_string(),
+                        },
+                    },
+                ),
+                pa::PA_PK_AS_REQ | pa::PA_PK_AS_REQ_OLD => {
+                    Some(
+                        match crate::msg::fast::decode_pk_as_req(&mut dec, &d.value) {
+                            Ok(mut summary) => {
+                                // The DER copies travel in the credential events.
+                                for c in &mut summary.certificates {
+                                    c.der.clear();
+                                }
+                                PadataDetail::PkAsReq {
+                                    summary: Box::new(summary),
+                                }
+                            }
+                            Err(e) => PadataDetail::Undecodable {
+                                error: e.to_string(),
+                            },
+                        },
+                    )
+                }
+                pa::PA_TGS_REQ => Some(match ApReq::decode_bytes(&mut dec, &d.value, 0) {
+                    Ok(a) => PadataDetail::TgsReq {
+                        ticket_realm: a.ticket.realm.display(),
+                        ticket_sname: a.ticket.sname.display(),
+                        ticket_etype: a.ticket.enc_part.etype,
+                        ticket_kvno: a.ticket.enc_part.kvno,
+                        authenticator_etype: a.authenticator.etype,
+                        ap_options: hex::encode(&a.ap_options.bits),
+                    },
+                    Err(e) => PadataDetail::Undecodable {
+                        error: e.to_string(),
+                    },
+                }),
+                _ => None,
+            };
+            PadataSummary {
+                padata_type: d.padata_type,
+                name: pa::pa_name(d.padata_type),
+                len: d.value.len(),
+                detail,
+            }
+        })
+        .collect()
+}
+
+fn name_shape(n: Option<&PrincipalName>) -> String {
+    n.map_or_else(
+        || "-".to_owned(),
+        |n| format!("{}:{}", n.name_type, n.components.len()),
+    )
+}
+
+fn shape(req: &KdcReq) -> String {
+    let b = &req.body;
+    let list = |v: &[i32]| v.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
+    format!(
+        "{};pvno={};opts={:08x};etypes={};pa={};cname={};sname={};realm_tag={:02x};from={};till={};rtime={};nonce_len={};addrs={};encad={};addl={};extra={}",
+        if req.app_tag == app::AS_REQ {
+            "as"
+        } else {
+            "tgs"
+        },
+        req.pvno,
+        b.kdc_options.value(),
+        list(&b.etypes),
+        list(&req.padata_types()),
+        name_shape(b.cname.as_ref()),
+        name_shape(b.sname.as_ref()),
+        b.realm.tag,
+        b.from.as_ref().map_or_else(
+            || "-".to_owned(),
+            |t| String::from_utf8_lossy(&t.text).into_owned()
+        ),
+        String::from_utf8_lossy(&b.till.text),
+        b.rtime.as_ref().map_or_else(
+            || "-".to_owned(),
+            |t| String::from_utf8_lossy(&t.text).into_owned()
+        ),
+        // Octets of the minimal encoding: tools draw nonces from different ranges.
+        match b.nonce {
+            0..=0x7f => 1,
+            0x80..=0x7fff => 2,
+            0x8000..=0x7f_ffff => 3,
+            0x80_0000..=0x7fff_ffff => 4,
+            _ => 5,
+        },
+        b.addresses.as_ref().map_or(0, Vec::len),
+        u8::from(b.enc_authorization_data.is_some()),
+        b.additional_tickets.as_ref().map_or(0, Vec::len),
+        req.extra.len() + b.extra.len(),
+    )
+}
+
+fn request_record(
+    ctx: &Ctx<'_>,
+    raw: &[u8],
+    kind: RequestKind,
+    req: Option<&KdcReq>,
+    deviations: Vec<crate::der::DecodeAnomaly>,
+    decode_error: Option<DecodeError>,
+) -> RequestRecord {
+    let mut r = RequestRecord {
+        transport: ctx.conn.transport,
+        kind,
+        raw: raw.to_vec(),
+        pvno: None,
+        msg_type: None,
+        client: None,
+        realm: None,
+        service: None,
+        etypes: Vec::new(),
+        kdc_options: None,
+        kdc_option_names: Vec::new(),
+        padata: Vec::new(),
+        addresses: Vec::new(),
+        from: None,
+        till: None,
+        rtime: None,
+        nonce: None,
+        additional_tickets: 0,
+        enc_authorization_data: false,
+        unknown_fields: 0,
+        deviations,
+        decode_error,
+        shape: String::new(),
+    };
+    if let Some(req) = req {
+        let b = &req.body;
+        r.pvno = Some(req.pvno);
+        r.msg_type = Some(req.msg_type);
+        r.client = b.cname.clone();
+        r.realm = Some(b.realm.clone());
+        r.service = b.sname.clone();
+        r.etypes = b.etypes.clone();
+        r.kdc_options = Some(hex::encode(&b.kdc_options.bits));
+        r.kdc_option_names = flags::kdc_option_names(b.kdc_options.value());
+        r.padata = padata_summaries(ctx, req);
+        r.addresses = b
+            .addresses
+            .as_ref()
+            .map(|a| a.iter().map(HostAddress::display).collect())
+            .unwrap_or_default();
+        r.from = b.from.clone();
+        r.till = Some(b.till.clone());
+        r.rtime = b.rtime.clone();
+        r.nonce = Some(b.nonce);
+        r.additional_tickets = b.additional_tickets.as_ref().map_or(0, Vec::len);
+        r.enc_authorization_data = b.enc_authorization_data.is_some();
+        r.unknown_fields = req.extra.len() + b.extra.len();
+        r.shape = shape(req);
+    } else {
+        r.shape = format!("{kind:?}").to_lowercase();
+    }
+    r
+}
+
+fn etype_signals(ctx: &Ctx<'_>, etypes: &[i32]) {
+    let weak = ctx.handler.state().weak_etypes();
+    let list = etypes
+        .iter()
+        .map(i32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    if !etypes.is_empty() && etypes.iter().all(|e| weak.contains(e)) {
+        ctx.signal(SignalKind::WeakEtypeOnly, &list);
+    } else if etypes.first().is_some_and(|e| weak.contains(e)) {
+        ctx.signal(SignalKind::WeakEtypeFirst, &list);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------------------------
+
+/// Processes one KDC message. `max_reply` bounds the reply (datagrams).
+pub(crate) async fn process(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize>) -> Answer {
+    let mut dec = ctx.decoder();
+    let decoded = decode_message(&mut dec, raw);
+    let (deviations, _) = dec.take_anomalies();
+    let mut ectx = ErrCtx::default();
+    if !deviations.is_empty() {
+        let detail = deviations
+            .iter()
+            .take(MAX_DEVIATION_EVENTS)
+            .map(|d| format!("{:?}@{}", d.deviation, d.at))
+            .collect::<Vec<_>>()
+            .join(" ");
+        ctx.anomaly(AnomalyKind::Deviation, detail);
+    }
+    let ans = match decoded {
+        Err(e) => {
+            ctx.emit(KdcEventKind::Request(Box::new(request_record(
+                ctx,
+                raw,
+                RequestKind::Undecodable,
+                None,
+                deviations,
+                Some(e.clone()),
+            ))));
+            ctx.anomaly(AnomalyKind::Malformed, e.to_string());
+            ctx.signal(SignalKind::Malformed, &e.to_string());
+            let o = if matches!(e, DecodeError::Rejected(Deviation::BadPvno, _)) {
+                Outcome::BadPvno
+            } else {
+                Outcome::Malformed
+            };
+            error(ctx, &ectx, o)
+        }
+        Ok(Message::AsReq(req)) | Ok(Message::TgsReq(req)) => {
+            let kind = if req.app_tag == app::AS_REQ {
+                RequestKind::AsReq
+            } else {
+                RequestKind::TgsReq
+            };
+            ctx.emit(KdcEventKind::Request(Box::new(request_record(
+                ctx,
+                raw,
+                kind,
+                Some(&req),
+                deviations,
+                None,
+            ))));
+            ectx.realm = Some(req.body.realm.bytes.clone());
+            ectx.crealm = Some(req.body.realm.bytes.clone());
+            ectx.cname = req.body.cname.clone();
+            ectx.sname = req.body.sname.clone();
+            ectx.client_etypes = req.body.etypes.clone();
+            if kind == RequestKind::AsReq {
+                as_exchange(ctx, &req, &mut ectx).await
+            } else {
+                tgs_exchange(ctx, &req, &mut ectx).await
+            }
+        }
+        Ok(other) => {
+            ctx.emit(KdcEventKind::Request(Box::new(request_record(
+                ctx,
+                raw,
+                RequestKind::Other,
+                None,
+                deviations,
+                None,
+            ))));
+            let what = match &other {
+                Message::Other { tag } => format!("tag class {} number {}", tag.class, tag.number),
+                m => format!("{:?}", std::mem::discriminant(m)),
+            };
+            ctx.anomaly(AnomalyKind::UnexpectedMessage, what);
+            error(ctx, &ectx, Outcome::MsgTypeUnsupported)
+        }
+    };
+    finish(ctx, &ectx, ans, max_reply)
+}
+
+/// Answer for a transport-level outcome (too large, high bit, rate limit).
+pub(crate) fn transport_error(ctx: &Ctx<'_>, outcome: Outcome, max_reply: Option<usize>) -> Answer {
+    let ectx = ErrCtx::default();
+    let ans = error(ctx, &ectx, outcome);
+    finish(ctx, &ectx, ans, max_reply)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------------------------
+
+/// Planted keys of a principal, if any. Keys from `AuthPolicy::known_password` are derived
+/// once per password (from the operator's planted password, never from request data).
+fn principal_keys(ctx: &Ctx<'_>, p: &Principal) -> Option<Arc<PlantedKeys>> {
+    if p.kind == PrincipalKind::TicketGranting {
+        return None;
+    }
+    match &p.bait.as_ref()?.keys {
+        KeySource::Planted(k) => Some(k.clone()),
+        KeySource::AuthPolicy => {
+            let name = p.display();
+            let pw = ctx.handler.auth_policy().known_password(
+                SERVICE,
+                &name,
+                Some(&ctx.persona.realm.name),
+            )?;
+            let pw = PlantedPassword::new(pw);
+            let fp = pw.fingerprint();
+            let state = ctx.handler.state();
+            if let Some(k) = state.policy_keys(&name, &fp) {
+                return Some(k);
+            }
+            let k = Arc::new(PlantedKeys::derive(&pw, &p.salt, &p.etypes, p.iterations).ok()?);
+            state.store_policy_keys(&name, fp, k.clone());
+            Some(k)
+        }
+    }
+}
+
+fn workstation(req: &KdcReq) -> Option<String> {
+    req.body
+        .addresses
+        .as_ref()?
+        .iter()
+        .find(|a| a.addr_type == 20)
+        .map(|a| {
+            let trimmed: &[u8] = {
+                let mut s = a.address.as_slice();
+                while let Some((last, rest)) = s.split_last() {
+                    if *last == b' ' || *last == 0 {
+                        s = rest;
+                    } else {
+                        break;
+                    }
+                }
+                s
+            };
+            escape(trimmed)
+        })
+}
+
+fn joined(n: &PrincipalName) -> Vec<u8> {
+    let mut v = Vec::new();
+    for (i, c) in n.components.iter().enumerate() {
+        if i > 0 {
+            v.push(b'/');
+        }
+        v.extend_from_slice(&c.bytes);
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------------------------
+// Authentication service
+// ---------------------------------------------------------------------------------------------
+
+/// Result of evaluating PA-ENC-TIMESTAMP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Preauth {
+    Absent,
+    Verified,
+    Skewed,
+    Wrong,
+    Undecodable,
+    PolicyRejected,
+    PolicyAccepted,
+    Unknown,
+}
+
+/// What an AS-REQ asks a ticket for.
+enum Target {
+    Tgt,
+    Service(Arc<Principal>),
+}
+
+fn is_krbtgt_for_us(p: &KdcPersona, n: &PrincipalName) -> Option<bool> {
+    let parts = n.parts();
+    let [first, second] = parts.as_slice() else {
+        return None;
+    };
+    let is_tgs = if p.names.case_insensitive {
+        first.eq_ignore_ascii_case(b"krbtgt")
+    } else {
+        *first == b"krbtgt"
+    };
+    if !is_tgs {
+        return None;
+    }
+    Some(p.realm_matches(second))
+}
+
+/// Resolves the service of a request (shared by AS and TGS).
+fn resolve_target(ctx: &Ctx<'_>, sname: &PrincipalName, from_as: bool) -> Result<Target, Outcome> {
+    let p = ctx.persona;
+    match is_krbtgt_for_us(p, sname) {
+        Some(true) => return Ok(Target::Tgt),
+        Some(false) => return Err(Outcome::CrossRealmRefused),
+        None => {}
+    }
+    if from_as && !p.as_exchange.service_tickets {
+        return Err(Outcome::Policy);
+    }
+    let svc = ctx
+        .handler
+        .principals()
+        .find(
+            &sname.parts(),
+            Lookup::Service {
+                by_account_name: p.names.service_by_account_name,
+            },
+            p.names.case_insensitive,
+        )
+        .ok_or(Outcome::ServerUnknown)?;
+    if svc.state != PrincipalState::Active {
+        return Err(Outcome::ServiceDisabled);
+    }
+    Ok(Target::Service(svc))
+}
+
+fn state_outcome(s: PrincipalState) -> Option<Outcome> {
+    match s {
+        PrincipalState::Active => None,
+        PrincipalState::Disabled => Some(Outcome::ClientDisabled),
+        PrincipalState::Locked => Some(Outcome::ClientLocked),
+        PrincipalState::Expired => Some(Outcome::ClientExpired),
+        PrincipalState::PasswordExpired => Some(Outcome::PasswordExpired),
+    }
+}
+
+struct EncTsInput<'a> {
+    pa: &'a PaData,
+    user_raw: Vec<u8>,
+    realm_raw: Vec<u8>,
+    username: String,
+    realm: String,
+    workstation: Option<String>,
+    subject: &'a HintSubject,
+    principal: Option<&'a Principal>,
+    keys: Option<&'a PlantedKeys>,
+}
+
+async fn eval_enc_ts(ctx: &Ctx<'_>, inp: EncTsInput<'_>, ectx: &mut ErrCtx) -> Preauth {
+    let mut dec = ctx.decoder();
+    let known = inp.principal.is_some();
+    let honeytoken_id = inp
+        .principal
+        .and_then(|p| p.bait.as_ref())
+        .map(|b| b.honeytoken_id.clone());
+    let enc = match pa::decode_encrypted(&mut dec, &inp.pa.value) {
+        Ok(e) => e,
+        Err(e) => {
+            ctx.anomaly(AnomalyKind::PreauthUndecodable, e.to_string());
+            ctx.capture(CredentialRecord {
+                credential: CapturedCredential {
+                    mechanism: "kerberos-pa-enc-timestamp".to_owned(),
+                    username: Some(inp.username.clone()),
+                    domain: Some(inp.realm.clone()),
+                    workstation: inp.workstation.clone(),
+                    secret: CapturedSecret::ChallengeResponse {
+                        scheme: "kerberos-pa-enc-timestamp-undecodable".to_owned(),
+                        challenge: Vec::new(),
+                        response: inp.pa.value.clone(),
+                        crackable: None,
+                    },
+                },
+                verdict: if known {
+                    CredentialVerdict::Wrong
+                } else {
+                    CredentialVerdict::UnknownPrincipal
+                },
+                principal_known: known,
+                honeytoken_id,
+                etype: None,
+            });
+            ctx.signal(SignalKind::PreauthAttempt, &inp.username);
+            ctx.signal(SignalKind::PreauthFailed, &inp.username);
+            return Preauth::Undecodable;
+        }
+    };
+    let crack = crackable::pa_enc_timestamp(
+        enc.etype,
+        &inp.user_raw,
+        &inp.realm_raw,
+        &inp.subject.salt,
+        &enc.cipher,
+    );
+    let credential = CapturedCredential {
+        mechanism: "kerberos-pa-enc-timestamp".to_owned(),
+        username: Some(inp.username.clone()),
+        domain: Some(inp.realm.clone()),
+        workstation: inp.workstation.clone(),
+        secret: CapturedSecret::ChallengeResponse {
+            scheme: format!(
+                "kerberos-pa-enc-timestamp-{}",
+                Etype::from_id(enc.etype)
+                    .map_or_else(|| format!("etype{}", enc.etype), |e| e.name().to_owned())
+            ),
+            challenge: inp.subject.salt.clone(),
+            response: enc.cipher.clone(),
+            crackable: crack,
+        },
+    };
+    let (now, _) = ctx.now();
+    let skew = i64::from(ctx.persona.clock_skew_secs);
+    let verdict = match (inp.principal, inp.keys) {
+        (None, _) => Preauth::Unknown,
+        (Some(_), Some(keys)) => match Etype::from_id(enc.etype).and_then(|e| keys.get(e)) {
+            None => {
+                ctx.anomaly(AnomalyKind::PreauthEtype, format!("etype {}", enc.etype));
+                Preauth::Wrong
+            }
+            Some(k) => match crypto::decrypt(k, 1, &enc.cipher) {
+                Err(_) => Preauth::Wrong,
+                Ok(pt) => {
+                    let mut d2 = ctx.decoder();
+                    match PaEncTsEnc::decode(&mut d2, &pt) {
+                        Err(_) => Preauth::Wrong,
+                        Ok(ts) => {
+                            ectx.ctime = Some((ts.patimestamp.clone(), ts.pausec));
+                            if ts.patimestamp.unix.saturating_sub(now).saturating_abs() > skew {
+                                ctx.anomaly(
+                                    AnomalyKind::ClockSkew,
+                                    format!(
+                                        "pa-enc-timestamp {}",
+                                        String::from_utf8_lossy(&ts.patimestamp.text)
+                                    ),
+                                );
+                                Preauth::Skewed
+                            } else {
+                                Preauth::Verified
+                            }
+                        }
+                    }
+                }
+            },
+        },
+        (Some(_), None) => {
+            match ctx
+                .handler
+                .auth_policy()
+                .check(ctx.conn, SERVICE, &credential)
+                .await
+            {
+                AuthDecision::Reject => Preauth::PolicyRejected,
+                AuthDecision::Accept { principal } => {
+                    ctx.anomaly(
+                        AnomalyKind::AcceptedWithoutKey,
+                        format!(
+                            "policy accepted {} without planted key material",
+                            escape(principal.as_bytes())
+                        ),
+                    );
+                    Preauth::PolicyAccepted
+                }
+            }
+        }
+    };
+    let cv = match verdict {
+        Preauth::Verified => CredentialVerdict::Verified,
+        Preauth::Skewed => CredentialVerdict::Skewed,
+        Preauth::PolicyRejected => CredentialVerdict::PolicyRejected,
+        Preauth::PolicyAccepted => CredentialVerdict::PolicyAcceptedWithoutKey,
+        Preauth::Unknown => CredentialVerdict::UnknownPrincipal,
+        _ => CredentialVerdict::Wrong,
+    };
+    ctx.capture(CredentialRecord {
+        credential,
+        verdict: cv,
+        principal_known: known,
+        honeytoken_id: honeytoken_id.clone(),
+        etype: Some(enc.etype),
+    });
+    ctx.signal(SignalKind::PreauthAttempt, &inp.username);
+    if matches!(
+        verdict,
+        Preauth::Wrong | Preauth::PolicyRejected | Preauth::Unknown
+    ) {
+        ctx.signal(SignalKind::PreauthFailed, &inp.username);
+    }
+    if verdict == Preauth::Verified
+        && let (Some(id), Some(p)) = (honeytoken_id, inp.principal)
+    {
+        ctx.emit(KdcEventKind::Honeytoken(HoneytokenRecord {
+            token_id: id,
+            principal: p.display(),
+            usage: HoneytokenUsage::PasswordUsed,
+            etype: enc.etype,
+        }));
+    }
+    verdict
+}
+
+async fn as_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer {
+    let p = ctx.persona;
+    let body = &req.body;
+    if !p.served.as_req {
+        return error(ctx, ectx, Outcome::ServiceNotServed);
+    }
+    if !p.realm_matches(&body.realm.bytes) {
+        if let Some(t) = p.referral_for(&body.realm.bytes) {
+            ectx.crealm_override = Some(t.to_owned());
+            ctx.emit(KdcEventKind::Extension(ExtensionRecord {
+                kind: "referral",
+                detail: format!("{} -> {}", body.realm.display(), escape(t.as_bytes())),
+                honoured: true,
+            }));
+            return error(ctx, ectx, Outcome::WrongRealmReferral);
+        }
+        return error(ctx, ectx, Outcome::WrongRealm);
+    }
+    let (Some(cname), Some(sname)) = (&body.cname, &body.sname) else {
+        ctx.anomaly(AnomalyKind::Malformed, "AS-REQ without cname or sname");
+        return error(ctx, ectx, Outcome::Malformed);
+    };
+    etype_signals(ctx, &body.etypes);
+    if body.kdc_options.has(flags::POSTDATED) {
+        ctx.emit(KdcEventKind::Extension(ExtensionRecord {
+            kind: "postdate",
+            detail: hex::encode(&body.kdc_options.bits),
+            honoured: false,
+        }));
+        return error(ctx, ectx, Outcome::BadOption);
+    }
+    let canonicalize = body.kdc_options.has(flags::CANONICALIZE);
+
+    // Name to look up (NT-ENTERPRISE `user@suffix` resolves to `user` when allowed).
+    let mut lookup: Vec<Vec<u8>> = cname.components.iter().map(|c| c.bytes.clone()).collect();
+    let mut resolvable = true;
+    if cname.name_type == NT_ENTERPRISE {
+        ctx.signal(SignalKind::EnterpriseName, &cname.display());
+        let whole = cname
+            .components
+            .first()
+            .map(|c| c.bytes.as_slice())
+            .unwrap_or_default();
+        let split = whole
+            .iter()
+            .rposition(|b| *b == b'@')
+            .map(|i| whole.split_at(i));
+        let honoured = match split {
+            Some((user, at_suffix)) if cname.components.len() == 1 && p.names.enterprise_names => {
+                let suffix = at_suffix.get(1..).unwrap_or_default();
+                if p.realm_matches(suffix) && !user.is_empty() {
+                    lookup = vec![user.to_vec()];
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        resolvable = honoured;
+        ctx.emit(KdcEventKind::Extension(ExtensionRecord {
+            kind: "enterprise_name",
+            detail: cname.display(),
+            honoured,
+        }));
+    }
+    let parts: Vec<&[u8]> = lookup.iter().map(Vec::as_slice).collect();
+    let username = cname.display();
+    let realm_disp = body.realm.display();
+    let ws = workstation(req);
+    let principal = if resolvable {
+        ctx.handler
+            .principals()
+            .find(&parts, Lookup::Client, p.names.case_insensitive)
+    } else {
+        None
+    };
+    let enc_ts = req.padata_of(pa::PA_ENC_TIMESTAMP);
+    let types = req.padata_types();
+    let unsupported_only = enc_ts.is_none() && types.iter().any(|t| UNSUPPORTED_AUTH.contains(t));
+    capture_pkinit(
+        ctx,
+        req,
+        &username,
+        &realm_disp,
+        ws.clone(),
+        principal.as_deref(),
+    );
+    capture_fast_armor(ctx, req);
+    let unsupported_outcome = if !unsupported_only {
+        p.as_exchange.unsupported_preauth
+    } else if types
+        .iter()
+        .any(|t| *t == pa::PA_PK_AS_REQ || *t == pa::PA_PK_AS_REQ_OLD)
+    {
+        p.as_exchange
+            .pkinit
+            .unwrap_or(p.as_exchange.unsupported_preauth)
+    } else if types.contains(&pa::PA_FX_FAST) {
+        p.as_exchange
+            .fast
+            .unwrap_or(p.as_exchange.unsupported_preauth)
+    } else {
+        p.as_exchange.unsupported_preauth
+    };
+    if unsupported_only {
+        ctx.anomaly(
+            AnomalyKind::UnsupportedPreauth,
+            types
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+
+    let Some(pr) = principal else {
+        // Unknown client.
+        ctx.signal(SignalKind::ClientUnknown, &username);
+        let subject = HintSubject::phantom(p, &parts);
+        if let Some(pa_ts) = enc_ts {
+            eval_enc_ts(
+                ctx,
+                EncTsInput {
+                    pa: pa_ts,
+                    user_raw: joined(cname),
+                    realm_raw: body.realm.bytes.clone(),
+                    username: username.clone(),
+                    realm: realm_disp.clone(),
+                    workstation: ws.clone(),
+                    subject: &subject,
+                    principal: None,
+                    keys: None,
+                },
+                ectx,
+            )
+            .await;
+        } else {
+            probe(ctx, &username, &realm_disp, ws.clone(), false, None);
+        }
+        return match p.names.unknown_client {
+            UnknownClient::Distinguishable => error(ctx, ectx, Outcome::ClientUnknown),
+            UnknownClient::Indistinguishable => {
+                ectx.subject = Some(subject.clone());
+                // Same order of checks as for an existing name requiring pre-authentication.
+                if let Err(o) = resolve_target(ctx, sname, true) {
+                    return error(ctx, ectx, o);
+                }
+                if choose(
+                    p.encryption.reply_etype,
+                    &p.encryption.supported,
+                    &body.etypes,
+                    |e| subject.etypes.contains(&e),
+                )
+                .is_none()
+                {
+                    return error(ctx, ectx, Outcome::EtypeUnsupported);
+                }
+                if enc_ts.is_some() {
+                    error(ctx, ectx, Outcome::PreauthFailed)
+                } else if unsupported_only {
+                    error(ctx, ectx, unsupported_outcome)
+                } else {
+                    error(ctx, ectx, Outcome::PreauthRequired)
+                }
+            }
+        };
+    };
+
+    ctx.signal(SignalKind::ClientKnown, &username);
+    ectx.subject = Some(HintSubject::of(&pr));
+    let target = match resolve_target(ctx, sname, true) {
+        Ok(t) => t,
+        Err(o) => {
+            capture_without_verdict(ctx, req, cname, &username, &realm_disp, ws.clone(), &pr);
+            return error(ctx, ectx, o);
+        }
+    };
+    let reply_etype = choose(
+        p.encryption.reply_etype,
+        &p.encryption.supported,
+        &body.etypes,
+        |e| pr.etypes.contains(&e),
+    );
+    let Some(reply_etype) = reply_etype else {
+        capture_without_verdict(ctx, req, cname, &username, &realm_disp, ws.clone(), &pr);
+        return error(ctx, ectx, Outcome::EtypeUnsupported);
+    };
+    let lockout = p.lockout.as_ref();
+    let locked = ctx
+        .handler
+        .state()
+        .is_locked_out(lockout, &pr.display(), ctx.mono_secs());
+    let eff_state = if locked {
+        PrincipalState::Locked
+    } else {
+        pr.state
+    };
+    let st = state_outcome(eff_state);
+
+    let keys = principal_keys(ctx, &pr);
+    let verdict = match enc_ts {
+        Some(pa_ts) => {
+            eval_enc_ts(
+                ctx,
+                EncTsInput {
+                    pa: pa_ts,
+                    user_raw: joined(cname),
+                    realm_raw: body.realm.bytes.clone(),
+                    username: username.clone(),
+                    realm: realm_disp.clone(),
+                    workstation: ws.clone(),
+                    subject: &HintSubject::of(&pr),
+                    principal: Some(&pr),
+                    keys: keys.as_deref(),
+                },
+                ectx,
+            )
+            .await
+        }
+        None => {
+            probe(
+                ctx,
+                &username,
+                &realm_disp,
+                ws.clone(),
+                true,
+                pr.bait.as_ref().map(|b| b.honeytoken_id.clone()),
+            );
+            ctx.signal(SignalKind::AsReqWithoutPreauth, &username);
+            Preauth::Absent
+        }
+    };
+    if matches!(
+        verdict,
+        Preauth::Wrong | Preauth::PolicyRejected | Preauth::Undecodable
+    ) && ctx
+        .handler
+        .state()
+        .record_failure(lockout, &pr.display(), ctx.mono_secs())
+    {
+        ctx.anomaly(
+            AnomalyKind::Deviation,
+            format!("lockout engaged for {}", escape(pr.display().as_bytes())),
+        );
+    }
+    if p.as_exchange.state_check == StateCheck::BeforePreauth
+        && let Some(o) = st
+    {
+        return error(ctx, ectx, o);
+    }
+    let preauthenticated = match verdict {
+        Preauth::Verified => true,
+        Preauth::Skewed => return error(ctx, ectx, Outcome::ClockSkew),
+        Preauth::Wrong | Preauth::Undecodable | Preauth::PolicyRejected | Preauth::Unknown => {
+            return error(ctx, ectx, Outcome::PreauthFailed);
+        }
+        Preauth::PolicyAccepted => {
+            return error(ctx, ectx, st.unwrap_or(Outcome::ClientWithoutKey));
+        }
+        Preauth::Absent => {
+            if unsupported_only {
+                return error(ctx, ectx, unsupported_outcome);
+            }
+            if pr.preauth_required {
+                return error(ctx, ectx, Outcome::PreauthRequired);
+            }
+            false
+        }
+    };
+    if let Some(o) = st {
+        return error(ctx, ectx, o);
+    }
+    let Some(keys) = keys else {
+        return error(ctx, ectx, Outcome::ClientWithoutKey);
+    };
+    let Some(client_key) = keys.get(reply_etype) else {
+        return error(ctx, ectx, Outcome::ClientWithoutKey);
+    };
+    issue_as(
+        ctx,
+        req,
+        ectx,
+        &pr,
+        client_key,
+        reply_etype,
+        target,
+        preauthenticated,
+        canonicalize,
+    )
+}
+
+/// Records a no-secret attempt (user-name probe or AS-REQ without pre-authentication).
+fn probe(
+    ctx: &Ctx<'_>,
+    username: &str,
+    realm: &str,
+    ws: Option<String>,
+    known: bool,
+    honeytoken_id: Option<String>,
+) {
+    ctx.capture(CredentialRecord {
+        credential: CapturedCredential {
+            mechanism: "kerberos-as-req".to_owned(),
+            username: Some(username.to_owned()),
+            domain: Some(realm.to_owned()),
+            workstation: ws,
+            secret: CapturedSecret::None,
+        },
+        verdict: if known {
+            CredentialVerdict::Probe
+        } else {
+            CredentialVerdict::UnknownPrincipal
+        },
+        principal_known: known,
+        honeytoken_id,
+        etype: None,
+    });
+}
+
+/// Captures pre-authentication material of a request refused before it is evaluated.
+fn capture_without_verdict(
+    ctx: &Ctx<'_>,
+    req: &KdcReq,
+    cname: &PrincipalName,
+    username: &str,
+    realm: &str,
+    ws: Option<String>,
+    pr: &Principal,
+) {
+    let hid = pr.bait.as_ref().map(|b| b.honeytoken_id.clone());
+    let Some(pa_ts) = req.padata_of(pa::PA_ENC_TIMESTAMP) else {
+        probe(ctx, username, realm, ws, true, hid);
+        return;
+    };
+    let mut dec = ctx.decoder();
+    let (etype, cipher) = match pa::decode_encrypted(&mut dec, &pa_ts.value) {
+        Ok(e) => (Some(e.etype), e.cipher),
+        Err(_) => (None, pa_ts.value.clone()),
+    };
+    let crack = etype.and_then(|e| {
+        crackable::pa_enc_timestamp(e, &joined(cname), &req.body.realm.bytes, &pr.salt, &cipher)
+    });
+    ctx.capture(CredentialRecord {
+        credential: CapturedCredential {
+            mechanism: "kerberos-pa-enc-timestamp".to_owned(),
+            username: Some(username.to_owned()),
+            domain: Some(realm.to_owned()),
+            workstation: ws,
+            secret: CapturedSecret::ChallengeResponse {
+                scheme: "kerberos-pa-enc-timestamp-unevaluated".to_owned(),
+                challenge: pr.salt.clone(),
+                response: cipher,
+                crackable: crack,
+            },
+        },
+        verdict: CredentialVerdict::Wrong,
+        principal_known: true,
+        honeytoken_id: hid,
+        etype,
+    });
+}
+
+fn requested(opts: &KerberosFlags, b: u32) -> bool {
+    opts.has(b) || (b == flags::RENEWABLE && opts.has(flags::RENEWABLE_OK))
+}
+
+/// Ticket flags from persona rules. `mask` limits the flags that need the parent ticket's
+/// consent (forwardable, proxiable, renewable).
+fn ticket_flags(
+    rules: &FlagRules,
+    opts: &KerberosFlags,
+    preauth: bool,
+    canonicalized: bool,
+    mask: Option<u32>,
+) -> u32 {
+    let consent = bit(flags::FORWARDABLE) | bit(flags::PROXIABLE) | bit(flags::RENEWABLE);
+    let mut f = 0u32;
+    for b in &rules.always {
+        f |= bit(*b);
+    }
+    for b in &rules.on_request {
+        if requested(opts, *b) {
+            let allowed = mask.is_none_or(|m| bit(*b) & consent == 0 || m & bit(*b) != 0);
+            if allowed {
+                f |= bit(*b);
+            }
+        }
+    }
+    if preauth {
+        for b in &rules.on_preauth {
+            f |= bit(*b);
+        }
+    }
+    if canonicalized {
+        for b in &rules.on_canonicalize {
+            f |= bit(*b);
+        }
+    }
+    f
+}
+
+fn infinite(t: &KerberosTime) -> i64 {
+    if t.unix <= 0 { i64::MAX } else { t.unix }
+}
+
+/// Everything needed to write one KDC-REP.
+struct Issue<'a> {
+    rep_tag: u32,
+    enc_part_tag: u32,
+    cname: PrincipalName,
+    crealm: KString,
+    sname: PrincipalName,
+    ticket_key: &'a Key,
+    ticket_kvno: u32,
+    session: Key,
+    reply_key: &'a Key,
+    reply_usage: u32,
+    reply_kvno: Option<u32>,
+    flags: u32,
+    authtime: i64,
+    starttime: Option<i64>,
+    endtime: i64,
+    renew_till: Option<i64>,
+    caddr: Option<Vec<HostAddress>>,
+    nonce: u32,
+    padata: Vec<PaData>,
+    encrypted_pa_data: Option<Vec<PaData>>,
+    key_expiration: Option<i64>,
+    /// The PAC to build into the ticket, when the persona and the directory provide one.
+    pac: Option<PacFor>,
+}
+
+/// The client of a ticket that gets a PAC.
+struct PacFor {
+    principal: Arc<Principal>,
+    requested: Option<bool>,
+}
+
+/// The client's PA-PAC-REQUEST, when it sent one.
+fn pac_request(ctx: &Ctx<'_>, req: &KdcReq) -> Option<bool> {
+    let pa = req.padata_of(pa::PA_PAC_REQUEST)?;
+    let mut dec = ctx.decoder();
+    pa::decode_pac_request(&mut dec, &pa.value).ok()
+}
+
+/// Whether a ticket for `principal` gets a PAC.
+fn pac_for(
+    ctx: &Ctx<'_>,
+    principal: &Arc<Principal>,
+    is_tgt: bool,
+    requested: Option<bool>,
+) -> Option<PacFor> {
+    let cfg = ctx.persona.tickets.pac.as_ref()?;
+    principal.pac.as_ref()?;
+    let wanted = if is_tgt {
+        cfg.in_tgt
+    } else {
+        cfg.in_service_tickets
+    };
+    if !wanted || (cfg.honour_pac_request && requested == Some(false)) {
+        return None;
+    }
+    Some(PacFor {
+        principal: Arc::clone(principal),
+        requested,
+    })
+}
+
+/// The signed PAC as authorization data, keyed with the ticket key and the decoy's
+/// ticket-granting key.
+fn pac_entry(ctx: &Ctx<'_>, pf: &PacFor, ticket_key: &Key, authtime: i64) -> Option<AuthDataEntry> {
+    let cfg = ctx.persona.tickets.pac.as_ref()?;
+    let identity = pf.principal.pac.as_ref()?;
+    let secrets = ctx.handler.state().secrets();
+    let kdc_key = secrets
+        .tgt_key(ticket_key.etype())
+        .or_else(|| secrets.etypes().first().and_then(|e| secrets.tgt_key(*e)))?;
+    let client_name = pf.principal.display();
+    let subject = crate::pac::PacSubject {
+        identity,
+        client_name: &client_name,
+        authtime,
+        requested: pf.requested,
+    };
+    match crate::pac::build_pac(cfg, &subject, ticket_key, kdc_key) {
+        Ok(bytes) => Some(crate::pac::pac_authorization_data(bytes)),
+        Err(e) => {
+            tracing::warn!(error = %e, principal = %client_name, "PAC not built");
+            None
+        }
+    }
+}
+
+/// Encodes the reply; returns it with the issued ticket's fingerprint (also recorded in the
+/// decoy's ticket store).
+fn build_rep(ctx: &Ctx<'_>, iss: Issue<'_>) -> Result<(Vec<u8>, String), crypto::CryptoError> {
+    let p = ctx.persona;
+    let t = &p.tickets;
+    let mut auth_data: Vec<AuthDataEntry> = iss
+        .pac
+        .as_ref()
+        .and_then(|pf| pac_entry(ctx, pf, iss.ticket_key, iss.authtime))
+        .into_iter()
+        .collect();
+    auth_data.extend(t.authorization_data.iter().map(|a| AuthDataEntry {
+        ad_type: a.ad_type,
+        ad_data: hex::decode(&a.hex).unwrap_or_default(),
+    }));
+    let flags = KerberosFlags::from_u32(iss.flags);
+    let etp = EncTicketPart {
+        flags: flags.clone(),
+        key: EncryptionKey::from_key(&iss.session),
+        crealm: iss.crealm.clone(),
+        cname: iss.cname.clone(),
+        transited: TransitedEncoding {
+            tr_type: t.transited_type,
+            contents: hex::decode(&t.transited_hex).unwrap_or_default(),
+        },
+        authtime: ctx.time(iss.authtime),
+        starttime: iss.starttime.map(|s| ctx.time(s)),
+        endtime: ctx.time(iss.endtime),
+        renew_till: iss.renew_till.map(|r| ctx.time(r)),
+        caddr: iss.caddr.clone(),
+        authorization_data: if auth_data.is_empty() {
+            None
+        } else {
+            Some(auth_data)
+        },
+        extra: Vec::new(),
+    };
+    let ticket_cipher = crypto::encrypt_with_env(iss.ticket_key, 2, &etp.encode(), ctx.env)?;
+    let fingerprint = ticket_fingerprint(&ticket_cipher);
+    ctx.handler.state().record_ticket(&IssuedTicket {
+        fingerprint: fingerprint.clone(),
+        client: format!("{}@{}", iss.cname.display(), iss.crealm.display()),
+        service: iss.sname.display(),
+        etype: iss.ticket_key.etype().id(),
+        issued_at: ctx.now().0,
+        endtime: iss.endtime,
+        session_id: ctx.conn.session_id.clone(),
+    });
+    let ticket = Ticket {
+        tkt_vno: 5,
+        realm: ctx.realm(),
+        sname: iss.sname.clone(),
+        enc_part: EncryptedData {
+            etype: iss.ticket_key.etype().id(),
+            kvno: p.encoding.ticket_kvno.then_some(iss.ticket_kvno),
+            cipher: ticket_cipher,
+            extra: Vec::new(),
+        },
+        extra: Vec::new(),
+    };
+    let last_req = t
+        .last_req
+        .iter()
+        .map(|l| LastReqEntry {
+            lr_type: l.lr_type,
+            lr_value: ctx.time(match l.value {
+                LastReqValue::Now => iss.authtime,
+                LastReqValue::Fixed(v) => v,
+            }),
+        })
+        .collect();
+    let part = EncKdcRepPart {
+        app_tag: iss.enc_part_tag,
+        key: EncryptionKey::from_key(&iss.session),
+        last_req,
+        nonce: iss.nonce,
+        key_expiration: iss.key_expiration.map(|k| ctx.time(k)),
+        flags,
+        authtime: ctx.time(iss.authtime),
+        starttime: iss.starttime.map(|s| ctx.time(s)),
+        endtime: ctx.time(iss.endtime),
+        renew_till: iss.renew_till.map(|r| ctx.time(r)),
+        srealm: ctx.realm(),
+        sname: iss.sname,
+        caddr: iss.caddr,
+        encrypted_pa_data: iss.encrypted_pa_data,
+        extra: Vec::new(),
+    };
+    let enc = crypto::encrypt_with_env(iss.reply_key, iss.reply_usage, &part.encode(), ctx.env)?;
+    let rep = KdcRep {
+        app_tag: iss.rep_tag,
+        pvno: 5,
+        msg_type: i64::from(iss.rep_tag),
+        padata: if iss.padata.is_empty() {
+            None
+        } else {
+            Some(iss.padata)
+        },
+        crealm: iss.crealm,
+        cname: iss.cname,
+        ticket,
+        enc_part: EncryptedData {
+            etype: iss.reply_key.etype().id(),
+            kvno: iss.reply_kvno,
+            cipher: enc,
+            extra: Vec::new(),
+        },
+        extra: Vec::new(),
+    };
+    Ok((rep.encode(), fingerprint))
+}
+
+/// Picks the ticket type.
+fn ticket_etype(ctx: &Ctx<'_>, client: &[i32], has: impl Fn(Etype) -> bool) -> Option<Etype> {
+    let sup = &ctx.persona.encryption.supported;
+    let strongest = sup.iter().copied().find(|e| has(*e));
+    match ctx.persona.encryption.ticket_etype {
+        TicketEtypeChoice::ServiceStrongest => strongest,
+        TicketEtypeChoice::ClientPreference => client
+            .iter()
+            .filter_map(|i| Etype::from_id(*i))
+            .find(|e| sup.contains(e) && has(*e))
+            .or(strongest),
+    }
+}
+
+/// Service key material: the decoy's own keys for the ticket-granting service, planted keys
+/// for a service.
+enum ServiceKeys {
+    Tgs,
+    Planted(Arc<Principal>, Arc<PlantedKeys>),
+}
+
+impl ServiceKeys {
+    fn get<'a>(&'a self, ctx: &'a Ctx<'_>, e: Etype) -> Option<&'a Key> {
+        match self {
+            Self::Tgs => ctx.handler.state().secrets().tgt_key(e),
+            Self::Planted(_, k) => k.get(e),
+        }
+    }
+
+    fn supports(&self, ctx: &Ctx<'_>, e: Etype) -> bool {
+        match self {
+            Self::Tgs => ctx.handler.state().secrets().tgt_key(e).is_some(),
+            Self::Planted(p, k) => p.etypes.contains(&e) && k.get(e).is_some(),
+        }
+    }
+
+    fn kvno(&self, ctx: &Ctx<'_>) -> u32 {
+        match self {
+            Self::Tgs => ctx
+                .handler
+                .principals()
+                .ticket_granting()
+                .map_or(1, |p| p.kvno),
+            Self::Planted(p, _) => p.kvno,
+        }
+    }
+}
+
+fn service_keys(ctx: &Ctx<'_>, target: Target) -> Result<ServiceKeys, Outcome> {
+    match target {
+        Target::Tgt => Ok(ServiceKeys::Tgs),
+        Target::Service(svc) => match principal_keys(ctx, &svc) {
+            Some(k) => Ok(ServiceKeys::Planted(svc, k)),
+            None => Err(Outcome::ServiceWithoutKey),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn issue_as(
+    ctx: &Ctx<'_>,
+    req: &KdcReq,
+    ectx: &ErrCtx,
+    pr: &Arc<Principal>,
+    client_key: &Key,
+    reply_etype: Etype,
+    target: Target,
+    preauthenticated: bool,
+    canonicalize: bool,
+) -> Answer {
+    let p = ctx.persona;
+    let body = &req.body;
+    let Some(cname) = &body.cname else {
+        return error(ctx, ectx, Outcome::Malformed);
+    };
+    let is_tgt = matches!(target, Target::Tgt);
+    let svc = match service_keys(ctx, target) {
+        Ok(s) => s,
+        Err(o) => return error(ctx, ectx, o),
+    };
+    let Some(tk_etype) = ticket_etype(ctx, &body.etypes, |e| svc.supports(ctx, e)) else {
+        return error(ctx, ectx, Outcome::EtypeUnsupported);
+    };
+    let Some(session_etype) = choose(
+        p.encryption.session_etype,
+        &p.encryption.supported,
+        &body.etypes,
+        |e| svc.supports(ctx, e),
+    ) else {
+        return error(ctx, ectx, Outcome::EtypeUnsupported);
+    };
+    let Some(ticket_key) = svc.get(ctx, tk_etype) else {
+        return error(ctx, ectx, Outcome::EtypeUnsupported);
+    };
+    let (now, _) = ctx.now();
+    let lifetime = if is_tgt {
+        p.tickets.tgt_lifetime_secs
+    } else {
+        p.tickets.service_lifetime_secs
+    };
+    let till = infinite(&body.till);
+    let endtime = till.min(now.saturating_add(i64::from(lifetime)));
+    if endtime <= now {
+        return error(ctx, ectx, Outcome::NeverValid);
+    }
+    let rules = if is_tgt {
+        &p.tickets.tgt_flags
+    } else {
+        &p.tickets.service_flags
+    };
+    let canonical = PrincipalName {
+        name_type: pr.name_type,
+        components: pr.name.iter().map(|c| ctx.kstr(c.as_bytes())).collect(),
+        extra: Vec::new(),
+    };
+    let reply_cname = match p.names.reply_cname {
+        ReplyName::AsRequested => cname.clone(),
+        ReplyName::Canonical => canonical.clone(),
+        ReplyName::CanonicalIfRequested => {
+            if canonicalize {
+                canonical.clone()
+            } else {
+                cname.clone()
+            }
+        }
+    };
+    let canonicalized = canonicalize && reply_cname == canonical;
+    let mut fl = ticket_flags(
+        rules,
+        &body.kdc_options,
+        preauthenticated,
+        canonicalized,
+        None,
+    );
+    let renew_till = if fl & bit(flags::RENEWABLE) != 0 && p.tickets.max_renew_secs > 0 {
+        let wanted = body.rtime.as_ref().map_or(till, infinite);
+        Some(
+            wanted
+                .max(endtime)
+                .min(now.saturating_add(i64::from(p.tickets.max_renew_secs))),
+        )
+    } else {
+        fl &= !bit(flags::RENEWABLE);
+        None
+    };
+    let sname = if is_tgt {
+        ctx.krbtgt()
+    } else {
+        body.sname.clone().unwrap_or_else(|| ctx.krbtgt())
+    };
+    let session = Key::random(session_etype, ctx.env);
+    let subject = HintSubject::of(pr);
+    let built = build_rep(
+        ctx,
+        Issue {
+            rep_tag: app::AS_REP,
+            enc_part_tag: p.encoding.enc_as_rep_part_tag,
+            cname: reply_cname.clone(),
+            crealm: ctx.realm(),
+            sname: sname.clone(),
+            ticket_key,
+            ticket_kvno: svc.kvno(ctx),
+            session,
+            reply_key: client_key,
+            reply_usage: 3,
+            reply_kvno: p.encoding.as_rep_enc_part_kvno.then_some(pr.kvno),
+            flags: fl,
+            authtime: now,
+            starttime: p.tickets.starttime.then_some(now),
+            endtime,
+            renew_till,
+            caddr: if p.tickets.caddr {
+                body.addresses.clone()
+            } else {
+                None
+            },
+            nonce: body.nonce,
+            padata: build_hints(
+                ctx,
+                &p.as_exchange.reply_padata,
+                Some(&subject),
+                &[reply_etype.id()],
+            ),
+            encrypted_pa_data: p
+                .as_exchange
+                .encrypted_pa_data
+                .as_ref()
+                .map(|h| build_hints(ctx, h, Some(&subject), &body.etypes)),
+            key_expiration: match p.tickets.key_expiration {
+                KeyExpiration::Omit => None,
+                KeyExpiration::Fixed(t) => Some(t),
+                KeyExpiration::AfterSecs(s) => Some(now.saturating_add(i64::from(s))),
+            },
+            pac: pac_for(ctx, pr, is_tgt, pac_request(ctx, req)),
+        },
+    );
+    let (built, fingerprint) = match built {
+        Ok(b) => b,
+        Err(_) => return error(ctx, ectx, Outcome::EtypeUnsupported),
+    };
+    let mut on_sent = vec![KdcEventKind::TicketIssued(TicketRecord {
+        kind: if is_tgt {
+            IssuedKind::Tgt
+        } else {
+            IssuedKind::Service
+        },
+        client: format!("{}@{}", reply_cname.display(), p.realm.name),
+        service: sname.display(),
+        ticket_etype: tk_etype.id(),
+        session_etype: session_etype.id(),
+        reply_etype: reply_etype.id(),
+        endtime,
+        fingerprint,
+    })];
+    if !preauthenticated {
+        ctx.signal(SignalKind::AsRepWithoutPreauth, &cname.display());
+        if let Some(b) = &pr.bait {
+            on_sent.push(KdcEventKind::Honeytoken(HoneytokenRecord {
+                token_id: b.honeytoken_id.clone(),
+                principal: pr.display(),
+                usage: HoneytokenUsage::AsRepIssued,
+                etype: reply_etype.id(),
+            }));
+        }
+    }
+    if let ServiceKeys::Planted(s, _) = &svc
+        && let Some(b) = &s.bait
+    {
+        on_sent.push(KdcEventKind::Honeytoken(HoneytokenRecord {
+            token_id: b.honeytoken_id.clone(),
+            principal: s.display(),
+            usage: HoneytokenUsage::ServiceTicketIssued,
+            etype: tk_etype.id(),
+        }));
+    }
+    Answer::success(built, "as_rep", on_sent)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ticket-granting service
+// ---------------------------------------------------------------------------------------------
+
+fn reject_ticket(ctx: &Ctx<'_>, mut rec: PresentedRecord, why: TicketRejection) {
+    rec.rejection = Some(why);
+    ctx.signal(
+        SignalKind::TicketRejected,
+        &format!("{}@{}", rec.sname, rec.realm),
+    );
+    ctx.emit(KdcEventKind::TicketPresented(rec));
+}
+
+async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer {
+    let p = ctx.persona;
+    let body = &req.body;
+    if !p.served.tgs_req {
+        return error(ctx, ectx, Outcome::ServiceNotServed);
+    }
+    etype_signals(ctx, &body.etypes);
+    let Some(pa_tgs) = req.padata_of(pa::PA_TGS_REQ) else {
+        ctx.anomaly(AnomalyKind::Malformed, "TGS-REQ without PA-TGS-REQ");
+        return error(ctx, ectx, Outcome::Malformed);
+    };
+    let mut dec = ctx.decoder();
+    let ap = match ApReq::decode_bytes(&mut dec, &pa_tgs.value, 0) {
+        Ok(a) => a,
+        Err(e) => {
+            ctx.anomaly(AnomalyKind::Malformed, format!("PA-TGS-REQ: {e}"));
+            return error(ctx, ectx, Outcome::Malformed);
+        }
+    };
+    let t = &ap.ticket;
+    let mut rec = PresentedRecord {
+        verified: false,
+        rejection: None,
+        realm: t.realm.display(),
+        sname: t.sname.display(),
+        etype: t.enc_part.etype,
+        kvno: t.enc_part.kvno,
+        client: None,
+        issued: ctx
+            .handler
+            .state()
+            .find_ticket(&ticket_fingerprint(&t.enc_part.cipher)),
+    };
+    if !(p.realm_matches(&t.realm.bytes) && is_krbtgt_for_us(p, &t.sname) == Some(true)) {
+        reject_ticket(ctx, rec, TicketRejection::NotTgt);
+        return error(ctx, ectx, Outcome::TicketNotTgt);
+    }
+    let Some(tgt_key) =
+        Etype::from_id(t.enc_part.etype).and_then(|e| ctx.handler.state().secrets().tgt_key(e))
+    else {
+        reject_ticket(ctx, rec, TicketRejection::UnknownEtype);
+        return error(ctx, ectx, Outcome::TicketInvalid);
+    };
+    let Ok(pt) = crypto::decrypt(tgt_key, 2, &t.enc_part.cipher) else {
+        reject_ticket(ctx, rec, TicketRejection::ForeignOrForged);
+        return error(ctx, ectx, Outcome::TicketInvalid);
+    };
+    let mut d2 = ctx.decoder();
+    let Ok(etp) = EncTicketPart::decode(&mut d2, &pt) else {
+        reject_ticket(ctx, rec, TicketRejection::Corrupt);
+        return error(ctx, ectx, Outcome::TicketInvalid);
+    };
+    rec.client = Some(format!("{}@{}", etp.cname.display(), etp.crealm.display()));
+    ectx.cname = Some(etp.cname.clone());
+    ectx.crealm = Some(etp.crealm.bytes.clone());
+    let (now, _) = ctx.now();
+    let skew = i64::from(p.clock_skew_secs);
+    let renew = body.kdc_options.has(flags::RENEW);
+    let limit = if renew {
+        etp.renew_till.as_ref().map_or(etp.endtime.unix, |r| r.unix)
+    } else {
+        etp.endtime.unix
+    };
+    if limit < now.saturating_sub(skew) {
+        reject_ticket(ctx, rec, TicketRejection::Expired);
+        return error(ctx, ectx, Outcome::TicketExpired);
+    }
+    rec.verified = true;
+    ctx.emit(KdcEventKind::TicketPresented(rec));
+
+    // Authenticator.
+    let Some(skey) = etp.key.to_key() else {
+        return error(ctx, ectx, Outcome::AuthenticatorInvalid);
+    };
+    if ap.authenticator.etype != skey.etype().id() {
+        return error(ctx, ectx, Outcome::AuthenticatorInvalid);
+    }
+    let Ok(apt) = crypto::decrypt(&skey, 7, &ap.authenticator.cipher) else {
+        return error(ctx, ectx, Outcome::AuthenticatorInvalid);
+    };
+    let mut d3 = ctx.decoder();
+    let Ok(auth) = Authenticator::decode(&mut d3, &apt) else {
+        return error(ctx, ectx, Outcome::AuthenticatorInvalid);
+    };
+    ectx.ctime = Some((auth.ctime.clone(), Some(auth.cusec)));
+    if auth.crealm.bytes != etp.crealm.bytes || auth.cname.parts() != etp.cname.parts() {
+        return error(ctx, ectx, Outcome::ClientMismatch);
+    }
+    if auth.ctime.unix.saturating_sub(now).saturating_abs() > skew {
+        ctx.anomaly(
+            AnomalyKind::ClockSkew,
+            format!(
+                "authenticator {}",
+                String::from_utf8_lossy(&auth.ctime.text)
+            ),
+        );
+        return error(ctx, ectx, Outcome::ClockSkew);
+    }
+    match &auth.cksum {
+        None if p.tgs_exchange.require_checksum => {
+            return error(ctx, ectx, Outcome::ChecksumInvalid);
+        }
+        None => {}
+        Some(c) => {
+            if c.cksumtype == crypto::RSA_MD5 || c.cksumtype == skey.etype().checksum_type() {
+                match crypto::verify_checksum(c.cksumtype, &skey, 6, &body.raw, &c.checksum) {
+                    Ok(true) => {}
+                    _ => return error(ctx, ectx, Outcome::ChecksumInvalid),
+                }
+            } else if p.tgs_exchange.accept_unverifiable_checksum {
+                ctx.anomaly(
+                    AnomalyKind::UnverifiableChecksum,
+                    format!("cksumtype {}", c.cksumtype),
+                );
+            } else {
+                return error(ctx, ectx, Outcome::ChecksumUnsupported);
+            }
+        }
+    }
+    let subkey = auth.subkey.as_ref().and_then(EncryptionKey::to_key);
+    let (reply_key, reply_usage) = match &subkey {
+        Some(k) => (k, 9),
+        None => (&skey, 8),
+    };
+
+    // Extensions: recorded, answered per persona, never implemented.
+    let ext = |kind: &'static str, detail: String, honoured: bool| {
+        ctx.emit(KdcEventKind::Extension(ExtensionRecord {
+            kind,
+            detail,
+            honoured,
+        }));
+    };
+    let opts = &body.kdc_options;
+    if opts.has(flags::POSTDATED) {
+        ext("postdate", hex::encode(&opts.bits), false);
+        return error(ctx, ectx, Outcome::BadOption);
+    }
+    if opts.has(flags::VALIDATE) {
+        ext("validate", hex::encode(&opts.bits), false);
+        return error(ctx, ectx, Outcome::ValidateRefused);
+    }
+    if opts.has(flags::ENC_TKT_IN_SKEY) {
+        ext("user_to_user", hex::encode(&opts.bits), false);
+        ctx.signal(SignalKind::Delegation, "user_to_user");
+        return error(ctx, ectx, Outcome::UserToUserRefused);
+    }
+    if let Some(fu) = req
+        .padata_of(pa::PA_FOR_USER)
+        .or_else(|| req.padata_of(pa::PA_FOR_X509_USER))
+    {
+        let mut d4 = ctx.decoder();
+        let detail = match PaForUser::decode(&mut d4, &fu.value) {
+            Ok(f) => format!("{}@{}", f.user_name.display(), f.user_realm.display()),
+            Err(_) => format!("padata {}", fu.padata_type),
+        };
+        ext("s4u2self", detail, false);
+        ctx.signal(SignalKind::Delegation, "s4u2self");
+        return error(ctx, ectx, Outcome::S4uRefused);
+    }
+    if opts.has(flags::CNAME_IN_ADDL_TKT) || body.additional_tickets.is_some() {
+        let detail = body
+            .additional_tickets
+            .as_ref()
+            .and_then(|t| t.first())
+            .map_or_else(String::new, |t| {
+                format!("{}@{}", t.sname.display(), t.realm.display())
+            });
+        ext("s4u2proxy", detail, false);
+        ctx.signal(SignalKind::Delegation, "s4u2proxy");
+        return error(ctx, ectx, Outcome::DelegationRefused);
+    }
+    let forwarded = opts.has(flags::FORWARDED);
+    let proxy = opts.has(flags::PROXY);
+    if forwarded || proxy {
+        let consent = (!forwarded || etp.flags.has(flags::FORWARDABLE))
+            && (!proxy || etp.flags.has(flags::PROXIABLE));
+        let honoured = p.tgs_exchange.forward == crate::persona::Allow::Allow && consent;
+        ext("forward", hex::encode(&opts.bits), honoured);
+        if !honoured {
+            return error(ctx, ectx, Outcome::ForwardRefused);
+        }
+    }
+    if renew {
+        let honoured = p.tgs_exchange.renew == crate::persona::Allow::Allow
+            && etp.flags.has(flags::RENEWABLE)
+            && etp.renew_till.is_some();
+        ext("renew", hex::encode(&opts.bits), honoured);
+        if !honoured {
+            return error(ctx, ectx, Outcome::RenewRefused);
+        }
+    }
+
+    if !p.realm_matches(&body.realm.bytes) {
+        return error(ctx, ectx, Outcome::CrossRealmRefused);
+    }
+    let Some(sname) = &body.sname else {
+        ctx.anomaly(AnomalyKind::Malformed, "TGS-REQ without sname");
+        return error(ctx, ectx, Outcome::Malformed);
+    };
+    ctx.signal(SignalKind::TgsRequest, &sname.display());
+    let target = match resolve_target(ctx, sname, false) {
+        Ok(t) => t,
+        Err(o) => return error(ctx, ectx, o),
+    };
+    let is_tgt = matches!(target, Target::Tgt);
+    let svc = match service_keys(ctx, target) {
+        Ok(s) => s,
+        Err(o) => return error(ctx, ectx, o),
+    };
+    let Some(tk_etype) = ticket_etype(ctx, &body.etypes, |e| svc.supports(ctx, e)) else {
+        return error(ctx, ectx, Outcome::EtypeUnsupported);
+    };
+    let Some(session_etype) = choose(
+        p.encryption.session_etype,
+        &p.encryption.supported,
+        &body.etypes,
+        |e| svc.supports(ctx, e),
+    ) else {
+        return error(ctx, ectx, Outcome::EtypeUnsupported);
+    };
+    let Some(ticket_key) = svc.get(ctx, tk_etype) else {
+        return error(ctx, ectx, Outcome::EtypeUnsupported);
+    };
+
+    // Times.
+    let lifetime = i64::from(if is_tgt {
+        p.tickets.tgt_lifetime_secs
+    } else {
+        p.tickets.service_lifetime_secs
+    });
+    let till = infinite(&body.till);
+    let (endtime, renew_till) = if renew {
+        let start = etp.starttime.as_ref().unwrap_or(&etp.authtime).unix;
+        let span = etp.endtime.unix.saturating_sub(start).max(0);
+        let rt = etp.renew_till.as_ref().map_or(etp.endtime.unix, |r| r.unix);
+        (
+            now.saturating_add(span).min(rt),
+            etp.renew_till.as_ref().map(|r| r.unix),
+        )
+    } else {
+        let end = till.min(now.saturating_add(lifetime)).min(etp.endtime.unix);
+        let rt = if requested(opts, flags::RENEWABLE)
+            && etp.flags.has(flags::RENEWABLE)
+            && p.tickets.max_renew_secs > 0
+        {
+            let wanted = body.rtime.as_ref().map_or(till, infinite);
+            let parent = etp.renew_till.as_ref().map_or(i64::MAX, |r| r.unix);
+            Some(
+                wanted
+                    .max(end)
+                    .min(parent)
+                    .min(now.saturating_add(i64::from(p.tickets.max_renew_secs))),
+            )
+        } else {
+            None
+        };
+        (end, rt)
+    };
+    if endtime <= now {
+        return error(ctx, ectx, Outcome::NeverValid);
+    }
+    let rules = if is_tgt {
+        &p.tickets.tgt_flags
+    } else {
+        &p.tickets.service_flags
+    };
+    let mut fl = if renew {
+        etp.flags.value()
+    } else {
+        ticket_flags(
+            rules,
+            opts,
+            etp.flags.has(flags::PRE_AUTHENT),
+            false,
+            Some(etp.flags.value()),
+        )
+    };
+    if forwarded {
+        fl |= bit(flags::FORWARDED);
+    }
+    if proxy {
+        fl |= bit(flags::PROXY);
+    }
+    let renew_till = if fl & bit(flags::RENEWABLE) != 0 {
+        renew_till
+    } else {
+        None
+    };
+    if renew_till.is_none() {
+        fl &= !bit(flags::RENEWABLE);
+    }
+    // A PAC follows the TGT's: rebuilt from the directory for the ticket's client.
+    let tgs_pac = {
+        let mut dec = ctx.decoder();
+        let had_pac = etp
+            .authorization_data
+            .as_deref()
+            .is_some_and(|ad| crate::pac::has_pac(&mut dec, ad));
+        if had_pac {
+            ctx.handler
+                .principals()
+                .find(&etp.cname.parts(), Lookup::Client, p.names.case_insensitive)
+                .and_then(|pr| pac_for(ctx, &pr, is_tgt, None))
+        } else {
+            None
+        }
+    };
+    let session = Key::random(session_etype, ctx.env);
+    let built = build_rep(
+        ctx,
+        Issue {
+            rep_tag: app::TGS_REP,
+            enc_part_tag: app::ENC_TGS_REP_PART,
+            cname: etp.cname.clone(),
+            crealm: etp.crealm.clone(),
+            sname: sname.clone(),
+            ticket_key,
+            ticket_kvno: svc.kvno(ctx),
+            session,
+            reply_key,
+            reply_usage,
+            reply_kvno: p.encoding.tgs_rep_enc_part_kvno.then(|| {
+                ctx.handler
+                    .principals()
+                    .ticket_granting()
+                    .map_or(1, |t| t.kvno)
+            }),
+            flags: fl,
+            authtime: etp.authtime.unix,
+            starttime: p.tickets.starttime.then_some(now),
+            endtime,
+            renew_till,
+            caddr: if forwarded || proxy {
+                body.addresses.clone()
+            } else {
+                etp.caddr.clone()
+            },
+            nonce: body.nonce,
+            padata: build_hints(ctx, &p.tgs_exchange.reply_padata, None, &body.etypes),
+            encrypted_pa_data: p
+                .tgs_exchange
+                .encrypted_pa_data
+                .as_ref()
+                .map(|h| build_hints(ctx, h, None, &body.etypes)),
+            key_expiration: None,
+            pac: tgs_pac,
+        },
+    );
+    let (built, fingerprint) = match built {
+        Ok(b) => b,
+        Err(_) => return error(ctx, ectx, Outcome::EtypeUnsupported),
+    };
+    let kind = if renew {
+        IssuedKind::Renewed
+    } else if forwarded || proxy {
+        IssuedKind::Forwarded
+    } else if is_tgt {
+        IssuedKind::Tgt
+    } else {
+        IssuedKind::Service
+    };
+    let mut on_sent = vec![KdcEventKind::TicketIssued(TicketRecord {
+        kind,
+        client: format!("{}@{}", etp.cname.display(), etp.crealm.display()),
+        service: sname.display(),
+        ticket_etype: tk_etype.id(),
+        session_etype: session_etype.id(),
+        reply_etype: reply_key.etype().id(),
+        endtime,
+        fingerprint,
+    })];
+    if let ServiceKeys::Planted(s, _) = &svc
+        && let Some(b) = &s.bait
+    {
+        on_sent.push(KdcEventKind::Honeytoken(HoneytokenRecord {
+            token_id: b.honeytoken_id.clone(),
+            principal: s.display(),
+            usage: HoneytokenUsage::ServiceTicketIssued,
+            etype: tk_etype.id(),
+        }));
+    }
+    Answer::success(built, "tgs_rep", on_sent)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Password change
+// ---------------------------------------------------------------------------------------------
+
+/// Processes one password-change message. Password changes are never performed: every
+/// request gets the persona's failure result.
+pub(crate) fn process_kpasswd(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize>) -> Answer {
+    let p = ctx.persona;
+    let k = &p.kpasswd;
+    let mut ectx = ErrCtx::default();
+    let tag = p.encoding.string_tag;
+    ectx.sname = Some(PrincipalName {
+        name_type: 2,
+        components: vec![
+            KString::with_tag(tag, b"kadmin"),
+            KString::with_tag(tag, b"changepw"),
+        ],
+        extra: Vec::new(),
+    });
+    let mut record = KpasswdRecord {
+        version: None,
+        ap_req_len: 0,
+        body_len: 0,
+        ticket_service: None,
+        verified: false,
+        result_code: k.malformed.code,
+        client: None,
+        target: None,
+        password_captured: false,
+        answered_with_priv: false,
+        issued: None,
+    };
+    let mut priv_reply: Option<ChangeRequest> = None;
+    let mut request = request_record(ctx, raw, RequestKind::Kpasswd, None, Vec::new(), None);
+    if !p.served.kpasswd {
+        ctx.emit(KdcEventKind::Request(Box::new(request)));
+        let ans = error(ctx, &ectx, Outcome::ServiceNotServed);
+        return finish(ctx, &ectx, ans, max_reply);
+    }
+    let mut result = &k.malformed;
+    match crate::msg::kpasswd::parse(raw) {
+        Err(e) => {
+            request.decode_error = Some(e.clone());
+            ctx.anomaly(AnomalyKind::KpasswdFraming, e.to_string());
+        }
+        Ok(frame) => {
+            record.version = Some(frame.version);
+            record.ap_req_len = frame.ap_req.len();
+            record.body_len = frame.body.len();
+            if frame.length_mismatch {
+                ctx.anomaly(
+                    AnomalyKind::KpasswdFraming,
+                    format!("declared {} received {}", frame.declared_length, raw.len()),
+                );
+            }
+            let mut dec = ctx.decoder();
+            match ApReq::decode_bytes(&mut dec, &frame.ap_req, 0) {
+                Err(e) => {
+                    request.decode_error = Some(e.clone());
+                    ctx.anomaly(AnomalyKind::Malformed, format!("kpasswd AP-REQ: {e}"));
+                }
+                Ok(ap) => {
+                    let t = &ap.ticket;
+                    record.ticket_service =
+                        Some(format!("{}@{}", t.sname.display(), t.realm.display()));
+                    record.issued = ctx
+                        .handler
+                        .state()
+                        .find_ticket(&ticket_fingerprint(&t.enc_part.cipher));
+                    // Only tickets this decoy could have issued can verify: its own keys.
+                    let etp = kpasswd_ticket(ctx, &ap);
+                    record.verified = etp.is_some();
+                    if !record.verified {
+                        ctx.signal(SignalKind::TicketRejected, &t.sname.display());
+                    }
+                    result = &k.auth_error;
+                    if let (Some(change), Some(etp)) = (&k.change, etp) {
+                        record.client =
+                            Some(format!("{}@{}", etp.cname.display(), etp.crealm.display()));
+                        let (now, _) = ctx.now();
+                        if etp.endtime.unix < now.saturating_sub(i64::from(p.clock_skew_secs)) {
+                            ctx.anomaly(AnomalyKind::ClockSkew, "kpasswd ticket expired");
+                        } else {
+                            match kpasswd_change(ctx, &frame, &ap, &etp) {
+                                Ok(ch) => {
+                                    record.target.clone_from(&ch.target);
+                                    record.password_captured = true;
+                                    capture_new_password(ctx, &ch, &etp);
+                                    result = &change.result;
+                                    if change.reply == crate::persona::KpasswdReplyForm::Priv {
+                                        priv_reply = Some(ch);
+                                    }
+                                }
+                                Err(e) => {
+                                    ctx.anomaly(
+                                        AnomalyKind::Malformed,
+                                        format!("kpasswd request: {e}"),
+                                    );
+                                    result = &change.undecryptable;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ctx.emit(KdcEventKind::Request(Box::new(request)));
+    record.result_code = result.code;
+    let priv_bytes = priv_reply
+        .as_ref()
+        .and_then(|ch| kpasswd_priv_reply(ctx, ch, result, k.reply_version));
+    record.answered_with_priv = priv_bytes.is_some();
+    ctx.emit(KdcEventKind::Kpasswd(record));
+    if let Some(bytes) = priv_bytes {
+        let mut ans = Answer {
+            bytes: Some(bytes),
+            outcome: None,
+            action: ErrorAction::Reply,
+            message: "kpasswd_reply",
+            error_code: None,
+            delay_ms: 0,
+            too_big: false,
+            dropped: false,
+            issued: false,
+            on_sent: Vec::new(),
+        };
+        if let (Some(max), Some(b)) = (max_reply, &ans.bytes)
+            && b.len() > max
+        {
+            ans.bytes = None;
+            ans.dropped = true;
+        }
+        ans.delay_ms = if ans.bytes.is_some() {
+            ctx.draw_delay(&p.pacing.success)
+        } else {
+            0
+        };
+        return ans;
+    }
+    let (now, micros) = ctx.now();
+    let err = KrbError {
+        pvno: 5,
+        msg_type: i64::from(app::KRB_ERROR),
+        ctime: None,
+        cusec: None,
+        stime: KerberosTime::format(now, micros, p.encoding.time_precision),
+        susec: match p.encoding.susec {
+            UsecMode::Zero => 0,
+            UsecMode::Random => ctx.random_u32() % 1_000_000,
+            UsecMode::Clock => micros,
+        },
+        error_code: k.error_code,
+        crealm: None,
+        cname: None,
+        realm: ctx.realm(),
+        sname: ectx.sname.clone().unwrap_or_else(|| ctx.krbtgt()),
+        e_text: k.error_text.as_ref().map(|t| ctx.kstr(t.as_bytes())),
+        e_data: Some(crate::msg::kpasswd::result_data(
+            result.code,
+            result.text.as_bytes(),
+        )),
+        extra: Vec::new(),
+    }
+    .encode();
+    let bytes = match k.error_framing {
+        crate::persona::KpasswdErrorFraming::Bare => Some(err),
+        crate::persona::KpasswdErrorFraming::Framed => {
+            crate::msg::kpasswd::frame_reply(k.reply_version, &[], &err)
+        }
+    };
+    let mut ans = Answer {
+        bytes,
+        outcome: None,
+        action: ErrorAction::Reply,
+        message: "kpasswd_reply",
+        error_code: Some(k.error_code),
+        delay_ms: 0,
+        too_big: false,
+        dropped: false,
+        issued: false,
+        on_sent: Vec::new(),
+    };
+    if let (Some(max), Some(b)) = (max_reply, &ans.bytes)
+        && b.len() > max
+    {
+        ans.bytes = None;
+        ans.dropped = true;
+    }
+    ans.delay_ms = if ans.bytes.is_some() {
+        ctx.draw_delay(&p.pacing.error)
+    } else {
+        0
+    };
+    ans
+}
+
+/// A decrypted password-change request.
+struct ChangeRequest {
+    /// The new password, as sent.
+    new_password: Vec<u8>,
+    /// Set-password target (`name@realm`).
+    target: Option<String>,
+    target_name: Option<String>,
+    target_realm: Option<String>,
+    /// The ticket's session key (AP-REP) and the KRB-PRIV key (subkey or session key).
+    session: Key,
+    priv_key: Key,
+    ctime: KerberosTime,
+    cusec: u32,
+    seq_number: Option<u32>,
+}
+
+/// The ticket of a password-change AP-REQ, decrypted with the decoy's ticket-granting key or
+/// with the planted key of its service (for example `kadmin/changepw`).
+fn kpasswd_ticket(ctx: &Ctx<'_>, ap: &ApReq) -> Option<EncTicketPart> {
+    let t = &ap.ticket;
+    let e = Etype::from_id(t.enc_part.etype)?;
+    let p = ctx.persona;
+    let mut plain = ctx
+        .handler
+        .state()
+        .secrets()
+        .tgt_key(e)
+        .and_then(|k| crypto::decrypt(k, 2, &t.enc_part.cipher).ok());
+    if plain.is_none() {
+        let svc = ctx.handler.principals().find(
+            &t.sname.parts(),
+            Lookup::Service {
+                by_account_name: p.names.service_by_account_name,
+            },
+            p.names.case_insensitive,
+        );
+        if let Some(svc) = svc
+            && let Some(keys) = principal_keys(ctx, &svc)
+            && let Some(k) = keys.get(e)
+        {
+            plain = crypto::decrypt(k, 2, &t.enc_part.cipher).ok();
+        }
+    }
+    let plain = plain?;
+    let mut dec = ctx.decoder();
+    EncTicketPart::decode(&mut dec, &plain).ok()
+}
+
+/// Decrypts the authenticator and the KRB-PRIV of a password-change request (RFC 3244).
+fn kpasswd_change(
+    ctx: &Ctx<'_>,
+    frame: &crate::msg::kpasswd::KpasswdFrame,
+    ap: &ApReq,
+    etp: &EncTicketPart,
+) -> Result<ChangeRequest, String> {
+    let session = etp.key.to_key().ok_or("unusable session key")?;
+    let apt = crypto::decrypt(&session, 11, &ap.authenticator.cipher)
+        .map_err(|e| format!("authenticator: {e}"))?;
+    let mut dec = ctx.decoder();
+    let auth = Authenticator::decode(&mut dec, &apt).map_err(|e| format!("authenticator: {e}"))?;
+    if auth.cname.parts() != etp.cname.parts() || auth.crealm.bytes != etp.crealm.bytes {
+        return Err("authenticator client differs from the ticket".to_owned());
+    }
+    let priv_key = auth
+        .subkey
+        .as_ref()
+        .and_then(EncryptionKey::to_key)
+        .unwrap_or_else(|| session.clone());
+    let kp = crate::msg::KrbPriv::decode_bytes(&mut dec, &frame.body)
+        .map_err(|e| format!("KRB-PRIV: {e}"))?;
+    let pt = crypto::decrypt(&priv_key, 13, &kp.enc_part.cipher)
+        .map_err(|e| format!("KRB-PRIV: {e}"))?;
+    let part = crate::msg::EncKrbPrivPart::decode(&mut dec, &pt)
+        .map_err(|e| format!("EncKrbPrivPart: {e}"))?;
+    let (new_password, target_name, target_realm) = if frame.version == 0xFF80 {
+        // ChangePasswdData ::= SEQUENCE { newpasswd [0] OCTET STRING,
+        //   targname [1] PrincipalName OPTIONAL, targrealm [2] Realm OPTIONAL }
+        const AT: &str = "ChangePasswdData";
+        let tlv = dec
+            .single(&part.user_data, 0, AT)
+            .map_err(|e| format!("{AT}: {e}"))?;
+        let f = dec
+            .fields(&tlv, 1, AT, &[0, 1, 2])
+            .map_err(|e| format!("{AT}: {e}"))?;
+        let pw = f
+            .req(0)
+            .and_then(|t| dec.octets(&t, AT))
+            .map_err(|e| format!("{AT}: {e}"))?;
+        let name = f
+            .get(1)
+            .map(|t| PrincipalName::decode(&mut dec, &t, 2))
+            .transpose()
+            .map_err(|e| format!("{AT}: {e}"))?;
+        let realm = f
+            .get(2)
+            .map(|t| KString::decode(&mut dec, &t, AT))
+            .transpose()
+            .map_err(|e| format!("{AT}: {e}"))?;
+        (pw, name.map(|n| n.display()), realm.map(|r| r.display()))
+    } else {
+        (part.user_data, None, None)
+    };
+    let target = target_name.as_ref().map(|n| {
+        format!(
+            "{n}@{}",
+            target_realm.clone().unwrap_or_else(|| etp.crealm.display())
+        )
+    });
+    Ok(ChangeRequest {
+        new_password,
+        target,
+        target_name,
+        target_realm,
+        session,
+        priv_key,
+        ctime: auth.ctime,
+        cusec: auth.cusec,
+        seq_number: auth.seq_number,
+    })
+}
+
+/// Reports the new password of a password-change request.
+fn capture_new_password(ctx: &Ctx<'_>, ch: &ChangeRequest, etp: &EncTicketPart) {
+    let secret = match String::from_utf8(ch.new_password.clone()) {
+        Ok(password) => CapturedSecret::Plaintext { password },
+        Err(e) => CapturedSecret::PlaintextBytes {
+            password: e.into_bytes(),
+        },
+    };
+    let username = ch
+        .target_name
+        .clone()
+        .unwrap_or_else(|| etp.cname.display());
+    let domain = ch
+        .target_realm
+        .clone()
+        .unwrap_or_else(|| etp.crealm.display());
+    let principal = ctx.handler.principals().find(
+        &etp.cname.parts(),
+        Lookup::Client,
+        ctx.persona.names.case_insensitive,
+    );
+    ctx.capture(CredentialRecord {
+        credential: CapturedCredential {
+            mechanism: "kpasswd-new-password".to_owned(),
+            username: Some(username),
+            domain: Some(domain),
+            workstation: None,
+            secret,
+        },
+        verdict: CredentialVerdict::PasswordChange,
+        principal_known: principal.is_some(),
+        honeytoken_id: principal
+            .as_ref()
+            .and_then(|p| p.bait.as_ref())
+            .map(|b| b.honeytoken_id.clone()),
+        etype: Some(ch.priv_key.etype().id()),
+    });
+}
+
+/// AP-REP and KRB-PRIV carrying `result`, framed as a password-change reply.
+fn kpasswd_priv_reply(
+    ctx: &Ctx<'_>,
+    ch: &ChangeRequest,
+    result: &crate::persona::KpasswdResult,
+    version: u16,
+) -> Option<Vec<u8>> {
+    let p = ctx.persona;
+    let change = p.kpasswd.change.as_ref()?;
+    let seq = ctx.random_u32();
+    let enc_rep = crate::msg::EncApRepPart {
+        ctime: ch.ctime.clone(),
+        cusec: ch.cusec,
+        subkey: None,
+        seq_number: ch.seq_number.map(|_| seq),
+    };
+    let rep_cipher = crypto::encrypt_with_env(&ch.session, 12, &enc_rep.encode(), ctx.env).ok()?;
+    let ap_rep = crate::msg::ApRep {
+        pvno: 5,
+        msg_type: i64::from(app::AP_REP),
+        enc_part: EncryptedData {
+            etype: ch.session.etype().id(),
+            kvno: None,
+            cipher: rep_cipher,
+            extra: Vec::new(),
+        },
+    }
+    .encode();
+    let (now, micros) = ctx.now();
+    let s_address = change.s_address.then(|| match ctx.conn.local.ip() {
+        IpAddr::V4(a) => HostAddress {
+            addr_type: 2,
+            address: a.octets().to_vec(),
+            extra: Vec::new(),
+        },
+        IpAddr::V6(a) => HostAddress {
+            addr_type: 24,
+            address: a.octets().to_vec(),
+            extra: Vec::new(),
+        },
+    });
+    let part = crate::msg::EncKrbPrivPart {
+        user_data: crate::msg::kpasswd::result_data(result.code, result.text.as_bytes()),
+        timestamp: Some(ctx.time(now)),
+        usec: Some(micros),
+        seq_number: ch.seq_number.map(|_| seq),
+        s_address,
+        r_address: None,
+    };
+    let priv_cipher = crypto::encrypt_with_env(&ch.priv_key, 13, &part.encode(), ctx.env).ok()?;
+    let krb_priv = crate::msg::KrbPriv {
+        pvno: 5,
+        msg_type: i64::from(app::KRB_PRIV),
+        enc_part: EncryptedData {
+            etype: ch.priv_key.etype().id(),
+            kvno: None,
+            cipher: priv_cipher,
+            extra: Vec::new(),
+        },
+        extra: Vec::new(),
+    }
+    .encode();
+    crate::msg::kpasswd::frame_reply(version, &ap_rep, &krb_priv)
+}
+
+/// Records the certificates of a PKINIT request as credentials (never verified or accepted).
+fn capture_pkinit(
+    ctx: &Ctx<'_>,
+    req: &KdcReq,
+    username: &str,
+    realm: &str,
+    workstation: Option<String>,
+    principal: Option<&Principal>,
+) {
+    let Some(pk) = req
+        .padata_of(pa::PA_PK_AS_REQ)
+        .or_else(|| req.padata_of(pa::PA_PK_AS_REQ_OLD))
+    else {
+        return;
+    };
+    let mut dec = ctx.decoder();
+    let summary = match crate::msg::fast::decode_pk_as_req(&mut dec, &pk.value) {
+        Ok(s) => s,
+        Err(e) => {
+            ctx.anomaly(AnomalyKind::PreauthUndecodable, format!("PKINIT: {e}"));
+            return;
+        }
+    };
+    for cert in summary.certificates {
+        ctx.capture(CredentialRecord {
+            credential: CapturedCredential {
+                mechanism: "kerberos-pkinit".to_owned(),
+                username: Some(username.to_owned()),
+                domain: Some(realm.to_owned()),
+                workstation: workstation.clone(),
+                secret: CapturedSecret::PublicKey {
+                    algorithm: format!("x509:{}", cert.key_algorithm),
+                    fingerprint_sha256: cert.sha256.clone(),
+                    blob: cert.der,
+                },
+            },
+            verdict: CredentialVerdict::CertificateOffered,
+            principal_known: principal.is_some(),
+            honeytoken_id: principal
+                .and_then(|p| p.bait.as_ref())
+                .map(|b| b.honeytoken_id.clone()),
+            etype: None,
+        });
+    }
+}
+
+/// Reports the armor ticket of a FAST request as a presented ticket, verified against the
+/// decoy's own keys.
+fn capture_fast_armor(ctx: &Ctx<'_>, req: &KdcReq) {
+    let Some(fx) = req.padata_of(pa::PA_FX_FAST) else {
+        return;
+    };
+    let mut dec = ctx.decoder();
+    let Ok(fast) = crate::msg::fast::decode_fast_request(&mut dec, &fx.value) else {
+        return;
+    };
+    let Some(ap) = fast.armor_ap_req(&mut dec) else {
+        return;
+    };
+    let t = &ap.ticket;
+    let etp = Etype::from_id(t.enc_part.etype)
+        .and_then(|e| ctx.handler.state().secrets().tgt_key(e))
+        .and_then(|k| crypto::decrypt(k, 2, &t.enc_part.cipher).ok())
+        .and_then(|pt| {
+            let mut d2 = ctx.decoder();
+            EncTicketPart::decode(&mut d2, &pt).ok()
+        });
+    ctx.emit(KdcEventKind::TicketPresented(PresentedRecord {
+        verified: etp.is_some(),
+        rejection: if etp.is_some() {
+            None
+        } else {
+            Some(TicketRejection::ForeignOrForged)
+        },
+        realm: t.realm.display(),
+        sname: t.sname.display(),
+        etype: t.enc_part.etype,
+        kvno: t.enc_part.kvno,
+        client: etp
+            .as_ref()
+            .map(|e| format!("{}@{}", e.cname.display(), e.crealm.display())),
+        issued: ctx
+            .handler
+            .state()
+            .find_ticket(&ticket_fingerprint(&t.enc_part.cipher)),
+    }));
+    if etp.is_none() {
+        ctx.signal(SignalKind::TicketRejected, &t.sname.display());
+    }
+}

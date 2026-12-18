@@ -1,0 +1,139 @@
+---
+argument_specs:
+  main:
+    short_description: Hardened baseline for every RSHoney host.
+    options:
+      base_zone:
+        type: str
+        required: true
+        description: Zone id of the host (deploy/zones/zones.yaml). Selects the generated nftables ruleset.
+      base_zone_rules_file:
+        type: path
+        description: Generated ruleset to install (inventories/<env>/zone-rules/<zone>.nft).
+      base_container_test:
+        type: bool
+        default: false
+        description: Container tests only. Skips kernel-wide sysctls, auditd, time adjustment and hostname.
+      base_manage_hostname:
+        type: bool
+        default: true
+        description: Set the hostname from the inventory name.
+      base_apt_update_cache:
+        type: bool
+        default: true
+        description: Refresh the package index before installing.
+      base_apt_mirror_url:
+        type: str
+        description: Provider-local Debian mirror (zone ops_mirror).
+      base_apt_security_mirror_url:
+        type: str
+        description: Provider-local Debian security mirror (zone ops_mirror).
+      base_packages:
+        type: list
+        elements: str
+        description: Packages every host has.
+      base_packages_extra:
+        type: list
+        elements: str
+        default: []
+        description: Packages added by the host's group.
+      base_packages_absent:
+        type: list
+        elements: str
+        description: Packages purged if present.
+      base_ntp_servers:
+        type: list
+        elements: str
+        description: NTP servers (zone ops_mirror).
+      base_auto_reboot:
+        type: bool
+        default: false
+        description: Let unattended-upgrades reboot when an update requires it.
+      base_auto_reboot_time:
+        type: str
+        description: Time of the automatic reboot.
+      base_ssh_enabled:
+        type: bool
+        default: true
+        description: Run sshd. False on sensors, which accept no management connection.
+      base_ssh_listen_addresses:
+        type: list
+        elements: str
+        default: []
+        description: Addresses sshd binds (private address only, never 0.0.0.0, except on the bastion).
+      base_ssh_user_ca_public_key:
+        type: str
+        description: Public key of the SSH user CA (not a secret).
+      base_ssh_principals:
+        type: list
+        elements: str
+        default: []
+        description: Certificate principals accepted for the admin user.
+      base_ssh_admin_user:
+        type: str
+        default: rsh-admin
+        description: Local account administrators log in as (certificate only).
+      base_ssh_allow_tcp_forwarding:
+        type: str
+        default: "no"
+        choices: ["no", "local"]
+        description: Bastion only uses local (ProxyJump).
+      base_ssh_permit_open:
+        type: list
+        elements: str
+        default: []
+        description: Bastion only, host:port targets ProxyJump may reach.
+      base_log_forward_enabled:
+        type: bool
+        default: true
+        description: Ship syslog and audit records off-host over TLS.
+      base_log_target_host:
+        type: str
+        description: Intake address (or the farm relay for sensors).
+      base_log_target_port:
+        type: int
+        default: 6514
+        description: Syslog over TLS port.
+      base_log_target_name:
+        type: str
+        description: Name in the intake certificate (permitted peer).
+      base_log_tls_source:
+        type: str
+        default: secret_store
+        choices: [secret_store, delivered]
+        description: Where the client certificate comes from. delivered means cloud-init wrote it at first boot.
+      base_log_tls_ca_ref:
+        type: str
+        description: Secret reference of the log CA certificate.
+      base_log_tls_cert_ref:
+        type: str
+        description: Secret reference of the client certificate.
+      base_log_tls_key_ref:
+        type: str
+        description: Secret reference of the client key.
+      base_log_queue_max_disk:
+        type: str
+        description: Disk buffer while the intake is unreachable.
+      base_journal_storage:
+        type: str
+        default: persistent
+        choices: [persistent, volatile]
+        description: journald storage.
+      base_journal_max_use:
+        type: str
+        description: journald size cap.
+      base_ip_forward:
+        type: bool
+        default: false
+        description: IPv4/IPv6 forwarding (twin hosts only).
+      base_sysctl:
+        type: dict
+        description: Kernel settings of every host.
+      base_sysctl_extra:
+        type: dict
+        default: {}
+        description: Kernel settings added by the host's role.
+      base_audit_immutable:
+        type: bool
+        default: true
+        description: Lock the audit rules until reboot (-e 2).

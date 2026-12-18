@@ -1,0 +1,339 @@
+# rsh-alert
+
+Alert engine for RSHoney: decides which events deserve attention, how severe they are, which
+events belong to the same alert, what is hidden on purpose (and counted), and where each
+alert goes. Implements docs/05 §2.12, §3 and the severity model of §6, docs/06 §3 ("Raise
+alerts") and the alert-fatigue controls of docs/07 §8.
+
+It is a standalone library. Events are `serde_json::Value` documents in the platform's shape
+(ECS fields plus an `rshoney` block, docs/06 §2). It depends on no other workspace crate
+except `rsh-base` (for `Env`: time and randomness). It never performs I/O: callers deliver
+the returned `RoutedAlert`s to the SIEM, chat and paging connectors.
+
+* Rule language reference: [`RULES.md`](RULES.md).
+* Default pack (docs/05 §6, one rule per bullet): [`rules/default.yaml`](rules/default.yaml).
+* Examples of every rule kind (all disabled): [`rules/examples.yaml`](rules/examples.yaml).
+
+## Public API sketch
+
+```rust
+use rsh_alert::*;
+
+// Rules: strict YAML loader with precise errors.
+let pack: RulePack = RulePack::default_pack()?;          // or RulePack::from_yaml(&text)?
+let ids: Vec<&str> = pack.matching(&event, &EvalCtx::default()); // rules whose `when` matches (rule editor)
+
+// Engine: rules + first-seen store + clock/randomness.
+let env: Arc<dyn rsh_base::Env> = Arc::new(rsh_base::SystemEnv::new());
+let mut engine = Engine::new(pack, Box::new(MemoryStateStore::default()), env.clone());
+let mut engine = Engine::with_config(pack, store, env, EngineConfig::from_yaml(&cfg)?)?; // ConfigError on bad mutes/lists
+
+let actions: Vec<AlertAction> = engine.process(&event);  // Opened / Updated / Closed / Suppressed (/ Digest on tick)
+let actions = engine.tick(env.now());                    // absence, re-notify, auto-close, expiry, digests
+for a in &actions {
+    for r in a.routes() { /* r.destination, r.reason, r.alert */ }
+}
+
+// Operations.
+engine.add_mute(MuteSpec { .. })?;  engine.remove_mute("mute-id");   // -> bool
+engine.add_maintenance(MaintenanceSpec { .. })?;
+engine.set_rule_enabled("info.commodity-scanning", false);
+let actions = engine.replace_rules(new_pack); // keeps state of unchanged (id, version, kind);
+                                             // closes alerts of removed rules
+let closed: Option<AlertAction> = engine.close_alert("alr_…");
+engine.open_alerts(); engine.alert(id); engine.stats(); engine.state_store_stats();
+engine.suppression_reports(); engine.suppression_report("mute", "mute-id");
+
+// Destinations with rate limits and digests.
+engine.destination_stats();           // BTreeMap<String, DestinationStats>
+engine.held_notifications();          // notifications waiting for a digest, per destination
+let digests = engine.flush_digests(); // Vec<AlertAction::Digest> (shutdown, operator)
+
+// First-seen memory: export/import for any store that can enumerate (StateStore::scan).
+let export: StateExport = engine.export_state(1_000_000)?;
+let report: ImportReport = engine.import_state(&export, ImportMode::Merge)?; // or Overwrite, Replace
+// Database-backed memory: a bounded cache in front of the database.
+let store = CachedStateStore::with_backend(CacheConfig::default(), Box::new(my_backend)); // StateBackend
+let store = CachedStateStore::new(CacheConfig::default()); // caller persists asynchronously:
+let writes: Vec<StateWrite> = engine.take_state_writes(1_000); // persist; on failure:
+engine.requeue_state_writes(writes);
+engine.warm_state("first_seen/high.new-malware-family", rows)?; // cold start from the database
+engine.flush_state()?;               // synchronous backend flush
+
+// Restart without losing windows, sequences, absence clocks, open alerts, mutes, accounting.
+let json = engine.snapshot().to_json()?;
+let report: RestoreReport = fresh.restore(EngineSnapshot::from_json(&json)?)?;
+
+// Dry run / back-test over a recorded stream.
+let report: BacktestReport = backtest(&pack, &config, events /* IntoIterator<Item = Value> */, &BacktestOptions::default())?;
+let report = backtest_ndjson(&pack, &config, reader, 1 << 20, &BacktestOptions::default())?;
+```
+
+Main types: `Rule`, `RuleKind` (`Match`, `Threshold`, `Sequence`, `Absence`, `FirstSeen`),
+`Condition`, `Template`, `Alert` (id, rule id + version, severity, title, summary, tags,
+entities, evidence `EventRef`s, first/last seen, count, event count, dedup key, status,
+notifications, `previous_alert`), `Entities` (decoy, session, actor, source, vulnerability,
+token, user, artifact, sensor), `AlertAction`, `RoutedAlert`, `NotifyReason`,
+`SuppressedFiring`, `SuppressionReport`, `StateStore` (trait), `MemoryStateStore`,
+`CachedStateStore` + `StateBackend` + `StateWrite` (database-backed memory), `StateExport`
+(`export_store` / `import_store`), `FireMode` (threshold `fire:`), `CalendarSpec`
+(maintenance `calendar:`), `RateLimitSpec`, `DigestSpec`, `Digest` (`AlertAction::Digest`),
+`DestinationStats`, `EngineStats`, `RuleStats`, `Limits`, `EngineConfig`.
+
+`process` and `tick` take `&mut self`; one engine per worker. `StateStore` is synchronous and
+`Send` so a persistent implementation can sit behind it.
+
+## Engine configuration (descriptor reference)
+
+`EngineConfig` deserialises from YAML (`EngineConfig::from_yaml`, unknown keys rejected).
+Every key is optional; defaults shown.
+
+```yaml
+time_field: "@timestamp"
+allowed_lateness: 5m          # events older than window + lateness are late (counted, dropped)
+max_future_skew: 5m           # timestamps further in the future are clamped to the clock
+auto_close: 24h               # or never; per-rule `auto_close` overrides
+renotify: [15m, 1h, 4h, 1d]   # escalating intervals, the last repeats; per-rule override
+max_mute: 30d                 # longest mute accepted
+ignore_datasets: [rshoney.alert]   # never alert on our own alerts
+emit_silent_updates: true     # emit Updated actions that route nowhere (console refresh)
+exclusive_across_events: true # an open lower alert of an exclusive group closes as `superseded`
+                              # when a more severe rule of the group fires for the same activity
+entity_fields:                # where entities are read from (lists of paths per kind)
+  decoy: [rshoney.decoy.id]
+  session: [rshoney.session.id]
+  actor: [rshoney.actor.id]
+  source: [source.ip]
+  vulnerability: [rshoney.attribution.vuln]
+  token: [rshoney.honeytoken.id]
+  user: [user.name]
+  artifact: [rshoney.artifact.id]
+  sensor: [rshoney.sensor.id]
+scope_fields: { decoy: rshoney.decoy.id, sensor: rshoney.sensor.id, sensor_group: rshoney.sensor.group }
+suppression_lists:            # defaults: own-tooling and known-scanners, see below
+  - id: own-tooling
+    kind: own_tooling         # or known_scanner
+    reason: "Our own scanners and validation tooling"
+    when: { any: [ { field: rshoney.attribution.source_class, eq: own_tooling },
+                   { field: rshoney.source.own_tooling, eq: true } ] }
+    max_severity: high        # never hides critical (default high)
+    except_rules: []
+mutes:                        # reason and expiry mandatory, expiry ≤ max_mute
+  - id: noisy-test
+    reason: "Load test on dcy_web3, CHG-1234"
+    created_by: alice
+    scope: global             # or { rules: [low.bruteforce-generic] }
+    when: { field: rshoney.decoy.id, eq: dcy_web3 }   # optional
+    starts_at: 2026-12-15T08:00:00Z                    # optional
+    expires_at: 2026-12-15T18:00:00Z
+    max_severity: medium      # optional: only hide up to this severity
+maintenance:                  # per decoy / sensor / sensor group; one-off or repeating
+  - id: weekly-rebuild
+    reason: "Weekly decoy rebuild"
+    decoys: [dcy_web1]
+    sensors: []
+    sensor_groups: [dmz-paris]
+    start: 2026-12-20T02:00:00Z
+    end: 2026-12-20T03:00:00Z
+    repeat_every: 7d          # optional; requires `until`
+    until: 2027-06-30T00:00:00Z
+destinations:                 # defaults below
+  - { name: siem,   min_severity: medium,   notify_on: [opened, renotified, closed] }
+  - { name: chat,   min_severity: high,     notify_on: [opened, renotified] }
+  - { name: paging, min_severity: critical, notify_on: [opened, renotified] }
+  # also: enabled, rules: [...], exclude_rules: [...], when: <condition on the alert JSON>
+limits:
+  max_groups_per_rule: 10000      # threshold/sequence groups per rule (LRU)
+  max_entries_per_group: 1000     # sliding-window entries per group (≥ threshold kept)
+  max_events_per_step: 16         # buffered events per sequence step and group
+  max_absence_groups: 50000       # watched absence groups per rule (full = refuse new)
+  max_open_alerts: 50000          # open alerts (LRU; evicted ones close as `evicted`)
+  max_evidence: 20                # EventRefs per alert (first half kept, rest rolls)
+  max_entities_per_kind: 50
+  max_suppressed_samples: 50      # per suppression report
+  max_suppression_reports: 10000
+  max_values_per_field: 256
+  max_field_bytes: 65536
+  max_key_part_bytes: 256
+  max_title_bytes: 256
+  max_summary_bytes: 2048
+  max_closed_index: 50000         # dedup keys remembered to link reopened alerts
+```
+
+Calendar maintenance windows, per-destination rate limits and digests:
+
+```yaml
+maintenance:
+  - id: monthly-patch         # calendar recurrence: start/end delimit when occurrences may start
+    reason: "Patch night, first Sunday of the month"
+    sensor_groups: [dmz-paris]
+    start: 2027-01-01T00:00:00Z
+    end: 2027-12-31T00:00:00Z
+    calendar:
+      weekdays: [sunday]      # monday … sunday (or mon … sun)
+      nth: [1]                # first (1..5) or from the end (-1 = last); needs weekdays
+      months: []              # 1..12, empty = every month
+      days: []                # 1..31 or -1..-31 (from the end); all given selectors must match
+      at: "02:00"             # local start time, HH:MM[:SS]
+      duration: 3h            # 1m to 7d
+      utc_offset: "+01:00"    # fixed offset, default +00:00 (no time-zone database)
+destinations:
+  - name: email
+    min_severity: low
+    rate_limit:               # at most `max` notifications per `per` (fixed windows)
+      max: 20
+      per: 1h
+      overflow: digest        # or drop (counted); default digest
+      exempt_min_severity: critical   # optional: never rate limited at or above
+    digest:                   # hold notifications and release them together
+      every: 1h               # ≥ 1m, counted from the first held notification
+      immediate_min_severity: high    # optional: delivered at once (still rate limited)
+      max_items: 100          # alerts listed per digest (1..1000); the rest counted
+```
+
+**Processing order** for each firing: suppression lists → maintenance windows → mutes (a
+firing is recorded under every suppression that matches) → exclusive groups (within one
+event, only the most severe rule of a group survives; the rest are counted as superseded) →
+deduplication into an open alert → routing. Suppressed firings are returned as
+`AlertAction::Suppressed`, counted per rule and per suppression, and queryable with samples
+(`suppression_reports`), so a mute never hides the fact that something was hidden.
+
+**Routing**: a destination receives an alert action when it is enabled, the severity is at
+or above its floor, the reason (`opened`, `renotified`, `updated`, `closed`) is in
+`notify_on`, the rule passes `rules`/`exclude_rules`, and its optional `when` matches the
+alert serialised as JSON.
+
+**Exclusive groups across events** (`exclusive_across_events`, default on): each alert of a
+rule with `exclusive` records its group and an activity key (the hash of the rule's
+`exclusive.by` values, or of its deduplication values). When a firing of the group arrives
+while a more severe alert of the group is open for the same activity, the firing is
+superseded (counted, dropped). When it opens or updates an alert, the less severe open
+alerts of the group for that activity close with reason `superseded` and
+`superseded_by: <alert id>`. The default `exploit` group shares its deduplication key
+(the vulnerability), so a medium "product we run" alert closes when the high "exposed
+assets" alert opens for the same vulnerability.
+
+**Rate limits and digests**: routes that pass the filters above then meet the destination's
+`digest` (held unless at or above `immediate_min_severity`) and `rate_limit` (beyond `max`
+per `per`: held for a digest or dropped). Held notifications are folded one item per alert
+(latest state, count per reason) and released on `tick` as `AlertAction::Digest` when the
+digest period (or, without a digest schedule, the rate-limit window) ends. Counters per
+destination: `destination_stats()`. `Engine::route` stays pure routing (no throttle).
+
+## Default pack
+
+| Rule | docs/05 §6 bullet | Fires when | Dedup |
+|---|---|---|---|
+| `crit.internal-decoy-interaction` | Critical 1 | `decoy.exposure = internal`, a source IP, not twin/honeytoken/triage/containment/alert datasets, not own tooling or a declared scanner | decoy, source IP |
+| `crit.honeytoken-production-use` | Critical 2 | honeytoken `action = tripped`, `observed_on = production` | token, observed system |
+| `crit.credential-confirmed-valid` | Critical 3 | `credential.confirmed_valid = true` | user, domain |
+| `crit.novel-exploit-confirmed` | Critical 4 | `triage.status = confirmed` | triage id |
+| `crit.containment-breach` | Critical 5 | `containment.breach = true` (re-notify 5m/15m/1h, never auto-closes) | decoy or sensor |
+| `high.targeted-branded-decoy` | High 1 | `exposure = external_branded`, `source_class = targeted` | actor or IP, decoy |
+| `high.execution-then-manual` | High 2 | sequence within 1 d per actor (or IP): stage `execution`, then stage `interactive` or a command from a `hands_on_operator` | actor or IP |
+| `high.new-malware-family` | High 3 | first time an `artifact.family` value is seen | family |
+| `high.exploit-exposed-assets` | High 4 | a vulnerability, stage trigger…interactive, `estate.exposed_assets ≥ 1` (group `exploit`) | vulnerability |
+| `med.known-exploit-product-run` | Medium 1 | a vulnerability, `estate.product_run = true` (group `exploit`) | vulnerability |
+| `med.credential-real-usernames` | Medium 2 | credential event with `credential.directory_match = true` (group `credential`) | decoy |
+| `med.novel-candidate` | Medium 3 | `triage.status = candidate` | triage id |
+| `low.known-exploit-product-not-run` | Low 1 | a vulnerability, `product_run` not true (group `exploit`) | vulnerability |
+| `low.bruteforce-generic` | Low 2 | ≥ 10 credential events in 10 min per source IP and decoy, no directory match (group `credential`) | source IP, decoy |
+| `info.commodity-scanning` | Informational 1 | `source_class = commodity_bot`, no vulnerability, not a credential event (no re-notify) | source IP |
+| `info.research-scanner` | Informational 2 | `source_class = research_scanner` or `source.known_scanner` (no re-notify) | AS organisation or IP |
+
+The default `known-scanners` suppression list hides research-scanner traffic up to high
+severity from every rule except `info.research-scanner`, so a research scanner collapses into
+one informational alert per organisation instead of feeding the exploit rules; it never hides
+a critical. The default `own-tooling` list hides our own tooling up to high.
+
+### Fields the default pack expects
+
+From the rsh-core event schema (present today): `@timestamp`, `event.dataset`, `source.ip`,
+`source.as.organization.name`, `user.name`, `user.domain`, `rshoney.decoy.{id, exposure,
+persona, profile}`, `rshoney.session.id`, `rshoney.actor.id`, `rshoney.sensor.id`,
+`rshoney.attribution.{source_class, stage, vuln}`, `rshoney.artifact.id`,
+`rshoney.honeytoken.{id, kind, action, observed_on, observed_system, planted_decoy,
+planted_session}`.
+
+**Expected but not yet produced by any stage** (the corresponding rules stay silent until
+an upstream stage sets them):
+
+| Field | Type | Producer (assumed) | Used by |
+|---|---|---|---|
+| `rshoney.source.declared_scanner` | bool | enrichment (declared internal scanners) | crit.internal-decoy-interaction |
+| `rshoney.source.known_scanner` | bool | enrichment (research-scanner lists) | info.research-scanner, known-scanners list |
+| `rshoney.source.own_tooling` | bool | enrichment | own-tooling list |
+| `rshoney.credential.confirmed_valid` | bool | credential intelligence | crit.credential-confirmed-valid |
+| `rshoney.credential.directory_match` | bool | credential intelligence | med.credential-real-usernames, low.bruteforce-generic |
+| `rshoney.triage.{id, status}` | string; status `candidate`, `confirmed`, `dismissed` | novelty triage | crit.novel-exploit-confirmed, med.novel-candidate |
+| `rshoney.containment.{breach, detail}` | bool, string | containment monitor | crit.containment-breach |
+| `rshoney.artifact.family` | string | malware pipeline | high.new-malware-family |
+| `rshoney.estate.product_run` | bool | exposure correlation (docs/06 §4.4) | med/low known-exploit rules |
+| `rshoney.estate.exposed_assets` | integer | exposure correlation | high.exploit-exposed-assets |
+| `rshoney.sensor.group` | string | sensor metadata | maintenance windows by sensor group |
+
+`rshoney.novelty` in rsh-core is a numeric score; the triage decision needs its own block.
+Field names are configuration, not code: a different producer naming is a rule-pack change.
+
+## Behaviour guarantees
+
+* **Hostile input**: no panics on any JSON (property-tested with arbitrary documents and
+  arbitrary rule files); every string operation is capped; regexes are linear-time;
+  template output strips control and bidi characters; no I/O, no shelling out.
+* **Bounded memory**: every table has a cap (above) with LRU eviction or refusal, and every
+  eviction, refusal, late event and clamped timestamp is counted (`EngineStats`,
+  `RuleStats`, `StateStoreStats`).
+* **Deterministic**: time and alert ids come only from `rsh_base::Env`; under `TestEnv` the
+  same input gives the same output. Iteration orders are `BTreeMap`/LRU-ordered.
+* **Snapshot/restore**: windows, sequences, absence clocks, open alerts, closed-key index,
+  mutes, maintenance windows, suppression accounting, rate-limit windows and held digests,
+  counters, and (for `MemoryStateStore`, and `CachedStateStore` without a backend)
+  first-seen memory. State of a rule is restored only when id, version
+  and kind still match; the report lists restored and dropped rules.
+* **Back-test**: replays a recorded stream on a simulated clock (ticks every minute of event
+  time by default), with rules force-enabled, and reports per rule: matches, firings, alerts
+  opened/updated/closed, suppressed (by which suppression), superseded, notifications per
+  destination, per-day counts, peak hour, samples.
+
+## Verified against a real system, and not
+
+Nothing in this crate has been verified against a real system: there is no external
+protocol or product to mimic. The rule semantics are tested against hand-written
+expectations derived from docs/05 §6, docs/06 §3–4 and docs/07 §8. The default pack's
+mapping of each §6 bullet to concrete fields is an interpretation (see `references:` in each
+rule); its noise level on real traffic is unknown until a back-test over recorded production
+streams. Default limits and intervals (re-notify, auto-close, lateness) are judgement calls,
+all configurable.
+
+## Tests
+
+```sh
+cd crates/rsh-alert && cargo test
+```
+
+Unit tests per module (conditions, paths, durations, templates, windows at boundaries,
+sequences out of order and late, LRU, suppression validation, routing); integration tests:
+`default_pack` (every default rule positive and negative, exclusive groups, suppression
+lists), `rule_kinds`, `lifecycle` (dedup, re-notify, auto-close timelines under `TestEnv`),
+`suppression` (lists, mutes, maintenance, accounting), `snapshot` (restore mid-window),
+`memory` (caps under floods), `backtest` (two-day generated stream), `properties`
+(proptest: arbitrary events, arbitrary and structured random rule files, bounded time).
+
+## Known gaps
+
+* First-seen memory is bounded; after eviction a value can be reported as new again.
+* Unknown `product_run` is treated as "not run" (low), so missing exposure correlation
+  under-rates exploit attempts.
+* Each `Updated` action carries a full alert clone; floods of updates cost allocations
+  (`emit_silent_updates: false` drops updates that route nowhere).
+* `StateStore` stays synchronous. A database is reached through `CachedStateStore`, either
+  with a synchronous `StateBackend` (read-through on a miss) or by the caller draining
+  `take_state_writes` with its own asynchronous client; without a backend, a cold start
+  must `warm_state` from the database or first-seen values can be reported again.
+  Enumeration for `export_state` needs `StateStore::scan` (implemented by the memory and
+  cached stores, and by a backend that implements `StateBackend::scan`).
+* Calendar maintenance windows use a fixed UTC offset: there is no time-zone database, so a
+  daylight-saving change needs a second window or an updated offset.
+* Rate limits use fixed windows opened by the first notification (not a sliding rate).
+* The rsh-api rule validator mirrors the rule language and does not know the new keys yet
+  (`threshold.fire`, `exclusive: {group, by}`).

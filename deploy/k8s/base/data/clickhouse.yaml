@@ -1,0 +1,138 @@
+# Events store (zone z3_clickhouse) and its Keeper (zone z3_clickhouse_keeper),
+# Altinity operator installed separately (zone z3_op_clickhouse). TLS on 8443
+# (flow api-clickhouse); volumes on the encrypted storage class.
+apiVersion: clickhouse.altinity.com/v1
+kind: ClickHouseInstallation
+metadata:
+  name: rsh-events
+  namespace: rsh-data
+spec:
+  configuration:
+    zookeeper:
+      nodes:
+        - host: keeper-rsh-keeper.rsh-data.svc.cluster.local
+          port: 9181
+    clusters:
+      - name: events
+        layout:
+          shardsCount: 1
+          replicasCount: 2
+    settings:
+      https_port: 8443
+      tcp_port_secure: 9440
+      interserver_https_port: 9009
+      http_port: _removed_
+      tcp_port: _removed_
+    files:
+      config.d/ssl.xml: |
+        <clickhouse>
+          <openSSL><server>
+            <certificateFile>/etc/clickhouse-server/tls/tls.crt</certificateFile>
+            <privateKeyFile>/etc/clickhouse-server/tls/tls.key</privateKeyFile>
+            <caConfig>/etc/clickhouse-server/tls/ca.crt</caConfig>
+            <verificationMode>relaxed</verificationMode>
+          </server></openSSL>
+        </clickhouse>
+  defaults:
+    templates:
+      podTemplate: clickhouse
+      dataVolumeClaimTemplate: data
+  templates:
+    podTemplates:
+      - name: clickhouse
+        spec:
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 101
+            runAsGroup: 101
+            fsGroup: 101
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: clickhouse
+              image: clickhouse/clickhouse-server@sha256:0000000000000000000000000000000000000000000000000000000000000000
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: "1"
+                  memory: 4Gi
+                limits:
+                  cpu: "4"
+                  memory: 16Gi
+              volumeMounts:
+                - name: tls
+                  mountPath: /etc/clickhouse-server/tls
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tls
+              secret:
+                secretName: rsh-events-tls
+            - name: tmp
+              emptyDir:
+                sizeLimit: 1Gi
+    volumeClaimTemplates:
+      - name: data
+        spec:
+          storageClassName: rsh-encrypted
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 200Gi
+---
+apiVersion: clickhouse-keeper.altinity.com/v1
+kind: ClickHouseKeeperInstallation
+metadata:
+  name: rsh-keeper
+  namespace: rsh-data
+spec:
+  configuration:
+    clusters:
+      - name: keeper
+        layout:
+          replicasCount: 3
+  defaults:
+    templates:
+      podTemplate: keeper
+      dataVolumeClaimTemplate: data
+  templates:
+    podTemplates:
+      - name: keeper
+        spec:
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 101
+            runAsGroup: 101
+            fsGroup: 101
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: clickhouse-keeper
+              image: clickhouse/clickhouse-keeper@sha256:0000000000000000000000000000000000000000000000000000000000000000
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 250m
+                  memory: 512Mi
+                limits:
+                  cpu: "1"
+                  memory: 2Gi
+    volumeClaimTemplates:
+      - name: data
+        spec:
+          storageClassName: rsh-encrypted
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 10Gi

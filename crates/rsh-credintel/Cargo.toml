@@ -1,6 +1,6 @@
 [package]
 name = "rsh-credintel"
-description = "RSHoney: rsh-credintel"
+description = "RSHoney: credential intelligence (protected intake, reveal gate, attack-pattern detection, directory match, honey credentials)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,33 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rsh-base = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+parking_lot = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tracing = { workspace = true }
+# Field-level encryption of attempted secrets: XChaCha20-Poly1305 (RustCrypto, pure Rust,
+# Apache-2.0 OR MIT). Default features off: nonces come from `rsh_base::Env`, not getrandom.
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+# Clearing clear-text secrets from memory (RustCrypto, Apache-2.0 OR MIT).
+zeroize = { version = "1.9", features = ["std"] }
+# NFC normalisation of attempted user names (unicode-rs, MIT OR Apache-2.0).
+unicode-normalization = "0.1"
+# UTS #39 confusable skeletons for the weaker look-alike match class (unicode-rs,
+# MIT OR Apache-2.0). Its tables are the Unicode consortium's data, not hand-written.
+unicode-security = "0.1"
+
+[dev-dependencies]
+proptest = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+tokio = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

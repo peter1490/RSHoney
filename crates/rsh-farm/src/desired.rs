@@ -1,0 +1,492 @@
+//! Obtaining and verifying the signed desired state.
+//!
+//! A document is accepted only when its signature verifies against a pinned key, it parses,
+//! and its generation is not older than the one already applied (rollback protection). The
+//! last verified document is kept under the state directory and used when the control plane
+//! is unreachable at start.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rsh_base::{BoxFuture, Env};
+use rsh_core::fleet::DesiredState;
+use rsh_core::fleet::signing::{SignedDocument, TrustedKeys};
+use rsh_core::timestamp::Timestamp;
+
+use crate::config::DesiredStateConfig;
+use crate::error::FarmError;
+
+/// Name of the last-good copy under the state directory.
+pub const LAST_GOOD_FILE: &str = "desired-state.last-good.json";
+
+/// A source of signed desired-state documents (bytes of a `SignedDocument` JSON).
+pub trait StateSource: Send + Sync + 'static {
+    /// Where the document comes from, for logs.
+    fn describe(&self) -> String;
+    /// Fetches the current document.
+    fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, FarmError>>;
+}
+
+/// Reads a local file.
+#[derive(Debug, Clone)]
+pub struct FileSource {
+    path: PathBuf,
+    max: u64,
+}
+
+impl FileSource {
+    /// A source reading `path`, refusing documents over `max` bytes.
+    pub fn new(path: impl Into<PathBuf>, max: u64) -> Self {
+        Self {
+            path: path.into(),
+            max,
+        }
+    }
+}
+
+impl StateSource for FileSource {
+    fn describe(&self) -> String {
+        format!("file {}", self.path.display())
+    }
+
+    fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, FarmError>> {
+        Box::pin(async move {
+            let meta = tokio::fs::metadata(&self.path)
+                .await
+                .map_err(|e| FarmError::io(&self.path, e))?;
+            if meta.len() > self.max {
+                return Err(FarmError::DesiredState(format!(
+                    "{} is larger than {} bytes",
+                    self.path.display(),
+                    self.max
+                )));
+            }
+            tokio::fs::read(&self.path)
+                .await
+                .map_err(|e| FarmError::io(&self.path, e))
+        })
+    }
+}
+
+/// Largest node token accepted.
+pub const MAX_TOKEN_BYTES: u64 = 4096;
+
+/// Reads the node token from `path`: at most [`MAX_TOKEN_BYTES`], trimmed, non-empty, visible
+/// ASCII only (it goes into an HTTP header). Errors name the file, never its content.
+pub fn read_node_token(path: &Path) -> Result<String, FarmError> {
+    let bad = |why: &str| {
+        FarmError::NodeToken(format!(
+            "desired_state.token_file {}: {why}",
+            path.display()
+        ))
+    };
+    let meta = std::fs::metadata(path).map_err(|e| bad(&format!("not readable ({})", e.kind())))?;
+    if meta.len() > MAX_TOKEN_BYTES {
+        return Err(bad(&format!("larger than {MAX_TOKEN_BYTES} bytes")));
+    }
+    let bytes = std::fs::read(path).map_err(|e| bad(&format!("not readable ({})", e.kind())))?;
+    let token = std::str::from_utf8(&bytes)
+        .map_err(|_| bad("not text"))?
+        .trim()
+        .to_owned();
+    if token.is_empty() {
+        return Err(bad("empty"));
+    }
+    if !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(bad("holds characters a bearer token cannot hold"));
+    }
+    Ok(token)
+}
+
+/// Pulls from the control plane over HTTPS (rustls, no redirects, no proxies), presenting
+/// the node token as `Authorization: Bearer`.
+#[derive(Clone)]
+pub struct HttpsSource {
+    client: reqwest::Client,
+    url: String,
+    max: usize,
+    token_file: PathBuf,
+}
+
+impl std::fmt::Debug for HttpsSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpsSource")
+            .field("url", &self.url)
+            .field("token_file", &self.token_file)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpsSource {
+    /// Builds the client from the configuration.
+    pub fn new(cfg: &DesiredStateConfig) -> Result<Self, FarmError> {
+        let url = cfg
+            .url
+            .clone()
+            .ok_or_else(|| FarmError::Config("desired_state.url is not set".into()))?;
+        let token_file = cfg.token_file.clone().ok_or_else(|| {
+            FarmError::Config("desired_state.url needs desired_state.token_file".into())
+        })?;
+        // Readable and well-formed now; re-read at each pull (rotation).
+        read_node_token(&token_file)?;
+        let mut roots = rustls::RootCertStore::empty();
+        match &cfg.ca_file {
+            Some(path) => {
+                let pem = std::fs::read(path).map_err(|e| FarmError::io(path, e))?;
+                use rustls::pki_types::pem::PemObject;
+                let mut added = 0usize;
+                for cert in rustls::pki_types::CertificateDer::pem_slice_iter(&pem) {
+                    let cert = cert.map_err(|e| FarmError::Config(format!("ca_file: {e}")))?;
+                    roots
+                        .add(cert)
+                        .map_err(|e| FarmError::Config(format!("ca_file: {e}")))?;
+                    added += 1;
+                }
+                if added == 0 {
+                    return Err(FarmError::Config("ca_file holds no certificate".into()));
+                }
+            }
+            None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        }
+        // ring is the workspace's provider (no aws-lc, no OpenSSL); its post-quantum gap is
+        // accepted for the control-plane pull.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| FarmError::Config(e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(Duration::from_millis(cfg.timeout_ms))
+            .build()
+            .map_err(|e| FarmError::Config(e.to_string()))?;
+        Ok(Self {
+            client,
+            url,
+            max: usize::try_from(cfg.max_document_bytes).unwrap_or(usize::MAX),
+            token_file,
+        })
+    }
+}
+
+impl StateSource for HttpsSource {
+    fn describe(&self) -> String {
+        format!("control plane {}", self.url)
+    }
+
+    fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, FarmError>> {
+        Box::pin(async move {
+            let token = read_node_token(&self.token_file)?;
+            let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| FarmError::NodeToken("not a valid header value".into()))?;
+            auth.set_sensitive(true);
+            drop(token);
+            let mut resp = self
+                .client
+                .get(&self.url)
+                .header(reqwest::header::AUTHORIZATION, auth)
+                .send()
+                .await
+                .map_err(|e| FarmError::DesiredState(format!("pull: {}", e.without_url())))?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Err(FarmError::NodeToken(format!(
+                    "the control plane refused this node's token (HTTP {})",
+                    status.as_u16()
+                )));
+            }
+            if !resp.status().is_success() {
+                return Err(FarmError::DesiredState(format!(
+                    "pull: HTTP {}",
+                    resp.status()
+                )));
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| FarmError::DesiredState(format!("pull: {e}")))?
+            {
+                if body.len().saturating_add(chunk.len()) > self.max {
+                    return Err(FarmError::DesiredState(format!(
+                        "document larger than {} bytes",
+                        self.max
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(body)
+        })
+    }
+}
+
+/// A verified desired state and the raw document it came from.
+#[derive(Clone, Debug)]
+pub struct Verified {
+    /// The parsed state.
+    pub state: DesiredState,
+    /// The signed document bytes (kept as the last good copy).
+    pub raw: Vec<u8>,
+    /// Signing key.
+    pub key_id: String,
+}
+
+/// Builds the pinned key set.
+pub fn trusted_keys(cfg: &DesiredStateConfig) -> Result<TrustedKeys, FarmError> {
+    let mut keys = TrustedKeys::new();
+    for (id, hex_key) in &cfg.trusted_keys {
+        keys.insert_hex(id.clone(), hex_key)
+            .map_err(|e| FarmError::Config(format!("desired_state.trusted_keys.{id}: {e}")))?;
+    }
+    Ok(keys)
+}
+
+/// Verifies a signed document: signature first, then parse.
+pub fn verify(bytes: &[u8], keys: &TrustedKeys, max: u64) -> Result<Verified, FarmError> {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
+        return Err(FarmError::DesiredState(format!(
+            "document larger than {max} bytes"
+        )));
+    }
+    let doc: SignedDocument = serde_json::from_slice(bytes)
+        .map_err(|e| FarmError::DesiredState(format!("not a signed document: {e}")))?;
+    let state =
+        DesiredState::verify(&doc, keys).map_err(|e| FarmError::Signature(e.to_string()))?;
+    Ok(Verified {
+        state,
+        raw: bytes.to_vec(),
+        key_id: doc.key_id,
+    })
+}
+
+/// Tracks the applied generation and the last good copy.
+pub struct DesiredStateManager {
+    sources: Vec<Arc<dyn StateSource>>,
+    keys: TrustedKeys,
+    max: u64,
+    last_good: Option<PathBuf>,
+    applied_generation: parking_lot::Mutex<Option<u64>>,
+    env: Arc<dyn Env>,
+}
+
+impl std::fmt::Debug for DesiredStateManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesiredStateManager")
+            .field(
+                "sources",
+                &self
+                    .sources
+                    .iter()
+                    .map(|s| s.describe())
+                    .collect::<Vec<_>>(),
+            )
+            .field("applied_generation", &*self.applied_generation.lock())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a poll produced.
+#[derive(Debug)]
+pub enum PollOutcome {
+    /// A new, verified state to apply.
+    New(Box<Verified>),
+    /// Same generation as applied: nothing to do.
+    Unchanged,
+}
+
+impl DesiredStateManager {
+    /// A manager for `cfg`; `state_dir` holds the last good copy.
+    pub fn new(
+        cfg: &DesiredStateConfig,
+        state_dir: Option<&Path>,
+        env: Arc<dyn Env>,
+    ) -> Result<Self, FarmError> {
+        let mut sources: Vec<Arc<dyn StateSource>> = Vec::new();
+        if cfg.url.is_some() {
+            sources.push(Arc::new(HttpsSource::new(cfg)?));
+        }
+        if let Some(file) = &cfg.file {
+            sources.push(Arc::new(FileSource::new(file, cfg.max_document_bytes)));
+        }
+        Ok(Self::with_sources(
+            sources,
+            trusted_keys(cfg)?,
+            cfg.max_document_bytes,
+            state_dir,
+            env,
+        ))
+    }
+
+    /// A manager over explicit sources (tests, alternative transports).
+    pub fn with_sources(
+        sources: Vec<Arc<dyn StateSource>>,
+        keys: TrustedKeys,
+        max: u64,
+        state_dir: Option<&Path>,
+        env: Arc<dyn Env>,
+    ) -> Self {
+        Self {
+            sources,
+            keys,
+            max,
+            last_good: state_dir.map(|d| d.join(LAST_GOOD_FILE)),
+            applied_generation: parking_lot::Mutex::new(None),
+            env,
+        }
+    }
+
+    /// The generation currently applied.
+    pub fn applied_generation(&self) -> Option<u64> {
+        *self.applied_generation.lock()
+    }
+
+    /// Tries each source in turn and returns the first verified document. A signature
+    /// failure is reported and the next source is tried.
+    pub async fn fetch_verified(&self) -> Result<Verified, FarmError> {
+        let mut last_err = FarmError::DesiredState("no desired-state source configured".into());
+        for s in &self.sources {
+            match s.fetch().await {
+                // A refused or unusable node token is the operator's to fix: reported as
+                // such, not hidden behind another source.
+                Err(e @ FarmError::NodeToken(_)) => {
+                    tracing::error!(source = %s.describe(), error = %e, "desired state pull refused");
+                    return Err(e);
+                }
+                Ok(bytes) => match verify(&bytes, &self.keys, self.max) {
+                    Ok(v) => return Ok(v),
+                    Err(e) => {
+                        tracing::error!(source = %s.describe(), error = %e, "desired state refused");
+                        last_err = e;
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(source = %s.describe(), error = %e, "desired state unavailable");
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// The last good copy, re-verified.
+    pub fn load_last_good(&self) -> Result<Option<Verified>, FarmError> {
+        let Some(path) = &self.last_good else {
+            return Ok(None);
+        };
+        match std::fs::read(path) {
+            Ok(bytes) => verify(&bytes, &self.keys, self.max).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(FarmError::io(path, e)),
+        }
+    }
+
+    /// Fetches and screens a document against the applied generation.
+    pub async fn poll(&self) -> Result<PollOutcome, FarmError> {
+        let v = self.fetch_verified().await?;
+        self.screen(v)
+    }
+
+    /// Refuses rollbacks; reports an unchanged generation.
+    pub fn screen(&self, v: Verified) -> Result<PollOutcome, FarmError> {
+        let applied = *self.applied_generation.lock();
+        match applied {
+            Some(g) if v.state.generation < g => Err(FarmError::DesiredState(format!(
+                "generation {} is older than the applied generation {g}: refused",
+                v.state.generation
+            ))),
+            Some(g) if v.state.generation == g => Ok(PollOutcome::Unchanged),
+            _ => Ok(PollOutcome::New(Box::new(v))),
+        }
+    }
+
+    /// Records `v` as applied and stores it as the last good copy.
+    pub fn mark_applied(&self, v: &Verified) {
+        *self.applied_generation.lock() = Some(v.state.generation);
+        if let Some(path) = &self.last_good {
+            let tmp = path.with_extension("tmp");
+            let res = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))
+                .and_then(|()| std::fs::write(&tmp, &v.raw))
+                .and_then(|()| std::fs::rename(&tmp, path));
+            if let Err(e) = res {
+                tracing::warn!(error = %e, path = %path.display(), "could not store the last good desired state");
+            }
+        }
+    }
+
+    /// Fleet issues of `state` as of now.
+    pub fn issues(&self, state: &DesiredState) -> Vec<rsh_core::fleet::FleetIssue> {
+        state.validate(Timestamp::now(self.env.as_ref()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsh_base::TestEnv;
+    use rsh_core::fleet::signing::{generate_signing_key, key_id_for};
+
+    fn doc(generation: u64, env: &dyn Env) -> (Vec<u8>, TrustedKeys) {
+        let key = generate_signing_key(env);
+        let vk = key.verifying_key();
+        let id = key_id_for(&vk);
+        let mut keys = TrustedKeys::new();
+        keys.insert_hex(id.clone(), &hex::encode(vk.to_bytes()))
+            .expect("key");
+        let state = DesiredState {
+            generation,
+            issued_at: Timestamp::now(env),
+            decoys: vec![],
+            sensors: vec![],
+            farm_nodes: vec![],
+            twin_pools: vec![],
+        };
+        let signed = state.sign(&key, &id).expect("sign");
+        (serde_json::to_vec(&signed).expect("json"), keys)
+    }
+
+    #[test]
+    fn verifies_and_refuses_tampering_and_unknown_keys() {
+        let env = TestEnv::new(1_772_366_400, 1);
+        let (bytes, keys) = doc(3, &env);
+        let v = verify(&bytes, &keys, 1 << 20).expect("verifies");
+        assert_eq!(v.state.generation, 3);
+        let tampered = String::from_utf8(bytes.clone())
+            .expect("utf8")
+            .replace("\\\"generation\\\":3", "\\\"generation\\\":4");
+        assert!(matches!(
+            verify(tampered.as_bytes(), &keys, 1 << 20),
+            Err(FarmError::Signature(_))
+        ));
+        let (_, other_keys) = doc(3, &TestEnv::new(1_772_366_400, 2));
+        assert!(matches!(
+            verify(&bytes, &other_keys, 1 << 20),
+            Err(FarmError::Signature(_))
+        ));
+        assert!(verify(&bytes, &keys, 10).is_err());
+        assert!(verify(b"{not json", &keys, 1 << 20).is_err());
+    }
+
+    #[test]
+    fn rollback_is_refused_and_same_generation_is_unchanged() {
+        let env = Arc::new(TestEnv::new(1_772_366_400, 1));
+        let (bytes, keys) = doc(5, env.as_ref());
+        let m = DesiredStateManager::with_sources(vec![], keys.clone(), 1 << 20, None, env.clone());
+        let v = verify(&bytes, &keys, 1 << 20).expect("v");
+        m.mark_applied(&v);
+        assert!(matches!(m.screen(v.clone()), Ok(PollOutcome::Unchanged)));
+        let mut older = v.clone();
+        older.state.generation = 4;
+        assert!(m.screen(older).is_err());
+        let mut newer = v;
+        newer.state.generation = 6;
+        assert!(matches!(m.screen(newer), Ok(PollOutcome::New(_))));
+    }
+}

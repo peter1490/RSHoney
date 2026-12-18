@@ -1,0 +1,114 @@
+# UNVERIFIED — not captured from a reference system.
+# HEURISTIC enumeration shapes, written from public descriptions of common directory
+# enumeration tooling. Every shape is marked `heuristic: true`. They are neutral facts for
+# the attribution stage ("the request looked like X"), never verdicts. Review against
+# captured tool traffic in the lab before relying on any of them; tighten or replace freely.
+shapes:
+  - id: root_entry_probe
+    description: Base-scope read of the root entry (directory identification).
+    heuristic: true
+    match_all:
+      - scope: 0
+      - base_is: ""
+    match_any:
+      - present: objectClass
+  - id: user_accounts
+    description: Enumeration of user accounts.
+    heuristic: true
+    match_any:
+      - equality: { attribute: objectClass, values: [user, person, inetOrgPerson, posixAccount] }
+      - equality: { attribute: objectCategory, values: [person, user] }
+      - equality: { attribute: sAMAccountType, values: ["805306368"] }
+  - id: group_enumeration
+    description: Enumeration of groups or group membership.
+    heuristic: true
+    match_any:
+      - equality: { attribute: objectClass, values: [group, groupOfNames, posixGroup] }
+      - equality: { attribute: objectCategory, values: [group] }
+      - requested_attribute: member
+      - requested_attribute: memberOf
+  - id: privileged_groups
+    description: Queries aimed at privileged accounts or groups.
+    heuristic: true
+    match_any:
+      - equality: { attribute: adminCount, values: ["1"] }
+      - substring: adminCount
+      - equality: { attribute: cn, values: [Domain Admins, Enterprise Admins, Administrators, Schema Admins, Account Operators, Backup Operators] }
+      - equality: { attribute: sAMAccountName, values: [Domain Admins, Enterprise Admins, Administrators, krbtgt] }
+      - extensible: { attribute: memberOf }
+  - id: service_principals
+    description: Accounts with service principal names (candidates for ticket requests).
+    heuristic: true
+    match_any:
+      - present: servicePrincipalName
+      - substring: servicePrincipalName
+      - equality: { attribute: servicePrincipalName }
+  - id: no_preauth_accounts
+    description: Accounts that do not require pre-authentication (user-account-control bit).
+    heuristic: true
+    match_any:
+      - extensible: { attribute: userAccountControl, bits: 4194304 }
+  - id: delegation_settings
+    description: Accounts or computers configured for delegation.
+    heuristic: true
+    match_any:
+      - present: msDS-AllowedToDelegateTo
+      - present: msDS-AllowedToActOnBehalfOfOtherIdentity
+      - extensible: { attribute: userAccountControl, bits: 524288 }
+      - extensible: { attribute: userAccountControl, bits: 16777216 }
+      - requested_attribute: msDS-AllowedToDelegateTo
+  - id: password_policy
+    description: Password or lockout policy read.
+    heuristic: true
+    match_any:
+      - requested_attribute: minPwdLength
+      - requested_attribute: lockoutThreshold
+      - requested_attribute: maxPwdAge
+      - requested_attribute: pwdProperties
+      - equality: { attribute: objectClass, values: [msDS-PasswordSettings, pwdPolicy] }
+  - id: trust_objects
+    description: Domain or forest trust enumeration.
+    heuristic: true
+    match_any:
+      - equality: { attribute: objectClass, values: [trustedDomain] }
+      - equality: { attribute: objectCategory, values: [trustedDomain] }
+      - requested_attribute: trustAttributes
+  - id: computer_accounts
+    description: Enumeration of computer accounts.
+    heuristic: true
+    match_any:
+      - equality: { attribute: objectClass, values: [computer] }
+      - equality: { attribute: objectCategory, values: [computer] }
+      - equality: { attribute: sAMAccountType, values: ["805306369"] }
+      - present: operatingSystem
+      - requested_attribute: dNSHostName
+  - id: local_admin_passwords
+    description: Reads of attributes that may hold managed local administrator passwords.
+    heuristic: true
+    match_any:
+      - requested_attribute: ms-Mcs-AdmPwd
+      - requested_attribute: msLAPS-Password
+      - requested_attribute: msLAPS-EncryptedPassword
+      - present: ms-Mcs-AdmPwd
+  - id: group_policy_objects
+    description: Group policy container enumeration.
+    heuristic: true
+    match_any:
+      - equality: { attribute: objectClass, values: [groupPolicyContainer] }
+      - requested_attribute: gPCFileSysPath
+  - id: certificate_services
+    description: Certificate template or enrollment service enumeration.
+    heuristic: true
+    match_any:
+      - equality: { attribute: objectClass, values: [pKICertificateTemplate, pKIEnrollmentService, certificationAuthority] }
+  - id: security_descriptors
+    description: Reads of security descriptors (permission analysis).
+    heuristic: true
+    match_any:
+      - requested_attribute: nTSecurityDescriptor
+  - id: full_dump
+    description: Subtree search returning everything (broad dump).
+    heuristic: true
+    match_all:
+      - scope: 2
+      - present: objectClass

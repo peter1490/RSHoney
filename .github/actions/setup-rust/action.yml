@@ -1,0 +1,35 @@
+name: Set up Rust
+description: >-
+  Install the toolchain pinned in rust-toolchain.toml (with rustfmt and
+  clippy) and restore the cargo cache.
+inputs:
+  cache-key:
+    description: Cache key shared by jobs that build the same thing.
+    required: false
+    default: ""
+  save-cache:
+    description: Whether this job may write the cache ("true"/"false").
+    required: false
+    default: "false"
+  use-cache:
+    description: Restore the cargo cache at all ("false" for release builds).
+    required: false
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: Install pinned toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+        rustup toolchain install "$channel" --profile minimal \
+          --component rustfmt --component clippy --no-self-update
+        rustc --version
+        cargo --version
+    - name: Cargo cache
+      if: inputs.use-cache == 'true'
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ${{ inputs.cache-key }}
+        save-if: ${{ inputs.save-cache }}

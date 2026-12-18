@@ -1,6 +1,6 @@
 [package]
 name = "rsh-novelty"
-description = "RSHoney: rsh-novelty"
+description = "RSHoney: novelty detection — finds requests that look like a new exploit, groups and ranks them for triage"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,21 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rsh-base = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+# Bounded inflate of gzip/deflate request bodies before scanning (pure Rust; MIT OR Zlib OR Apache-2.0).
+miniz_oxide = "0.9.1"
+regex = { workspace = true }
+serde = { workspace = true }
+# Exact float parsing: restored snapshots must rescore bit-for-bit like the original.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
 
 [lints]
 workspace = true

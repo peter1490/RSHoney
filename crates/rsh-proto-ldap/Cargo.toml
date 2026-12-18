@@ -1,6 +1,6 @@
 [package]
 name = "rsh-proto-ldap"
-description = "RSHoney: rsh-proto-ldap"
+description = "RSHoney: persona-driven LDAPv3 server engine for directory-server decoys"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,25 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rsh-base = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+indexmap = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_yaml_ng = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+rcgen = { workspace = true }
+serde_json = { workspace = true }
+# Real LDAP client for interoperability tests (pure Rust, rustls with the ring provider).
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [lints]
 workspace = true

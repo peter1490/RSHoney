@@ -1,0 +1,30 @@
+# UNVERIFIED — not captured from a reference system.
+#
+# Illustrative corporate directory snapshot for the local demo (names only, no secret). The
+# organisation and every account are fictional. The workers' credentials stage classifies each
+# attempted user name against it (directory matches); nothing here is a real person.
+version: 1
+taken_at: "2026-12-01T00:00:00Z"
+source: illustrative demo directory
+organisation:
+  netbios_domains: [EXAMPLECORP]
+  upn_suffixes: [examplecorp.example.test]
+  email_domains: [examplecorp.example.test]
+  naming_patterns: ['^[a-z]+\.[a-z]+$']
+accounts:
+  - id: acct-0001
+    sam_account_name: alice
+    user_principal_name: alice@examplecorp.example.test
+    email: alice@examplecorp.example.test
+  - id: acct-0002
+    sam_account_name: admin
+    user_principal_name: admin@examplecorp.example.test
+    flags: { privileged: true }
+  - id: acct-0003
+    sam_account_name: operator
+    user_principal_name: operator@examplecorp.example.test
+    flags: { service: true }
+  - id: acct-0004
+    sam_account_name: legacy
+    user_principal_name: legacy@examplecorp.example.test
+    flags: { disabled: true }

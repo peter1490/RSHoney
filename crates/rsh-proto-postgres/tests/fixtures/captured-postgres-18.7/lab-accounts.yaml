@@ -1,0 +1,6 @@
+# Login roles of the lab reference postgres-18.7 (lab/refs/postgres-18.7: POSTGRES_PASSWORD and
+# initdb/10-northwind.sql). Fictional lab credentials (Northwind Trading); the regression test
+# and examples/lab_candidate.rs accept exactly these, as the reference does.
+accounts:
+  - { user: postgres, password: LabPg-2026 }
+  - { user: reporting, password: reporting-2026 }

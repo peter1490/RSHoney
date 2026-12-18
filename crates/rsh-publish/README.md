@@ -1,0 +1,271 @@
+# rsh-publish
+
+This crate turns what the decoys learn into things other security tools consume, and delivers
+them reliably:
+
+- blocking feeds for firewalls and proxies;
+- indicator sets for EDR and threat-intelligence platforms (plain lists, CSV, JSON lines, STIX
+  2.1, MISP, TAXII 2.1);
+- alerts for SIEM, syslog, chat, paging, webhooks and files.
+
+It is a standalone library. It depends only on `rsh-base` and external crates, never binds a
+socket, and takes its time and randomness from `rsh_base::Env`. Plan references: docs/05 §2.13,
+§2.14, §5 (Integrations) and §6; docs/06 §2, §4.4 and §9; docs/07 (opsec).
+
+Two rules drive the design:
+
+- **A wrong blocking entry can cut off a partner or the company's own egress.** The guard rails
+  are the core of the crate and are tested as a matrix.
+- **Every string is attacker-originated** and will be rendered inside SOC tooling. Each output
+  format has its own escaping, and that escaping is tested.
+
+## Modules
+
+| Module | Role |
+|---|---|
+| `indicator`, `net`, `timestamp` | Typed indicators (address, network, URL, domain, file hash, client fingerprint), canonicalisation, protected ranges, millisecond timestamps |
+| `policy`, `compiler`, `diff` | `FeedPolicy` (serde), `FeedCompiler` (guard rails, merge, aggregation, caps), deterministic `CompiledFeed`, `diff` |
+| `format::{plain, csv, jsonl, stix, misp}` | Pure renderers driven by descriptors |
+| `taxii` | TAXII 2.1 server as pure functions: read-only `handle(cfg, store, request)`, and `handle_request(cfg, write_cfg, store, auth, request, now)` with POST of objects, status resources and a `TaxiiAuth` hook (`TokenAuth`: Bearer or Basic, SHA-256 token digests, per-collection grants); in-memory store |
+| `psl` | Public-suffix list read from an operator-supplied file (`FeedPolicy::public_suffix`); no list is embedded |
+| `escape`, `template` | Per-format escapers; a small safe template language (`{{ path \| filter }}`) |
+| `sink::{webhook, intake, syslog, chat, paging, file}` | One `Sink` trait. HTTP goes through reqwest with rustls only; syslog uses RFC 5424 with octet counting over TCP or TLS, and optional CEF |
+| `delivery` | Sans-IO `Lane` per destination (bounded queue, batching, backoff with jitter, `Retry-After`, circuit breaker, token bucket) plus the `DeliveryEngine` tokio driver: dead letters, audit log, drain. `delivery::durable`: file-backed `FileDeadLetters` (journal, replay, compaction) and `FileDeliveryLog` (rotated JSON lines) |
+| `destination`, `secret`, `opsec` | URL validation and redirect policy; secrets through `SecretResolver`, redacted everywhere; opsec filter and per-destination field allow-list |
+| `package` | Evidence and disclosure packages: deterministic ustar archive, SHA-256 manifest, custody record, optional Ed25519 signature (`manifest.sig`), verifiers |
+
+## Public API sketch
+
+```rust
+// Feeds
+let compiler = FeedCompiler::new(policy)?;                    // FeedPolicy::validate() first
+let report: CompileReport = compiler.compile(&candidates, &*env); // or compile_at(&c, now)
+report.feed.to_json();                                        // byte-identical for identical input
+report.rejected;                                              // Vec<Rejection{index, key, reason}>
+report.rejection_counts();                                    // BTreeMap<code, n>
+rsh_publish::diff(&previous_feed, &report.feed).to_text();    // "+ key", "- key", "~ key fields"
+
+// Formats (pure)
+format::plain::render(&feed, &PlainListDescriptor::generic(PlainListKind::Addresses))?;
+format::csv::render(&feed, &CsvDescriptor::default())?;
+format::jsonl::render(&feed);
+format::stix::render(&feed, &StixDescriptor::new(namespace, "producer", created))?;
+format::stix::validate_bundle(&bytes);                        // Vec<StixViolation>
+format::misp::render(&feed, &MispDescriptor::new(namespace, "org", org_uuid))?;
+taxii::handle(&taxii_cfg, &store, &TaxiiRequest { method, path, query, accept });
+let auth = TokenAuth::new(&TokenAuthConfig { realm, principals })?;  // or impl TaxiiAuth
+taxii::handle_request(&taxii_cfg, &TaxiiWriteConfig::default(), &mut store, &auth,
+    &TaxiiHttpRequest { method, path, query, accept, content_type, authorization, body }, now);
+// Public suffixes: FeedPolicy { public_suffix: Some(PublicSuffixPolicy { file, sha256, .. }), .. }
+FeedCompiler::new(policy)?.with_public_suffix_list(Arc::new(PublicSuffixList::load(&p)?));
+
+// Delivery
+let engine = DeliveryEngine::start(vec![DestinationSpec { sink, opsec, policy, min_severity, kinds }],
+                                   env, delivery_log, dead_letters);
+let dead = Arc::new(FileDeadLetters::open(FileDeadLetterConfig::new("/var/lib/rsh/dead"))?);
+let log = Arc::new(FileDeliveryLog::open(FileLogConfig::new("/var/lib/rsh/delivery"))?);
+engine.submit(&alert_envelope.to_item());                     // routing + opsec, then queue
+engine.requeue_dead_letters(Some("siem"));
+engine.shutdown(Duration::from_secs(30)).await;               // DrainReport
+
+// Sinks (all `impl Sink`)
+WebhookSink::new(WebhookConfig, resolver, env)?;  IntakeSink::new(..)?;  ChatSink::new(..)?;
+PagingSink::new(..)?;  SyslogSink::new(SyslogConfig, env)?;  FileSink::new(FileConfig)?;
+sink::webhook::verify_signature(secret, ts, body, header, now_secs, tolerance_secs);
+
+// Packages
+EvidencePackageBuilder::new(case, actor, now).add_file(..)?.add_json(..)?.custody(..).write_to(w)?;
+package::build_disclosure(&input, &opts, actor, now, w)?;  package::verify_package(&bytes)?;
+let signer = PackageSigner::from_secret(&resolved_seed, "evidence-2026")?;
+builder.sign_with(signer.clone());  package::build_disclosure_signed(&input, &opts, actor, now, &signer, w)?;
+let trusted = PackageVerifier::from_keys(&[TrustedKey { key_id, public_key }])?;
+let (manifest, signature) = package::verify_signed_package(&bytes, &trusted)?;
+```
+
+Every configuration type is `serde`-deserialisable with `deny_unknown_fields`. Enums are
+internally tagged, as in `{"type": "tls", ...}`.
+
+## Guard rails (`FeedCompiler`)
+
+Checks run in this order. The first one that fails is the rejection reason, with a stable
+`code()`.
+
+1. **`input_limit`**: more than `limits.max_candidates` candidates.
+2. **`invalid_value`**: the value fails canonicalisation:
+   - IPv4-mapped addresses become IPv4;
+   - URLs: WHATWG form, scheme allow-list, rejected when they carry credentials, length limit;
+   - domains: IDNA, label rules, `min_domain_labels`;
+   - hashes: length and hex;
+   - fingerprints: printable ASCII;
+   - confidence above 100.
+3. **`protected`**: the value is in or overlaps a protected range. Protection always wins, over
+   any evidence and over the allow-list. Protected:
+   - 24 built-in ranges:
+     - IPv4: 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24,
+       192.168/16, 198.51.100/24, 203.0.113/24, 224/4, 240/4;
+     - IPv6: ::, ::1, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, 2001:db8::/32, 3fff::/20,
+       fc00::/7, fe80::/10, fec0::/10, ff00::/8;
+   - operator `own_ranges` and `own_domains`;
+   - special-use names (`localhost`, `local`, `internal`, `corp`, `home`, `lan`, `arpa`, `test`,
+     `example`, `invalid`, `example.com/net/org`…), including **parents** of a protected name;
+   - URL hosts are checked the same way, after normalisation (case, trailing dot);
+   - digests of empty input.
+4. **`allow_listed`**: research scanners, CDNs, shared egress, operator. Matchers:
+   - network (by overlap);
+   - domain (the name, its subdomains and its parents);
+   - hash;
+   - fingerprint.
+5. **`public_suffix`**: with `public_suffix` configured, a domain that is itself a public
+   suffix in the operator's list (a registry-level name such as a country second level or a
+   shared hosting suffix). The list's digest is folded into `policy_sha256`.
+6. **`kind_not_accepted`**.
+7. **`no_justification`**: no session reference.
+8. **`invalid_evidence`**: malformed session id, or an observation further in the future than
+   the clock skew allows.
+9. **`source_class_excluded`**: own tooling is always excluded; research scanners are excluded
+   from blocking feeds; plus operator exclusions.
+10. **`below_confidence`**.
+11. **`invalid_times`**: first sighting after the last, last sighting in the future, or expiry
+    not after the first sighting.
+12. **`missing_expiry`**: expiry is mandatory.
+13. **`expired`**: `expires <= now`, with `now` from `Env`. Exactly-now is expired; now + 1 ms is
+    accepted.
+14. **`network_too_broad`**: shorter than `min_prefix_v4` / `min_prefix_v6`.
+15. **`insufficient_evidence`**, blocking feeds only. The candidate needs `min_blocking_stage`
+    (at least `trigger`, enforced by `validate`) or, when `honey_credential_qualifies`, a
+    honey-credential use. Probes never qualify, however many there are.
+16. **`cap_exceeded`**: per-kind caps, then the feed cap. Priority order:
+    1. higher confidence;
+    2. further exploit stage;
+    3. honey-credential use;
+    4. more sessions;
+    5. more recent last sighting;
+    6. canonical value.
+
+After the checks:
+
+- **Merging.** Duplicates merge by canonical key.
+- **Aggregation into networks** happens only when `aggregation` is set and enough members fall
+  in one prefix. It never happens across a protected or allow-listed range. An aggregate takes
+  its weakest member's confidence.
+- **Expiry clamp.** Expiries are clamped to `now + max_ttl_secs`, with a warning.
+- **Ordering.** Entries are sorted canonically, so output is the same whatever the input order.
+- **Audit.** `policy_sha256` records which policy produced the feed.
+
+## Escaping by format
+
+| Format | Rule |
+|---|---|
+| CSV | Every text cell is quoted, quotes doubled. A leading `'` guards `= + - @ TAB CR` and their full-width forms. Dangerous characters are made visible. Explicit `…[truncated]`, with the guard counted in the limit |
+| Plain lists | Canonical, printable-ASCII values only. Lines that would start with the comment prefix are skipped. Entries are never cut, only skipped, and reported in `Rendered::skipped` |
+| JSON / JSON lines | Always through serde, then `json_line_safe` escapes U+2028/2029, bidi controls and BOM as `\uXXXX` |
+| STIX patterns | `'` and `\` escaped in string literals; `pattern_well_formed` checks the result |
+| Syslog | Header fields are printable ASCII or `-`. SD-PARAM values escape `\ " ]`. The message has no raw controls. Octet counting means one frame per item whatever the content. SD values are capped so the whole message fits `max_message_bytes` |
+| CEF | Header escapes `\ |`; extension values escape `\ =` and write CR/LF as `\r`/`\n` |
+| Chat | Markdown escapes metacharacters. Slack-style escapes `& < >`. HTML escapes `& < > " '`. All three break `@mentions` with U+200B. Messages are truncated explicitly |
+| Defanging | `hxxp`, `[.]`, `[:]` in CSV when `defang` is set, and in the `defang` template filter |
+
+Templates read data paths and `secret.<name>`. Secrets come from the render context's secret
+map only, never from the document. Filters: `default`, `truncate`, `upper`, `lower`, `defang`,
+`json`, `join`, `first`, `len`. Source, placeholder, value and output sizes are limited.
+
+## Destination safety
+
+- **Destinations come from configuration only.**
+  - URL checks: scheme allow-list (`https` by default), no credentials in the URL, no fragment,
+    optional pinned hosts (`*.suffix` allowed).
+  - `no_proxy` is set.
+  - Redirects are refused by default. Same-host redirects (same scheme, host and port, at most
+    3) can be enabled per destination. Cross-host redirects are always refused.
+- **Secret URLs.** Webhook, intake, chat and paging configurations accept `url_secret`: the
+  secret's value replaces `{secret}` in `url` (the placeholder must come after the host), or,
+  when `url` has no placeholder, is the whole URL, which must keep `url`'s scheme, host and
+  port. The host stays in reviewable configuration and is validated and pinned when the sink
+  is built; the resolved URL is validated again at each delivery and redacted from errors.
+- **Secrets** come through `SecretResolver`.
+  - `SecretString` is zeroized on drop and prints `<redacted>`.
+  - Secret header values are marked sensitive.
+  - Error details are passed through a `Redactor`.
+  - `ConfigUrl` and `DestinationUrl` print only `scheme://host:port/[redacted]`.
+- **Opsec filter** (`OpsecPolicy`). It runs in `DeliveryEngine::submit` before anything is
+  queued. It removes or replaces decoy internals (`strict_default`: `rshoney.decoy/response/
+  capture/sensor`, `destination.*`, `observer`, `host`, `agent`), scrubs sensor addresses and
+  operator-declared sensitive strings anywhere (values and keys), applies an optional
+  per-destination field allow-list, and limits depth.
+
+## Delivery semantics
+
+- **Delivery guarantee.**
+  - At least once: a batch keeps its id across retries, and the id is the idempotency key.
+  - Intake, chat, paging and syslog skip requests an earlier attempt already got through.
+  - The file sink treats an existing file for the batch as delivered.
+- **Retry.**
+  - Exponential backoff with jitter drawn from `Env`.
+  - Never earlier than `Retry-After` (seconds or HTTP-date), capped by `max_retry_after_ms`.
+  - Permanent errors (4xx except 408/425/429, refused redirects, local errors) and exhausted
+    retries go to the `DeadLetterStore`.
+- **Circuit breaker.** Opens after N consecutive transient failures, goes half-open after
+  `open_for_ms` (one probe), and closes on success.
+- **Rate limit and queue.** A token bucket per destination, and a bounded queue: a full queue
+  dead-letters with `QueueFull`.
+- **Audit.** Every attempt becomes a `DeliveryRecord` in the `DeliveryLog`.
+- **Shutdown.** `shutdown(grace)` flushes without lingering and dead-letters what remains at
+  the deadline.
+- **Determinism.** Lane timelines are deterministic under `TestEnv` (tested).
+
+## Verified against a real system, and not
+
+Verified against a local mock only:
+
+- HTTP: axum on port 0;
+- syslog: a TCP listener, and a TLS listener with an rcgen certificate;
+- file sink: a temporary directory.
+
+Nothing has been checked against a real product. In particular, these are **assumptions**:
+
+- **MISP.** The default attribute map (address/network → `ip-src`, fingerprint → `text` with
+  `to_ids=false`, hashes → `Payload delivery`) and the event layout are written from general
+  knowledge.
+- **Paging.** `PagingConfig::generic_body()` is a neutral example, not any vendor's schema.
+- **Webhook signing.** `X-RSH-*` headers, HMAC-SHA256 over `"{timestamp}.{body}"`. This is
+  RSHoney's own convention.
+- **Package signatures.** `manifest.sig` (Ed25519 over a domain-separated manifest) is
+  RSHoney's own convention, not a standard signature container.
+- **TAXII writes.** The POST envelope, the `202` status resource and the status endpoint
+  follow the TAXII 2.1 specification as read, not a capture from a TAXII client or server.
+- **Public-suffix matching** follows the publisher's documented algorithm (exceptions,
+  wildcards, implicit `*`); it has not been run against the published list.
+- **STIX.**
+  - Client fingerprints use the custom `x-rshoney-client-fingerprint` object path in patterns
+    (no standard SCO exists).
+  - Networks use `ISSUBSET` on `ipv4-addr` / `ipv6-addr`.
+  - `validate_bundle` is a structural check, not the OASIS validator.
+- **Plain lists.** `PlainListDescriptor::generic()` is not any firewall's documented format. No
+  vendor limits are hard-coded: put them in descriptors captured from the product.
+- **Syslog.** No UTF-8 BOM before the message (RFC 5424 says SHOULD; many collectors mishandle
+  it). Facility 16 (local0) is the default.
+- **Golden files.** The files in `tests/fixtures/illustrative-*` start with
+  `UNVERIFIED — not captured from a reference system`. Regenerate them with
+  `RSH_PUBLISH_BLESS=1 cargo test --test formats`.
+
+## Known gaps
+
+- **Syslog over TCP/TLS has no application acknowledgement.** Bytes accepted by the kernel just
+  before the peer drops the connection can be lost, so syslog is not strictly at-least-once.
+- **TLS provider.** rustls uses the `ring` provider, which has no post-quantum key exchange
+  (its constructor is deprecated in rustls 0.23.48; used with `#[allow(deprecated)]`, as in
+  sibling crates). Switching to `aws-lc-rs` would bring hybrid key exchange.
+- **Domain policy.** No public-suffix list is embedded: without an operator file
+  (`public_suffix`), `min_domain_labels` (default 2) is the only guard against publishing a
+  registry-level domain. The list is read when the compiler is built, not watched.
+- **TAXII.** Writes are processed synchronously (statuses are always `complete`); no object
+  deletion, no versions other than STIX 2.1. `TokenAuth` covers Bearer and Basic only; rate
+  limiting of writers belongs to the HTTP layer. Pagination uses an opaque keyset cursor
+  (`next`).
+- **Packages.** Signing key management (rotation, revocation, distribution of trusted public
+  keys) is the caller's; there is no trusted timestamp on signatures.
+- **Persistence.** `FileDeadLetters` and `FileDeliveryLog` write synchronously on the delivery
+  path (small appends, optional sync per record); they are not crash-tested, and a
+  database-backed store for many nodes belongs to the integration crate.
+- **Engine time.** The engine waits on tokio time while lanes read `Env::monotonic`, because
+  `rsh_base::Env` has no async sleep. Under a manual `TestEnv` clock, drive `Lane` directly.

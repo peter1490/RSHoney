@@ -1,0 +1,49 @@
+# Site configuration for both instances of this reference. Rendered by the
+# official image's 20-envsubst-on-templates.sh into /etc/nginx/conf.d/default.conf;
+# only ${NGINX_SERVER_NAME} differs between variants. Modelled on the image's
+# stock default.conf (same root/index/error_page layout) plus TLS on 443 with
+# HTTP/2, and an autoindex directory. /etc/nginx/nginx.conf is the image default.
+
+server {
+    listen       80 default_server;
+    server_name  ${NGINX_SERVER_NAME};
+
+    location / {
+        root   /srv/www;
+        index  index.html index.htm;
+    }
+
+    location /downloads/ {
+        root   /srv/www;
+        autoindex on;
+    }
+
+    error_page   500 502 503 504  /50x.html;
+    location = /50x.html {
+        root   /usr/share/nginx/html;
+    }
+}
+
+server {
+    listen       443 ssl default_server;
+    http2        on;
+    server_name  ${NGINX_SERVER_NAME};
+
+    ssl_certificate      /etc/nginx/tls/cert.pem;
+    ssl_certificate_key  /etc/nginx/tls/key.pem;
+
+    location / {
+        root   /srv/www;
+        index  index.html index.htm;
+    }
+
+    location /downloads/ {
+        root   /srv/www;
+        autoindex on;
+    }
+
+    error_page   500 502 503 504  /50x.html;
+    location = /50x.html {
+        root   /usr/share/nginx/html;
+    }
+}

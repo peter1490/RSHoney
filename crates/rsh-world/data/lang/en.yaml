@@ -1,0 +1,405 @@
+# Language pack: English. Original template text written for this crate (see data/NOTICE.md).
+# Syntax: {slot} is replaced, [a|b] picks one alternative, \{ \} \[ \] \| are literal.
+language: en
+months: [January, February, March, April, May, June, July, August, September, October, November, December]
+weekdays: [Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday]
+mail:
+  greetings: ["Hi {to.given},", "Hello {to.given},", "{to.given},", "Dear {to.given},", "Morning {to.given},"]
+  closings: ["Thanks,", "Many thanks,", "Best regards,", "Kind regards,", "Cheers,", "Best,"]
+  signature: "{from.display_name}\n{from.title} – {from.department}\n{org.name} – {site.city}\nExt. {from.phone}"
+  reply_prefix: "RE: "
+  custom_folders: [Projects, Suppliers, Team, Reports, Admin, "To file"]
+  threads:
+    - id: budget-review
+      topics: [finance, budget, management]
+      subject: "[Budget|Forecast] review – {quarter} {year}"
+      body: "Please find attached the [draft|latest version of the] {quarter} figures for {from.department}. [Could you check the lines for {site.city} before Thursday?|Let me know if anything looks off before I send it to the steering committee.]"
+      replies:
+        - "Thanks, I'll go through it [this afternoon|tomorrow morning]."
+        - "Two lines look high to me: travel and subcontracting. [Can we discuss on Monday?|I've added comments in the file.]"
+        - "Agreed, I've updated the forecast. [Final version to follow.|Sending it on to management now.]"
+      attachment: { name: "Budget {quarter} {year} v{n}", ext: xlsx }
+    - id: invoice-query
+      topics: [finance, procurement, suppliers]
+      external: true
+      subject: "Invoice [query|discrepancy] – {partner.name}"
+      body: "We have received invoice {count} from {partner.name}, but the quantities do not match purchase order {count}. [Could you send us a corrected invoice?|Could you confirm which delivery it refers to?]"
+      replies:
+        - "Thank you for flagging this. We are checking with our warehouse and will come back to you [today|by the end of the week]."
+        - "A credit note has been issued for the difference. [Apologies for the inconvenience.|The corrected invoice is attached.]"
+    - id: shortlist
+      topics: [hr, recruitment]
+      subject: "Candidate shortlist – {from.department}"
+      body: "[Here is|Attached is] the shortlist for the open position in {site.city}. [Three|Four] candidates stand out; could you let me know your availability for interviews in {month}?"
+      replies:
+        - "Thanks. I can do Tuesday or Wednesday afternoon."
+        - "I've booked the meeting room for Wednesday at 2pm. [Invitations to follow.|I'll send the calendar invites.]"
+      attachment: { name: "Shortlist {month} {year}", ext: pdf }
+    - id: onboarding
+      topics: [hr, it]
+      subject: "New starter on {month} {day} – {from.department}"
+      body: "We have a new colleague joining {from.department} in {site.city}. Could you prepare a laptop, an account and access to the team share [before their first day|by the Friday before]?"
+      replies:
+        - "Noted. The account will be ready the day before; the laptop can be collected from the service desk."
+        - "Perfect, thank you."
+    - id: maintenance
+      topics: [it, infrastructure]
+      about_host: true
+      subject: "Planned maintenance on {host.name} – [this weekend|Saturday night]"
+      body: "We will install the latest updates on {host.name} ({host.role}) [on Saturday night|this weekend]. [The service will be unavailable for about an hour.|Expect a short interruption during the reboot.]"
+      replies:
+        - "Thanks for the heads-up. [Nothing planned on our side.|Please avoid Sunday morning, we have a batch running.]"
+        - "Maintenance completed, {host.name} is back online."
+    - id: disk-space
+      topics: [it, infrastructure]
+      about_host: true
+      subject: "Disk space [alert|warning] on {host.name}"
+      body: "The data volume on {host.name} is at {percent}% again. [Can we archive the old exports?|I suggest we extend the volume next week.]"
+      replies:
+        - "I've moved the {year} archives to the backup share, we're back below 80%."
+        - "Let's add it to the next change review."
+    - id: contract-renewal
+      topics: [legal, contracts, procurement]
+      external: true
+      subject: "Renewal of the {partner.name} contract"
+      body: "Our agreement with {partner.name} expires at the end of {month}. [Could you send us your updated terms?|We would like to review the service levels before renewing.]"
+      replies:
+        - "Please find our proposal attached. We remain available for a call next week."
+        - "Thank you, our legal team will review it and revert by the end of the month."
+      attachment: { name: "Contract {partner.short} {year}", ext: pdf }
+    - id: campaign
+      topics: [marketing]
+      subject: "{project} campaign – assets for review"
+      body: "The [first drafts|final layouts] for the {project} campaign are ready. [Feedback by Friday would be great.|Can you validate the visuals before we send them to print?]"
+      replies:
+        - "Looks good overall. The second slide needs a stronger headline."
+        - "Updated version attached, with your comments."
+      attachment: { name: "{project} campaign v{n}", ext: pptx }
+    - id: customer-visit
+      topics: [sales, customers]
+      subject: "Customer visit in {site.city}"
+      body: "I am meeting [our main account|a new prospect] in {site.city} next {weekday}. [Do you have the latest figures for them?|Could you join me?]"
+      replies:
+        - "Sure, I'll send you the summary tomorrow."
+        - "Happy to join. Shall we meet at the office first?"
+    - id: weekly-report
+      topics: [operations, logistics, production, quality]
+      subject: "Weekly {from.department} report – week {week}"
+      body: "Please find attached this week's report. [Volumes are in line with the plan.|We were slightly behind on Wednesday because of a supplier delay.]"
+      replies:
+        - "Thanks. Any news on the delayed delivery?"
+        - "Delivered this morning, we should catch up by Friday."
+      attachment: { name: "Weekly report W{week} {year}", ext: xlsx }
+    - id: kickoff
+      topics: []
+      subject: "Project {project} – kick-off"
+      body: "We are starting the {project} project next month. [I'd like to set up a kick-off meeting with your team.|Could you nominate someone from {to.department}?]"
+      replies:
+        - "Count us in. [Thursday morning works for us.|I'll attend myself.]"
+        - "Agenda attached. See you on Thursday."
+    - id: team-lunch
+      topics: []
+      subject: "Team lunch [on Friday|next week]?"
+      body: "[Shall we|Would you like to] have lunch together [on Friday|next week] to celebrate the end of the quarter?"
+      replies:
+        - "Good idea, I'm in."
+        - "Friday works for me."
+    - id: leave
+      topics: []
+      subject: "Holiday dates – {month}"
+      body: "I'm planning to take [a week|a few days] off in {month}. [Is that OK for the team?|Let me know if it clashes with anything.]"
+      replies:
+        - "Fine by me, enjoy!"
+        - "OK, please put it in the shared calendar."
+    - id: quote-request
+      topics: [procurement, suppliers]
+      external: true
+      canary: true
+      subject: "Request for quotation – {project}"
+      body: "As discussed, could you send us a quotation for the {project} project, with delivery to our {site.city} site? [We need it by the end of the month.|Please include your lead times.]"
+      replies:
+        - "Thank you for your request. Our quotation will follow within the week."
+    - id: quality-incident
+      topics: [quality, production]
+      subject: "Quality incident – batch {count}"
+      body: "Batch {count} was blocked at final inspection: [dimensional deviation|surface defect] on several parts. [Can you check the settings on line 2?|Root-cause analysis meeting tomorrow at 9.]"
+      replies:
+        - "Line 2 recalibrated this morning, first parts are within tolerance."
+        - "Thanks. Let's keep the batch on hold until the report is signed off."
+    - id: compliance-review
+      topics: [compliance, risk, legal]
+      subject: "[Annual|Quarterly] compliance review – {year}"
+      body: "The {year} review starts next month. Could you update your procedures and send them to me by the end of {month}?"
+      replies:
+        - "Will do. Most of ours were updated in the spring."
+    - id: office-move
+      topics: []
+      subject: "Office move in {site.city}"
+      body: "The {from.department} team moves to the second floor [next week|at the end of the month]. Please pack your desks by Thursday evening."
+      replies:
+        - "Thanks for organising. Will the meeting rooms move too?"
+documents:
+  common_folders: [Procedures, Templates, Archive, Meetings]
+  topics:
+    finance:
+      folders: ["Accounts/{year}", "Accounts/{prev_year}", "Treasury", "Audit {prev_year}"]
+      files:
+        - { name: "Trial balance {month} {year}", ext: xlsx }
+        - { name: "Cash forecast {year}", ext: xlsx }
+        - { name: "Audit findings {prev_year}", ext: pdf }
+        - { name: "Expense policy", ext: docx }
+    budget:
+      folders: ["Budget {year}", "Budget {next_year}"]
+      files:
+        - { name: "Budget {year} v{n}", ext: xlsx }
+        - { name: "Budget {next_year} draft", ext: xlsx }
+        - { name: "Budget presentation {quarter}", ext: pptx }
+    hr:
+      folders: ["Staff", "Training/{year}", "Policies"]
+      files:
+        - { name: "Training plan {year}", ext: xlsx }
+        - { name: "Employee handbook", ext: pdf }
+        - { name: "Leave tracker {year}", ext: xlsx }
+        - { name: "Annual reviews {prev_year}", ext: docx }
+    recruitment:
+      folders: ["Recruitment/{year}", "Recruitment/Job descriptions"]
+      files:
+        - { name: "Job description {dept}", ext: docx }
+        - { name: "Interview grid", ext: docx }
+        - { name: "Candidates {month} {year}", ext: xlsx }
+    it:
+      folders: ["Documentation", "Network", "Licences", "Projects/{project}"]
+      files:
+        - { name: "Network diagram {site.city}", ext: vsdx }
+        - { name: "Licence inventory {year}", ext: xlsx }
+        - { name: "Backup procedure", ext: docx }
+        - { name: "Server inventory", ext: xlsx }
+    infrastructure:
+      folders: ["Infrastructure/Servers", "Infrastructure/Changes {year}"]
+      files:
+        - { name: "Change log {year}", ext: xlsx }
+        - { name: "Patching schedule {year}", ext: xlsx }
+        - { name: "Firewall rules review {prev_year}", ext: xlsx }
+    legal:
+      folders: ["Legal/Corporate", "Legal/Disputes"]
+      files:
+        - { name: "Board minutes {month} {year}", ext: pdf }
+        - { name: "Power of attorney {year}", ext: pdf }
+        - { name: "GDPR register", ext: xlsx }
+    contracts:
+      folders: ["Contracts/Active", "Contracts/Expired"]
+      files:
+        - { name: "Contract {partner.short} {year}", ext: pdf }
+        - { name: "Framework agreement {partner.short}", ext: docx }
+        - { name: "Contract register", ext: xlsx }
+    marketing:
+      folders: ["Campaigns/{year}", "Brand", "Photos"]
+      files:
+        - { name: "{project} campaign brief", ext: docx }
+        - { name: "Brand guidelines", ext: pdf }
+        - { name: "Media plan {year}", ext: xlsx }
+        - { name: "Event {site.city} {month}", ext: jpg }
+    sales:
+      folders: ["Customers", "Offers/{year}", "Reporting"]
+      files:
+        - { name: "Sales pipeline {quarter} {year}", ext: xlsx }
+        - { name: "Offer {partner.short} {year}", ext: docx }
+        - { name: "Price list {year}", ext: pdf }
+    customers:
+      folders: ["Customers/Key accounts", "Customers/Surveys"]
+      files:
+        - { name: "Customer survey {prev_year}", ext: pdf }
+        - { name: "Key accounts {year}", ext: xlsx }
+    procurement:
+      folders: ["Purchasing/{year}", "Tenders"]
+      files:
+        - { name: "Purchase orders {month} {year}", ext: xlsx }
+        - { name: "Tender {project}", ext: docx }
+        - { name: "Supplier scoring {year}", ext: xlsx }
+    suppliers:
+      folders: ["Suppliers/{partner.short}", "Suppliers/Evaluations"]
+      files:
+        - { name: "Supplier list", ext: xlsx }
+        - { name: "Quotation {partner.short} {project}", ext: pdf }
+    operations:
+      folders: ["Operations/Reports {year}", "Operations/Procedures"]
+      files:
+        - { name: "Weekly report W{week} {year}", ext: xlsx }
+        - { name: "Operating procedure {site.city}", ext: docx }
+        - { name: "Incident log {year}", ext: xlsx }
+    logistics:
+      folders: ["Logistics/Transport", "Logistics/Stock {year}"]
+      files:
+        - { name: "Stock count {month} {year}", ext: xlsx }
+        - { name: "Carrier rates {year}", ext: xlsx }
+        - { name: "Delivery schedule {site.city}", ext: pdf }
+    production:
+      folders: ["Production/Planning", "Production/Maintenance"]
+      files:
+        - { name: "Production plan W{week}", ext: xlsx }
+        - { name: "Maintenance log line {n}", ext: xlsx }
+        - { name: "Work instruction {n}", ext: pdf }
+    quality:
+      folders: ["Quality/Audits", "Quality/Non-conformities {year}"]
+      files:
+        - { name: "Non-conformity report {count}", ext: docx }
+        - { name: "Audit plan {year}", ext: xlsx }
+        - { name: "Control plan", ext: pdf }
+    management:
+      folders: ["Management/Committees", "Management/Strategy"]
+      files:
+        - { name: "Executive committee {month} {year}", ext: pptx }
+        - { name: "Strategic plan {year}-{next_year}", ext: pdf }
+    projects:
+      folders: ["Projects/{project}", "Projects/{project}/Deliverables"]
+      files:
+        - { name: "{project} project charter", ext: docx }
+        - { name: "{project} planning", ext: xlsx }
+        - { name: "{project} steering committee {month}", ext: pptx }
+    risk:
+      folders: ["Risk/Reports", "Risk/Models"]
+      files:
+        - { name: "Risk dashboard {quarter} {year}", ext: xlsx }
+        - { name: "Risk map {year}", ext: pdf }
+    compliance:
+      folders: ["Compliance/Controls {year}", "Compliance/Regulatory"]
+      files:
+        - { name: "Control testing {quarter} {year}", ext: xlsx }
+        - { name: "Compliance report {prev_year}", ext: pdf }
+  home_folders: [Documents, Desktop, Downloads, Pictures]
+  home_files:
+    - { name: "Notes {month}", ext: txt }
+    - { name: "Expense report {month} {year}", ext: xlsx }
+    - { name: "Presentation {project}", ext: pptx }
+    - { name: "Scan {count}", ext: pdf }
+    - { name: "Photo {count}", ext: jpg }
+  notes:
+    - id: runbook
+      place: it_share
+      target_role: database
+      name: "Runbook {target.hostname}.txt"
+      text: "{target.fqdn} ({target.ip})\nDatabase service account: {account}\nPassword: {token.password}\nBackups run nightly; restore procedure in the wiki.\n"
+    - id: deploy-config
+      place: it_share
+      target_role: app_server
+      name: "deploy.ini"
+      text: "[api]\nendpoint = https://{target.fqdn}/api\nuser = {account}\nkey = {token.api_key}\n"
+    - id: admin-notes
+      place: home_admin
+      target_role: vpn_gateway
+      name: "notes.txt"
+      text: "VPN gateway {target.fqdn}\nlocal account for contractors: {account} / {token.password}\nask {person.display_name} before changing it\n"
+    - id: links
+      place: home
+      name: "Links.txt"
+      text: "Intranet: https://www.{domain.public}/\nExpenses: {token.url}\n"
+cms:
+  taglines: ["[Quality and service|Your partner] since {founded}", "{org.short}, closer to you", "Working together since {founded}"]
+  categories: [News, Company, Careers, Events, Customers]
+  posts:
+    - id: new-site
+      title: "Our new site in {site.city} is open"
+      body: "We are pleased to announce the opening of our new site in {site.city}. [The team of {count} people|Our new team] will serve customers across the region from {month} onwards."
+    - id: charter
+      title: "{org.short} signs the regional sustainability charter"
+      body: "{org.name} has committed to reducing its energy consumption by {percent}% by {next_year}. [The plan covers our sites and our vehicle fleet.|Each site has appointed a sustainability lead.]"
+    - id: hiring
+      title: "We are hiring in {site.city}"
+      body: "{org.short} is growing and recruiting [in several departments|new colleagues] in {site.city}. Visit our careers page to see the open positions."
+    - id: survey
+      title: "Results of our {year} customer survey"
+      body: "Thank you to the {count} customers who answered our survey. [Satisfaction is up again this year.|Your feedback will shape our priorities for next year.]"
+    - id: project
+      title: "Project {project}: a new step for {org.short}"
+      body: "With {project}, {org.name} [modernises its tools|improves its service] for customers and partners. The first results are expected in {month}."
+    - id: holidays
+      title: "Opening hours during the holidays"
+      body: "Our offices will be closed on public holidays. [Customer service remains reachable by e-mail.|We wish you a pleasant holiday season.]"
+    - id: event
+      title: "Meet us at the {site.city} trade fair"
+      body: "Our teams will be present at the {site.city} trade fair in {month}. [Come and visit our stand!|Book a meeting with our experts.]"
+    - id: anniversary
+      title: "{org.short} celebrates {age} years"
+      body: "Founded in {founded}, {org.name} celebrates its anniversary this year with its employees, customers and partners."
+  pages:
+    - id: about
+      slug: about
+      title: "About us"
+      body: "Founded in {founded}, {org.name} employs [about|more than] {headcount} people across {site_count} sites. Our head office is in {site.city}."
+    - id: contact
+      slug: contact
+      title: "Contact"
+      body: "{org.name}\n{site.city}\nE-mail: contact@{domain.mail}"
+    - id: careers
+      slug: careers
+      title: "Careers"
+      body: "Join a team of {headcount} people. Send your application to jobs@{domain.mail}."
+    - id: legal
+      slug: legal-notice
+      title: "Legal notice"
+      body: "This site is published by {org.name}, head office in {site.city}. Publication director: {person.display_name}."
+  comments:
+    - "Great news, congratulations to the team!"
+    - "Will there be positions for interns?"
+    - "Very interesting, thank you for sharing."
+    - "Is the site open on Saturdays?"
+    - "Good luck with the new project."
+    - "We visited your stand last year, see you there again."
+    - "Thanks for the update."
+    - "Congratulations on the anniversary!"
+host_descriptions:
+  domain_controller: "Domain controller – {site.city}"
+  file_server: "File server – {site.city}"
+  mail_server: "Mail server"
+  web_server: "Intranet web server"
+  cms: "Public website"
+  database: "Database server"
+  app_server: "Business applications"
+  print_server: "Print server – {site.city}"
+  backup: "Backup server"
+  monitoring: "Monitoring"
+  jump_host: "Administration bastion"
+  hypervisor: "Virtualisation host"
+  pki: "Certificate authority"
+  firewall: "Firewall – {site.city}"
+  vpn_gateway: "Remote access gateway"
+  router: "Router – {site.city}"
+  switch: "Core switch – {site.city}"
+  workstation: "Workstation"
+  wireless_controller: "Wireless controller"
+  access_point: "Access point – {site.city}"
+  printer: "Printer – {site.city}"
+subnet_descriptions:
+  users: "{site.city} – users"
+  servers: "{site.city} – servers"
+  management: "{site.city} – management"
+  dmz: "{site.city} – DMZ"
+  guest: "{site.city} – guest Wi-Fi"
+  public: "Internet – {site.city}"
+group_descriptions:
+  department: "All staff of {dept.name}"
+  site: "Everyone based in {site.city}"
+  all_staff: "All staff"
+  vpn: "Remote access users"
+  server_admins: "Server administrators"
+  network_admins: "Network administrators"
+  helpdesk: "Service desk"
+  share: "Access to the {dept.name} share"
+service_descriptions:
+  backup: "Backup agent ({host.hostname})"
+  monitoring: "Monitoring probes ({host.hostname})"
+  sql: "Database engine on {host.hostname}"
+  app: "Application pool on {host.hostname}"
+  mail: "Mail connector on {host.hostname}"
+  scan: "Scan to folder ({host.hostname})"
+  web: "Website on {host.hostname}"
+  ldapbind: "Directory lookups from {host.hostname}"
+  default: "Service account for {host.hostname}"
+policy_comments:
+  - "Change {count}"
+  - "Ticket {count}"
+  - "Requested by {person.display_name}"
+  - "Project {project}"
+  - "[Temporary|Temp] – review after migration"
+  - "Annual review {year}"
+  - ""

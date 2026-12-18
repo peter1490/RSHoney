@@ -1,0 +1,821 @@
+# UNVERIFIED — not captured from a reference system
+# Illustrative software catalogue for rsh-world tests. Every product here is FICTIONAL
+# (invented names, versions, dates, banners and paths); it only exercises the generator.
+default_mac_ouis: ["02:1a:2b", "02:3c:4d"]
+role_defaults:
+  domain_controller: [corvid-server]
+  file_server: [corvid-server]
+  mail_server: [corvid-server]
+  web_server: [larkspur-linux]
+  cms: [larkspur-linux]
+  database: [larkspur-linux, corvid-server]
+  app_server: [corvid-server, larkspur-linux]
+  print_server: [corvid-server]
+  backup: [corvid-server]
+  monitoring: [larkspur-linux]
+  jump_host: [corvid-server]
+  hypervisor: [larkspur-linux]
+  pki: [corvid-server]
+  firewall: [palisade-fw]
+  vpn_gateway: [palisade-fw]
+  router: [kestrel-netos]
+  switch: [kestrel-netos]
+  wireless_controller: [wren-wlc]
+  access_point: [wren-ap]
+  printer: [plover-print]
+  workstation: [tern-desktop]
+products:
+  - id: corvid-server
+    kind: os
+    family: corvid
+    name: Corvid Server
+    edition: Standard
+    domain_joinable: true
+    netbios: true
+    local_admin: localadmin
+    interface_names: [nic0, nic1, nic2]
+    services:
+      - { name: rdp, transport: tcp, port: 3389 }
+    shell:
+      history_length: [6, 14]
+      history:
+        - "status-services"
+        - "show-disk C:"
+        - "restart-service spooler"
+        - "ping {target.hostname}"
+        - "net-session {target.fqdn}"
+        - "tail-log application -n 50"
+        - "map-drive Z: \\\\{target.hostname}\\backup /user:{service_account} {token.password}"
+        - "check-updates"
+      processes:
+        - { user: SYSTEM, command: "kernel" }
+        - { user: SYSTEM, command: "session-manager" }
+        - { user: SYSTEM, command: "service-host -k netsvcs" }
+        - { user: "{account}", command: "console-shell", at_boot: false }
+    logs:
+      - name: security
+        path: "logs/security"
+        rotation_days: 1
+        retention: 30
+        rate_per_hour: 12
+        events:
+          - { event: logon, weight: 70, working_hours: true, fields: { user: "{user}", source: "{src_ip}" } }
+          - { event: logon_failed, weight: 6, fields: { user: "{user}", source: "{src_ip}" } }
+          - { event: logoff, weight: 24, fields: { user: "{user}" } }
+    releases:
+      - version: "2016"
+        build: "14393"
+        released: 2016-10-12
+        patches:
+          - { level: "2016.1", released: 2016-12-11 }
+          - { level: "2016.2", released: 2017-02-11 }
+          - { level: "2016.3", released: 2017-04-11 }
+          - { level: "2016.4", released: 2017-06-11 }
+          - { level: "2016.5", released: 2017-08-11 }
+          - { level: "2016.6", released: 2017-10-11 }
+          - { level: "2016.7", released: 2017-12-11 }
+          - { level: "2016.8", released: 2018-02-11 }
+          - { level: "2016.9", released: 2018-04-11 }
+          - { level: "2016.10", released: 2018-06-11 }
+          - { level: "2016.11", released: 2018-08-11 }
+          - { level: "2016.12", released: 2018-10-11 }
+          - { level: "2016.13", released: 2018-12-11 }
+          - { level: "2016.14", released: 2019-02-11 }
+          - { level: "2016.15", released: 2019-04-11 }
+          - { level: "2016.16", released: 2019-06-11 }
+          - { level: "2016.17", released: 2019-08-11 }
+          - { level: "2016.18", released: 2019-10-11 }
+          - { level: "2016.19", released: 2019-12-11 }
+          - { level: "2016.20", released: 2020-02-11 }
+          - { level: "2016.21", released: 2020-04-11 }
+          - { level: "2016.22", released: 2020-06-11 }
+          - { level: "2016.23", released: 2020-08-11 }
+          - { level: "2016.24", released: 2020-10-11 }
+          - { level: "2016.25", released: 2020-12-11 }
+          - { level: "2016.26", released: 2021-02-11 }
+          - { level: "2016.27", released: 2021-04-11 }
+          - { level: "2016.28", released: 2021-06-11 }
+          - { level: "2016.29", released: 2021-08-11 }
+          - { level: "2016.30", released: 2021-10-11 }
+          - { level: "2016.31", released: 2021-12-11 }
+      - version: "2019"
+        build: "17763"
+        released: 2018-11-13
+        patches:
+          - { level: "2019.1", released: 2019-01-11 }
+          - { level: "2019.2", released: 2019-03-11 }
+          - { level: "2019.3", released: 2019-05-11 }
+          - { level: "2019.4", released: 2019-07-11 }
+          - { level: "2019.5", released: 2019-09-11 }
+          - { level: "2019.6", released: 2019-11-11 }
+          - { level: "2019.7", released: 2020-01-11 }
+          - { level: "2019.8", released: 2020-03-11 }
+          - { level: "2019.9", released: 2020-05-11 }
+          - { level: "2019.10", released: 2020-07-11 }
+          - { level: "2019.11", released: 2020-09-11 }
+          - { level: "2019.12", released: 2020-11-11 }
+          - { level: "2019.13", released: 2021-01-11 }
+          - { level: "2019.14", released: 2021-03-11 }
+          - { level: "2019.15", released: 2021-05-11 }
+          - { level: "2019.16", released: 2021-07-11 }
+          - { level: "2019.17", released: 2021-09-11 }
+          - { level: "2019.18", released: 2021-11-11 }
+          - { level: "2019.19", released: 2022-01-11 }
+          - { level: "2019.20", released: 2022-03-11 }
+          - { level: "2019.21", released: 2022-05-11 }
+          - { level: "2019.22", released: 2022-07-11 }
+          - { level: "2019.23", released: 2022-09-11 }
+          - { level: "2019.24", released: 2022-11-11 }
+          - { level: "2019.25", released: 2023-01-11 }
+          - { level: "2019.26", released: 2023-03-11 }
+          - { level: "2019.27", released: 2023-05-11 }
+          - { level: "2019.28", released: 2023-07-11 }
+          - { level: "2019.29", released: 2023-09-11 }
+          - { level: "2019.30", released: 2023-11-11 }
+          - { level: "2019.31", released: 2024-01-11 }
+          - { level: "2019.32", released: 2024-03-11 }
+          - { level: "2019.33", released: 2024-05-11 }
+          - { level: "2019.34", released: 2024-07-11 }
+          - { level: "2019.35", released: 2024-09-11 }
+          - { level: "2019.36", released: 2024-11-11 }
+          - { level: "2019.37", released: 2025-01-11 }
+          - { level: "2019.38", released: 2025-03-11 }
+          - { level: "2019.39", released: 2025-05-11 }
+          - { level: "2019.40", released: 2025-07-11 }
+          - { level: "2019.41", released: 2025-09-11 }
+          - { level: "2019.42", released: 2025-11-11 }
+          - { level: "2019.43", released: 2026-01-11 }
+          - { level: "2019.44", released: 2026-03-11 }
+          - { level: "2019.45", released: 2026-05-11 }
+          - { level: "2019.46", released: 2026-07-11 }
+          - { level: "2019.47", released: 2026-09-11 }
+          - { level: "2019.48", released: 2026-11-11 }
+      - version: "2022"
+        build: "20348"
+        released: 2021-09-01
+        patches:
+          - { level: "2022.1", released: 2021-10-11 }
+          - { level: "2022.2", released: 2021-11-11 }
+          - { level: "2022.3", released: 2021-12-11 }
+          - { level: "2022.4", released: 2022-01-11 }
+          - { level: "2022.5", released: 2022-02-11 }
+          - { level: "2022.6", released: 2022-03-11 }
+          - { level: "2022.7", released: 2022-04-11 }
+          - { level: "2022.8", released: 2022-05-11 }
+          - { level: "2022.9", released: 2022-06-11 }
+          - { level: "2022.10", released: 2022-07-11 }
+          - { level: "2022.11", released: 2022-08-11 }
+          - { level: "2022.12", released: 2022-09-11 }
+          - { level: "2022.13", released: 2022-10-11 }
+          - { level: "2022.14", released: 2022-11-11 }
+          - { level: "2022.15", released: 2022-12-11 }
+          - { level: "2022.16", released: 2023-01-11 }
+          - { level: "2022.17", released: 2023-02-11 }
+          - { level: "2022.18", released: 2023-03-11 }
+          - { level: "2022.19", released: 2023-04-11 }
+          - { level: "2022.20", released: 2023-05-11 }
+          - { level: "2022.21", released: 2023-06-11 }
+          - { level: "2022.22", released: 2023-07-11 }
+          - { level: "2022.23", released: 2023-08-11 }
+          - { level: "2022.24", released: 2023-09-11 }
+          - { level: "2022.25", released: 2023-10-11 }
+          - { level: "2022.26", released: 2023-11-11 }
+          - { level: "2022.27", released: 2023-12-11 }
+          - { level: "2022.28", released: 2024-01-11 }
+          - { level: "2022.29", released: 2024-02-11 }
+          - { level: "2022.30", released: 2024-03-11 }
+          - { level: "2022.31", released: 2024-04-11 }
+          - { level: "2022.32", released: 2024-05-11 }
+          - { level: "2022.33", released: 2024-06-11 }
+          - { level: "2022.34", released: 2024-07-11 }
+          - { level: "2022.35", released: 2024-08-11 }
+          - { level: "2022.36", released: 2024-09-11 }
+          - { level: "2022.37", released: 2024-10-11 }
+          - { level: "2022.38", released: 2024-11-11 }
+          - { level: "2022.39", released: 2024-12-11 }
+          - { level: "2022.40", released: 2025-01-11 }
+          - { level: "2022.41", released: 2025-02-11 }
+          - { level: "2022.42", released: 2025-03-11 }
+          - { level: "2022.43", released: 2025-04-11 }
+          - { level: "2022.44", released: 2025-05-11 }
+          - { level: "2022.45", released: 2025-06-11 }
+          - { level: "2022.46", released: 2025-07-11 }
+          - { level: "2022.47", released: 2025-08-11 }
+          - { level: "2022.48", released: 2025-09-11 }
+          - { level: "2022.49", released: 2025-10-11 }
+          - { level: "2022.50", released: 2025-11-11 }
+          - { level: "2022.51", released: 2025-12-11 }
+          - { level: "2022.52", released: 2026-01-11 }
+          - { level: "2022.53", released: 2026-02-11 }
+          - { level: "2022.54", released: 2026-03-11 }
+          - { level: "2022.55", released: 2026-04-11 }
+          - { level: "2022.56", released: 2026-05-11 }
+          - { level: "2022.57", released: 2026-06-11 }
+          - { level: "2022.58", released: 2026-07-11 }
+          - { level: "2022.59", released: 2026-08-11 }
+          - { level: "2022.60", released: 2026-09-11 }
+          - { level: "2022.61", released: 2026-10-11 }
+          - { level: "2022.62", released: 2026-11-11 }
+  - id: larkspur-linux
+    kind: os
+    family: larkspur
+    name: Larkspur Linux
+    domain_joinable: false
+    local_admin: root
+    interface_names: [eth0, eth1]
+    services:
+      - { name: ssh, transport: tcp, port: 22 }
+    shell:
+      history_length: [8, 20]
+      history:
+        - "uptime"
+        - "df -h"
+        - "systemctl status cron"
+        - "journal -n 100"
+        - "ssh {account}@{target.hostname}"
+        - "dbclient -h {target.hostname} -u {service_account} -p'{token.password}'"
+        - "cat /etc/hosts"
+        - "pkg update"
+        - "free -m"
+        - "ls -la /srv"
+      processes:
+        - { user: root, command: "/sbin/init" }
+        - { user: root, command: "/usr/sbin/cron -f" }
+        - { user: root, command: "/usr/sbin/sshd -D" }
+        - { user: syslog, command: "/usr/sbin/logd -n" }
+        - { user: "{account}", command: "-shell", at_boot: false }
+      files:
+        - { path: ".ssh/id_ed25519", mode: "0600", text: "{token.ssh_key}", permille: 450, people_only: true }
+        - { path: ".ssh/config", mode: "0644", requires: ".ssh/id_ed25519", text: "Host {target.hostname}\n    HostName {target.fqdn}\n    User {account}\n    IdentityFile ~/.ssh/id_ed25519\n" }
+        - { path: ".profile", mode: "0644", text: "export PATH=$PATH:/usr/local/sbin\nexport EDITOR=vi\n", permille: 700 }
+    logs:
+      - name: auth
+        path: "/var/log/auth.log"
+        rotation_days: 7
+        retention: 4
+        rate_per_hour: 8
+        events:
+          - { event: session_opened, weight: 60, working_hours: true, fields: { user: "{user}", from: "{src_ip}" } }
+          - { event: auth_failure, weight: 10, fields: { user: "{user}", from: "{src_ip}" } }
+          - { event: cron_run, weight: 30, fields: { job: "job-{n}" } }
+    releases:
+      - version: "8"
+        released: 2018-05-02
+        patches:
+          - { level: "8.1", released: 2018-08-20 }
+          - { level: "8.2", released: 2018-11-20 }
+          - { level: "8.3", released: 2019-02-20 }
+          - { level: "8.4", released: 2019-05-20 }
+          - { level: "8.5", released: 2019-08-20 }
+          - { level: "8.6", released: 2019-11-20 }
+          - { level: "8.7", released: 2020-02-20 }
+          - { level: "8.8", released: 2020-05-20 }
+          - { level: "8.9", released: 2020-08-20 }
+          - { level: "8.10", released: 2020-11-20 }
+          - { level: "8.11", released: 2021-02-20 }
+          - { level: "8.12", released: 2021-05-20 }
+          - { level: "8.13", released: 2021-08-20 }
+          - { level: "8.14", released: 2021-11-20 }
+          - { level: "8.15", released: 2022-02-20 }
+          - { level: "8.16", released: 2022-05-20 }
+          - { level: "8.17", released: 2022-08-20 }
+          - { level: "8.18", released: 2022-11-20 }
+          - { level: "8.19", released: 2023-02-20 }
+          - { level: "8.20", released: 2023-05-20 }
+      - version: "10"
+        released: 2020-07-15
+        patches:
+          - { level: "10.1", released: 2020-09-20 }
+          - { level: "10.2", released: 2020-11-20 }
+          - { level: "10.3", released: 2021-01-20 }
+          - { level: "10.4", released: 2021-03-20 }
+          - { level: "10.5", released: 2021-05-20 }
+          - { level: "10.6", released: 2021-07-20 }
+          - { level: "10.7", released: 2021-09-20 }
+          - { level: "10.8", released: 2021-11-20 }
+          - { level: "10.9", released: 2022-01-20 }
+          - { level: "10.10", released: 2022-03-20 }
+          - { level: "10.11", released: 2022-05-20 }
+          - { level: "10.12", released: 2022-07-20 }
+          - { level: "10.13", released: 2022-09-20 }
+          - { level: "10.14", released: 2022-11-20 }
+          - { level: "10.15", released: 2023-01-20 }
+          - { level: "10.16", released: 2023-03-20 }
+          - { level: "10.17", released: 2023-05-20 }
+          - { level: "10.18", released: 2023-07-20 }
+          - { level: "10.19", released: 2023-09-20 }
+          - { level: "10.20", released: 2023-11-20 }
+          - { level: "10.21", released: 2024-01-20 }
+          - { level: "10.22", released: 2024-03-20 }
+          - { level: "10.23", released: 2024-05-20 }
+          - { level: "10.24", released: 2024-07-20 }
+          - { level: "10.25", released: 2024-09-20 }
+          - { level: "10.26", released: 2024-11-20 }
+          - { level: "10.27", released: 2025-01-20 }
+          - { level: "10.28", released: 2025-03-20 }
+          - { level: "10.29", released: 2025-05-20 }
+          - { level: "10.30", released: 2025-07-20 }
+          - { level: "10.31", released: 2025-09-20 }
+          - { level: "10.32", released: 2025-11-20 }
+          - { level: "10.33", released: 2026-01-20 }
+          - { level: "10.34", released: 2026-03-20 }
+          - { level: "10.35", released: 2026-05-20 }
+          - { level: "10.36", released: 2026-07-20 }
+          - { level: "10.37", released: 2026-09-20 }
+          - { level: "10.38", released: 2026-11-20 }
+      - version: "12"
+        released: 2023-06-10
+        patches:
+          - { level: "12.1", released: 2023-07-20 }
+          - { level: "12.2", released: 2023-08-20 }
+          - { level: "12.3", released: 2023-09-20 }
+          - { level: "12.4", released: 2023-10-20 }
+          - { level: "12.5", released: 2023-11-20 }
+          - { level: "12.6", released: 2023-12-20 }
+          - { level: "12.7", released: 2024-01-20 }
+          - { level: "12.8", released: 2024-02-20 }
+          - { level: "12.9", released: 2024-03-20 }
+          - { level: "12.10", released: 2024-04-20 }
+          - { level: "12.11", released: 2024-05-20 }
+          - { level: "12.12", released: 2024-06-20 }
+          - { level: "12.13", released: 2024-07-20 }
+          - { level: "12.14", released: 2024-08-20 }
+          - { level: "12.15", released: 2024-09-20 }
+          - { level: "12.16", released: 2024-10-20 }
+          - { level: "12.17", released: 2024-11-20 }
+          - { level: "12.18", released: 2024-12-20 }
+          - { level: "12.19", released: 2025-01-20 }
+          - { level: "12.20", released: 2025-02-20 }
+          - { level: "12.21", released: 2025-03-20 }
+          - { level: "12.22", released: 2025-04-20 }
+          - { level: "12.23", released: 2025-05-20 }
+          - { level: "12.24", released: 2025-06-20 }
+          - { level: "12.25", released: 2025-07-20 }
+          - { level: "12.26", released: 2025-08-20 }
+          - { level: "12.27", released: 2025-09-20 }
+          - { level: "12.28", released: 2025-10-20 }
+          - { level: "12.29", released: 2025-11-20 }
+          - { level: "12.30", released: 2025-12-20 }
+          - { level: "12.31", released: 2026-01-20 }
+          - { level: "12.32", released: 2026-02-20 }
+          - { level: "12.33", released: 2026-03-20 }
+          - { level: "12.34", released: 2026-04-20 }
+          - { level: "12.35", released: 2026-05-20 }
+          - { level: "12.36", released: 2026-06-20 }
+          - { level: "12.37", released: 2026-07-20 }
+          - { level: "12.38", released: 2026-08-20 }
+          - { level: "12.39", released: 2026-09-20 }
+          - { level: "12.40", released: 2026-10-20 }
+          - { level: "12.41", released: 2026-11-20 }
+  - id: palisade-fw
+    kind: appliance
+    family: palisade
+    name: Palisade Firewall OS
+    local_admin: admin
+    interface_names: [wan1, internal1, internal2, internal3, internal4, internal5, internal6, internal7]
+    serial: { prefix: "PF4K", length: 10, alphabet: "0123456789ABCDEFGHJKLMNPRSTUVWXYZ" }
+    services:
+      - { name: https-admin, transport: tcp, port: 8443 }
+    releases:
+      - version: "6.2"
+        build: "1001"
+        released: 2019-03-01
+        patches:
+          - { level: "6.2.1", released: 2019-06-05 }
+          - { level: "6.2.2", released: 2019-09-05 }
+          - { level: "6.2.3", released: 2019-12-05 }
+          - { level: "6.2.4", released: 2020-03-05 }
+          - { level: "6.2.5", released: 2020-06-05 }
+          - { level: "6.2.6", released: 2020-09-05 }
+          - { level: "6.2.7", released: 2020-12-05 }
+          - { level: "6.2.8", released: 2021-03-05 }
+          - { level: "6.2.9", released: 2021-06-05 }
+          - { level: "6.2.10", released: 2021-09-05 }
+          - { level: "6.2.11", released: 2021-12-05 }
+          - { level: "6.2.12", released: 2022-03-05 }
+          - { level: "6.2.13", released: 2022-06-05 }
+          - { level: "6.2.14", released: 2022-09-05 }
+          - { level: "6.2.15", released: 2022-12-05 }
+      - version: "7.0"
+        build: "1200"
+        released: 2021-04-01
+        patches:
+          - { level: "7.0.1", released: 2021-06-05 }
+          - { level: "7.0.2", released: 2021-08-05 }
+          - { level: "7.0.3", released: 2021-10-05 }
+          - { level: "7.0.4", released: 2021-12-05 }
+          - { level: "7.0.5", released: 2022-02-05 }
+          - { level: "7.0.6", released: 2022-04-05 }
+          - { level: "7.0.7", released: 2022-06-05 }
+          - { level: "7.0.8", released: 2022-08-05 }
+          - { level: "7.0.9", released: 2022-10-05 }
+          - { level: "7.0.10", released: 2022-12-05 }
+          - { level: "7.0.11", released: 2023-02-05 }
+          - { level: "7.0.12", released: 2023-04-05 }
+          - { level: "7.0.13", released: 2023-06-05 }
+          - { level: "7.0.14", released: 2023-08-05 }
+          - { level: "7.0.15", released: 2023-10-05 }
+          - { level: "7.0.16", released: 2023-12-05 }
+          - { level: "7.0.17", released: 2024-02-05 }
+          - { level: "7.0.18", released: 2024-04-05 }
+          - { level: "7.0.19", released: 2024-06-05 }
+          - { level: "7.0.20", released: 2024-08-05 }
+          - { level: "7.0.21", released: 2024-10-05 }
+          - { level: "7.0.22", released: 2024-12-05 }
+          - { level: "7.0.23", released: 2025-02-05 }
+          - { level: "7.0.24", released: 2025-04-05 }
+          - { level: "7.0.25", released: 2025-06-05 }
+          - { level: "7.0.26", released: 2025-08-05 }
+          - { level: "7.0.27", released: 2025-10-05 }
+          - { level: "7.0.28", released: 2025-12-05 }
+          - { level: "7.0.29", released: 2026-02-05 }
+          - { level: "7.0.30", released: 2026-04-05 }
+          - { level: "7.0.31", released: 2026-06-05 }
+          - { level: "7.0.32", released: 2026-08-05 }
+          - { level: "7.0.33", released: 2026-10-05 }
+      - version: "7.4"
+        build: "1400"
+        released: 2023-09-01
+        patches:
+          - { level: "7.4.1", released: 2023-10-05 }
+          - { level: "7.4.2", released: 2023-11-05 }
+          - { level: "7.4.3", released: 2023-12-05 }
+          - { level: "7.4.4", released: 2024-01-05 }
+          - { level: "7.4.5", released: 2024-02-05 }
+          - { level: "7.4.6", released: 2024-03-05 }
+          - { level: "7.4.7", released: 2024-04-05 }
+          - { level: "7.4.8", released: 2024-05-05 }
+          - { level: "7.4.9", released: 2024-06-05 }
+          - { level: "7.4.10", released: 2024-07-05 }
+          - { level: "7.4.11", released: 2024-08-05 }
+          - { level: "7.4.12", released: 2024-09-05 }
+          - { level: "7.4.13", released: 2024-10-05 }
+          - { level: "7.4.14", released: 2024-11-05 }
+          - { level: "7.4.15", released: 2024-12-05 }
+          - { level: "7.4.16", released: 2025-01-05 }
+          - { level: "7.4.17", released: 2025-02-05 }
+          - { level: "7.4.18", released: 2025-03-05 }
+          - { level: "7.4.19", released: 2025-04-05 }
+          - { level: "7.4.20", released: 2025-05-05 }
+          - { level: "7.4.21", released: 2025-06-05 }
+          - { level: "7.4.22", released: 2025-07-05 }
+          - { level: "7.4.23", released: 2025-08-05 }
+          - { level: "7.4.24", released: 2025-09-05 }
+          - { level: "7.4.25", released: 2025-10-05 }
+          - { level: "7.4.26", released: 2025-11-05 }
+          - { level: "7.4.27", released: 2025-12-05 }
+          - { level: "7.4.28", released: 2026-01-05 }
+          - { level: "7.4.29", released: 2026-02-05 }
+          - { level: "7.4.30", released: 2026-03-05 }
+          - { level: "7.4.31", released: 2026-04-05 }
+          - { level: "7.4.32", released: 2026-05-05 }
+          - { level: "7.4.33", released: 2026-06-05 }
+          - { level: "7.4.34", released: 2026-07-05 }
+          - { level: "7.4.35", released: 2026-08-05 }
+          - { level: "7.4.36", released: 2026-09-05 }
+          - { level: "7.4.37", released: 2026-10-05 }
+          - { level: "7.4.38", released: 2026-11-05 }
+  - id: kestrel-netos
+    kind: appliance
+    family: kestrel
+    name: Kestrel Network OS
+    local_admin: admin
+    interface_names: [mgmt0, ge1/0/1, ge1/0/2, ge1/0/3, ge1/0/4]
+    serial: { prefix: "KN", length: 9, alphabet: "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ" }
+    services:
+      - { name: ssh, transport: tcp, port: 22 }
+      - { name: snmp, transport: udp, port: 161 }
+    releases:
+      - version: "15.2"
+        released: 2018-03-01
+        patches:
+          - { level: "15.2.1", released: 2018-06-10 }
+          - { level: "15.2.2", released: 2018-12-10 }
+          - { level: "15.2.3", released: 2019-06-10 }
+          - { level: "15.2.4", released: 2019-12-10 }
+          - { level: "15.2.5", released: 2020-06-10 }
+          - { level: "15.2.6", released: 2020-12-10 }
+          - { level: "15.2.7", released: 2021-06-10 }
+          - { level: "15.2.8", released: 2021-12-10 }
+          - { level: "15.2.9", released: 2022-06-10 }
+      - version: "17.6"
+        released: 2021-07-01
+        patches:
+          - { level: "17.6.1", released: 2021-10-10 }
+          - { level: "17.6.2", released: 2022-02-10 }
+          - { level: "17.6.3", released: 2022-06-10 }
+          - { level: "17.6.4", released: 2022-10-10 }
+          - { level: "17.6.5", released: 2023-02-10 }
+          - { level: "17.6.6", released: 2023-06-10 }
+          - { level: "17.6.7", released: 2023-10-10 }
+          - { level: "17.6.8", released: 2024-02-10 }
+          - { level: "17.6.9", released: 2024-06-10 }
+          - { level: "17.6.10", released: 2024-10-10 }
+          - { level: "17.6.11", released: 2025-02-10 }
+          - { level: "17.6.12", released: 2025-06-10 }
+          - { level: "17.6.13", released: 2025-10-10 }
+          - { level: "17.6.14", released: 2026-02-10 }
+          - { level: "17.6.15", released: 2026-06-10 }
+          - { level: "17.6.16", released: 2026-10-10 }
+      - version: "17.9"
+        released: 2024-02-01
+        patches:
+          - { level: "17.9.1", released: 2024-04-10 }
+          - { level: "17.9.2", released: 2024-07-10 }
+          - { level: "17.9.3", released: 2024-10-10 }
+          - { level: "17.9.4", released: 2025-01-10 }
+          - { level: "17.9.5", released: 2025-04-10 }
+          - { level: "17.9.6", released: 2025-07-10 }
+          - { level: "17.9.7", released: 2025-10-10 }
+          - { level: "17.9.8", released: 2026-01-10 }
+          - { level: "17.9.9", released: 2026-04-10 }
+          - { level: "17.9.10", released: 2026-07-10 }
+          - { level: "17.9.11", released: 2026-10-10 }
+  - id: wren-wlc
+    kind: appliance
+    family: wren
+    name: Wren Wireless Controller
+    local_admin: admin
+    interface_names: [port1, port2]
+    serial: { prefix: "WC", length: 10, alphabet: "0123456789ABCDEF" }
+    services:
+      - { name: https-admin, transport: tcp, port: 443 }
+    releases:
+      - version: "8.10"
+        build: "810"
+        released: 2020-05-01
+        patches:
+          - { level: "8.10.1", released: 2020-08-10 }
+          - { level: "8.10.2", released: 2020-12-10 }
+          - { level: "8.10.3", released: 2021-04-10 }
+          - { level: "8.10.4", released: 2021-08-10 }
+          - { level: "8.10.5", released: 2021-12-10 }
+          - { level: "8.10.6", released: 2022-04-10 }
+          - { level: "8.10.7", released: 2022-08-10 }
+          - { level: "8.10.8", released: 2022-12-10 }
+          - { level: "8.10.9", released: 2023-04-10 }
+          - { level: "8.10.10", released: 2023-08-10 }
+          - { level: "8.10.11", released: 2023-12-10 }
+          - { level: "8.10.12", released: 2024-04-10 }
+          - { level: "8.10.13", released: 2024-08-10 }
+      - version: "8.12"
+        build: "812"
+        released: 2023-04-01
+        patches:
+          - { level: "8.12.1", released: 2023-07-10 }
+          - { level: "8.12.2", released: 2023-10-10 }
+          - { level: "8.12.3", released: 2024-01-10 }
+          - { level: "8.12.4", released: 2024-04-10 }
+          - { level: "8.12.5", released: 2024-07-10 }
+          - { level: "8.12.6", released: 2024-10-10 }
+          - { level: "8.12.7", released: 2025-01-10 }
+          - { level: "8.12.8", released: 2025-04-10 }
+          - { level: "8.12.9", released: 2025-07-10 }
+          - { level: "8.12.10", released: 2025-10-10 }
+          - { level: "8.12.11", released: 2026-01-10 }
+          - { level: "8.12.12", released: 2026-04-10 }
+          - { level: "8.12.13", released: 2026-07-10 }
+          - { level: "8.12.14", released: 2026-10-10 }
+  - id: wren-ap
+    kind: appliance
+    family: wren
+    name: Wren Access Point
+    interface_names: [eth0]
+    serial: { prefix: "WA", length: 10, alphabet: "0123456789ABCDEF" }
+    releases:
+      - version: "8.10"
+        build: "810"
+        released: 2020-05-01
+        patches:
+          - { level: "8.10.1", released: 2020-08-10 }
+          - { level: "8.10.2", released: 2020-12-10 }
+          - { level: "8.10.3", released: 2021-04-10 }
+          - { level: "8.10.4", released: 2021-08-10 }
+          - { level: "8.10.5", released: 2021-12-10 }
+          - { level: "8.10.6", released: 2022-04-10 }
+          - { level: "8.10.7", released: 2022-08-10 }
+          - { level: "8.10.8", released: 2022-12-10 }
+          - { level: "8.10.9", released: 2023-04-10 }
+          - { level: "8.10.10", released: 2023-08-10 }
+          - { level: "8.10.11", released: 2023-12-10 }
+          - { level: "8.10.12", released: 2024-04-10 }
+          - { level: "8.10.13", released: 2024-08-10 }
+      - version: "8.12"
+        build: "812"
+        released: 2023-04-01
+        patches:
+          - { level: "8.12.1", released: 2023-07-10 }
+          - { level: "8.12.2", released: 2023-10-10 }
+          - { level: "8.12.3", released: 2024-01-10 }
+          - { level: "8.12.4", released: 2024-04-10 }
+          - { level: "8.12.5", released: 2024-07-10 }
+          - { level: "8.12.6", released: 2024-10-10 }
+          - { level: "8.12.7", released: 2025-01-10 }
+          - { level: "8.12.8", released: 2025-04-10 }
+          - { level: "8.12.9", released: 2025-07-10 }
+          - { level: "8.12.10", released: 2025-10-10 }
+          - { level: "8.12.11", released: 2026-01-10 }
+          - { level: "8.12.12", released: 2026-04-10 }
+          - { level: "8.12.13", released: 2026-07-10 }
+          - { level: "8.12.14", released: 2026-10-10 }
+  - id: plover-print
+    kind: appliance
+    family: plover
+    name: Plover Printer Firmware
+    local_admin: admin
+    interface_names: [eth0]
+    serial: { prefix: "PL", length: 8, alphabet: "0123456789" }
+    services:
+      - { name: http, transport: tcp, port: 80 }
+      - { name: snmp, transport: udp, port: 161 }
+    releases:
+      - version: "4.2"
+        released: 2017-09-01
+        patches:
+          - { level: "4.2.1", released: 2018-03-10 }
+          - { level: "4.2.2", released: 2018-12-10 }
+          - { level: "4.2.3", released: 2019-09-10 }
+          - { level: "4.2.4", released: 2020-06-10 }
+          - { level: "4.2.5", released: 2021-03-10 }
+          - { level: "4.2.6", released: 2021-12-10 }
+          - { level: "4.2.7", released: 2022-09-10 }
+      - version: "5.1"
+        released: 2022-03-01
+        patches:
+          - { level: "5.1.1", released: 2022-09-10 }
+          - { level: "5.1.2", released: 2023-03-10 }
+          - { level: "5.1.3", released: 2023-09-10 }
+          - { level: "5.1.4", released: 2024-03-10 }
+          - { level: "5.1.5", released: 2024-09-10 }
+          - { level: "5.1.6", released: 2025-03-10 }
+          - { level: "5.1.7", released: 2025-09-10 }
+          - { level: "5.1.8", released: 2026-03-10 }
+          - { level: "5.1.9", released: 2026-09-10 }
+  - id: tern-desktop
+    kind: os
+    family: tern
+    name: Tern Desktop
+    edition: Pro
+    domain_joinable: true
+    netbios: true
+    interface_names: [wlan0, eth0]
+    releases:
+      - version: "21"
+        released: 2015-07-29
+        patches:
+          - { level: "21.1", released: 2015-10-11 }
+          - { level: "21.2", released: 2016-01-11 }
+          - { level: "21.3", released: 2016-04-11 }
+          - { level: "21.4", released: 2016-07-11 }
+          - { level: "21.5", released: 2016-10-11 }
+          - { level: "21.6", released: 2017-01-11 }
+          - { level: "21.7", released: 2017-04-11 }
+          - { level: "21.8", released: 2017-07-11 }
+          - { level: "21.9", released: 2017-10-11 }
+          - { level: "21.10", released: 2018-01-11 }
+          - { level: "21.11", released: 2018-04-11 }
+          - { level: "21.12", released: 2018-07-11 }
+          - { level: "21.13", released: 2018-10-11 }
+          - { level: "21.14", released: 2019-01-11 }
+          - { level: "21.15", released: 2019-04-11 }
+          - { level: "21.16", released: 2019-07-11 }
+          - { level: "21.17", released: 2019-10-11 }
+          - { level: "21.18", released: 2020-01-11 }
+          - { level: "21.19", released: 2020-04-11 }
+          - { level: "21.20", released: 2020-07-11 }
+          - { level: "21.21", released: 2020-10-11 }
+          - { level: "21.22", released: 2021-01-11 }
+          - { level: "21.23", released: 2021-04-11 }
+          - { level: "21.24", released: 2021-07-11 }
+          - { level: "21.25", released: 2021-10-11 }
+          - { level: "21.26", released: 2022-01-11 }
+          - { level: "21.27", released: 2022-04-11 }
+          - { level: "21.28", released: 2022-07-11 }
+          - { level: "21.29", released: 2022-10-11 }
+          - { level: "21.30", released: 2023-01-11 }
+          - { level: "21.31", released: 2023-04-11 }
+          - { level: "21.32", released: 2023-07-11 }
+          - { level: "21.33", released: 2023-10-11 }
+          - { level: "21.34", released: 2024-01-11 }
+          - { level: "21.35", released: 2024-04-11 }
+          - { level: "21.36", released: 2024-07-11 }
+          - { level: "21.37", released: 2024-10-11 }
+          - { level: "21.38", released: 2025-01-11 }
+          - { level: "21.39", released: 2025-04-11 }
+          - { level: "21.40", released: 2025-07-11 }
+          - { level: "21.41", released: 2025-10-11 }
+          - { level: "21.42", released: 2026-01-11 }
+          - { level: "21.43", released: 2026-04-11 }
+          - { level: "21.44", released: 2026-07-11 }
+          - { level: "21.45", released: 2026-10-11 }
+      - version: "23"
+        released: 2021-10-05
+        patches:
+          - { level: "23.1", released: 2021-11-11 }
+          - { level: "23.2", released: 2021-12-11 }
+          - { level: "23.3", released: 2022-01-11 }
+          - { level: "23.4", released: 2022-02-11 }
+          - { level: "23.5", released: 2022-03-11 }
+          - { level: "23.6", released: 2022-04-11 }
+          - { level: "23.7", released: 2022-05-11 }
+          - { level: "23.8", released: 2022-06-11 }
+          - { level: "23.9", released: 2022-07-11 }
+          - { level: "23.10", released: 2022-08-11 }
+          - { level: "23.11", released: 2022-09-11 }
+          - { level: "23.12", released: 2022-10-11 }
+          - { level: "23.13", released: 2022-11-11 }
+          - { level: "23.14", released: 2022-12-11 }
+          - { level: "23.15", released: 2023-01-11 }
+          - { level: "23.16", released: 2023-02-11 }
+          - { level: "23.17", released: 2023-03-11 }
+          - { level: "23.18", released: 2023-04-11 }
+          - { level: "23.19", released: 2023-05-11 }
+          - { level: "23.20", released: 2023-06-11 }
+          - { level: "23.21", released: 2023-07-11 }
+          - { level: "23.22", released: 2023-08-11 }
+          - { level: "23.23", released: 2023-09-11 }
+          - { level: "23.24", released: 2023-10-11 }
+          - { level: "23.25", released: 2023-11-11 }
+          - { level: "23.26", released: 2023-12-11 }
+          - { level: "23.27", released: 2024-01-11 }
+          - { level: "23.28", released: 2024-02-11 }
+          - { level: "23.29", released: 2024-03-11 }
+          - { level: "23.30", released: 2024-04-11 }
+          - { level: "23.31", released: 2024-05-11 }
+          - { level: "23.32", released: 2024-06-11 }
+          - { level: "23.33", released: 2024-07-11 }
+          - { level: "23.34", released: 2024-08-11 }
+          - { level: "23.35", released: 2024-09-11 }
+          - { level: "23.36", released: 2024-10-11 }
+          - { level: "23.37", released: 2024-11-11 }
+          - { level: "23.38", released: 2024-12-11 }
+          - { level: "23.39", released: 2025-01-11 }
+          - { level: "23.40", released: 2025-02-11 }
+          - { level: "23.41", released: 2025-03-11 }
+          - { level: "23.42", released: 2025-04-11 }
+          - { level: "23.43", released: 2025-05-11 }
+          - { level: "23.44", released: 2025-06-11 }
+          - { level: "23.45", released: 2025-07-11 }
+          - { level: "23.46", released: 2025-08-11 }
+          - { level: "23.47", released: 2025-09-11 }
+          - { level: "23.48", released: 2025-10-11 }
+          - { level: "23.49", released: 2025-11-11 }
+          - { level: "23.50", released: 2025-12-11 }
+          - { level: "23.51", released: 2026-01-11 }
+          - { level: "23.52", released: 2026-02-11 }
+          - { level: "23.53", released: 2026-03-11 }
+          - { level: "23.54", released: 2026-04-11 }
+          - { level: "23.55", released: 2026-05-11 }
+          - { level: "23.56", released: 2026-06-11 }
+          - { level: "23.57", released: 2026-07-11 }
+          - { level: "23.58", released: 2026-08-11 }
+          - { level: "23.59", released: 2026-09-11 }
+          - { level: "23.60", released: 2026-10-11 }
+          - { level: "23.61", released: 2026-11-11 }
+  - id: quill-cms
+    kind: application
+    family: quill
+    name: Quill CMS
+    runs_on: [larkspur-linux]
+    services:
+      - { name: http, transport: tcp, port: 80 }
+      - { name: https, transport: tcp, port: 443 }
+    cms:
+      roles: [administrator, editor, author, subscriber]
+      base_path: /
+      plugins:
+        - slug: quill-forms
+          name: Quill Forms
+          releases: [{ version: "2.1.0", released: 2020-02-01 }, { version: "3.0.2", released: 2023-05-10 }, { version: "3.4.1", released: 2025-09-01 }]
+        - slug: quill-seo
+          name: Quill SEO
+          releases: [{ version: "1.8", released: 2019-11-01 }, { version: "2.2", released: 2024-03-15 }]
+        - slug: quill-gallery
+          name: Quill Gallery
+          releases: [{ version: "0.9.4", released: 2021-06-01 }, { version: "1.1.0", released: 2025-01-20 }]
+    logs:
+      - name: access
+        path: "/var/log/quill/access.log"
+        rotation_days: 1
+        retention: 14
+        rate_per_hour: 30
+        events:
+          - { event: get, weight: 85, fields: { path: "/", client: "{src_ip}", bytes: "{bytes}" } }
+          - { event: login, weight: 5, working_hours: true, fields: { user: "{user}", client: "{src_ip}" } }
+          - { event: not_found, weight: 10, fields: { path: "/page-{n}", client: "{src_ip}" } }
+    releases:
+      - version: "5.8"
+        released: 2021-07-20
+        patches:
+          - { level: "5.8.1", released: 2021-09-01 }
+          - { level: "5.8.3", released: 2022-03-01 }
+      - version: "6.4"
+        released: 2023-11-07
+        patches:
+          - { level: "6.4.2", released: 2024-02-01 }
+          - { level: "6.4.5", released: 2025-04-02 }
+      - version: "6.7"
+        released: 2025-12-02
+        patches:
+          - { level: "6.7.1", released: 2026-03-03 }
+          - { level: "6.7.2", released: 2026-08-04 }

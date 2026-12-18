@@ -1,0 +1,11 @@
+# {{ ansible_managed }} (role twin_host)
+[Unit]
+Description=Run the twin egress self-test periodically
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec={{ twin_host_selftest_interval }}
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

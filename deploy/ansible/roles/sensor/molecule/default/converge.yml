@@ -1,0 +1,7 @@
+---
+- name: Converge role sensor in a container
+  hosts: rsh-deploy-target-sensor
+  become: true
+  vars_files:
+    - ../../../../tests/container-vars.yml
+  roles: [base, sensor]

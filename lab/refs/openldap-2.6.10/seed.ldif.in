@@ -1,0 +1,108 @@
+# Persona northwind directory content, loaded with slapadd under the base the
+# Debian postinst created (dc=northwind-trading,dc=example). Operational
+# timestamps are fixed so they do not depend on the build date.
+
+dn: ou=people,dc=northwind-trading,dc=example
+objectClass: organizationalUnit
+ou: people
+description: Staff accounts
+createTimestamp: 20190312081500Z
+modifyTimestamp: 20190312081500Z
+
+dn: ou=groups,dc=northwind-trading,dc=example
+objectClass: organizationalUnit
+ou: groups
+createTimestamp: 20190312081500Z
+modifyTimestamp: 20190312081500Z
+
+dn: ou=services,dc=northwind-trading,dc=example
+objectClass: organizationalUnit
+ou: services
+description: Service accounts
+createTimestamp: 20190312081500Z
+modifyTimestamp: 20190312081500Z
+
+dn: uid=jsmith,ou=people,dc=northwind-trading,dc=example
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+uid: jsmith
+cn: John Smith
+givenName: John
+sn: Smith
+displayName: John Smith
+title: Purchasing Manager
+mail: john.smith@northwind-trading.example
+telephoneNumber: +44 20 7946 0321
+uidNumber: 10001
+gidNumber: 10000
+homeDirectory: /home/jsmith
+loginShell: /bin/bash
+userPassword: @PW_JSMITH@
+createTimestamp: 20190312082000Z
+modifyTimestamp: 20250904140211Z
+
+dn: uid=mlopez,ou=people,dc=northwind-trading,dc=example
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+uid: mlopez
+cn: Maria Lopez
+givenName: Maria
+sn: Lopez
+displayName: Maria Lopez
+title: Sales Executive
+mail: maria.lopez@northwind-trading.example
+uidNumber: 10002
+gidNumber: 10000
+homeDirectory: /home/mlopez
+loginShell: /bin/bash
+userPassword: @PW_MLOPEZ@
+createTimestamp: 20210118093000Z
+modifyTimestamp: 20210118093000Z
+
+dn: uid=dpatel,ou=people,dc=northwind-trading,dc=example
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+uid: dpatel
+cn: Dev Patel
+givenName: Dev
+sn: Patel
+displayName: Dev Patel
+title: IT Administrator
+mail: dev.patel@northwind-trading.example
+uidNumber: 10003
+gidNumber: 10000
+homeDirectory: /home/dpatel
+loginShell: /bin/bash
+userPassword: @PW_DPATEL@
+createTimestamp: 20190312082500Z
+modifyTimestamp: 20260611101544Z
+
+dn: uid=svc-backup,ou=services,dc=northwind-trading,dc=example
+objectClass: account
+objectClass: simpleSecurityObject
+uid: svc-backup
+description: Nightly backup job
+userPassword: @PW_SVCBACKUP@
+createTimestamp: 20190405170000Z
+modifyTimestamp: 20190405170000Z
+
+dn: cn=staff,ou=groups,dc=northwind-trading,dc=example
+objectClass: posixGroup
+cn: staff
+gidNumber: 10000
+memberUid: jsmith
+memberUid: mlopez
+memberUid: dpatel
+createTimestamp: 20190312081600Z
+modifyTimestamp: 20210118093000Z
+
+dn: cn=it-admins,ou=groups,dc=northwind-trading,dc=example
+objectClass: groupOfNames
+cn: it-admins
+description: Domain and server administrators
+member: uid=dpatel,ou=people,dc=northwind-trading,dc=example
+createTimestamp: 20190312081600Z
+modifyTimestamp: 20190312081600Z

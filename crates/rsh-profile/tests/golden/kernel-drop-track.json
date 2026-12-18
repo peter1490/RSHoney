@@ -1,0 +1,26 @@
+{
+  "answer": {
+    "message": null,
+    "connection": "reset",
+    "delay": {
+      "secs": 0,
+      "nanos": 800000
+    },
+    "annotations": {
+      "profile": "illustrative-gateway",
+      "route_id": "kernel-drop-track",
+      "source": "class",
+      "tier": "class",
+      "layer": "kernel",
+      "params": [],
+      "vuln": null,
+      "signature": "sig.track-probe",
+      "handoff": null,
+      "honeytokens": [],
+      "state_changes": [],
+      "credentials": [],
+      "handler": null,
+      "evidence": null
+    }
+  }
+}

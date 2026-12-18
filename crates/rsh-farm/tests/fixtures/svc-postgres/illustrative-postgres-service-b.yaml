@@ -1,0 +1,23 @@
+# UNVERIFIED — not captured from a reference system.
+# Second illustrative PostgreSQL service descriptor, differing from the first on purpose: another
+# engine persona (TLS refused, MD5 for everyone, other texts), GSS encryption answered by
+# closing, every captured class answered with one error, a tiny statement budget, no actor
+# state. Do not deploy.
+persona: illustrative-pg-decoy-b
+dialect: illustrative-pg-dialect
+gss_encryption: { answer: close }
+captured:
+  store: [command_execution, file_read, file_write]
+  max_statement_bytes: 1024
+  max_per_session: 4
+  rules:
+    - id: everything
+      classes: [command_execution, file_read, file_write, binary_function_creation,
+                extension_creation, outbound_connection]
+      answer: { kind: error, key: not_permitted }
+limits:
+  max_statements: 3
+  statements_exceeded_error: too_many_statements
+bridge:
+  event_queue: 64
+  cancel_grace_ms: 500

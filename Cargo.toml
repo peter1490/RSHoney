@@ -39,7 +39,7 @@ serde_yaml_ng = "0.10"
 sha1 = "0.11"
 sha2 = "0.11"
 smallvec = "1"
-sqlx = "0.9"
+sqlx = { version = "0.9", default-features = false }
 tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
@@ -56,6 +56,7 @@ rsh-core = { path = "crates/rsh-core" }
 rsh-tls = { path = "crates/rsh-tls" }
 rsh-http = { path = "crates/rsh-http" }
 rsh-http2 = { path = "crates/rsh-http2" }
+rsh-edge = { path = "crates/rsh-edge" }
 rsh-netstack = { path = "crates/rsh-netstack" }
 rsh-profile = { path = "crates/rsh-profile" }
 rsh-script = { path = "crates/rsh-script" }
@@ -86,6 +87,7 @@ rsh-proto-ssh = { path = "crates/rsh-proto-ssh" }
 rsh-proto-rdp = { path = "crates/rsh-proto-rdp" }
 rsh-proto-smb = { path = "crates/rsh-proto-smb" }
 rsh-proto-ike = { path = "crates/rsh-proto-ike" }
+rsh-proto-kerberos = { path = "crates/rsh-proto-kerberos" }
 rsh-proto-snmp = { path = "crates/rsh-proto-snmp" }
 rsh-proto-ldap = { path = "crates/rsh-proto-ldap" }
 rsh-proto-ftp = { path = "crates/rsh-proto-ftp" }

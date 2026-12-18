@@ -1,0 +1,29 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative MySQL service descriptor for the farm's tests. Every name refers to another
+# illustrative fixture; the answers and limits are invented. Do not deploy.
+persona: illustrative-my-decoy-a
+dialect: illustrative-my-dialect
+tls:
+  tls_persona: illustrative-modern
+  certificate: db
+captured:
+  store: [command_execution, file_read, file_write, binary_function_creation,
+          extension_creation, outbound_connection]
+  max_statement_bytes: 65536
+  max_per_session: 32
+  rules:
+    - id: server-files
+      classes: [file_read, file_write]
+      answer: { kind: error, key: file_not_permitted }
+    - id: code
+      classes: [command_execution, binary_function_creation, extension_creation]
+      answer: { kind: error, key: code_not_permitted }
+    - id: outbound
+      classes: [outbound_connection]
+      answer: { kind: recorded }
+limits:
+  max_statements: 200
+  statements_exceeded_error: too_many_statements
+bridge:
+  event_queue: 1024
+  cancel_grace_ms: 2000

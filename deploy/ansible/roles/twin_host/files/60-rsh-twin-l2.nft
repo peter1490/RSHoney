@@ -1,0 +1,17 @@
+#!/usr/sbin/nft -f
+# Managed by Ansible (role twin_host). Layer-2 guard of the twin bridges:
+# frames are never forwarded from one bridge port to another, so two twins of
+# the same network cannot talk to each other (invariant no-twin-to-twin of
+# deploy/zones/zones.yaml). A twin reaches only the bridge's own address,
+# where the fake internet answers. Deny only: this table permits nothing.
+
+table bridge rsh_twin_l2 {}
+delete table bridge rsh_twin_l2
+
+table bridge rsh_twin_l2 {
+  counter twin_l2_blocked { }
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+    meta ibrname "rshtw*" counter name "twin_l2_blocked" drop comment "guard:twin-l2"
+  }
+}

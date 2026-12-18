@@ -1,0 +1,2050 @@
+//! Search: root entry, scoped iteration in store order with index planning, filter
+//! evaluation under the work budget, access rules, attribute selection (special selectors,
+//! types-only, range retrieval), paging, server-side sort, size and time limits, abandon,
+//! continuation references, and the telemetry that says what the client learnt.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rsh_base::random_array;
+
+use super::persist::{self, PersistMode, Persistent, SyncParams, SyncRequest};
+use super::{Conn, Interrupt, PageState, Tpl, class_index, lossy};
+use crate::ber::{self, DecodeCtx, Reader, Tag};
+use crate::dn;
+use crate::eval::{EntryView, Evaluator, Tri};
+use crate::events::{AnomalyKind, EndReason, IdentityClass, LdapEvent, SearchEvent};
+use crate::filter::{Filter, SubstringPart};
+use crate::msg::{Control, PartialAttribute, ProtocolOp, SearchRequest, SearchResultEntry};
+use crate::octets::Octets;
+use crate::overlay::{OverlayEntry, PrincipalView};
+use crate::persona::{
+    AliasPolicy, AttributeOrder, ControlKind, CookieFormat, DeclaredResponse, NameCase, Outcome,
+    OutsideMode, TemplateInput,
+};
+use crate::schema::{self, RuleKind, Schema};
+use crate::store::{Attribute, DirectoryStore, Entry, EntryId, IndexQuery};
+
+/// A candidate entry: in the store, or added to the principal's overlay.
+#[derive(Clone, Debug)]
+pub(crate) enum Cand {
+    Store(EntryId),
+    Added(String),
+}
+
+/// One requested attribute description.
+#[derive(Clone, Debug)]
+struct Requested {
+    base_raw: String,
+    key: String,
+    range: Option<(usize, Option<usize>)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Selection {
+    all_user: bool,
+    all_op: bool,
+    explicit: Vec<Requested>,
+}
+
+impl Selection {
+    fn find(&self, key: &str) -> Option<&Requested> {
+        self.explicit.iter().find(|r| r.key == key)
+    }
+}
+
+fn parse_range(opt: &str) -> Option<(usize, Option<usize>)> {
+    let rest = opt.strip_prefix("range=").or_else(|| {
+        opt.to_ascii_lowercase()
+            .starts_with("range=")
+            .then(|| opt.get(6..).unwrap_or_default())
+    })?;
+    let (lo, hi) = rest.split_once('-')?;
+    let lo: usize = lo.trim().parse().ok()?;
+    let hi = if hi.trim() == "*" {
+        None
+    } else {
+        let h: usize = hi.trim().parse().ok()?;
+        if h < lo {
+            return None;
+        }
+        Some(h)
+    };
+    Some((lo, hi))
+}
+
+/// Sort key from a server-side sort control.
+#[derive(Clone, Debug)]
+struct SortKey {
+    key: String,
+    rule: Option<String>,
+    reverse: bool,
+}
+
+fn parse_paged(v: &[u8], ctx: &DecodeCtx) -> Option<(i64, Vec<u8>)> {
+    let mut r = Reader::new(v, ctx);
+    let seq = r.expect(Tag::SEQUENCE, "paged").ok()?;
+    let mut c = r.child(&seq).ok()?;
+    let size_t = c.expect(Tag::INTEGER, "size").ok()?;
+    let size = c.integer(&size_t).ok()?;
+    let cookie_t = c.read().ok()?;
+    if !cookie_t.tag.same_slot(&Tag::OCTET_STRING) {
+        return None;
+    }
+    let cookie = c.octets(&cookie_t).ok()?;
+    Some((size, cookie))
+}
+
+fn encode_paged(size: i64, cookie: &[u8]) -> Vec<u8> {
+    let mut c = Vec::new();
+    ber::push_tlv(
+        &mut c,
+        Tag::INTEGER,
+        &ber::int_content(size),
+        ber::LengthForm::Minimal,
+    );
+    ber::push_tlv(&mut c, Tag::OCTET_STRING, cookie, ber::LengthForm::Minimal);
+    ber::tlv(Tag::SEQUENCE, &c, ber::LengthForm::Minimal)
+}
+
+fn parse_sort(v: &[u8], ctx: &DecodeCtx, schema: &Schema) -> Option<Vec<SortKey>> {
+    let mut r = Reader::new(v, ctx);
+    let seq = r.expect(Tag::SEQUENCE, "sort keys").ok()?;
+    let mut c = r.child(&seq).ok()?;
+    let mut out = Vec::new();
+    while !c.is_empty() {
+        let k = c.expect(Tag::SEQUENCE, "sort key").ok()?;
+        let mut kr = c.child(&k).ok()?;
+        let at = kr.read().ok()?;
+        if !at.tag.same_slot(&Tag::OCTET_STRING) {
+            return None;
+        }
+        let attr = lossy(&kr.octets(&at).ok()?);
+        let mut rule = None;
+        let mut reverse = false;
+        if let Some(t) = kr.read_if(Tag::ctx(0, false)).ok()? {
+            rule = Some(lossy(&kr.octets(&t).ok()?));
+        }
+        if let Some(t) = kr.read_if(Tag::ctx(1, false)).ok()? {
+            reverse = kr.boolean(&t).ok()?;
+        }
+        out.push(SortKey {
+            key: schema.canonical(&attr),
+            rule,
+            reverse,
+        });
+        if out.len() > 16 {
+            return None;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn encode_sort_result(code: i64, attr: Option<&str>) -> Vec<u8> {
+    let mut c = Vec::new();
+    ber::push_tlv(
+        &mut c,
+        Tag::ENUMERATED,
+        &ber::int_content(code),
+        ber::LengthForm::Minimal,
+    );
+    if let Some(a) = attr {
+        ber::push_tlv(
+            &mut c,
+            Tag::ctx(0, false),
+            a.as_bytes(),
+            ber::LengthForm::Minimal,
+        );
+    }
+    ber::tlv(Tag::SEQUENCE, &c, ber::LengthForm::Minimal)
+}
+
+/// A persistent search request.
+struct PsearchReq {
+    types: i64,
+    changes_only: bool,
+    return_ecs: bool,
+    ecn_oid: Option<String>,
+    max: u32,
+}
+
+/// Target of a virtual list view request.
+#[derive(Clone, Debug)]
+enum VlvTarget {
+    Offset { offset: i64, content_count: i64 },
+    Value(Vec<u8>),
+}
+
+/// A virtual list view request.
+#[derive(Clone, Debug)]
+struct VlvRequest {
+    before: i64,
+    after: i64,
+    target: VlvTarget,
+    context: Option<Vec<u8>>,
+}
+
+/// The persona's VLV parameters.
+struct VlvSpec {
+    response_oid: String,
+    max_window: u32,
+    too_large_result: i64,
+    offset_range_result: i64,
+    sort_missing_result: i64,
+}
+
+fn parse_vlv(v: &[u8], ctx: &DecodeCtx) -> Option<VlvRequest> {
+    let mut r = Reader::new(v, ctx);
+    let seq = r.expect(Tag::SEQUENCE, "vlv").ok()?;
+    let mut c = r.child(&seq).ok()?;
+    let b = c.expect(Tag::INTEGER, "beforeCount").ok()?;
+    let before = c.integer(&b).ok()?;
+    let a = c.expect(Tag::INTEGER, "afterCount").ok()?;
+    let after = c.integer(&a).ok()?;
+    let t = c.read().ok()?;
+    let target = if t.tag == Tag::ctx(0, true) {
+        let mut o = c.child(&t).ok()?;
+        let off = o.expect(Tag::INTEGER, "offset").ok()?;
+        let offset = o.integer(&off).ok()?;
+        let cc = o.expect(Tag::INTEGER, "contentCount").ok()?;
+        let content_count = o.integer(&cc).ok()?;
+        VlvTarget::Offset {
+            offset,
+            content_count,
+        }
+    } else if t.tag.same_slot(&Tag::ctx(1, false)) {
+        VlvTarget::Value(c.octets(&t).ok()?)
+    } else {
+        return None;
+    };
+    let mut context = None;
+    if let Some(x) = c.read_if(Tag::OCTET_STRING).ok()? {
+        context = Some(c.octets(&x).ok()?);
+    }
+    Some(VlvRequest {
+        before,
+        after,
+        target,
+        context,
+    })
+}
+
+fn encode_vlv(target: i64, count: i64, result: i64, context: Option<&[u8]>) -> Vec<u8> {
+    let m = ber::LengthForm::Minimal;
+    let mut c = Vec::new();
+    ber::push_tlv(&mut c, Tag::INTEGER, &ber::int_content(target), m);
+    ber::push_tlv(&mut c, Tag::INTEGER, &ber::int_content(count), m);
+    ber::push_tlv(&mut c, Tag::ENUMERATED, &ber::int_content(result), m);
+    if let Some(x) = context {
+        ber::push_tlv(&mut c, Tag::OCTET_STRING, x, m);
+    }
+    ber::tlv(Tag::SEQUENCE, &c, m)
+}
+
+/// The filter carried by an assertion control value.
+fn parse_assertion(v: &[u8], ctx: &DecodeCtx) -> Option<Filter> {
+    let mut r = Reader::new(v, ctx);
+    let t = r.read().ok()?;
+    let f = crate::filter::decode_filter(
+        &r,
+        &t,
+        crate::filter::FilterLimits {
+            max_items: ctx.limits.max_filter_items,
+            max_depth: ctx.limits.max_filter_depth,
+        },
+    )
+    .ok()?;
+    r.is_empty().then_some(f)
+}
+
+/// A BOOLEAN control value.
+fn parse_boolean(v: &[u8], ctx: &DecodeCtx) -> Option<bool> {
+    let mut r = Reader::new(v, ctx);
+    let t = r.read().ok()?;
+    if t.tag != Tag::BOOLEAN || !r.is_empty() {
+        return None;
+    }
+    r.boolean(&t).ok()
+}
+
+/// Whether the subentries control (`(object class, visible)`) leaves `e` out.
+fn subentry_skip(rule: Option<&(String, bool)>, e: &Entry) -> bool {
+    let Some((oc, visible)) = rule else {
+        return false;
+    };
+    let is_sub = e.get("objectclass").is_some_and(|a| {
+        a.values
+            .iter()
+            .any(|v| v.bytes.eq_ignore_ascii_case(oc.as_bytes()))
+    });
+    is_sub != *visible
+}
+
+/// Whether `e` is an alias entry.
+fn is_alias(e: &Entry, ap: &AliasPolicy) -> bool {
+    e.get("objectclass").is_some_and(|a| {
+        a.values
+            .iter()
+            .any(|v| v.bytes.eq_ignore_ascii_case(ap.object_class.as_bytes()))
+    })
+}
+
+/// The position number of a candidate: 1-based load order for stored entries, then the
+/// principal's added entries in write order.
+fn cand_number(c: &Cand, view: Option<&PrincipalView>, store_len: u64) -> u64 {
+    match c {
+        Cand::Store(i) => u64::from(*i).saturating_add(1),
+        Cand::Added(n) => {
+            let pos = view.and_then(|v| v.entries.get_index_of(n)).unwrap_or(0) as u64;
+            store_len.saturating_add(1).saturating_add(pos)
+        }
+    }
+}
+
+/// The number an entry-id cookie carries.
+fn cookie_number(cookie: &[u8], little_endian: bool) -> u64 {
+    let mut b = [0u8; 8];
+    let n = cookie.len().min(8);
+    if little_endian {
+        if let (Some(dst), Some(src)) = (b.get_mut(..n), cookie.get(..n)) {
+            dst.copy_from_slice(src);
+        }
+        u64::from_le_bytes(b)
+    } else {
+        if let (Some(dst), Some(src)) = (b.get_mut(8 - n..), cookie.get(cookie.len() - n..)) {
+            dst.copy_from_slice(src);
+        }
+        u64::from_be_bytes(b)
+    }
+}
+
+fn encode_number_cookie(n: u64, length: u8, little_endian: bool) -> Vec<u8> {
+    let len = usize::from(length).min(8);
+    if little_endian {
+        n.to_le_bytes().get(..len).unwrap_or_default().to_vec()
+    } else {
+        n.to_be_bytes().get(8 - len..).unwrap_or_default().to_vec()
+    }
+}
+
+/// Index-assisted candidate ids for `f`, `None` when no index narrows it.
+fn plan(f: &Filter, store: &dyn DirectoryStore) -> Option<Vec<EntryId>> {
+    let schema = store.schema();
+    match f {
+        Filter::Equality(a) => {
+            let key = schema.canonical(&lossy(&a.attribute));
+            let norm = schema.normalize(&key, &a.value)?;
+            store.index_lookup(&key, IndexQuery::Equal(&norm))
+        }
+        Filter::Substrings(s) => {
+            let key = schema.canonical(&lossy(&s.attribute));
+            let syntax = schema.syntax(&key);
+            if !matches!(
+                syntax,
+                schema::Syntax::CaseIgnore | schema::Syntax::CaseExact | schema::Syntax::Octet
+            ) {
+                return None;
+            }
+            let SubstringPart::Initial(init) = s.parts.first()? else {
+                return None;
+            };
+            let norm = schema.normalize_syntax(syntax, init)?;
+            if norm.is_empty() || norm.ends_with(b" ") {
+                return None;
+            }
+            store.index_lookup(&key, IndexQuery::Prefix(&norm))
+        }
+        Filter::And(items) => items
+            .iter()
+            .filter_map(|i| plan(i, store))
+            .min_by_key(Vec::len),
+        Filter::Or(items) if !items.is_empty() => {
+            let mut all = Vec::new();
+            for i in items {
+                all.extend(plan(i, store)?);
+            }
+            all.sort_unstable();
+            all.dedup();
+            Some(all)
+        }
+        _ => None,
+    }
+}
+
+/// Where an attribute's values come from.
+pub(super) enum Src<'e> {
+    Stored(&'e Attribute),
+    Constructed(usize),
+    Root(usize),
+}
+
+pub(super) struct AttrRef<'e> {
+    name: Cow<'e, str>,
+    key: String,
+    operational: bool,
+    src: Src<'e>,
+}
+
+/// What rendering one entry revealed.
+#[derive(Default)]
+pub(super) struct Revealed {
+    tokens: Vec<(String, Option<String>)>,
+    sensitive: Vec<String>,
+}
+
+impl Conn {
+    pub(crate) fn overlay_view(&self) -> Option<PrincipalView> {
+        let principal = self.identity.principal()?;
+        let h = Arc::clone(&self.h);
+        let view = h.overlay()?.view(principal);
+        (!view.entries.is_empty()).then_some(view)
+    }
+
+    /// Entry `ndn` as the current principal sees it.
+    pub(crate) fn lookup_view<'s>(
+        store: &'s dyn DirectoryStore,
+        view: Option<&'s PrincipalView>,
+        ndn: &str,
+    ) -> Option<(Cow<'s, Entry>, Option<EntryId>)> {
+        let id = store.lookup(ndn);
+        if let Some(v) = view {
+            match v.get(ndn) {
+                Some(OverlayEntry::Deleted) => return None,
+                Some(OverlayEntry::Present(e)) => return Some((Cow::Borrowed(e), id)),
+                None => {}
+            }
+        }
+        let id = id?;
+        store.entry(id).map(|e| (Cow::Borrowed(e), Some(id)))
+    }
+
+    /// Display DN of the closest existing ancestor of `ndn`.
+    pub(crate) fn closest(
+        store: &dyn DirectoryStore,
+        view: Option<&PrincipalView>,
+        ndn: &str,
+    ) -> String {
+        let mut cur = ndn;
+        loop {
+            let (_, parent) = dn::split_first(cur);
+            if parent.is_empty() {
+                return String::new();
+            }
+            if let Some((e, _)) = Self::lookup_view(store, view, parent) {
+                return e.dn.to_string();
+            }
+            cur = parent;
+        }
+    }
+
+    pub(crate) fn entry_hidden(&self, entry: &Entry, id: Option<EntryId>) -> bool {
+        match self
+            .cp
+            .hidden_entries
+            .get(class_index(self.identity.class()))
+            .and_then(Option::as_ref)
+        {
+            Some(f) => self.eval_plain(f, entry, id),
+            None => false,
+        }
+    }
+
+    pub(super) fn selection(&self, attrs: &[Octets], schema: &Schema) -> Selection {
+        let sel = &self.p.search.selectors;
+        let mut s = Selection::default();
+        if attrs.is_empty() {
+            s.all_user = true;
+            return s;
+        }
+        let mut only_none = true;
+        for a in attrs {
+            let text = lossy(a);
+            if text == sel.no_attributes {
+                continue;
+            }
+            only_none = false;
+            if text == sel.all_user {
+                s.all_user = true;
+            } else if sel.all_operational.as_deref() == Some(text.as_str()) {
+                s.all_op = true;
+            } else {
+                let mut parts = text.split(';');
+                let base_raw = parts.next().unwrap_or_default().to_owned();
+                let range = parts.find_map(parse_range);
+                s.explicit.push(Requested {
+                    key: schema.canonical(&base_raw),
+                    base_raw,
+                    range,
+                });
+            }
+        }
+        let _ = only_none;
+        s
+    }
+
+    /// Attributes of an entry (stored, then constructed) with their keys.
+    pub(super) fn attr_refs<'e>(
+        &self,
+        store: &'e dyn DirectoryStore,
+        entry: &'e Entry,
+        id: Option<EntryId>,
+    ) -> Vec<AttrRef<'e>> {
+        let schema = store.schema();
+        let mut out: Vec<AttrRef<'e>> = entry
+            .attributes
+            .iter()
+            .map(|a| AttrRef {
+                name: Cow::Borrowed(&*a.name),
+                key: a.key.to_string(),
+                operational: schema.is_operational(&a.key),
+                src: Src::Stored(a),
+            })
+            .collect();
+        if id.is_some() {
+            for (ri, r) in store.constructed_rules().iter().enumerate() {
+                let key = schema.canonical(r.attribute());
+                if out.iter().any(|x| x.key == key) {
+                    continue;
+                }
+                out.push(AttrRef {
+                    name: Cow::Owned(
+                        schema
+                            .attr(r.attribute())
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| r.attribute().to_owned()),
+                    ),
+                    key,
+                    operational: r.operational(),
+                    src: Src::Constructed(ri),
+                });
+            }
+        }
+        out
+    }
+
+    /// Renders an entry with the selection, access rules and range options.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render(
+        &self,
+        store: &dyn DirectoryStore,
+        dn_text: &str,
+        ndn: &str,
+        refs: Vec<AttrRef<'_>>,
+        id: Option<EntryId>,
+        sel: &Selection,
+        types_only: bool,
+        root_values: &[Vec<(Vec<u8>, Option<String>)>],
+    ) -> (SearchResultEntry, Revealed) {
+        let mut rev = Revealed::default();
+        let now = self.env.now();
+        let schema = store.schema();
+        let selected = |r: &AttrRef<'_>| -> bool {
+            if self.hidden_attr_on(&r.key, ndn) {
+                return false;
+            }
+            if sel.find(&r.key).is_some() {
+                return true;
+            }
+            if r.operational {
+                sel.all_op
+            } else {
+                sel.all_user
+            }
+        };
+        let mut chosen: Vec<&AttrRef<'_>> = refs.iter().filter(|r| selected(r)).collect();
+        if self.p.search.attribute_order == AttributeOrder::Request {
+            let pos = |r: &AttrRef<'_>| {
+                sel.explicit
+                    .iter()
+                    .position(|x| x.key == r.key)
+                    .unwrap_or(usize::MAX)
+            };
+            chosen.sort_by_key(|r| pos(r));
+        }
+        let mut attrs = Vec::new();
+        for r in chosen {
+            let values: Vec<(Vec<u8>, Option<String>)> = match &r.src {
+                Src::Stored(a) => a
+                    .values
+                    .iter()
+                    .map(|v| (v.bytes.to_vec(), v.token.as_deref().map(str::to_owned)))
+                    .collect(),
+                Src::Constructed(ri) => match id {
+                    Some(id) => store
+                        .constructed_values(id, *ri, now)
+                        .into_iter()
+                        .map(|v| (v, None))
+                        .collect(),
+                    None => Vec::new(),
+                },
+                Src::Root(i) => root_values.get(*i).cloned().unwrap_or_default(),
+            };
+            if values.is_empty() {
+                continue;
+            }
+            let req = sel.find(&r.key);
+            let base_name = match (self.p.search.attribute_names, req) {
+                (NameCase::AsRequested, Some(q)) => q.base_raw.clone(),
+                _ => r.name.to_string(),
+            };
+            let n = values.len();
+            let range_policy = self.p.search.range;
+            let (lo, hi, ranged) = match (req.and_then(|q| q.range), range_policy) {
+                (Some((lo, hi)), rp) => {
+                    if lo >= n {
+                        continue;
+                    }
+                    let mut h = hi.unwrap_or(n - 1).min(n - 1);
+                    if let Some(rp) = rp {
+                        h = h.min(lo + rp.max_values as usize - 1);
+                    }
+                    (lo, h, true)
+                }
+                (None, Some(rp)) if rp.automatic && n > rp.max_values as usize => {
+                    (0, rp.max_values as usize - 1, true)
+                }
+                _ => (0, n - 1, false),
+            };
+            let name = if ranged {
+                if hi + 1 == n {
+                    format!("{base_name};range={lo}-*")
+                } else {
+                    format!("{base_name};range={lo}-{hi}")
+                }
+            } else {
+                base_name
+            };
+            let slice = values.get(lo..=hi).unwrap_or_default();
+            let mut out_vals = Vec::new();
+            if !types_only {
+                for (v, tok) in slice {
+                    if let Some(t) = tok {
+                        rev.tokens.push((t.clone(), Some(r.name.to_string())));
+                    }
+                    out_vals.push(Octets(v.clone()));
+                }
+                if schema.is_sensitive(&r.key) {
+                    rev.sensitive.push(r.name.to_string());
+                }
+            }
+            attrs.push(PartialAttribute {
+                name: Octets::from(name),
+                values: out_vals,
+            });
+        }
+        (
+            SearchResultEntry {
+                dn: Octets::from(dn_text),
+                attributes: attrs,
+            },
+            rev,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn search_done(
+        &mut self,
+        id: i64,
+        outcome: Outcome,
+        tpl: &Tpl,
+        mut ev: SearchEvent,
+        controls: Option<Vec<Control>>,
+        t0: Duration,
+        referral: Option<Vec<Octets>>,
+    ) -> Result<(), EndReason> {
+        let mut res = self.result(outcome, tpl);
+        if referral.is_some() {
+            res.referral = referral;
+        }
+        ev.outcome = outcome;
+        ev.result_code = res.code;
+        self.summary.shapes.extend(ev.shapes.iter().cloned());
+        self.summary
+            .honeytokens
+            .extend(ev.honeytokens.iter().cloned());
+        self.emit(LdapEvent::Search(Box::new(ev)));
+        self.pace(self.p.pacing.search, t0).await;
+        self.send_msg(id, ProtocolOp::SearchResultDone(res), controls)
+            .await
+    }
+
+    fn new_cookie(&mut self) -> Vec<u8> {
+        match self.p.paging.as_ref().map(|p| p.cookie) {
+            Some(CookieFormat::Random { length }) => {
+                let mut v = vec![0u8; usize::from(length)];
+                self.env.fill_random(&mut v);
+                v
+            }
+            Some(CookieFormat::Counter { length, start }) => {
+                let n = start.wrapping_add(self.cookie_counter);
+                self.cookie_counter = self.cookie_counter.wrapping_add(1);
+                let bytes = n.to_be_bytes();
+                let len = usize::from(length);
+                if len <= 8 {
+                    bytes.get(8 - len..).unwrap_or_default().to_vec()
+                } else {
+                    let mut v = vec![0u8; len - 8];
+                    v.extend_from_slice(&bytes);
+                    v
+                }
+            }
+            Some(CookieFormat::EntryId { length, .. }) => {
+                // Without a last entry (nothing sent yet), the counter stands in.
+                self.cookie_counter = self.cookie_counter.wrapping_add(1);
+                encode_number_cookie(self.cookie_counter, length, true)
+            }
+            None => random_array::<8>(self.env.as_ref()).to_vec(),
+        }
+    }
+
+    fn signature(req: &SearchRequest, filter_raw: &[u8]) -> u64 {
+        let mut h = DefaultHasher::new();
+        req.base.hash(&mut h);
+        req.scope.hash(&mut h);
+        req.deref.hash(&mut h);
+        req.types_only.hash(&mut h);
+        filter_raw.hash(&mut h);
+        req.attributes.hash(&mut h);
+        h.finish()
+    }
+
+    /// The outcome for an invalid request field: its own when the persona defines it, else
+    /// `search.bad_scope`.
+    fn or_bad_scope(&self, o: Outcome) -> Outcome {
+        if self.p.defines(o) {
+            o
+        } else {
+            self.p.search.bad_scope
+        }
+    }
+
+    /// Records a search that stays open (no SearchResultDone yet).
+    fn search_opened(&mut self, ev: SearchEvent) {
+        self.summary.shapes.extend(ev.shapes.iter().cloned());
+        self.summary
+            .honeytokens
+            .extend(ev.honeytokens.iter().cloned());
+        self.emit(LdapEvent::Search(Box::new(ev)));
+    }
+
+    /// A response control built from a persona template.
+    fn declared_control(&mut self, r: &DeclaredResponse, request: Option<&Octets>) -> Control {
+        let env = Arc::clone(&self.env);
+        let mut random = |b: &mut [u8]| env.fill_random(b);
+        let mut counter = self.template_counter;
+        let value = r.value.as_ref().map(|t| {
+            Octets(t.encode(&mut TemplateInput {
+                random: &mut random,
+                counter: &mut counter,
+                request_value: request.map(|v| v.0.as_slice()).unwrap_or_default(),
+            }))
+        });
+        self.template_counter = counter;
+        Control {
+            oid: Octets::from(r.oid.as_str()),
+            criticality: r.criticality,
+            value,
+        }
+    }
+
+    /// Follows aliases from `entry` (RFC 4512 §2.6) within the persona's hop limit.
+    #[allow(clippy::type_complexity)]
+    fn follow_alias<'s>(
+        &self,
+        store: &'s dyn DirectoryStore,
+        view: Option<&'s PrincipalView>,
+        start: (Cow<'s, Entry>, Option<EntryId>),
+        ap: &AliasPolicy,
+    ) -> Result<(Cow<'s, Entry>, Option<EntryId>), (Outcome, String)> {
+        let schema = store.schema();
+        let target_key = schema.canonical(&ap.target_attribute);
+        let mut cur = start;
+        let mut visited: Vec<String> = Vec::new();
+        loop {
+            if !is_alias(&cur.0, ap) {
+                return Ok(cur);
+            }
+            if visited.len() >= ap.max_hops as usize || visited.iter().any(|v| **v == *cur.0.ndn) {
+                return Err((Outcome::AliasDereferencingProblem, String::new()));
+            }
+            visited.push(cur.0.ndn.to_string());
+            let Some(target) = cur.0.get(&target_key).and_then(|a| a.values.first()) else {
+                return Err((Outcome::AliasProblem, String::new()));
+            };
+            let Ok(tndn) = schema.normalize_dn(&target.bytes) else {
+                return Err((Outcome::AliasProblem, String::new()));
+            };
+            match Self::lookup_view(store, view, &tndn) {
+                Some((e, eid)) if !self.entry_hidden(&e, eid) => cur = (e, eid),
+                _ => {
+                    return Err((Outcome::AliasProblem, Self::closest(store, view, &tndn)));
+                }
+            }
+        }
+    }
+
+    /// Replaces alias entries among `cands` by the entries they name (and, for subtree
+    /// scopes, those entries' subtrees), without duplicates.
+    fn deref_candidates(
+        &self,
+        store: &dyn DirectoryStore,
+        view: Option<&PrincipalView>,
+        cands: Vec<Cand>,
+        scope: i64,
+        ap: &AliasPolicy,
+    ) -> Result<Vec<Cand>, Outcome> {
+        let mut out: Vec<Cand> = Vec::with_capacity(cands.len());
+        let mut seen_ids: HashSet<EntryId> = HashSet::new();
+        let mut seen_added: HashSet<String> = HashSet::new();
+        let mut push = |c: Cand, out: &mut Vec<Cand>| match &c {
+            Cand::Store(i) => {
+                if seen_ids.insert(*i) {
+                    out.push(c);
+                }
+            }
+            Cand::Added(n) => {
+                if seen_added.insert(n.clone()) {
+                    out.push(c);
+                }
+            }
+        };
+        let mut derefs: u32 = 0;
+        let limit = self.p.limits.max_examined_entries as usize;
+        for c in cands {
+            let Some((e, eid)) = self.resolve(store, view, &c) else {
+                continue;
+            };
+            if !is_alias(&e, ap) {
+                push(c, &mut out);
+                continue;
+            }
+            derefs = derefs.saturating_add(1);
+            if derefs > ap.max_dereferenced {
+                return Err(Outcome::AliasDereferencingProblem);
+            }
+            let Ok((te, tid)) = self.follow_alias(store, view, (e, eid), ap) else {
+                // Dangling or looping aliases are skipped while searching.
+                continue;
+            };
+            let added = tid.is_none() || view.is_some_and(|v| v.get(&te.ndn).is_some());
+            let target = match tid {
+                Some(t) if !added || store.entry(t).is_some() => Cand::Store(t),
+                _ => Cand::Added(te.ndn.to_string()),
+            };
+            push(target, &mut out);
+            if scope >= 2
+                && let Some(t) = tid
+            {
+                let mut ids = Vec::new();
+                store.subtree(t, &mut ids);
+                for i in ids.into_iter().skip(1) {
+                    push(Cand::Store(i), &mut out);
+                    if out.len() > limit {
+                        return Err(self.p.search.work_exhausted);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn search(
+        &mut self,
+        id: i64,
+        req: SearchRequest,
+        controls: Vec<Control>,
+        filter_raw: Vec<u8>,
+    ) -> Result<(), EndReason> {
+        let t0 = self.env.monotonic();
+        self.summary.searches = self.summary.searches.saturating_add(1);
+        let h = Arc::clone(&self.h);
+        let p = Arc::clone(&self.p);
+        let store = h.directory();
+        let schema = store.schema();
+        let shapes = h.shapes().map(|s| s.classify(&req)).unwrap_or_default();
+        let mut ev = SearchEvent {
+            message_id: id,
+            base: req.base.clone(),
+            scope: req.scope,
+            deref: req.deref,
+            size_limit: req.size_limit,
+            time_limit: req.time_limit,
+            types_only: req.types_only,
+            filter: req.filter.to_string(),
+            filter_raw: Octets(filter_raw.clone()),
+            filter_parsed: req.filter.clone(),
+            attributes: req.attributes.clone(),
+            controls: controls.clone(),
+            identity: self.identity.class(),
+            principal: self.identity.principal().map(str::to_owned),
+            outcome: Outcome::Success,
+            result_code: 0,
+            root_dse: false,
+            entries: 0,
+            references: 0,
+            object_classes: Default::default(),
+            sensitive_attributes: Default::default(),
+            honeytokens: Default::default(),
+            shapes,
+            page_size: None,
+            more_pages: false,
+            examined: 0,
+            abandoned: false,
+        };
+        let mut tpl = Tpl {
+            dn: lossy(&req.base),
+            ..Tpl::default()
+        };
+        // Request fields.
+        let scope_ok = (0..=2).contains(&req.scope) || (req.scope == 3 && p.search.children_scope);
+        let bad = if !scope_ok {
+            Some(p.search.bad_scope)
+        } else if !(0..=3).contains(&req.deref) {
+            Some(self.or_bad_scope(Outcome::SearchBadDeref))
+        } else if req.size_limit < 0 {
+            Some(self.or_bad_scope(Outcome::SearchBadSizeLimit))
+        } else if req.time_limit < 0 {
+            Some(self.or_bad_scope(Outcome::SearchBadTimeLimit))
+        } else {
+            None
+        };
+        if let Some(o) = bad {
+            return self.search_done(id, o, &tpl, ev, None, t0, None).await;
+        }
+        // Controls.
+        let ctx = DecodeCtx::new(p.limits.decode, p.tolerance);
+        let mut paged: Option<(i64, Vec<u8>, String)> = None;
+        let mut sort: Option<(Vec<SortKey>, ControlKind, String, bool)> = None;
+        let mut manage = false;
+        let mut assertion: Option<Filter> = None;
+        let mut psearch: Option<PsearchReq> = None;
+        let mut sync: Option<(SyncRequest, SyncParams, u32)> = None;
+        let mut vlv: Option<(VlvRequest, VlvSpec)> = None;
+        let mut declared: Vec<Control> = Vec::new();
+        let mut subentries: Option<(String, bool)> = None;
+        for c in &controls {
+            let oid = lossy(&c.oid);
+            let kind = p
+                .controls
+                .iter()
+                .find(|s| s.oid == oid)
+                .map(|s| s.kind.clone());
+            let value = c.value.as_ref().map(|v| v.0.as_slice());
+            let mut fail: Option<Outcome> = None;
+            match kind {
+                None => {
+                    self.anomaly(
+                        AnomalyKind::UnknownControl,
+                        Some(id),
+                        oid.clone(),
+                        Vec::new(),
+                        &[],
+                    );
+                    if c.critical() {
+                        tpl.oid = oid.clone();
+                        fail = Some(Outcome::UnavailableCriticalExtension);
+                    }
+                }
+                Some(ControlKind::PagedResults) => match value.and_then(|v| parse_paged(v, &ctx)) {
+                    Some((size, cookie)) if size >= 0 => paged = Some((size, cookie, oid.clone())),
+                    _ => fail = Some(Outcome::PagingBadValue),
+                },
+                Some(k @ ControlKind::ServerSort { .. }) => {
+                    match value.and_then(|v| parse_sort(v, &ctx, schema)) {
+                        Some(keys) => sort = Some((keys, k, oid.clone(), c.critical())),
+                        None => fail = Some(Outcome::ProtocolError),
+                    }
+                }
+                Some(ControlKind::ManageDsaIt) => manage = true,
+                Some(ControlKind::Ignore) => {}
+                Some(ControlKind::Subentries { object_class }) => {
+                    match value.and_then(|v| parse_boolean(v, &ctx)) {
+                        Some(b) => subentries = Some((object_class, b)),
+                        None => fail = Some(Outcome::ProtocolError),
+                    }
+                }
+                Some(ControlKind::Assertion) => {
+                    match value.and_then(|v| parse_assertion(v, &ctx)) {
+                        Some(f) => assertion = Some(f),
+                        None => fail = Some(Outcome::ProtocolError),
+                    }
+                }
+                Some(ControlKind::PersistentSearch {
+                    ecn_oid,
+                    max_per_connection,
+                }) => match value.and_then(|v| persist::parse_psearch(v, &ctx)) {
+                    Some((types, changes_only, return_ecs)) => {
+                        psearch = Some(PsearchReq {
+                            types,
+                            changes_only,
+                            return_ecs,
+                            ecn_oid,
+                            max: max_per_connection,
+                        })
+                    }
+                    None => fail = Some(Outcome::ProtocolError),
+                },
+                Some(ControlKind::ContentSync {
+                    state_oid,
+                    done_oid,
+                    info_name,
+                    uuid_attribute,
+                    cookie_template,
+                    max_per_connection,
+                }) => match value.and_then(|v| persist::parse_sync_request(v, &ctx)) {
+                    Some(r) => {
+                        sync = Some((
+                            r,
+                            SyncParams {
+                                state_oid,
+                                done_oid,
+                                info_name,
+                                uuid_attribute,
+                                cookie_template,
+                            },
+                            max_per_connection,
+                        ))
+                    }
+                    None => fail = Some(Outcome::ProtocolError),
+                },
+                Some(ControlKind::Vlv {
+                    response_oid,
+                    max_window,
+                    too_large_result,
+                    offset_range_result,
+                    sort_missing_result,
+                }) => match value.and_then(|v| parse_vlv(v, &ctx)) {
+                    Some(r) => {
+                        vlv = Some((
+                            r,
+                            VlvSpec {
+                                response_oid,
+                                max_window,
+                                too_large_result,
+                                offset_range_result,
+                                sort_missing_result,
+                            },
+                        ))
+                    }
+                    None => fail = Some(Outcome::ProtocolError),
+                },
+                Some(ControlKind::Declared {
+                    privileged_only,
+                    response,
+                }) => {
+                    if privileged_only && self.identity.class() != IdentityClass::Privileged {
+                        if c.critical() {
+                            tpl.oid = oid.clone();
+                            fail = Some(Outcome::ControlDenied);
+                        }
+                    } else if let Some(r) = response {
+                        let ctl = self.declared_control(&r, c.value.as_ref());
+                        declared.push(ctl);
+                    }
+                }
+            }
+            if let Some(o) = fail {
+                return self.search_done(id, o, &tpl, ev, None, t0, None).await;
+            }
+        }
+        let sel = self.selection(&req.attributes, schema);
+        // Root entry.
+        if req.base.is_empty() {
+            if req.scope != 0 {
+                return self
+                    .search_done(id, Outcome::RootDseNonBase, &tpl, ev, None, t0, None)
+                    .await;
+            }
+            return self.root_dse(id, &req, &sel, &tpl, ev, t0).await;
+        }
+        let policy = self.class_policy().clone();
+        if !policy.search {
+            return self
+                .search_done(id, policy.denied, &tpl, ev, None, t0, None)
+                .await;
+        }
+        let Ok(base_ndn) = schema.normalize_dn(&req.base) else {
+            return self
+                .search_done(id, Outcome::InvalidDnSyntax, &tpl, ev, None, t0, None)
+                .await;
+        };
+        if !store
+            .naming_contexts()
+            .iter()
+            .any(|nc| dn::is_under(&base_ndn, nc))
+        {
+            return match &p.referrals.outside {
+                OutsideMode::NoSuchObject => {
+                    self.search_done(id, Outcome::OutsideNamingContexts, &tpl, ev, None, t0, None)
+                        .await
+                }
+                OutsideMode::Referral { urls } => {
+                    let dn_text = tpl.dn.clone();
+                    let refs = urls
+                        .iter()
+                        .map(|u| {
+                            Octets::from(crate::persona::expand_template(u, &|n| {
+                                (n == "dn").then(|| dn_text.clone())
+                            }))
+                        })
+                        .collect();
+                    self.search_done(id, Outcome::Referral, &tpl, ev, None, t0, Some(refs))
+                        .await
+                }
+            };
+        }
+        if req.scope != 0
+            && p.search
+                .base_only_entries
+                .iter()
+                .any(|d| schema.normalize_dn(d.as_bytes()).ok().as_deref() == Some(&*base_ndn))
+        {
+            return self
+                .search_done(id, Outcome::RootDseNonBase, &tpl, ev, None, t0, None)
+                .await;
+        }
+        let view = self.overlay_view();
+        let base = match Self::lookup_view(store, view.as_ref(), &base_ndn) {
+            Some((e, bid)) if !self.entry_hidden(&e, bid) => (e, bid),
+            _ => {
+                tpl.matched = Self::closest(store, view.as_ref(), &base_ndn);
+                return self
+                    .search_done(id, Outcome::NoSuchObject, &tpl, ev, None, t0, None)
+                    .await;
+            }
+        };
+        // Aliases: the base, then (later) the entries searched.
+        let aliases = p.aliases.clone();
+        let deref_base = matches!(req.deref, 2 | 3);
+        let deref_searching = matches!(req.deref, 1 | 3) && aliases.is_some();
+        let base = match (&aliases, deref_base) {
+            (Some(ap), true) => match self.follow_alias(store, view.as_ref(), base, ap) {
+                Ok(b) => b,
+                Err((o, matched)) => {
+                    tpl.matched = matched;
+                    return self.search_done(id, o, &tpl, ev, None, t0, None).await;
+                }
+            },
+            _ => base,
+        };
+        let base_ndn = base.0.ndn.to_string();
+        let base_id = base.1;
+        let base_added = base_id.is_none()
+            || view
+                .as_ref()
+                .is_some_and(|v| v.get(&base_ndn).is_some() && store.lookup(&base_ndn).is_none());
+        // Access-aware evaluator.
+        let hidden_fn = self.hidden_keys();
+        let self_only = self.self_only_keys();
+        let bound = self.bound_ndn.clone();
+        let entry_rule = move |k: &str, e: &Entry| -> bool {
+            self_only.contains(k) && bound.as_deref() != Some(&*e.ndn)
+        };
+        let evaluator = Evaluator::new(
+            store,
+            &p.matching,
+            &*hidden_fn,
+            self.env.now(),
+            p.limits.max_filter_steps,
+        )
+        .with_entry_hidden(&entry_rule);
+        if let Some(f) = &assertion
+            && !matches!(
+                evaluator.eval(
+                    f,
+                    EntryView {
+                        entry: &base.0,
+                        id: base_id
+                    }
+                ),
+                Ok(Tri::True)
+            )
+        {
+            return self
+                .search_done(id, Outcome::AssertionFailed, &tpl, ev, None, t0, None)
+                .await;
+        }
+        drop(base);
+        // Searches that stay open.
+        let open_max = psearch
+            .as_ref()
+            .map(|x| x.max)
+            .or(sync.as_ref().map(|x| x.2));
+        if let Some(max) = open_max
+            && self.persist.len() >= max as usize
+        {
+            return self
+                .search_done(id, Outcome::SearchEnded, &tpl, ev, None, t0, None)
+                .await;
+        }
+        let current_seq = self.overlay_seq();
+        let open_entry = |mode: PersistMode| Persistent {
+            message_id: id,
+            mode,
+            base_ndn: base_ndn.clone(),
+            scope: req.scope,
+            filter: req.filter.clone(),
+            attributes: req.attributes.clone(),
+            types_only: req.types_only,
+            seen: current_seq,
+        };
+        if let Some((sr, sp, _)) = &sync
+            && let Some(cookie) = &sr.cookie
+        {
+            let since = persist::parse_cookie(&sp.cookie_template, cookie)
+                .filter(|s| self.sync_cookie_usable(*s));
+            let Some(since) = since else {
+                return self
+                    .search_done(id, Outcome::SyncRefreshRequired, &tpl, ev, None, t0, None)
+                    .await;
+            };
+            let ps = open_entry(PersistMode::Sync(sp.clone()));
+            let n = self.sync_incremental(&ps, since).await?;
+            ev.entries = n;
+            let cookie_now = persist::render_cookie(&sp.cookie_template, current_seq);
+            if sr.mode == 1 {
+                let mut resp = declared;
+                resp.push(Control {
+                    oid: Octets::from(sp.done_oid.as_str()),
+                    criticality: None,
+                    value: Some(Octets(persist::sync_done(&cookie_now, true))),
+                });
+                return self
+                    .search_done(id, Outcome::Success, &tpl, ev, Some(resp), t0, None)
+                    .await;
+            }
+            self.send_msg(
+                id,
+                ProtocolOp::IntermediateResponse {
+                    name: sp.info_name.as_deref().map(Octets::from),
+                    value: Some(Octets(persist::sync_info_refresh_done(&cookie_now))),
+                },
+                None,
+            )
+            .await?;
+            self.persist.push(ps);
+            self.search_opened(ev);
+            return Ok(());
+        }
+        // Paging state.
+        let sig = Self::signature(&req, &filter_raw);
+        let mut offset = 0usize;
+        let mut resume_after: Option<u64> = None;
+        let mut page_size: Option<usize> = None;
+        let entry_id_cookie = match p.paging.as_ref().map(|pp| pp.cookie) {
+            Some(CookieFormat::EntryId {
+                length,
+                little_endian,
+            }) => Some((length, little_endian)),
+            _ => None,
+        };
+        if let Some((size, cookie, oid)) = &paged {
+            let paging = p.paging.clone();
+            let resp_ctl = |cookie: Vec<u8>, total: i64| Control {
+                oid: Octets::from(oid.as_str()),
+                criticality: p.encoding.explicit_false_criticality.then_some(false),
+                value: Some(Octets(encode_paged(total, &cookie))),
+            };
+            let zero_cookie = paging
+                .as_ref()
+                .and_then(|pp| pp.zero_size_cookie.as_deref())
+                .and_then(|h| hex::decode(h).ok());
+            if let Some(z) = &zero_cookie
+                && ((*size == 0 && cookie.is_empty()) || z == cookie)
+            {
+                return self
+                    .search_done(
+                        id,
+                        Outcome::Success,
+                        &tpl,
+                        ev,
+                        Some(vec![resp_ctl(z.clone(), 0)]),
+                        t0,
+                        None,
+                    )
+                    .await;
+            }
+            if !cookie.is_empty() {
+                match self.pages.iter().position(|s| s.cookie == *cookie) {
+                    None => {
+                        let old = entry_id_cookie.is_some_and(|(_, le)| {
+                            let n = cookie_number(cookie, le);
+                            self.pages.iter().any(|s| cookie_number(&s.cookie, le) > n)
+                        });
+                        let o = if old {
+                            Outcome::PagingOldCookie
+                        } else {
+                            Outcome::PagingInvalidCookie
+                        };
+                        return self.search_done(id, o, &tpl, ev, None, t0, None).await;
+                    }
+                    Some(i) => {
+                        let st = self.pages.remove(i);
+                        if paging.as_ref().is_some_and(|pp| pp.strict_cookie) && st.signature != sig
+                        {
+                            return self
+                                .search_done(
+                                    id,
+                                    Outcome::PagingInvalidCookie,
+                                    &tpl,
+                                    ev,
+                                    None,
+                                    t0,
+                                    None,
+                                )
+                                .await;
+                        }
+                        offset = st.offset;
+                        resume_after = st.last_id;
+                        if *size == 0 && paging.as_ref().is_some_and(|pp| pp.zero_size_abandon) {
+                            return self
+                                .search_done(id, Outcome::PagingAbandoned, &tpl, ev, None, t0, None)
+                                .await;
+                        }
+                    }
+                }
+            }
+            if *size == 0 {
+                return self
+                    .search_done(
+                        id,
+                        Outcome::Success,
+                        &tpl,
+                        ev,
+                        Some(vec![resp_ctl(Vec::new(), 0)]),
+                        t0,
+                        None,
+                    )
+                    .await;
+            }
+            let max = paging
+                .as_ref()
+                .map(|pp| pp.max_page_size)
+                .unwrap_or(u32::MAX);
+            let ps = usize::try_from(*size)
+                .unwrap_or(usize::MAX)
+                .min(max as usize);
+            page_size = Some(ps);
+            ev.page_size = Some(ps as u32);
+        }
+        // Candidates.
+        let mut cands: Vec<Cand> = Vec::new();
+        match req.scope {
+            0 => cands.push(match base_id {
+                Some(b) if !base_added => Cand::Store(b),
+                _ => Cand::Added(base_ndn.clone()),
+            }),
+            1 => {
+                if let Some(b) = base_id.filter(|_| !base_added) {
+                    cands.extend(store.children(b).into_iter().map(Cand::Store));
+                }
+            }
+            _ => {
+                let planned = if deref_searching {
+                    None
+                } else {
+                    plan(&req.filter, store)
+                };
+                match planned {
+                    Some(mut ids) => {
+                        if let Some(v) = &view {
+                            ids.extend(v.entries.keys().filter_map(|k| store.lookup(k)));
+                            ids.sort_unstable();
+                            ids.dedup();
+                        }
+                        cands.extend(
+                            ids.into_iter()
+                                .filter(|&i| {
+                                    store.entry(i).is_some_and(|e| {
+                                        Self::in_scope(&e.ndn, &base_ndn, req.scope)
+                                    })
+                                })
+                                .map(Cand::Store),
+                        );
+                    }
+                    None => {
+                        if let Some(b) = base_id.filter(|_| !base_added) {
+                            let mut ids = Vec::new();
+                            store.subtree(b, &mut ids);
+                            cands.extend(
+                                ids.into_iter()
+                                    .filter(|&i| req.scope != 3 || i != b)
+                                    .map(Cand::Store),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if req.scope != 0
+            && let Some(v) = &view
+        {
+            for (k, e) in &v.entries {
+                if let OverlayEntry::Present(_) = e
+                    && store.lookup(k).is_none()
+                    && Self::in_scope(k, &base_ndn, req.scope)
+                    && !cands.iter().any(|c| matches!(c, Cand::Added(x) if x == k))
+                {
+                    cands.push(Cand::Added(k.clone()));
+                }
+            }
+        }
+        if deref_searching
+            && req.scope != 0
+            && let Some(ap) = &aliases
+        {
+            match self.deref_candidates(store, view.as_ref(), cands, req.scope, ap) {
+                Ok(c) => cands = c,
+                Err(o) => return self.search_done(id, o, &tpl, ev, None, t0, None).await,
+            }
+        }
+        // Limits.
+        let mut size_limit: Option<u64> = (req.size_limit > 0).then_some(req.size_limit as u64);
+        let bypass = paged.is_some() && p.paging.as_ref().is_some_and(|pp| pp.bypasses_size_limit);
+        if policy.size_limit > 0 && !bypass {
+            let s = u64::from(policy.size_limit);
+            size_limit = Some(size_limit.map_or(s, |c| c.min(s)));
+        }
+        let mut time_limit: Option<Duration> =
+            (req.time_limit > 0).then(|| Duration::from_secs(req.time_limit as u64));
+        if policy.time_limit_secs > 0 {
+            let t = Duration::from_secs(u64::from(policy.time_limit_secs));
+            time_limit = Some(time_limit.map_or(t, |c| c.min(t)));
+        }
+        let mut examined: u64 = 0;
+        let mut outcome = Outcome::Success;
+        // VLV needs a server-side sort and excludes paging.
+        let vlv_ctl =
+            |spec: &VlvSpec, target: i64, count: i64, result: i64, ctxid: Option<&[u8]>| Control {
+                oid: Octets::from(spec.response_oid.as_str()),
+                criticality: None,
+                value: Some(Octets(encode_vlv(target, count, result, ctxid))),
+            };
+        if let Some((vr, spec)) = &vlv {
+            let problem = if sort.is_none() {
+                Some(spec.sort_missing_result)
+            } else if paged.is_some() {
+                Some(spec.offset_range_result)
+            } else if vr.before.saturating_add(vr.after) > i64::from(spec.max_window)
+                || vr.before < 0
+                || vr.after < 0
+            {
+                Some(spec.too_large_result)
+            } else {
+                None
+            };
+            if let Some(code) = problem {
+                let o = if sort.is_none() {
+                    Outcome::VlvSortMissing
+                } else {
+                    Outcome::VlvError
+                };
+                let ctl = vlv_ctl(spec, 0, 0, code, vr.context.as_deref());
+                return self
+                    .search_done(id, o, &tpl, ev, Some(vec![ctl]), t0, None)
+                    .await;
+            }
+        }
+        // Server-side sort: materialise the matches first.
+        let mut pre_evaluated = false;
+        let mut sort_ctl: Option<Control> = None;
+        let mut first_keys: Vec<Option<Vec<u8>>> = Vec::new();
+        if let Some((
+            keys,
+            ControlKind::ServerSort {
+                response_oid,
+                max_entries,
+                too_many_result,
+                bad_key_result,
+            },
+            _oid,
+            critical,
+        )) = &sort
+        {
+            let mut matched = Vec::new();
+            let mut too_many = false;
+            for c in &cands {
+                examined += 1;
+                let Some((e, eid)) = self.resolve(store, view.as_ref(), c) else {
+                    continue;
+                };
+                if self.entry_hidden(&e, eid) || subentry_skip(subentries.as_ref(), &e) {
+                    continue;
+                }
+                match evaluator.eval(&req.filter, EntryView { entry: &e, id: eid }) {
+                    Ok(Tri::True) => matched.push(c.clone()),
+                    Ok(_) => {}
+                    Err(_) => {
+                        outcome = p.search.work_exhausted;
+                        break;
+                    }
+                }
+                if matched.len() > *max_entries as usize {
+                    too_many = true;
+                    break;
+                }
+            }
+            let mut code = 0i64;
+            let mut bad_attr = None;
+            for k in keys {
+                if let Some(r) = &k.rule
+                    && schema.rule(r).is_none()
+                {
+                    code = *bad_key_result;
+                    bad_attr = Some(k.key.clone());
+                }
+            }
+            if too_many {
+                code = *too_many_result;
+            }
+            if code != 0 && (*critical || vlv.is_some()) {
+                let ctl = Control {
+                    oid: Octets::from(response_oid.as_str()),
+                    criticality: None,
+                    value: Some(Octets(encode_sort_result(code, bad_attr.as_deref()))),
+                };
+                let o = if vlv.is_some() {
+                    Outcome::VlvError
+                } else {
+                    Outcome::UnavailableCriticalExtension
+                };
+                return self
+                    .search_done(id, o, &tpl, ev, Some(vec![ctl]), t0, None)
+                    .await;
+            }
+            if code == 0 && outcome == Outcome::Success {
+                let mut keyed: Vec<(Vec<Option<Vec<u8>>>, Cand)> = matched
+                    .into_iter()
+                    .map(|c| {
+                        let ks = keys
+                            .iter()
+                            .map(|k| {
+                                self.resolve(store, view.as_ref(), &c).and_then(|(e, eid)| {
+                                    let syntax =
+                                        match k.rule.as_deref().and_then(|r| schema.rule(r)) {
+                                            Some(RuleKind::Ordering(s) | RuleKind::Equality(s)) => {
+                                                s
+                                            }
+                                            _ => schema.syntax(&k.key),
+                                        };
+                                    evaluator
+                                        .values(EntryView { entry: &e, id: eid }, &k.key)
+                                        .into_iter()
+                                        .filter_map(|v| schema.normalize_syntax(syntax, &v))
+                                        .min()
+                                })
+                            })
+                            .collect();
+                        (ks, c)
+                    })
+                    .collect();
+                keyed.sort_by(|a, b| {
+                    for (i, k) in keys.iter().enumerate() {
+                        let syntax = schema.syntax(&k.key);
+                        let o = match (a.0.get(i).cloned().flatten(), b.0.get(i).cloned().flatten())
+                        {
+                            (Some(x), Some(y)) => schema::compare_normalized(syntax, &x, &y)
+                                .unwrap_or(Ordering::Equal),
+                            (Some(_), None) => Ordering::Less,
+                            (None, Some(_)) => Ordering::Greater,
+                            (None, None) => Ordering::Equal,
+                        };
+                        let o = if k.reverse { o.reverse() } else { o };
+                        if o != Ordering::Equal {
+                            return o;
+                        }
+                    }
+                    Ordering::Equal
+                });
+                first_keys = keyed
+                    .iter()
+                    .map(|(ks, _)| ks.first().cloned().flatten())
+                    .collect();
+                cands = keyed.into_iter().map(|(_, c)| c).collect();
+                pre_evaluated = true;
+            }
+            sort_ctl = Some(Control {
+                oid: Octets::from(response_oid.as_str()),
+                criticality: None,
+                value: Some(Octets(encode_sort_result(code, bad_attr.as_deref()))),
+            });
+        }
+        // Virtual list view: the window around the target position.
+        let mut vlv_resp: Option<Control> = None;
+        if let Some((vr, spec)) = &vlv {
+            let n = cands.len();
+            let n_i = i64::try_from(n).unwrap_or(i64::MAX);
+            let target: i64 = match &vr.target {
+                VlvTarget::Offset {
+                    offset,
+                    content_count,
+                } => {
+                    if *offset < 0 || *content_count < 0 {
+                        let ctl = vlv_ctl(
+                            spec,
+                            0,
+                            n_i,
+                            spec.offset_range_result,
+                            vr.context.as_deref(),
+                        );
+                        return self
+                            .search_done(id, Outcome::VlvError, &tpl, ev, Some(vec![ctl]), t0, None)
+                            .await;
+                    }
+                    let off = (*offset).max(1);
+                    let t = if *content_count > 0 && n_i > 0 {
+                        let scaled = (i128::from(off) - 1) * i128::from(n_i)
+                            / i128::from(*content_count)
+                            + 1;
+                        i64::try_from(scaled).unwrap_or(i64::MAX)
+                    } else {
+                        off
+                    };
+                    t.min(n_i.max(1))
+                }
+                VlvTarget::Value(v) => {
+                    let key = sort
+                        .as_ref()
+                        .and_then(|(keys, ..)| keys.first())
+                        .map(|k| (k.key.clone(), k.reverse));
+                    let mut pos = n_i + 1;
+                    if let Some((k, reverse)) = key {
+                        let syntax = schema.syntax(&k);
+                        if let Some(want) = schema.normalize_syntax(syntax, v) {
+                            for (i, fk) in first_keys.iter().enumerate() {
+                                let past = fk.as_ref().is_some_and(|x| {
+                                    let o = schema::compare_normalized(syntax, x, &want)
+                                        .unwrap_or(Ordering::Less);
+                                    if reverse { o.is_le() } else { o.is_ge() }
+                                });
+                                if past {
+                                    pos = i64::try_from(i).unwrap_or(i64::MAX) + 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    pos
+                }
+            };
+            let lo = target.saturating_sub(vr.before).max(1);
+            let hi = target.saturating_add(vr.after).min(n_i);
+            let window: Vec<Cand> = if lo <= hi {
+                let a = usize::try_from(lo - 1).unwrap_or(usize::MAX);
+                let b = usize::try_from(hi).unwrap_or(usize::MAX);
+                cands.get(a..b).map(<[Cand]>::to_vec).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            cands = window;
+            vlv_resp = Some(vlv_ctl(spec, target, n_i, 0, vr.context.as_deref()));
+        }
+        // Where a paged search resumes.
+        if let (Some(after), Some(_)) = (resume_after, entry_id_cookie) {
+            let len = store.len() as u64;
+            offset = cands
+                .iter()
+                .position(|c| cand_number(c, view.as_ref(), len) > after)
+                .unwrap_or(cands.len());
+        }
+        // Stream.
+        let stream = !psearch.as_ref().is_some_and(|x| x.changes_only);
+        let mut sent: u64 = 0;
+        let mut next_offset: Option<usize> = None;
+        let mut last_number: Option<u64> = None;
+        let mut stopped = false;
+        let start = offset.min(cands.len());
+        let mut matched_total: u64 = 0;
+        if outcome == Outcome::Success && stream {
+            let mut idx = start;
+            while let Some(c) = cands.get(idx) {
+                let c = c.clone();
+                idx += 1;
+                examined += 1;
+                if examined > p.limits.max_examined_entries {
+                    outcome = p.search.work_exhausted;
+                    self.anomaly(
+                        AnomalyKind::WorkExhausted,
+                        Some(id),
+                        "entries examined",
+                        Vec::new(),
+                        &[],
+                    );
+                    break;
+                }
+                if let Some(tl) = time_limit
+                    && examined.is_multiple_of(64)
+                    && self.env.monotonic().saturating_sub(t0) > tl
+                {
+                    outcome = Outcome::TimeLimitExceeded;
+                    break;
+                }
+                let Some((e, eid)) = self.resolve(store, view.as_ref(), &c) else {
+                    continue;
+                };
+                if self.entry_hidden(&e, eid) || subentry_skip(subentries.as_ref(), &e) {
+                    continue;
+                }
+                if !pre_evaluated {
+                    match evaluator.eval(&req.filter, EntryView { entry: &e, id: eid }) {
+                        Ok(Tri::True) => {}
+                        Ok(_) => continue,
+                        Err(_) => {
+                            outcome = p.search.work_exhausted;
+                            self.anomaly(
+                                AnomalyKind::WorkExhausted,
+                                Some(id),
+                                "filter steps",
+                                Vec::new(),
+                                &[],
+                            );
+                            break;
+                        }
+                    }
+                }
+                matched_total += 1;
+                if size_limit.is_some_and(|l| sent >= l) {
+                    outcome = Outcome::SizeLimitExceeded;
+                    break;
+                }
+                if page_size.is_some_and(|ps| sent as usize >= ps) {
+                    next_offset = Some(idx - 1);
+                    break;
+                }
+                let refs = self.attr_refs(store, &e, eid);
+                let (entry_msg, rev) =
+                    self.render(store, &e.dn, &e.ndn, refs, eid, &sel, req.types_only, &[]);
+                // Facts.
+                if let Some(oc) = e.get("objectclass") {
+                    for v in &oc.values {
+                        *ev.object_classes
+                            .entry(lossy(&v.bytes).to_lowercase())
+                            .or_insert(0) += 1;
+                    }
+                }
+                let mut tokens = rev.tokens;
+                if let Some(t) = &e.token {
+                    tokens.push((t.to_string(), None));
+                }
+                for (tok, attr) in tokens {
+                    ev.honeytokens.insert(tok.clone());
+                    self.emit(LdapEvent::HoneytokenRead {
+                        message_id: id,
+                        token: tok,
+                        dn: e.dn.to_string(),
+                        attribute: attr,
+                        via: "search".into(),
+                    });
+                }
+                ev.sensitive_attributes.extend(rev.sensitive);
+                let entry_ctls = sync.as_ref().map(|(_, sp, _)| {
+                    let uuid = persist::entry_uuid(&e, sp.uuid_attribute.as_deref());
+                    vec![Control {
+                        oid: Octets::from(sp.state_oid.as_str()),
+                        criticality: None,
+                        value: Some(Octets(persist::sync_state(1, &uuid, None))),
+                    }]
+                });
+                last_number = Some(cand_number(&c, view.as_ref(), store.len() as u64));
+                drop(e);
+                self.send_msg(id, ProtocolOp::SearchResultEntry(entry_msg), entry_ctls)
+                    .await?;
+                sent += 1;
+                ev.entries = sent;
+                self.summary.entries_returned = self.summary.entries_returned.saturating_add(1);
+                if sent.is_multiple_of(16) {
+                    match self.poll_interrupt(id).await {
+                        Interrupt::None => {}
+                        Interrupt::Abandoned => {
+                            ev.abandoned = true;
+                            stopped = true;
+                            break;
+                        }
+                        Interrupt::Stop => {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        ev.examined = examined;
+        if stopped {
+            // Abandoned operations get no response (RFC 4511 §4.11).
+            self.search_opened(ev);
+            return Ok(());
+        }
+        // Persistent search: stays open after the initial results.
+        if let Some(ps) = &psearch
+            && outcome == Outcome::Success
+        {
+            let entry = open_entry(PersistMode::Psearch {
+                change_types: ps.types,
+                return_ecs: ps.return_ecs,
+                ecn_oid: ps.ecn_oid.clone(),
+            });
+            self.persist.push(entry);
+            self.search_opened(ev);
+            return Ok(());
+        }
+        // Continuation references.
+        if outcome == Outcome::Success && next_offset.is_none() && !manage && req.scope != 0 {
+            for c in &p.referrals.continuations {
+                let Ok(at) = schema.normalize_dn(c.at.as_bytes()) else {
+                    continue;
+                };
+                let (_, parent) = dn::split_first(&at);
+                let include = match req.scope {
+                    1 => parent == base_ndn,
+                    _ => dn::is_under(parent, &base_ndn),
+                };
+                if include {
+                    let uris = c.urls.iter().map(|u| Octets::from(u.as_str())).collect();
+                    self.send_msg(id, ProtocolOp::SearchResultReference(uris), None)
+                        .await?;
+                    ev.references += 1;
+                }
+            }
+        }
+        // Response controls.
+        let mut resp: Vec<Control> = Vec::new();
+        let paged_control = outcome != Outcome::SizeLimitExceeded
+            || p.paging.as_ref().is_none_or(|pp| pp.control_on_size_limit);
+        if let Some((_, _, oid)) = &paged
+            && paged_control
+        {
+            let cookie = match next_offset {
+                Some(off) => {
+                    let cookie = match (entry_id_cookie, last_number) {
+                        (Some((len, le)), Some(n)) => encode_number_cookie(n, len, le),
+                        _ => self.new_cookie(),
+                    };
+                    self.pages.push(PageState {
+                        cookie: cookie.clone(),
+                        signature: sig,
+                        offset: off,
+                        last_id: last_number,
+                    });
+                    let max = p.paging.as_ref().map_or(1, |pp| pp.max_concurrent as usize);
+                    while self.pages.len() > max {
+                        self.pages.remove(0);
+                    }
+                    ev.more_pages = true;
+                    cookie
+                }
+                None => Vec::new(),
+            };
+            let total = if p.paging.as_ref().is_some_and(|pp| pp.report_total) {
+                let mut n = start as u64 + matched_total;
+                if next_offset.is_some() {
+                    n = self.count_matches(
+                        store,
+                        view.as_ref(),
+                        &cands,
+                        &req.filter,
+                        &evaluator,
+                        pre_evaluated,
+                    );
+                }
+                i64::try_from(n).unwrap_or(i64::MAX)
+            } else {
+                0
+            };
+            resp.push(Control {
+                oid: Octets::from(oid.as_str()),
+                criticality: p.encoding.explicit_false_criticality.then_some(false),
+                value: Some(Octets(encode_paged(total, &cookie))),
+            });
+        }
+        if let Some(c) = sort_ctl {
+            resp.push(c);
+        }
+        if let Some(c) = vlv_resp {
+            resp.push(c);
+        }
+        resp.extend(declared);
+        // Content synchronisation, full refresh.
+        if let Some((sr, sp, _)) = &sync
+            && outcome == Outcome::Success
+        {
+            let cookie_now = persist::render_cookie(&sp.cookie_template, current_seq);
+            if sr.mode == 3 {
+                self.send_msg(
+                    id,
+                    ProtocolOp::IntermediateResponse {
+                        name: sp.info_name.as_deref().map(Octets::from),
+                        value: Some(Octets(persist::sync_info_refresh_done(&cookie_now))),
+                    },
+                    None,
+                )
+                .await?;
+                let entry = open_entry(PersistMode::Sync(sp.clone()));
+                self.persist.push(entry);
+                self.search_opened(ev);
+                return Ok(());
+            }
+            resp.push(Control {
+                oid: Octets::from(sp.done_oid.as_str()),
+                criticality: None,
+                value: Some(Octets(persist::sync_done(&cookie_now, false))),
+            });
+        }
+        let resp = (!resp.is_empty()).then_some(resp);
+        self.search_done(id, outcome, &tpl, ev, resp, t0, None)
+            .await
+    }
+
+    fn count_matches(
+        &self,
+        store: &dyn DirectoryStore,
+        view: Option<&PrincipalView>,
+        cands: &[Cand],
+        filter: &Filter,
+        ev: &Evaluator<'_>,
+        pre: bool,
+    ) -> u64 {
+        if pre {
+            return cands.len() as u64;
+        }
+        let mut n = 0;
+        for c in cands
+            .iter()
+            .take(self.p.limits.max_examined_entries as usize)
+        {
+            if let Some((e, eid)) = self.resolve(store, view, c)
+                && !self.entry_hidden(&e, eid)
+                && matches!(
+                    ev.eval(filter, EntryView { entry: &e, id: eid }),
+                    Ok(Tri::True)
+                )
+            {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub(super) fn resolve<'s>(
+        &self,
+        store: &'s dyn DirectoryStore,
+        view: Option<&'s PrincipalView>,
+        c: &Cand,
+    ) -> Option<(Cow<'s, Entry>, Option<EntryId>)> {
+        match c {
+            Cand::Store(id) => {
+                let e = store.entry(*id)?;
+                if let Some(v) = view {
+                    match v.get(&e.ndn) {
+                        Some(OverlayEntry::Deleted) => return None,
+                        Some(OverlayEntry::Present(x)) => {
+                            return Some((Cow::Borrowed(x), Some(*id)));
+                        }
+                        None => {}
+                    }
+                }
+                Some((Cow::Borrowed(e), Some(*id)))
+            }
+            Cand::Added(ndn) => match view?.get(ndn)? {
+                OverlayEntry::Present(e) => Some((Cow::Borrowed(e), None)),
+                OverlayEntry::Deleted => None,
+            },
+        }
+    }
+
+    async fn root_dse(
+        &mut self,
+        id: i64,
+        req: &SearchRequest,
+        sel: &Selection,
+        tpl: &Tpl,
+        mut ev: SearchEvent,
+        t0: Duration,
+    ) -> Result<(), EndReason> {
+        ev.root_dse = true;
+        let p = Arc::clone(&self.p);
+        if self.identity.class() == IdentityClass::Anonymous && !p.root_dse.anonymous_readable {
+            let o = p.access.anonymous.denied;
+            return self.search_done(id, o, tpl, ev, None, t0, None).await;
+        }
+        let h = Arc::clone(&self.h);
+        let store = h.directory();
+        let schema = store.schema();
+        let now = self.env.now();
+        // Build the root entry as stored data for filter evaluation.
+        let mut values: Vec<Vec<(Vec<u8>, Option<String>)>> = Vec::new();
+        let mut attrs = Vec::new();
+        for a in &p.root_dse.attributes {
+            let vals: Vec<(Vec<u8>, Option<String>)> = a
+                .values
+                .iter()
+                .map(|v| (v.render(now), v.honeytoken().map(str::to_owned)))
+                .collect();
+            attrs.push(crate::store::Attribute {
+                name: Arc::from(a.name.as_str()),
+                key: Arc::from(schema.canonical(&a.name).as_str()),
+                values: vals
+                    .iter()
+                    .map(|(v, t)| crate::store::Value {
+                        bytes: v.clone().into_boxed_slice(),
+                        token: t.as_deref().map(Into::into),
+                    })
+                    .collect(),
+            });
+            values.push(vals);
+        }
+        let entry = Entry {
+            dn: "".into(),
+            ndn: "".into(),
+            attributes: attrs,
+            token: None,
+        };
+        let none = |_: &str| false;
+        let evaluator = Evaluator::new(store, &p.matching, &none, now, p.limits.max_filter_steps);
+        let matched = matches!(
+            evaluator.eval(
+                &req.filter,
+                EntryView {
+                    entry: &entry,
+                    id: None
+                }
+            ),
+            Ok(Tri::True)
+        );
+        if matched {
+            let refs: Vec<AttrRef<'_>> = p
+                .root_dse
+                .attributes
+                .iter()
+                .enumerate()
+                .map(|(i, a)| AttrRef {
+                    name: Cow::Borrowed(a.name.as_str()),
+                    key: schema.canonical(&a.name),
+                    operational: a.on_request_only,
+                    src: Src::Root(i),
+                })
+                .collect();
+            let (msg, rev) = self.render(store, "", "", refs, None, sel, req.types_only, &values);
+            for (tok, attr) in rev.tokens {
+                ev.honeytokens.insert(tok.clone());
+                self.emit(LdapEvent::HoneytokenRead {
+                    message_id: id,
+                    token: tok,
+                    dn: String::new(),
+                    attribute: attr,
+                    via: "search".into(),
+                });
+            }
+            self.send_msg(id, ProtocolOp::SearchResultEntry(msg), None)
+                .await?;
+            ev.entries = 1;
+            self.summary.entries_returned = self.summary.entries_returned.saturating_add(1);
+        }
+        self.search_done(id, Outcome::Success, tpl, ev, None, t0, None)
+            .await
+    }
+}

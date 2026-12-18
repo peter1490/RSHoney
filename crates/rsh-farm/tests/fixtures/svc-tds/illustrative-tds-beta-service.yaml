@@ -1,0 +1,17 @@
+# UNVERIFIED — not captured from a reference system
+# Service descriptor of the farm's tds tests over rsh-proto-tds's illustrative "beta" persona
+# (integrated authentication, TLS-first accepted, lockout). Its captured answers differ from
+# the alpha descriptor's on purpose; nothing here was observed.
+persona: illustrative-beta
+exchanges: illustrative-exchanges
+classifier: shipped
+tls: { tls_persona: illustrative-modern, certificate: db }
+ntlm_persona: illustrative-standalone-server
+captured:
+  - name: everything-host
+    categories: [command_execution, command_execution_enable, outbound_connection, file_procedure]
+    response:
+      - error: { number: 70300, state: 2, class: 14, message: "Beta: not permitted.", server: "{server}\\{instance}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 0, rowcount: 0 }
+lockout: { max_accounts: 100, max_entries: 8 }
+basis: synthetic

@@ -1,0 +1,173 @@
+# rsh-api (zone z3_api). Ports from the zone model: 8080 people (behind the
+# SSO proxy), 8443 nodes (farm configuration pull, mTLS), 9464 metrics.
+# ASSUMED until rsh-api defines them: health paths /healthz and /readyz on
+# 8080, configuration through RSH_API_* environment variables.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rsh-api
+  namespace: rsh-control
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rsh-api
+  namespace: rsh-control
+  labels:
+    app.kubernetes.io/name: rsh-api
+    app.kubernetes.io/part-of: rsh
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rsh-api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rsh-api
+        app.kubernetes.io/part-of: rsh
+    spec:
+      serviceAccountName: rsh-api
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: rsh-api
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: rsh-api
+      containers:
+        - name: rsh-api
+          image: registry.example.net/rsh/rsh-api@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: IfNotPresent
+          args: ["serve", "--config", "/etc/rsh/api/api.yaml"]
+          env:
+            - name: RSH_API_DATABASE_URL_FILE
+              value: /var/run/secrets/rsh/postgres/uri
+            - name: RSH_API_OIDC_ISSUER
+              value: https://idp.example.net
+            - name: RSH_API_REQUIRE_MFA
+              value: "true"
+          ports:
+            - name: people
+              containerPort: 8080
+            - name: nodes
+              containerPort: 8443
+            - name: metrics
+              containerPort: 9464
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: people
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: people
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: people
+            periodSeconds: 5
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: postgres
+              mountPath: /var/run/secrets/rsh/postgres
+              readOnly: true
+            - name: nodes-tls
+              mountPath: /var/run/secrets/rsh/nodes-tls
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: postgres
+          secret:
+            secretName: rsh-state-app
+            items:
+              - key: uri
+                path: uri
+        - name: nodes-tls
+          secret:
+            secretName: rsh-api-nodes-tls
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rsh-api
+  namespace: rsh-control
+  labels:
+    app.kubernetes.io/name: rsh-api
+spec:
+  selector:
+    app.kubernetes.io/name: rsh-api
+  ports:
+    - name: people
+      port: 8080
+      targetPort: people
+    - name: metrics
+      port: 9464
+      targetPort: metrics
+---
+# Farm nodes pull their configuration here (flow farm-config-pull). The prod
+# overlay turns it into an internal load balancer on 10.66.3.11 that keeps the
+# client address (externalTrafficPolicy Local) so the NetworkPolicy can match it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rsh-api-nodes
+  namespace: rsh-control
+  labels:
+    app.kubernetes.io/name: rsh-api
+spec:
+  selector:
+    app.kubernetes.io/name: rsh-api
+  ports:
+    - name: nodes
+      port: 8443
+      targetPort: nodes
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: rsh-api
+  namespace: rsh-control
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rsh-api

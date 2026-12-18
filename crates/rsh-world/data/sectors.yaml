@@ -1,0 +1,247 @@
+# Sector pack: organisation-name material, departments, job titles and project code names.
+# Name roots are invented words; any of them may still coincide with a real name somewhere,
+# which is why every generated organisation name is checked against the operator's deny lists.
+# Known sample-company names (the ones used in vendor documentation) are deliberately absent
+# and listed as placeholders instead. Licence: see data/NOTICE.md.
+common_departments:
+  - key: executive
+    code: EXE
+    weight: 2
+    executive: true
+    names: { en: Executive Office, fr: Direction générale }
+    titles:
+      en: [Executive Assistant, Chief Operating Officer, Strategy Manager, Chief of Staff]
+      fr: [Assistante de direction, Directeur des opérations, Responsable stratégie, Directeur de cabinet]
+    head_title: { en: Chief Executive Officer, fr: Directeur général }
+    topics: [management, projects]
+  - key: finance
+    code: FIN
+    weight: 8
+    names: { en: Finance, fr: Finance }
+    titles:
+      en: [Accountant, Financial Controller, Accounts Payable Clerk, Treasury Analyst, Payroll Officer]
+      fr: [Comptable, Contrôleur de gestion, Assistant comptable, Trésorier, Gestionnaire de paie]
+    head_title: { en: Chief Financial Officer, fr: Directeur administratif et financier }
+    topics: [finance, budget]
+  - key: hr
+    code: HR
+    weight: 4
+    names: { en: Human Resources, fr: Ressources humaines }
+    titles:
+      en: [HR Business Partner, Recruiter, HR Assistant, Training Coordinator]
+      fr: [Chargé RH, Chargée de recrutement, Assistante RH, Responsable formation]
+    head_title: { en: HR Director, fr: Directeur des ressources humaines }
+    topics: [hr, recruitment]
+  - key: it
+    code: IT
+    weight: 5
+    it: true
+    names: { en: Information Technology, fr: Direction des systèmes d'information }
+    titles:
+      en: [Systems Administrator, Network Engineer, Service Desk Analyst, Security Engineer, Developer, IT Project Manager]
+      fr: [Administrateur systèmes, Ingénieur réseau, Technicien support, Ingénieur sécurité, Développeur, Chef de projet informatique]
+    head_title: { en: IT Director, fr: Directeur des systèmes d'information }
+    topics: [it, infrastructure]
+  - key: legal
+    code: LEG
+    weight: 2
+    names: { en: Legal, fr: Juridique }
+    titles:
+      en: [Legal Counsel, Paralegal, Compliance Officer]
+      fr: [Juriste, Assistant juridique, Responsable conformité]
+    head_title: { en: General Counsel, fr: Directeur juridique }
+    topics: [legal, contracts]
+  - key: marketing
+    code: MKT
+    weight: 4
+    names: { en: Marketing, fr: Marketing }
+    titles:
+      en: [Marketing Manager, Content Manager, Digital Marketing Specialist, Brand Manager]
+      fr: [Responsable marketing, Chargée de contenu, Chargé de marketing digital, Chef de produit]
+    head_title: { en: Marketing Director, fr: Directeur marketing }
+    topics: [marketing]
+  - key: sales
+    code: SLS
+    weight: 8
+    names: { en: Sales, fr: Direction commerciale }
+    titles:
+      en: [Account Manager, Sales Representative, Key Account Manager, Sales Assistant]
+      fr: [Chargé d'affaires, Commercial, Responsable grands comptes, Assistante commerciale]
+    head_title: { en: Sales Director, fr: Directeur commercial }
+    topics: [sales, customers]
+  - key: procurement
+    code: PUR
+    weight: 3
+    names: { en: Procurement, fr: Achats }
+    titles:
+      en: [Buyer, Procurement Officer, Purchasing Assistant]
+      fr: [Acheteur, Responsable achats, Assistante achats]
+    head_title: { en: Head of Procurement, fr: Directeur des achats }
+    topics: [procurement, suppliers]
+sectors:
+  - key: retail
+    name_roots: [Corvanne, Belmaris, Tessaline, Marivelle, Odessane, Pellucia, Rosmaren, Silvane, Talverne, Ombrelle]
+    name_words:
+      en: [Retail, Stores, Home, Distribution]
+      fr: [Distribution, Commerce, Magasins, Maison]
+    projects: [Atlas, Horizon, Keystone, Northstar, Meridian, Cobalt, Lighthouse, Quartz, Summit, Juniper, Saffron, Beacon]
+    departments:
+      - key: stores
+        code: STO
+        weight: 30
+        names: { en: Store Operations, fr: Exploitation magasins }
+        titles:
+          en: [Store Manager, Area Manager, Visual Merchandiser, Department Manager]
+          fr: [Directeur de magasin, Responsable de secteur, Merchandiser, Chef de rayon]
+        head_title: { en: Head of Store Operations, fr: Directeur de l'exploitation }
+        topics: [operations]
+      - key: merchandising
+        code: MER
+        weight: 8
+        names: { en: Merchandising, fr: Offre produits }
+        titles:
+          en: [Category Manager, Merchandise Planner, Product Analyst]
+          fr: [Chef de produit, Planificateur, Analyste produits]
+        head_title: { en: Merchandising Director, fr: Directeur de l'offre }
+        topics: [procurement, sales]
+      - key: logistics
+        code: LOG
+        weight: 10
+        names: { en: Logistics, fr: Logistique }
+        titles:
+          en: [Logistics Coordinator, Warehouse Supervisor, Inventory Controller]
+          fr: [Coordinateur logistique, Chef d'entrepôt, Gestionnaire de stocks]
+        head_title: { en: Head of Logistics, fr: Directeur logistique }
+        topics: [logistics, operations]
+      - key: ecommerce
+        code: ECO
+        weight: 6
+        names: { en: E-commerce, fr: E-commerce }
+        titles:
+          en: [Web Product Owner, E-commerce Analyst, Front-end Developer]
+          fr: [Product owner web, Analyste e-commerce, Développeur front-end]
+        head_title: { en: Head of E-commerce, fr: Directeur e-commerce }
+        topics: [marketing, projects]
+  - key: manufacturing
+    name_roots: [Brenmoor, Dornvale, Holverak, Kalvorn, Maderon, Stelvane, Vexmoor, Grathen, Orlavik, Treskel]
+    name_words:
+      en: [Industries, Manufacturing, Engineering, Components]
+      fr: [Industries, Mécanique, Composants, Ingénierie]
+    projects: [Anvil, Forge, Granite, Helix, Ironwood, Lodestar, Piston, Torque, Vector, Kestrel, Basalt, Cascade]
+    departments:
+      - key: production
+        code: PRD
+        weight: 30
+        names: { en: Production, fr: Production }
+        titles:
+          en: [Production Supervisor, Line Operator, Maintenance Technician, Production Planner]
+          fr: [Chef d'atelier, Opérateur de production, Technicien de maintenance, Planificateur de production]
+        head_title: { en: Plant Director, fr: Directeur d'usine }
+        topics: [production, operations]
+      - key: quality
+        code: QUA
+        weight: 8
+        names: { en: Quality, fr: Qualité }
+        titles:
+          en: [Quality Engineer, Quality Inspector, Metrology Technician]
+          fr: [Ingénieur qualité, Contrôleur qualité, Technicien métrologie]
+        head_title: { en: Quality Director, fr: Directeur qualité }
+        topics: [quality]
+      - key: engineering
+        code: ENG
+        weight: 10
+        names: { en: Engineering, fr: Bureau d'études }
+        titles:
+          en: [Design Engineer, Project Engineer, CAD Technician]
+          fr: [Ingénieur d'études, Chef de projet technique, Dessinateur projeteur]
+        head_title: { en: Engineering Director, fr: Directeur technique }
+        topics: [projects, production]
+      - key: supply
+        code: SCM
+        weight: 8
+        names: { en: Supply Chain, fr: Supply chain }
+        titles:
+          en: [Supply Planner, Logistics Coordinator, Materials Manager]
+          fr: [Approvisionneur, Coordinateur logistique, Responsable flux]
+        head_title: { en: Supply Chain Director, fr: Directeur supply chain }
+        topics: [logistics, procurement]
+  - key: finance
+    name_roots: [Crestmere, Lumeron, Meridane, Orvane, Valcrest, Eldmont, Fairholt, Aurevel, Brightwold, Castelane]
+    name_words:
+      en: [Capital, Financial, Investments, Assurance]
+      fr: [Finance, Capital, Gestion, Assurances]
+    projects: [Ledger, Bastion, Compass, Harbor, Sentinel, Vault, Mosaic, Pinnacle, Anchor, Evergreen, Falcon, Granary]
+    departments:
+      - key: operations
+        code: OPS
+        weight: 20
+        names: { en: Operations, fr: Opérations }
+        titles:
+          en: [Operations Analyst, Back Office Officer, Settlement Specialist]
+          fr: [Analyste opérations, Gestionnaire back-office, Spécialiste règlement-livraison]
+        head_title: { en: Head of Operations, fr: Directeur des opérations }
+        topics: [operations, finance]
+      - key: risk
+        code: RSK
+        weight: 8
+        names: { en: Risk Management, fr: Risques }
+        titles:
+          en: [Risk Analyst, Credit Analyst, Model Validator]
+          fr: [Analyste risques, Analyste crédit, Validateur de modèles]
+        head_title: { en: Chief Risk Officer, fr: Directeur des risques }
+        topics: [risk, compliance]
+      - key: compliance
+        code: CMP
+        weight: 6
+        names: { en: Compliance, fr: Conformité }
+        titles:
+          en: [Compliance Analyst, AML Officer, Regulatory Reporting Analyst]
+          fr: [Analyste conformité, Chargé LCB-FT, Analyste reporting réglementaire]
+        head_title: { en: Chief Compliance Officer, fr: Directeur de la conformité }
+        topics: [compliance, legal]
+      - key: advisory
+        code: ADV
+        weight: 20
+        names: { en: Client Advisory, fr: Conseil clientèle }
+        titles:
+          en: [Client Advisor, Relationship Manager, Portfolio Assistant]
+          fr: [Conseiller clientèle, Chargé de clientèle, Assistant de gestion]
+        head_title: { en: Head of Client Advisory, fr: Directeur du conseil clientèle }
+        topics: [customers, sales]
+  - key: logistics
+    name_roots: [Carvenne, Drovanne, Fleetmere, Portavel, Routhmer, Velloran, Marlocke, Quaylen, Strandell, Wexhaven]
+    name_words:
+      en: [Logistics, Freight, Transport, Distribution]
+      fr: [Logistique, Transports, Fret, Messagerie]
+    projects: [Waypoint, Convoy, Keel, Relay, Crossdock, Harbor, Mileage, Pallet, Railhead, Tandem, Signal, Tributary]
+    departments:
+      - key: transport
+        code: TRN
+        weight: 25
+        names: { en: Transport, fr: Transport }
+        titles:
+          en: [Dispatcher, Fleet Manager, Route Planner]
+          fr: [Affréteur, Responsable de flotte, Planificateur transport]
+        head_title: { en: Transport Director, fr: Directeur transport }
+        topics: [logistics, operations]
+      - key: warehouse
+        code: WHS
+        weight: 25
+        names: { en: Warehousing, fr: Entreposage }
+        titles:
+          en: [Warehouse Supervisor, Inventory Controller, Forklift Team Leader]
+          fr: [Chef d'entrepôt, Gestionnaire de stocks, Chef d'équipe cariste]
+        head_title: { en: Warehousing Director, fr: Directeur des entrepôts }
+        topics: [logistics, operations]
+      - key: customer_service
+        code: CSV
+        weight: 10
+        names: { en: Customer Service, fr: Service client }
+        titles:
+          en: [Customer Service Agent, Claims Handler, Customer Service Team Lead]
+          fr: [Conseiller service client, Gestionnaire litiges, Responsable d'équipe service client]
+        head_title: { en: Customer Service Director, fr: Directeur du service client }
+        topics: [customers]
+partner_words:
+  en: [Supplies, Services, Consulting, Solutions, Partners, Systems, Group, Associates]
+  fr: [Services, Conseil, Fournitures, Solutions, Partenaires, Systèmes, Groupe, Associés]

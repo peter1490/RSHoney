@@ -1,0 +1,810 @@
+# RSHoney zone model — the single source of truth for network containment.
+#
+# docs/07 §2 defines the zones Z0–Z5 and the flows allowed between them. This
+# file lists every zone and EVERY permitted flow. Everything that filters
+# traffic is generated from it by `zonectl.py generate` and checked against it
+# by `zonectl.py check`:
+#
+#   host firewalls (nftables)      deploy/ansible/inventories/<env>/zone-rules/<zone>.nft
+#   cloud firewalls (public NICs)  deploy/tofu/zone-rules/<env>.json
+#   Kubernetes NetworkPolicies     deploy/k8s/overlays/<env>/generated/networkpolicies.yaml
+#   corporate firewall request     deploy/tofu/roots/t3-internal-sensor/corp-firewall-request.<env>.json
+#
+# Default deny in both directions everywhere. A flow not listed here is
+# forbidden. The `invariants` section restates the rules of docs/07 so that a
+# flow added here by mistake fails `zonectl.py check-model` even before any
+# artefact is generated.
+#
+# Addresses are not in this file: each environment maps zones to address
+# ranges in environments/<env>.yaml.
+#
+# Conventions
+#   kind: external  not ours (internet, corporate networks, managed services)
+#         host      a VM or bare-metal host we manage with Ansible (nftables)
+#         hostnet   an address range living on one of our hosts (twin bridges,
+#                   fake-internet listeners, the farm's decoy stack); its rules
+#                   are rendered into the hosting host's ruleset
+#         k8s       pods selected by namespace + labels (NetworkPolicy)
+#   flow.plane: infra (default) — connections between platform components
+#               decoy — attacker traffic to decoy addresses and its replies;
+#                       never initiated by the platform
+#   flow.via:   public | private | local | tunnel — the network the flow uses.
+#               Provider firewalls only filter public interfaces, so only
+#               `public` flows appear in cloud firewall rules.
+#   A flow is always initiated by `from`; replies are allowed by connection
+#   tracking (stateful filtering) and by nothing else.
+
+schema: rsh-zone-model/1
+
+zones:
+  # ---------------------------------------------------------------- outside
+  internet:
+    doc: INTERNET
+    kind: external
+    description: Everything not listed below. Attackers, scanners, the real internet.
+  corp:
+    doc: CORP
+    kind: external
+    description: >-
+      The organisation's corporate networks. No route to or from Z0, Z1 or Z2,
+      ever (docs/07 §2.1). Listed only so that invariants can name it and so
+      that internal decoy traffic (plane decoy) can be described.
+  admin_clients:
+    doc: Z5
+    kind: external
+    description: >-
+      Egress addresses of the zero-trust gateway (or of the dedicated admin
+      network) through which administrators connect. The only source allowed
+      to reach the administration path.
+  ops_mirror:
+    doc: OPS
+    kind: external
+    description: >-
+      Provider-local operating-system package mirror, NTP servers and DNS
+      resolvers. Explicit address list per deployment; never 0.0.0.0/0.
+  provider_metadata:
+    doc: OPS
+    kind: external
+    description: Provider instance-metadata service (cloud-init). Reachable by root only.
+  idp:
+    doc: Z5
+    kind: external
+    description: Identity provider used for single sign-on with MFA (OIDC). Control plane only.
+  secret_store:
+    doc: Z5
+    kind: external
+    description: >-
+      Secret store (Vault/OpenBao-compatible) read by the Ansible controller on
+      the bastion and by the External Secrets controller. Separate account.
+  ext_integrations:
+    doc: Z3
+    kind: external
+    description: SIEM, CTI, EDR, firewall-feed and ticketing endpoints the workers publish to.
+  objstore:
+    doc: Z3
+    kind: external
+    description: >-
+      Managed S3-compatible object store endpoint (captures, artifacts,
+      samples, profiles, backups). Write-only keys for Z1 and Z2.
+
+  # ---------------------------------------------------------------- Z0
+  z0_sensor:
+    doc: Z0
+    kind: host
+    ansible_group: sensor_external
+    description: >-
+      External edge sensors (T1, T2). Forward decoy packets through the tunnel
+      and nothing else. Nothing listens on them. Immutable; replaced, not managed.
+  z0_sensor_internal:
+    doc: Z0
+    kind: host
+    ansible_group: sensor_internal
+    # Static addressing only: DHCP would be a flow towards the corporate network.
+    infra_exclude: [dhcpv4-client, dhcpv6-client]
+    description: >-
+      Internal sensors (T3) on corporate segments. Their single flow is the
+      tunnel they initiate to the farm. Addresses here are the corporate NAT
+      egress addresses the farm sees.
+
+  # ---------------------------------------------------------------- Z1
+  z1_farm:
+    doc: Z1
+    kind: host
+    ansible_group: farm
+    description: >-
+      Farm nodes: tunnel hub, protocol engines, recorder. Processes hostile
+      input. Writes events to Z3, pulls configuration from Z3, relays to Z2.
+  z1_decoys:
+    doc: Z1
+    kind: hostnet
+    hosted_on: z1_farm
+    interfaces: ["rshtun*"]
+    description: >-
+      Decoy addresses as served by the farm's network stack, reached only
+      through the tunnel device. Packets from these addresses may leave only
+      through the tunnel device.
+
+  # ---------------------------------------------------------------- Z2
+  z2_twin_host:
+    doc: Z2
+    kind: host
+    ansible_group: twin_host
+    description: >-
+      Dedicated hypervisor hosts for twins. Run the twin agent and the fake
+      internet, nothing else. No public inbound flow.
+  z2_twin:
+    doc: Z2
+    kind: hostnet
+    hosted_on: z2_twin_host
+    interfaces: ["rshtw*"]
+    description: >-
+      Twin VM networks: one isolated bridge per twin network. Assumed
+      compromised at all times. Every packet a twin sends is redirected to the
+      fake internet on its own bridge.
+  z2_fakenet:
+    doc: Z2
+    kind: hostnet
+    hosted_on: z2_twin_host
+    interfaces: ["rshtw*"]
+    redirect_all: true
+    description: >-
+      Fake-internet listeners (rsh-fakenet) on each twin bridge's gateway
+      address. Every connection a twin opens, to any destination, lands here.
+  z2_fetch_egress:
+    doc: Z2
+    kind: host
+    ansible_group: fetch_proxy
+    description: >-
+      Fetch-proxy egress host with its own public address, unrelated to any
+      decoy. The only host allowed to open connections to the internet, and
+      only on 80 and 443 to public addresses.
+
+  # ---------------------------------------------------------------- Z3 (Kubernetes)
+  z3_gateway:
+    doc: Z3
+    kind: k8s
+    namespace: rsh-gateway
+    selector: { gateway.envoyproxy.io/owning-gateway-name: rsh }
+    description: Gateway API data plane (Envoy Gateway, gateway-namespace mode). TLS termination.
+  z3_sso:
+    doc: Z3
+    kind: k8s
+    namespace: rsh-control
+    selector: { app.kubernetes.io/name: oauth2-proxy }
+    description: Single sign-on proxy in front of the console and the API.
+  z3_console:
+    doc: Z3
+    kind: k8s
+    namespace: rsh-control
+    selector: { app.kubernetes.io/name: rsh-console }
+    description: Admin console (static assets).
+  z3_api:
+    doc: Z3
+    kind: k8s
+    namespace: rsh-control
+    selector: { app.kubernetes.io/name: rsh-api }
+    description: >-
+      Control API. Port 8080 for people (behind SSO); port 8443 (mTLS) for
+      nodes pulling desired state. Never opens a connection towards Z0–Z2.
+  z3_workers:
+    doc: Z3
+    kind: k8s
+    namespace: rsh-workers
+    selector: { app.kubernetes.io/name: rsh-workers }
+    description: Enrichment, attribution, alerting, publication workers.
+  z3_intake:
+    doc: Z3
+    kind: k8s
+    namespace: rsh-data
+    selector: { app.kubernetes.io/name: rsh-intake }
+    description: >-
+      Host telemetry intake: syslog over TLS (audit logs) and OTLP (metrics)
+      pushed by hosts. Z3 never scrapes Z0–Z2.
+  z3_nats:
+    doc: Z3
+    kind: k8s
+    namespace: rsh-data
+    selector: { app.kubernetes.io/name: nats }
+    description: Event bus (NATS JetStream). Farm and twin hosts publish with write-only users.
+  z3_clickhouse:
+    doc: Z3
+    kind: k8s
+    namespace: rsh-data
+    selector: { clickhouse.altinity.com/chi: rsh-events }
+    description: Events store (ClickHouse, Altinity operator).
+  z3_clickhouse_keeper:
+    doc: Z3
+    kind: k8s
+    namespace: rsh-data
+    selector: { clickhouse-keeper.altinity.com/chk: rsh-keeper }
+    description: ClickHouse Keeper (replication coordination).
+  z3_postgres:
+    doc: Z3
+    kind: k8s
+    namespace: rsh-data
+    selector: { cnpg.io/cluster: rsh-state }
+    description: State store (PostgreSQL, CloudNativePG operator).
+  z3_kube_dns:
+    doc: Z3
+    kind: k8s
+    namespace: kube-system
+    selector: { k8s-app: kube-dns }
+    managed: false
+    description: Cluster DNS. Not ours; target of egress rules only.
+  z3_monitoring:
+    doc: Z3
+    kind: k8s
+    namespace: monitoring
+    selector: { app.kubernetes.io/name: prometheus }
+    managed: false
+    description: In-cluster Prometheus. Scrapes Z3 pods only.
+  z3_op_envoy_gateway:
+    doc: Z3
+    kind: k8s
+    namespace: envoy-gateway-system
+    selector: { control-plane: envoy-gateway }
+    managed: false
+    description: Envoy Gateway controller; serves configuration (xDS) to the gateway proxies.
+  z3_op_cnpg:
+    doc: Z3
+    kind: k8s
+    namespace: cnpg-system
+    selector: { app.kubernetes.io/name: cloudnative-pg }
+    managed: false
+    description: CloudNativePG operator.
+  z3_op_clickhouse:
+    doc: Z3
+    kind: k8s
+    namespace: clickhouse-operator
+    selector: { app: clickhouse-operator }
+    managed: false
+    description: Altinity ClickHouse operator.
+  z3_kube_api:
+    doc: Z3
+    kind: external
+    description: Kubernetes API server endpoints of the platform cluster.
+
+  # ---------------------------------------------------------------- Z4
+  z4_lab:
+    doc: Z4
+    kind: external
+    description: >-
+      Golden Lab. Air-gapped: no network flow to or from anything in this
+      model. Profiles and replay requests move by signed transfer media
+      through the admin path (runbook), never over the network.
+
+  # ---------------------------------------------------------------- Z5
+  z5_bastion:
+    doc: Z5
+    kind: host
+    ansible_group: bastion
+    description: >-
+      The single administration path. SSH with short-lived certificates issued
+      after SSO + MFA; TCP relay of HTTPS to the platform gateway (SSO + MFA
+      enforced there). Runs the Ansible controller.
+
+services:
+  # Named ports. Every port number in this model comes from here.
+  ssh: { proto: tcp, ports: [22] }
+  https: { proto: tcp, ports: [443] }
+  http_https: { proto: tcp, ports: [80, 443] }
+  dns: { proto: udp, ports: [53] }
+  dns_tcp: { proto: tcp, ports: [53] }
+  ntp: { proto: udp, ports: [123] }
+  metadata: { proto: tcp, ports: [80] }
+  wg_hub: { proto: udp, ports: [51820] }
+  sensor_pull: { proto: tcp, ports: [8443] }
+  log_relay: { proto: tcp, ports: [6514] }
+  syslog_tls: { proto: tcp, ports: [6514] }
+  otlp: { proto: tcp, ports: [4317] }
+  nats: { proto: tcp, ports: [4222] }
+  nats_cluster: { proto: tcp, ports: [6222] }
+  api_people: { proto: tcp, ports: [8080] }
+  api_nodes: { proto: tcp, ports: [8443] }
+  twin_agent: { proto: tcp, ports: [7443] }
+  fetch_proxy: { proto: tcp, ports: [3128] }
+  kube_api: { proto: tcp, ports: [443, 6443] }
+  gateway_https: { proto: tcp, ports: [10443] }
+  sso: { proto: tcp, ports: [4180] }
+  console: { proto: tcp, ports: [8080] }
+  metrics: { proto: tcp, ports: [9464] }
+  postgres: { proto: tcp, ports: [5432] }
+  cnpg_status: { proto: tcp, ports: [8000] }
+  envoy_xds: { proto: tcp, ports: [18000] }
+  clickhouse_https: { proto: tcp, ports: [8443] }
+  clickhouse_http: { proto: tcp, ports: [8123] }
+  clickhouse_interserver: { proto: tcp, ports: [9009, 9000] }
+  keeper: { proto: tcp, ports: [9181, 9234] }
+
+flows:
+  # ================================================================ decoy plane
+  - id: decoy-in-external
+    plane: decoy
+    from: internet
+    to: z0_sensor
+    proto: any
+    via: public
+    purpose: >-
+      Attacker traffic to decoy addresses. Captured by rsh-edge before the
+      host's IP stack and dropped by its netdev-ingress table, so the host
+      firewall never sees it; only the cloud firewall needs to let it in.
+    ref: docs/02 §2.1, docs/07 §2.1 Z0
+  - id: decoy-in-internal
+    plane: decoy
+    from: corp
+    to: z0_sensor_internal
+    proto: any
+    via: local
+    purpose: Traffic from corporate hosts to internal decoy addresses (the tripwire itself).
+    ref: docs/07 §3
+  - id: decoy-delivery-external
+    plane: decoy
+    from: internet
+    to: z1_decoys
+    proto: any
+    via: tunnel
+    purpose: >-
+      Decoy packets after the tunnel, handed to the farm's stack on the tunnel
+      device. Replies go back the same way (policy routing + anti-leak rule).
+    ref: docs/02 §3
+  - id: decoy-delivery-internal
+    plane: decoy
+    from: corp
+    to: z1_decoys
+    proto: any
+    via: tunnel
+    purpose: >-
+      Internal decoy packets after the internal sensor's tunnel. Never a route:
+      the farm only answers, through the tunnel.
+    ref: docs/07 §2.1 corporate networks, §3
+
+  # ================================================================ Z0 -> Z1
+  - id: sensor-tunnel
+    from: z0_sensor
+    to: z1_farm
+    service: wg_hub
+    via: public
+    purpose: Layer-3 WireGuard tunnel, initiated by the sensor.
+    ref: docs/02 §2.1, docs/07 §2.1 Z0
+  - id: sensor-internal-tunnel
+    from: z0_sensor_internal
+    to: z1_farm
+    service: wg_hub
+    via: public
+    purpose: The single flow of an internal sensor (through corporate NAT).
+    ref: docs/07 §2.1 corporate networks, §3
+  - id: sensor-config-pull
+    from: z0_sensor
+    to: z1_farm
+    service: sensor_pull
+    via: public
+    purpose: >-
+      Pull of the signed desired-state document, mirrored by the farm
+      (signature from the control plane, verified by the sensor).
+    ref: docs/02 §2.9
+  - id: sensor-log-relay
+    from: z0_sensor
+    to: z1_farm
+    service: log_relay
+    via: public
+    purpose: Audit logs of external sensors, relayed by the farm to the intake (TLS, client certificate).
+    ref: docs/07 §4 operations
+
+  # ================================================================ Z1 -> Z2
+  - id: farm-twin-relay
+    from: z1_farm
+    to: z2_twin
+    proto: any
+    via: private
+    purpose: >-
+      Relay of qualified attacker sessions to twins (routed by the twin host).
+      Twins are reachable from nothing else.
+    ref: docs/02 §2.6, docs/07 §2.1 Z2
+  - id: farm-twin-agent
+    from: z1_farm
+    to: z2_twin_host
+    service: twin_agent
+    via: private
+    purpose: Lease, release and revoke twins (twin pool agent, mTLS).
+    ref: docs/02 §2.6
+
+  # ================================================================ Z2 internal
+  - id: twin-to-fakenet
+    from: z2_twin
+    to: z2_fakenet
+    proto: any
+    via: local
+    purpose: >-
+      Everything a twin sends, to any destination, is redirected to the fake
+      internet on its own bridge (DNS, HTTP, SMTP, catch-all).
+    ref: docs/07 §2.2
+  - id: fakenet-fetch-proxy
+    from: z2_twin_host
+    to: z2_fetch_egress
+    service: fetch_proxy
+    via: private
+    only_uid: rsh-fakenet
+    purpose: >-
+      The fetch path: rsh-fakenet's fetch proxy dials through the egress
+      host's CONNECT proxy. On the twin host only the rsh-fakenet user may
+      open it.
+    ref: docs/07 §2.2 fetch proxy
+  - id: fetch-egress-out
+    from: z2_fetch_egress
+    to: internet
+    service: http_https
+    via: public
+    exclude_reserved: true
+    only_uid: tinyproxy
+    purpose: >-
+      Second-stage retrieval on a twin's behalf, under fetch policy, from an
+      address unrelated to any decoy. Public destinations only.
+    ref: docs/07 §2.2
+
+  # ================================================================ Z1/Z2 -> Z3 (one way)
+  - id: farm-events
+    from: [z1_farm, z2_twin_host]
+    to: z3_nats
+    service: nats
+    via: private
+    purpose: Events, write-only NATS users.
+    ref: docs/02 §9, docs/07 §2.1 Z1
+  - id: farm-config-pull
+    from: [z1_farm, z2_twin_host]
+    to: z3_api
+    service: api_nodes
+    via: private
+    purpose: Pull of desired state and signed profiles (mTLS node credential).
+    ref: docs/02 §2.9
+  - id: data-plane-objects
+    from: [z1_farm, z2_twin_host]
+    to: objstore
+    service: https
+    via: public
+    purpose: Captures, bodies and fetched artifacts, write-only keys.
+    ref: docs/02 §2.7
+  - id: host-telemetry
+    from: [z1_farm, z2_twin_host, z2_fetch_egress, z5_bastion]
+    to: z3_intake
+    service: syslog_tls
+    via: private
+    purpose: Audit logs shipped off-host (syslog over TLS), sensor logs relayed by the farm.
+    ref: docs/07 §4
+  - id: host-metrics
+    from: [z1_farm, z2_twin_host, z2_fetch_egress, z5_bastion]
+    to: z3_intake
+    service: otlp
+    via: private
+    purpose: Host metrics pushed (OTLP); Z3 never scrapes Z0–Z2.
+    ref: docs/07 §2.1 Z3
+
+  # ================================================================ operations
+  - id: ops-dns
+    from: [z0_sensor, z1_farm, z2_twin_host, z2_fetch_egress, z5_bastion]
+    to: ops_mirror
+    service: dns
+    via: public
+    purpose: Provider resolver (package mirror names).
+    ref: docs/07 §4 operations
+  - id: ops-dns-tcp
+    from: [z0_sensor, z1_farm, z2_twin_host, z2_fetch_egress, z5_bastion]
+    to: ops_mirror
+    service: dns_tcp
+    via: public
+    purpose: Provider resolver over TCP (truncated answers).
+    ref: docs/07 §4 operations
+  - id: ops-ntp
+    from: [z0_sensor, z1_farm, z2_twin_host, z2_fetch_egress, z5_bastion]
+    to: ops_mirror
+    service: ntp
+    via: public
+    purpose: Time synchronisation.
+    ref: docs/07 §4 operations
+  - id: ops-packages
+    from: [z0_sensor, z1_farm, z2_twin_host, z2_fetch_egress, z5_bastion]
+    to: ops_mirror
+    service: http_https
+    via: public
+    purpose: Automatic security updates from the provider-local mirror.
+    ref: docs/07 §4 operations
+  - id: ops-metadata
+    from: [z0_sensor, z1_farm, z2_twin_host, z2_fetch_egress, z5_bastion]
+    to: provider_metadata
+    service: metadata
+    via: local
+    only_uid: root
+    purpose: cloud-init at boot. Root only, so a compromised service cannot read instance data.
+    ref: docs/07 §4
+
+  # ================================================================ Z5 administration path
+  - id: admin-ssh-bastion
+    from: admin_clients
+    to: z5_bastion
+    service: ssh
+    via: public
+    purpose: SSH with short-lived certificates issued after SSO + MFA.
+    ref: docs/07 §2.1 Z5, §4 access
+  - id: admin-console-bastion
+    from: admin_clients
+    to: z5_bastion
+    service: https
+    via: public
+    purpose: Console and API, relayed at TCP level to the gateway, where SSO + MFA is enforced.
+    ref: docs/07 §2.1 Z5
+  - id: bastion-ssh-hosts
+    from: z5_bastion
+    to: [z1_farm, z2_twin_host, z2_fetch_egress]
+    service: ssh
+    via: private
+    purpose: Ansible and break-glass SSH (certificate principals per zone). Sensors have no SSH.
+    ref: docs/07 §4 access
+  - id: bastion-gateway
+    from: z5_bastion
+    to: z3_gateway
+    service: gateway_https
+    via: private
+    purpose: TCP relay of the console and API (PROXY protocol carries the client address).
+    ref: docs/07 §2.1 Z5
+  - id: bastion-kube-api
+    from: z5_bastion
+    to: z3_kube_api
+    service: kube_api
+    via: private
+    purpose: kubectl and GitOps bootstrap.
+    ref: docs/02 §5
+  - id: bastion-secret-store
+    from: z5_bastion
+    to: secret_store
+    service: https
+    via: public
+    purpose: Ansible lookups of node credentials and keys (short-lived token).
+    ref: docs/07 §4 secrets
+
+  # ================================================================ inside Z3
+  - id: gateway-sso
+    from: z3_gateway
+    to: z3_sso
+    service: sso
+    via: private
+    purpose: Every route goes through the SSO proxy.
+    ref: docs/05
+  - id: sso-console
+    from: z3_sso
+    to: z3_console
+    service: console
+    via: private
+    purpose: Authenticated console requests.
+    ref: docs/05
+  - id: sso-api
+    from: z3_sso
+    to: z3_api
+    service: api_people
+    via: private
+    purpose: Authenticated API requests (browser session or bearer token).
+    ref: docs/05
+  - id: sso-idp
+    from: z3_sso
+    to: idp
+    service: https
+    via: public
+    purpose: OIDC token exchange and discovery.
+    ref: docs/07 §2.1 Z5
+  - id: api-idp
+    from: z3_api
+    to: idp
+    service: https
+    via: public
+    purpose: JWKS for token verification.
+    ref: docs/05
+  - id: api-postgres
+    from: [z3_api, z3_workers]
+    to: z3_postgres
+    service: postgres
+    via: private
+    purpose: State store.
+    ref: docs/02 §2.8
+  - id: api-clickhouse
+    from: [z3_api, z3_workers]
+    to: z3_clickhouse
+    service: clickhouse_https
+    via: private
+    purpose: Events store.
+    ref: docs/02 §2.8
+  - id: api-nats
+    from: [z3_api, z3_workers, z3_intake]
+    to: z3_nats
+    service: nats
+    via: private
+    purpose: Event bus (platform users).
+    ref: docs/02 §2.8
+  - id: platform-objstore
+    from: [z3_api, z3_workers, z3_postgres]
+    to: objstore
+    service: https
+    via: public
+    purpose: Objects, evidence exports, database backups.
+    ref: docs/06 §8
+  - id: workers-integrations
+    from: z3_workers
+    to: ext_integrations
+    service: https
+    via: public
+    purpose: Outputs to the SOC's tools.
+    ref: docs/06 §9
+  - id: intake-clickhouse
+    from: z3_intake
+    to: z3_clickhouse
+    service: clickhouse_https
+    via: private
+    purpose: Host telemetry storage.
+    ref: docs/07 §4
+  - id: nats-cluster
+    from: z3_nats
+    to: z3_nats
+    service: nats_cluster
+    via: private
+    purpose: NATS cluster routes.
+    ref: docs/02 §5
+  - id: clickhouse-replication
+    from: z3_clickhouse
+    to: z3_clickhouse
+    service: clickhouse_interserver
+    via: private
+    purpose: Replication and distributed queries.
+    ref: docs/02 §5
+  - id: clickhouse-keeper
+    from: [z3_clickhouse, z3_clickhouse_keeper]
+    to: z3_clickhouse_keeper
+    service: keeper
+    via: private
+    purpose: Keeper client and Raft.
+    ref: docs/02 §5
+  - id: postgres-replication
+    from: z3_postgres
+    to: z3_postgres
+    service: postgres
+    via: private
+    purpose: Streaming replication.
+    ref: docs/02 §5
+  - id: postgres-kube-api
+    from: z3_postgres
+    to: z3_kube_api
+    service: kube_api
+    via: private
+    purpose: CloudNativePG instance manager talks to the API server.
+    ref: CloudNativePG architecture
+  - id: gateway-xds
+    from: z3_gateway
+    to: z3_op_envoy_gateway
+    service: envoy_xds
+    via: private
+    purpose: Gateway proxies fetch their configuration from the Envoy Gateway controller.
+    ref: Envoy Gateway architecture
+  - id: operator-cnpg
+    from: z3_op_cnpg
+    to: z3_postgres
+    service: cnpg_status
+    via: private
+    purpose: Operator status probes.
+    ref: CloudNativePG architecture
+  - id: operator-clickhouse
+    from: z3_op_clickhouse
+    to: z3_clickhouse
+    service: clickhouse_http
+    via: private
+    purpose: Operator schema and status queries.
+    ref: Altinity operator
+  - id: monitoring-scrape
+    from: z3_monitoring
+    to: [z3_api, z3_workers, z3_sso, z3_intake]
+    service: metrics
+    via: private
+    purpose: Metrics of Z3 pods (never of Z0–Z2).
+    ref: docs/02 §5 observability
+  - id: cluster-dns
+    from: [z3_gateway, z3_sso, z3_console, z3_api, z3_workers, z3_intake, z3_nats, z3_clickhouse, z3_clickhouse_keeper, z3_postgres]
+    to: z3_kube_dns
+    service: dns
+    via: private
+    purpose: Service discovery.
+    ref: Kubernetes
+  - id: cluster-dns-tcp
+    from: [z3_gateway, z3_sso, z3_console, z3_api, z3_workers, z3_intake, z3_nats, z3_clickhouse, z3_clickhouse_keeper, z3_postgres]
+    to: z3_kube_dns
+    service: dns_tcp
+    via: private
+    purpose: Service discovery (TCP).
+    ref: Kubernetes
+
+# ---------------------------------------------------------------- invariants
+# Rules no flow may break. `forbid` lists (from, to) patterns that must match no
+# flow; `only` restricts every flow leaving (or entering) a zone to a list.
+# Patterns: a zone id, `*` for any zone, or a prefix ending in `*` (z2_*).
+invariants:
+  - id: platform-never-initiates-to-data-plane
+    ref: docs/07 §2.1 Z3; docs/02 §2.9
+    rule: Z3 never initiates a connection to Z0, Z1 or Z2.
+    forbid: { from: ["z3_*"], to: ["z0_*", "z1_*", "z2_*"] }
+  - id: no-corporate-route
+    ref: docs/07 §2.1 corporate networks
+    rule: >-
+      No route between corporate networks and Z1 or Z2, in either direction.
+      Decoy-plane delivery through an internal sensor's tunnel is the single
+      exception the docs allow (and only towards decoy addresses).
+    forbid: { from: ["corp"], to: ["z1_*", "z2_*", "z3_*", "z5_*"], except_plane: decoy }
+  - id: no-route-to-corporate
+    ref: docs/07 §2.1 corporate networks
+    rule: Nothing we run initiates anything towards corporate networks.
+    forbid: { from: ["z0_*", "z1_*", "z2_*", "z3_*", "z5_*"], to: ["corp"] }
+  - id: internal-sensor-tunnel-only
+    ref: docs/07 §2.1, §3
+    rule: The only flow from an internal sensor is its tunnel to the farm.
+    only: { from: z0_sensor_internal, allow: [{ to: z1_farm, service: wg_hub }] }
+  - id: sensors-accept-no-management
+    ref: task brief; docs/07 §2.1 Z0
+    rule: >-
+      Sensors initiate the tunnel and accept no management connection: the
+      only flows towards a sensor are decoy-plane traffic.
+    only: { to: "z0_*", allow: [{ plane: decoy }] }
+  - id: farm-and-twins-no-internet
+    ref: docs/07 §2.2
+    rule: >-
+      Farm, twin hosts, twins and the fake internet have no route to the
+      internet; the fetch path goes through the egress host.
+    forbid: { from: ["z1_*", "z2_twin", "z2_twin_host", "z2_fakenet"], to: ["internet"] }
+  - id: fetch-egress-web-only
+    ref: docs/07 §2.2
+    rule: The egress host reaches the internet on 80 and 443 to public addresses only.
+    only: { from: z2_fetch_egress, to: internet, allow: [{ service: http_https, exclude_reserved: true }] }
+  - id: internet-reaches-sensors-only
+    ref: docs/07 §2.1
+    rule: >-
+      The internet initiates connections to decoy addresses only (sensors and,
+      through the tunnel, the farm's decoy stack). Nothing else of ours is
+      reachable from the internet.
+    only: { from: internet, allow: [{ to: z0_sensor, plane: decoy }, { to: z1_decoys, plane: decoy }] }
+  - id: twins-reach-fakenet-only
+    ref: docs/07 §2.1 Z2, §2.2
+    rule: >-
+      Everything a twin sends terminates in the fake internet: no flow to the
+      farm's management plane, to the twin host, to another twin or anywhere else.
+    only: { from: z2_twin, allow: [{ to: z2_fakenet }] }
+  - id: twins-reachable-from-farm-only
+    ref: docs/07 §2.1 Z2
+    rule: Twins are reachable only from the farm's relay.
+    only: { to: z2_twin, allow: [{ from: z1_farm }] }
+  - id: fakenet-never-initiates
+    ref: docs/07 §2.2
+    rule: >-
+      The fake internet answers; it never initiates. Its fetch path is the
+      twin host's uid-restricted flow to the egress host.
+    only: { from: z2_fakenet, allow: [] }
+  - id: single-admin-path
+    ref: docs/07 §2.1 Z5, §4 access
+    rule: >-
+      Management services (SSH, Kubernetes API) are reached only from the
+      bastion, and the bastion only from the admin clients.
+    management:
+      - { service: ssh, allow_from: [z5_bastion, admin_clients] }
+      # In-cluster components (CloudNativePG's instance manager) talk to their
+      # own API server; that is not administration.
+      - { service: kube_api, to: z3_kube_api, allow_from: [z5_bastion, "z3_*"] }
+    admin_clients_to: [z5_bastion]
+  - id: admin-clients-reach-bastion-only
+    ref: docs/07 §2.1 Z5
+    rule: Administrators enter through the bastion and nowhere else.
+    only: { from: admin_clients, allow: [{ to: z5_bastion }] }
+  - id: lab-air-gapped
+    ref: docs/07 §2.1 Z4
+    rule: The lab has no network flow at all; transfers are signed media through the admin path.
+    forbid: { from: ["z4_*", "*"], to: ["z4_*"], also_reverse: true }
+  - id: no-twin-to-twin
+    ref: docs/07 §2.1 Z2
+    rule: Twins cannot reach each other across twin networks.
+    forbid: { from: ["z2_twin"], to: ["z2_twin"] }
+  - id: decoy-plane-targets-decoys-only
+    ref: docs/07 §2.1, §3
+    rule: >-
+      Decoy-plane flows (the exception to the corporate rule) may only target
+      decoy addresses: the sensors and the farm's decoy stack.
+    only: { plane: decoy, allow: [{ to: z0_sensor }, { to: z0_sensor_internal }, { to: z1_decoys }] }

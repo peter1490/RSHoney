@@ -1,0 +1,94 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative POP3 persona "A": invented texts, APOP timestamp in the greeting, USER/PASS
+# allowed before STLS, PIPELINING advertised. For engine tests only.
+identity:
+  hostname: mail.example.test
+greeting:
+  reply: "+OK Mailhost A POP3 ready. {apop_timestamp}"
+  delay_ms: 0
+  early_talker: { action: tolerate }
+  apop_timestamp: "<{rand_digits:5}.{unix_time}@{hostname}>"
+capabilities:
+  authorization: [CAPA, TOP, UIDL, RESP-CODES, PIPELINING, AUTH-RESP-CODE, STLS, USER, "SASL PLAIN LOGIN CRAM-MD5 XOAUTH2"]
+  authorization_tls: [CAPA, TOP, UIDL, RESP-CODES, PIPELINING, AUTH-RESP-CODE, USER, "SASL PLAIN LOGIN CRAM-MD5 XOAUTH2"]
+  transaction: [CAPA, TOP, UIDL, RESP-CODES, PIPELINING, "EXPIRE NEVER"]
+syntax:
+  line_ending: lf_accepted
+  verbs_case_insensitive: true
+limits:
+  line_max: 2048
+  auth_line_max: 8192
+  auth_legs_max: 4
+  over_long_line: "-ERR Line too long."
+  session: { max_input_bytes: 16777216, max_secs: 3600, write_timeout_secs: 30 }
+timeouts:
+  authorization_secs: 60
+  transaction_secs: 600
+  auth_secs: 60
+  tls_handshake_secs: 30
+  reply: "-ERR Disconnected for inactivity."
+commands:
+  authorization: [USER, PASS, APOP, AUTH, CAPA, STLS, NOOP, QUIT]
+  transaction: [STAT, LIST, UIDL, RETR, TOP, DELE, NOOP, RSET, QUIT, CAPA]
+errors:
+  unknown_command: "-ERR Unknown command."
+  syntax_error: "-ERR Invalid arguments."
+  needs_auth: "-ERR Unknown command."
+  already_authenticated: "-ERR Unknown command."
+  invalid_number: "-ERR Invalid message number: {arg}"
+  no_such_message: "-ERR There's no message {msg}."
+  message_deleted: "-ERR Message is deleted."
+  server_failure: "-ERR [SYS/TEMP] Internal error."
+  bad_limit: 10
+  bad_limit_reply: "-ERR Too many bad commands."
+  shutdown: "-ERR Server shutting down."
+auth:
+  user_ok: "+OK"
+  pass_without_user: "-ERR No username given."
+  ok: "+OK Logged in."
+  failed: { line: "-ERR [AUTH] Authentication failed.", delay_ms: 1000 }
+  plaintext_disabled: "-ERR [AUTH] Plaintext authentication disallowed on non-secure connections."
+  apop_unsupported: "-ERR APOP not supported."
+  mechanisms:
+    PLAIN: { kind: plain }
+    LOGIN: { kind: login }
+    CRAM-MD5: { kind: cram_md5 }
+    XOAUTH2: { kind: xoauth2 }
+  accept_unadvertised: false
+  list_mechanisms: "+OK"
+  cram_md5_challenge: "<{rand_digits:10}.{unix_time}@{hostname}>"
+  login_username_prompt: "Username:"
+  login_password_prompt: "Password:"
+  empty_continuation: ""
+  final_token: omit
+  auth_failed: { line: "-ERR [AUTH] Authentication failed.", delay_ms: 1000 }
+  unsupported: "-ERR Unsupported authentication mechanism."
+  cancelled: "-ERR Authentication aborted by client."
+  bad_base64: "-ERR Invalid base64 data in continued response"
+  max_failures: 3
+  too_many_failures: "-ERR Too many authentication failures."
+stls:
+  ok: "+OK Begin TLS negotiation now."
+  unavailable: "-ERR TLS support isn't enabled."
+  already_active: "-ERR TLS is already active."
+  pipelined_input: { action: discard }
+maildrop:
+  stat_ok: "+OK {count} {size}"
+  list_all_ok: "+OK {count} messages:"
+  list_one_ok: "+OK {msg} {octets}"
+  uidl_all_ok: "+OK"
+  uidl_one_ok: "+OK {msg} {uidl}"
+  uidl_format: "{uid_validity_hex8}{uid_hex8}"
+  retr_ok: "+OK {octets} octets"
+  top_ok: "+OK"
+  dele_ok: "+OK Marked to be deleted."
+  retr_marks_seen: true
+replies:
+  capa_ok: "+OK"
+  noop_ok: "+OK"
+  rset_ok: "+OK"
+  quit_ok: "+OK Logging out."
+  quit_update_ok: "+OK Logging out."
+pipelining:
+  flush: when_input_drained

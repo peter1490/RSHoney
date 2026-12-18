@@ -1,0 +1,10 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Coverage report written by the compiler; the runtime only exposes it.
+corpus: corpus-illustrative-1
+requests_replayed: 120
+exact: 14
+parametric: 4
+class_validated: 3
+class_unvalidated: 2
+uncovered: [/api/export, /api/upload]

@@ -1,0 +1,64 @@
+{
+  "answer": {
+    "message": {
+      "http": {
+        "status_line": "HTTP/1.1 200 OK",
+        "status_code": 200,
+        "headers": [
+          {
+            "pair": {
+              "name": "Date",
+              "separator": ": ",
+              "value": "Sun, 01 Mar 2026 12:00:00 GMT"
+            }
+          },
+          {
+            "pair": {
+              "name": "Server",
+              "separator": ": ",
+              "value": "DemoGateway"
+            }
+          },
+          {
+            "pair": {
+              "name": "content-type",
+              "separator": ": ",
+              "value": "text/html; charset=utf-8"
+            }
+          },
+          {
+            "pair": {
+              "name": "Content-Length",
+              "separator": ": ",
+              "value": "336"
+            }
+          }
+        ],
+        "line_ending": "crlf",
+        "body": "<!-- UNVERIFIED — not captured from a reference system -->\n<!DOCTYPE html>\n<html><head><title>Demo Gateway - gw-edge-01</title></head>\n<body><form method=\"post\" action=\"/api/login\">\n<input type=\"hidden\" name=\"csrf\" value=\"1w0yWeThy2McZjz01zxMBAIq\">\n<input name=\"username\"><input name=\"password\" type=\"password\">\n</form></body></html>\n",
+        "framing": "no_body"
+      }
+    },
+    "connection": "keep_alive",
+    "delay": {
+      "secs": 0,
+      "nanos": 800000
+    },
+    "annotations": {
+      "profile": "illustrative-gateway",
+      "route_id": "login-page-head",
+      "source": "exact",
+      "tier": "exact",
+      "layer": "webserver",
+      "params": [],
+      "vuln": null,
+      "signature": null,
+      "handoff": null,
+      "honeytokens": [],
+      "state_changes": [],
+      "credentials": [],
+      "handler": null,
+      "evidence": null
+    }
+  }
+}

@@ -1,0 +1,386 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative persona "gateway A": every value below is invented to exercise the engine
+# (IKEv1 main and aggressive mode, IKEv2 with EAP, fragmentation, NAT traversal, encrypted
+# refusals). It does not describe any real product. Protocol constants (payload, notify and
+# transform numbers) come from RFC 2408/2409/3947/7296/7383; the NAT-T vendor identifier is
+# MD5("RFC 3947") per RFC 3947 §3.1.
+name: illustrative-gateway-a
+
+responder_spi:
+  method: !keyed_hash
+    hash: sha256
+    inputs: [peer_address, peer_port, initiator_spi, random]
+  fixed_prefix: "a1"
+
+retransmission:
+  v1: !intervals
+    intervals_ms: [5000, 5000, 10000]
+    jitter_ms: 0
+  v2: !exponential
+    initial_ms: 2000
+    factor: 2.0
+    count: 3
+    max_interval_ms: 6000
+    jitter_ms: 0
+
+half_open_lifetime_ms: 30000
+
+delays:
+  default: { min_ms: 0, max_ms: 0 }
+  per_kind: {}
+
+nat_traversal:
+  v1_variants:
+    - client_vendor_id: "4a131c81070358455c5728f20e95452f"
+      natd_payload_type: 20
+      response_vendor_id: "4a131c81070358455c5728f20e95452f"
+    - client_vendor_id: "1c82e958192f6ea2aca6d795018ab71e"
+      natd_payload_type: 130
+      response_vendor_id: "1c82e958192f6ea2aca6d795018ab71e"
+  v1_selection: responder_order
+  port_float: true
+
+max_amplification: 6.0
+duplicate_request: resend_last_response
+
+ikev1:
+  main_mode: true
+  aggressive_mode: true
+  transforms:
+    - transform_ids: [1]
+      encryption:
+        - { id: 7, key_length: 256 }
+        - { id: 7, key_length: 128 }
+      hash: [2, 4]
+      auth_method: [1]
+      group: [14, 2]
+      max_lifetime_s: 86400
+      reject_unknown_attributes: false
+    - transform_ids: [1]
+      encryption:
+        - { id: 5, key_length: null }
+      hash: [2]
+      auth_method: [1]
+      group: [2]
+      max_lifetime_s: null
+      reject_unknown_attributes: false
+  selection: initiator_order
+  sa_response:
+    situation: echo
+    proposal_spi: echo
+    reserved: echo
+    transform_number: echo
+    attributes: echo
+  main_sa_response:
+    version: 0x10
+    flags: 0
+    payload_header_byte: 0
+    payloads:
+      - payload: sa
+      - payload: !vendor_id "a6b0ec4271dc31432abe2e2339ad105b"
+      - payload: nat_t_vendor_id
+        when: nat_t
+  main_ke_response:
+    version: 0x10
+    flags: 0
+    payload_header_byte: 0
+    payloads:
+      - payload: key_exchange
+      - payload: nonce
+      - payload: !nat_d remote
+        when: nat_t
+      - payload: !nat_d local
+        when: nat_t
+  aggressive_response:
+    version: 0x10
+    flags: 0
+    payload_header_byte: 0
+    payloads:
+      - payload: sa
+      - payload: key_exchange
+      - payload: nonce
+      - payload: identification
+      - payload: hash
+      - payload: !vendor_id "a6b0ec4271dc31432abe2e2339ad105b"
+      - payload: nat_t_vendor_id
+        when: nat_t
+      - payload: !nat_d remote
+        when: nat_t
+      - payload: !nat_d local
+        when: nat_t
+  nonce_len: 20
+  identity:
+    id_type: 1
+    protocol: 17
+    port: 500
+    value: local_address
+  psk:
+    default: null
+    per_identity:
+      - identity: "vpn-a.example.test"
+        psk: !text "illustrative-a-key"
+      - identity: "192.0.2.10"
+        psk: !text "illustrative-a-main-key"
+  unknown_identity: respond_with_random_key
+  padding:
+    extra_blocks: 0
+    fill: zeros
+    v1_last_byte_is_length: false
+
+ikev2:
+  proposals:
+    - encr:
+        - { id: 12, key_length: 256 }
+        - { id: 12, key_length: 128 }
+      prf: [5, 2]
+      integ: [12, 2]
+      dh: [19, 14, 31]
+    - encr:
+        - { id: 20, key_length: 256 }
+      prf: [5]
+      integ: []
+      dh: [19, 31]
+  selection: responder_order
+  accept_client_ke_group: true
+  sa_response:
+    transform_order: client_order
+    proposal_spi: echo
+    reserved: echo
+    key_length: echo
+  sa_init_response:
+    version: 0x20
+    flags: 0x20
+    payload_header_byte: 0
+    payloads:
+      - payload: sa
+      - payload: key_exchange
+      - payload: nonce
+      - payload: !notify { protocol_id: 0, notify_type: 16388, spi: "", data: nat_detection_source }
+        when: nat_t
+      - payload: !notify { protocol_id: 0, notify_type: 16389, spi: "", data: nat_detection_destination }
+        when: nat_t
+      - payload: !notify { protocol_id: 0, notify_type: 16430, spi: "", data: empty }
+        when: !client_notify 16430
+      - payload: !vendor_id "a6b0ec4271dc31432abe2e2339ad105b"
+  nonce_len: 32
+  cookies:
+    demand: !half_open_at_least 64
+    hash: sha256
+    version_id_len: 4
+    length: 20
+    inputs: [nonce_i, peer_address, initiator_spi]
+    secret_rotation_s: 300
+    accept_previous_secret: true
+    response: !notify_v2
+      version: 0x20
+      flags: 0x20
+      responder_spi: zero
+      message_id: echo
+      exchange_type: echo
+      payload_header_byte: 0
+      protocol_id: 0
+      spi: ""
+      notify_type: 16390
+      data: cookie
+      encrypted: false
+  fragmentation:
+    accept: true
+    max_fragments: 8
+  auth:
+    responder_id:
+      id_type: 2
+      value: !text "vpn-a.example.test"
+    psk:
+      default: null
+      per_identity:
+        - identity: "alice@example.test"
+          psk: !text "illustrative-a-v2-key"
+    on_reject:
+      version: 0x20
+      flags: 0x20
+      payload_header_byte: 0
+      payloads:
+        - payload: !notify { protocol_id: 0, notify_type: 24, spi: "", data: empty }
+    on_accept:
+      version: 0x20
+      flags: 0x20
+      payload_header_byte: 0
+      payloads:
+        - payload: !notify { protocol_id: 0, notify_type: 24, spi: "", data: empty }
+    no_auth_payload:
+      version: 0x20
+      flags: 0x20
+      payload_header_byte: 0
+      payloads:
+        - payload: !notify { protocol_id: 0, notify_type: 24, spi: "", data: empty }
+    eap:
+      first_response:
+        version: 0x20
+        flags: 0x20
+        payload_header_byte: 0
+        payloads:
+          - payload: identification_r
+          - payload: auth_shared_key
+          - payload: !eap { code: 1, eap_type: 1, data: "" }
+  informational_response:
+    version: 0x20
+    flags: 0x20
+    payload_header_byte: 0
+    payloads: []
+  padding:
+    extra_blocks: 0
+    fill: zeros
+    v1_last_byte_is_length: false
+
+reactions:
+  unknown_major_version: silence
+  v1_not_supported: silence
+  v2_not_supported: silence
+  v1:
+    unsupported_exchange: silence
+    no_proposal_chosen: !notify_v1
+      version: 0x10
+      exchange_type: 5
+      flags: 0
+      message_id: zero
+      responder_spi: zero
+      payload_header_byte: 0
+      doi: 1
+      protocol_id: 1
+      spi: cookies
+      notify_type: 14
+      data: empty
+      encrypted: false
+    malformed: !notify_v1
+      version: 0x10
+      exchange_type: 5
+      flags: 0
+      message_id: zero
+      responder_spi: zero
+      payload_header_byte: 0
+      doi: 1
+      protocol_id: 1
+      spi: cookies
+      notify_type: 16
+      data: empty
+      encrypted: false
+    invalid_cookie: silence
+    invalid_key_exchange: !notify_v1
+      version: 0x10
+      exchange_type: 5
+      flags: 0
+      message_id: zero
+      responder_spi: echo
+      payload_header_byte: 0
+      doi: 1
+      protocol_id: 1
+      spi: cookies
+      notify_type: 17
+      data: empty
+      encrypted: false
+    decryption_failed: !notify_v1
+      version: 0x10
+      exchange_type: 5
+      flags: 1
+      message_id: random
+      responder_spi: echo
+      payload_header_byte: 0
+      doi: 1
+      protocol_id: 1
+      spi: cookies
+      notify_type: 23
+      data: empty
+      encrypted: true
+    auth_rejected: !notify_v1
+      version: 0x10
+      exchange_type: 5
+      flags: 1
+      message_id: random
+      responder_spi: echo
+      payload_header_byte: 0
+      doi: 1
+      protocol_id: 1
+      spi: cookies
+      notify_type: 24
+      data: empty
+      encrypted: true
+    auth_accepted: !notify_v1
+      version: 0x10
+      exchange_type: 5
+      flags: 1
+      message_id: random
+      responder_spi: echo
+      payload_header_byte: 0
+      doi: 1
+      protocol_id: 1
+      spi: cookies
+      notify_type: 24
+      data: empty
+      encrypted: true
+    overload: silence
+  v2:
+    unsupported_exchange: silence
+    no_proposal_chosen: !notify_v2
+      version: 0x20
+      flags: 0x20
+      responder_spi: zero
+      message_id: echo
+      exchange_type: echo
+      payload_header_byte: 0
+      protocol_id: 0
+      spi: ""
+      notify_type: 14
+      data: empty
+      encrypted: false
+    invalid_ke_payload: !notify_v2
+      version: 0x20
+      flags: 0x20
+      responder_spi: zero
+      message_id: echo
+      exchange_type: echo
+      payload_header_byte: 0
+      protocol_id: 0
+      spi: ""
+      notify_type: 17
+      data: preferred_group
+      encrypted: false
+    invalid_syntax: !notify_v2
+      version: 0x20
+      flags: 0x20
+      responder_spi: echo
+      message_id: echo
+      exchange_type: echo
+      payload_header_byte: 0
+      protocol_id: 0
+      spi: ""
+      notify_type: 7
+      data: empty
+      encrypted: false
+    invalid_spi: silence
+    unsupported_critical_payload: !notify_v2
+      version: 0x20
+      flags: 0x20
+      responder_spi: zero
+      message_id: echo
+      exchange_type: echo
+      payload_header_byte: 0
+      protocol_id: 0
+      spi: ""
+      notify_type: 1
+      data: offending_payload_type
+      encrypted: false
+    bad_cookie: silence
+    integrity_failed: silence
+    overload: !notify_v2
+      version: 0x20
+      flags: 0x20
+      responder_spi: zero
+      message_id: echo
+      exchange_type: echo
+      payload_header_byte: 0
+      protocol_id: 0
+      spi: ""
+      notify_type: 16390
+      data: cookie
+      encrypted: false

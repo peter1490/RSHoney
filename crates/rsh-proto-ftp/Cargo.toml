@@ -1,6 +1,6 @@
 [package]
 name = "rsh-proto-ftp"
-description = "RSHoney: rsh-proto-ftp"
+description = "RSHoney: persona-driven FTP/FTPS server engine (control channel, data channels through a caller provider, virtual filesystem, upload capture)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,28 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes = { workspace = true }
+hex = { workspace = true }
+rsh-base = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+rcgen = { workspace = true }
+regex = { workspace = true }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+suppaftp = { version = "13.1.0", default-features = false, features = ["tokio"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 
 [lints]
 workspace = true

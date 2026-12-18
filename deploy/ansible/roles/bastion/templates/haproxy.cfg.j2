@@ -1,0 +1,25 @@
+# {{ ansible_managed }} (role bastion)
+# TCP relay only: TLS terminates at the cluster gateway, which puts SSO + MFA
+# in front of the console and the API. PROXY protocol v2 carries the client
+# address for the audit log.
+global
+    log /dev/log local0
+    user haproxy
+    group haproxy
+    daemon
+    maxconn {{ bastion_relay_max_conn }}
+
+defaults
+    mode tcp
+    log global
+    option tcplog
+    timeout connect 5s
+    timeout client 1h
+    timeout server 1h
+
+frontend admin_https
+    bind {{ bastion_relay_listen }}
+    default_backend cluster_gateway
+
+backend cluster_gateway
+    server gateway {{ bastion_relay_backend }} send-proxy-v2 check

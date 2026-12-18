@@ -1,0 +1,115 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative signatures for a fictional product ("ExampleGate") and fictional flaws
+# (CVE-2099-*). They exist to exercise the engine and describe no real vulnerability, tool or
+# exploit. Real signatures are produced from lab runs against reference systems.
+version: 1
+signatures:
+  - id: illustrative-examplegate-traversal
+    title: ExampleGate file read through path traversal
+    pack: illustrative-pack-examplegate-fileread
+    protocol: http
+    when:
+      all:
+        - field: http.path
+          transforms: [url_decode_all, fold_overlong_utf8, unicode_nfkc, lowercase, strip_path_params, normalize_path]
+          prefix: "/eg-api/"
+        - any:
+            - field: http.target
+              transforms: [url_decode_all, fold_overlong_utf8, unicode_nfkc]
+              contains: "../"
+            - field: http.target
+              transforms: [url_decode_all, fold_overlong_utf8, unicode_nfkc]
+              contains: "..\\"
+        - field: http.target
+          transforms: [url_decode_all, fold_overlong_utf8, unicode_nfkc, lowercase]
+          regex: 'eg-secrets\.conf(?-u:\b)'
+    yields:
+      vulns: [cve_2099_0001]
+      product: ExampleGate
+      stage: trigger
+      techniques: [T1190]
+      confidence: 0.9
+      references: ["lab:illustrative/fileread"]
+
+  - id: illustrative-examplegate-cmd-download
+    title: ExampleGate diagnostic command injection fetching a payload
+    pack: illustrative-pack-examplegate-cmd
+    protocol: http
+    when:
+      all:
+        - field: http.path
+          transforms: [url_decode_all, lowercase, normalize_path]
+          equals: "/eg-api/diag/ping"
+        - any:
+            - field: http.args
+              transforms: [compress_whitespace, {remove_chars: "'\"\\"}]
+              regex: '[;|`$&]\s*(wget|curl)\s+\S'
+            - field: http.args
+              transforms: [base64_decode]
+              regex: '(wget|curl)\s+http'
+    yields:
+      vulns: [CVE-2099-0002]
+      product: ExampleGate
+      stage: payload_delivery
+      tool: illustrative-dropper
+      techniques: [T1190, T1105]
+      confidence: 0.85
+
+  - id: illustrative-examplegate-upload-chain
+    title: ExampleGate upload followed by invocation of the uploaded script
+    protocol: http
+    sequence:
+      ordered: true
+      within_ms: 600000
+      steps:
+        - id: upload
+          when:
+            all:
+              - field: http.method
+                equals: POST
+              - field: http.path
+                transforms: [lowercase, normalize_path]
+                equals: "/eg-api/upload"
+              - field: http.body
+                contains: "<?php"
+        - id: invoke
+          when:
+            all:
+              - field: http.path
+                transforms: [url_decode, lowercase, normalize_path]
+                prefix: "/eg-uploads/"
+              - field: http.path
+                transforms: [url_decode, lowercase]
+                suffix: ".php"
+    yields:
+      vulns: [CVE-2099-0003]
+      product: ExampleGate
+      stage: execution
+      techniques: [T1505.003]
+      confidence: 0.9
+
+  - id: illustrative-examplegate-default-credential
+    protocol: ssh
+    when:
+      all:
+        - field: credential.username
+          equals: egadmin
+        - field: credential.password
+          equals: eg-default-pass
+    yields:
+      vulns: [ILLUSTRATIVE-DEFAULT-CREDENTIAL-1]
+      product: ExampleGate
+      stage: trigger
+      techniques: [T1078.001]
+      confidence: 0.8
+
+  - id: illustrative-binary-marker
+    protocol: example-bin
+    when:
+      field: payload
+      bytes: "fe 45 47 ?? 00 01"
+    yields:
+      vulns: [CVE-2099-0004]
+      stage: trigger
+      confidence: 0.7

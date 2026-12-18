@@ -1,0 +1,55 @@
+# {{ ansible_managed }} (role sensor)
+# rsh-edge: two capabilities (CAP_NET_RAW for the AF_PACKET sockets, then
+# dropped by the program; CAP_NET_ADMIN raised only around nftables changes),
+# an unprivileged user, nothing else.
+[Unit]
+Description=RSHoney sensor (rsh-edge)
+Documentation=file:///usr/share/doc/rsh-edge/README.md
+After=network-online.target nftables.service rsh-edge-keygen.service
+Wants=network-online.target
+ConditionPathExists={{ sensor_config_file }}
+ConditionPathExists={{ sensor_key_file }}
+
+[Service]
+Type=simple
+User={{ sensor_user }}
+Group={{ sensor_user }}
+ExecStartPre=/usr/local/bin/rsh-edge check-config --config {{ sensor_config_file }}
+ExecStart=/usr/local/bin/rsh-edge run --config {{ sensor_config_file }}
+Restart=always
+RestartSec=2s
+Environment=RUST_LOG=info
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+SecureBits=noroot-locked
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths={{ sensor_config_dir }} {{ sensor_state_dir }}
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_PACKET AF_NETLINK AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# capset stays allowed: rsh-edge raises CAP_NET_ADMIN around nftables changes.
+SystemCallFilter=~@mount @debug @reboot @swap @cpu-emulation @obsolete @raw-io @module @clock
+MemoryMax={{ sensor_memory_max }}
+TasksMax={{ sensor_tasks_max }}
+
+[Install]
+WantedBy=multi-user.target

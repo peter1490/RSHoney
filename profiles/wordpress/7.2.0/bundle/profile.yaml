@@ -1,0 +1,202 @@
+format: rsh-profile/1
+id: wordpress-7.2.0
+product:
+  vendor: WordPress.org (core archive); Debian 13 packages (local image)
+  name: WordPress
+  version: 7.2.0
+  build: wordpress-7.2.tar.gz sha256 acacf7a3a824549863e0815ad0f6b2733af8e57483957d44144bf1ba0fa8fc40 on rshlab/wordpress-lamp:deb13-apache2.4.71-php8.4.28-mariadb11.8.9
+  platform: linux
+source:
+  reference: wordpress-7.2.0
+  captured: 2026-12-17
+  corpus:
+  - wordpress@1
+  compiler: rsh-lab 0.1.0
+surfaces:
+- proto: http
+  transport: tcp
+  ports:
+  - 18080
+  options: null
+connection_policy: {}
+fidelity_gate:
+  tool_parity: 1.0
+  byte_parity: 1.0
+  detector_hits: 0
+  consistency_contradictions: 0
+  fingerprints_equal: true
+  timing_test: true
+encoders: {}
+variables: {}
+texts: {}
+latency:
+  classes:
+    admin:
+      quantiles_us:
+      - 10894
+      - 11106
+      - 11186
+      - 12339
+      - 12371
+      - 12442
+      - 13183
+      - 13883
+      - 14743
+      - 16807
+    feed:
+      quantiles_us:
+      - 13645
+      - 14312
+      - 14321
+      - 14438
+      - 14550
+      - 15261
+      - 15874
+      - 15946
+      - 16030
+      - 16492
+    http-host-addr:
+      quantiles_us:
+      - 21525
+      - 21605
+      - 22466
+      - 22709
+      - 23716
+      - 24396
+      - 24499
+      - 25046
+      - 25737
+      - 28738
+    http-host-unknown:
+      quantiles_us:
+      - 21873
+      - 22055
+      - 22647
+      - 23858
+      - 24262
+      - 24388
+      - 24729
+      - 24826
+      - 25504
+      - 26877
+    http-keepalive-two:
+      quantiles_us:
+      - 10354
+      - 10599
+      - 11130
+      - 11228
+      - 11384
+      - 11472
+      - 11585
+      - 11697
+      - 13870
+      - 15696
+      - 24768
+      - 27946
+      - 29725
+      - 31564
+      - 33184
+      - 34106
+      - 34208
+      - 37335
+      - 38568
+      - 40067
+    http-readme:
+      quantiles_us:
+      - 877
+      - 879
+      - 921
+      - 947
+      - 956
+      - 964
+      - 969
+      - 1083
+      - 1092
+      - 1235
+    login:
+      quantiles_us:
+      - 10532
+      - 10603
+      - 10668
+      - 10884
+      - 10927
+      - 11144
+      - 11285
+      - 11473
+      - 12270
+      - 12321
+    notfound:
+      quantiles_us:
+      - 18496
+      - 18831
+      - 18863
+      - 19070
+      - 19922
+      - 20384
+      - 21190
+      - 21468
+      - 21705
+      - 22010
+    rest:
+      quantiles_us:
+      - 14945
+      - 15310
+      - 16038
+      - 16055
+      - 16138
+      - 16284
+      - 16521
+      - 17113
+      - 17201
+      - 18186
+      - 18480
+      - 18575
+      - 19154
+      - 19506
+      - 19540
+      - 19899
+      - 20418
+      - 21943
+      - 22978
+      - 31039
+    root:
+      quantiles_us:
+      - 20198
+      - 21367
+      - 21738
+      - 22598
+      - 22888
+      - 23245
+      - 23668
+      - 24259
+      - 24342
+      - 25399
+    user-enum:
+      quantiles_us:
+      - 11418
+      - 11487
+      - 12170
+      - 12433
+      - 12676
+      - 12678
+      - 12687
+      - 12768
+      - 13345
+      - 13404
+    xmlrpc:
+      quantiles_us:
+      - 9890
+      - 10624
+      - 11312
+      - 11418
+      - 11847
+      - 12231
+      - 12670
+      - 12677
+      - 12717
+      - 17163
+layers: []
+credentials: []
+honeytokens: []
+miss: {}
+limits: {}

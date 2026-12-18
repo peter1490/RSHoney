@@ -1,6 +1,6 @@
 [package]
 name = "rsh-proto-smb"
-description = "RSHoney: rsh-proto-smb"
+description = "RSHoney: SMB2/3 server engine for internal file-server decoys"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,35 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rsh-base = { workspace = true }
+bytes = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+# AES-CMAC signing for SMB 3.x (RustCrypto, pure Rust, MIT OR Apache-2.0).
+aes = "0.9"
+cmac = "0.8"
+# AES-GMAC signing for SMB 3.1.1 (RustCrypto, pure Rust, Apache-2.0 OR MIT).
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
+# AES-CCM encryption for SMB 3.x (RustCrypto, pure Rust, Apache-2.0 OR MIT).
+ccm = { version = "0.6", default-features = false }
+
+[dev-dependencies]
+md-5 = { workspace = true }
+proptest = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+# NT hash (MD4) for the NTLM test double used by the end-to-end test only.
+md4 = "0.11"
+# The real NTLMSSP/SPNEGO server, for the lab candidate (examples/lab_candidate.rs) and the
+# captured-reference replay tests, so real tools can log in. Not a dependency of the library.
+rsh-proto-ntlm = { path = "../rsh-proto-ntlm" }
 
 [lints]
 workspace = true

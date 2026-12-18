@@ -1,0 +1,14 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative rsh-alert engine configuration for the alert stage's tests: small limits so
+# that the bounded-state tests reach them; default suppression lists and destinations.
+allowed_lateness: 5m
+auto_close: 1h
+renotify: [15m, 1h]
+limits:
+  max_groups_per_rule: 200
+  max_entries_per_group: 100
+  max_open_alerts: 300
+  max_closed_index: 300
+  max_suppression_reports: 100
+  max_suppressed_samples: 5

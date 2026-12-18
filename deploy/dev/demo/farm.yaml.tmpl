@@ -1,0 +1,73 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Farm node configuration of the local demo (rendered by demo.sh into deploy/dev/.run/farm.yaml;
+# `${NAME}` comes from the environment demo.sh builds). Development only: every decoy address
+# is mapped to 127.0.0.1, the node pulls its signed desired state from the local API through
+# the demo's TLS front, and publishes to the dev stack's NATS with the write-only farm user
+# (RSH_NATS_URL, RSH_NATS_USER, RSH_NATS_PASSWORD in the environment). The decoys' egress stays
+# at deny_all (set by the API's decoy defaults): nothing here reaches out.
+node:
+  name: ${DEMO_FARM_NODE}
+  state_dir: ${RUN}/farm/state
+desired_state:
+  url: https://${DEMO_API_TLS_LISTEN}/api/v1/nodes/desired-state
+  ca_file: ${RUN}/tls/ca.pem
+  token_file: ${RUN}/farm/node-token
+  poll_interval_ms: 1000
+  timeout_ms: 5000
+  trusted_keys:
+    "${SIGNING_KEY_ID}": "${SIGNING_PUBLIC_KEY}"
+catalog:
+  personas_dir: ${DEMO}/catalog/personas
+  bundles:
+    "illustrative-gateway@4.2.1": ${REPO}/crates/rsh-profile/tests/fixtures/illustrative-gateway
+  require_bundle_signature: false
+  tls_personas:
+    illustrative-modern: ${REPO}/crates/rsh-tls/tests/fixtures/illustrative-modern.yaml
+  certificates:
+    illustrative-chain-rsa: ${REPO}/crates/rsh-tls/tests/fixtures/illustrative-chain-rsa.yaml
+  # The demo's own service descriptors (copies of the farm's illustrative fixtures)...
+  descriptors_dir: ${DEMO}/catalog/descriptors
+  # ...and the engine documents they name, read in place from the engines' fixtures.
+  descriptors:
+    ssh-persona:
+      illustrative-modern: ${REPO}/crates/rsh-proto-ssh/tests/fixtures/illustrative-modern.yaml
+    shell-dialect:
+      illustrative-busybox: ${REPO}/crates/rsh-clishell/tests/fixtures/illustrative-busybox.yaml
+    ftp-persona:
+      illustrative-kestrel: ${REPO}/crates/rsh-proto-ftp/tests/fixtures/illustrative-kestrel.yaml
+    smtp-persona:
+      illustrative-postfix-like: ${REPO}/crates/rsh-proto-smtp/tests/fixtures/illustrative-postfix-like.yaml
+    mailbox-seed:
+      illustrative-mailbox: ${REPO}/crates/rsh-proto-mailbox/tests/fixtures/illustrative-mailbox.yaml
+    redis-seed:
+      illustrative-seed: ${REPO}/crates/rsh-proto-redis/tests/fixtures/illustrative-seed.yaml
+frontend:
+  kind: socket
+  bind_map:
+    198.51.100.10: 127.0.0.1
+    198.51.100.11: 127.0.0.1
+    198.51.100.12: 127.0.0.1
+    198.51.100.13: 127.0.0.1
+    198.51.100.14: 127.0.0.1
+  data_listeners:
+    port_min: ${DEMO_FTP_DATA_MIN}
+    port_max: ${DEMO_FTP_DATA_MAX}
+limits:
+  max_session_ms: 300000
+  drain_deadline_ms: 3000
+bus:
+  kind: nats
+  subject_prefix: rsh.farm
+recorder:
+  sink:
+    kind: s3
+    endpoint: ${RSH_S3_ENDPOINT}
+    region: ${RSH_S3_REGION}
+    bucket: rsh-captures
+    spool:
+      dir: ${RUN}/farm/object-spool
+safety:
+  decoy_kill_dir: ${RUN}/farm/kill
+ops:
+  listen: ${DEMO_FARM_OPS}

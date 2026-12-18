@@ -1,0 +1,11 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<html><head>
+<title>416 Requested Range Not Satisfiable</title>
+</head><body>
+<h1>Requested Range Not Satisfiable</h1>
+<p>None of the range-specifier values in the Range
+request-header field overlap the current extent
+of the selected resource.</p>
+<hr>
+<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at  Port 80</address>
+</body></html>

@@ -1,0 +1,45 @@
+# UNVERIFIED — not captured from a reference system
+# Three-level chain for tests: P-384 root, P-256 intermediate, P-256 leaf for localhost.
+leaf:
+  serial: { mode: random, bytes: 20 }
+  signature: ecdsa_sha256
+  subject:
+    - { attr: CN, value: localhost, encoding: utf8 }
+  validity:
+    not_before: { mode: relative, seconds: -3600 }
+    not_after: { mode: relative, seconds: 7776000 }
+  key: { type: ecdsa_p256 }
+  extensions:
+    - { kind: key_usage, critical: true, usages: [digital_signature] }
+    - { kind: extended_key_usage, purposes: [server_auth, client_auth] }
+    - { kind: subject_alt_name, names: [{ type: dns, value: localhost }, { type: ip, value: "127.0.0.1" }] }
+    - { kind: authority_key_identifier }
+issuers:
+  - serial: { mode: random, bytes: 16 }
+    signature: ecdsa_sha384
+    subject:
+      - { attr: O, value: Example Test Org, encoding: utf8 }
+      - { attr: CN, value: Example Test Issuing CA, encoding: utf8 }
+    validity:
+      not_before: { mode: relative, seconds: -86400 }
+      not_after: { mode: relative, seconds: 157680000 }
+    key: { type: ecdsa_p256 }
+    extensions:
+      - { kind: basic_constraints, critical: true, ca: true, path_len: 0 }
+      - { kind: key_usage, critical: true, usages: [digital_signature, key_cert_sign, crl_sign] }
+      - { kind: subject_key_identifier }
+      - { kind: authority_key_identifier }
+  - serial: { mode: random, bytes: 16 }
+    signature: ecdsa_sha384
+    subject:
+      - { attr: O, value: Example Test Org, encoding: utf8 }
+      - { attr: CN, value: Example Test ECC Root, encoding: utf8 }
+    validity:
+      not_before: { mode: relative, seconds: -172800 }
+      not_after: { mode: relative, seconds: 315360000 }
+    key: { type: ecdsa_p384 }
+    extensions:
+      - { kind: basic_constraints, critical: true, ca: true }
+      - { kind: key_usage, critical: true, usages: [key_cert_sign, crl_sign] }
+      - { kind: subject_key_identifier }
+send_root: false

@@ -1,0 +1,162 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative profile of a fictional appliance ("Demo Gateway"). It exists to exercise every
+# feature of the bundle format in tests. Nothing here describes a real product.
+format: rsh-profile/1
+id: illustrative-gateway
+product:
+  vendor: Illustrative Systems
+  name: Demo Gateway
+  version: "4.2.1"
+  build: "4.2.1-1187"
+  platform: appliance
+source:
+  reference: lab/illustrative-gateway-4.2.1
+  captured: "2026-01-15"
+  corpus: [corpus-illustrative-1]
+  compiler: hand-written
+surfaces:
+  - proto: https
+    ports: [443]
+    tls: true
+    tls_persona: illustrative-tls
+  - proto: http
+    ports: [80]
+    options: { redirect_to_https: false }
+connection_policy:
+  keep_alive_timeout_ms: 5000
+  max_requests_per_connection: 100
+  header_read_timeout_ms: 10000
+fidelity_gate:
+  tool_parity: 0.95
+  byte_parity: 0.90
+  detector_hits: 0
+  consistency_contradictions: 0
+  measured:
+    tool_parity: 0.97
+    byte_parity: 0.93
+    detector_hits: 0
+    run: diff-illustrative-1
+
+encoders:
+  xml_attr:
+    escape: { "&": "&amp;", "<": "&lt;", '"': "&quot;" }
+  form_url:
+    percent: { keep_alnum: true, keep: "-_.*", upper: true, space_as_plus: true }
+  js_string:
+    json: { ascii_only: true, escape_slash: true }
+
+variables:
+  server_name: { literal: DemoGateway }
+  hostname: { fact: host.name }
+  date: { clock: { format: http_date } }
+  log_stamp:
+    clock:
+      format: { pattern: { format: "[year]-[month]-[day] [hour]:[minute]:[second]", utc_offset_secs: 3600 } }
+  epoch_ms: { clock: { format: { unix: { unit: milliseconds } } } }
+  last_modified: { file_time: { from: { fact: files.index_mtime }, format: http_date } }
+  index_filetime: { file_time: { from: { fact: files.index_mtime }, format: { filetime: { base: hex } } } }
+  uptime_cs: { uptime: { boot: { fact: host.boot_time }, unit: centiseconds } }
+  session_id: { random: { chars: { length: 32, alphabet: hex_lower } }, scope: session }
+  csrf: { random: { base64: { bytes: 18, url_safe: true, pad: false } }, scope: session }
+  request_id: { random: { guid: { upper: true } } }
+  nonce: { random: { hex: { bytes: 8 } } }
+  serial: { random: { integer: { min: 100000, max: 999999 } }, scope: decoy }
+  response_seq: { counter: { start: 1000, scope: decoy } }
+  ua_html: { reflect: { part: req.header.User-Agent, encode: [html], max_len: 64, default: "-" } }
+  etag: { digest: { algorithm: sha256, of: "${hostname}/${index_filetime}", encoding: hex, truncate: 16 } }
+  version_label: { template: "${fact.product.version_label}" }
+  # More formats, used by /api/formats.
+  date_rfc850: { clock: { format: rfc850 } }
+  date_asctime: { clock: { format: asctime, offset_secs: -60 } }
+  date_rfc3339: { clock: { format: rfc3339 } }
+  epoch_hex: { clock: { format: { unix: { number: { base: hex, upper: true, width: 10 } } } } }
+  boot_unix: { file_time: { from: { rfc3339: "2026-02-27T08:00:00Z" }, format: { unix: {} } } }
+  fixed_date: { file_time: { from: { unix: 784111777 }, format: http_date } }
+  uptime_hex: { uptime: { boot: { fact: host.boot_time }, number: { base: hex } } }
+  guid_braced: { random: { guid: { braces: true } } }
+  guid_compact: { random: { guid: { compact: true, version4: false } } }
+  pin: { random: { chars: { length: 4, alphabet: { custom: "2345679ACEFHJK" } } } }
+  token_b64: { random: { base64: { bytes: 6 } } }
+  dice: { random: { integer: { min: 1, max: 6 } } }
+  host_sha1: { digest: { algorithm: sha1, of: "${hostname}", encoding: base64 } }
+  host_sha256: { digest: { algorithm: sha256, of: "${hostname}", encoding: base64_url, truncate: 10 } }
+  in_spaces: { literal: "  padded  " }
+
+texts:
+  ssh_banner: "SSH-2.0-DemoGW_${fact.product.ssh_version}\r\n"
+  motd: "Welcome to ${hostname} (serial ${serial}). Login attempt from ${in.peer | upper}.\n"
+
+latency:
+  default: static
+  classes:
+    static: { fixed_us: 800 }
+    login: { quantiles_us: [20000, 25000, 40000, 90000] }
+    api:
+      histogram:
+        from_us: 1000
+        buckets:
+          - { upto_us: 2000, weight: 5 }
+          - { upto_us: 5000, weight: 3 }
+          - { upto_us: 20000, weight: 1 }
+
+layers:
+  - id: kernel
+    description: In-kernel pre-parser that rejects malformed requests before the web server.
+    answers_when:
+      any:
+        - anomaly: bare-lf
+        - method: { one_of: [TRACE, TRACK] }
+  - id: webserver
+    description: Front web server; static files, redirects, legacy CGI.
+    answers_when:
+      not:
+        path: { prefix: /api/ }
+    on_no_match: next
+    fallback: not-found
+  - id: framework
+    description: Application framework behind the web server.
+    fallback: api-error
+
+credentials:
+  - id: login-form
+    when:
+      all:
+        - method: { equals: POST }
+        - path: { equals: /api/login }
+    mechanism: form
+    username: { form: username }
+    password: { form: password }
+    split_domain: backslash
+  - id: basic
+    when:
+      header: { name: Authorization, value: { prefix: "basic ", case_insensitive: true } }
+    mechanism: basic
+    username: basic_username
+    password: basic_password
+  - id: api-token
+    when:
+      all:
+        - method: { equals: POST }
+        - path: { equals: /api/token }
+    mechanism: json
+    username: { json: user }
+    password: { json: secret }
+    domain: { header: X-Tenant }
+  - id: api-key
+    when: { header: { name: X-Api-Key, present: true } }
+    mechanism: api_key
+    username: { query: account }
+    password: { header: X-Api-Key }
+
+honeytokens:
+  - id: banner-key
+    kind: api_key
+    description: Key shown in the diagnostics page footer.
+
+miss:
+  fallback: not-found
+
+limits:
+  max_inspect_body: 65536
+  max_reflect_bytes: 4096

@@ -1,0 +1,57 @@
+# Lab reference: OpenLDAP 2.6.10 slapd as packaged by Debian 13 (slapd
+# 2.6.10+dfsg-1), built locally from a digest-pinned debian:trixie-slim and the
+# Debian snapshot archive of 2026-11-23 (see Dockerfile).
+#
+# Instance a (persona northwind): ldap  10.231.13.10
+# Published on 127.0.0.1 only, through the gateway:
+#   18180 -> ldap:389   ldap (StartTLS offered)
+#   18181 -> ldap:636   ldaps
+# Network "lab" is internal (no egress). Start with lab/up.sh openldap-2.6.10.
+name: rshlab-openldap-2-6-10
+
+services:
+  ldap:
+    build: .
+    image: rshlab/openldap:2.6.10-dfsg-1
+    restart: "no"
+    init: true
+    hostname: nwt-ldap01
+    domainname: northwind-trading.example
+    volumes:
+      - ../../out/certs/northwind/ldap:/etc/ldap/tls:ro
+    networks:
+      lab:
+        ipv4_address: 10.231.13.10
+        aliases: [ldap.northwind-trading.example]
+    healthcheck:
+      test: ["CMD", "ldapsearch", "-x", "-H", "ldapi:///", "-b", "", "-s", "base", "namingContexts"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+
+  gateway:
+    image: alpine/socat:1.8.1.3@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+    entrypoint: ["/bin/sh", "/forward.sh"]
+    restart: "no"
+    environment:
+      FORWARDS: "18180=ldap:389 18181=ldap:636"
+    volumes:
+      - ../_shared/gateway/forward.sh:/forward.sh:ro
+    ports:
+      - "127.0.0.1:18180:18180"
+      - "127.0.0.1:18181:18181"
+    networks:
+      lab:
+        ipv4_address: 10.231.13.2
+      edge: {}
+    depends_on:
+      ldap: { condition: service_healthy }
+
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{ subnet: 10.231.13.0/24 }]
+  edge: {}

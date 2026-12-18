@@ -1,0 +1,1442 @@
+{
+  "schema": "rsh-lab/build@1",
+  "bundle": "profiles/nginx/1.28.3/bundle",
+  "bundle_digest": "4c1b16565edaf8cda7af5c3219583b63781ef2e6093ed10ab6b6a13d0c07d444",
+  "replica": "127.0.0.1:59664",
+  "floor_us": 128,
+  "floors_us": [
+    96,
+    125,
+    121,
+    126,
+    109,
+    133,
+    128,
+    149,
+    142,
+    128
+  ],
+  "floor_corrections_us": [
+    21,
+    -13,
+    -5,
+    -9,
+    7,
+    -19,
+    -15,
+    -36,
+    -27,
+    -13
+  ],
+  "residuals_us": [
+    -12,
+    13,
+    7,
+    -4,
+    -17,
+    -9,
+    3,
+    8,
+    1,
+    -2
+  ],
+  "residuals_by_class_us": {
+    "absolute-uri": [
+      80,
+      -9
+    ],
+    "accept-bogus": [
+      10,
+      -15
+    ],
+    "accept-json-404": [
+      10,
+      -3
+    ],
+    "accept-language-fr": [
+      10,
+      -14
+    ],
+    "accept-none": [
+      10,
+      -18
+    ],
+    "ae-br": [
+      10,
+      1
+    ],
+    "ae-gzip": [
+      10,
+      -5
+    ],
+    "ae-gzip-html": [
+      10,
+      -15
+    ],
+    "ae-identity-refused": [
+      10,
+      -17
+    ],
+    "ae-star": [
+      10,
+      -5
+    ],
+    "autoindex": [
+      20,
+      19
+    ],
+    "bad-method": [
+      60,
+      -21
+    ],
+    "cache-control-no-cache": [
+      10,
+      33
+    ],
+    "connect-external": [
+      10,
+      -7
+    ],
+    "connect-self": [
+      10,
+      -8
+    ],
+    "connection-list": [
+      10,
+      19
+    ],
+    "connection-upper": [
+      10,
+      36
+    ],
+    "cookie-sent": [
+      10,
+      31
+    ],
+    "delete-file": [
+      10,
+      35
+    ],
+    "dir-redirect": [
+      30,
+      6
+    ],
+    "dnt-gpc": [
+      10,
+      23
+    ],
+    "forwarded-headers": [
+      10,
+      50
+    ],
+    "get-with-body": [
+      10,
+      -1
+    ],
+    "h2-prior-knowledge": [
+      10,
+      82
+    ],
+    "head-with-body": [
+      10,
+      -7
+    ],
+    "host-addr": [
+      10,
+      49
+    ],
+    "host-addr-port": [
+      10,
+      10
+    ],
+    "host-dotdot": [
+      10,
+      0
+    ],
+    "host-duplicate": [
+      10,
+      109
+    ],
+    "host-duplicate-same": [
+      10,
+      -3
+    ],
+    "host-empty": [
+      10,
+      1823
+    ],
+    "host-ipv6": [
+      10,
+      -12
+    ],
+    "host-ipv6-unbracketed": [
+      10,
+      -24
+    ],
+    "host-localhost": [
+      10,
+      1
+    ],
+    "host-long": [
+      10,
+      -10
+    ],
+    "host-port-empty": [
+      10,
+      3
+    ],
+    "host-port-invalid": [
+      10,
+      -8
+    ],
+    "host-port-mismatch": [
+      10,
+      5
+    ],
+    "host-random": [
+      10,
+      12
+    ],
+    "host-slash": [
+      10,
+      -1
+    ],
+    "host-space": [
+      10,
+      7
+    ],
+    "host-trailing-dot": [
+      10,
+      9
+    ],
+    "host-underscore": [
+      10,
+      13
+    ],
+    "host-unknown": [
+      10,
+      10
+    ],
+    "host-upper": [
+      10,
+      -1
+    ],
+    "host-userinfo": [
+      10,
+      -13
+    ],
+    "im-on-404": [
+      10,
+      -13
+    ],
+    "im-star": [
+      10,
+      -19
+    ],
+    "im-wrong": [
+      10,
+      -27
+    ],
+    "ims-asctime": [
+      10,
+      -2
+    ],
+    "ims-epoch": [
+      10,
+      -18
+    ],
+    "ims-future": [
+      10,
+      4
+    ],
+    "ims-invalid": [
+      10,
+      20
+    ],
+    "ims-on-dir": [
+      10,
+      -10
+    ],
+    "ims-past": [
+      10,
+      22
+    ],
+    "ims-persona-a": [
+      10,
+      -13
+    ],
+    "ims-persona-b": [
+      10,
+      -9
+    ],
+    "ims-rfc850": [
+      10,
+      -2
+    ],
+    "inm-list": [
+      10,
+      -16
+    ],
+    "inm-star": [
+      10,
+      -12
+    ],
+    "inm-unquoted": [
+      10,
+      -18
+    ],
+    "inm-weak": [
+      10,
+      -23
+    ],
+    "inm-wrong": [
+      10,
+      -4
+    ],
+    "ius-future": [
+      10,
+      0
+    ],
+    "ius-past": [
+      10,
+      -12
+    ],
+    "keepalive-default-11": [
+      10,
+      26
+    ],
+    "keepalive-two": [
+      10,
+      1
+    ],
+    "limits": [
+      10,
+      29
+    ],
+    "notfound": [
+      40,
+      -6
+    ],
+    "options-root": [
+      10,
+      -18
+    ],
+    "options-star": [
+      10,
+      -25
+    ],
+    "options-static": [
+      10,
+      -14
+    ],
+    "patch-root": [
+      10,
+      17
+    ],
+    "pipeline-head-get": [
+      10,
+      19
+    ],
+    "pipeline-three": [
+      10,
+      53
+    ],
+    "pipeline-two": [
+      10,
+      58
+    ],
+    "post-404": [
+      10,
+      -14
+    ],
+    "post-chunked": [
+      10,
+      2
+    ],
+    "post-empty": [
+      10,
+      -16
+    ],
+    "post-expect-100": [
+      10,
+      -17
+    ],
+    "post-no-length": [
+      10,
+      -22
+    ],
+    "post-root": [
+      10,
+      16
+    ],
+    "post-static": [
+      10,
+      -14
+    ],
+    "put-file": [
+      10,
+      99
+    ],
+    "put-root": [
+      10,
+      25
+    ],
+    "range": [
+      140,
+      -9
+    ],
+    "referer": [
+      10,
+      24
+    ],
+    "root": [
+      50,
+      30
+    ],
+    "static": [
+      140,
+      21
+    ],
+    "te-trailers": [
+      10,
+      18
+    ],
+    "timeout": [
+      10,
+      20
+    ],
+    "trace-max-forwards": [
+      10,
+      23
+    ],
+    "trace-root": [
+      10,
+      14
+    ],
+    "upgrade-h2c": [
+      10,
+      49
+    ],
+    "upgrade-tls": [
+      10,
+      53
+    ],
+    "upgrade-websocket": [
+      10,
+      -19
+    ],
+    "version": [
+      50,
+      9
+    ],
+    "webdav": [
+      80,
+      -6
+    ]
+  },
+  "sets": [
+    {
+      "set": "http-core",
+      "captures": "lab/out/replica-1283/nginx-1.28.3-replica-replica-20261216T104619Z-0dbf",
+      "rep_captures": [
+        "lab/out/replica-1283/nginx-1.28.3-replica-replica-20261216T104619Z-0dbf",
+        "lab/out/replica-1283/nginx-1.28.3-replica-replica-20261216T104737Z-9e17",
+        "lab/out/replica-1283/nginx-1.28.3-replica-replica-20261216T104856Z-cfcb",
+        "lab/out/replica-1283/nginx-1.28.3-replica-replica-20261216T105014Z-0613",
+        "lab/out/replica-1283/nginx-1.28.3-replica-replica-20261216T105133Z-8e4d",
+        "lab/out/replica-1283/nginx-1.28.3-replica-replica-20261216T105251Z-5c2c",
+        "lab/out/replica-1283/nginx-1.28.3-replica-replica-20261216T105410Z-812c",
+        "lab/out/replica-1283/nginx-1.28.3-replica-replica-20261216T105528Z-6e8a",
+        "lab/out/replica-1283/nginx-1.28.3-replica-replica-20261216T105647Z-1ab8",
+        "lab/out/replica-1283/nginx-1.28.3-replica-replica-20261216T105806Z-8e0a"
+      ],
+      "probes": 157,
+      "byte_parity": "157/157",
+      "timing": "passed",
+      "verdict": "pass",
+      "components": [
+        "bytes: passed",
+        "tools: not measured (waived)",
+        "timing: passed",
+        "fingerprints: not measured (waived)",
+        "detectors: not measured (waived)",
+        "consistency: not measured (waived)"
+      ]
+    }
+  ],
+  "probes": [
+    {
+      "set": "http-core",
+      "probe": "get-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-root-minimal",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-root-curl",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "head-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-about",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-contact",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-robots",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-favicon",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-sitemap",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-dir-no-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-dir-no-slash-query",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-dir-index",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-page-in-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-autoindex",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-autoindex-sub",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-autoindex-no-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-404-fixed",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-404-dir",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "http-core",
+      "probe": "head-404",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-404-no-ext",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-root-query",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "inm-star",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "inm-wrong",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "inm-weak",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "inm-list",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "inm-unquoted",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-future",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-past",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-epoch",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-rfc850",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-asctime",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-invalid",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-persona-a",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-persona-b",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ims-on-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ius-past",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ius-future",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "im-star",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "im-wrong",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "im-on-404",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "range-first",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "range-suffix",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "range-open",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "range-multi",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "range-many",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "range-unsatisfiable",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "range-invalid",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "range-reversed",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "range-unit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "range-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "range-on-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "range-on-404",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "if-range-wrong",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "if-range-date",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "keepalive-two",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "keepalive-default-11",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "pipeline-two",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "pipeline-three",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "pipeline-head-get",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "pipeline-120",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "http10-no-host",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "http10-host",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "http10-keepalive",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "http09",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "http11-no-host",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "connection-upper",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "connection-list",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "te-trailers",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "keepalive-timeout",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-empty",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-addr",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-addr-port",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-localhost",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-unknown",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-random",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-port-mismatch",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-port-empty",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-port-invalid",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-trailing-dot",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-upper",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-userinfo",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-ipv6",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-ipv6-unbracketed",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-space",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-underscore",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-dotdot",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-long",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-duplicate",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "host-duplicate-same",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "absolute-uri-self",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "absolute-uri-other-host",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "absolute-uri-proxy",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "absolute-uri-https",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "absolute-uri-ftp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "absolute-uri-no-path",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "absolute-uri-host-missing",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "authority-form-get",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "options-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "options-star",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "options-static",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "post-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "post-static",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "post-404",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "post-no-length",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "post-empty",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "post-chunked",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "post-expect-100",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "put-file",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "put-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "delete-file",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "patch-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "trace-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "trace-max-forwards",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "connect-external",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "connect-self",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "propfind-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "propfind-no-body",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "mkcol",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "copy",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "move",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "lock",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "unlock",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "search",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "method-unknown",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "method-brew",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "method-lowercase",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "method-mixed-case",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "method-digits",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "method-long",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "get-with-body",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "head-with-body",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ae-gzip",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ae-gzip-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ae-br",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ae-identity-refused",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "ae-star",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "accept-language-fr",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "accept-json-404",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "accept-none",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "accept-bogus",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "upgrade-websocket",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "upgrade-h2c",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "upgrade-tls",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "h2-prior-knowledge",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "cache-control-no-cache",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "forwarded-headers",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "cookie-sent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "referer",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-core",
+      "probe": "dnt-gpc",
+      "tier": "exact",
+      "compiled": "exact"
+    }
+  ],
+  "skipped": [
+    "http-core/half-close-after-request",
+    "http-core/tls-get-root",
+    "http-core/tls-head-root",
+    "http-core/tls-get-robots",
+    "http-core/tls-get-404",
+    "http-core/tls-dir-redirect",
+    "http-core/tls-autoindex",
+    "http-core/tls-options",
+    "http-core/tls-http10-no-host",
+    "http-core/tls-host-mismatch",
+    "http-core/tls-no-host",
+    "http-core/tls-keepalive-two",
+    "http-core/tls-sni-other",
+    "http-core/tls-sni-addr-like",
+    "http-core/tls-plain-http",
+    "http-core/tls-plain-http10",
+    "http-core/tls-clienthello-no-sni",
+    "http-core/tls-garbage",
+    "http-core/tls-idle"
+  ],
+  "not_measured": [
+    "tools",
+    "fingerprints",
+    "detectors",
+    "consistency",
+    "tls"
+  ],
+  "answers": 3113,
+  "misses": 0,
+  "verdict": "pass"
+}

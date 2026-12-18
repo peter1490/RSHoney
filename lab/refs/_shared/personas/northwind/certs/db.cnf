@@ -1,0 +1,16 @@
+# Self-signed lab certificate for persona northwind (db). Used by lab/lib.sh lab_cert.
+[req]
+prompt = no
+distinguished_name = dn
+x509_extensions = ext
+[dn]
+C = GB
+L = London
+O = Northwind Trading Ltd
+CN = db.northwind-trading.example
+[ext]
+subjectAltName = DNS:db.northwind-trading.example
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash

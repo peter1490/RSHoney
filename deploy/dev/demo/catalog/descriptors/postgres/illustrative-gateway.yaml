@@ -1,0 +1,53 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative PostgreSQL service descriptor for the farm's tests. Every name refers to another
+# illustrative fixture; the answers, limits and notices are invented. Do not deploy.
+persona: illustrative-pg-decoy-a
+dialect: illustrative-pg-dialect
+tls:
+  tls_persona: illustrative-modern
+  certificate: db
+gss_encryption: { answer: refuse }
+captured:
+  store: [command_execution, file_read, file_write, binary_function_creation,
+          extension_creation, outbound_connection]
+  max_statement_bytes: 65536
+  max_per_session: 32
+  rules:
+    - id: program
+      classes: [command_execution]
+      answer: { kind: error, key: program_not_permitted }
+    - id: server-files
+      classes: [file_read, file_write]
+      answer: { kind: error, key: file_not_permitted }
+    - id: code
+      classes: [binary_function_creation, extension_creation]
+      answer: { kind: error, key: code_not_permitted }
+    - id: outbound
+      classes: [outbound_connection]
+      answer: { kind: recorded }
+limits:
+  max_statements: 200
+  statements_exceeded_error: too_many_statements
+actor_state:
+  ttl_secs: 86400
+  first_table_oid: 24577
+  max_tables: 8
+  max_columns: 16
+  max_rows: 32
+  max_bytes: 16384
+  types:
+    text: { oid: 25, size: -1 }
+    integer: { oid: 23, size: 4 }
+    int: { oid: 23, size: 4 }
+    bigint: { oid: 20, size: 8 }
+    character varying: { oid: 1043, size: -1 }
+    varchar: { oid: 1043, size: -1 }
+  tags: { create: CREATE TABLE, drop: DROP TABLE, insert: "INSERT 0 {rows}", select: "SELECT {rows}" }
+  errors: { exists: duplicate_table, unknown_type: undefined_type, full: out_of_space }
+  exists_notice:
+    fields: [[S, NOTICE], [V, NOTICE], [C, "42P07"], [M, "example: table \"{name}\" is there, skipping"]]
+  drop_missing_notice:
+    fields: [[S, NOTICE], [V, NOTICE], [C, "00000"], [M, "example: table \"{name}\" is not there, skipping"]]
+bridge:
+  event_queue: 1024
+  cancel_grace_ms: 2000

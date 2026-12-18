@@ -1,0 +1,330 @@
+# rsh-api — control-plane API
+
+The HTTP API behind the console, the command line, automation and the nodes' desired-state
+pull (docs/05). Nothing is console-only. Authorization, audit and input handling are the core.
+
+Status: all 19 modules are implemented (245 operations, no contract-only operation). The
+service runs on real storage through `rsh-store`: PostgreSQL (state and the hash-chained audit
+log), ClickHouse (events and sessions) and S3 (objects). Every suite runs on both the in-memory
+ports and the `rsh-store` adapters. See [`MODULES.md`](MODULES.md) for how a module is built.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/app.rs` | `ApiBuilder` (ports, repositories backend), `App`, `Registrar`, the per-operation middleware, `Ctx` (`audit`, `audit_write`, `flush_audit`) and the validating extractors |
+| `src/http.rs`, `src/server.rs` | Edge layer (request ids, limits, security headers; a handler's own CSP is kept), `serve()` with graceful shutdown |
+| `src/auth/` | OIDC resource server, API keys (`rshk_`), node credentials (`rshn_`) |
+| `src/authz/` | The docs/05 §4 matrix as data, named grants, two-person approvals (`approvals.rs`) |
+| `src/audit.rs` | `AuditLog` port (`transactional()`, `append_many`), `MemoryAuditLog`, the task-local `AuditUnit` |
+| `src/list/` | Filter grammar, field catalogs, evaluation (enumerations sort in declared order), export, cursors |
+| `src/contract/` | Operation registry, OpenAPI 3.1 rendering; the builder refuses two types under one schema name |
+| `src/store.rs` | `Repository<V>` port and `MemoryRepository` |
+| `src/backend/` | The `rsh-store` adapters (below) |
+| `src/deploy.rs`, `src/main.rs` | Deployment configuration and the binary |
+| `src/ids.rs` | Identifier kinds the API owns (`apv_`, `vck_`, `ash_`, `djb_`, `nvd_`, `aop_`…) |
+| `src/modules/<name>/` | One directory per module |
+| `schemas/openapi.json` (repo root) | Generated contract; `RSH_UPDATE_SCHEMAS=1 cargo test --test it contract::` regenerates it |
+
+## Storage adapters (`src/backend/`)
+
+`StoreBackend::new(state, events, query_limits, buckets, env, limits)` (or `::memory(env)` on
+`rsh-store`'s in-memory doubles) and `backend.install(ApiBuilder)` wire everything:
+
+| Adapter | Over | Notes |
+|---|---|---|
+| `DocRepository<V>` (`docs.rs`) | `StateStore` | Every module repository. Records are settings rows `api/<collection>/<key>` holding the API's JSON; revisions are the store's row revisions (ETags). A write and the audit records staged by `Ctx::audit_write` commit in one `ChangeSet`. |
+| Projections (`projections.rs`) | `api_keys`, `named_grants`, `approvals` | Typed rows kept in step with the document (secrets as hashes only). |
+| `StateAuditLog` (`audit.rs`) | `rsh-store`'s audit chain | One chain: the API's records and the store's own (`<table>.create`, shown as `system`). `verify()` runs `verify_audit`. A failing audit write fails the operation. |
+| `EventSessionStore` (`sessions.rs`) | `EventStore` | Session detail and export, and the session search of the ClickHouse opt-in test. The list language is translated to the typed `Filter` (a superset), then evaluated exactly in memory; never SQL text. Bounded by `BackendLimits` and `QueryLimits`. |
+| `SummarySessionStore` (`summaries.rs`) | `sessions` rows (+ `EventSessionStore` for transactions) | The installed `SessionStore`: the pipeline's verdicts (severity, stage, actor, vulns) live on the row. Filters, sort, cursor and limit pushed down (`query_rows`). |
+| `AlertRepository` (`alerts.rs`) | `alerts` + `alert_details` | `Repository<Alert>`; acknowledge, assign, link to a case and close write the console's fields on the same rows under the row revision (`If-Match`); the pipeline's fields are never written by the API and the console's never by the pipeline. W1/W3 fields read-only. |
+| `StoreClusterPort` (`actors.rs`) | `actors`, `actor_links`, `campaigns`, `sessions`; documents `actor_overlay`, `actor_operation` | Actors and campaigns, pushed down. Names and notes (and their undo) are analyst operations kept by the API (`with_analyst_log`: overlay per actor, operation log, the in-memory port's undo rules); merge, split and pins are refused (`conflict`): only the workers' clustering engine re-partitions. Campaign products, tools and techniques come from the recent sessions of its first 20 members. |
+| `StoreExploitStats` (`exploits.rs`) | `findings` (stage `attribute`, kind `exploit_attempt`), `sessions` | Per vulnerability: sessions, sources, daily volume, furthest stages, variants (by contribution set), techniques, tools, references, actors, top sources. At most 20 000 findings. |
+| `StoreNoveltyQueue` (`novelty.rs`) | `findings` (stage `novelty`), `sessions`; documents `novelty_triage` | The novelty queue: the engine's candidates, scores and terms; triage, verdicts and suppression kept as documents (a later re-raise reopens). |
+| `StorePatternStore`, `FindingsDirectoryIndex`, `StoreHoneyCredentials` (`credintel.rs`) | `findings` (stage `credentials`) | Spraying and stuffing patterns, directory matches and honey-credential uses, as rsh-credintel reported them. |
+| `StorePipelineFeeds` (`feeds.rs`) | `feeds`, `published_indicators` | The publish stage's feeds and entries, listed beside the API's own (`origin: pipeline`, read-only). |
+| `EventCredentialStore` (`credentials.rs`) | `EventStore`, dataset `rshoney.credential` | Credential attempts (keyed hashes only; clear text never leaves the events). Ids derived from the event time and id. At most 30 days without a range, 10 000 candidates. |
+| `StoreArtifactCatalog` (`artifacts.rs`) | `objects` (kind artifact), `findings` (`malware_analysis`), `sessions`, the artifacts bucket | Artifacts, analysis, sightings, whether the sample is held. |
+| `StoreTripStore` (`trips.rs`) | `honeytoken_trips` | Token trips, pushed down. `HoneytokenProjection` keeps the `honeytokens` row in step with the API's document (fingerprint only). |
+| `StoreActivity`, `StoreSignals` (`overview.rs`) | `sessions`, `honeytoken_trips`, `alerts` | The overview's figures, each one `aggregate_rows` query (count, distinct, top 1000); no row is read into the API. Decoy health and fidelity answer "unknown". |
+| `LiveTail` (`live.rs`) | `EventStore::tail` | Follows the events store (session column only, bounded batch and window) and publishes each touched session to the `LiveHub` and the live pins. The server runs `LiveTail::run`. |
+| `BucketObjects`, `ObjectIndex`, `StoreObjectCatalog` (`objects.rs`) | S3 buckets (captures, artifacts, samples, profiles) and the `objects` table | The download rule (catalogued captures and samples never leave as files) holds on S3. |
+| `ReadinessProbe` | every store's `health()` | `/readyz` lists `state_store`, `events_store`, `objects_*`. |
+
+`backend.install_engines(builder)` (the binary calls it after `install`; the test suites do not)
+adds the library engines over the same stores: `rsh-malware`'s archive writer
+(`modules::artifacts::malware::MalwareArchiveBuilder`, AES-256 by default, samples from the
+artifacts bucket through `BucketSampleVault`), `rsh-publish`'s disclosure packager
+(`modules::sharing::publish::PublishDisclosurePackager`: tar archive with manifest and custody in
+the captures bucket, indexed by reference) and `modules::reports::render::StoredReportRenderer`
+(output written to the captures bucket; `ReportOutput.sha256` is the object served, as an
+attachment, by the audited `GET /api/v1/objects/{sha256}`). `backend.install_world_engine(builder,
+catalog, policy)` makes `rsh-world` the world builder's checker and content queue
+(`modules::world::engine::WorldEngine`: generation, refresh, freeze and check on a blocking
+thread, one job at a time, at most 64 waiting; jobs and outputs as documents).
+
+### What each module reads, and who writes it
+
+| Module: read operations | Store entity | Written by |
+|---|---|---|
+| sessions: `searchSessions`, `getSession`, export | `sessions` rows; events (`EventStore`) for transactions | workers derived sink (`Session` → `sessions`); events sink |
+| overview: `getOverview` | `sessions`, `honeytoken_trips`, `alerts` (aggregates) | derived sink (`Session`, `TokenTrip`, `Alert`) |
+| live: `streamSessions`, pins | events (`tail`) → `sessions` rows | events sink; derived sink |
+| detection: `listAlerts`, `getAlert` (+ ack, assign, case, close) | `alerts`, `alert_details` | alert stage → derived sink (`Alert`); the API writes the console's fields only |
+| actors: `listActors`, `getActor`, `listCampaigns`, `getCampaign` | `actors`, `actor_links`, `campaigns`, `sessions` | cluster stage → derived sink (`Finding` cluster) |
+| exploits: `listExploits`, `getExploit` | `findings` (`attribute`/`exploit_attempt`), `sessions` | attribution stage → derived sink (`Finding`) |
+| exploits: novelty queue and triage | `findings` (`novelty`), `sessions`; API documents (triage) | novelty stage → derived sink (`Finding`); API |
+| credentials: `listCredentialAttempts`, `getCredentialAttempt` | events, dataset `rshoney.credential` | events sink (credential stage protects secrets first) |
+| credentials: patterns, directory matches, honey credentials | `findings` (`credentials`) | credentials stage → derived sink (`Finding`) |
+| credentials: `revealCredentialSecret` | events (sealed secret and `extra.credintel.record_id`) | credentials stage seals; the API opens with `[credentials] keys_file` |
+| artifacts: `listArtifacts`, `getArtifact` | `objects`, `findings` (`malware_analysis`), `sessions`, artifacts bucket | derived sink (`Session` file digests, `Finding` malware); farm uploads |
+| honeytokens: `listTokenTrips`, `getHoneytoken` | `honeytoken_trips`, `honeytokens` | derived sink (`TokenTrip`); API (`HoneytokenProjection`) |
+| sharing: `listFeeds`, `listFeedEntries` | API documents, plus `feeds`/`published_indicators` (`origin: pipeline`) | API; publish stage → derived sink |
+| cases: `listCaseEvidenceExports` | API documents (`evidence_export`) | API |
+| assist: four reports and session search | `sessions` rows (as sessions) | derived sink |
+
+**API-owned entities** (written only by the API, stored as documents, see rsh-store's
+"API-owned configuration" decision): rules and drafts, routes, maintenance windows,
+suppressions, known scanners, cases and items, evidence exports, saved searches, pins, reports
+and schedules, feeds, allow-list, disclosures, artifact shares, validity checks, decoys,
+sensors, personas, profiles and versions, corpora, misses, gate overrides, kill switches,
+templates, twin pools, worlds, farm nodes, node credentials, API keys, grants, approvals,
+webhooks, integrations, licences, retention, SSO, backups, honeytokens. Typed projections:
+`api_keys`, `named_grants`, `approvals`, `honeytokens`, and (`backend/projected.rs`) `cases`
+with `case_items`, `saved_searches`, `suppression_rules`, `integrations` (no secret value),
+`personas`, `profile_versions`, `sensors`, `decoys`, `desired_state_documents`. A row whose
+unique slot another row holds, or whose foreign key has no row yet (a decoy before its
+persona), is skipped rather than failing the API write.
+
+**Generic form.** Entities stored as documents (settings rows) rather than typed rows: every
+collection except API keys, named grants and approvals. Some have no table in `rsh-store`
+(allow-list entries, archive jobs, backups, campaign templates, corpora, detection jobs,
+disclosures, rule drafts, evidence exports, gate overrides, kill switches, misses, node
+credentials, placements, reports and schedules, retention and SSO settings, artifact shares,
+validity checks, webhooks, world checks, farm nodes, known scanners, twin pools, worlds, alert
+rules, licences, maintenance windows, notification routes, pins). API feeds have a table but
+are not projected: `feeds` is the publish stage's table, served as the pipeline's feeds.
+
+## The binary
+
+```
+rsh-api [--config FILE] [--check] [--migrate] [--dev-memory-stores] [--dev-api-key-file PATH] [--listen ADDR] [--print-signing-key] [--print-openapi]
+```
+
+The configuration comes from a TOML file (`--config` or `RSH_API_CONFIG`; at most 1 MiB, unknown
+keys refused), then the environment, then flags. Variables: `RSH_API_LISTEN` (default
+`127.0.0.1:8081`), `RSH_API_CORS_ORIGINS`, `RSH_API_HSTS`, `RSH_API_MAX_BODY_BYTES`,
+`RSH_API_REQUEST_TIMEOUT_SECS`, `RSH_LOG_FORMAT`, `RSH_OIDC_ISSUER`, `RSH_OIDC_AUDIENCE`,
+`RSH_OIDC_GROUPS_CLAIM`, `RSH_OIDC_ROLE_MAP`, `RSH_API_DEV_MEMORY_STORES`, and the store
+variables of `deploy/dev/README.md` (`RSH_DATABASE_URL`, `RSH_CLICKHOUSE_URL`,
+`RSH_CLICKHOUSE_DATABASE`, `RSH_CLICKHOUSE_USER`, `RSH_CLICKHOUSE_PASSWORD`, `RSH_S3_ENDPOINT`,
+`RSH_S3_REGION`, `RSH_S3_ACCESS_KEY_ID`, `RSH_S3_SECRET_ACCESS_KEY`). The three secrets can be
+read from files (`RSH_DATABASE_URL_FILE`, `RSH_CLICKHOUSE_PASSWORD_FILE`,
+`RSH_S3_SECRET_ACCESS_KEY_FILE`, or `[secrets]`); empty files are refused; secrets print as
+`[redacted]` and never appear in `Debug`.
+
+Sections: `[api]`, `[oidc]` (`issuer` https, or http to a loopback host; `audience`,
+`groups_claim`, `role_map`), `[stores]` (`rsh-store`'s `StoreConfig`), `[secrets]`, `[limits]`
+(adapter bounds), `[dev]`, `[[sharing.destinations]]` (established partners: `id`, `name`,
+`kind`, `approved_by`, `approved_at`, `reference`, `allows_samples`, `max_tlp`; none by
+default), `[validity]` (`enabled`, `request_ttl_secs`, `max_ttl_secs`, `[validity.approval]`
+with `approver`, `approved_at`, `reference`; off by default, refused on without an approval),
+`[credentials] keys_file` (`RSH_API_CREDENTIAL_KEYS_FILE`: the workers' credentials key file;
+reveals then open the pipeline's record-bound seals with rsh-credintel's `SealOpener`, after the
+grant check and the audit record, and return rsh-credintel's JSON form of the secret), `[world]
+catalog_file` (`RSH_API_WORLD_CATALOG_FILE`: the operator's rsh-world product catalogue; content
+is then generated and checked in process), `[world.policy]` (the world policy) and `[evidence]
+recorder_keys_file` (`RSH_API_RECORDER_KEYS_FILE`: YAML or JSON list of the farm nodes' recorder
+keys, `key_id` and `public_key` hex; custody records then say whether a manifest's seal was made
+by one of them) and `[taxii]` (`[taxii.server]`: `rsh-publish`'s `TaxiiConfig`, API roots and
+collections; `[taxii.write]`: its `TaxiiWriteConfig`, defaults of 10 000 objects per collection and
+64 KiB per object; `[[taxii.collections]]`: `root`, `collection`, `read` (default `data.read`) and
+`write` (default none) permissions; TAXII 2.1 is then served under `/taxii2/` behind the API's
+own authentication, and every write is audited; its answers, errors included, are TAXII's
+media type and error form. Without `[taxii.server]` every `/taxii2/` route answers the API's
+own `404 not_found` problem document).
+
+`rsh-api --print-openapi` prints the contract of the build (`schemas/openapi.json` is that
+output). The document does not depend on what else is compiled: every object is in key order
+and query parameters in name order, whether or not serde_json's `preserve_order` feature is on
+(another workspace crate enables it, so `cargo test --workspace` builds with it).
+
+- `--check` validates the configuration, prints it redacted and probes the stores and the
+  identity provider; it opens nothing for writing. Exit 1 on a failed probe, 2 on bad config.
+- `--migrate` applies the store schemas and exits. Serving never migrates; it refuses a
+  reachable store whose schema is not current.
+- Without a store configuration the binary refuses to start, unless `--dev-memory-stores`
+  (or `RSH_API_DEV_MEMORY_STORES=1`) asks for `rsh-store`'s in-memory doubles, which it logs.
+- `/healthz` is liveness; `/readyz` reflects the identity provider, the audit log and every
+  store's `health()`. SIGINT/SIGTERM drain connections within `shutdown_grace`.
+
+### Development API key
+
+For local work (the console or a script against a local API) without an identity provider:
+
+```
+rsh-api --dev-memory-stores --dev-api-key-file ~/.config/rshoney/dev-api-key
+RSH_API_DEV=1 RSH_API_DEV_API_KEY_FILE=/path/key rsh-api      # development stack, real stores
+```
+
+`[dev] api_key_file` (`RSH_API_DEV_API_KEY_FILE`, `--dev-api-key-file`), `api_key_roles`
+(default `["admin"]`), `api_key_lifetime_days` (default 7, capped by the API key maximum).
+Refused (configuration error, exit 2) unless `[dev] memory_stores` or `[dev] development`
+(`RSH_API_DEV=1`) is set. At start-up `rsh_api::dev::mint_dev_key` creates an ordinary API key
+(SHA-256 of the secret stored, owner `system:dev`, revocable, listed with the others), audits it
+(`mintDevApiKey`), and writes the token to the file only: created mode 0600 under a temporary
+name, synced, renamed over the target. The token is never logged, printed or returned; the log
+names the key id and the file. Each start mints a new key and replaces the file; earlier keys
+stay valid until they expire or are revoked.
+
+### Fleet signing key and honeytoken minter
+
+- `[signing] key_file` (`RSH_API_SIGNING_KEY_FILE`): the Ed25519 seed (64 hex digits) that signs
+  the desired state, so farm nodes that trust its key id keep pulling after a restart. Without
+  it the key is generated per process. `rsh-api --print-signing-key` prints the key id and
+  public key as JSON (for the nodes' `trusted_keys`) and exits; a malformed file is refused
+  without quoting it.
+- `[honeytokens] keyring_file` and `kinds_file` (`RSH_API_HONEYTOKEN_KEYRING_FILE`,
+  `RSH_API_HONEYTOKEN_KINDS_FILE`), both or neither: honeytokens are minted by rsh-honeytoken's
+  keyring (`modules::honeytokens::keyring::KeyringMinter`) with the same files the workers'
+  scanner reads, so the pipeline recognises what the API mints; each token is registered with
+  `placement = "minter:<n>"`. Without them the development minter's values are recognised by
+  nothing (a warning says so at start-up).
+
+## Public API
+
+```rust
+let backend = Arc::new(StoreBackend::new(state, events, query_limits, buckets, env.clone(), limits));
+let app: App = backend.install(ApiBuilder::new(env, config))
+    .with_oidc(oidc)
+    .with_port::<ShareSettings>(Arc::new(partners))   // any port; defaults otherwise
+    .build()?;                                         // BuildError on clashing schema names
+rsh_api::server::serve(listener, app.router(), &config, shutdown).await?;
+rsh_api::deploy::{DeployConfig, OpenStores}            // configuration and store opening
+rsh_api::dev::mint_dev_key(&app, development, &DevKey { path, roles, lifetime }).await?;
+let tail = Arc::new(LiveTail::new(app.state().clone(), events, sessions, TailLimits::default()));
+tokio::spawn(tail.run(Duration::from_secs(1), shutdown));   // the live feed on the stores
+```
+
+## Behaviour reference
+
+- **Errors** are `application/problem+json` with a stable `code`; causes go to the log only.
+- **Lists** are parsed against the operation's field catalog into a typed tree; enumerations
+  (severities) sort in their declared order; cursors are keyset positions bound to the query.
+- **Authentication.** OIDC bearer tokens; API keys `rshk_…`; node tokens `rshn_…` (issue,
+  rotate with an overlap, revoke) reach node routes only and never stand in for a person.
+- **Authorization.** The matrix is data. Two-person changes run on `Approvals`: decoy exposure,
+  egress and twin policy, kill-switch release, and the administrative changes (SSO, retention
+  below the floor, audit forwarding off). `Approvals::authorise` reuses the route's decision
+  and accepts a named-grant decision.
+- **Audit.** Each write is audited exactly once, in the same transaction on the state store
+  (`audit_write`), before any outside effect otherwise (`audit`). A failed audit write fails
+  the operation (`503 audit_unavailable`); a success without a record is `500 audit_missing`.
+  A request that files a platform approval writes two objects: the approval's record carries
+  the operation's name (`createDisclosure`, `createFeed`, `checkCredentialValidity`…), the module's
+  own object its named action (`sharing.disclosure.request`, `sharing.feed.request_external`,
+  `credentials.validity_check.request`, `profiles.version.override_request`), both naming the
+  approval.
+- **Profiles.** A version is registered in `development`; `canary` and `fleet` are reached
+  only through `promoteProfileVersion` (fidelity gate, two-person override); replacement
+  changes the channel only to `withdrawn`.
+- **Approvals.** The approval routes admit every permission an approval kind needs
+  (`x-rsh-access` lists them); `Approvals::authorise` then requires the kind's own.
+- **Assistant.** The `assist` operations are audited per call (`sensitive_read`), cover at
+  most 90 days (without `from`, the 90 days before `to` or now), answer JSON pages only (no
+  `format=csv|jsonl`), and answer an empty activity for an unknown subject (no `not_found`).
+- **Sessions.** `open_case` stores the case in the cases module (session attached);
+  `block_source` publishes to the oldest active internal blocking feed through the sharing
+  engine (`no_feed` without one); the guard reads the sharing allow-list and known scanners.
+
+## Tests
+
+One binary: `cargo test --test it` (one file: `cargo test --test it mod_actors::`; the store
+copy: `cargo test --test it store::`). Every suite runs twice, on the in-memory ports and under
+`store::` on the `rsh-store` adapters over `rsh-store`'s in-memory doubles, with the audit
+chain verified by `verify_audit` after each test. `store::adapters` holds the adapter-only
+tests (search equals the in-memory evaluator, hostile fields, values and cursors, transactional
+audit, secrets at rest, the download rule on buckets, readiness). `store::docker` runs against
+real PostgreSQL and RustFS (local images by digest, ephemeral ports, containers removed; skipped
+without Docker, without the image, or with `RSH_API_SKIP_DOCKER`); the ClickHouse test is
+opt-in (`RSH_API_DOCKER_CLICKHOUSE=1`, about 1 GB). Docker tests hold one lock: one stack at
+a time.
+
+**The end-to-end proof** (`pipeline::`): a farm stream (a brute force with a honeytoken
+presented as a password and a hostile user name, a second source reusing a password, an
+exploit request and a dropped script whose bytes are in the artifacts bucket, a known then a
+novel request, an internal decoy) goes through the bus and the `rsh-workers` pipeline into the
+stores; the API's HTTP surface then serves sessions, alerts, actors, campaigns, credential
+attempts, artifacts, trips, the overview and the live feed, and every module agrees (ids,
+counts, sessions, sources, decoys). Between two phases an analyst acknowledges an alert; the
+pipeline's later update keeps it, and the analyst's fields survive the pipeline closing it.
+Hostile strings (quotes, comment sequences, `$$`, `LIKE` wildcards, forged cursors, hostile
+sorts) go through every list's filter, sort and cursor as data. Canaries: no captured password,
+honeytoken, API key or store credential in any response, row, event, document, audit record,
+log line or (real run) the databases' own dumps.
+`farm_to_api_on_the_doubles` always runs; `farm_to_api_on_real_backends` runs NATS JetStream,
+ClickHouse, PostgreSQL and RustFS in containers when the images are present locally. The
+dependency is one way: `rsh-api` dev-depends on `rsh-workers` and `rsh-bus`.
+
+## Verified vs assumed
+
+Verified in tests: the matrix matches docs/05 §4; every route answers every role as the matrix
+says, on both backends; responses validate against the declared schemas; the contract parses
+as OpenAPI 3.1; PostgreSQL migration, writes, audit chain and S3 round trips (Docker test).
+Ran on real servers on 2026-12-16: the end-to-end proof on NATS 2.12 JetStream (the local
+`nats:2.12-alpine`; the dev pin 2.15.3 is not present), ClickHouse 26.8, PostgreSQL 18.7 and
+RustFS 1.0.7 (images by digest), and the opt-in ClickHouse session search (24 sessions, every
+query of the list language, two sorts: same ids as the in-memory evaluator).
+
+Assumed: Dex's token shape (`deploy/dev/dex/config.yaml`); the console's paths; example values;
+the confidence (90) of an analyst-blocked address; the workers' illustrative alert rules and
+cluster descriptor (fixtures written from memory) in the proof.
+
+## Known gaps
+
+- Exploits: titles and affected version ranges come from the vulnerability packs of the profile
+  registry, which is in memory and empty unless something fills it; detection rules and
+  campaigns of a vulnerability stay empty (the attribution findings do not carry them).
+- Novelty: verdicts are written for the engine to the `novelty_verdicts` actor-state namespace
+  in `rsh_novelty::Verdict` form (PostgreSQL stores only); the workers do not read it yet.
+  Example bytes are rebuilt from the highest-scoring report's event (bounded to 64 KiB).
+- Sessions: lab reference responses and replay results are read through the `LabEvidence` port,
+  whose default is in memory: nothing writes them until `rsh-lab`'s replay runner does. Custody
+  records verify seals only against the keys of `[evidence] recorder_keys_file`.
+- Actor merge, split and pins are queued for the clustering engine (`cluster_ops`, `202` and
+  `getClusterOperation`) only on a deployment with the PostgreSQL stores; the in-memory store
+  backend still refuses them. The expected cluster revision is sent only when the actor row
+  carries a `cluster_revision:<n>` tag (the workers write none today, so it is `null`). The
+  engine's operation id (`engine_operation`) and the undo of a queued request depend on the
+  workers reporting the applied operation in the request's `detail`.
+- Artifacts: names and channels are read from `rshoney.file` events in a ± 1 day window around
+  the sightings (at most 500 events for a page, 20 000 for a list); the honeytoken row has no
+  decoy.
+- Lists pushed down to the store report `total` only when cheap (otherwise `null`). Session
+  lists read the ClickHouse roll-up first when the query is a newest-first page over the window
+  with at most an address and a time range; anything else, an empty roll-up or a roll-up error
+  falls back to the rows and then the events.
+- Reports: the content is gathered when the report is requested (the overview's computation,
+  the clustering engine, the exploit statistics and exposure correlation, the trip store, the
+  feeds) and laid out as HTML, Markdown, JSON or PDF (`pdf-writer`, standard Helvetica,
+  WinAnsi: other characters print as `?`; at most 500 pages). Nothing runs schedules yet. The
+  stored output is classified `recording` by the object catalogue (it lives in the captures
+  bucket), not `package`; the in-memory renderer keeps its output out of the object store.
+- TAXII: the store behind `/taxii2/` is `rsh-publish`'s in-memory store (lost on restart);
+  the pipeline's and the API's feeds are not compiled into TAXII collections; the API starts no
+  `DeliveryEngine` (so no `FileDeadLetters`/`FileDeliveryLog` to attach).
+- `/metrics` needs `admin.manage` (the binary has a single listener); it serves the API's
+  counters, and the bus section appears only when a `rsh_bus::BusMetrics` is injected.
+- Hunt queries (`buildHuntQuery`) give KQL and Lucene over ECS fields for a session, an artifact
+  or a directory match; the SIEM is not queried from the API.
+- Share destinations list `[[sharing.destinations]]`; `connector_configured` is false while the
+  CTI connector is the disabled one.
+- Artifact sharing through `shareArtifact` stays one-person (an established partner is its own
+  approval); a two-person share goes through `createApproval` (`artifact.sharing`). A request
+  rejected through the generic approval routes leaves the module record pending until it
+  expires (validity checks, feeds, disclosures).
+- Disclosure packages: `rsh-publish`'s own `manifest.json` inside the archive marks no file
+  `redacted` (the API's manifest does, as the API scrubbed the texts before packaging).
+- The world engine regenerates the world to check it (deterministic, bounded by the
+  specification's limits) rather than reading the frozen output back.

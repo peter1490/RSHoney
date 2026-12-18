@@ -1,0 +1,7 @@
+---
+- name: Converge role farm in a container
+  hosts: rsh-deploy-target-farm
+  become: true
+  vars_files:
+    - ../../../../tests/container-vars.yml
+  roles: [base, farm]

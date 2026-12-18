@@ -1,0 +1,58 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Demo persona `db-01` (deploy/dev/demo): a fictional database host serving Redis, PostgreSQL
+# and MySQL. Accounts follow the farm's database test personas (one per authentication method
+# the illustrative engine personas assign). Every name, account and password here is invented
+# and public: development only.
+persona: db-01
+host:
+  hostname: db-01
+  fqdn: db-01.demo.example.test
+os:
+  family: linux
+  name: Illustrative DB OS
+  version: "3.1"
+timezone: UTC
+install_date: 2025-10-01T09:00:00Z
+last_boot: 2026-03-02T05:00:00Z
+certificates:
+  - id: db
+    template: illustrative-chain-rsa
+    subject_cn: localhost
+    subject_alt_names: [localhost, 127.0.0.1]
+    not_before: 2026-01-01T00:00:00Z
+    not_after: 2030-01-01T00:00:00Z
+accounts:
+  - username: dbadmin
+    password: "Tr0ub4dor&3-db"
+    role: administrator
+    honey: true
+    services: [postgresql]
+  - username: legacy
+    password: "legacy-md5-pass"
+    role: service
+    honey: true
+    services: [postgresql, mysql]
+  - username: appuser
+    password: "S3cure-app-2026"
+    role: service
+    honey: true
+    services: [mysql]
+  - username: default
+    password: Kv-Honey-2026
+    role: user
+    honey: true
+    services: [redis]
+facts:
+  host:
+    name: db-01
+    boot_time: "2026-03-02T05:00:00Z"
+  files:
+    index_mtime: 1767225600
+  product:
+    version_label: "3.1"
+    ssh_version: "3.1"
+  kernel:
+    release: "Linux 5.4.0-illustrative x86_64"
+  kv:
+    executable: /opt/illustrative-kv/bin/kv-server

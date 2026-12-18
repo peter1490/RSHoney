@@ -1,0 +1,35 @@
+# UNVERIFIED — not captured from a reference system
+# A made-up "modern stack" persona used by the JARM-style determinism tests. Its values were
+# chosen to exercise the engine, not copied from any product.
+name: illustrative-modern
+versions: [tls1.3, tls1.2]
+cipher_suites:
+  - TLS_AES_256_GCM_SHA384
+  - TLS_AES_128_GCM_SHA256
+  - TLS_CHACHA20_POLY1305_SHA256
+  - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+  - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+  - TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+  - TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384
+  - TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256
+cipher_preference: server
+groups: [x25519, secp256r1, secp384r1]
+group_preference: server
+signature_schemes: [rsa_pss_rsae_sha256, rsa_pss_rsae_sha384, rsa_pkcs1_sha256, rsa_pkcs1_sha384]
+server_hello:
+  tls12_extensions:
+    - { type: renegotiation_info }
+    - { type: ec_point_formats }
+    - { type: extended_master_secret }
+    - { type: application_layer_protocol_negotiation }
+  random: random
+  session_id: { mode: random, length: 32 }
+encrypted_extensions:
+  - { type: application_layer_protocol_negotiation }
+alpn:
+  protocols: [h2, http/1.1]
+  preference: server
+sessions:
+  tls13_ticket_count: 2
+  tls13_ticket_lifetime: 300
+  tls13_ticket_nonce_len: 8

@@ -1,0 +1,5284 @@
+{
+  "$defs": {
+    "ActorBlock": {
+      "additionalProperties": true,
+      "description": "`rshoney.actor`.",
+      "properties": {
+        "confidence": {
+          "description": "Confidence of the attribution to this actor, in [0, 1].",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Actor identifier (`act_…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AlertDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.alert`.",
+      "properties": {
+        "actors": {
+          "description": "Actors behind the alert (`act_…`).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "case_id": {
+          "description": "Case the alert belongs to (`cas_…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dedup_key": {
+          "description": "Deduplication key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Alert identifier (`alr_…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasons": {
+          "description": "Why it was raised, one line per reason.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "sessions": {
+          "description": "Sessions behind the alert (`ses_…`).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "severity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Severity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Severity."
+        },
+        "title": {
+          "description": "Title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AnomalyDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.anomaly`: a protocol anomaly reported by an engine.",
+      "properties": {
+        "code": {
+          "description": "Stable anomaly code (`header_line_too_long`, `bad_length_field`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "description": "Human-readable detail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "Byte offset in the stream where it was detected.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "protocol": {
+          "description": "Protocol.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ArtifactDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.artifact` (dataset `rshoney.file`).",
+      "properties": {
+        "id": {
+          "description": "Artifact identifier (`art_…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "names": {
+          "description": "Every name it was seen under.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "object": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObjectRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The bytes, in the object store."
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How it reached us."
+        },
+        "source_url": {
+          "description": "Source URL, for fetched artifacts.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "via": {
+          "description": "Protocol it came through (`http`, `smb`, `ftp`, `scp`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ArtifactOrigin": {
+      "description": "How an artifact reached us.",
+      "oneOf": [
+        {
+          "const": "upload",
+          "description": "Uploaded by the attacker."
+        },
+        {
+          "const": "fetch",
+          "description": "Retrieved by the fetch proxy on a twin's behalf."
+        },
+        {
+          "const": "dropped",
+          "description": "Written inside a twin or emulated filesystem by a command."
+        }
+      ],
+      "type": "string"
+    },
+    "AttackStage": {
+      "description": "Furthest exploit stage reached (docs/06 §4.3). Ordered from `Check` to `Interactive`.",
+      "oneOf": [
+        {
+          "const": "check",
+          "description": "A scanner's check for the flaw."
+        },
+        {
+          "const": "trigger",
+          "description": "The exploit request itself."
+        },
+        {
+          "const": "payload_delivery",
+          "description": "A payload was delivered."
+        },
+        {
+          "const": "execution",
+          "description": "The payload ran."
+        },
+        {
+          "const": "interactive",
+          "description": "A human is operating the foothold."
+        }
+      ],
+      "type": "string"
+    },
+    "Attribution": {
+      "additionalProperties": true,
+      "description": "`rshoney.attribution`.\n\nThe scalar fields are tri-state: an absent key means *not evaluated*, `null` means\n*evaluated, nothing found*, a value is the finding. In Rust: `None`, `Some(None)`,\n`Some(Some(v))`.",
+      "properties": {
+        "confidence": {
+          "description": "Confidence of the attribution, in [0, 1].",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "source_class": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceClass"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Class of the source."
+        },
+        "stage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttackStage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Furthest exploit stage reached by this transaction."
+        },
+        "technique": {
+          "description": "MITRE ATT&CK technique identifiers.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "tool": {
+          "description": "Tool identified (scanner, exploit framework…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vuln": {
+          "description": "Vulnerabilities (CVE identifiers) the request targets.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AuthResult": {
+      "description": "The persona's verdict on the attempt.",
+      "oneOf": [
+        {
+          "const": "accepted",
+          "description": "Let in as a honey account."
+        },
+        {
+          "const": "rejected",
+          "description": "Refused as the product refuses a wrong credential."
+        }
+      ],
+      "type": "string"
+    },
+    "AutonomousSystem": {
+      "additionalProperties": true,
+      "description": "ECS `as`: autonomous system.",
+      "properties": {
+        "number": {
+          "description": "Autonomous system number.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "organization": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Organization"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Organisation that holds the number."
+        }
+      },
+      "type": "object"
+    },
+    "Capture": {
+      "additionalProperties": true,
+      "description": "`rshoney.capture`.",
+      "properties": {
+        "keylog": {
+          "description": "TLS key log for the capture (object-store URI).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pcap": {
+          "description": "Packet capture of the session (object-store URI).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_body_sha256": {
+          "description": "SHA-256 of the request body.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "response_body_sha256": {
+          "description": "SHA-256 of the response body.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CapturedSecretSchema": {
+      "description": "JSON Schema mirror of [`CapturedSecret`] (which lives in the frozen `rsh-base`).",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "none",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "plaintext",
+              "type": "string"
+            },
+            "password": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "password"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "plaintext_bytes",
+              "type": "string"
+            },
+            "password": {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "password"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "challenge": {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "crackable": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "challenge_response",
+              "type": "string"
+            },
+            "response": {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "scheme": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "scheme",
+            "challenge",
+            "response"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "hash",
+              "type": "string"
+            },
+            "scheme": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "scheme",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "algorithm": {
+              "type": "string"
+            },
+            "blob": {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "fingerprint_sha256": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "public_key",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "algorithm",
+            "fingerprint_sha256",
+            "blob"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ClientSynDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.connection.client_syn`: a client SYN, verbatim and decoded. Every value is as\nreceived (attacker-controlled data). The field names and JSON shapes are those of the\nnetwork stack's own `ClientSyn` serialisation, so its serde output deserialises here\nunchanged; keys this version does not name are kept in `extra`.",
+      "properties": {
+        "ack": {
+          "description": "Acknowledgment number (non-zero in a SYN is a quirk).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "data_after_eol": {
+          "description": "Non-zero bytes followed an EOL option.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "ecn_setup": {
+          "description": "ECE and CWR both set (ECN setup).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "flags": {
+          "description": "Flags as letters, `C E U A P R S F` order (`S` for a plain SYN).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headers": {
+          "description": "IP and TCP headers verbatim, lower-case hexadecimal (see [`ClientSynDetail::header_bytes`]).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ip": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SynIpDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "IP-level fields."
+        },
+        "layout": {
+          "description": "Compact option layout: `M` MSS, `W` window scale, `S` SACK-permitted, `K` SACK,\n`T` timestamp, `N` NOP, `E` EOL, `?n` other kind; comma-separated, wire order.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "local": {
+          "description": "Decoy address and port the SYN hit, `ip:port`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mss": {
+          "description": "MSS offered.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "options": {
+          "description": "TCP options in wire order, lossless.",
+          "items": {
+            "$ref": "#/$defs/SynTcpOption"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "options_malformed": {
+          "description": "The options area was malformed.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "payload_len": {
+          "description": "Payload bytes carried by the SYN.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "peer": {
+          "description": "Sender, `ip:port`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "port_state": {
+          "description": "State of the port the SYN hit: `open`, `closed` or `filtered`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sack_permitted": {
+          "description": "SACK-permitted offered.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "seq": {
+          "description": "Sequence number.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "timestamp": {
+          "description": "Timestamp option: TSval and TSecr.",
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          ],
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "urgent": {
+          "description": "Urgent pointer.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "window": {
+          "description": "TCP window field.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "window_scale": {
+          "description": "Window-scale shift offered (not clamped).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "x2": {
+          "description": "Reserved bits (with NS), as received.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CommandDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.command`: a command typed into a shell, CLI or webshell.",
+      "properties": {
+        "interface": {
+          "description": "`shell`, `cli`, `webshell`, `sql`, `powershell`…",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObjectRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Output, in the object store."
+        },
+        "sequence": {
+          "description": "Command position in the session, from 0.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "synthetic": {
+          "description": "True when the output was generated without a reference (`synthetic`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ConnectionDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.connection`.",
+      "properties": {
+        "client_syn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientSynDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The client's SYN as the decoy's network stack received it (open phase): raw\nheaders and parsed options, the raw material of passive TCP fingerprints."
+        },
+        "close_reason": {
+          "description": "Why the connection closed: `client_fin`, `client_reset`, `idle_timeout`,\n`limit_exceeded`, `engine_error`, `kill_switch`…",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "engine": {
+          "description": "Engine that served it (`rsh-http`, `rsh-proto-ssh`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "farm_node": {
+          "description": "Farm node that served it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConnectionPhase"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Open or close."
+        },
+        "tls_upgraded": {
+          "description": "Whether the connection was upgraded to TLS in band.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ConnectionPhase": {
+      "description": "Phase of a connection event.",
+      "oneOf": [
+        {
+          "const": "open",
+          "description": "The connection was accepted."
+        },
+        {
+          "const": "close",
+          "description": "The connection ended."
+        }
+      ],
+      "type": "string"
+    },
+    "CredentialDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.credential`: one authentication attempt. User name and domain are in ECS `user`.",
+      "properties": {
+        "honey_account": {
+          "description": "True when the user name is one of the persona's honey accounts.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "mechanism": {
+          "description": "Protocol-level mechanism, lower case (`password`, `ntlm`, `basic`, `community`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "principal": {
+          "description": "Honey account the attacker was let in as.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "public_key_algorithm": {
+          "description": "Public-key algorithm, for `public_key` secrets.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "public_key_fingerprint_sha256": {
+          "description": "Public-key SHA-256 fingerprint, for `public_key` secrets (not secret; links actors).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AuthResult"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The persona's decision."
+        },
+        "secret": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretField"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The secret: clear, sealed or redacted."
+        },
+        "secret_hash": {
+          "description": "Keyed hash of the secret (equal passwords give equal hashes; no clear text).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Form of the secret."
+        },
+        "secret_scheme": {
+          "description": "Scheme of a challenge–response or hash secret (`ntlmv2`, `mysql_native_password`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service": {
+          "description": "Engine protocol name (`ssh`, `smtp`, `http`, `smb`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workstation": {
+          "description": "Client-declared workstation or host name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "DatabaseDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.db`: database protocols (MySQL, PostgreSQL, TDS, Redis…).",
+      "properties": {
+        "application_name": {
+          "description": "Client application name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_version": {
+          "description": "Client version string or capability summary.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": {
+          "description": "Protocol command (`COM_QUERY`, `Query`, `SQLBatch`, `GET`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "database": {
+          "description": "Database selected.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error_code": {
+          "description": "Error code returned.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error_message": {
+          "description": "Error message returned.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rows": {
+          "description": "Rows returned or affected.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "statement": {
+          "description": "Statement text, as sent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "statement_truncated": {
+          "description": "True when `statement` was cut at a size limit.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "system": {
+          "description": "`mysql`, `postgresql`, `mssql`, `redis`, `mongodb`…",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Dataset": {
+      "description": "`event.dataset`: which payload the event carries.",
+      "oneOf": [
+        {
+          "const": "rshoney.connection",
+          "description": "Connection opened or closed."
+        },
+        {
+          "const": "rshoney.tls",
+          "description": "TLS handshake."
+        },
+        {
+          "const": "rshoney.http",
+          "description": "HTTP transaction."
+        },
+        {
+          "const": "rshoney.line",
+          "description": "One command of a line protocol (SMTP, FTP, POP3, IMAP, Telnet)."
+        },
+        {
+          "const": "rshoney.ssh",
+          "description": "SSH key exchange, authentication step, channel or exec."
+        },
+        {
+          "const": "rshoney.rdp",
+          "description": "RDP negotiation and connection."
+        },
+        {
+          "const": "rshoney.smb",
+          "description": "SMB negotiation, session, tree and file operations."
+        },
+        {
+          "const": "rshoney.ike",
+          "description": "IKE / IPsec negotiation."
+        },
+        {
+          "const": "rshoney.snmp",
+          "description": "SNMP request."
+        },
+        {
+          "const": "rshoney.ldap",
+          "description": "LDAP operation."
+        },
+        {
+          "const": "rshoney.db",
+          "description": "Database protocol command (MySQL, PostgreSQL, TDS, Redis…)."
+        },
+        {
+          "const": "rshoney.dns",
+          "description": "DNS query."
+        },
+        {
+          "const": "rshoney.credential",
+          "description": "Credential attempt."
+        },
+        {
+          "const": "rshoney.command",
+          "description": "Command in a shell, CLI or webshell."
+        },
+        {
+          "const": "rshoney.file",
+          "description": "File artifact (upload or fetch)."
+        },
+        {
+          "const": "rshoney.outbound",
+          "description": "Outbound attempt from a twin."
+        },
+        {
+          "const": "rshoney.honeytoken",
+          "description": "Honeytoken emitted or tripped."
+        },
+        {
+          "const": "rshoney.twin",
+          "description": "Twin lifecycle."
+        },
+        {
+          "const": "rshoney.alert",
+          "description": "Alert raised."
+        },
+        {
+          "const": "rshoney.anomaly",
+          "description": "Protocol anomaly."
+        },
+        {
+          "const": "rshoney.tunnel",
+          "description": "Sensor tunnel and decoy address lifecycle: sensors authorised, up, down, roamed, revoked, heartbeats, address conflicts, decoy hosts started and stopped."
+        }
+      ],
+      "type": "string"
+    },
+    "DecoyBlock": {
+      "additionalProperties": true,
+      "description": "`rshoney.decoy`.",
+      "properties": {
+        "exposure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExposureClass"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exposure class of the decoy."
+        },
+        "id": {
+          "description": "Decoy identifier (`dcy_…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "persona": {
+          "description": "Persona name (the persona's slug, not its `prs_` identifier).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile": {
+          "description": "Profile as `name@version`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Dns": {
+      "additionalProperties": true,
+      "description": "ECS `dns`.",
+      "properties": {
+        "answers": {
+          "description": "Answers served.",
+          "items": {
+            "$ref": "#/$defs/DnsAnswer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "header_flags": {
+          "description": "Header flags set (`RD`, `AA`…).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Transaction identifier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "op_code": {
+          "description": "Operation code (`QUERY`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "question": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DnsQuestion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The question."
+        },
+        "resolved_ip": {
+          "description": "IP addresses in the answers.",
+          "items": {
+            "format": "ip",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "response_code": {
+          "description": "Response code (`NOERROR`, `NXDOMAIN`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "description": "`query` or `answer`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "DnsAnswer": {
+      "additionalProperties": true,
+      "description": "ECS `dns.answers[]`.",
+      "properties": {
+        "class": {
+          "description": "Class.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "data": {
+          "description": "Record data, presentation format.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Owner name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ttl": {
+          "description": "Time to live, seconds.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "type": {
+          "description": "Record type.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "DnsQuestion": {
+      "additionalProperties": true,
+      "description": "ECS `dns.question`.",
+      "properties": {
+        "class": {
+          "description": "Class (`IN`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Name queried, as sent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "registered_domain": {
+          "description": "Registered domain of the name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subdomain": {
+          "description": "Subdomain part.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "top_level_domain": {
+          "description": "Top-level domain.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "description": "Record type (`A`, `TXT`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Email": {
+      "additionalProperties": true,
+      "description": "ECS `email` (message submitted over SMTP).",
+      "properties": {
+        "content_type": {
+          "description": "Content type.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EmailAddresses"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Envelope and header senders."
+        },
+        "message_id": {
+          "description": "`Message-ID`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subject": {
+          "description": "Subject.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EmailAddresses"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Recipients."
+        },
+        "x_mailer": {
+          "description": "`X-Mailer` or `User-Agent`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "EmailAddresses": {
+      "additionalProperties": true,
+      "description": "ECS `email.from` / `email.to`.",
+      "properties": {
+        "address": {
+          "description": "Addresses.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Endpoint": {
+      "additionalProperties": true,
+      "description": "ECS `source` and `destination`.",
+      "properties": {
+        "address": {
+          "description": "Raw address as observed (IP, domain or socket path).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "as": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AutonomousSystem"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Autonomous system (enrichment)."
+        },
+        "bytes": {
+          "description": "Bytes sent by this endpoint.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "domain": {
+          "description": "Domain name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "geo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Geo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Geography (enrichment)."
+        },
+        "ip": {
+          "description": "IP address.",
+          "format": "ip",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "packets": {
+          "description": "Packets sent by this endpoint.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "port": {
+          "description": "Port.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "EventCategory": {
+      "description": "ECS `event.category`.",
+      "examples": [
+        "api",
+        "authentication",
+        "configuration",
+        "database",
+        "driver",
+        "email",
+        "file",
+        "host",
+        "iam",
+        "intrusion_detection",
+        "library",
+        "malware",
+        "network",
+        "package",
+        "process",
+        "registry",
+        "session",
+        "threat",
+        "vulnerability",
+        "web"
+      ],
+      "type": "string"
+    },
+    "EventKind": {
+      "description": "ECS `event.kind`.",
+      "examples": [
+        "alert",
+        "asset",
+        "enrichment",
+        "event",
+        "metric",
+        "state",
+        "pipeline_error",
+        "signal"
+      ],
+      "type": "string"
+    },
+    "EventMeta": {
+      "additionalProperties": true,
+      "description": "ECS `event`.",
+      "properties": {
+        "action": {
+          "description": "Action, free text in kebab case (`ssh-kex`, `connection-closed`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "category": {
+          "description": "ECS categories.",
+          "items": {
+            "$ref": "#/$defs/EventCategory"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "created": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the producer created the event."
+        },
+        "dataset": {
+          "$ref": "#/$defs/Dataset",
+          "description": "Which payload the event carries."
+        },
+        "duration": {
+          "description": "Duration in nanoseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "end": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "End of the activity."
+        },
+        "id": {
+          "description": "Unique event identifier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ingested": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the pipeline ingested it."
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "ECS kind."
+        },
+        "module": {
+          "description": "Producing module (`farm`, `twin-relay`, `workers`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Outcome."
+        },
+        "reason": {
+          "description": "Reason, free text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sequence": {
+          "description": "Sequence number assigned by the producer.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "severity": {
+          "description": "Numeric severity as the SIEM expects it.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "start": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Start of the activity."
+        },
+        "type": {
+          "description": "ECS types.",
+          "items": {
+            "$ref": "#/$defs/EventType"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "dataset"
+      ],
+      "type": "object"
+    },
+    "EventOutcome": {
+      "description": "ECS `event.outcome`.",
+      "examples": [
+        "failure",
+        "success",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "EventType": {
+      "description": "ECS `event.type`.",
+      "examples": [
+        "access",
+        "admin",
+        "allowed",
+        "change",
+        "connection",
+        "creation",
+        "deletion",
+        "denied",
+        "end",
+        "error",
+        "group",
+        "indicator",
+        "info",
+        "installation",
+        "protocol",
+        "start",
+        "user"
+      ],
+      "type": "string"
+    },
+    "ExposureClass": {
+      "description": "Where a decoy is exposed (docs/02 §4, decision D3).",
+      "oneOf": [
+        {
+          "const": "lab",
+          "description": "Lab only; never reachable from outside."
+        },
+        {
+          "const": "internal",
+          "description": "Inside the organisation's networks (tripwire)."
+        },
+        {
+          "const": "external_unattributed",
+          "description": "Internet-facing, with no link to the organisation."
+        },
+        {
+          "const": "external_branded",
+          "description": "Internet-facing on the organisation's addresses or names."
+        }
+      ],
+      "type": "string"
+    },
+    "Fidelity": {
+      "description": "How exact a response is (docs/03 §9). A session that received anything but `exact` or `real` is marked, because the attacker may have noticed.",
+      "oneOf": [
+        {
+          "const": "exact",
+          "description": "Byte-exact against the reference corpus."
+        },
+        {
+          "const": "real",
+          "description": "Produced by the real software."
+        },
+        {
+          "const": "degraded",
+          "description": "Approximated by a class rule after a miss."
+        },
+        {
+          "const": "synthetic",
+          "description": "Generated without a reference."
+        }
+      ],
+      "type": "string"
+    },
+    "File": {
+      "additionalProperties": true,
+      "description": "ECS `file`.",
+      "properties": {
+        "directory": {
+          "description": "Directory.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "extension": {
+          "description": "Extension.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hash": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Hashes"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Hashes."
+        },
+        "mime_type": {
+          "description": "MIME type, as sniffed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "File name (last path component).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Full path, as the attacker named it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "Size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Geo": {
+      "additionalProperties": true,
+      "description": "ECS `geo`.",
+      "properties": {
+        "city_name": {
+          "description": "City name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "continent_code": {
+          "description": "Continent code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "country_iso_code": {
+          "description": "ISO 3166-1 alpha-2 country code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "country_name": {
+          "description": "Country name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "location": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GeoPoint"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Latitude and longitude."
+        },
+        "region_iso_code": {
+          "description": "ISO 3166-2 region code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GeoPoint": {
+      "additionalProperties": true,
+      "description": "ECS `geo.location`.",
+      "properties": {
+        "lat": {
+          "description": "Latitude.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lon": {
+          "description": "Longitude.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Hashes": {
+      "additionalProperties": true,
+      "description": "ECS `hash`.",
+      "properties": {
+        "md5": {
+          "description": "MD5, hexadecimal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha1": {
+          "description": "SHA-1, hexadecimal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "description": "SHA-256, hexadecimal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha512": {
+          "description": "SHA-512, hexadecimal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ssdeep": {
+          "description": "ssdeep fuzzy hash.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tlsh": {
+          "description": "TLSH fuzzy hash.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HeaderField": {
+      "additionalProperties": true,
+      "description": "A header as sent: original casing, original order.",
+      "properties": {
+        "name": {
+          "description": "Name, case preserved.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {
+          "description": "Value (non-UTF-8 bytes replaced; exact bytes are in the capture).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HoneytokenAction": {
+      "description": "Honeytoken event type.",
+      "oneOf": [
+        {
+          "const": "emitted",
+          "description": "Handed to a source."
+        },
+        {
+          "const": "tripped",
+          "description": "Used somewhere."
+        }
+      ],
+      "type": "string"
+    },
+    "HoneytokenDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.honeytoken`.",
+      "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HoneytokenAction"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Emitted or tripped."
+        },
+        "id": {
+          "description": "Token identifier (`tok_…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HoneytokenKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Kind of token."
+        },
+        "observed_on": {
+          "description": "Where it was used: `decoy` or `production`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observed_system": {
+          "description": "System where it was used (decoy id or production system name).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "planted_decoy": {
+          "description": "Decoy where it was planted (`dcy_…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "planted_in": {
+          "description": "Location inside the decoy (`/etc/config`, a response route…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "planted_session": {
+          "description": "Session it was handed to (`ses_…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trip_source": {
+          "description": "Source of the trip report (`decoy`, `siem`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value_hash": {
+          "description": "Keyed hash of the token value (never the value itself).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HoneytokenKind": {
+      "description": "Kind of honeytoken (docs/05 §2.8).",
+      "oneOf": [
+        {
+          "const": "credential",
+          "description": "User name and password."
+        },
+        {
+          "const": "api_key",
+          "description": "API key."
+        },
+        {
+          "const": "url",
+          "description": "URL."
+        },
+        {
+          "const": "dns_name",
+          "description": "DNS name."
+        },
+        {
+          "const": "document",
+          "description": "Document."
+        },
+        {
+          "const": "config_secret",
+          "description": "Secret in a configuration file."
+        },
+        {
+          "const": "session_cookie",
+          "description": "Session cookie."
+        }
+      ],
+      "type": "string"
+    },
+    "Http": {
+      "additionalProperties": true,
+      "description": "ECS `http`.",
+      "properties": {
+        "request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HttpRequest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Request."
+        },
+        "response": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HttpResponse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Response."
+        },
+        "version": {
+          "description": "HTTP version, for example `1.1`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HttpBody": {
+      "additionalProperties": true,
+      "description": "ECS `http.*.body`.",
+      "properties": {
+        "bytes": {
+          "description": "Body size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HttpDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.http`: what ECS `http` lacks.",
+      "properties": {
+        "header_order": {
+          "description": "Header names in order, joined by `,` (fingerprint input).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "`Host` header as sent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ja4h": {
+          "description": "JA4H fingerprint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "raw_target": {
+          "description": "Request target exactly as sent, before any normalisation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_headers": {
+          "description": "Request headers in order, case preserved.",
+          "items": {
+            "$ref": "#/$defs/HeaderField"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "response_headers": {
+          "description": "Response headers in order, as served.",
+          "items": {
+            "$ref": "#/$defs/HeaderField"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HttpRequest": {
+      "additionalProperties": true,
+      "description": "ECS `http.request`.",
+      "properties": {
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HttpBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Body."
+        },
+        "bytes": {
+          "description": "Total size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Request identifier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "method": {
+          "description": "Method, as sent (case preserved).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mime_type": {
+          "description": "MIME type of the body, as sniffed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "referrer": {
+          "description": "`Referer` header.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HttpResponse": {
+      "additionalProperties": true,
+      "description": "ECS `http.response`.",
+      "properties": {
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HttpBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Body."
+        },
+        "bytes": {
+          "description": "Total size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mime_type": {
+          "description": "MIME type of the body.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status_code": {
+          "description": "Status code.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "IkeDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.ike`.",
+      "properties": {
+        "exchange": {
+          "description": "Exchange type (`main`, `aggressive`, `ike_sa_init`, `ike_auth`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id_type": {
+          "description": "Identification type.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id_value": {
+          "description": "Identification value.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "initiator_spi": {
+          "description": "Initiator SPI, hexadecimal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message_id": {
+          "description": "Message identifier.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "nat_detected": {
+          "description": "Whether NAT was detected.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "notifications": {
+          "description": "Notify types present.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "proposals": {
+          "description": "Proposals offered, one transform set per entry, in order.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "responder_spi": {
+          "description": "Responder SPI, hexadecimal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retransmission": {
+          "description": "Retransmission count observed for this message.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "vendor_ids": {
+          "description": "Vendor IDs sent by the initiator, hexadecimal, in order.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "IKE major version (1 or 2).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "LdapDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.ldap`.",
+      "properties": {
+        "attributes": {
+          "description": "Attributes requested.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "base_dn": {
+          "description": "Base DN of a search, or target DN.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "diagnostic_message": {
+          "description": "Diagnostic message returned.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "entries_returned": {
+          "description": "Entries returned.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "extended_oid": {
+          "description": "Extended operation OID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filter": {
+          "description": "Search filter, string form.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message_id": {
+          "description": "Message identifier.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "operation": {
+          "description": "Operation: `bind`, `search`, `modify`, `add`, `delete`, `modrdn`, `compare`,\n`extended`, `unbind`, `abandon`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "result_code": {
+          "description": "Result code returned.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scope": {
+          "description": "Search scope: `base`, `one`, `sub`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size_limit": {
+          "description": "Size limit requested.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "LineDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.line`: one command of a line protocol (SMTP, FTP, POP3, IMAP, Telnet…).",
+      "properties": {
+        "argument": {
+          "description": "Argument, as sent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "protocol": {
+          "description": "Protocol: `smtp`, `ftp`, `pop3`, `imap`, `telnet`…",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "raw": {
+          "description": "Whole line as received (non-UTF-8 replaced; exact bytes in the capture).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reply_code": {
+          "description": "Reply code sent (`250`, `530`…).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reply_text": {
+          "description": "Reply text sent (first line).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sequence": {
+          "description": "Command position in the session, from 0.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "state": {
+          "description": "Protocol state when the command arrived (`greeting`, `authenticated`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "description": "IMAP tag.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verb": {
+          "description": "Command verb as sent (case preserved).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Network": {
+      "additionalProperties": true,
+      "description": "ECS `network`.",
+      "properties": {
+        "bytes": {
+          "description": "Total bytes in both directions.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "community_id": {
+          "description": "Community ID flow hash.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "direction": {
+          "description": "Direction relative to the decoy: `inbound`, `outbound`…",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "iana_number": {
+          "description": "IANA protocol number.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "packets": {
+          "description": "Total packets in both directions.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "protocol": {
+          "description": "Application protocol, lower case: `http`, `ssh`, `smb`…",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transport": {
+          "description": "Transport: `tcp`, `udp`, `icmp`…",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "description": "`ipv4` or `ipv6`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ObjectRef": {
+      "additionalProperties": true,
+      "description": "A reference to bytes kept in the object store.",
+      "properties": {
+        "sha256": {
+          "description": "SHA-256 of the bytes (the object-store key).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "Size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "truncated": {
+          "description": "True when the stored bytes were cut at a size limit.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "uri": {
+          "description": "Object-store URI, when the object is not addressed by hash alone.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Organization": {
+      "additionalProperties": true,
+      "description": "ECS `as.organization`.",
+      "properties": {
+        "name": {
+          "description": "Organisation name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "OutboundDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.outbound`: a twin tried to reach out (ECS `destination` is the target).",
+      "properties": {
+        "bytes_in": {
+          "description": "Bytes returned to the twin.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "bytes_out": {
+          "description": "Bytes the twin sent.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "policy_rule": {
+          "description": "Policy rule that decided.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "twin_id": {
+          "description": "Twin instance.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "URL, for HTTP fetches.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OutboundVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Verdict of the egress policy."
+        }
+      },
+      "type": "object"
+    },
+    "OutboundVerdict": {
+      "description": "What the egress policy did with an outbound attempt.",
+      "oneOf": [
+        {
+          "const": "allowed",
+          "description": "Let through (controlled callback)."
+        },
+        {
+          "const": "denied",
+          "description": "Dropped."
+        },
+        {
+          "const": "sinkholed",
+          "description": "Answered by the fake internet."
+        },
+        {
+          "const": "fetched",
+          "description": "Retrieved by the fetch proxy."
+        },
+        {
+          "const": "simulated",
+          "description": "Success simulated by the fake internet."
+        },
+        {
+          "const": "rate_limited",
+          "description": "Dropped by a rate limit."
+        }
+      ],
+      "type": "string"
+    },
+    "Process": {
+      "additionalProperties": true,
+      "description": "ECS `process`: a command run (emulated, or real on a twin).",
+      "properties": {
+        "args": {
+          "description": "Arguments, split.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "command_line": {
+          "description": "Full command line as typed or sent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "executable": {
+          "description": "Absolute path of the program.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exit_code": {
+          "description": "Exit code.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Program name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pid": {
+          "description": "Process identifier (twins only).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "working_directory": {
+          "description": "Working directory.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RdpDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.rdp`.",
+      "properties": {
+        "client_build": {
+          "description": "Client build number.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "client_dig_product_id": {
+          "description": "Client digital product identifier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_name": {
+          "description": "Client name from the core data block.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_version": {
+          "description": "Client version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cookie": {
+          "description": "Routing cookie (`Cookie: mstshash=…`), as sent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credssp_stage": {
+          "description": "CredSSP / NLA stage reached.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "desktop_height": {
+          "description": "Requested desktop height.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "desktop_width": {
+          "description": "Requested desktop width.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "failure_code": {
+          "description": "Negotiation failure code we sent, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "keyboard_layout": {
+          "description": "Keyboard layout identifier.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "requested_protocols": {
+          "description": "Protocols requested in the negotiation request (`ssl`, `hybrid`, `hybrid_ex`…).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "selected_protocol": {
+          "description": "Protocol selected in our response.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Related": {
+      "additionalProperties": true,
+      "description": "ECS `related`: values to pivot on.",
+      "properties": {
+        "hash": {
+          "description": "Every hash in the event.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "hosts": {
+          "description": "Every host name in the event.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "ip": {
+          "description": "Every IP address in the event.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "user": {
+          "description": "Every user name in the event.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ResponseBlock": {
+      "additionalProperties": true,
+      "description": "`rshoney.response`.",
+      "properties": {
+        "fidelity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Fidelity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exactness of the response."
+        },
+        "route": {
+          "description": "Profile route (or class rule) that matched.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResponseSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Component that produced the response."
+        }
+      },
+      "type": "object"
+    },
+    "ResponseSource": {
+      "description": "Which component produced a response (docs/03 §3, §9).",
+      "oneOf": [
+        {
+          "const": "replica",
+          "description": "The Replica: compiled captures of the real product."
+        },
+        {
+          "const": "twin",
+          "description": "A Twin: the real software in a disposable VM."
+        },
+        {
+          "const": "dressed_twin",
+          "description": "A dressed twin: a contained VM dressed as a closed appliance."
+        },
+        {
+          "const": "degraded",
+          "description": "The nearest class rule, after a miss with no twin available."
+        },
+        {
+          "const": "synthetic",
+          "description": "Generated content with no reference (for example a rare shell command's output)."
+        }
+      ],
+      "type": "string"
+    },
+    "Rshoney": {
+      "additionalProperties": true,
+      "description": "The `rshoney` object: common block plus per-dataset sections.",
+      "properties": {
+        "actor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActorBlock"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Actor the session is attributed to."
+        },
+        "alert": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AlertDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.alert`."
+        },
+        "anomaly": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AnomalyDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.anomaly`."
+        },
+        "artifact": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.file`."
+        },
+        "attribution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Attribution"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Vulnerability, stage, technique and tool attribution."
+        },
+        "capture": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Capture"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "References to captured material."
+        },
+        "command": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.command`."
+        },
+        "connection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConnectionDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.connection`."
+        },
+        "credential": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CredentialDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.credential`."
+        },
+        "db": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DatabaseDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.db`."
+        },
+        "decoy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecoyBlock"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Decoy that received the traffic."
+        },
+        "honeytoken": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HoneytokenDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.honeytoken`."
+        },
+        "http": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HttpDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.http`: what ECS `http` lacks."
+        },
+        "ike": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IkeDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.ike`."
+        },
+        "ldap": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LdapDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.ldap`."
+        },
+        "line": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LineDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.line`."
+        },
+        "novelty": {
+          "description": "Novelty score in [0, 1] (docs/06 §5).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "outbound": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OutboundDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.outbound`."
+        },
+        "rdp": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RdpDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.rdp`."
+        },
+        "response": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResponseBlock"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which component answered and how exactly."
+        },
+        "sensor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SensorBlock"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Sensor that owns the decoy address."
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionBlock"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Session."
+        },
+        "smb": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SmbDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.smb`."
+        },
+        "snmp": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SnmpDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.snmp`."
+        },
+        "ssh": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SshDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.ssh`."
+        },
+        "tls": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.tls`: what ECS `tls` lacks."
+        },
+        "transaction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransactionBlock"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Transaction inside the session."
+        },
+        "tunnel": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TunnelDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.tunnel`."
+        },
+        "twin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TwinDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.twin`."
+        }
+      },
+      "type": "object"
+    },
+    "Rule": {
+      "additionalProperties": true,
+      "description": "ECS `rule`: the rule behind an alert.",
+      "properties": {
+        "description": {
+          "description": "Description.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Rule identifier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Rule name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ruleset": {
+          "description": "Rule set.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "Rule version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SealedSecret": {
+      "description": "A secret encrypted by a [`SecretBox`].",
+      "properties": {
+        "algorithm": {
+          "description": "Algorithm identifier, as reported by the secret box.",
+          "type": "string"
+        },
+        "ciphertext": {
+          "description": "Ciphertext including any authentication tag, hexadecimal.",
+          "type": "string"
+        },
+        "key_id": {
+          "description": "Key that sealed it.",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Nonce, hexadecimal.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key_id",
+        "algorithm",
+        "nonce",
+        "ciphertext"
+      ],
+      "type": "object"
+    },
+    "SecretField": {
+      "description": "The secret part of a credential attempt.",
+      "oneOf": [
+        {
+          "description": "In clear. Must be sealed before the event is stored or published.",
+          "properties": {
+            "state": {
+              "const": "clear",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/CapturedSecretSchema",
+              "description": "The secret, as `rsh_base` captured it."
+            }
+          },
+          "required": [
+            "state",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SealedSecret",
+          "description": "Encrypted.",
+          "properties": {
+            "state": {
+              "const": "sealed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Removed from this copy of the event.",
+          "properties": {
+            "state": {
+              "const": "redacted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SecretKind": {
+      "description": "Form of the secret, without the secret (mirrors [`CapturedSecret`]'s variants).",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "No secret presented."
+        },
+        {
+          "const": "plaintext",
+          "description": "Clear-text password."
+        },
+        {
+          "const": "plaintext_bytes",
+          "description": "Clear-text password that is not valid UTF-8."
+        },
+        {
+          "const": "challenge_response",
+          "description": "Challenge–response exchange."
+        },
+        {
+          "const": "hash",
+          "description": "Password hash sent as such."
+        },
+        {
+          "const": "public_key",
+          "description": "Public key offered."
+        }
+      ],
+      "type": "string"
+    },
+    "SensorBlock": {
+      "additionalProperties": true,
+      "description": "`rshoney.sensor`.",
+      "properties": {
+        "id": {
+          "description": "Sensor identifier (`sns_…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SensorHeartbeat": {
+      "additionalProperties": true,
+      "description": "`rshoney.tunnel.heartbeat`: what a sensor reported in a heartbeat. Sensor-reported\nvalues are data, never instructions.",
+      "properties": {
+        "captured": {
+          "description": "IP packets captured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "clock_unix_ms": {
+          "description": "Sensor wall clock, milliseconds since the Unix epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "drops": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Drops by reason (non-zero counters only).",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "forwarded": {
+          "description": "Packets forwarded into tunnels.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "injected": {
+          "description": "Replies injected.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "queue_depth": {
+          "description": "Packets waiting in pending queues.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sequence": {
+          "description": "Sequence number of the heartbeat.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tunnel_state": {
+          "description": "State of the tunnel the heartbeat travelled in, as the sensor names it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uptime_ms": {
+          "description": "Sensor process uptime, milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "Heartbeat format version.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SessionBlock": {
+      "additionalProperties": true,
+      "description": "`rshoney.session`.",
+      "properties": {
+        "id": {
+          "description": "Session identifier (`ses_…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Severity": {
+      "description": "Alert severity (docs/05 §6). Ordered: `Informational < Low < Medium < High < Critical`.",
+      "oneOf": [
+        {
+          "const": "informational",
+          "description": "Commodity scanning, known research scanners."
+        },
+        {
+          "const": "low",
+          "description": "Known exploits against products we do not run; brute force with generic word lists."
+        },
+        {
+          "const": "medium",
+          "description": "Known exploit attempts against products we run; credential attacks using real user names; a new novel candidate awaiting triage."
+        },
+        {
+          "const": "high",
+          "description": "Targeted activity on a branded decoy; an exploit that reached code execution followed by manual activity; a previously unseen malware family; exploitation of a flaw for which we have exposed assets."
+        },
+        {
+          "const": "critical",
+          "description": "Any interaction with an internal decoy that is not a declared scanner; a honeytoken used on a production system; an attempted credential confirmed valid; a confirmed novel exploit; a containment breach."
+        }
+      ],
+      "type": "string"
+    },
+    "SmbDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.smb`.",
+      "properties": {
+        "client_guid": {
+          "description": "Client GUID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": {
+          "description": "Command (`NEGOTIATE`, `SESSION_SETUP`, `TREE_CONNECT`, `CREATE`, `READ`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dialect": {
+          "description": "Dialect selected.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dialects_offered": {
+          "description": "Dialects offered by the client, in order.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "file_action": {
+          "description": "File action: `open`, `read`, `write`, `delete`, `rename`, `list`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "native_lanman": {
+          "description": "SMB1 native LAN manager string.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "native_os": {
+          "description": "SMB1 native OS string.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Path inside the share.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pipe": {
+          "description": "Named pipe, for IPC$ traffic.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "share": {
+          "description": "Share (`\\\\host\\share` or share name).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signing_required": {
+          "description": "Whether the client required signing.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "NT status returned (`STATUS_SUCCESS`, `STATUS_ACCESS_DENIED`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SnmpDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.snmp` (the community string is a credential: see `rshoney.credential`).",
+      "properties": {
+        "engine_id": {
+          "description": "SNMPv3 engine identifier, hexadecimal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error_index": {
+          "description": "Error index returned.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "error_status": {
+          "description": "Error status returned.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_repetitions": {
+          "description": "GetBulk max-repetitions.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "non_repeaters": {
+          "description": "GetBulk non-repeaters.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "oids": {
+          "description": "Object identifiers in the variable bindings, in order.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "pdu": {
+          "description": "PDU type: `get`, `getnext`, `getbulk`, `set`, `trap`, `inform`, `report`…",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "Request identifier.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "security_level": {
+          "description": "SNMPv3 security level.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user": {
+          "description": "SNMPv3 user name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "`1`, `2c` or `3`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SourceClass": {
+      "description": "Class of the source behind a session (docs/06 §4.4).",
+      "oneOf": [
+        {
+          "const": "research_scanner",
+          "description": "Published ranges, identifying reverse DNS or user agent. Default: informational, collapsed."
+        },
+        {
+          "const": "own_tooling",
+          "description": "Declared source addresses of our own tooling. Default: tagged, suppressed."
+        },
+        {
+          "const": "commodity_bot",
+          "description": "High volume, one behaviour, many targets, known tool fingerprint. Default: low."
+        },
+        {
+          "const": "exploit_sprayer",
+          "description": "One exploit, many targets, automatic follow-up. Default: by exposure."
+        },
+        {
+          "const": "hands_on_operator",
+          "description": "Irregular timing, adaptation to responses, interactive commands. Default: high."
+        },
+        {
+          "const": "targeted",
+          "description": "Only touches branded decoys, uses organisation-specific names or credentials. Default: high or critical."
+        }
+      ],
+      "type": "string"
+    },
+    "SshAuth": {
+      "additionalProperties": true,
+      "description": "`rshoney.ssh.auth`.",
+      "properties": {
+        "attempt": {
+          "description": "Attempt number in the connection, from 1.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "method": {
+          "description": "Method: `none`, `password`, `publickey`, `keyboard-interactive`…",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "partial_success": {
+          "description": "Whether `partial success` was signalled.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "username": {
+          "description": "User name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SshChannel": {
+      "additionalProperties": true,
+      "description": "`rshoney.ssh.channel`.",
+      "properties": {
+        "channel_type": {
+          "description": "Channel type: `session`, `direct-tcpip`, `forwarded-tcpip`…",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env_name": {
+          "description": "Environment variable name from `env`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env_value": {
+          "description": "Environment variable value from `env`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Our channel number.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "request": {
+          "description": "Request type: `pty-req`, `shell`, `exec`, `subsystem`, `env`…",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subsystem": {
+          "description": "Subsystem name (`sftp`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_host": {
+          "description": "Forwarding target host (`direct-tcpip`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_port": {
+          "description": "Forwarding target port (`direct-tcpip`).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "term": {
+          "description": "Terminal type from `pty-req`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SshDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.ssh`.",
+      "properties": {
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SshAuth"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Authentication step (secrets go to `rshoney.credential`)."
+        },
+        "channel": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SshChannel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Channel open or request."
+        },
+        "client_version": {
+          "description": "Client identification string, as sent (without CR LF).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exec": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SshExec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`exec` request."
+        },
+        "hassh": {
+          "description": "HASSH of the client key-exchange proposal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hassh_server": {
+          "description": "HASSH of the server proposal we sent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hassh_string": {
+          "description": "HASSH pre-hash string.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kex": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SshKexInit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The client's key-exchange proposal."
+        },
+        "negotiated": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SshNegotiated"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Algorithms negotiated."
+        },
+        "server_version": {
+          "description": "Server identification string we sent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SshExec": {
+      "additionalProperties": true,
+      "description": "`rshoney.ssh.exec`.",
+      "properties": {
+        "command": {
+          "description": "Command sent in the `exec` request.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SshKexInit": {
+      "additionalProperties": true,
+      "description": "`rshoney.ssh.kex`: the client's `SSH_MSG_KEXINIT` name-lists, in order.",
+      "properties": {
+        "compression_client_to_server": {
+          "description": "Compression, client to server.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "compression_server_to_client": {
+          "description": "Compression, server to client.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "encryption_client_to_server": {
+          "description": "Ciphers, client to server.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "encryption_server_to_client": {
+          "description": "Ciphers, server to client.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "first_kex_follows": {
+          "description": "`first_kex_packet_follows`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "kex_algorithms": {
+          "description": "Key-exchange algorithms.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "mac_client_to_server": {
+          "description": "MACs, client to server.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "mac_server_to_client": {
+          "description": "MACs, server to client.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "raw": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObjectRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The raw message, in the object store."
+        },
+        "server_host_key_algorithms": {
+          "description": "Host-key algorithms.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SshNegotiated": {
+      "additionalProperties": true,
+      "description": "`rshoney.ssh.negotiated`.",
+      "properties": {
+        "cipher_client_to_server": {
+          "description": "Cipher, client to server.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cipher_server_to_client": {
+          "description": "Cipher, server to client.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host_key": {
+          "description": "Host-key algorithm.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kex": {
+          "description": "Key exchange.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mac_client_to_server": {
+          "description": "MAC, client to server.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mac_server_to_client": {
+          "description": "MAC, server to client.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SynIpDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.connection.client_syn.ip`: IP-level fields of a client SYN.",
+      "properties": {
+        "df": {
+          "description": "Don't-fragment bit.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "flow_label": {
+          "description": "IPv6 flow label (0 for IPv4).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "IP identification (0 for IPv6).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "options": {
+          "description": "IPv4 options or IPv6 extension headers, verbatim, lower-case hexadecimal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tos": {
+          "description": "TOS (IPv4) or traffic class (IPv6).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "total_length": {
+          "description": "Total length.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ttl": {
+          "description": "TTL (IPv4) or hop limit (IPv6).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "IP version (4 or 6).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SynTcpOption": {
+      "additionalProperties": true,
+      "description": "One TCP option of a client SYN, as found on the wire.",
+      "properties": {
+        "data": {
+          "description": "Option data, without the kind and length bytes.",
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "Option kind.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "len": {
+          "description": "Length byte as received (absent for EOL and NOP, which have none).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 date-time in UTC (`Z`), with 0, 3, 6 or 9 fractional digits.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "Tls": {
+      "additionalProperties": true,
+      "description": "ECS `tls`.",
+      "properties": {
+        "cipher": {
+          "description": "Negotiated cipher suite (IANA name).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsClient"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Client side."
+        },
+        "curve": {
+          "description": "Negotiated elliptic curve or group.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "established": {
+          "description": "Whether the handshake completed.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "next_protocol": {
+          "description": "Negotiated ALPN protocol.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resumed": {
+          "description": "Whether the session was resumed.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "server": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsServer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Server side."
+        },
+        "version": {
+          "description": "Numeric part of the version, for example `1.2`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version_protocol": {
+          "description": "Protocol family: `tls` or `ssl`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TlsClient": {
+      "additionalProperties": true,
+      "description": "ECS `tls.client`.",
+      "properties": {
+        "hash": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Hashes"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Hashes of the client certificate, if one was presented."
+        },
+        "ja3": {
+          "description": "JA3 hash of the client hello.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ja4": {
+          "description": "JA4 fingerprint of the client hello.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "server_name": {
+          "description": "Server name indication.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "supported_ciphers": {
+          "description": "Cipher suites offered, in order.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TlsDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.tls`: handshake material ECS has no field for.",
+      "properties": {
+        "alert_sent": {
+          "description": "Alert we sent, if the handshake failed (`handshake_failure`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "certificate": {
+          "description": "Persona certificate served (certificate id in the persona).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_hello": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObjectRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The raw client hello, in the object store."
+        },
+        "ja3_string": {
+          "description": "JA3 pre-hash string.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ja4_r": {
+          "description": "JA4 raw (unhashed) form.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ja4s": {
+          "description": "JA4S fingerprint of the server hello we sent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "offered_alpn": {
+          "description": "ALPN values the client offered, in order.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "offered_groups": {
+          "description": "Groups the client offered, in order.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "offered_versions": {
+          "description": "Versions the client offered, in order.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TlsServer": {
+      "additionalProperties": true,
+      "description": "ECS `tls.server`.",
+      "properties": {
+        "hash": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Hashes"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Hashes of the certificate served."
+        },
+        "issuer": {
+          "description": "Certificate issuer.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ja3s": {
+          "description": "JA3S hash of the server hello.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "not_after": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Certificate validity end."
+        },
+        "not_before": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Certificate validity start."
+        },
+        "subject": {
+          "description": "Certificate subject.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TransactionBlock": {
+      "additionalProperties": true,
+      "description": "`rshoney.transaction`.",
+      "properties": {
+        "id": {
+          "description": "Transaction identifier (`txn_…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sequence": {
+          "description": "Position of the transaction in its session, from 0.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TunnelAction": {
+      "description": "What happened on a sensor tunnel or a decoy address (dataset `rshoney.tunnel`).",
+      "oneOf": [
+        {
+          "const": "sensor_authorised",
+          "description": "A sensor key was authorised on the hub."
+        },
+        {
+          "const": "sensor_refused",
+          "description": "A sensor could not be authorised (bad key, revoked key, too many sensors)."
+        },
+        {
+          "const": "sensor_up",
+          "description": "A sensor completed a handshake."
+        },
+        {
+          "const": "sensor_down",
+          "description": "A sensor sent nothing within the hub's liveness timeout."
+        },
+        {
+          "const": "sensor_roamed",
+          "description": "A sensor's outer address changed."
+        },
+        {
+          "const": "sensor_revoked",
+          "description": "A sensor was cut (removed or retired in the desired state, or its key changed)."
+        },
+        {
+          "const": "heartbeat",
+          "description": "A sensor's heartbeat."
+        },
+        {
+          "const": "address_conflict",
+          "description": "Two sensors claim one decoy address."
+        },
+        {
+          "const": "address_not_owned",
+          "description": "A sensor delivered packets for an address it does not carry."
+        },
+        {
+          "const": "host_started",
+          "description": "A decoy address's network stack started."
+        },
+        {
+          "const": "host_stopped",
+          "description": "A decoy address's network stack stopped."
+        },
+        {
+          "const": "hub_restarted",
+          "description": "The tunnel hub was restarted in place (its sensor set rebuilt); every sensor has to handshake again. `reason` says why."
+        }
+      ],
+      "type": "string"
+    },
+    "TunnelDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.tunnel`: a sensor tunnel or decoy address event. The sensor's identifier is in\n`rshoney.sensor.id`; the decoy address concerned, if any, in `address`.",
+      "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TunnelAction"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What happened."
+        },
+        "address": {
+          "description": "The decoy address concerned.",
+          "format": "ip",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "addresses": {
+          "description": "Number of decoy addresses the sensor carries.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "endpoint": {
+          "description": "The sensor's outer address, `ip:port`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "farm_node": {
+          "description": "Farm node that observed the event.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "heartbeat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SensorHeartbeat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Heartbeat content (`heartbeat`)."
+        },
+        "origin": {
+          "description": "Where the sensor's authorisation came from: `desired_state` or `config`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "persona": {
+          "description": "Network-stack persona of a started decoy address.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "previous_endpoint": {
+          "description": "The sensor's previous outer address, `ip:port` (`sensor_roamed`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Why (refusal, revocation or stop reason).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sensors": {
+          "description": "Sensors claiming the address (`address_conflict`).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "tcp_ports": {
+          "description": "Open TCP ports of a started decoy address.",
+          "items": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "udp_ports": {
+          "description": "Open UDP ports of a started decoy address.",
+          "items": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TwinDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.twin`: twin lifecycle.",
+      "properties": {
+        "dressed": {
+          "description": "True for a dressed twin.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "duration_ms": {
+          "description": "Time spent in the previous state, milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Twin instance identifier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "image": {
+          "description": "Image reference.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pool": {
+          "description": "Pool name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Why the state changed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TwinState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "New state."
+        }
+      },
+      "type": "object"
+    },
+    "TwinState": {
+      "description": "Twin instance state.",
+      "oneOf": [
+        {
+          "const": "requested",
+          "description": "A session qualified and asked for a twin."
+        },
+        {
+          "const": "assigned",
+          "description": "A warm VM was assigned."
+        },
+        {
+          "const": "attached",
+          "description": "The session is attached and relayed."
+        },
+        {
+          "const": "detached",
+          "description": "The session detached."
+        },
+        {
+          "const": "reverted",
+          "description": "The VM was reverted to its snapshot."
+        },
+        {
+          "const": "destroyed",
+          "description": "The VM was destroyed."
+        },
+        {
+          "const": "unavailable",
+          "description": "The request could not be served."
+        },
+        {
+          "const": "failed",
+          "description": "The VM failed."
+        },
+        {
+          "const": "frozen",
+          "description": "The pool was frozen (containment)."
+        }
+      ],
+      "type": "string"
+    },
+    "Url": {
+      "additionalProperties": true,
+      "description": "ECS `url`.",
+      "properties": {
+        "domain": {
+          "description": "Host part.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "extension": {
+          "description": "File extension of the path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fragment": {
+          "description": "Fragment, without `#`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "full": {
+          "description": "Reconstructed absolute URL.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "original": {
+          "description": "The URL as sent (request target).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "port": {
+          "description": "Port.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "query": {
+          "description": "Query string, without `?`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scheme": {
+          "description": "Scheme, without `://`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "User": {
+      "additionalProperties": true,
+      "description": "ECS `user`.",
+      "properties": {
+        "domain": {
+          "description": "Domain, realm or database.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "email": {
+          "description": "E-mail address.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "full_name": {
+          "description": "Full name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Identifier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "User name as presented.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "UserAgent": {
+      "additionalProperties": true,
+      "description": "ECS `user_agent`.",
+      "properties": {
+        "name": {
+          "description": "Parsed name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "original": {
+          "description": "The header value as sent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "Parsed version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$id": "urn:rshoney:schema:event:v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": true,
+  "description": "One RSHoney event (docs/06 §2): an Elastic Common Schema document with an `rshoney` namespace for what ECS has no field for. `event.dataset` names the payload; unknown keys are allowed at every level and must be preserved.",
+  "properties": {
+    "@timestamp": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "When the activity happened."
+    },
+    "destination": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Endpoint"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The decoy side (or the target, for outbound attempts)."
+    },
+    "dns": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Dns"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "DNS."
+    },
+    "email": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Email"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "E-mail."
+    },
+    "event": {
+      "$ref": "#/$defs/EventMeta",
+      "description": "Event metadata, including the dataset."
+    },
+    "file": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/File"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "File."
+    },
+    "http": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Http"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "HTTP."
+    },
+    "network": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Network"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Network."
+    },
+    "process": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Process"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Process (commands)."
+    },
+    "related": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Related"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Values to pivot on."
+    },
+    "rshoney": {
+      "$ref": "#/$defs/Rshoney",
+      "description": "RSHoney namespace."
+    },
+    "rule": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Rule"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Rule (alerts)."
+    },
+    "source": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Endpoint"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The attacker side (or the twin, for outbound attempts)."
+    },
+    "tls": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Tls"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "TLS."
+    },
+    "url": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Url"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "URL."
+    },
+    "user": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/User"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "User."
+    },
+    "user_agent": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UserAgent"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "User agent."
+    }
+  },
+  "required": [
+    "@timestamp",
+    "event",
+    "rshoney"
+  ],
+  "title": "RSHoney event",
+  "type": "object"
+}

@@ -1,0 +1,79 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative persona for tests only: a modern, OpenSSH-like server shape with an invented
+# product name. Lists are chosen to exercise the engine, not to imitate any real build.
+name: illustrative-modern
+identification:
+  version: "SSH-2.0-ExampleSSH_9.0 Illustrative-1"
+  timing: immediately
+  kexinit_timing: after_client_identification
+kexinit:
+  kex_algorithms:
+    - mlkem768x25519-sha256
+    - curve25519-sha256
+    - curve25519-sha256@libssh.org
+    - ecdh-sha2-nistp256
+    - ecdh-sha2-nistp384
+    - ecdh-sha2-nistp521
+    - diffie-hellman-group-exchange-sha256
+    - diffie-hellman-group16-sha512
+    - diffie-hellman-group18-sha512
+    - diffie-hellman-group14-sha256
+    - ext-info-s
+    - kex-strict-s-v00@openssh.com
+  server_host_key_algorithms: [rsa-sha2-512, rsa-sha2-256, ecdsa-sha2-nistp256, ssh-ed25519]
+  encryption_client_to_server: &enc
+    - chacha20-poly1305@openssh.com
+    - aes128-ctr
+    - aes192-ctr
+    - aes256-ctr
+    - aes128-gcm@openssh.com
+    - aes256-gcm@openssh.com
+  encryption_server_to_client: *enc
+  mac_client_to_server: &mac
+    - hmac-sha2-256-etm@openssh.com
+    - hmac-sha2-512-etm@openssh.com
+    - hmac-sha1-etm@openssh.com
+    - hmac-sha2-256
+    - hmac-sha2-512
+    - hmac-sha1
+  mac_server_to_client: *mac
+  compression_client_to_server: [none, zlib@openssh.com]
+  compression_server_to_client: [none, zlib@openssh.com]
+ext_info:
+  after_first_newkeys:
+    - name: server-sig-algs
+      value: "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256"
+    - name: publickey-hostbound@openssh.com
+      value: "0"
+gex:
+  groups:
+    - generator: 2
+      prime_hex: "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF"
+    - generator: 2
+      prime_hex: "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AAAC42DAD33170D04507A33A85521ABDF1CBA64ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6BF12FFA06D98A0864D87602733EC86A64521F2B18177B200CBBE117577A615D6C770988C0BAD946E208E24FA074E5AB3143DB5BFCE0FD108E4B82D120A92108011A723C12A787E6D788719A10BDBA5B2699C327186AF4E23C1A946834B6150BDA2583E9CA2AD44CE8DBBBC2DB04DE8EF92E8EFC141FBECAA6287C59474E6BC05D99B2964FA090C3A2233BA186515BE7ED1F612970CEE2D7AFB81BDD762170481CD0069127D5B05AA993B4EA988D8FDDC186FFB7DC90A6C08F4DF435C934063199FFFFFFFFFFFFFFFF"
+auth:
+  methods: [publickey, password, keyboard-interactive]
+  max_attempts: 6
+  failure_delay: { min_ms: 0, max_ms: 0 }
+  on_max_attempts:
+    send_failure_first: false
+    reaction:
+      action: disconnect
+      code: 2
+      description: "Too many authentication failures (illustrative)"
+  keyboard_interactive:
+    prompts:
+      - text: "Password: "
+        echo: false
+connection:
+  session:
+    env_accept: ["LANG", "LC_*"]
+violations:
+  unknown_message: { action: unimplemented }
+  mac_error:
+    action: disconnect
+    code: 2
+    description: "Corrupted MAC on input (illustrative)"
+  bad_identification:
+    action: line
+    text: "Invalid SSH identification string (illustrative)"

@@ -1,0 +1,11 @@
+# {{ ansible_managed }} (role twin_host)
+# Read by /usr/local/sbin/rsh-twin-egress-selftest.
+timeout {{ twin_host_selftest_timeout }}
+status {{ twin_host_status_file }}
+allow_listener rsh-fakenet
+{% for n in twin_host_networks %}
+network {{ n.name }} {{ n.subnet }} {{ n.gateway }}
+{% endfor %}
+{% for t in twin_host_selftest_targets %}
+target {{ t.address }} {{ t.port }}
+{% endfor %}

@@ -1,0 +1,55 @@
+# UNVERIFIED — not captured from a reference system
+# Illustrative directory for tests: invented accounts of an invented realm under a reserved
+# example domain. Passwords below are test bait, not secrets of any system.
+realm: CORP.EXAMPLE.ORG
+principals:
+  - { name: [krbtgt, CORP.EXAMPLE.ORG], name_type: 2, kind: ticket_granting, state: active, preauth_required: true, etypes: [18, 17, 23], kvno: 2 }
+  # Honey account: its planted password authenticates; every use is a honeytoken trip.
+  - name: [backup.operator]
+    name_type: 1
+    kind: user
+    state: active
+    preauth_required: true
+    etypes: [18, 17, 23]
+    kvno: 3
+    bait: { role: honey_account, honeytoken_id: ht-krb-honey-01, password: "Illustrative-Honey-Pw1!" }
+  # AS-REP roasting bait: no pre-authentication required.
+  - name: [legacy.scanner]
+    name_type: 1
+    kind: user
+    state: active
+    preauth_required: false
+    etypes: [23, 18, 17]
+    kvno: 1
+    bait: { role: roastable, honeytoken_id: ht-krb-asrep-01, password: "Illustrative-Roast-Pw2" }
+  # Kerberoasting bait.
+  - name: [svc_sql]
+    name_type: 1
+    kind: service
+    state: active
+    preauth_required: true
+    spns: ["MSSQLSvc/db01.corp.example.org:1433", "MSSQLSvc/db01.corp.example.org"]
+    etypes: [23, 18, 17]
+    kvno: 5
+    bait: { role: roastable, honeytoken_id: ht-krb-spn-01, password: "Illustrative-Kerberoast-Pw3" }
+  # Honey account whose password comes from the auth policy.
+  - name: [helpdesk.temp]
+    name_type: 1
+    kind: user
+    state: active
+    preauth_required: true
+    salt: "CORP.EXAMPLE.ORGhelpdesk.temp"
+    etypes: [18, 17]
+    iterations: 4096
+    kvno: 1
+    bait: { role: honey_account, honeytoken_id: ht-krb-policy-01, password_from_auth_policy: true }
+  # Ordinary names without key material.
+  - { name: [j.smith], name_type: 1, kind: user, state: active, preauth_required: true, etypes: [18, 17, 23], kvno: 2 }
+  - { name: [nopreauth.nokey], name_type: 1, kind: user, state: active, preauth_required: false, etypes: [18, 17], kvno: 1 }
+  - { name: [old.admin], name_type: 1, kind: user, state: disabled, preauth_required: true, etypes: [18, 17, 23], kvno: 7 }
+  - { name: [temp.contractor], name_type: 1, kind: user, state: locked, preauth_required: true, etypes: [18, 17, 23], kvno: 1 }
+  - { name: [intern.2019], name_type: 1, kind: user, state: expired, preauth_required: true, etypes: [18, 17, 23], kvno: 1 }
+  - { name: [pw.expired], name_type: 1, kind: user, state: password_expired, preauth_required: true, etypes: [18, 17, 23], kvno: 1 }
+  - { name: [svc_web], name_type: 1, kind: service, state: active, preauth_required: true, spns: ["HTTP/intranet.corp.example.org"], etypes: [18, 17], kvno: 2 }
+  - { name: [svc_old], name_type: 1, kind: service, state: disabled, preauth_required: true, spns: ["HTTP/old.corp.example.org"], etypes: [18, 17], kvno: 2 }
+  - { name: ["DC01$"], name_type: 1, kind: machine, state: active, preauth_required: true, spns: ["host/dc01.corp.example.org", "ldap/dc01.corp.example.org"], etypes: [18, 17], kvno: 9 }

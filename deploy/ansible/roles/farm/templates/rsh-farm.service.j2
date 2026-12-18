@@ -1,0 +1,52 @@
+# {{ ansible_managed }} (role farm)
+[Unit]
+Description=RSHoney farm node (rsh-farm)
+After=network-online.target nftables.service systemd-networkd.service
+Wants=network-online.target
+ConditionPathExists={{ farm_config_dir }}/farm.yaml
+
+[Service]
+Type=simple
+User={{ farm_user }}
+Group={{ farm_user }}
+ExecStart=/usr/local/bin/rsh-farm --config {{ farm_config_dir }}/farm.yaml
+Restart=always
+RestartSec=2s
+Environment=RUST_LOG=info
+# Personas listen on well-known ports of decoy addresses: the one capability.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+SecureBits=noroot-locked
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths={{ farm_config_dir }}
+ReadWritePaths={{ farm_state_dir }} {{ farm_spool_dir }} {{ farm_recordings_dir }}
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+UMask=0027
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @reboot @swap @cpu-emulation @obsolete @raw-io
+MemoryMax={{ farm_memory_max }}
+TasksMax={{ farm_tasks_max }}
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

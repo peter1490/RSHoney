@@ -1,0 +1,14 @@
+# Deliberately bad: a twin reaches the internet directly instead of the fake internet.
+fixture: model
+schema: rsh-zone-model/1
+extends: ../../zones.yaml
+add_flows:
+  - id: bad-twin-https-out
+    from: z2_twin
+    to: internet
+    service: https
+    via: public
+    purpose: Deliberately forbidden flow (negative test).
+expect:
+  - "invariant farm-and-twins-no-internet: flow bad-twin-https-out"
+  - "invariant twins-reach-fakenet-only: flow bad-twin-https-out"

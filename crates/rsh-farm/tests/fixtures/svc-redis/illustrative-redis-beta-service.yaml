@@ -1,0 +1,10 @@
+# UNVERIFIED — not captured from a reference system
+# A second illustrative Redis service descriptor: the rsh-proto-redis test persona "beta" (no
+# password, RESP2 only, protected mode), no seed. Used to show that what the client sees
+# comes from the descriptor.
+persona: illustrative-beta
+keyspace:
+  max_actors: 8
+  max_keys: 16
+  max_bytes: 4096
+  max_saved_bytes: 65536

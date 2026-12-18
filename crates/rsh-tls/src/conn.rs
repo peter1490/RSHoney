@@ -1,0 +1,512 @@
+//! Handshake-time connection driver: bounded record reading, handshake reassembly, flight
+//! packing as the persona dictates, and execution of reactions.
+
+use std::time::Duration;
+
+use rsh_base::Env;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
+
+use crate::codes::{AlertDescription, content, level};
+use crate::error::TlsErrorKind;
+use crate::hello::ClientHelloInfo;
+use crate::persona::{Reaction, RecordVersionRule, TlsPersona};
+use crate::record::{DirState, RecordError};
+
+/// `now + ms`, saturating far in the future instead of overflowing.
+pub(crate) fn deadline_after(ms: u64) -> Instant {
+    let now = Instant::now();
+    now.checked_add(Duration::from_millis(ms.min(30 * 86_400_000)))
+        .unwrap_or(now)
+}
+
+/// An internal failure: what happened and how the persona wants us to react.
+#[derive(Debug)]
+pub(crate) struct Fail {
+    pub kind: TlsErrorKind,
+    /// `None`: no reaction (the peer is gone or already alerted us).
+    pub reaction: Option<Reaction>,
+}
+
+impl Fail {
+    pub(crate) fn react(kind: TlsErrorKind, reaction: &Reaction) -> Self {
+        Self {
+            kind,
+            reaction: Some(reaction.clone()),
+        }
+    }
+
+    pub(crate) fn silent(kind: TlsErrorKind) -> Self {
+        Self {
+            kind,
+            reaction: None,
+        }
+    }
+
+    pub(crate) fn internal(message: impl Into<String>, persona: &TlsPersona) -> Self {
+        Self::react(
+            TlsErrorKind::Internal {
+                message: message.into(),
+            },
+            &persona.reactions.unimplemented,
+        )
+    }
+}
+
+/// A message read during the handshake.
+#[derive(Debug)]
+pub(crate) enum Msg {
+    /// A complete handshake message, header included.
+    Handshake { typ: u8, raw: Vec<u8> },
+    /// A `ChangeCipherSpec` record.
+    Ccs,
+}
+
+/// One received record after unprotection.
+struct Rec {
+    ctype: u8,
+    data: Vec<u8>,
+}
+
+pub(crate) struct Conn<'a, S> {
+    pub io: S,
+    pub persona: &'a TlsPersona,
+    pub env: &'a dyn Env,
+    deadline: Instant,
+    /// Bytes read from the socket and not yet consumed.
+    pub rbuf: Vec<u8>,
+    /// Bounded copy of every byte the client sent.
+    pub captured: Vec<u8>,
+    pub read: DirState,
+    pub write: DirState,
+    /// Negotiated version once known.
+    pub version: Option<u16>,
+    /// Version of the client's first record header.
+    pub client_record_version: Option<u16>,
+    /// Plaintext handshake bytes awaiting reassembly.
+    pub hs_buf: Vec<u8>,
+    /// Handshake transcript (messages with headers).
+    pub transcript: Vec<u8>,
+    records_read: u32,
+    empty_records: u32,
+    warnings: u32,
+    /// Remaining budget of undecryptable records to skip (rejected TLS 1.3 early data).
+    pub early_data_budget: u32,
+    pending_hs: Vec<Vec<u8>>,
+    out: Vec<Vec<u8>>,
+    /// The first flight is still being written (persona record-version rule applies).
+    pub first_flight: bool,
+    pub alert_sent: Option<(u8, AlertDescription)>,
+    pub client_hello: Option<Box<ClientHelloInfo>>,
+    pub client_hello_raw: Option<Vec<u8>>,
+    eof: bool,
+}
+
+impl<'a, S: rsh_base::Io> Conn<'a, S> {
+    pub(crate) fn new(io: S, persona: &'a TlsPersona, env: &'a dyn Env) -> Self {
+        Self {
+            io,
+            persona,
+            env,
+            deadline: deadline_after(persona.limits.handshake_timeout_ms),
+            rbuf: Vec::new(),
+            captured: Vec::new(),
+            read: DirState::default(),
+            write: DirState::default(),
+            version: None,
+            client_record_version: None,
+            hs_buf: Vec::new(),
+            transcript: Vec::new(),
+            records_read: 0,
+            empty_records: 0,
+            warnings: 0,
+            early_data_budget: 0,
+            pending_hs: Vec::new(),
+            out: Vec::new(),
+            first_flight: true,
+            alert_sent: None,
+            client_hello: None,
+            client_hello_raw: None,
+            eof: false,
+        }
+    }
+
+    fn reactions(&self) -> &'a crate::persona::Reactions {
+        &self.persona.reactions
+    }
+
+    fn bad_record(&self, reason: &str) -> Fail {
+        Fail::react(
+            TlsErrorKind::BadRecord {
+                reason: reason.to_owned(),
+            },
+            &self.reactions().bad_record,
+        )
+    }
+
+    fn record_overflow(&self, reason: &str) -> Fail {
+        Fail::react(
+            TlsErrorKind::BadRecord {
+                reason: reason.to_owned(),
+            },
+            &self.reactions().record_overflow,
+        )
+    }
+
+    /// Reads more bytes from the socket into `rbuf`. Returns false on EOF.
+    async fn fill(&mut self) -> Result<bool, Fail> {
+        if self.eof {
+            return Ok(false);
+        }
+        let mut tmp = [0u8; 8192];
+        let n = match tokio::time::timeout_at(self.deadline, self.io.read(&mut tmp)).await {
+            Err(_) => {
+                return Err(Fail::react(
+                    TlsErrorKind::Timeout,
+                    &self.reactions().timeout,
+                ));
+            }
+            Ok(Err(e)) => {
+                return Err(Fail::silent(TlsErrorKind::Io {
+                    message: e.to_string(),
+                }));
+            }
+            Ok(Ok(n)) => n,
+        };
+        if n == 0 {
+            self.eof = true;
+            return Ok(false);
+        }
+        let got = tmp.get(..n).unwrap_or(&[]);
+        self.rbuf.extend_from_slice(got);
+        let cap = usize::try_from(self.persona.limits.max_captured_bytes).unwrap_or(usize::MAX);
+        let room = cap.saturating_sub(self.captured.len());
+        self.captured
+            .extend_from_slice(got.get(..room.min(got.len())).unwrap_or(&[]));
+        Ok(true)
+    }
+
+    /// Ensures at least `n` buffered bytes. EOF before that is `PeerClosed`.
+    pub(crate) async fn need(&mut self, n: usize) -> Result<(), Fail> {
+        while self.rbuf.len() < n {
+            if !self.fill().await? {
+                return Err(Fail::silent(TlsErrorKind::PeerClosed));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads and unprotects one record.
+    async fn read_record(&mut self) -> Result<Rec, Fail> {
+        loop {
+            self.need(5).await?;
+            let hdr: [u8; 5] = match self.rbuf.get(..5).and_then(|h| h.try_into().ok()) {
+                Some(h) => h,
+                None => return Err(self.bad_record("short header")),
+            };
+            let [ctype, vmaj, vmin, l0, l1] = hdr;
+            let version = u16::from_be_bytes([vmaj, vmin]);
+            let len = usize::from(u16::from_be_bytes([l0, l1]));
+            if !(content::CHANGE_CIPHER_SPEC..=content::HEARTBEAT).contains(&ctype) || vmaj != 3 {
+                return Err(self.bad_record("invalid record header"));
+            }
+            if len > usize::from(self.persona.limits.max_record_len) {
+                return Err(self.record_overflow("record too long"));
+            }
+            self.records_read = self.records_read.saturating_add(1);
+            if self.records_read > self.persona.limits.max_handshake_records {
+                return Err(self.bad_record("too many handshake records"));
+            }
+            let total = len.saturating_add(5);
+            self.need(total).await?;
+            let body: Vec<u8> = self.rbuf.get(5..total).unwrap_or(&[]).to_vec();
+            self.rbuf.drain(..total.min(self.rbuf.len()));
+            if self.client_record_version.is_none() {
+                self.client_record_version = Some(version);
+            }
+            // TLS 1.3 allows an unprotected ChangeCipherSpec at any point of the handshake.
+            let unprotected_ccs = ctype == content::CHANGE_CIPHER_SPEC && self.read.is_tls13();
+            let (inner, data) = if unprotected_ccs {
+                (ctype, body)
+            } else {
+                match self.read.open_record(ctype, version, &body) {
+                    Ok(v) => v,
+                    Err(RecordError::BadMac) if self.early_data_budget > 0 => {
+                        let cost = u32::try_from(body.len()).unwrap_or(u32::MAX);
+                        self.early_data_budget = self.early_data_budget.saturating_sub(cost);
+                        // Skipped rejected 0-RTT data; it does not consume a sequence number.
+                        continue;
+                    }
+                    Err(RecordError::BadMac) => {
+                        return Err(Fail::react(
+                            TlsErrorKind::BadRecordMac,
+                            &self.reactions().bad_record_mac,
+                        ));
+                    }
+                    Err(RecordError::Overflow) => {
+                        return Err(self.record_overflow("plaintext overflow"));
+                    }
+                    Err(RecordError::Decode) => {
+                        return Err(self.bad_record("undecodable protected record"));
+                    }
+                    Err(RecordError::Internal) => {
+                        return Err(Fail::internal("record state", self.persona));
+                    }
+                }
+            };
+            if data.is_empty() && inner != content::APPLICATION_DATA {
+                self.empty_records = self.empty_records.saturating_add(1);
+                if self.empty_records > self.persona.limits.max_empty_records {
+                    return Err(self.bad_record("too many empty records"));
+                }
+                continue;
+            }
+            self.empty_records = 0;
+            return Ok(Rec { ctype: inner, data });
+        }
+    }
+
+    /// Returns the next complete handshake message or a ChangeCipherSpec.
+    pub(crate) async fn next_message(&mut self) -> Result<Msg, Fail> {
+        let max = usize::try_from(self.persona.limits.max_handshake_message).unwrap_or(usize::MAX);
+        loop {
+            if self.hs_buf.len() >= 4 {
+                let typ = self.hs_buf.first().copied().unwrap_or(0);
+                let len = match self.hs_buf.get(1..4) {
+                    Some([a, b, c]) => {
+                        usize::try_from(u32::from_be_bytes([0, *a, *b, *c])).unwrap_or(usize::MAX)
+                    }
+                    _ => usize::MAX,
+                };
+                if len > max {
+                    return Err(self.bad_record("handshake message too long"));
+                }
+                let total = len.saturating_add(4);
+                if self.hs_buf.len() >= total {
+                    let raw: Vec<u8> = self.hs_buf.drain(..total).collect();
+                    return Ok(Msg::Handshake { typ, raw });
+                }
+            }
+            let rec = self.read_record().await?;
+            match rec.ctype {
+                content::HANDSHAKE => {
+                    if self.hs_buf.len().saturating_add(rec.data.len()) > max.saturating_add(4) {
+                        return Err(self.bad_record("handshake message too long"));
+                    }
+                    self.hs_buf.extend_from_slice(&rec.data);
+                }
+                content::CHANGE_CIPHER_SPEC => {
+                    if !self.hs_buf.is_empty() || rec.data != [1] {
+                        return Err(self.unexpected(rec.ctype, None));
+                    }
+                    return Ok(Msg::Ccs);
+                }
+                content::ALERT => self.on_alert(&rec.data)?,
+                content::HEARTBEAT => {
+                    // Never answered during the handshake.
+                    self.warnings = self.warnings.saturating_add(1);
+                    if self.warnings > self.persona.limits.max_warning_alerts {
+                        return Err(self.bad_record("too many heartbeat records"));
+                    }
+                }
+                other => return Err(self.unexpected(other, None)),
+            }
+        }
+    }
+
+    fn on_alert(&mut self, data: &[u8]) -> Result<(), Fail> {
+        let (lvl, desc) = match data {
+            [l, d] => (*l, *d),
+            _ => return Err(self.bad_record("malformed alert")),
+        };
+        let tls13 = self.version == Some(0x0304);
+        if lvl == level::WARNING && desc != 0 && !tls13 {
+            self.warnings = self.warnings.saturating_add(1);
+            if self.warnings > self.persona.limits.max_warning_alerts {
+                return Err(self.bad_record("too many warning alerts"));
+            }
+            return Ok(());
+        }
+        Err(Fail::silent(TlsErrorKind::PeerAlert {
+            level: lvl,
+            description: AlertDescription(desc),
+        }))
+    }
+
+    pub(crate) fn unexpected(&self, content_type: u8, handshake_type: Option<u8>) -> Fail {
+        Fail::react(
+            TlsErrorKind::UnexpectedMessage {
+                content_type,
+                handshake_type,
+            },
+            &self.reactions().unexpected_message,
+        )
+    }
+
+    /// Record-header version for the next outgoing record.
+    fn out_version(&self) -> u16 {
+        let negotiated = self.version.map(|v| if v >= 0x0304 { 0x0303 } else { v });
+        let client = self.client_record_version.unwrap_or(0x0301);
+        if self.write.is_protected() {
+            return negotiated.unwrap_or(client);
+        }
+        if !self.first_flight {
+            return negotiated.unwrap_or(client);
+        }
+        match self.persona.records.initial_record_version {
+            RecordVersionRule::Negotiated => negotiated.unwrap_or(client),
+            RecordVersionRule::ClientRecord => client,
+            RecordVersionRule::Fixed(v) => v.0,
+        }
+    }
+
+    /// Queues a server handshake message and appends it to the transcript.
+    pub(crate) fn queue_handshake(&mut self, msg: Vec<u8>) {
+        self.transcript.extend_from_slice(&msg);
+        self.pending_hs.push(msg);
+    }
+
+    fn seal(&mut self, ctype: u8, data: &[u8]) -> Result<Vec<u8>, Fail> {
+        let version = self.out_version();
+        let env = self.env;
+        let mut rng = |b: &mut [u8]| env.fill_random(b);
+        self.write
+            .seal_record(ctype, version, data, &mut rng)
+            .map_err(|_| Fail::internal("record sealing", self.persona))
+    }
+
+    /// Turns queued handshake messages into records under the current write state.
+    pub(crate) fn pack_pending(&mut self) -> Result<(), Fail> {
+        if self.pending_hs.is_empty() {
+            return Ok(());
+        }
+        let frag = usize::from(self.persona.records.handshake_fragment).max(1);
+        let msgs = std::mem::take(&mut self.pending_hs);
+        let groups: Vec<Vec<u8>> = if self.persona.records.coalesce_handshake {
+            vec![msgs.concat()]
+        } else {
+            msgs
+        };
+        for g in groups {
+            for chunk in g.chunks(frag) {
+                let rec = self.seal(content::HANDSHAKE, chunk)?;
+                self.out.push(rec);
+            }
+        }
+        Ok(())
+    }
+
+    /// Queues a ChangeCipherSpec record.
+    pub(crate) fn queue_ccs(&mut self) -> Result<(), Fail> {
+        self.pack_pending()?;
+        let rec = self.seal(content::CHANGE_CIPHER_SPEC, &[1])?;
+        self.out.push(rec);
+        Ok(())
+    }
+
+    /// Queues a warning alert (a reaction that lets the handshake continue).
+    pub(crate) fn queue_warning_alert(&mut self, description: u8) -> Result<(), Fail> {
+        self.pack_pending()?;
+        let rec = self.seal(content::ALERT, &[level::WARNING, description])?;
+        self.out.push(rec);
+        self.alert_sent = Some((level::WARNING, AlertDescription(description)));
+        Ok(())
+    }
+
+    /// Switches the write protection (pending messages are packed with the old one first).
+    pub(crate) fn set_write(&mut self, state: DirState) -> Result<(), Fail> {
+        self.pack_pending()?;
+        self.write = state;
+        Ok(())
+    }
+
+    /// Sends everything queued.
+    pub(crate) async fn flush(&mut self) -> Result<(), Fail> {
+        self.pack_pending()?;
+        let records = std::mem::take(&mut self.out);
+        let io_err = |e: std::io::Error| {
+            Fail::silent(TlsErrorKind::Io {
+                message: e.to_string(),
+            })
+        };
+        if self.persona.records.single_write_flight {
+            let all = records.concat();
+            if !all.is_empty() {
+                self.timed_write(&all).await.map_err(io_err)?;
+            }
+        } else {
+            for r in records {
+                self.timed_write(&r).await.map_err(io_err)?;
+            }
+        }
+        self.first_flight = false;
+        Ok(())
+    }
+
+    async fn timed_write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        let fut = async {
+            self.io.write_all(data).await?;
+            self.io.flush().await
+        };
+        match tokio::time::timeout_at(self.deadline, fut).await {
+            Ok(r) => r,
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "write timed out",
+            )),
+        }
+    }
+
+    /// Executes a reaction on failure. Never fails; transport errors end it early.
+    pub(crate) async fn react(&mut self, reaction: &Reaction) {
+        let max_hang = self.persona.limits.max_hang_ms;
+        match reaction {
+            Reaction::Alert {
+                level: lvl,
+                description,
+                linger_ms,
+            } => {
+                self.pending_hs.clear();
+                self.out.clear();
+                if let Ok(rec) = self.seal(content::ALERT, &[*lvl, description.0]) {
+                    let fut = async {
+                        let _ = self.io.write_all(&rec).await;
+                        let _ = self.io.flush().await;
+                    };
+                    let _ = tokio::time::timeout(Duration::from_secs(5), fut).await;
+                    self.alert_sent = Some((*lvl, *description));
+                }
+                self.drain_for((*linger_ms).min(max_hang)).await;
+            }
+            Reaction::Hang { max_ms } => self.drain_for((*max_ms).min(max_hang)).await,
+            Reaction::Close | Reaction::Continue => {}
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.io.shutdown()).await;
+    }
+
+    /// Reads and discards input until EOF or `ms` elapse.
+    async fn drain_for(&mut self, ms: u64) {
+        if ms == 0 || self.eof {
+            return;
+        }
+        let until = deadline_after(ms);
+        let mut tmp = [0u8; 4096];
+        loop {
+            match tokio::time::timeout_at(until, self.io.read(&mut tmp)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    let cap = usize::try_from(self.persona.limits.max_captured_bytes)
+                        .unwrap_or(usize::MAX);
+                    let room = cap.saturating_sub(self.captured.len());
+                    let got = tmp.get(..n.min(room)).unwrap_or(&[]);
+                    self.captured.extend_from_slice(got);
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// Hash of the transcript so far.
+    pub(crate) fn transcript_hash(&self, alg: crate::crypto::HashAlg) -> Vec<u8> {
+        alg.hash(&self.transcript)
+    }
+}

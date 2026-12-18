@@ -1,13 +1,56 @@
 [package]
 name = "rsh-cli"
-description = "RSHoney: rsh-cli"
+description = "RSHoney: `rsh`, the command line of the platform (a client of the REST API)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[[bin]]
+name = "rsh"
+path = "src/main.rs"
+test = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
 
 [dependencies]
+base64 = { workspace = true }
+clap = { workspace = true }
+hex = { workspace = true }
+regex = { workspace = true }
+# HTTPS only through rustls with the ring provider (no OpenSSL, no aws-lc), as rsh-api does.
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_yaml_ng = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+# Crate-specific dependencies (pure Rust or ring, permissive licences).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-platform-verifier = "0.7.1"
+url = "2.5"
+zeroize = "1.9"
+
+[target.'cfg(unix)'.dependencies]
+# Effective user id (owner check on secret files) without unsafe code.
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

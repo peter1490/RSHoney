@@ -1,0 +1,177 @@
+# UNVERIFIED — not captured from a reference system
+# Invented persona exercising every switch with RFC-like choices. Facts, identifiers and
+# behaviour choices are illustrative only; enterprise 32473 is the documentation number
+# reserved by RFC 5612.
+name: illustrative-edge-router
+facts:
+  sysName: edge-gw-01
+  domain: corp.example
+  location: "Example DC, row 4"
+  contact: noc@corp.example
+  serial: EXA-0000-TEST-0001
+  mgmt_ip: 192.0.2.10
+clocks:
+  system: { booted_at_unix: 1766000000 }
+  agent: { booted_at_unix: 1766000030 }
+series:
+  if1_in_octets: { initial: 4294000000, clock: null, rate_per_sec: 125000.0, jitter: 0.2 }
+  if1_out_octets: { initial: 18446744073709000000, clock: null, rate_per_sec: 250000.0, jitter: 0.2 }
+versions: { v1: true, v2c: true, v3: true, unsupported: silence }
+communities:
+  - community: public
+    access: read_only
+    read_view: all
+    write_view: null
+    versions: [v1, v2c]
+    sources: []
+  - community: private
+    access: read_write
+    read_view: all
+    write_view: system
+    versions: [v1, v2c]
+    sources: []
+  - community: mgmt-only
+    access: read_only
+    read_view: all
+    write_view: null
+    versions: [v2c]
+    sources: ["198.51.100.0/24"]
+policy_access: null
+unknown_community: silence
+views:
+  all:
+    families:
+      - { subtree: "1.3.6.1", mask: null, included: true }
+  system:
+    families:
+      - { subtree: "1.3.6.1.2.1.1", mask: null, included: true }
+  restricted:
+    families:
+      - { subtree: "1.3.6.1.2.1", mask: null, included: true }
+      - { subtree: "1.3.6.1.2.1.2", mask: null, included: false }
+encoding:
+  lengths:
+    message: minimal
+    pdu: minimal
+    varbind_list: minimal
+    varbind: minimal
+    field: minimal
+    v3_global_data: minimal
+    v3_security_parameters: minimal
+    v3_scoped_pdu: minimal
+  integers:
+    version: minimal
+    request_id: minimal
+    error_fields: minimal
+    v3_header: minimal
+    usm: minimal
+  values:
+    length: minimal
+    integer: minimal
+    unsigned: { leading_zero: true, min_octets: 0 }
+    oid: { empty: zero_length, single_arc: times40 }
+  echo: { request_id: reencode, names: reencode, values: reencode, msg_id: reencode }
+decoding:
+  non_minimal_length: accept
+  max_length_octets: 4
+  non_minimal_integer: accept
+  zero_length_integer: reject
+  integer_overflow: reject
+  negative_unsigned: reject
+  zero_length_oid: reject
+  non_minimal_subidentifier: reject
+  subidentifier_overflow: reject
+  null_with_content: accept
+  trailing_bytes: accept
+  inner_trailing_bytes: reject
+  max_oid_arcs: 128
+limits: { max_message_size: 1472, max_request_size: 4096, max_varbinds: 128 }
+errors:
+  too_big: { v1: echo, v2: empty }
+  v1_counter64: skip
+  malformed: silence
+  bulk_in_v1: silence
+  bulk:
+    max_repetitions_cap: 100
+    max_varbinds: 200
+    stop_when_all_end: true
+    truncate: varbind
+    negative: clamp
+  missing: { infer_from_instances: true }
+  zero_request_id: respond
+writes:
+  mode: overlay
+  writable: ["1.3.6.1.2.1.1.4", "1.3.6.1.2.1.1.5", "1.3.6.1.2.1.1.6"]
+  denied: { v1: 2, v2: 6 }
+  refused: { v1: 2, v2: 17 }
+  no_such: { v1: 2, v2: 11 }
+  wrong_type: { v1: 3, v2: 7 }
+  wrong_length: { v1: 3, v2: 8 }
+  overlay_full: { v1: 5, v2: 13 }
+timing:
+  response: { fixed: { us: 0 } }
+  per_varbind_us: 0
+  report: null
+  set: null
+notifications: { inform: silence }
+v3:
+  engine_id: { derived: { prefix_hex: "80007ed905", octets: 8, seed_fact: serial } }
+  engine_boots: 7
+  engine_time_clock: agent
+  max_message_size: 1472
+  time_window_secs: 150
+  auth_protocols: [hmac-md5, hmac-sha1, hmac-sha224, hmac-sha256, hmac-sha384, hmac-sha512]
+  priv_protocols: [des, aes128, aes192, aes256, aes192-reeder, aes256-reeder, triple-des]
+  users:
+    - name: monitor
+      auth: { protocol: hmac-sha1, key: { password: "monitor-pass-1" } }
+      privacy: { protocol: aes128, key: { password: "monitor-priv-1" } }
+      min_level: auth_priv
+      read_view: all
+      write_view: null
+    - name: legacy
+      auth: { protocol: hmac-md5, key: { password: "legacy-pass-1" } }
+      privacy: { protocol: des, key: { password: "legacy-priv-1" } }
+      min_level: auth_no_priv
+      read_view: all
+      write_view: null
+    - name: modern
+      auth: { protocol: hmac-sha256, key: { password: "modern-pass-1" } }
+      privacy: { protocol: aes256, key: { password: "modern-priv-1" } }
+      min_level: auth_priv
+      read_view: restricted
+      write_view: null
+    - name: noauth
+      auth: null
+      privacy: null
+      min_level: no_auth_no_priv
+      read_view: system
+      write_view: null
+  contexts: [""]
+  accept_empty_context_engine_id: false
+  reports:
+    unknown_engine_id: report
+    unknown_user: report
+    unsupported_level: report
+    wrong_digest: report
+    not_in_time_window: report
+    not_in_time_window_level: auth_no_priv
+    decryption_error: report
+    unknown_context: report
+    unknown_context_engine: report
+    request_id_when_unknown: zero
+  access_denied: { respond: { error_status: 16 } }
+stats_initial: { snmp_in_pkts: 1000, usm_stats_unknown_engine_ids: 12 }
+safety:
+  amplification: { max_factor: 3.0, allowance_bytes: 512, allow_exceed: false }
+  rate:
+    per_source: { burst: 200, per_sec: 100.0 }
+    global: { burst: 2000, per_sec: 1000.0 }
+    over_budget: silence
+  max_sources: 1024
+  source_idle_secs: 120
+  max_pending: 1024
+  overlay: { max_sources: 64, max_entries_per_source: 8, max_value_len: 255, ttl_secs: 600 }
+  max_walk_samples: 32
+  max_scan_per_request: 10000
+  max_event_oids: 16

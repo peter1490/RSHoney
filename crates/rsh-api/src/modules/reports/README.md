@@ -1,0 +1,63 @@
+# reports
+
+Reports (docs/05 §2.15): weekly SOC digest, monthly management report, vulnerability and actor
+reports, rendered as queued jobs; report schedules. Status: `complete`.
+
+## Operations
+
+| Operation | Route | Permission | Answer |
+|---|---|---|---|
+| `listReports` | `GET /api/v1/reports` | `read` | page of `ReportView` (report plus the renderer's job status) |
+| `createReport` | `POST /api/v1/reports` | `intel.write` | 202 `ReportView`: the report and its queued job |
+| `getReport` | `GET /api/v1/reports/{id}` | `read` | `ReportView`, ETag |
+| `listReportSchedules` | `GET /api/v1/report-schedules` | `read` | page of `ScheduleView`, by `next_run_at` |
+| `createReportSchedule` | `POST /api/v1/report-schedules` | `intel.write` | 201 `ScheduleView` with `next_run_at` |
+
+Validation: the period defaults to 7, 30 or 90 days before now by kind and spans at most 400
+days; `subject` is required for `vulnerability` (`[A-Za-z0-9._-]{1,64}`) and `actor` (`act_…`)
+reports and refused for the others; schedules need `weekday` for weekly and `day_of_month`
+(1–28) for monthly cadences, `hour_utc` 0–23, at most 50 recipients, principals only
+(`user:…`, `group:…`).
+
+**Operational security (docs/07 §5).** Unless `include_internals` is set by a caller holding
+`deception.manage`, the title and subject are scrubbed of decoy addresses, sensor identities and
+internal host names (`redactions` counts them) and the renderer receives the opsec snapshot to
+scrub everything it writes. The refusal is audited.
+
+## Content
+
+`content::gather` reads, when the report is requested: the overview's computation for the
+period against the one before (activity, alerts by severity, honeytoken trips, novelty,
+exposure call-outs, decoy health, fidelity), the clustering engine (actors first seen and
+campaigns started in the period, an actor's profile, techniques and infrastructure), the session
+store (an actor's sessions in the period), the exploit statistics and the exposure correlator
+(a vulnerability's volume, stages, variants, sources and matching assets, counted, never named),
+the trip store and the feeds (entries first seen in the period, live entries). A source that does
+not answer is named in `unavailable`; its sections say so. Tables hold at most 200 rows, cells
+300 characters. Decoy identities and the systems where tokens were seen appear only with
+`include_internals`.
+
+`render::render` passes every text through the opsec filter and lays it out: HTML (escaped, a
+`Content-Security-Policy` meta that loads and runs nothing), Markdown (every character that
+opens markup, links or autolinks escaped), JSON, or PDF (`pdf.rs`, `pdf-writer`: A4, standard
+Helvetica in WinAnsi, text and rules only, at most 500 pages).
+
+## Ports
+
+| Port | In-memory implementation | Should be implemented by |
+|---|---|---|
+| `Repository<Report>`, `Repository<ReportSchedule>` | `MemoryRepository` | the state store |
+| `render::ReportRenderer` (`enqueue` → job reference, `status`) | `MemoryReportRenderer`: renders at once (`default`) or on `run_pending` (`queued`), keeps the bytes in memory | `StoredReportRenderer` (the store backend): renders on a blocking task, writes the output to the captures bucket, served by `downloadObject` |
+| `sharing::opsec::OpsecInventory` | shared with the sharing module | the fleet state |
+
+## Assumptions
+
+- Sections of each kind follow docs/05 §2.15.
+- Schedules only compute `next_run_at` (UTC); delivery to recipients is not specified beyond
+  principals of the organisation.
+
+## Gaps
+
+- Nothing runs schedules yet (no scheduler port); no update or delete for reports or schedules.
+- The content is gathered in the request (bounded reads), not by a worker.
+- PDF text outside WinAnsi prints as `?` (no embedded font).

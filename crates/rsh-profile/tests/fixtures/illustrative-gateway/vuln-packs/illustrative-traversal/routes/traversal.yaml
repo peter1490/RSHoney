@@ -1,0 +1,58 @@
+# UNVERIFIED — not captured from a reference system
+routes:
+  # Detect: scanners read a harmless file to decide whether the target is vulnerable.
+  - id: traversal-detect
+    layer: framework
+    stage: detect
+    match:
+      parametric:
+        method: { equals: GET }
+        path: /api/download
+        query: { normalise: [percent_decode], regex: "^file=(\\.\\./)+etc/hostname$" }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Type, application/octet-stream]
+        - [Content-Length, "${body.length}"]
+      body:
+        text: "${hostname}\n"
+
+  # Trigger: the credential store leaks; seeded content with honeytokens.
+  - id: traversal-trigger
+    layer: framework
+    stage: trigger
+    handoff: true
+    match:
+      parametric:
+        method: { equals: GET }
+        path: /api/download
+        query: { normalise: [percent_decode], contains: data/config/users.db }
+    events: [{ flow: exploit, event: leak }]
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Type, application/octet-stream]
+        - [Content-Length, "${body.length}"]
+      body:
+        seeded: cred-store
+
+  # Outcome: the leaked service account is used to log in.
+  - id: traversal-outcome
+    layer: framework
+    stage: outcome
+    priority: 30
+    match: { exact: { method: POST, target: /api/login } }
+    when:
+      all:
+        - flow_state: { flow: exploit, in: [leaked] }
+        - field: { from: form, name: username, value: { equals: svc-backup } }
+    signature: sig.illustrative-traversal.login
+    events: [{ flow: login, event: success }]
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Set-Cookie, "SID=${session_id}; Path=/; Secure; HttpOnly"]
+        - [Content-Type, application/json]
+        - [Content-Length, "${body.length}"]
+      body:
+        text: '{"ok":true,"user":"svc-backup","role":"backup"}'

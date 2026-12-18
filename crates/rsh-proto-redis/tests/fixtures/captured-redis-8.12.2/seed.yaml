@@ -1,0 +1,12 @@
+# Keyspace of the lab reference `redis-8.12.2` (lab/refs/redis-8.12.2), read back with
+# GET, HGETALL, LRANGE and SMEMBERS in session S1 (see PROVENANCE.md).
+note: "Northwind Trading cache (fictional), captured from the redis-8.12.2 lab reference"
+databases:
+  - db: 0
+    keys:
+      - { key: "queue:invoices", list: ["INV-2026-0313", "INV-2026-0312"] }
+      - { key: "config:maintenance", string: "off" }
+      - { key: "session:3f9c2b1e7d4a", string: "uid=1004;role=sales;exp=1781395200" }
+      - { key: "feature:flags", set: ["new-checkout", "uk-next-day"] }
+      - { key: "user:1002", hash: [["name", "Maria Lopez"], ["email", "maria.lopez@northwind-trading.example"], ["dept", "sales"]] }
+      - { key: "user:1001", hash: [["name", "John Smith"], ["email", "john.smith@northwind-trading.example"], ["dept", "purchasing"]] }

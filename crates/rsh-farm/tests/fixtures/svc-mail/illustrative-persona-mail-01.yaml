@@ -1,0 +1,44 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative persona for the farm's mail service tests: a fictional mail host with two honey
+# mailbox accounts. The bundle binding the tests reuse belongs to the gateway profile, so only
+# the host identity, certificate and accounts matter here. Nothing here was observed.
+persona: mail-01
+host:
+  hostname: mail
+  fqdn: mail.example.test
+os:
+  family: linux
+  name: Illustrative Mail OS
+  version: "9.1"
+timezone: UTC
+install_date: 2025-09-14T09:00:00Z
+last_boot: 2026-03-01T06:30:00Z
+certificates:
+  - id: mail
+    template: illustrative-chain-rsa
+    subject_cn: localhost
+    subject_alt_names: [localhost, 127.0.0.1]
+    not_before: 2026-01-01T00:00:00Z
+    not_after: 2030-01-01T00:00:00Z
+accounts:
+  - username: alice
+    password: Spring2026!
+    role: user
+    honey: true
+    services: [smtp, imap, pop3]
+    email: alice@example.test
+  - username: bob
+    password: hunter2-bob
+    role: user
+    honey: true
+    services: [smtp, imap, pop3]
+    email: bob@example.test
+facts:
+  host:
+    name: mail
+    boot_time: "2026-03-01T06:30:00Z"
+  files:
+    index_mtime: 1767225600
+  product:
+    version_label: "9.1"
+    ssh_version: "9.1"

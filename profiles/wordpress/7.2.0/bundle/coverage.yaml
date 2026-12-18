@@ -1,0 +1,372 @@
+coverage:
+  connection_outcomes:
+    fin by server: 242
+  distinct_paths: 193
+  exact_share: 0.9230769230769231
+  families:
+  - compiled: 0
+    family: absolute-uri
+    probes: []
+  - compiled: 0
+    family: bad-framing
+    probes: []
+  - compiled: 0
+    family: duplicate-header
+    probes: []
+  - compiled: 0
+    family: invalid-method
+    probes: []
+  - compiled: 0
+    family: invalid-version
+    probes: []
+  - compiled: 0
+    family: missing-host
+    probes: []
+  - compiled: 0
+    family: oversized-header
+    probes: []
+  - compiled: 1
+    family: pipelining
+    probes:
+    - wordpress/http-keepalive-two
+  - compiled: 0
+    family: slow-or-partial
+    probes: []
+  - compiled: 0
+    family: unknown-header-family
+    probes: []
+  - compiled: 0
+    family: unknown-method-family
+    probes: []
+  - compiled: 1
+    family: unknown-path-family
+    probes:
+    - wordpress/category-rand
+    - wordpress/http-404
+    - wordpress/plugin-absent-all-in-one-wp-migration
+    - wordpress/plugin-absent-duplicator
+    - wordpress/plugin-absent-elementor
+    - wordpress/plugin-absent-jetpack
+    - wordpress/plugin-absent-litespeed-cache
+    - wordpress/plugin-absent-really-simple-ssl
+    - wordpress/plugin-absent-revslider
+    - wordpress/plugin-absent-updraftplus
+    - wordpress/plugin-absent-woocommerce
+    - wordpress/plugin-absent-wp-file-manager
+    - wordpress/plugin-absent-wp-super-cache
+    - wordpress/plugin-absent-wpforms-lite
+    - wordpress/plugin-rand-dir
+    - wordpress/plugin-rand-php
+    - wordpress/plugin-rand-readme
+    - wordpress/rest-rand-endpoint
+    - wordpress/rest-rand-route
+    - wordpress/wp-404-dir
+    - wordpress/wp-404-head
+    - wordpress/wp-404-php
+    - wordpress/wp-404-png
+    - wordpress/wp-theme-rand
+  generalised_share: 0.07692307692307693
+  methods:
+    GET: 204
+    HEAD: 4
+    OPTIONS: 1
+    POST: 34
+  missing:
+  - absolute-uri
+  - bad-framing
+  - duplicate-header
+  - invalid-method
+  - invalid-version
+  - missing-host
+  - oversized-header
+  - slow-or-partial
+  - unknown-header-family
+  - unknown-method-family
+  probes: 242
+  request_anomalies: {}
+  requests: 243
+  response_framing:
+    chunked: 100
+    contentlength: 139
+    nobody: 4
+  stateful_flows: 14
+  status_classes:
+    2xx: 134
+    3xx: 32
+    4xx: 76
+    5xx: 1
+  tiers:
+    exact: 12
+    parametric: 1
+    skipped: 229
+required_facts:
+- note: persona fact admin_login
+  path: admin_login
+- note: persona fact categories
+  path: categories
+- note: persona fact page_slugs
+  path: page_slugs
+- note: persona fact page_titles
+  path: page_titles
+- note: persona fact post_slugs
+  path: post_slugs
+- note: persona fact post_titles
+  path: post_titles
+- note: persona fact server_name
+  path: server_name
+- note: persona fact site_title
+  path: site_title
+- note: persona fact site_url
+  path: site_url
+- note: persona fact tagline
+  path: tagline
+- note: persona fact tls.l
+  path: tls.l
+- note: persona fact users.display_names
+  path: users.display_names
+- note: persona fact users.logins
+  path: users.logins
+schema: rsh-lab/coverage@1
+tiers:
+  wordpress/admin-authorize-app: skipped
+  wordpress/admin-options: skipped
+  wordpress/admin-plugins: skipped
+  wordpress/admin-post-unauth: skipped
+  wordpress/admin-profile: skipped
+  wordpress/admin-users: skipped
+  wordpress/ajax-get: skipped
+  wordpress/ajax-heartbeat: skipped
+  wordpress/ajax-rand: skipped
+  wordpress/attachment-id-1: skipped
+  wordpress/author-1: skipped
+  wordpress/author-2: skipped
+  wordpress/author-3: skipped
+  wordpress/author-4: skipped
+  wordpress/author-5: skipped
+  wordpress/author-6: skipped
+  wordpress/author-7: skipped
+  wordpress/author-99: skipped
+  wordpress/author-non-numeric: skipped
+  wordpress/author-rand-slug: skipped
+  wordpress/author-zero: skipped
+  wordpress/cat-1: skipped
+  wordpress/cat-999: skipped
+  wordpress/category-rand: skipped
+  wordpress/comments-post-empty: skipped
+  wordpress/comments-post-get: skipped
+  wordpress/day-archive: skipped
+  wordpress/http-404: parametric
+  wordpress/http-author-1: exact
+  wordpress/http-feed: exact
+  wordpress/http-host-addr: exact
+  wordpress/http-host-unknown: exact
+  wordpress/http-keepalive-two: exact
+  wordpress/http-login: exact
+  wordpress/http-readme: exact
+  wordpress/http-rest-index: exact
+  wordpress/http-rest-users: exact
+  wordpress/http-root: exact
+  wordpress/http-wp-admin: exact
+  wordpress/http-xmlrpc-list: exact
+  wordpress/index-php-p: skipped
+  wordpress/index-php-path-info: skipped
+  wordpress/login-checkemail: skipped
+  wordpress/login-empty: skipped
+  wordpress/login-fail-admin: skipped
+  wordpress/login-fail-administrator: skipped
+  wordpress/login-fail-email: skipped
+  wordpress/login-fail-rand: skipped
+  wordpress/login-get: skipped
+  wordpress/login-head: skipped
+  wordpress/login-interim: skipped
+  wordpress/login-logout: skipped
+  wordpress/login-lostpassword: skipped
+  wordpress/login-lostpassword-unknown: skipped
+  wordpress/login-no-cookie: skipped
+  wordpress/login-rand-action: skipped
+  wordpress/login-redirect-external: skipped
+  wordpress/login-register: skipped
+  wordpress/login-rp-invalid: skipped
+  wordpress/month-2026-01: skipped
+  wordpress/oembed-author: skipped
+  wordpress/page-about: skipped
+  wordpress/page-about-embed: skipped
+  wordpress/page-about-feed: skipped
+  wordpress/page-about-no-slash: skipped
+  wordpress/page-contact: skipped
+  wordpress/page-id-2: skipped
+  wordpress/page-id-999: skipped
+  wordpress/paged-2: skipped
+  wordpress/paged-query: skipped
+  wordpress/plugin-absent-all-in-one-wp-migration: skipped
+  wordpress/plugin-absent-duplicator: skipped
+  wordpress/plugin-absent-elementor: skipped
+  wordpress/plugin-absent-jetpack: skipped
+  wordpress/plugin-absent-litespeed-cache: skipped
+  wordpress/plugin-absent-really-simple-ssl: skipped
+  wordpress/plugin-absent-revslider: skipped
+  wordpress/plugin-absent-updraftplus: skipped
+  wordpress/plugin-absent-woocommerce: skipped
+  wordpress/plugin-absent-wp-file-manager: skipped
+  wordpress/plugin-absent-wp-super-cache: skipped
+  wordpress/plugin-absent-wpforms-lite: skipped
+  wordpress/plugin-akismet-php: skipped
+  wordpress/plugin-akismet-readme: skipped
+  wordpress/plugin-cf7-css: skipped
+  wordpress/plugin-cf7-dir: skipped
+  wordpress/plugin-cf7-js: skipped
+  wordpress/plugin-cf7-license: skipped
+  wordpress/plugin-cf7-main: skipped
+  wordpress/plugin-cf7-readme: skipped
+  wordpress/plugin-classic-editor-readme: skipped
+  wordpress/plugin-hello-php: skipped
+  wordpress/plugin-rand-dir: skipped
+  wordpress/plugin-rand-php: skipped
+  wordpress/plugin-rand-readme: skipped
+  wordpress/plugin-yoast-dir: skipped
+  wordpress/plugin-yoast-license: skipped
+  wordpress/plugin-yoast-readme: skipped
+  wordpress/post-id-1: skipped
+  wordpress/post-id-10: skipped
+  wordpress/post-id-12: skipped
+  wordpress/post-id-15: skipped
+  wordpress/post-id-2: skipped
+  wordpress/post-id-4: skipped
+  wordpress/post-id-5: skipped
+  wordpress/post-id-8: skipped
+  wordpress/post-id-999: skipped
+  wordpress/post-type-page: skipped
+  wordpress/post-type-rand: skipped
+  wordpress/preview-1: skipped
+  wordpress/replytocom: skipped
+  wordpress/rest-bad-json: skipped
+  wordpress/rest-batch: skipped
+  wordpress/rest-categories: skipped
+  wordpress/rest-cf7-forms: skipped
+  wordpress/rest-comment-unauth: skipped
+  wordpress/rest-comments: skipped
+  wordpress/rest-envelope: skipped
+  wordpress/rest-index: skipped
+  wordpress/rest-index-no-slash: skipped
+  wordpress/rest-index-route: skipped
+  wordpress/rest-jsonp: skipped
+  wordpress/rest-media: skipped
+  wordpress/rest-oembed-xml: skipped
+  wordpress/rest-options: skipped
+  wordpress/rest-pages: skipped
+  wordpress/rest-plugins: skipped
+  wordpress/rest-post-unauth: skipped
+  wordpress/rest-posts: skipped
+  wordpress/rest-posts-1: skipped
+  wordpress/rest-posts-fields: skipped
+  wordpress/rest-rand-endpoint: skipped
+  wordpress/rest-rand-route: skipped
+  wordpress/rest-search: skipped
+  wordpress/rest-settings: skipped
+  wordpress/rest-statuses: skipped
+  wordpress/rest-tags: skipped
+  wordpress/rest-taxonomies: skipped
+  wordpress/rest-themes: skipped
+  wordpress/rest-types: skipped
+  wordpress/rest-users: skipped
+  wordpress/rest-users-1: skipped
+  wordpress/rest-users-999: skipped
+  wordpress/rest-users-context-edit: skipped
+  wordpress/rest-users-me: skipped
+  wordpress/rest-users-per-page: skipped
+  wordpress/rest-users-route-param: skipped
+  wordpress/rest-users-search: skipped
+  wordpress/rest-wp-v2: skipped
+  wordpress/rest-yoast-head: skipped
+  wordpress/tag-rand: skipped
+  wordpress/uploads-year: skipped
+  wordpress/wp-404-dir: skipped
+  wordpress/wp-404-head: skipped
+  wordpress/wp-404-php: skipped
+  wordpress/wp-404-png: skipped
+  wordpress/wp-activate: skipped
+  wordpress/wp-admin: skipped
+  wordpress/wp-admin-install: skipped
+  wordpress/wp-admin-load-scripts: skipped
+  wordpress/wp-admin-load-styles: skipped
+  wordpress/wp-admin-login-css: skipped
+  wordpress/wp-admin-no-slash: skipped
+  wordpress/wp-admin-setup-config: skipped
+  wordpress/wp-admin-upgrade: skipped
+  wordpress/wp-author-sitemap: skipped
+  wordpress/wp-block-css: skipped
+  wordpress/wp-blog-header: skipped
+  wordpress/wp-category-sitemap: skipped
+  wordpress/wp-comments-feed: skipped
+  wordpress/wp-config: skipped
+  wordpress/wp-config-bak: skipped
+  wordpress/wp-config-swp: skipped
+  wordpress/wp-config-tilde: skipped
+  wordpress/wp-content-dir: skipped
+  wordpress/wp-core-sitemap: skipped
+  wordpress/wp-cron: skipped
+  wordpress/wp-debug-log: skipped
+  wordpress/wp-favicon: skipped
+  wordpress/wp-feed: skipped
+  wordpress/wp-feed-atom: skipped
+  wordpress/wp-feed-query: skipped
+  wordpress/wp-feed-rdf: skipped
+  wordpress/wp-includes-dir: skipped
+  wordpress/wp-jquery: skipped
+  wordpress/wp-languages-dir: skipped
+  wordpress/wp-license: skipped
+  wordpress/wp-links-opml: skipped
+  wordpress/wp-load: skipped
+  wordpress/wp-mail: skipped
+  wordpress/wp-mu-plugins-dir: skipped
+  wordpress/wp-page-sitemap: skipped
+  wordpress/wp-plugins-dir: skipped
+  wordpress/wp-post-sitemap: skipped
+  wordpress/wp-readme: skipped
+  wordpress/wp-robots: skipped
+  wordpress/wp-root: skipped
+  wordpress/wp-root-curl: skipped
+  wordpress/wp-root-head: skipped
+  wordpress/wp-rsd: skipped
+  wordpress/wp-search: skipped
+  wordpress/wp-search-rand: skipped
+  wordpress/wp-search-reflect: skipped
+  wordpress/wp-settings: skipped
+  wordpress/wp-signup: skipped
+  wordpress/wp-sitemap-index: skipped
+  wordpress/wp-sitemap-xml: skipped
+  wordpress/wp-sitemap-xsl: skipped
+  wordpress/wp-theme-bundled: skipped
+  wordpress/wp-theme-rand: skipped
+  wordpress/wp-theme-readme: skipped
+  wordpress/wp-theme-style: skipped
+  wordpress/wp-themes-dir: skipped
+  wordpress/wp-trackback: skipped
+  wordpress/wp-upgrade-dir: skipped
+  wordpress/wp-uploads-dir: skipped
+  wordpress/wp-version-php: skipped
+  wordpress/wp-wlwmanifest: skipped
+  wordpress/xmlrpc-add: skipped
+  wordpress/xmlrpc-blogger: skipped
+  wordpress/xmlrpc-capabilities: skipped
+  wordpress/xmlrpc-empty-array: skipped
+  wordpress/xmlrpc-empty-post: skipped
+  wordpress/xmlrpc-get: skipped
+  wordpress/xmlrpc-get-options: skipped
+  wordpress/xmlrpc-head: skipped
+  wordpress/xmlrpc-internal-entity: skipped
+  wordpress/xmlrpc-list-methods: skipped
+  wordpress/xmlrpc-malformed: skipped
+  wordpress/xmlrpc-mt-methods: skipped
+  wordpress/xmlrpc-multicall: skipped
+  wordpress/xmlrpc-no-params: skipped
+  wordpress/xmlrpc-not-xml: skipped
+  wordpress/xmlrpc-pingback-invalid: skipped
+  wordpress/xmlrpc-pingbacks-get: skipped
+  wordpress/xmlrpc-say-hello: skipped
+  wordpress/xmlrpc-unknown: skipped
+  wordpress/xmlrpc-users-blogs-admin: skipped
+  wordpress/xmlrpc-users-blogs-rand: skipped
+  wordpress/year-1999: skipped
+  wordpress/year-2024: skipped
+  wordpress/year-2026: skipped

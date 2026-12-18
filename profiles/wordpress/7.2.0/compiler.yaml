@@ -1,0 +1,12 @@
+# Compiler configuration for WordPress 7.2.0 (lab reference wordpress-7.2.0, variant A).
+# Identity fields the target definition does not carry. They are metadata of the bundle,
+# never served: vendor is the publisher of the pinned core archive, build is the core archive
+# and the image the captures were taken from (lab/refs/wordpress-7.2.0/a/target.yaml,
+# product.core_archive and product.image; sha256 from lab/refs/_shared/wordpress/artifacts.lock).
+profile:
+  id: wordpress-7.2.0
+  vendor: WordPress.org (core archive); Debian 13 packages (local image)
+  name: WordPress
+  version: 7.2.0
+  build: wordpress-7.2.tar.gz sha256 acacf7a3a824549863e0815ad0f6b2733af8e57483957d44144bf1ba0fa8fc40 on rshlab/wordpress-lamp:deb13-apache2.4.71-php8.4.28-mariadb11.8.9
+  platform: linux

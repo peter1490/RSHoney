@@ -1,0 +1,175 @@
+# UNVERIFIED — not captured from a reference system
+routes:
+  # --- Login: three exact routes on the same key, chosen by `when` and priority. ---------------
+  - id: api-login-locked
+    layer: framework
+    match: { exact: { method: POST, target: /api/login } }
+    priority: 20
+    when: { flow_state: { flow: login, in: [locked] } }
+    latency: login
+    events: [{ flow: login, event: failure }]
+    response:
+      status: HTTP/1.1 429 Too Many Requests
+      headers:
+        - [Retry-After, "300"]
+        - [Content-Type, application/json]
+        - [Content-Length, "${body.length}"]
+      body:
+        text: '{"error":"locked","attempts":${flow.login.vars.failures}}'
+
+  - id: api-login-ok
+    layer: framework
+    match: { exact: { method: POST, target: /api/login } }
+    priority: 10
+    when: { auth: { state: accepted, extractor: login-form } }
+    latency: login
+    events: [{ flow: login, event: success }]
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Set-Cookie, "SID=${session_id}; Path=/; Secure; HttpOnly"]
+        - [Content-Type, application/json]
+        - [Content-Length, "${body.length}"]
+      body:
+        text: '{"ok":true,"user":"${auth.username | js_string}","domain":"${auth.domain | js_string}"}'
+
+  - id: api-login-fail
+    layer: framework
+    match: { exact: { method: POST, target: /api/login } }
+    latency: login
+    events: [{ flow: login, event: failure }]
+    response:
+      status: HTTP/1.1 401 Unauthorized
+      headers:
+        - [Content-Type, application/json]
+        - [Content-Length, "${body.length}"]
+      body:
+        text: '{"ok":false,"user":"${auth.username | js_string}"}'
+
+  - id: api-logout
+    layer: framework
+    match: { exact: { method: POST, target: /api/logout } }
+    events: [{ flow: login, event: logout }]
+    response:
+      status: HTTP/1.1 204 No Content
+      headers:
+        - [Set-Cookie, "SID=; Max-Age=0; Path=/"]
+      framing: none
+
+  # --- Pages that depend on flow state. -----------------------------------------------------
+  - id: api-dashboard
+    layer: framework
+    match: { exact: { method: GET, target: /api/dashboard } }
+    priority: 1
+    when: { flow_state: { flow: login, in: [authenticated] } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Type, text/html]
+        - [Content-Length, "${body.length}"]
+      body:
+        text: "<p>Welcome ${flow.login.vars.user | html} (state ${flow.login.state})</p>\n"
+
+  - id: api-dashboard-anon
+    layer: framework
+    match: { exact: { method: GET, target: /api/dashboard } }
+    response:
+      status: HTTP/1.1 401 Unauthorized
+      headers:
+        - [WWW-Authenticate, Basic realm="Demo Gateway"]
+        - [Content-Length, "0"]
+
+  # --- Chunked JSON with explicit chunk sizes and a trailer. --------------------------------
+  - id: api-status
+    layer: framework
+    match: { exact: { method: GET, target: /api/status } }
+    latency: api
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Date, "${date}"]
+        - [Content-Type, application/json]
+        - [Transfer-Encoding, chunked]
+        - [Trailer, X-Checksum]
+      body:
+        text: '{"host":"${hostname}","uptime_cs":${uptime_cs},"seq":${response_seq},"id":"${request_id}","at":"${log_stamp}","ms":${epoch_ms},"nonce":"${nonce}"}'
+      framing:
+        chunked:
+          sizes: [16]
+          rest: 32
+          width: 4
+          upper: true
+          trailers:
+            - [X-Checksum, "${etag}"]
+
+  # --- Parametric routes. -------------------------------------------------------------------
+  - id: api-user
+    layer: framework
+    match:
+      parametric:
+        method: { equals: GET }
+        path: /api/users/{id}
+    when:
+      field: { from: param, name: id, value: { regex: "^[0-9]{1,6}$" } }
+    vars:
+      user_tag: { digest: { algorithm: md5, of: "user-${param.id}", encoding: hex_upper, truncate: 8 } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Type, application/json]
+        - [Content-Length, "${body.length}"]
+      body:
+        text: '{"id":${param.id},"tag":"${user_tag}"}'
+
+  - id: api-search
+    layer: framework
+    match:
+      parametric:
+        method: { one_of: [GET, HEAD] }
+        path: /api/search
+        query: { prefix: "q=" }
+    latency: api
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Type, application/json]
+        - [Content-Length, "${body.length}"]
+        - [X-Query-Url, "${req.query.q | form_url}"]
+      body:
+        text: '{"query":"${req.query.q | js_string}","attr":"${req.query.q | xml_attr}","ua":"${ua_html}"}'
+
+  - id: api-download
+    layer: framework
+    match:
+      parametric:
+        method: { equals: GET }
+        path: /api/download
+    response:
+      status: HTTP/1.1 403 Forbidden
+      headers:
+        - [Content-Type, application/json]
+        - [Content-Length, "${body.length}"]
+      body:
+        literal: '{"error":"forbidden"}'
+
+  # --- Handler. -----------------------------------------------------------------------------
+  - id: api-diagnostics
+    layer: framework
+    match: { exact: { method: POST, target: /api/diagnostics } }
+    response:
+      handler:
+        name: diag
+        config: { mode: ping }
+
+  # --- Unvalidated class rule, used as the framework's degraded answer. ----------------------
+  - id: api-error
+    layer: framework
+    match: { class: { validated: false } }
+    when: { path: { prefix: /api/ } }
+    response:
+      status: HTTP/1.1 404 Not Found
+      headers:
+        - [Content-Type, application/json]
+        - [Content-Length, "${body.length}"]
+      body:
+        literal: '{"error":"not found"}'

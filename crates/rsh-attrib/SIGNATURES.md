@@ -1,0 +1,389 @@
+# rsh-attrib rule language (format version 1)
+
+This file is the reference for the YAML files that `rsh-attrib` loads: **signatures** (what a
+request means: vulnerability, stage, technique) and **tools** (who sent it). It also
+documents the two other sources the attributor reads: **IDS alert records** and **scanner
+templates**. Finally it covers how contributions combine and the limits.
+
+Every example below is illustrative. The crate ships no real signatures (rule R1): real
+ones are written from lab captures of the vulnerable product and the exploit, and live in
+vuln packs.
+
+## 1. Files
+
+```yaml
+version: 1                 # required; only 1 is understood
+pack: example-pack-x       # optional; default `pack` of every signature in this file
+signatures: [ ... ]        # optional
+tools: [ ... ]             # optional
+```
+
+* `Library::add_yaml(origin, text, &limits)` loads one file. `Library::add_dir(dir, &limits)`
+  loads every regular `*.yaml` / `*.yml` file of a directory, sorted by name. It does not
+  recurse or follow symbolic links, and it stops at the first file that fails (files loaded
+  before it stay loaded).
+* Loading is strict: unknown keys, wrong types, malformed conditions, invalid identifiers
+  and duplicate identifiers (across every file of the library) are errors. Nothing is
+  skipped silently. A file that fails leaves the library unchanged.
+* Identifiers (`id` of signatures, tools, indicators, steps, packs) use
+  `[A-Za-z0-9._:/-]`, at most 128 characters.
+
+### Error format
+
+`RuleError` carries the origin, line, column, rule identifier, path and message. Its
+display form is:
+
+```text
+rules/x.yaml:14:9: rule `cve-2099-0001-check`: signatures[3].when.all[1]: invalid regex `(a`: unclosed group
+```
+
+The line and column come from the YAML parser for syntax, type and unknown-key errors. For
+validation errors (a bad operator combination, for example), the line is the one that
+holds the rule's `id:`. Errors found when compiling (literal or regex too large, condition
+too deep) carry the rule identifier and the path inside the rule.
+
+## 2. Signatures
+
+```yaml
+signatures:
+  - id: example-cve-2099-0001-trigger      # required, unique
+    title: ExampleGate traversal read      # optional
+    description: ...                       # optional
+    pack: example-pack-examplegate         # optional (file-level `pack` otherwise)
+    protocol: http                         # optional; observation.protocol must equal it (case-insensitive)
+    enabled: true                          # optional, default true; disabled rules load but never match
+    when: <condition>                      # exactly one of `when` and `sequence`
+    sequence: <sequence>
+    yields:                                # required
+      vulns: [CVE-2099-0001]               # CVE ids are normalised (cve_2099_0001 → CVE-2099-0001)
+      product: ExampleGate                 # optional
+      stage: trigger                       # check | trigger | payload_delivery | execution | interactive
+      tool: example-dropper                # optional; names a tool (see §5)
+      techniques: [T1190, T1059.004]       # ATT&CK ids, `T` + 4 digits (+ `.` + 3 digits)
+      confidence: 0.9                      # required, in (0, 1]
+      references: [https://example.invalid/advisory]
+```
+
+`yields` must name at least one of `vulns`, `techniques`, `tool` or `stage`.
+
+**Pack certainty.** If a signature has a `pack` and the observation carries a route
+annotation for that pack (`RouteAnnotation.pack`), a match is *certain*: confidence 1.0,
+source `pack_signature`. The decoy itself served the vulnerable route, so the signature
+(written from the lab capture of that exploit) cannot be a false positive. Without that
+annotation the signature's own `confidence` is used (source `signature`).
+
+## 3. Conditions
+
+A condition is a mapping with exactly one of these keys:
+
+| key | meaning |
+|---|---|
+| `all: [c, ...]` | every condition holds (non-empty list) |
+| `any: [c, ...]` | at least one holds (non-empty list) |
+| `not: c` | the condition does not hold |
+| `at_least: {n: N, of: [c, ...]}` | at least `N` hold (`1 ≤ N ≤ len`) |
+| `field: <name>` | a field condition (below) |
+
+A **field condition** has `field`, optional `transforms`, optional `case_insensitive` and
+**exactly one operator**. The numeric bounds `gt ge lt le eq` count as one operator and can
+be combined into a range.
+
+```yaml
+{field: http.path, transforms: [url_decode_all, normalize_path], prefix: /eg-api/}
+{field: http.status, ge: 200, lt: 300}
+```
+
+A field yields zero or more values; transforms apply to each value. The condition holds when
+**any** resulting value satisfies the operator. `exists` is the exception: it is about
+whether there is any value at all.
+
+### 3.1 Operators
+
+| operator | value | holds when a value… |
+|---|---|---|
+| `equals` | string | equals it (byte-wise) |
+| `prefix` | string | starts with it |
+| `suffix` | string | ends with it |
+| `contains` | string | contains it (substring) |
+| `in` | list of strings | equals one of them |
+| `regex` | string | matches the regular expression (unanchored; use `^`/`$`) |
+| `bytes` | byte pattern | contains the byte sequence |
+| `bytes_prefix` | byte pattern | starts with the byte sequence |
+| `gt` `ge` `lt` `le` `eq` | number | is a number within every given bound |
+| `exists` | `true`/`false` | the field has at least one value (`true`) / none (`false`) |
+
+* String literals are byte strings (UTF-8 of the YAML text). Numbers and booleans written
+  without quotes are accepted as their text (`equals: 404`). Empty literals are rejected.
+* `regex` uses the `regex` crate's syntax on bytes: linear-time matching, no look-around and
+  no back-references. Patterns are size-limited (§9). `(?i)`, `(?s)` and `(?-u:\b)` work as
+  documented by that crate. With `(?-u)`, `.` and classes match arbitrary bytes.
+* **Byte patterns** are hex pairs with `??` wildcards. White space is ignored:
+  `"4d 5a ?? 00"`. An odd digit count or a pattern made only of wildcards is rejected.
+* **Numbers**: numeric fields (`http.status`, `http.body_len`, `payload_len`, ports,
+  `length`) are numbers. A byte value is parsed as trimmed ASCII decimal (at most 64 bytes).
+  Values that do not parse never satisfy a numeric bound.
+* `case_insensitive: true` appends a `lowercase` transform and lower-cases the literals
+  (`regex` gets `(?i)`). It does not apply to `bytes`, `bytes_prefix`, numeric bounds or
+  `exists`.
+
+### 3.2 Fields
+
+| field | values |
+|---|---|
+| `protocol` | observation protocol |
+| `http.method` | request method |
+| `http.target` | raw request target, as sent |
+| `http.path` | path part of the target (origin-form: `http://host` is stripped from absolute-form targets), then any decoded variants supplied by the caller |
+| `http.query` | query part (after `?`), then caller-supplied variants |
+| `http.header.<name>` | values of that header (name case-insensitive) |
+| `http.header_names` | every header name, original case, in order |
+| `http.header_values` | every header value |
+| `http.header_order` | one value: header names joined by `,`, original case |
+| `http.param.<name>` | query and `application/x-www-form-urlencoded` body parameter values, form-decoded once (`+` → space) |
+| `http.args` | every query and form parameter value, form-decoded once |
+| `http.body` | body prefix (the part the caller kept) |
+| `http.body_len` | full body length (number), else the prefix length |
+| `http.body_sha256` | body hash supplied by the caller |
+| `http.status` | response status (number) |
+| `http.version` | protocol version string |
+| `command` | each command line |
+| `banner` | each client banner |
+| `credential.username` / `.password` / `.mechanism` / `.domain` | from captured credentials; `password` covers plaintext secrets only |
+| `payload` | raw payload bytes (non-HTTP protocols) |
+| `payload_len` | payload length (number) |
+| `conn.src_ip` `conn.dst_ip` | addresses as text |
+| `conn.src_port` `conn.dst_port` | numbers |
+| `conn.transport` `conn.sni` `conn.alpn` | strings |
+| `conn.tls` | `true` / `false` |
+| `fingerprint.<name>` | client fingerprint strings supplied by the caller (`ja4`, `ja3`, `http2`, `hassh`, `header_order_hash`…) |
+| `decoy.product` `decoy.version` `decoy.persona` | the decoy that answered |
+| `annotation.pack` `annotation.route` `annotation.stage` | route annotations of the decoy |
+
+Every value is truncated to `max_value_len` bytes. A field yields at most
+`max_values_per_field` values.
+
+### 3.3 Transforms
+
+`transforms` is a list applied in order. Each transform takes one value and produces zero or
+more values. All transforms are total: they never fail and they keep bytes they cannot
+interpret.
+
+| transform | effect |
+|---|---|
+| `url_decode` | percent-decode once; `%uXXXX` (IIS style) decodes to UTF-8; invalid escapes kept |
+| `url_decode_all` | percent-decode until the value stops changing, at most `max_decode_rounds` times |
+| `lowercase` | Unicode lower case on valid UTF-8 runs; other bytes kept |
+| `normalize_path` | on the part before `?`: `\` → `/`, repeated `/` collapsed, `.` and `..` resolved without climbing above the root |
+| `strip_path_params` | removes `;params` from each path segment: `/a/..;x/b` → `/a/../b` |
+| `base64_decode` | standard or URL-safe alphabet, padding optional; if the whole value is not base64, every embedded run of at least `min_base64_run` characters is decoded into its own value; nothing to decode → no value |
+| `hex_decode` | whole value when it is hex (optional `0x`), otherwise `\xHH` escapes in place; nothing to decode → no value |
+| `unicode_nfkc` | NFKC on valid UTF-8 runs (full-width `／` → `/`) |
+| `fold_overlong_utf8` | over-long UTF-8 forms to the shortest form (`\xC0\xAE` → `.`) |
+| `html_entity_decode` | numeric references and `&amp; &lt; &gt; &quot; &apos;` |
+| `compress_whitespace` | runs of ASCII white space → one space, trimmed |
+| `remove_whitespace` | removes ASCII white space |
+| `trim` | trims ASCII white space |
+| `{remove_chars: "^\"'"}` | removes every listed ASCII character |
+| `length` | replaces the value by its byte length (a number) |
+
+A typical normalisation chain for paths is
+`[url_decode_all, fold_overlong_utf8, unicode_nfkc, lowercase, strip_path_params, normalize_path]`.
+
+## 4. Sequences (multi-step signatures)
+
+```yaml
+sequence:
+  ordered: true            # default true; false = all steps, any order
+  within_ms: 600000        # optional: first to last step within this time
+  steps:                   # two to `max_sequence_steps`
+    - id: upload           # optional, default step<N>; unique within the sequence
+      when: <condition>
+    - id: invoke
+      when: <condition>
+```
+
+* Steps are matched against the observations of one session. With
+  `Attributor::attribute_in_session` the caller keeps a `SessionState`. With
+  `Attributor::attribute` the observation's `prior` list (oldest first, the last
+  `max_prior_observations` used) is replayed.
+* **Ordered**: there must be step hits at strictly increasing observation positions, with
+  the last step matched by the current observation. **Unordered**: every step needs a
+  distinct observation (a bipartite matching), the current observation among them.
+* The window is measured between the earliest and latest chosen hit timestamps.
+* The sequence fires on the observation that completes it. The evidence lists every step
+  with its observation index and timestamp.
+* Each step keeps at most `max_hits_per_step` recent hits. A session tracks at most
+  `max_session_sequence_rules` sequence rules. When it is full, the rule that progressed
+  least recently is dropped to make room.
+
+## 5. Tools
+
+```yaml
+tools:
+  - id: example-scanner              # required, unique among tools
+    name: Example Scanner            # required
+    kind: scanner                    # optional, free text
+    version: "3.1"                   # optional: version the indicators were captured from
+    references: [lab-run-0042]
+    min_confidence: 0.5              # optional (attributor default 0.5)
+    indicators:
+      - id: user-agent
+        weight: 0.6                  # (0, 1]
+        required: false              # optional; true = tool not reported without it
+        protocol: http               # optional
+        when: {field: http.header.user-agent, prefix: "ExampleScanner/"}
+      - id: tls
+        weight: 0.5
+        when: {field: fingerprint.ja4, equals: "t13d..."}
+      - id: probe-order
+        weight: 0.4
+        sequence: {within_ms: 60000, steps: [{when: ...}, {when: ...}]}
+      - id: cadence
+        weight: 0.3
+        timing:
+          min_observations: 5        # at least 3
+          median_interval_ms: [50, 500]
+          max_cv: 0.2                # coefficient of variation of the intervals
+          # min_cv: 1.0              # for irregular, human-like cadence
+```
+
+* Each indicator has exactly one of `when`, `sequence` and `timing`.
+* An indicator that matched once in a session stays matched for the rest of the session.
+* Tool confidence is `1 − Π(1 − weight)` over the matched indicators. The tool is reported
+  when every `required` indicator matched and the confidence reaches `min_confidence`.
+* A signature's `yields.tool` also names a tool, at that signature's confidence. Evidence
+  for one tool from several sources combines as in §8.
+
+## 6. IDS alert records
+
+The attributor reads alerts that the caller attaches to `Observation::ids_alerts`.
+`IdsAlert::from_eve_json` / `parse_eve_lines` parse one JSON record per line. The record
+layout is the widely used "EVE" one, written from its public documentation and **not
+verified against a captured sensor**:
+
+| record field | `IdsAlert` field |
+|---|---|
+| `event_type` | records other than `"alert"` are skipped |
+| `timestamp` (`YYYY-MM-DDTHH:MM:SS[.frac](Z\|±HHMM\|±HH:MM)`) | `ts_ms` |
+| `flow_id`, `src_ip`, `src_port`, `dest_ip`, `dest_port`, `proto` (lower-cased) | same names |
+| `alert.gid`, `alert.signature_id` (required), `alert.rev` | `gid`, `sid`, `rev` |
+| `alert.signature`, `alert.category`, `alert.severity` | `message`, `category`, `severity` |
+| `alert.metadata` (object of string lists) | `metadata` |
+| `alert.references` (list of `type,value` strings) | `references` |
+| `http.url`, `http.http_method` | `http_url`, `http_method` |
+
+Records over 256 KiB are rejected (`IdsError::TooLarge`).
+
+**Mapping** (`IdsMapping`, every key configurable):
+
+* vulnerabilities from metadata keys `vuln_metadata_keys` (default `cve`; `CVE_2099_0001`
+  is normalised) and from references whose type is in `cve_reference_types` (default `cve`;
+  `cve,2099-0002` → `CVE-2099-0002`): confidence `structured_confidence` (0.6);
+* otherwise from `CVE-…` text in the rule message, when `extract_from_message` is true:
+  `message_confidence` (0.4);
+* techniques from metadata keys `technique_metadata_keys` (default `mitre_technique_id`);
+* an alert naming no vulnerability still contributes at `unlabelled_confidence` (0.3);
+* stage from `stage_by_rule` (`"gid:sid"` or `"sid"`), else from `stage_by_category`;
+* `ignore_rules` drops rules entirely.
+
+**Joining** (`IdsAlertIndex`): a bounded ring of recent alerts. An alert matches an
+observation when it is on the same flow (both endpoints, either direction, same transport
+when both are known) and within `window_ms`. When both carry an HTTP target, the targets
+must also be equal.
+
+## 7. Scanner templates (reverse index)
+
+`TemplateIndexBuilder::add_dir` / `add_yaml` read templates in the widely used community YAML
+format. It is a third-party format, so reading is **lenient**: unknown keys are ignored, and
+a template that cannot be used is skipped and listed in the `TemplateLoadReport` with the
+reason. The index answers the question "which public check does this request look like?".
+
+* **Identifiers**: `id`, `info.name`, `info.reference`, `info.tags`,
+  `info.classification.cve-id` / `cwe-id`, `info.metadata.vendor` + `product`. A template
+  whose `id` is a CVE identifier also names that CVE.
+* **HTTP shapes**: from `http:` (or legacy `requests:`) blocks, each `path` entry with the
+  block `method`, and each `raw` request (request line, headers, body). `{{BaseURL}}`
+  matches any prefix. A leading `{{RootURL}}` anchors the path at the root. Other
+  placeholders (`{{Hostname}}`, `{{randstr}}`, helper expressions…) are wildcards. Inline
+  `variables` are substituted, and inline `payloads` lists are expanded (bounded by
+  `max_shapes_per_template`). Other template syntax (`§…§` markers, DSL matchers,
+  flow logic) is not interpreted.
+* **Markers**: each header of a raw request whose name is not in `generic_headers`. The
+  header must be present and, when its value has a literal part of at least 3 bytes, the
+  longest such part must occur in the value. Also body literals of at least
+  `min_body_marker` bytes.
+* **Network shapes**: from `network:` / `tcp:` inputs, literal parts of `data` (`type: hex`
+  decoded) of at least `min_payload_marker` bytes. All of a shape's markers must occur in
+  the observation's `payload`.
+* **Matching**: the method must be equal (case-insensitive). The shape must match the
+  origin-form target either raw or percent-decoded once. A path with fewer than
+  `strong_path_literal` letters and digits is *weak*: it matches only together with a
+  marker. Weak shapes without markers are not indexed at all.
+* **Result**: a `scanner_template` contribution with stage `check`, the template's
+  identifiers and confidence `base_confidence` (0.5), plus `marker_bonus` (0.15) when a
+  marker matched, capped at `max_confidence` (0.7).
+
+## 8. Combination
+
+Each source produces `Contribution`s: `pack_signature`, `signature`, `ids`,
+`scanner_template`, `pack_route` and `tool_library`. Contributions are grouped into
+**findings**, one per vulnerability identifier, or one per `source:id` when a contribution
+names no vulnerability.
+
+**Precedence**, highest first: `pack_signature` > `signature` > `ids` > `scanner_template` >
+`pack_route`.
+
+**Confidence of a finding**:
+
+1. any `pack_signature` contribution → `1.0`, `certain: true`;
+2. otherwise take the highest confidence within each source kind (several rules of one kind
+   are not independent evidence), then combine the kinds as independent evidence:
+   `1 − Π(1 − c_kind)`, capped at `max_uncertain_confidence` (0.99).
+
+Example: template 0.5, IDS 0.6 and signature 0.8 give `1 − 0.5·0.4·0.2 = 0.96`.
+
+**Stage and product** come from the highest-precedence contribution that names one; among
+equals the furthest stage wins. **Techniques, tools and references** are unions, highest
+precedence first. `product_matches_decoy` compares the product with `decoy.product`
+(trimmed, case-insensitive equality). It is absent when either one is unknown.
+
+**Pack route**: when an observation carries a route annotation for a pack and none of that
+pack's signatures matched, a `pack_route` contribution (`pack_route_confidence`, 0.3) names
+the pack's vulnerabilities (taken from its signatures) and the annotation's stage.
+
+**Top level** of an `Attribution`: findings are sorted by certainty, then confidence, then
+best source precedence, then stage, then whether they name a vulnerability.
+`vulns` and `techniques` collect findings at or above `min_report_confidence` (0.2).
+`stage`, `product` and `confidence` come from the first finding (`primary`). Every
+contribution is kept in `contributions`, and each finding lists the indexes of its own.
+
+**Stage tracking** (`attribute_in_session`): every finding whose confidence is at least
+`stage_min_confidence` (0.4) may advance the session's furthest stage. Each advance records
+a `StageTransition` (from, to, observation index, timestamp, finding, confidence, evidence
+labels). Stages: `check < trigger < payload_delivery < execution < interactive`. A per-vuln
+furthest stage is also kept.
+
+## 9. Limits
+
+All limits are in `Limits` (serde, every field optional). The defaults are:
+
+| limit | default | applies to |
+|---|---|---|
+| `max_rule_file_bytes` | 8 MiB | one rule file |
+| `max_rules` | 200 000 | signatures + tool indicators in a library |
+| `max_condition_depth` / `max_condition_nodes` | 24 / 512 | one condition |
+| `max_literal_len` / `max_regex_len` | 4096 / 4096 | one operator value |
+| `regex_size_limit` / `regex_dfa_size_limit` | 1 MiB / 1 MiB | compiled regex |
+| `max_sequence_steps` | 16 | one sequence |
+| `max_value_len` / `max_values_per_field` | 64 KiB / 64 | field values and transform outputs |
+| `max_decode_rounds` / `max_transform_outputs` / `min_base64_run` | 8 / 16 / 16 | transforms |
+| `max_params` | 256 | parsed parameters per request |
+| `max_prior_observations` | 64 | `Observation::prior` replayed |
+| `max_ids_alerts_per_observation` | 64 | IDS alerts read per observation |
+| `max_session_sequence_rules` / `max_hits_per_step` | 1024 / 8 | session sequence state |
+| `max_session_timestamps` / `max_session_tool_hits` | 64 / 512 | session timing and tool state |
+| `max_stage_transitions` / `max_tracked_vulns` | 64 / 256 | stage tracking |
+| `max_template_file_bytes` / `max_template_files` / `max_template_dir_depth` / `max_shapes_per_template` | 1 MiB / 50 000 / 16 / 64 | template index |
+
+YAML parsing also bounds nesting depth and alias expansion (`serde_yaml_ng`). An observation
+with oversized fields is truncated, not rejected.

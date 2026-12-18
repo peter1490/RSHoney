@@ -1,0 +1,37 @@
+# UNVERIFIED — not captured from a reference system
+# Two-level chain for tests: RSA root, RSA leaf for localhost. Field order and encodings are
+# arbitrary test choices.
+leaf:
+  serial: { mode: random, bytes: 16 }
+  signature: rsa_sha256
+  subject:
+    - { attr: C, value: ZZ, encoding: printable }
+    - { attr: O, value: Example Test Org, encoding: utf8 }
+    - { attr: CN, value: localhost, encoding: utf8 }
+  validity:
+    not_before: { mode: relative, seconds: -86400 }
+    not_after: { mode: relative, seconds: 31536000 }
+    truncate: minute
+  key: { type: rsa, bits: 2048 }
+  extensions:
+    - { kind: basic_constraints, ca: false }
+    - { kind: key_usage, critical: true, usages: [digital_signature, key_encipherment] }
+    - { kind: extended_key_usage, purposes: [server_auth] }
+    - { kind: subject_alt_name, names: [{ type: dns, value: localhost }, { type: dns, value: "*.test.example" }, { type: ip, value: "127.0.0.1" }] }
+    - { kind: subject_key_identifier }
+    - { kind: authority_key_identifier }
+issuers:
+  - serial: { mode: random, bytes: 8 }
+    signature: rsa_sha256
+    subject:
+      - { attr: C, value: ZZ, encoding: printable }
+      - { attr: CN, value: Example Test Root, encoding: printable }
+    validity:
+      not_before: { mode: relative, seconds: -172800 }
+      not_after: { mode: relative, seconds: 315360000 }
+    key: { type: rsa, bits: 2048 }
+    extensions:
+      - { kind: basic_constraints, critical: true, ca: true }
+      - { kind: key_usage, critical: true, usages: [key_cert_sign, crl_sign] }
+      - { kind: subject_key_identifier }
+send_root: false

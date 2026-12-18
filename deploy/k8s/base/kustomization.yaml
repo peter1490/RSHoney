@@ -1,0 +1,18 @@
+# Base of the control plane (Z3). Overlays add the NetworkPolicies generated
+# from the zone model and environment specifics; nothing is deployed from
+# the base alone.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespaces.yaml
+  - control/rsh-api.yaml
+  - control/console.yaml
+  - control/oauth2-proxy.yaml
+  - workers/rsh-workers.yaml
+  - data/intake.yaml
+  - data/postgres.yaml
+  - data/clickhouse.yaml
+  - gateway/gateway.yaml
+  - secrets/secret-store.yaml
+  - secrets/external-secrets.yaml
+  - policy/image-signatures.yaml

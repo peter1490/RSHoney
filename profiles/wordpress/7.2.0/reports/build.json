@@ -1,0 +1,495 @@
+{
+  "schema": "rsh-lab/build@1",
+  "bundle": "profiles/wordpress/7.2.0/bundle",
+  "bundle_digest": "b92e7b76642d0a06fb8fb940896a240c05ef80a9a7931215347813788394ab11",
+  "replica": "127.0.0.1:62044",
+  "floor_us": 138,
+  "floors_us": [
+    143,
+    151,
+    128,
+    120,
+    168,
+    121,
+    134,
+    138,
+    96,
+    153
+  ],
+  "floor_corrections_us": [
+    26,
+    38,
+    63,
+    71,
+    28,
+    75,
+    55,
+    53,
+    94,
+    38
+  ],
+  "residuals_us": [
+    27,
+    17,
+    -24,
+    10,
+    -9,
+    -13,
+    -9,
+    -6,
+    7,
+    11
+  ],
+  "residuals_by_class_us": {
+    "admin": [
+      10,
+      -16
+    ],
+    "feed": [
+      10,
+      -11
+    ],
+    "http-host-addr": [
+      10,
+      55
+    ],
+    "http-host-unknown": [
+      10,
+      73
+    ],
+    "http-keepalive-two": [
+      10,
+      46
+    ],
+    "http-readme": [
+      10,
+      -44
+    ],
+    "login": [
+      10,
+      -9
+    ],
+    "notfound": [
+      10,
+      4
+    ],
+    "rest": [
+      20,
+      7
+    ],
+    "root": [
+      10,
+      13
+    ],
+    "user-enum": [
+      10,
+      -11
+    ],
+    "xmlrpc": [
+      10,
+      10
+    ]
+  },
+  "floor_mode": "per-class",
+  "class_floors_us": {
+    "admin": [
+      10,
+      -19
+    ],
+    "feed": [
+      10,
+      -8
+    ],
+    "http-host-addr": [
+      10,
+      60
+    ],
+    "http-host-unknown": [
+      10,
+      71
+    ],
+    "http-keepalive-two": [
+      10,
+      44
+    ],
+    "http-readme": [
+      10,
+      -70
+    ],
+    "login": [
+      10,
+      -17
+    ],
+    "notfound": [
+      10,
+      2
+    ],
+    "rest": [
+      20,
+      29
+    ],
+    "root": [
+      10,
+      13
+    ],
+    "user-enum": [
+      10,
+      -11
+    ],
+    "xmlrpc": [
+      10,
+      -12
+    ]
+  },
+  "sets": [
+    {
+      "set": "wordpress",
+      "captures": "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164051Z-b2d3",
+      "rep_captures": [
+        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164051Z-b2d3",
+        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164053Z-6b2d",
+        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164056Z-8b32",
+        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164058Z-7812",
+        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164100Z-6c40",
+        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164103Z-33de",
+        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164105Z-6684",
+        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164107Z-5279",
+        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164110Z-685a",
+        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164112Z-711c"
+      ],
+      "probes": 13,
+      "byte_parity": "13/13",
+      "timing": "passed",
+      "verdict": "pass",
+      "components": [
+        "bytes: passed",
+        "tools: not measured (waived)",
+        "timing: passed",
+        "fingerprints: not measured (waived)",
+        "detectors: not measured (waived)",
+        "consistency: not measured (waived)"
+      ]
+    }
+  ],
+  "probes": [
+    {
+      "set": "wordpress",
+      "probe": "http-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-login",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-readme",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-rest-index",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-rest-users",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-feed",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-author-1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-404",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-wp-admin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-xmlrpc-list",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-host-addr",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-host-unknown",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-keepalive-two",
+      "tier": "exact",
+      "compiled": "exact"
+    }
+  ],
+  "skipped": [
+    "wordpress/login-get",
+    "wordpress/login-head",
+    "wordpress/login-fail-admin",
+    "wordpress/login-fail-rand",
+    "wordpress/login-fail-email",
+    "wordpress/login-fail-administrator",
+    "wordpress/login-empty",
+    "wordpress/login-no-cookie",
+    "wordpress/login-lostpassword",
+    "wordpress/login-lostpassword-unknown",
+    "wordpress/login-register",
+    "wordpress/login-logout",
+    "wordpress/login-rp-invalid",
+    "wordpress/login-interim",
+    "wordpress/login-redirect-external",
+    "wordpress/login-checkemail",
+    "wordpress/login-rand-action",
+    "wordpress/ajax-get",
+    "wordpress/ajax-heartbeat",
+    "wordpress/ajax-rand",
+    "wordpress/admin-profile",
+    "wordpress/admin-users",
+    "wordpress/admin-plugins",
+    "wordpress/admin-options",
+    "wordpress/admin-authorize-app",
+    "wordpress/admin-post-unauth",
+    "wordpress/post-id-1",
+    "wordpress/post-id-2",
+    "wordpress/post-id-4",
+    "wordpress/post-id-5",
+    "wordpress/post-id-8",
+    "wordpress/post-id-10",
+    "wordpress/post-id-12",
+    "wordpress/post-id-15",
+    "wordpress/post-id-999",
+    "wordpress/page-id-2",
+    "wordpress/page-id-999",
+    "wordpress/attachment-id-1",
+    "wordpress/cat-1",
+    "wordpress/cat-999",
+    "wordpress/tag-rand",
+    "wordpress/year-2024",
+    "wordpress/year-2026",
+    "wordpress/year-1999",
+    "wordpress/month-2026-01",
+    "wordpress/day-archive",
+    "wordpress/paged-2",
+    "wordpress/paged-query",
+    "wordpress/page-about",
+    "wordpress/page-contact",
+    "wordpress/page-about-embed",
+    "wordpress/page-about-feed",
+    "wordpress/page-about-no-slash",
+    "wordpress/category-rand",
+    "wordpress/post-type-page",
+    "wordpress/post-type-rand",
+    "wordpress/preview-1",
+    "wordpress/index-php-path-info",
+    "wordpress/index-php-p",
+    "wordpress/comments-post-get",
+    "wordpress/comments-post-empty",
+    "wordpress/replytocom",
+    "wordpress/wp-root",
+    "wordpress/wp-root-head",
+    "wordpress/wp-root-curl",
+    "wordpress/wp-readme",
+    "wordpress/wp-license",
+    "wordpress/wp-version-php",
+    "wordpress/wp-config",
+    "wordpress/wp-config-bak",
+    "wordpress/wp-config-tilde",
+    "wordpress/wp-config-swp",
+    "wordpress/wp-content-dir",
+    "wordpress/wp-uploads-dir",
+    "wordpress/wp-plugins-dir",
+    "wordpress/wp-themes-dir",
+    "wordpress/wp-includes-dir",
+    "wordpress/wp-mu-plugins-dir",
+    "wordpress/wp-languages-dir",
+    "wordpress/wp-upgrade-dir",
+    "wordpress/wp-debug-log",
+    "wordpress/wp-admin",
+    "wordpress/wp-admin-no-slash",
+    "wordpress/wp-admin-install",
+    "wordpress/wp-admin-setup-config",
+    "wordpress/wp-admin-upgrade",
+    "wordpress/wp-admin-login-css",
+    "wordpress/wp-admin-load-scripts",
+    "wordpress/wp-admin-load-styles",
+    "wordpress/wp-cron",
+    "wordpress/wp-trackback",
+    "wordpress/wp-links-opml",
+    "wordpress/wp-signup",
+    "wordpress/wp-activate",
+    "wordpress/wp-mail",
+    "wordpress/wp-load",
+    "wordpress/wp-blog-header",
+    "wordpress/wp-settings",
+    "wordpress/wp-jquery",
+    "wordpress/wp-block-css",
+    "wordpress/wp-wlwmanifest",
+    "wordpress/wp-rsd",
+    "wordpress/wp-robots",
+    "wordpress/wp-favicon",
+    "wordpress/wp-theme-style",
+    "wordpress/wp-theme-readme",
+    "wordpress/wp-theme-bundled",
+    "wordpress/wp-theme-rand",
+    "wordpress/wp-404-dir",
+    "wordpress/wp-404-php",
+    "wordpress/wp-404-png",
+    "wordpress/wp-404-head",
+    "wordpress/wp-search",
+    "wordpress/wp-search-rand",
+    "wordpress/wp-search-reflect",
+    "wordpress/wp-feed",
+    "wordpress/wp-comments-feed",
+    "wordpress/wp-feed-atom",
+    "wordpress/wp-feed-rdf",
+    "wordpress/wp-feed-query",
+    "wordpress/wp-sitemap-xml",
+    "wordpress/wp-sitemap-index",
+    "wordpress/wp-core-sitemap",
+    "wordpress/wp-post-sitemap",
+    "wordpress/wp-page-sitemap",
+    "wordpress/wp-author-sitemap",
+    "wordpress/wp-category-sitemap",
+    "wordpress/wp-sitemap-xsl",
+    "wordpress/plugin-cf7-readme",
+    "wordpress/plugin-yoast-readme",
+    "wordpress/plugin-classic-editor-readme",
+    "wordpress/plugin-akismet-readme",
+    "wordpress/plugin-akismet-php",
+    "wordpress/plugin-hello-php",
+    "wordpress/plugin-cf7-main",
+    "wordpress/plugin-cf7-dir",
+    "wordpress/plugin-yoast-dir",
+    "wordpress/plugin-cf7-js",
+    "wordpress/plugin-cf7-css",
+    "wordpress/plugin-cf7-license",
+    "wordpress/plugin-yoast-license",
+    "wordpress/plugin-absent-revslider",
+    "wordpress/plugin-absent-wp-file-manager",
+    "wordpress/plugin-absent-elementor",
+    "wordpress/plugin-absent-woocommerce",
+    "wordpress/plugin-absent-wpforms-lite",
+    "wordpress/plugin-absent-all-in-one-wp-migration",
+    "wordpress/plugin-absent-litespeed-cache",
+    "wordpress/plugin-absent-really-simple-ssl",
+    "wordpress/plugin-absent-duplicator",
+    "wordpress/plugin-absent-wp-super-cache",
+    "wordpress/plugin-absent-jetpack",
+    "wordpress/plugin-absent-updraftplus",
+    "wordpress/plugin-rand-readme",
+    "wordpress/plugin-rand-dir",
+    "wordpress/plugin-rand-php",
+    "wordpress/uploads-year",
+    "wordpress/rest-index",
+    "wordpress/rest-index-no-slash",
+    "wordpress/rest-index-route",
+    "wordpress/rest-wp-v2",
+    "wordpress/rest-posts",
+    "wordpress/rest-posts-1",
+    "wordpress/rest-posts-fields",
+    "wordpress/rest-pages",
+    "wordpress/rest-media",
+    "wordpress/rest-categories",
+    "wordpress/rest-tags",
+    "wordpress/rest-comments",
+    "wordpress/rest-types",
+    "wordpress/rest-statuses",
+    "wordpress/rest-taxonomies",
+    "wordpress/rest-settings",
+    "wordpress/rest-plugins",
+    "wordpress/rest-themes",
+    "wordpress/rest-search",
+    "wordpress/rest-rand-route",
+    "wordpress/rest-rand-endpoint",
+    "wordpress/rest-options",
+    "wordpress/rest-post-unauth",
+    "wordpress/rest-comment-unauth",
+    "wordpress/rest-cf7-forms",
+    "wordpress/rest-yoast-head",
+    "wordpress/rest-jsonp",
+    "wordpress/rest-envelope",
+    "wordpress/rest-batch",
+    "wordpress/rest-oembed-xml",
+    "wordpress/rest-bad-json",
+    "wordpress/author-1",
+    "wordpress/author-2",
+    "wordpress/author-3",
+    "wordpress/author-4",
+    "wordpress/author-5",
+    "wordpress/author-6",
+    "wordpress/author-7",
+    "wordpress/author-99",
+    "wordpress/author-zero",
+    "wordpress/author-non-numeric",
+    "wordpress/author-rand-slug",
+    "wordpress/rest-users",
+    "wordpress/rest-users-1",
+    "wordpress/rest-users-per-page",
+    "wordpress/rest-users-route-param",
+    "wordpress/rest-users-999",
+    "wordpress/rest-users-me",
+    "wordpress/rest-users-search",
+    "wordpress/rest-users-context-edit",
+    "wordpress/oembed-author",
+    "wordpress/xmlrpc-get",
+    "wordpress/xmlrpc-head",
+    "wordpress/xmlrpc-list-methods",
+    "wordpress/xmlrpc-capabilities",
+    "wordpress/xmlrpc-say-hello",
+    "wordpress/xmlrpc-add",
+    "wordpress/xmlrpc-users-blogs-admin",
+    "wordpress/xmlrpc-users-blogs-rand",
+    "wordpress/xmlrpc-multicall",
+    "wordpress/xmlrpc-get-options",
+    "wordpress/xmlrpc-blogger",
+    "wordpress/xmlrpc-mt-methods",
+    "wordpress/xmlrpc-pingback-invalid",
+    "wordpress/xmlrpc-pingbacks-get",
+    "wordpress/xmlrpc-unknown",
+    "wordpress/xmlrpc-no-params",
+    "wordpress/xmlrpc-empty-array",
+    "wordpress/xmlrpc-malformed",
+    "wordpress/xmlrpc-not-xml",
+    "wordpress/xmlrpc-internal-entity",
+    "wordpress/xmlrpc-empty-post"
+  ],
+  "not_measured": [
+    "tools",
+    "fingerprints",
+    "detectors",
+    "consistency",
+    "tls"
+  ],
+  "answers": 154,
+  "misses": 0,
+  "verdict": "pass"
+}

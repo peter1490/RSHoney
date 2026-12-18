@@ -1,0 +1,22 @@
+# Image signature verification (Sigstore policy-controller, installed
+# separately): every image in a namespace labelled
+# policy.sigstore.dev/include=true must be referenced by digest and signed.
+# RSHoney images: keyless signature from the release workflow (see
+# deploy/docker/README.md); OWNER/REPO are placeholders filled at release.
+# Third-party images: their publishers' signatures, or a digest allow-list
+# reviewed at each upgrade (assumption; see deploy/README.md).
+apiVersion: policy.sigstore.dev/v1beta1
+kind: ClusterImagePolicy
+metadata:
+  name: rsh-release-images
+spec:
+  images:
+    - glob: "registry.example.net/rsh/**"
+  authorities:
+    - keyless:
+        url: https://fulcio.sigstore.dev
+        identities:
+          - issuer: https://token.actions.githubusercontent.com
+            subjectRegExp: "^https://github.com/OWNER/REPO/\\.github/workflows/release\\.yml@refs/tags/v"
+      ctlog:
+        url: https://rekor.sigstore.dev

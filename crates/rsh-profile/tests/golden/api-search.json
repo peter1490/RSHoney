@@ -1,0 +1,57 @@
+{
+  "answer": {
+    "message": {
+      "http": {
+        "status_line": "HTTP/1.1 200 OK",
+        "status_code": 200,
+        "headers": [
+          {
+            "pair": {
+              "name": "Content-Type",
+              "separator": ": ",
+              "value": "application/json"
+            }
+          },
+          {
+            "pair": {
+              "name": "Content-Length",
+              "separator": ": ",
+              "value": "62"
+            }
+          },
+          {
+            "pair": {
+              "name": "X-Query-Url",
+              "separator": ": ",
+              "value": "a+b%3C%22x%22%3E"
+            }
+          }
+        ],
+        "line_ending": "crlf",
+        "body": "{\"query\":\"a b<\\\"x\\\">\",\"attr\":\"a b&lt;&quot;x&quot;>\",\"ua\":\"-\"}",
+        "framing": "content_length"
+      }
+    },
+    "connection": "keep_alive",
+    "delay": {
+      "secs": 0,
+      "nanos": 1804000
+    },
+    "annotations": {
+      "profile": "illustrative-gateway",
+      "route_id": "api-search",
+      "source": "exact",
+      "tier": "parametric",
+      "layer": "framework",
+      "params": [],
+      "vuln": null,
+      "signature": null,
+      "handoff": null,
+      "honeytokens": [],
+      "state_changes": [],
+      "credentials": [],
+      "handler": null,
+      "evidence": null
+    }
+  }
+}

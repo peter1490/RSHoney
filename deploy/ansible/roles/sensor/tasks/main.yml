@@ -1,0 +1,148 @@
+---
+- name: Check the preconditions of a sensor
+  ansible.builtin.assert:
+    that:
+      - not (base_ssh_enabled | default(true))
+      - not (base_ip_forward | default(false))
+      - sensor_key_source in ['generate', 'secret_store', 'delivered']
+      - sensor_mode in ['host', 'image']
+    fail_msg: >-
+      A sensor runs nothing that listens (set base_ssh_enabled: false), never
+      forwards, and takes its key from generate, secret_store or delivered.
+    quiet: true
+
+- name: Create the rsh-edge account
+  ansible.builtin.user:
+    name: "{{ sensor_user }}"
+    uid: "{{ sensor_uid }}"
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+    password: "!"
+
+- name: Create the configuration directory
+  ansible.builtin.file:
+    path: "{{ sensor_config_dir }}"
+    state: directory
+    owner: root
+    group: "{{ sensor_user }}"
+    mode: "0750"
+
+- name: Create the state directory
+  ansible.builtin.file:
+    path: "{{ sensor_state_dir }}"
+    state: directory
+    owner: "{{ sensor_user }}"
+    group: "{{ sensor_user }}"
+    mode: "0700"
+
+- name: Install rsh-edge
+  when: sensor_install_binary
+  block:
+    - name: Verify the release artefact on the controller
+      ansible.builtin.stat:
+        path: "{{ sensor_edge_artifact }}"
+        checksum_algorithm: sha256
+      delegate_to: localhost
+      become: false
+      register: sensor_artifact
+
+    - name: Refuse an artefact whose digest is not the pinned one
+      ansible.builtin.assert:
+        that:
+          - sensor_artifact.stat.exists
+          - sensor_artifact.stat.checksum == sensor_edge_sha256
+        fail_msg: "{{ sensor_edge_artifact }} is missing or does not match sensor_edge_sha256"
+        quiet: true
+
+    - name: Copy the binary
+      ansible.builtin.copy:
+        src: "{{ sensor_edge_artifact }}"
+        dest: /usr/local/bin/rsh-edge
+        owner: root
+        group: root
+        mode: "0755"
+        checksum: "{{ sensor_edge_sha256 }}"
+      notify: Restart rsh-edge
+
+- name: Install the tunnel key from the secret store
+  when: sensor_key_source == 'secret_store'
+  no_log: true
+  ansible.builtin.copy:
+    dest: "{{ sensor_key_file }}"
+    content: "{{ lookup('rsh_secret', sensor_key_ref) }}\n"
+    owner: "{{ sensor_user }}"
+    group: "{{ sensor_user }}"
+    mode: "0600"
+  notify: Restart rsh-edge
+
+- name: Install the first-boot key generator (private key never leaves the host)
+  ansible.builtin.template:
+    src: rsh-edge-keygen.service.j2
+    dest: /etc/systemd/system/rsh-edge-keygen.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+- name: Enable the key generator
+  ansible.builtin.systemd_service:
+    name: rsh-edge-keygen.service
+    enabled: "{{ sensor_key_source == 'generate' }}"
+    daemon_reload: true
+
+- name: Write the sensor configuration (host mode)
+  when: sensor_mode == 'host'
+  ansible.builtin.copy:
+    dest: "{{ sensor_config_file }}"
+    content: "{{ sensor_config | to_nice_yaml(indent=2, sort_keys=false) }}"
+    owner: root
+    group: "{{ sensor_user }}"
+    mode: "0640"
+    validate: "{{ sensor_install_binary | ternary('/usr/local/bin/rsh-edge check-config --config %s', omit) }}"
+  notify: Restart rsh-edge
+
+- name: Install the rsh-edge unit
+  ansible.builtin.template:
+    src: rsh-edge.service.j2
+    dest: /etc/systemd/system/rsh-edge.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart rsh-edge
+
+- name: Static network configuration (no DHCP, no DNS)
+  when: sensor_network | length > 0
+  ansible.builtin.template:
+    src: 10-rsh-sensor.network.j2
+    dest: /etc/systemd/network/10-rsh-sensor.network
+    owner: root
+    group: systemd-network
+    mode: "0640"
+  notify: Restart networkd
+
+- name: Enable rsh-edge (starts once its configuration exists)
+  ansible.builtin.systemd_service:
+    name: rsh-edge.service
+    enabled: true
+    daemon_reload: true
+
+- name: Flush handlers before checking listeners
+  ansible.builtin.meta: flush_handlers
+
+- name: List listening sockets
+  when: sensor_assert_no_listeners
+  ansible.builtin.command:
+    cmd: ss -H -l -n -t -u -w
+  register: sensor_listeners
+  changed_when: false
+
+- name: Refuse a sensor on which anything listens
+  when: sensor_assert_no_listeners
+  ansible.builtin.assert:
+    that:
+      - sensor_listeners.stdout_lines | reject('match', '^\s*$') | list | length == 0
+    fail_msg: "Something listens on this sensor: {{ sensor_listeners.stdout_lines }}"
+    quiet: true

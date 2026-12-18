@@ -1,0 +1,11 @@
+# Compiler configuration for nginx 1.28.3 (lab reference nginx-1.28.3, variant A).
+# Identity fields the target definition does not carry. They are metadata of the bundle,
+# never served: vendor is the maintainer of the pinned image, build is the image reference
+# the captures were taken from (lab/refs/nginx-1.28.3/compose.yaml, service web-a).
+profile:
+  id: nginx-1.28.3
+  vendor: nginx (official Docker image)
+  name: nginx
+  version: 1.28.3
+  build: nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
+  platform: linux

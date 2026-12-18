@@ -1,0 +1,76 @@
+---
+- name: Configure sshd (certificates issued after SSO + MFA only)
+  when: base_ssh_enabled
+  block:
+    - name: Install the SSH server
+      ansible.builtin.apt:
+        name: openssh-server
+        state: present
+        install_recommends: false
+
+    - name: Generate the host key (ed25519 only)
+      ansible.builtin.command:
+        cmd: ssh-keygen -q -t ed25519 -N "" -f /etc/ssh/ssh_host_ed25519_key
+        creates: /etc/ssh/ssh_host_ed25519_key
+
+    - name: Trust the SSH user CA
+      ansible.builtin.copy:
+        dest: /etc/ssh/rsh_user_ca.pub
+        content: "{{ base_ssh_user_ca_public_key }}\n"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart sshd
+
+    - name: Create the principals directory
+      ansible.builtin.file:
+        path: /etc/ssh/auth_principals
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Accept the zone's certificate principals for the admin account
+      ansible.builtin.copy:
+        dest: "/etc/ssh/auth_principals/{{ base_ssh_admin_user }}"
+        content: "{{ (base_ssh_principals | join('\n')) ~ '\n' }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Write the sshd policy
+      ansible.builtin.template:
+        src: sshd_rsh.conf.j2
+        dest: /etc/ssh/sshd_config.d/10-rsh.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart sshd
+
+    - name: Check the complete sshd configuration
+      ansible.builtin.command:
+        cmd: /usr/sbin/sshd -t
+      changed_when: false
+
+    - name: Enable sshd
+      ansible.builtin.systemd_service:
+        name: ssh
+        enabled: true
+        state: started
+
+- name: Remove sshd where nothing may listen (sensors)
+  when: not base_ssh_enabled
+  block:
+    - name: Purge the SSH server
+      ansible.builtin.apt:
+        name: openssh-server
+        state: absent
+        purge: true
+
+    - name: Mask the SSH units
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        masked: true
+      loop:
+        - ssh.service
+        - ssh.socket

@@ -1,0 +1,75 @@
+---
+- name: Install the egress self-test
+  ansible.builtin.copy:
+    src: rsh-twin-egress-selftest
+    dest: /usr/local/sbin/rsh-twin-egress-selftest
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Create the self-test configuration directory
+  ansible.builtin.file:
+    path: /etc/rsh/twin
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Write the self-test configuration
+  ansible.builtin.template:
+    src: selftest.conf.j2
+    dest: /etc/rsh/twin/selftest.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the self-test, containment and timer units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - rsh-twin-egress-selftest.service
+    - rsh-twin-egress-selftest.timer
+    - rsh-twin-contain.service
+  notify: Reload systemd
+
+- name: Create the twin agent drop-in directory
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ twin_host_agent_unit }}.d"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: The twin agent never starts without a passing self-test
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ twin_host_agent_unit }}.d/50-rsh-containment.conf"
+    content: |
+      # Managed by Ansible (role twin_host).
+      [Unit]
+      Requires=rsh-twin-egress-selftest.service
+      After=rsh-twin-egress-selftest.service nftables.service systemd-networkd.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+- name: Flush handlers before the first self-test
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable the periodic self-test
+  when: twin_host_selftest_enabled
+  ansible.builtin.systemd_service:
+    name: rsh-twin-egress-selftest.timer
+    enabled: true
+    state: started
+
+- name: Run the self-test now (the play fails if anything leaves a twin network)
+  when: twin_host_selftest_enabled and not twin_host_container_test
+  ansible.builtin.command:
+    cmd: /usr/local/sbin/rsh-twin-egress-selftest /etc/rsh/twin/selftest.conf
+  register: twin_host_selftest
+  changed_when: false

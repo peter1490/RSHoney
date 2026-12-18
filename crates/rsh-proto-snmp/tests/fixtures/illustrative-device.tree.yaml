@@ -1,0 +1,64 @@
+# UNVERIFIED — not captured from a reference system
+# Invented object tree: standard MIB-2 / SNMP-FRAMEWORK identifiers with made-up values,
+# plus an enterprise subtree under the RFC 5612 documentation number 32473. The interface
+# table has a hole at index 3 on purpose.
+format: rsh-snmp-tree/1
+source: "UNVERIFIED illustrative fixture"
+objects:
+  - 1.3.6.1.2.1.2.2.1.1
+  - 1.3.6.1.2.1.2.2.1.2
+instances:
+  - { oid: 1.3.6.1.2.1.1.1.0, type: octet-string, value: "Illustrative Router OS 1.2.3 (build 42)" }
+  - { oid: 1.3.6.1.2.1.1.2.0, type: oid, value: "1.3.6.1.4.1.32473.1.1" }
+  - { oid: 1.3.6.1.2.1.1.3.0, type: timeticks, dynamic: { rule: uptime, clock: agent } }
+  - { oid: 1.3.6.1.2.1.1.4.0, type: octet-string, dynamic: { rule: template, template: "${contact}" } }
+  - { oid: 1.3.6.1.2.1.1.5.0, type: octet-string, dynamic: { rule: template, template: "${sysName}.${domain}" } }
+  - { oid: 1.3.6.1.2.1.1.6.0, type: octet-string, dynamic: { rule: template, template: "${location}" } }
+  - { oid: 1.3.6.1.2.1.1.7.0, type: integer, value: 6 }
+  - { oid: 1.3.6.1.2.1.1.8.0, type: timeticks, value: 0 }
+  - { oid: 1.3.6.1.2.1.1.9.1.2.1, type: oid, value: "1.3.6.1.6.3.10.3.1.1" }
+  - { oid: 1.3.6.1.2.1.1.9.1.2.2, type: oid, value: "1.3.6.1.6.3.11.3.1.1" }
+  - { oid: 1.3.6.1.2.1.1.9.1.3.1, type: octet-string, value: "The SNMP Management Architecture MIB." }
+  - { oid: 1.3.6.1.2.1.1.9.1.3.2, type: octet-string, value: "The MIB for Message Processing and Dispatching." }
+  - { oid: 1.3.6.1.2.1.1.9.1.4.1, type: timeticks, value: 0 }
+  - { oid: 1.3.6.1.2.1.1.9.1.4.2, type: timeticks, value: 0 }
+  - { oid: 1.3.6.1.2.1.2.1.0, type: integer, value: 3 }
+  - { oid: 1.3.6.1.2.1.2.2.1.1.1, type: integer, value: 1 }
+  - { oid: 1.3.6.1.2.1.2.2.1.1.2, type: integer, value: 2 }
+  - { oid: 1.3.6.1.2.1.2.2.1.1.4, type: integer, value: 4 }
+  - { oid: 1.3.6.1.2.1.2.2.1.2.1, type: octet-string, value: "ge-0/0/0" }
+  - { oid: 1.3.6.1.2.1.2.2.1.2.2, type: octet-string, value: "ge-0/0/1" }
+  - { oid: 1.3.6.1.2.1.2.2.1.2.4, type: octet-string, value: "lo0" }
+  - { oid: 1.3.6.1.2.1.2.2.1.3.1, type: integer, value: 6 }
+  - { oid: 1.3.6.1.2.1.2.2.1.3.2, type: integer, value: 6 }
+  - { oid: 1.3.6.1.2.1.2.2.1.3.4, type: integer, value: 24 }
+  - { oid: 1.3.6.1.2.1.2.2.1.5.1, type: gauge32, value: 1000000000 }
+  - { oid: 1.3.6.1.2.1.2.2.1.5.2, type: gauge32, value: 4294967295 }
+  - { oid: 1.3.6.1.2.1.2.2.1.5.4, type: gauge32, value: 0 }
+  - { oid: 1.3.6.1.2.1.2.2.1.6.1, type: octet-string, hex: "02 00 5e 10 00 01" }
+  - { oid: 1.3.6.1.2.1.2.2.1.6.2, type: octet-string, hex: "02 00 5e 10 00 02" }
+  - { oid: 1.3.6.1.2.1.2.2.1.6.4, type: octet-string, hex: "" }
+  - { oid: 1.3.6.1.2.1.2.2.1.10.1, type: counter32, dynamic: { rule: series, series: if1_in_octets } }
+  - { oid: 1.3.6.1.2.1.2.2.1.10.2, type: counter32, value: 0 }
+  - { oid: 1.3.6.1.2.1.2.2.1.10.4, type: counter32, value: 123456 }
+  - { oid: 1.3.6.1.2.1.2.2.1.11.1, type: counter32, dynamic: { rule: series, series: if1_in_octets, divisor: 800 } }
+  - { oid: 1.3.6.1.2.1.2.2.1.16.1, type: counter32, dynamic: { rule: series, series: if1_out_octets } }
+  - { oid: 1.3.6.1.2.1.4.20.1.1.192.0.2.10, type: ip-address, dynamic: { rule: template, template: "${mgmt_ip}" } }
+  - { oid: 1.3.6.1.2.1.4.20.1.2.192.0.2.10, type: integer, value: 1 }
+  - { oid: 1.3.6.1.2.1.11.1.0, type: counter32, dynamic: { rule: stat, counter: snmp_in_pkts } }
+  - { oid: 1.3.6.1.2.1.11.4.0, type: counter32, dynamic: { rule: stat, counter: snmp_in_bad_community_names } }
+  - { oid: 1.3.6.1.2.1.25.1.2.0, type: octet-string, dynamic: { rule: date_and_time, utc_offset_minutes: 60, with_zone: true } }
+  - { oid: 1.3.6.1.2.1.31.1.1.1.1.1, type: octet-string, value: "ge-0/0/0" }
+  - { oid: 1.3.6.1.2.1.31.1.1.1.6.1, type: counter64, dynamic: { rule: series, series: if1_in_octets } }
+  - { oid: 1.3.6.1.2.1.31.1.1.1.10.1, type: counter64, dynamic: { rule: series, series: if1_out_octets } }
+  - { oid: 1.3.6.1.4.1.32473.2.1.0, type: octet-string, value: "illustrative" }
+  - { oid: 1.3.6.1.4.1.32473.2.2.0, type: opaque, hex: "9f 78 04 3f c0 00 00" }
+  - { oid: 1.3.6.1.4.1.32473.2.3.0, type: integer, raw: "02 04 00 00 00 05", note: "replayed with its original non-minimal encoding" }
+  - { oid: 1.3.6.1.4.1.32473.2.4.0, type: counter64, value: 18446744073709551615 }
+  - { oid: 1.3.6.1.4.1.32473.2.5.0, type: oid, value: "" }
+  - { oid: 1.3.6.1.4.1.32473.2.6.0, type: gauge32, dynamic: { rule: jitter, base: 40, spread: 5 } }
+  - { oid: 1.3.6.1.6.3.10.2.1.1.0, type: octet-string, dynamic: { rule: engine_id } }
+  - { oid: 1.3.6.1.6.3.10.2.1.2.0, type: integer, dynamic: { rule: engine_boots } }
+  - { oid: 1.3.6.1.6.3.10.2.1.3.0, type: integer, dynamic: { rule: engine_time } }
+  - { oid: 1.3.6.1.6.3.10.2.1.4.0, type: integer, value: 1472 }
+  - { oid: 1.3.6.1.6.3.15.1.1.4.0, type: counter32, dynamic: { rule: stat, counter: usm_stats_unknown_engine_ids } }

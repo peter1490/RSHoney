@@ -1,0 +1,86 @@
+# Module `sessions` (docs/05 §2.3)
+
+Search, saved searches, export and detail (unchanged), evidence download (hardened, below), plus
+session actions and replay, which used to be stubs. Status: `complete`.
+
+## Operations added
+
+| Operation | Route | Permission | Notes |
+|---|---|---|---|
+| `runSessionAction` | `POST /api/v1/sessions/{id}/actions/{action}` | any of `cases.write`, `feeds.publish`, `detection.write`, `deception.manage`, `killswitch.trigger`, `data.read`; then the action's own (below) | Body `SessionActionBody` (`reason`, `format`, `title`, `ttl_seconds`, `transactions`, `note`); each action refuses options it does not take. 202 `SessionActionResult`. Audited as `sessions.action.<action>` before the effect. |
+| `getSessionReplay` | `GET /api/v1/sessions/{id}/replay` | `data.read`, audited read | `kind=http|terminal`, `from`, `limit` (1–500). Frames carry bytes only as `data_b64` (`media_type: application/octet-stream`), cut at 64 KiB per frame, 4 MiB per page; `Content-Disposition: attachment`, `Cache-Control: no-store`, `nosniff`. |
+
+| Action | Permission | Effect |
+|---|---|---|
+| `replay_in_lab` | `deception.manage` or `cases.write` | `LabReplayQueue` (named transactions must belong to the session) |
+| `draft_rule` | `detection.write` | a rule draft of the detection module (conditions derived from the session) |
+| `open_case` | `cases.write` | `CaseOpener` |
+| `block_source` | `feeds.publish` | guard rails, then `BlockingFeed` |
+| `watch` | `data.read` | a personal pin of the live module |
+| `end_session` | `killswitch.trigger` | `SessionControl::end`; `conflict` when not running |
+| `hand_over_to_twin` | `deception.manage` | only if the decoy's twin policy (two-person, fleet) is enabled; `SessionControl::hand_over` |
+
+`end_session` and `hand_over_to_twin` are new values of `SessionAction` (the enum was closed).
+
+### `downloadObject` (`GET /api/v1/objects/{sha256}`, `evidence.download`, audited read)
+
+Rule: **only the platform's own recordings and packages leave as raw bytes; captured content
+never does.** Every response is `application/octet-stream`, `Content-Disposition: attachment;
+filename="<sha256>.bin"`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
+`Cross-Origin-Resource-Policy: same-origin`, `Digest: sha-256=…`, and a CSP starting with
+`default-src 'none'` (the handler sets `default-src 'none'; sandbox; frame-ancestors 'none'`; the
+edge layer currently replaces it with its own `default-src 'none'; frame-ancestors 'none'`).
+Bytes are checked against the digest and the read is audited before anything is served.
+
+| Object | Answer |
+|---|---|
+| Known as captured content by `ObjectCatalog` (a transaction's request or response body, an uploaded file) | `policy_violation`, pointing to the session replay (bytes as base64 data) and the artifacts module's encrypted archive |
+| A sample the artifacts module's `ArtifactCatalog` knows | `policy_violation` (same) |
+| Known as a recording (a session's capture) or a package | served |
+| Unknown origin, first bytes look runnable or renderable (PE, ELF, Mach-O, Java class, `#!`, PDF, WebAssembly, HTML, SVG, XML, `<script`/`javascript:` in the first 512 bytes) | `policy_violation` |
+| Unknown origin otherwise (pcap, the artifacts module's encrypted ZIP archives) | served |
+
+Session detail links point the capture to `downloadObject` and the bodies to the replay. Refusals
+are audited as `failed` by the framework. Tests: `downloads_never_hand_a_browser_something_to_run`,
+`catalogued_captures_and_samples_are_refused_even_when_they_look_inert`.
+
+## Safety rules (tests in `tests/mod_sessions.rs`)
+
+- **Per-action permission**: one allowed and one refused role per action; refusals audited.
+- **Blocking guard rails** (order and codes of `rsh_publish::FeedCompiler`, detail prefixed by the
+  code): built-in protected ranges (private, loopback, link-local, CGNAT, documentation,
+  benchmarking, multicast, reserved, ULA, IPv4-mapped forms) and the fleet's decoy addresses →
+  `protected`; known scanners and operator allow-list entries → `allow_listed`; exploit stage
+  below `trigger` → `insufficient_evidence`. Entries are one address, need a reason, always
+  expire (default 7 days, 60 s–90 days). Nothing reaches the feed or the audit log on refusal.
+- **Replay as data**: attacker markup never appears in the response text; every read audited.
+- **Download**: captured content refused, runnable or renderable unknown objects refused,
+  recordings served as opaque attachments; viewer and auditor refused; audit present.
+
+## Ports (in-memory default → crate that should implement it)
+
+| Port | Default | Production |
+|---|---|---|
+| `dyn LabReplayQueue` | `MemoryLabReplayQueue` | `rsh-lab` replay jobs (lab network only) |
+| `dyn CaseOpener` | `DirectoryCaseOpener` over the cases module's `CaseDirectory::create` (session attached) | the external case tool |
+| `dyn BlockingFeed` | `PublicationBlockingFeed`: the oldest active internal blocking feed carrying addresses, through the sharing module's `PublicationEngine` (`no_feed` without one); `MemoryBlockingFeed` for tests | `PublicationEngine` over `rsh_publish::FeedCompiler` |
+| `dyn AllowList` | `MemoryAllowList::with_shared`: the sharing allow-list (`network` entries), known scanners, in-process entries | same |
+| `dyn SessionControl` | `MemorySessionControl` (every session runs until ended through it) | farm/sensor control channel; `rsh-twin` for hand-over |
+| `dyn ObjectCatalog` | `SessionObjectCatalog` (registered kinds, else a scan of at most 10,000 sessions × 1,000 transactions of the session store) | object metadata kept by `rsh-store` when the recorder and workers store an object (kind, producer) |
+| `dyn ReplaySource` | `MemoryReplaySource` (recorded frames, else rebuilt from transactions and object-store bodies) | `rsh-recorder` plaintext streams, notes and bodies |
+
+## Assumed, not verified
+
+The lab replay permission (`deception.manage` or `cases.write`: docs/05 §2.11 and scenario 111
+show both engineers and analysts replaying); blocking requires stage ≥ `trigger` even for a
+manual block (honey-credential evidence is not visible in session summaries).
+
+## Gaps
+
+- The default allow-list does not read the sharing module's allow-list (kept decoupled while
+  that module changes); production wiring should pass one `AllowList` built over both.
+- Screen (RDP) replay is not modelled.
+- The default `ObjectCatalog` scans the session store; production needs the object kind stored
+  with the object. The magic-byte sniff only covers unknown objects and is a backstop, not a
+  classifier (a polyglot that starts like a pcap is served, as an opaque attachment).
+- The edge layer overwrites the handler's `sandbox` CSP (framework request in the report).

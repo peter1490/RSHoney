@@ -1,0 +1,30 @@
+# UNVERIFIED — not captured from a reference system
+#
+# A small fictional embedded-Linux filesystem for the shell tests.
+default_mtime: 1767225600
+entries:
+  - {path: /bin, mode: "0755"}
+  - {path: /bin/busybox, size: 812345, mode: "0755"}
+  - {path: /bin/sh, target: busybox}
+  - {path: /bin/ls, target: busybox}
+  - {path: /bin/cat, target: busybox}
+  - {path: /bin/echo, target: busybox}
+  - {path: /bin/ps, target: busybox}
+  - {path: /bin/wget, target: busybox}
+  - {path: /usr/bin/uptime, target: /bin/busybox}
+  - {path: /sbin/ifconfig, target: /bin/busybox}
+  - {path: /etc/passwd, content: "root:x:0:0:root:/root:/bin/sh\nadmin:x:1000:1000:Admin:/home/admin:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"}
+  - {path: /etc/group, content: "root:x:0:\nwheel:x:10:root,admin\nadmin:x:1000:\nnogroup:x:65534:\n"}
+  - {path: /etc/shadow, mode: "0600", content: "root:$1$illustr$AAAAAAAAAAAAAAAAAAAAA.:19000:0:99999:7:::\n"}
+  - {path: /etc/hostname, content: "cam-0042\n"}
+  - {path: /etc/init.d, mode: "0755"}
+  - {path: /etc/init.d/rcS, mode: "0755", content: "#!/bin/sh\nmount -a\n"}
+  - {path: /root, mode: "0700"}
+  - {path: /home/admin, mode: "0755", uid: 1000, gid: 1000}
+  - {path: /home/admin/notes.txt, uid: 1000, gid: 1000, content: "backup server: 10.0.0.5\nuser backup\n", mtime: 1767000000}
+  - {path: /home/admin/.profile, uid: 1000, gid: 1000, content: "export PS1='$ '\n"}
+  - {path: /tmp, mode: "1777"}
+  - {path: /var/log, mode: "0755"}
+  - {path: /var/log/messages, content: "Jan  1 00:00:01 cam-0042 syslog: started\nJan  1 00:00:02 cam-0042 kernel: eth0 up\nJan  1 00:00:03 cam-0042 httpd: listening\n"}
+  - {path: /dev/null, kind: char_device, mode: "0666", rdev: [1, 3]}
+  - {path: /proc/cpuinfo, content: "processor\t: 0\nmodel name\t: ARMv7 Processor rev 5 (v7l)\nBogoMIPS\t: 64.00\n"}

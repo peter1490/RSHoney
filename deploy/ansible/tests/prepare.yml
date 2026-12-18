@@ -1,0 +1,63 @@
+---
+# Generates throw-away TLS material for the container tests in
+# $RSH_SECRET_DIR (backend "file" of the rsh_secret lookup), under every
+# reference the roles read. Never used outside tests.
+- name: Test secrets
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    dir: "{{ lookup('env', 'RSH_SECRET_DIR') }}"
+    hosts_under_test: "{{ groups['all'] }}"
+  tasks:
+    - name: Work directory
+      ansible.builtin.file:
+        path: "{{ dir }}/work"
+        state: directory
+        mode: "0700"
+
+    - name: Test CA and leaf keys
+      community.crypto.openssl_privatekey:
+        path: "{{ dir }}/work/{{ item }}.key"
+        type: ECC
+        curve: secp256r1
+      loop: [ca, leaf]
+
+    - name: Test CA certificate
+      community.crypto.x509_certificate:
+        path: "{{ dir }}/work/ca.pem"
+        privatekey_path: "{{ dir }}/work/ca.key"
+        provider: selfsigned
+        csr_content: "{{ lookup('community.crypto.openssl_csr_pipe', privatekey_path=dir ~ '/work/ca.key', common_name='rsh-test-ca', basic_constraints=['CA:TRUE'], basic_constraints_critical=true, key_usage=['keyCertSign'], use_common_name_for_san=false) }}"
+
+    - name: Test leaf certificate
+      community.crypto.x509_certificate:
+        path: "{{ dir }}/work/leaf.pem"
+        privatekey_path: "{{ dir }}/work/leaf.key"
+        provider: ownca
+        ownca_path: "{{ dir }}/work/ca.pem"
+        ownca_privatekey_path: "{{ dir }}/work/ca.key"
+        csr_content: "{{ lookup('community.crypto.openssl_csr_pipe', privatekey_path=dir ~ '/work/leaf.key', common_name='test.rsh.internal.example', subject_alt_name=['DNS:test.rsh.internal.example']) }}"
+
+    - name: Reference directories
+      ansible.builtin.file:
+        path: "{{ dir }}/{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: "{{ ['pki'] + (hosts_under_test | map('regex_replace', '^', 'hosts/') | list) + (hosts_under_test | map('regex_replace', '^', 'farm/') | list) }}"
+
+    - name: Place the material under the references the roles read
+      ansible.builtin.copy:
+        src: "{{ dir }}/work/{{ item.src }}"
+        dest: "{{ dir }}/{{ item.ref }}"
+        mode: "0600"
+      loop: >-
+        {{ [{'src': 'ca.pem', 'ref': 'pki/log-ca-cert'}, {'src': 'ca.pem', 'ref': 'pki/bus-ca-cert'}, {'src': 'ca.pem', 'ref': 'pki/sensor-ca-cert'}]
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.pem", "ref": "hosts/\1/log-client-cert"}') | map('from_json') | list)
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "hosts/\1/log-client-key"}') | map('from_json') | list)
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.pem", "ref": "farm/\1/log-relay-cert"}') | map('from_json') | list)
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/log-relay-key"}') | map('from_json') | list)
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/hub-key"}') | map('from_json') | list)
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/nats-publish-creds"}') | map('from_json') | list) }}
+      loop_control:
+        label: "{{ item.ref }}"

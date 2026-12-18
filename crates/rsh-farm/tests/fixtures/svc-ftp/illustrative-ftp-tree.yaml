@@ -1,0 +1,48 @@
+# UNVERIFIED — not captured from a reference system
+#
+# rsh-vfs manifest `vfs-manifest/illustrative-ftp-tree`: a small invented file-server tree for
+# the FTP service tests (user homes, an anonymous area with an upload directory). Modes,
+# owners, sizes and contents are plausible, not evidence.
+rules:
+  flavor: unix
+  case_sensitive: true
+  dotdot: physical
+  max_component_len: 255
+  max_path_len: 4096
+  max_depth: 64
+  max_symlink_hops: 40
+  dir_link_count: subdirs_plus_two
+  block_size: 4096
+defaults:
+  file_mode: "0644"
+  dir_mode: "0755"
+  symlink_mode: "0777"
+  uid: 0
+  gid: 0
+  owner: root
+  group: root
+  mtime: "2026-01-01T00:00:00Z"
+  dir_size: 4096
+  first_inode: 2
+entries:
+  - { path: /home/alice, type: dir, uid: 1000, gid: 1000, owner: alice, group: alice }
+  - path: /home/alice/notes.txt
+    type: file
+    uid: 1000
+    gid: 1000
+    owner: alice
+    group: alice
+    content: { inline: "quarterly backup moved to the nas\n" }
+  - path: /home/alice/backup.tar
+    type: file
+    uid: 1000
+    gid: 1000
+    owner: alice
+    group: alice
+    content: { inline: "illustrative archive bytes\n" }
+  - { path: /home/alice/link-etc, type: symlink, target: /etc }
+  - { path: /etc/passwd, type: file, content: { inline: "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n" } }
+  - { path: /srv/ftp/pub/README, type: file, content: { inline: "Public files of kestrel-01.example.test\n" } }
+  - { path: /srv/ftp/incoming, type: dir, mode: "0733" }
+  - { path: /LUMEN, type: dir }
+  - { path: /LUMEN/Public/report.pdf, type: file, content: { inline: "%PDF-1.4 illustrative\n" } }

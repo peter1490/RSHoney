@@ -1,0 +1,77 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Alert rules of the local demo (deploy/dev/demo), adapted from the alert stage's illustrative
+# pack (crates/rsh-workers/tests/fixtures/stage-alert/illustrative-rules.yaml). Written so that
+# each step of deploy/dev/demo/attack raises a named rule the end-to-end check looks for; not
+# calibrated on real traffic. Deduplication keys use pipeline- or farm-controlled fields only.
+format: 1
+pack: illustrative-demo
+version: 1
+description: "Illustrative demo pack: one rule per kind of activity the demo attack plays."
+rules:
+  - id: crit.internal-decoy
+    version: 1
+    severity: critical
+    title: "Internal decoy {{rshoney.decoy.id}} touched by {{source.ip}}"
+    summary: "{{$count}} firing(s); sessions {{$entities.session}}"
+    tags: [internal]
+    when:
+      all:
+        - { field: rshoney.decoy.exposure, eq: internal }
+        - { field: source.ip, exists: true }
+        - field: event.dataset
+          not_in: [rshoney.honeytoken, rshoney.alert, pipeline.session, pipeline.finding, pipeline.link]
+        - not: { field: rshoney.attribution.source_class, eq: own_tooling }
+    dedup: { by: [rshoney.decoy.id, source.ip] }
+
+  - id: high.honeytoken-trip
+    version: 1
+    severity: high
+    title: "Honeytoken presented to decoy {{rshoney.decoy.id}} by {{source.ip}}"
+    when:
+      all:
+        - { field: rshoney.pipeline.token_trip_count, gte: 1 }
+        - { field: event.dataset, ne: rshoney.honeytoken }
+    dedup: { by: [source.ip, rshoney.decoy.id] }
+
+  - id: low.bruteforce
+    version: 2
+    severity: low
+    title: "Brute force from {{source.ip}} on {{rshoney.decoy.id}}: {{$count}} attempts in {{$window}}"
+    # Attempts that carry a secret: an SSH client's `none` method probe is not a guess.
+    when:
+      all:
+        - { field: event.dataset, eq: rshoney.credential }
+        - not: { field: rshoney.credential.secret_kind, eq: none }
+    threshold: { window: 10m, by: [source.ip, rshoney.decoy.id], gte: 5 }
+
+  - id: low.credential-attempt
+    version: 1
+    severity: low
+    title: "Credential attempt as {{user.name}} on {{rshoney.decoy.id}}"
+    when: { field: event.dataset, eq: rshoney.credential }
+    dedup: { by: [source.ip, rshoney.decoy.id] }
+
+  - id: med.file-dropped
+    version: 1
+    severity: medium
+    title: "File written on decoy {{rshoney.decoy.id}} by {{source.ip}}"
+    when: { field: event.dataset, eq: rshoney.file }
+    dedup: { by: [source.ip, rshoney.decoy.id] }
+
+  - id: med.session-credentials
+    version: 1
+    severity: medium
+    title: "Session {{rshoney.session.id}} closed after {{session.counts.credentials}} credential attempts"
+    when:
+      all:
+        - { field: event.dataset, eq: pipeline.session }
+        - { field: session.counts.credentials, gte: 3 }
+    dedup: { by: [rshoney.session.id] }
+
+  - id: high.new-tool
+    version: 1
+    severity: high
+    title: "Tool {{$values}} seen for the first time"
+    when: { field: rshoney.attribution.tool, exists: true }
+    first_seen: { value: rshoney.attribution.tool }

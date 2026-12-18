@@ -1,0 +1,30 @@
+# {{ ansible_managed }} (role farm)
+[Match]
+Name={{ farm_tun_name }}
+
+[Network]
+ConfigureWithoutCarrier=yes
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+DHCP=no
+
+{% for prefix in farm_decoy_prefixes %}
+# Decoy prefix {{ prefix }}: local on this host, delivered through the TUN.
+[Route]
+Type=local
+Destination={{ prefix }}
+Table=local
+
+[RoutingPolicyRule]
+From={{ prefix }}
+Table={{ farm_decoy_route_table }}
+Priority=100
+
+{% endfor %}
+[Route]
+Destination=0.0.0.0/0
+Table={{ farm_decoy_route_table }}
+
+[Route]
+Destination=::/0
+Table={{ farm_decoy_route_table }}

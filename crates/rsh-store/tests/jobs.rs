@@ -1,0 +1,647 @@
+//! Retention and privacy jobs on seeded data, with a controlled clock (in-memory doubles).
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use rsh_base::{Env, TestEnv};
+use rsh_core::event::{CredentialDetail, DecoyBlock, Endpoint, SessionBlock, User};
+use rsh_core::ids::Id;
+use rsh_core::ports::ObjectStore;
+use rsh_core::{Dataset, Event, ExposureClass, Severity, Timestamp};
+use rsh_store::config::QueryLimits;
+use rsh_store::events::{
+    AggregateQuery, AggregateResult, Aggregation, DimFilter, EventBatch, EventStore, Filter,
+    MemoryEventStore, MetricValue, Rollup, RollupQuery, TimeRange,
+};
+use rsh_store::jobs::{Buckets, Jobs};
+use rsh_store::objects::{MemoryObjects, ObjectKind, ObjectStoreExt};
+use rsh_store::retention::RetentionPolicy;
+use rsh_store::state::model::{
+    Case, CaseItem, CaseItemKind, CaseStatus, ErasureRequest, ErasureStatus, Honeytoken,
+    ObjectRecord, TokenState, TokenTrip,
+};
+use rsh_store::state::{MemoryStateStore, StateStore, StateStoreExt};
+
+const ACTOR: &str = "system:retention";
+
+struct World {
+    env: Arc<TestEnv>,
+    events: MemoryEventStore,
+    state: MemoryStateStore,
+    captures: MemoryObjects,
+    samples: MemoryObjects,
+    policy: RetentionPolicy,
+}
+
+impl World {
+    fn new() -> Self {
+        let env = Arc::new(TestEnv::default());
+        let dyn_env: Arc<dyn Env> = env.clone();
+        Self {
+            events: MemoryEventStore::new(dyn_env.clone(), QueryLimits::default(), 100_000),
+            state: MemoryStateStore::new(dyn_env.clone()),
+            captures: MemoryObjects::new(dyn_env.clone()),
+            samples: MemoryObjects::new(dyn_env),
+            env,
+            policy: RetentionPolicy {
+                internal_events_days: Some(30),
+                ..RetentionPolicy::default()
+            },
+        }
+    }
+
+    fn jobs(&self) -> Jobs<'_> {
+        Jobs {
+            events: &self.events,
+            state: &self.state,
+            objects: Buckets::new()
+                .with(ObjectKind::Capture, &self.captures)
+                .with(ObjectKind::Sample, &self.samples),
+            policy: &self.policy,
+            actor: ACTOR,
+        }
+    }
+
+    fn now(&self) -> Timestamp {
+        Timestamp::now(self.env.as_ref())
+    }
+
+    fn ago(&self, days: u64) -> Timestamp {
+        self.now()
+            .checked_sub(Duration::from_secs(days * 86_400))
+            .unwrap()
+    }
+
+    async fn insert(&self, events: &[Event]) {
+        let (batch, rejected) = EventBatch::from_events(events, 1 << 20);
+        assert!(rejected.is_empty(), "{rejected:?}");
+        self.events.insert(&batch).await.unwrap();
+    }
+
+    async fn count(&self, range: TimeRange, filter: Filter) -> u64 {
+        match self
+            .events
+            .aggregate(&AggregateQuery {
+                range,
+                filter,
+                aggregation: Aggregation::Count,
+            })
+            .await
+            .unwrap()
+        {
+            AggregateResult::Count(n) => n,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn rollup_total(&self, rollup: Rollup, range: TimeRange, filters: Vec<DimFilter>) -> u64 {
+        let rows = self
+            .events
+            .rollup(&RollupQuery {
+                rollup,
+                range,
+                filters,
+                group_by: vec![],
+                order_by: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        rows.iter()
+            .filter_map(|r| match r.metrics.first() {
+                Some((_, MetricValue::Count(n))) => Some(*n),
+                _ => None,
+            })
+            .sum()
+    }
+
+    async fn object(
+        &self,
+        kind: ObjectKind,
+        data: &'static [u8],
+        f: impl FnOnce(&mut ObjectRecord),
+    ) -> ObjectRecord {
+        let store = match kind {
+            ObjectKind::Sample => &self.samples,
+            _ => &self.captures,
+        };
+        let stored = store.put(Bytes::from_static(data)).await.unwrap();
+        let mut r = ObjectRecord {
+            id: Id::generate(self.env.as_ref()),
+            kind,
+            sha256: stored.sha256.to_hex(),
+            size: i64::try_from(stored.size).unwrap(),
+            session_id: None,
+            severity: Some(Severity::Low),
+            flagged: false,
+            legal_hold: false,
+            source_ip: None,
+        };
+        f(&mut r);
+        self.state.create(ACTOR, &r).await.unwrap();
+        r
+    }
+
+    async fn case(&self, legal_hold: bool, items: &[(CaseItemKind, String)]) -> Case {
+        let c = Case {
+            id: Id::generate(self.env.as_ref()),
+            title: "incident".into(),
+            status: CaseStatus::Open,
+            severity: Severity::High,
+            summary: None,
+            assignee: None,
+            legal_hold,
+            closed_at: None,
+            retain_until: None,
+        };
+        self.state.create(ACTOR, &c).await.unwrap();
+        for (kind, r) in items {
+            let item = CaseItem {
+                id: Id::generate(self.env.as_ref()),
+                case_id: c.id,
+                item_kind: *kind,
+                item_ref: r.clone(),
+                note: None,
+                sha256: None,
+                added_by: None,
+            };
+            self.state.create(ACTOR, &item).await.unwrap();
+        }
+        c
+    }
+
+    async fn audit_actions(&self) -> Vec<String> {
+        self.state
+            .audit_records(0, 10_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.action)
+            .collect()
+    }
+}
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+fn event(at: Timestamp, dataset: Dataset, id: &str, src: &str) -> Event {
+    let mut e = Event::new(at, dataset);
+    e.event.id = Some(id.to_owned());
+    e.source = Some(Endpoint {
+        ip: Some(ip(src)),
+        ..Default::default()
+    });
+    e
+}
+
+fn credential(at: Timestamp, id: &str, user: &str) -> Event {
+    let mut e = event(at, Dataset::Credential, id, "203.0.113.50");
+    e.user = Some(User {
+        name: Some(user.into()),
+        ..Default::default()
+    });
+    e.rshoney.credential = Some(CredentialDetail {
+        service: Some("ssh".into()),
+        secret_hash: Some(format!("hmac-{id}")),
+        ..Default::default()
+    });
+    e
+}
+
+#[tokio::test]
+async fn credentials_expire_but_user_names_stay_in_aggregate() {
+    let w = World::new();
+    let old = w.ago(100);
+    let recent = w.ago(10);
+    let mut evs = Vec::new();
+    for (i, user) in ["root", "root", "admin", "oracle", "root"]
+        .iter()
+        .enumerate()
+    {
+        evs.push(credential(old, &format!("old-{i}"), user));
+    }
+    for i in 0..3 {
+        evs.push(credential(recent, &format!("new-{i}"), "pi"));
+    }
+    evs.push(event(old, Dataset::Http, "http-old", "203.0.113.51"));
+    w.insert(&evs).await;
+    let window = TimeRange::new(w.ago(120), w.now());
+    let users_before = w.rollup_total(Rollup::UsernameDaily, window, vec![]).await;
+    assert_eq!(users_before, 8);
+    assert_eq!(
+        w.rollup_total(Rollup::CredentialDaily, window, vec![])
+            .await,
+        8
+    );
+
+    let report = w.jobs().expire_credentials().await.unwrap();
+    assert_eq!(report.events_deleted, 5);
+    assert_eq!(report.cutoff, w.ago(90));
+    let all = w.count(window, Filter::All).await;
+    assert_eq!(
+        all, 4,
+        "3 recent credential events and the HTTP event remain"
+    );
+    // User names stay in aggregate; per-secret rows of the old day are gone.
+    assert_eq!(
+        w.rollup_total(Rollup::UsernameDaily, window, vec![]).await,
+        users_before
+    );
+    assert_eq!(
+        w.rollup_total(Rollup::CredentialDaily, window, vec![])
+            .await,
+        3
+    );
+
+    let again = w.jobs().expire_credentials().await.unwrap();
+    assert_eq!(again.events_deleted, 0);
+    let actions = w.audit_actions().await;
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| *a == "retention.credentials")
+            .count(),
+        2
+    );
+    assert!(w.state.verify_audit().await.unwrap().broken.is_none());
+}
+
+#[tokio::test]
+async fn downsample_rebuilds_settled_days_and_expires_old_data() {
+    let w = World::new();
+    let mut internal = event(w.ago(40), Dataset::Http, "internal-old", "10.1.2.3");
+    internal.rshoney.decoy = Some(DecoyBlock {
+        exposure: Some(ExposureClass::Internal),
+        ..Default::default()
+    });
+    let mut internal_recent = internal.clone();
+    internal_recent.timestamp = w.ago(5);
+    internal_recent.event.id = Some("internal-recent".into());
+    w.insert(&[
+        event(w.ago(400), Dataset::Http, "too-old", "203.0.113.1"),
+        event(w.ago(2_000), Dataset::Http, "ancient", "203.0.113.2"),
+        event(w.ago(3), Dataset::Http, "recent", "203.0.113.3"),
+        internal,
+        internal_recent,
+    ])
+    .await;
+    let ancient = TimeRange::new(w.ago(2_001), w.ago(1_999));
+    assert_eq!(
+        w.rollup_total(Rollup::EventsHourly, ancient, vec![]).await,
+        1
+    );
+
+    let report = w.jobs().downsample(7).await.unwrap();
+    let rebuilt = report.rebuilt.expect("days rebuilt");
+    assert_eq!(rebuilt.to.unix_seconds() % 86_400, 0);
+    assert!(rebuilt.to <= w.ago(2));
+    assert_eq!(
+        rebuilt.to.duration_since(rebuilt.from).unwrap(),
+        Duration::from_secs(7 * 86_400)
+    );
+    assert_eq!(report.events_expired, 2, "events past 395 days");
+    assert_eq!(
+        report.internal_events_expired, 1,
+        "internal events past 30 days"
+    );
+    // The hourly roll-up of the 2000-day-old event is past `aggregates_days` (1825).
+    assert_eq!(
+        w.rollup_total(Rollup::EventsHourly, ancient, vec![]).await,
+        0
+    );
+    // Rebuilding kept the recent day's counts.
+    let recent = TimeRange::new(w.ago(10), w.now());
+    assert_eq!(
+        w.rollup_total(Rollup::EventsHourly, recent, vec![]).await,
+        2
+    );
+
+    let again = w.jobs().downsample(7).await.unwrap();
+    assert_eq!(again.events_expired, 0);
+    assert_eq!(again.internal_events_expired, 0);
+    assert_eq!(
+        w.rollup_total(Rollup::EventsHourly, recent, vec![]).await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn captures_expire_unless_kept() {
+    let w = World::new();
+    let plain = w
+        .object(ObjectKind::Capture, b"plain capture", |_| {})
+        .await;
+    let flagged = w
+        .object(ObjectKind::Capture, b"flagged", |r| r.flagged = true)
+        .await;
+    let held = w
+        .object(ObjectKind::Capture, b"held", |r| r.legal_hold = true)
+        .await;
+    let severe = w
+        .object(ObjectKind::Capture, b"severe", |r| {
+            r.severity = Some(Severity::High)
+        })
+        .await;
+    let in_case = w.object(ObjectKind::Capture, b"in a case", |_| {}).await;
+    let in_session = w
+        .object(ObjectKind::Capture, b"session in a case", |r| {
+            r.session_id = Some("ses-42".into())
+        })
+        .await;
+    let locked = w
+        .object(ObjectKind::Capture, b"object-locked", |_| {})
+        .await;
+    let sample = w.object(ObjectKind::Sample, b"a sample", |_| {}).await;
+    w.case(
+        false,
+        &[
+            (CaseItemKind::Object, in_case.sha256.clone()),
+            (CaseItemKind::Session, "ses-42".into()),
+        ],
+    )
+    .await;
+    let locked_sha = rsh_core::Sha256Digest::parse(&locked.sha256).unwrap();
+    w.captures.set_legal_hold(&locked_sha, true).await.unwrap();
+
+    // Nothing is old enough yet.
+    let early = w.jobs().expire_captures().await.unwrap();
+    assert_eq!((early.examined, early.deleted), (0, 0));
+
+    w.env.advance(Duration::from_secs(31 * 86_400));
+    let fresh = w.object(ObjectKind::Capture, b"fresh", |_| {}).await;
+    let report = w.jobs().expire_captures().await.unwrap();
+    assert_eq!(report.examined, 5, "{report:?}");
+    assert_eq!(report.deleted, 1, "{report:?}");
+    assert_eq!(report.kept_severity, 1);
+    assert_eq!(report.kept_case, 2);
+    assert_eq!(report.kept_locked, 1);
+    assert!(!report.more);
+    let digest = |r: &ObjectRecord| rsh_core::Sha256Digest::parse(&r.sha256).unwrap();
+    assert!(!w.captures.exists(&digest(&plain)).await.unwrap());
+    assert!(
+        w.state
+            .get_any::<ObjectRecord>(plain.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for kept in [
+        &flagged,
+        &held,
+        &severe,
+        &in_case,
+        &in_session,
+        &locked,
+        &fresh,
+    ] {
+        assert!(w.captures.exists(&digest(kept)).await.unwrap(), "{kept:?}");
+        assert!(
+            w.state
+                .get::<ObjectRecord>(kept.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert!(
+        w.samples.exists(&digest(&sample)).await.unwrap(),
+        "samples untouched"
+    );
+
+    let again = w.jobs().expire_captures().await.unwrap();
+    assert_eq!(again.deleted, 0);
+    assert_eq!(again.examined, 4);
+    assert!(
+        w.audit_actions()
+            .await
+            .iter()
+            .any(|a| a == "objects.expire")
+    );
+}
+
+#[tokio::test]
+async fn erasure_by_source_spares_held_evidence() {
+    let w = World::new();
+    let day = w.ago(1);
+    let mut evs = Vec::new();
+    for i in 0..5 {
+        evs.push(event(
+            day,
+            Dataset::Http,
+            &format!("seven-{i}"),
+            "203.0.113.7",
+        ));
+    }
+    for i in 0..3 {
+        evs.push(event(
+            day,
+            Dataset::Ssh,
+            &format!("eight-{i}"),
+            "203.0.113.8",
+        ));
+    }
+    for i in 0..2 {
+        evs.push(event(
+            day,
+            Dataset::Http,
+            &format!("other-{i}"),
+            "198.51.100.1",
+        ));
+    }
+    let mut in_held_session = event(day, Dataset::Ssh, "eight-session", "203.0.113.8");
+    in_held_session.rshoney.session = Some(SessionBlock {
+        id: Some("ses-held".into()),
+        ..Default::default()
+    });
+    evs.push(in_held_session);
+    w.insert(&evs).await;
+    w.case(
+        true,
+        &[
+            (CaseItemKind::Event, "seven-0".into()),
+            (CaseItemKind::Session, "ses-held".into()),
+        ],
+    )
+    .await;
+    let net = |s: &str| s.parse::<ipnet::IpNet>().unwrap();
+    let gone = w
+        .object(ObjectKind::Capture, b"capture of .7", |r| {
+            r.source_ip = Some(net("203.0.113.7/32"))
+        })
+        .await;
+    let kept = w
+        .object(ObjectKind::Capture, b"held capture of .8", |r| {
+            r.source_ip = Some(net("203.0.113.8/32"));
+            r.legal_hold = true;
+        })
+        .await;
+    let other = w
+        .object(ObjectKind::Capture, b"capture of another", |r| {
+            r.source_ip = Some(net("198.51.100.1/32"))
+        })
+        .await;
+    let token = Honeytoken {
+        id: Id::generate(w.env.as_ref()),
+        kind: "aws-key".into(),
+        label: "decoy key".into(),
+        decoy_id: None,
+        placement: None,
+        fingerprint: "fp-1".into(),
+        state: TokenState::Tripped,
+    };
+    w.state.create(ACTOR, &token).await.unwrap();
+    let trip = TokenTrip {
+        id: Id::generate(w.env.as_ref()),
+        token_id: token.id,
+        tripped_at: day,
+        source_ip: Some(net("203.0.113.7/32")),
+        event_key: None,
+        detail: serde_json::json!({}),
+    };
+    w.state.create(ACTOR, &trip).await.unwrap();
+    let request = ErasureRequest {
+        id: Id::generate(w.env.as_ref()),
+        subject: net("203.0.113.0/28"),
+        requested_by: None,
+        reason: "data subject request".into(),
+        status: ErasureStatus::Pending,
+        report: serde_json::json!({}),
+        completed_at: None,
+    };
+    w.state.create(ACTOR, &request).await.unwrap();
+    let window = TimeRange::new(w.ago(3), w.now());
+    let src = |a: &str| {
+        vec![DimFilter {
+            dim: "source_ip".into(),
+            values: vec![a.into()],
+        }]
+    };
+    assert_eq!(
+        w.rollup_total(Rollup::SourceDaily, window, src("203.0.113.7"))
+            .await,
+        5
+    );
+
+    let report = w.jobs().erase_source(request.id).await.unwrap();
+    assert_eq!(report.events_deleted, 7, "{report:?}");
+    assert_eq!(report.objects_deleted, 1);
+    assert_eq!(report.objects_held, 1);
+    assert_eq!(report.token_trips_deleted, 1);
+    assert_eq!(report.rollup_addresses, 2);
+    let block = Filter::Cidr {
+        column: "source_ip".into(),
+        value: "203.0.113.0/28".into(),
+    };
+    assert_eq!(
+        w.count(window, block.clone()).await,
+        2,
+        "held event and held session remain"
+    );
+    assert_eq!(w.count(window, Filter::All).await, 4);
+    assert_eq!(
+        w.rollup_total(Rollup::SourceDaily, window, src("203.0.113.7"))
+            .await,
+        0
+    );
+    assert_eq!(
+        w.rollup_total(Rollup::SourceDaily, window, src("203.0.113.8"))
+            .await,
+        0
+    );
+    assert_eq!(
+        w.rollup_total(Rollup::SourceDaily, window, src("198.51.100.1"))
+            .await,
+        2
+    );
+    let digest = |r: &ObjectRecord| rsh_core::Sha256Digest::parse(&r.sha256).unwrap();
+    assert!(!w.captures.exists(&digest(&gone)).await.unwrap());
+    assert!(w.captures.exists(&digest(&kept)).await.unwrap());
+    assert!(w.captures.exists(&digest(&other)).await.unwrap());
+    assert!(w.state.get::<TokenTrip>(trip.id).await.unwrap().is_none());
+    let stored = w
+        .state
+        .get::<ErasureRequest>(request.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.record.status, ErasureStatus::Completed);
+    assert_eq!(stored.record.report["events_deleted"], 7);
+    assert!(
+        w.audit_actions()
+            .await
+            .iter()
+            .any(|a| a == "erasure.execute")
+    );
+
+    let again = w.jobs().erase_source(request.id).await.unwrap();
+    assert_eq!(again.events_deleted, 0);
+    assert_eq!(again.objects_deleted, 0);
+    assert_eq!(again.objects_held, 1);
+    assert!(w.state.verify_audit().await.unwrap().broken.is_none());
+}
+
+#[tokio::test]
+async fn legal_hold_propagates_to_objects() {
+    let w = World::new();
+    let obj = w.object(ObjectKind::Capture, b"evidence", |_| {}).await;
+    let session_obj = w
+        .object(ObjectKind::Sample, b"sample from the session", |r| {
+            r.session_id = Some("ses-7".into())
+        })
+        .await;
+    let a = w
+        .case(
+            false,
+            &[
+                (CaseItemKind::Object, obj.sha256.clone()),
+                (CaseItemKind::Session, "ses-7".into()),
+            ],
+        )
+        .await;
+    let b = w
+        .case(false, &[(CaseItemKind::Object, obj.sha256.clone())])
+        .await;
+    let digest = |r: &ObjectRecord| rsh_core::Sha256Digest::parse(&r.sha256).unwrap();
+
+    let r = w.jobs().set_case_legal_hold(a.id, true).await.unwrap();
+    assert_eq!(r.records_updated, 2, "{r:?}");
+    assert_eq!(r.storage_holds_applied, 2);
+    assert!(w.captures.legal_hold(&digest(&obj)).await.unwrap());
+    assert!(w.samples.legal_hold(&digest(&session_obj)).await.unwrap());
+    let rec = w.state.get::<ObjectRecord>(obj.id).await.unwrap().unwrap();
+    assert!(rec.record.legal_hold);
+    assert!(
+        w.state
+            .get::<Case>(a.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .record
+            .legal_hold
+    );
+    // Idempotent.
+    let again = w.jobs().set_case_legal_hold(a.id, true).await.unwrap();
+    assert_eq!(again.records_updated, 0);
+
+    // A second held case keeps the shared object held when the first is released.
+    w.jobs().set_case_legal_hold(b.id, true).await.unwrap();
+    let r = w.jobs().set_case_legal_hold(a.id, false).await.unwrap();
+    assert_eq!(
+        r.records_updated, 1,
+        "only the session object is released: {r:?}"
+    );
+    assert!(w.captures.legal_hold(&digest(&obj)).await.unwrap());
+    assert!(!w.samples.legal_hold(&digest(&session_obj)).await.unwrap());
+    w.jobs().set_case_legal_hold(b.id, false).await.unwrap();
+    assert!(!w.captures.legal_hold(&digest(&obj)).await.unwrap());
+    assert!(w.captures.delete(&digest(&obj)).await.unwrap());
+    assert!(
+        w.audit_actions()
+            .await
+            .iter()
+            .any(|a| a == "case.legal_hold")
+    );
+}

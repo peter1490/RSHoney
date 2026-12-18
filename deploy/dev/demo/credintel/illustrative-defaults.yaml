@@ -1,0 +1,18 @@
+# UNVERIFIED — not captured from a reference system.
+#
+# Illustrative default-credential list for the local demo. The products, user names and
+# passwords are invented; this is NOT a list of real product defaults.
+descriptors:
+  - id: illustrative-gateway-admin
+    product: illustrative-gateway
+    username: admin
+    password: admin
+    source: invented for the local demo
+  - id: illustrative-any-root
+    username: root
+    password: root
+    source: invented for the local demo
+  - id: illustrative-any-postgres
+    username: postgres
+    password: postgres
+    source: invented for the local demo

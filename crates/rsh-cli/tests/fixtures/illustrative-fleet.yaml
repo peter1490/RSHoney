@@ -1,0 +1,45 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative fleet definition for the rsh tests: documentation address ranges and invented
+# names only. Object shapes follow schemas/openapi.json; the values are made up.
+version: 1
+sensors:
+  - id: sns_0aaaaaaaaaaaaaaaaaaaaaaaaa
+    name: edge-1
+    group: eu-west
+    addresses: [198.51.100.10, 198.51.100.11]
+    tunnel_public_key: illustrative-not-a-key
+    state: active
+farm_nodes:
+  - name: farm-1
+    max_sessions: 64
+    state: active
+twin_pools:
+  - name: linux-pool
+    hypervisor: firecracker
+    image: illustrative-image
+    image_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    min_warm: 1
+    max_size: 4
+    idle_timeout_seconds: 300
+    max_session_seconds: 1800
+    limits: {vcpus: 1, memory_mib: 512, disk_mib: 2048, bandwidth_kbps: 1024}
+personas:
+  - id: prs_0aaaaaaaaaaaaaaaaaaaaaaaaa
+    persona: web-1
+    host: {hostname: web-1, fqdn: web-1.corp.example}
+    os: {family: linux, name: Illustrative Linux, version: "1.0"}
+    timezone: Europe/Paris
+    install_date: "2025-01-01T00:00:00Z"
+    last_boot: "2026-11-30T06:00:00Z"
+decoys:
+  - id: dcy_0aaaaaaaaaaaaaaaaaaaaaaaaa
+    name: web-1
+    persona: prs_0aaaaaaaaaaaaaaaaaaaaaaaaa
+    profiles:
+      - profile: illustrative-web@1.0
+        surfaces: [{port: 443, protocol: https}]
+    addresses: [198.51.100.10]
+    sensor_group: eu-west
+    exposure: internal
+    lifecycle: active
+    labels: {campaign: illustrative}

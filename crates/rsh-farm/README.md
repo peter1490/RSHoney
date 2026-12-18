@@ -1,0 +1,497 @@
+# rsh-farm — the farm node
+
+The process that *is* the decoys. It converges on the signed fleet desired state, accepts
+connections for the decoys assigned to it, runs every connection through one recorded and
+instrumented session pipeline (from kernel sockets or, with `frontend.kind: tunnel`, from
+thin sensors that forward packets over WireGuard to a userspace TCP/IP stack), serves the protocol (today HTTP/HTTPS backed by the profile
+runtime, and the shell, mail and datagram services listed in `SERVICES.md`), hands
+unanswerable sessions (HTTP misses, or whole streams listed in `twins.stream`) to a twin when
+policy allows, and enforces the kill
+switches and the fail-closed twin gate. A farm node holds only a write-only bus credential and
+never accepts pushed configuration: it pulls a signed document and verifies it.
+
+## Layout
+
+| Module | Role |
+|---|---|
+| `config` | `NodeConfig`: one YAML file plus `RSH_*` overrides; `validate()` |
+| `desired` | `DesiredStateManager`: file or control-plane URL (reqwest + rustls/ring, `Authorization: Bearer` node token), Ed25519 verification against pinned keys, rollback protection, last good state on disk |
+| `catalog` | Local documents by name: personas, profile bundles (manifest hash, optional digest pin, signature slot), TLS personas, certificates (generated once, cached under the state dir), HTTP/2 and NTLM personas, service descriptors; `ReadScope` records the documents a build read |
+| `decoy` | `BuiltDecoy`: one immutable decoy version (routes, session token, kill state, documents read); `input_fingerprint` |
+| `reconcile` | `Reconciler`: per-decoy build, atomic routing-table swap, rollback to the previous version on failure, report; `stale()` lists decoys whose inputs changed on disk |
+| `frontend` | `Frontend` trait (streams; datagrams on a channel of their own; decoy resolved from the local address); `socket` (kernel sockets, `bind_map`, ephemeral ports for tests), `channel` (in-memory), `data` (data listeners), `tunnel` (below) |
+| `frontend::tunnel` | `TunnelFrontend`: rsh-edge hub (WireGuard) + one rsh-netstack stack per decoy address; `config`, `sensors` (authorisation plan, address ownership, stack personas), `flows` (reflection and amplification guard), `events` (`TunnelEvent`, `TunnelMetrics`), `check` (`--check` part), `host` (stacks, streams, datagrams, data listeners) |
+| `handover` | Stream hand-over to a twin for any TCP protocol listed in `twins.stream` (twin first, relay from the first byte) |
+| `logging` | JSON log subscriber with per-target caps (`async_nats` at most `info`, whatever `RUST_LOG` says) |
+| `budget` | Global slots (accept back-pressure), per-source budget, per-decoy cap, per-surface cap |
+| `datagram` | Datagram budgets (`InFlight`: per surface, per source), `PeerGuard` (no reflection, bounded amplification, for replies and timer sends), `DatagramTelemetry` (aggregation of the node's per-datagram events) |
+| `session` | `Pipeline`: ids, recorder, counters, connection-open event, service in its own task (panic isolation), max duration, recording finished, summary event with the manifest reference; datagram path (guard, aggregate sessions, unsolicited sends) |
+| `events` | `BusEventSink` over rsh-bus `SpoolingPublisher` (never blocks, spools to disk, replays; `Rsh-Producer-Id`, per-producer sequence); `Emitter` stamps decoy, session, source, node and response-source annotations; `event_dropped` |
+| `sequence` | `EventSequencer`: strictly increasing `event.sequence` per producer, never reused across restarts (block reservation on disk) |
+| `objects` | S3-compatible recording sink (`S3SinkConfig`, rsh-store `S3ObjectStore`) behind `SpoolingObjectSink` (bounded local spool, drained later, explicit full policy) |
+| `refusals` | `RefusalReporter`: rate-limited `budget_refused` events |
+| `services` | `Service`/`ServiceInstance` traits, `registry`, `http/` (see `SERVICES.md`) |
+| `shared` | Helpers every service family uses, built whatever features are on: `auth::HoneyAuth` (AuthPolicy from persona accounts; native CRAM-MD5, APOP and NTLM verification, `ProofVerifier` registry; substring redaction of honey passwords), `credentials` (credential events, `SecretGuard`, NTLM factories), `facts` (fact sources, placeholders, `persona_with_facts`), `descriptor`, `text` (event caps, labels), `pump` (event queues, stored objects), `tls` (TLS resolution, handshake capture, StartTLS), `overlay` (rsh-vfs overlays in the state store), `window` and `datagram` (datagram aggregation), `env`, `state` (per-actor store: memory or bus KV), `handlers` (WASM host via rsh-script), `honeytokens`, and the family modules `sqlcommon`, `dbcommon`, `mail`, `windows`; see `SERVICES.md` |
+| `twin` | `TwinManager` over rsh-twin (pool, qualification, probes), `TwinGate` (fail-closed), recorder and fake-internet probes |
+| `safety` | Node and per-decoy kill switches (manual, desired state, kill file, kill directory, SIGUSR1) |
+| `refusals`, `metrics` | see above; counters for every refusal, drop and guard decision |
+| `metrics`, `ops` | Counters and gauges; `/metrics`, `/healthz`, `/readyz` on a separate loopback listener |
+| `check` | `--check`: validates config, signature, catalogue and every decoy build without binding anything |
+| `node` | `Node::start(config, NodeOptions) -> NodeHandle`; `NodeHandle::shutdown()` drains with a deadline |
+
+## Public API
+
+```rust
+let handle: NodeHandle = Node::start(config: NodeConfig, options: NodeOptions).await?;
+// NodeOptions { env, publisher, kv, object_sink, object_uploader, frontend, sources, services,
+//               twin_probes, manifest_signer, ops, signals } — NodeOptions::new(env)
+handle.poll_now().await -> Result<Option<ReconcileReport>, FarmError>;  // also reloads changed documents
+handle.reload().await -> Option<ReconcileReport>;                       // same as SIGHUP
+handle.report() / generation() / bound(&Endpoint) / readiness() / metrics_text();
+handle.datagram_state() -> (GuardStats, TelemetryStats);  handle.object_spool();
+handle.safety() -> &Arc<Safety>;  handle.sync_safety();  handle.twins();
+handle.shutdown().await -> ShutdownReport { drained, cancelled };
+rsh_farm::check::check(&NodeConfig, Arc<dyn Env>).await -> CheckReport;   // .tunnel: Option<TunnelCheck>
+handle.tunnel() -> Option<&Arc<TunnelFrontend>>;
+
+// frontend::tunnel (built by Node::start when frontend.kind is tunnel)
+TunnelFrontend::start(&FrontendConfig, Arc<Catalog>, Arc<dyn Env>).await -> Result<Arc<Self>, FarmError>;
+tunnel.local_addr() / public_key() / events() -> Vec<TunnelEvent> / metrics() -> &TunnelMetrics / config();
+tunnel.status().await -> TunnelStatus { sensors, hub, hub_inbound_dropped, flows, hosts };
+tunnel.set_desired(&DesiredState).await;      // called by the node at every apply
+tunnel.publish_events(Arc<dyn EventSink>, node: String, Arc<dyn Env>);  // rshoney.tunnel on the bus
+tunnel.render_metrics(&mut String);           // rsh_farm_tunnel_* (part of handle.metrics_text())
+tunnel::sensors::{plan(&TunnelConfig, Option<&DesiredState>) -> SensorPlan, routes(..), stack_personas(..)};
+tunnel::flows::FlowTable::{new(FlowLimits), inbound(..), egress(..) -> Result<Arc<str>, EgressRefusal>, sweep(now)};
+tunnel::check::check(&TunnelConfig, &Catalog, Option<&DesiredState>, served: &[IpAddr], env) -> TunnelCheck;
+
+// handover (applied by the decoy build when twins.stream is set)
+handover::wrap(inner, &Decoy, &Surface, Option<&Arc<DecoyTwin>>, Option<&Arc<TwinManager>>,
+               Option<&StreamHandoverConfig>) -> Option<Arc<dyn ServiceInstance>>;
+// twin (desired-state pools, egress, qualification facts)
+twin::apply_pool_sizing(&mut TwinsSection, &[TwinPoolSpec]) -> Vec<String>;   // before the pool starts
+twins.set_desired(&DesiredState) -> Vec<String>;  twins.pool_sizing(pool) -> Option<PoolSizing>;
+twins.egress_check(&Decoy, &TwinKind) -> (Result<(), String>, Vec<String>);
+twin::fetch_policy(&FetchPolicy, &grants, &sessions) -> FetchPolicy;  twin::TwinDirectory (SessionDirectory);
+twins.note_actor(decoy, actor, QualifiedActor);  twins.first_byte_facts(decoy, actor, peer, session, exposure) -> SessionFacts;
+twin::ActorFactsSink::new(Arc<dyn EventSink>, Arc<TwinManager>)  // EventSink: feeds note_actor
+NodeHoneytokens::with_platform_minter(self, &HoneytokensSection, state_dir, env) -> Result<Self, FarmError>;
+logging::{subscriber(spec: Option<&str>, writer) -> impl Subscriber, init(), within_caps(&Metadata)};
+
+pub trait Frontend { fn name(); fn set_endpoints(Vec<Endpoint>) -> Vec<EndpointStatus>; fn bound();
+                     fn take_inbound() -> Option<mpsc::Receiver<Inbound>>;
+                     fn take_datagrams() -> Option<mpsc::Receiver<Inbound>>; fn counters(); fn shutdown() }
+pub trait Service { fn name(); fn protocols(); fn transports(); fn build(&DecoyContext) -> Arc<dyn ServiceInstance> }
+pub trait ServiceInstance { fn profile(); fn warnings(); fn serve(io, SessionCtx) -> SessionEnd;
+                            fn datagram(DatagramIn, SessionCtx) -> Vec<Bytes>;
+                            fn wants_tick() -> bool; fn tick(now, TickCtx) -> Vec<DatagramOut>; fn shutdown(TickCtx) }
+Emitter::event_dropped(&self, queue: &str);  Emitter::flush_dropped().await;
+HoneyAuth::{decide, with_verifier(scheme, Arc<dyn ProofVerifier>), has_password, accept_engine_verified};
+objects::{SpoolingObjectSink::open(ObjectSpoolConfig, Arc<dyn ObjectUploader>, Arc<Metrics>, Arc<dyn Env>),
+          StoreUploader::new(Arc<dyn ObjectStoreExt>, expirable), s3_store(&S3SinkConfig, env, lookup)};
+sequence::EventSequencer::{open(state_dir, env, metrics), next(), close()};
+```
+
+Binary: `rsh-farm --config /etc/rsh-farm/farm.yaml` (or `RSH_FARM_CONFIG`), `--check` prints a
+JSON `CheckReport` and exits 0 only when usable. JSON logs on stderr (`RUST_LOG`). SIGTERM or
+SIGINT drains; SIGUSR1 engages the node kill switch; SIGHUP rebuilds the decoys whose
+catalogue documents changed.
+
+## Configuration reference
+
+Top-level sections (all `deny_unknown_fields`): `node` (name, state_dir, assignment
+`all`/`labelled` on label `rsh.farm-node`), `desired_state` (file | url + ca_file +
+token_file, poll_interval_ms, timeout_ms, max_document_bytes, trusted_keys `key_id → hex`),
+`catalog`
+(personas, bundles `name@version → path | {path, sha256}`, bundle_keys,
+require_bundle_signature, tls_personas, certificates, h2_personas, h2_by_profile,
+ntlm_personas, ntlm_by_profile, descriptors, plus `*_dir` variants), `frontend` (kind
+`socket`/`tunnel`, bind_map, ephemeral_ports, accept_queue, datagram_queue 1024,
+max_datagram_bytes, `data_listeners` (see `SERVICES.md`), `tunnel` (below)),
+`limits` (max_sessions, max_sessions_per_source 64, max_sessions_per_decoy 512,
+max_sessions_per_surface 256 — capped at three quarters of the decoy's cap —, max_session_ms
+30 min, drain_deadline_ms 10 s, over_budget `close`/`reset`, max_datagrams_in_flight,
+`datagram` {max_in_flight_per_surface 128, max_in_flight_per_source 16, tick_interval_ms 100,
+tick_timeout_ms 1000, max_sends_per_tick 256, peer_window_ms 120000, max_peers 16384,
+max_pairs_per_peer 8, amplification_ratio 12, amplification_allowance_bytes 4096, `events`
+{window_ms 60000, full_per_source 16, max_sources 1024, burst 200, per_sec 50}},
+`refusal_events` {window_ms 60000, max_sources 4096, burst 20, per_sec 5}), `bus` (kind
+`memory`/`nats`, nats, spooling (its `producer_id` defaults to the node name with characters
+outside `[A-Za-z0-9_-]` replaced by `_`), subject_prefix, redact_secrets), `recorder` (sink
+`memory`/`dir`/`s3`, config, signing_key_file, key_id), `state` (kind `memory`/`bus_kv`,
+max_entries, bucket, actor_key `source_address`/`source_prefix`/`none`), `twins` (driver
+`memory`/`docker`, pool, kind_by_pool, node_rules, watchlist, exchange, replay limits,
+maintain_interval_ms, auto_rearm, `stream` (below)), `fakenet`, `safety` (kill_file, decoy_kill_dir,
+check_interval_ms), `ops` (listen, default 127.0.0.1:9101; non-loopback refused unless
+allow_non_loopback), `http` (default_conn_policy, store_bodies_from, handlers,
+ntlm_verdict_mechanisms (profile extractor mechanisms that take the NTLM exchange's verdict;
+empty: off), `handler_state` {enabled (true), max_vars 64, max_key_bytes 128,
+max_value_bytes 4096, session_ttl_secs 86400, actor_ttl_secs 2592000}: WASM handler state
+kept in the state store), `honeytokens` (values, key_file, derived_hex_digits; keyring_file
+and kinds_file (the platform's rsh-honeytoken keyring and kind descriptors, the pipeline's
+files: tokens whose kind maps to a descriptor are minted, not derived), kinds (declared kind
+→ descriptor), tokens (`<pack>/<token>` → descriptor), min_tag_bits 20, max_placements
+65536; placements kept in `state_dir/honeytoken-placements.json`).
+
+**Desired state and twins.** `twin_pools` size the twin kinds (`kind_by_pool`, else the pool
+name): at start, from the last good desired state, warm twins `min(min_warm, max_twins)`,
+twins `min(max_twins, max_size)`, session and idle limits and per-twin limits (`vcpus` ×
+1000 millicores, memory, disk, bandwidth) the smaller of node and desired; at every apply,
+`max_size` caps the pool's sessions in use (0 refuses), `max_session_seconds` ends a twin
+session (watchdog) and caps relays, `idle_timeout_seconds` caps relay idle time. A changed
+`min_warm` waits for the next start (warning). Decoy egress modes are mapped onto twin
+networks (`SERVICES.md`, stream hand-over).
+
+Environment: `RSH_NODE_NAME`, `RSH_STATE_DIR`, `RSH_DESIRED_STATE_FILE`, `RSH_DESIRED_STATE_URL`,
+`RSH_DESIRED_STATE_CA_FILE`, `RSH_DESIRED_STATE_TOKEN_FILE`, `RSH_METRICS_LISTEN`,
+`RSH_NATS_URL`, `RSH_NATS_USER`, `RSH_NATS_PASSWORD` (read from the environment at connect
+time, never logged), `RSH_S3_ENDPOINT`, `RSH_S3_REGION` (override the S3 sink; reported as
+unused when the sink is not `s3`), `RSH_S3_ACCESS_KEY_ID`, `RSH_S3_SECRET_ACCESS_KEY` (used
+when the sink names no credential file; read at start, never logged).
+
+**Recording sink `s3`.** `recorder.sink: {kind: s3, endpoint, region (us-east-1), bucket,
+key_prefix, path_style (true), access_key_id_file, secret_access_key_file, ca_file,
+expirable (false), request_timeout_ms (60000), spool: {dir, max_bytes (1 GiB), max_objects
+(100000), on_full: refuse | drop_oldest, retry_initial_ms (500), retry_max_ms (30000)}}`.
+Every object is written to the local spool first (`tmp/`, then `ready/<sha256>`), so a
+session never waits for the store; a drainer uploads oldest first with exponential backoff
+and deletes after the store acknowledged it (the store verifies the digest). Unfinished
+writes are deleted at start; finished ones left by an earlier run are uploaded. When the
+spool is full, `refuse` fails the commit (the recorder reports a storage failure and the twin
+gate closes) and `drop_oldest` deletes the oldest waiting object; both are counted
+(`objects_spool_refused`, `objects_spool_evicted`). Credentials come from the files or the
+environment variables above; errors name the file or variable, never the value; `--check`
+builds the client.
+
+**Node token.** With `desired_state.url`, `token_file` is required: its content (trimmed,
+visible ASCII, at most 4 KiB) is sent as `Authorization: Bearer <token>` on every pull and
+re-read at each pull (rotation in place). HTTP 401/403 is reported as `node token: the
+control plane refused this node's token (HTTP 401)`; `--check` reports it, or a missing or
+malformed file, as an error even when a last good copy exists; the running node keeps its
+current state and counts it (`desired_state_refused`).
+
+**Tunnel frontend (`frontend.kind: tunnel`).** Thin sensors (rsh-edge) capture the packets
+sent to decoy addresses on their segment and forward them through WireGuard to the node,
+which answers as the decoy from a userspace TCP/IP stack (rsh-netstack) and feeds the same
+session pipeline as the socket frontend, with the attacker's true address and the original
+destination address and port.
+
+```text
+ attacker ──▶ sensor (rsh-edge; owns decoy addresses 192.0.2.10, 192.0.2.11)
+                │ WireGuard over UDP (sensor dials the node)
+                ▼
+ node: hub on frontend.tunnel.listen ─▶ dispatcher ─▶ stack 192.0.2.10 ─▶ session pipeline
+                ▲                        (inbound      stack 192.0.2.11 ─▶ …
+                │                         guards)      companion stacks (data listeners)
+                └───── egress guard ◀───────────────── every packet a stack sends
+```
+
+`frontend.tunnel` (`deny_unknown_fields`; only `listen` and `private_key_file` required):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `listen` | — | UDP address the hub binds; sensors connect to it |
+| `private_key_file` | — | hub WireGuard key, base64, mode 0600 or stricter; never logged (errors name the path) |
+| `sensors_from` | `desired_state` | `desired_state` (`DesiredState.sensors`), `config` (`sensors` below) or `both` (desired state wins on a shared id) |
+| `sensors` | `[]` | `{id, public_key, addresses: [ip…], preshared_key_file?}` |
+| `sensor_groups` | `[]` (all) | only desired-state sensors of these groups |
+| `preshared_key_files` | `{}` | sensor id → PSK file (0600) for desired-state sensors |
+| `stack_personas` | — | `{default, by_persona: {persona → netstack descriptor}, by_address: {ip → descriptor}}`; a decoy label `rsh.net-persona` wins over both maps |
+| `surface` | rsh-netstack default | port-state template of every decoy address (closed/filtered ports, filtered reply, ICMP echo); its `open` lists are ignored, the decoy's endpoints are the open ports |
+| `uptime` | `{min_secs: 259200, max_secs: 3456000}` | range the uptime (TCP timestamps) of a new address is drawn from; the address's boot time is kept (`state_dir/kept/tunnel-boot/<address>`), so a stack rebuild or a node restart continues the same uptime |
+| `socket_for_unowned` | `false` | bind endpoints no sensor carries on kernel sockets (else reported unbound) |
+| `hub` | rsh-edge `HubLimits` | `max_sensors` 4096, `handshake_rate` 100/s, `liveness_timeout_secs` 35, `inbound_queue` 8192, `outbound_queue` 8192, `max_probe_reply` 9000 |
+| `stack` | per address | `max_connections` 1024, `max_half_open` 256, `max_half_open_per_source` 32, `max_connections_per_source` 64, `max_time_wait` 512, `max_reassembly_segments` 32, `max_buffered_bytes` 16 MiB, `max_events_per_call` 256, `rate_limit_buckets` 1024, `max_transmit_per_call` 1024 |
+| `bridge` | | `stream_rx_buffer` 64 KiB, `stream_tx_buffer` 64 KiB, `accept_queue` 16, `udp_queue` 256, `udp_reply_queue` 256 |
+| `limits.max_addresses` | 256 | decoy addresses served through the tunnel |
+| `limits.max_inner_packet` | 65535 | larger inner packets are dropped |
+| `limits.per_sensor_pps` / `per_sensor_burst` | 20000 / 40000 | inbound token bucket per sensor |
+| `limits.max_flows` / `max_pairs_per_flow` | 65536 / 8 | remote addresses remembered by the egress guard, decoy addresses per remote |
+| `limits.flow_idle_ms` | 600000 | a remote silent this long can no longer be answered |
+| `limits.amplification_ratio` / `amplification_allowance_bytes` | 12 / 4096 | bytes a spoofable reply may total per (remote, decoy address): allowance + ratio × bytes in |
+| `limits.unpredictable_isn_bits` | 24 (≤ 32) | a stack persona whose initial sequence numbers carry fewer unpredictable bits (a counter, a constant, a small random increment) is *predictable*: every packet its addresses send, established segments included, counts against the amplification budget |
+| `limits.stack_queue` | 1024 | packets queued to one stack (beyond: dropped and counted) |
+| `limits.events_kept` | 1024 | tunnel events kept for `events()` |
+| `limits.not_owned_event_interval_ms` | 10000 | at most one `address_not_owned` event per sensor in this interval |
+| `limits.client_syns_kept` | 4096 | client SYNs (to open ports) kept until their connection reaches the node, which attaches it to the connection-open event; oldest forgotten first (0: none kept) |
+| `limits.bus_queue` | 1024 | tunnel events queued for the bus (`rshoney.tunnel`); beyond: counted in `events_unpublished` |
+
+Sensors are reconciled at every desired-state apply: new keys are authorised, removed,
+`retired` or re-keyed sensors are revoked and their flows forgotten at once (a `down` sensor
+stays authorised). An address claimed by two sensors is served through neither
+(`address_conflict`). Stack personas come from `netstack` descriptors in the catalogue.
+Every refusal is a counter `rsh_farm_tunnel_<name>`: inbound `packets_in`,
+`packets_to_stack`, `dropped_{oversize, sensor_rate, unparsable, not_owned, conflict, martian,
+no_host, flow_table_full, stack_queue}`; egress `packets_out`, `egress_{no_flow,
+amplification, bad_source, unparsable, hub_refused}`, `egress_predictable_isn` (established
+segments budgeted because the persona's ISNs are predictable); `streams_accepted`,
+`datagrams_{received, dropped}`, `datagram_replies_dropped`, `stack_client_syns`,
+`stack_anomalies`, `stack_events_dropped`, `limit_{connections, half_open, time_wait,
+reassembly, buffers, backlog, other}`, `hosts_{started, stopped}`, `host_failures`,
+`sensors_{authorised, refused, revoked}`, `sensor_{up, down, roamed}`, `heartbeats`,
+`address_conflicts`, `data_listeners_opened`, `hub_restarts`, `events_{published,
+unpublished}`, `client_syns_{kept, evicted}`; gauges `flow_sources`, `flow_pairs`, `hosts`,
+`data_listeners_open`, and the hub's own counters as `rsh_farm_tunnel_hub_*`. Tunnel events
+(`TunnelEvent`, tagged `event`: `sensor_authorised`, `sensor_refused`, `sensor_up`,
+`sensor_down`, `sensor_roamed`, `sensor_revoked`, `heartbeat`, `address_conflict`,
+`address_not_owned`, `host_started`, `host_stopped`, `hub_restarted`) are logged as JSON at
+target `rsh_farm::tunnel`, kept in a ring, and published on the bus as dataset
+`rshoney.tunnel` (`TunnelFrontend::publish_events`, called by the node with its event sink). `--check` adds a `tunnel` object (listen, hub public
+key, sensors, addresses, errors, warnings): unreadable key or PSK files, refused sensors,
+more sensors than `hub.max_sensors`, address conflicts, persona documents that do not build
+(for each address family they serve), more addresses than `limits.max_addresses`, and a warning for
+every stack persona with predictable initial sequence numbers (naming its addresses).
+A stack persona document edited in place is read again at the next reconcile: when it
+changed, the address's running stack takes it (`set_persona`: connections in progress keep
+the old one); a document that no longer loads keeps the running persona, with a warning.
+
+**Stream hand-over (`twins.stream`).** `protocols: {<surface protocol>: {service,
+mode: twin_first, on_refusal: engine | close}}` and `relay` (rsh-twin `RelayLimits`:
+`max_duration_ms` 600000 — capped by the decoy's `max_session` —, `idle_timeout_ms` 120000,
+`max_bytes_to_twin` and `max_bytes_from_twin` 64 MiB, `chunk_size` 16384,
+`connect_timeout_ms` 5000, `shutdown_timeout_ms` 2000). A clear-text TCP surface whose
+protocol is listed, on a decoy with a twin grant, is relayed byte for byte from the first
+byte to `lease.endpoint(service)` of a lease the twin manager grants. A protocol with no
+engine in this build can be served by the relay alone (route `twin-relay`). Refused sessions
+(no qualification, pool exhausted, decoy cap, gate closed, a twin kind with a default route
+for a decoy whose egress is `deny_all`, unknown service) go to the engine or are closed.
+See `SERVICES.md`.
+
+## Persona and descriptor inputs (rule R1)
+
+Nothing fingerprintable is a constant in this crate. Banners, bytes, headers, delays, TLS
+behaviour, HTTP/2 settings and NTLM challenges come from: the persona (fact tree, accounts,
+certificates), the profile bundle (routes, flows, packs, connection policy), the TLS persona,
+the certificate template, the HTTP/2 persona and the NTLM persona named in the catalogue. The
+test persona `tests/fixtures/illustrative-persona-gw-edge-01.yaml` is illustrative and marked
+`UNVERIFIED`; the tests reference rsh-profile's, rsh-tls's and rsh-http2's illustrative
+fixtures in place.
+
+## Events
+
+Every event carries `rshoney.decoy` (id, persona, profile, exposure), `rshoney.session`,
+`source`/`destination`, the actor state key (`rshoney.actor.key`; rsh-core actor ids are
+assigned later by attribution); connection events add `rshoney.connection.farm_node`. Answers carry `rshoney.response.source`
+(`replica`/`twin`/`synthetic`) with `basis` `exact`/`class`/`degraded`/`twin`/`synthetic`
+and the route. HTTP events add JA4H, the HTTP/2 client fingerprint (Akamai format), profile
+annotations (credentials removed), vuln CVEs and attack stage, miss reason, twin refusal, and
+`rshoney.capture.request_body_sha256`. Credentials go only in `rshoney.credential` events
+(`honey_account`, `result`). TLS events carry JA3/JA4 and the stored ClientHello's hash.
+Honeytokens planted by a route produce `rshoney.honeytoken` (`emitted`, keyed value hash).
+Every session ends with a `rshoney.connection` `close` summary carrying byte counts, duration,
+close reason (`panic`, `max_duration`, …) and `rshoney.capture.manifest_sha256`. Datagrams
+beyond the per-source budget share an aggregate session closed by one summary
+(`event.action: datagram-summary`, `rshoney.connection.aggregate` with counts of datagrams,
+bytes, replies, timer sends and refused sends; overflow summaries carry no source). Node
+anomalies (`rshoney.anomaly`, protocol `farm` or the engine): `budget_refused` (rate-limited
+per source and window, plus a window summary) and `events_dropped` (a service queue dropped
+events; a few events per session, never one per drop).
+
+**Redaction.** The `Emitter` redacts every event before it is published: any honey password
+of the decoy's persona accounts (enabled or not) is replaced by `[redacted]` wherever it
+occurs as a substring of a string field, whichever service built the event
+(`shared::auth::HoneyAuth::redact_json`). Services also redact at the source (statement
+text, credential identity fields), so the central pass is a second line. Counters:
+`events_redacted`, `events_redaction_failed` (an event that could not be re-read is dropped,
+not published). The persona's fact tree given to documents and placeholders has no
+`accounts[].password` and no `certificates[].reference`.
+
+**Contract with the pipeline.** Every bus message carries `Content-Type`,
+`Rsh-Schema-Version: 1`, `Rsh-Producer-Id: <producer id>` and `Nats-Msg-Id: <event id>`
+(deduplication); the subject is `<subject_prefix>.<dataset suffix>`. `event.sequence` is
+strictly increasing per producer id and never reused across restarts: the node reserves
+blocks of 4096 numbers in `<state_dir>/event-sequence` (written atomically before use) and
+writes the exact next number at a clean shutdown, so a clean restart continues without a
+gap and a crash skips at most the rest of a block. Without a state directory the sequence
+starts from the current time in microseconds. Two nodes must not share a producer id.
+
+## Safety
+
+- Kill switches: node (manual, desired-state `FarmNode.state` draining/down/retired, kill file,
+  SIGUSR1) and per decoy (manual, file in `decoy_kill_dir`). Engaging one cancels the decoy's
+  sessions and resets new connections; a node kill also trips the twin gate.
+- Fail closed: a recorder storage failure (session sink error or recorder probe) or a
+  failed containment probe closes the twin gate and freezes the pool; replica traffic
+  continues (recorded best effort). The gate re-opens only by operator action
+  (`TwinManager::rearm`) unless `twins.auto_rearm`.
+- Outbound connections, all to configured addresses only: the NATS bus, the control-plane
+  URL, the object store (`recorder.sink` endpoint), twin endpoints taken from twin leases,
+  and the fake-internet probe on its loopback listener. No outbound connection is derived from
+  request content; `tests/it/safety.rs` checks this at runtime (absolute URIs, CONNECT, Host,
+  forwarding headers, HTTP/2 `:authority`) and statically (connect calls only in reviewed
+  modules).
+
+- Datagrams: no reflection (a reply or timer send goes only to a source that sent to that
+  decoy address within `peer_window_ms`), bounded amplification (bytes out to a source ≤
+  allowance + ratio × bytes in, replies and timers together), bounded state (`max_peers`,
+  `max_pairs_per_peer`, aggregation `max_sources`), separate queue and budgets per surface
+  and source so that a datagram flood or half-open stream flood on one surface leaves the
+  decoy's other surfaces answering (`tests/it/core_datagram.rs`).
+- Secrets (node token, object-store credentials, honey passwords, NATS password, the tunnel
+  hub's private key and sensor pre-shared keys) never appear in logs, events, metrics,
+  `--check` output or `Debug`; error messages name the file or variable, never the value
+  (`tests/it/core_objects.rs`, `tests/it/core_node_token.rs`, `shared::auth` unit tests,
+  `core_tunnel::key_material_never_leaks`, which scans a trace-level log capture). Every
+  service suite has a sweep (`*honey_passwords_never*`) that sends the honey passwords in
+  every place an attacker can put them and scans the published events and a TRACE log
+  capture for them.
+- Tunnel: the node sends a packet only to a remote address that first sent one to that decoy
+  address through an authorised sensor that owns the address, within `flow_idle_ms`, back
+  through that same sensor; packets a spoofed source could trigger (SYN-ACK, RST, ICMP, UDP)
+  stay within `amplification_allowance_bytes + amplification_ratio × bytes in` per (remote,
+  decoy address). Martian and decoy-address sources are never answered. Per-sensor rate,
+  flow-table, per-stack queue and stack limits bound memory and time; every drop is counted
+  (`core_tunnel`, the `flows` proptest, the dispatcher's arbitrary-packet unit test).
+- Stream hand-over connects only to the endpoint of a lease the twin manager granted
+  (`lease.endpoint(service)`); nothing from the session picks the address. A session or
+  decoy kill switch ends the relay at once; the twin gate closing or the lease being revoked
+  ends it within 250 ms (the gate is also polled); `core_handover` asserts under 2 s.
+- Files actors write on rsh-vfs filesystems (the shell world, FTP, SMB shares) live in the
+  state store (`shared::overlay`) and are saved at the end of every session, so a decoy
+  rebuild or a node restart keeps them; files over a filesystem's `persist.externalise_over`
+  stay in memory only (warned at build).
+- Logs: `async_nats` is capped at `info` whatever `RUST_LOG` asks (a second, global filter
+  that no directive lifts), because at trace level it logs every message with its payload,
+  and event payloads carry captured credentials (`logging` unit tests).
+
+## Tests
+
+`cargo test` (in-process, port 0, in-memory bus/twin driver/sink, no internet; curl used when
+installed): `e2e_http` (clear HTTP/1, TLS+HTTP/1, TLS+HTTP/2, curl, golden bytes, schema-valid
+events, manifests verify, state across requests and sessions, honey login, degraded miss,
+vuln annotations, honeytokens), `twin` (miss to a twin with both sides recorded, containment
+and recorder failures), `bus` (outage, spool, recovery without loss or duplicates),
+`reconcile` (add/change/remove, rollback, signature refusal, last good state across restart,
+desired-state drain), `safety` (kill switches, budgets and caps, panic isolation, drain,
+no outbound, `--check` library and binary), `proptests` (arbitrary bytes to HTTP, HTTPS and a
+datagram service), `core_datagram` (timer sends only to recent peers within the ratio, window
+expiry, shutdown hooks on replacement and stop; flood on one surface leaves the others
+answering, bounded state, aggregate summaries), `core_bus_contract` (headers, subjects,
+sequences contiguous across a clean restart and increasing across a simulated crash, through
+rsh-bus's in-memory JetStream double), `core_objects` (spool while the store is down and
+drain, full-spool policies, leftovers after restart, a node recording to rsh-store's
+in-memory double, credentials from files or environment and never shown), `core_visibility`
+(dropped-event reports, budget-refusal events per source and window), `core_reload` (editing
+a document a service read rebuilds its decoy; other edits do not; a missing document rolls
+back), `core_node_token` (bearer token on a local HTTPS control plane, refused and missing
+tokens in `--check`), `core_tunnel` (TCP and UDP through a real sensor core and hub over
+loopback with the attacker's true address; unknown and mis-keyed sensors; a sensor removed
+from the desired state cut at the next reconcile, and served again on the running hub once
+authorised again; a flood stays inside the bounds and replies
+go only to senders; replies beyond the amplification budget refused; data listeners on
+tunnel addresses; key-material canaries in logs, events, metrics, `Debug` and `--check`;
+arbitrary outer and inner bytes; address conflicts; a blind handshake on a predictable-ISN
+persona stays inside the amplification budget while an unpredictable persona serves a bulk
+transfer at full speed; an edited stack persona reaches its running address without a
+restart, the next replies carry it and an open connection survives), `core_handover` (twin first with both
+sides recorded; refusal to the engine or closed; only lease endpoints; kill switches end
+relays promptly; a twin with egress refused for a `deny_all` decoy). The service suites (`svc_*`) need `--features all-services`.
+No test talks to a real S3 store: the RustFS image is not present on the build machine
+(only an untagged layer), and the task forbids pulling it.
+
+## Verified against a real system vs assumed
+
+Nothing in this crate was compared with a real appliance; wire fidelity is the engines' and
+the profiles' business. Assumed here: delays rounded up to whole milliseconds on HTTP/1;
+HTTP/2 requests of one connection are answered one at a time; an HTTP/2 answer with no
+status code resets the stream; a miss with no degraded answer closes the connection without
+an answer; the twin connection is reused while answers are length-delimited. Tunnel: the
+sensor side is rsh-edge's `SensorCore` driven in process, not a deployed sensor on a real
+segment; the stack's wire behaviour comes from rsh-netstack and the `netstack` persona the
+test uses (`illustrative-alpha`, unverified); the uptime of each address is drawn from
+`frontend.tunnel.uptime`, not from a captured system.
+
+## Known gaps
+
+- HTTP/HTTPS, SSH, Telnet, SMTP, IMAP, POP3, SNMP and IKE are attached; see `SERVICES.md`
+  for the rest and what each engine needs.
+- The S3 sink is tested against rsh-store's in-memory double only, not a real S3 or RustFS.
+- `AuthPolicy::known_password` (rsh-base) still hands the clear password to engines that
+  derive keys from it; removing it needs a proof-verification method in rsh-base and the
+  engines moving to it.
+- Stream hand-over beyond HTTP is twin first only (relay from the first byte); mid-session
+  takeover exists only in HTTP (request replay) and RDP: no other engine hands back the bytes
+  it consumed. Twin-first qualification uses what *earlier* sessions of the actor key showed
+  on the decoy (accepted credentials, commands, HTTP exploit stages, MySQL misses after a
+  honey login), kept in memory (4096 actors, lost at restart); the current session's own
+  credentials come after its first byte. With `state.actor_key: none` nothing is remembered.
+- Egress: `controlled_callback` is never provided (warning). `fetch_proxy` needs the twin's
+  traffic tied to its session (a fixed `network.twin_address`, or a twin gateway naming the
+  twin in a PROXY header). Each granted decoy has its own fetch policy (its grant's size,
+  count and scheme limits); a fetch that cannot be attributed falls under the strictest of
+  them all, and the node policy's rate stays the ceiling for every decoy together.
+- Twin pools: `min_warm` applies live (`TwinPool::resize`; a kind no desired pool names
+  returns to its configured warm count); the desired `max_size` caps sessions in use, not
+  the kind's `max_twins`. The desired `hypervisor`, `image`, `image_sha256`, `profile` and
+  `dressed` fields are not applied (the node's kind spec is used; a hypervisor mismatch is
+  warned about).
+- Twin default route (Docker `gateway`): the fake internet's `listen.gateway[].trusted_peers`
+  must be written by the operator (the gateways' uplink addresses are not known before they
+  start); a `dns_upstream` without a matching `listen.dns_udp` is only a warning. Quotas
+  (`twins.pool.quotas`) count HTTP and stream hand-over sessions; SSH forwarding and RDP
+  still acquire without a requester (not counted; refused with `quotas.require_identity`).
+- Honeytokens: minted values need the platform keyring on the node (a secret shared with the
+  pipeline); without it values are derived locally and trips are recognised only through
+  the node key. Minted tokens carry no discriminator (every session sees one value). The
+  registry (`state_dir/honeytoken-registry.jsonl`) holds the planted values; two tokens whose
+  placement numbers collide share one placement (and value); a registry write that fails
+  while serving is logged and the value is kept for the life of the process only.
+- NTLM verdicts reach profile extractors only for the mechanisms listed in
+  `http.ntlm_verdict_mechanisms`, and only on the exchange that completed the handshake
+  (the runtime's `RequestExtras` verdict input is not used yet). A profile with
+  `token_exchange` extractors runs NTLM/Negotiate in the runtime; the farm's own stepping is
+  kept for the others. Digest credentials the engine captures have no verifier (the auth
+  policy rejects them). WASM handler state lives in the node's state store (not shared
+  between nodes unless `state.kind: bus_kv`); `state.kind: bus_kv` with NATS needs the bus
+  reachable at start; `handler_state.session_ttl_secs` and `actor_ttl_secs` are ignored; the
+  state changes of a handler that returns no response are dropped.
+- Profile early answers (`respond_before_body`) are skipped for twin-attached sessions and
+  requests carrying NTLM/Negotiate, and are not replayed to a twin. Credentials the engine
+  captures on an early-answered request are reported at the next request or at session end.
+- HTTP/2: the answer's timing is approximated (first byte before HEADERS, the rest spread
+  evenly over the DATA frames); interim (1xx) responses are not sent; an early answer leaves
+  the unread body to the engine whatever the route's body fate. Extended CONNECT tunnels are
+  never relayed: a 2xx answer opens the stream, whose bytes are kept as an artifact.
+  Server push: a request the HTTP/2 persona promised (`StreamMeta.pushed_from`) is the
+  decoy's own (`HttpSession::pushed`): no `rshoney.http` request event, request or miss
+  metrics, credential capture, exploit stage, twin relay or replay history; the profile
+  answers it through its normal path (its own state may step, as for any request); the
+  recording gets an `http2_push` note (promised stream, parent stream, method, target,
+  status, basis, route) and tokens a pushed answer plants carry `http2_pushed_from`. A
+  pushed request the profile cannot answer gets no answer on the promised stream
+  (`ResponsePlan::NoResponse`; no reset code is invented), never a closed connection.
+- Shared-world quotas: `actor_quota` (rsh-vfs `VfsConfig`) is passed through unchanged in
+  every filesystem config (SSH/Telnet `filesystem.config`, SMB `shares.*.config`, FTP
+  `filesystem.config`); with `world_mode: private` it is ignored and the build warns.
+- File handles: SMB opens and FTP uploads use rsh-vfs handles (opened at `CREATE` / transfer
+  start, closed at `CLOSE` / transfer end and at every teardown); SMB handles are matched to
+  engine opens by path because `rsh-proto-smb` exposes no open identity, and FTP downloads
+  stay path-based (see the service READMEs).
+- SMB alternate data streams (`shares.*.alternate_streams`, default false) reach the share's
+  world only: `rsh-proto-smb` refuses named streams and answers stream queries from its
+  persona, with no filesystem hook to ask `Vfs::list_streams`.
+- Shell hard links: the farm forwards `ln` and saves link groups with `Vfs::link`, but
+  rsh-clishell's `MemFs` does not implement links yet, so they stay off until it does.
+- Windows `cmd` (`command_line.engine: cmd`, SSH and Telnet): runs only with a
+  `cmd-dialect/<name>` the catalogue maps; no dialect ships with the farm.
+- Recorder: with a durable sink the chain checkpoint is required (`recorder.checkpoint_file`,
+  default `state_dir/recorder-chain.json`): a chain that cannot be recovered stops the node.
+  The memory sink has no checkpoint; with an injected S3 uploader, recovery reads only the
+  objects still in the spool.
+- Tunnel frontend:
+  - IPv6 decoy addresses are served (the persona must describe IPv6); the egress guard's
+    spoofing check is IPv4 only, so every IPv6 reply stays inside the amplification budget.
+  - Changes apply to the running stack (surface, persona); a stack persona that cannot be
+    applied leaves the running one and is retried at the next reconcile. A port that cannot
+    be opened is reported on its endpoint; the address's other ports are served.
+  - Sessions that end in a reset send a real RST (the stream's abort handle).
+  - A stack persona with a predictable ISN (the illustrative one uses a counter) lets a
+    spoofer complete blind handshakes; the egress guard then budgets every packet of those
+    addresses, so a legitimate bulk transfer to them is slowed to the amplification budget
+    too. Real personas should use random or hashed-clock ISNs; `--check` warns.
+  - Data listeners are ports of the address's own stack (same IP ID, timestamps and ISN
+    sequence), opened in its surface while they live and for 10 s after.
+  - A revoked sensor key authorised again is reinstated on the running hub; `hub_restarted`
+    (now rsh-core's `hub_restarted` action) is no longer emitted. Events queued for the bus
+    are bounded (`limits.bus_queue`); beyond that they are counted (`events_unpublished`),
+    kept in the local ring and logged.

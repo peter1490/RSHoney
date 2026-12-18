@@ -1,0 +1,19 @@
+# UNVERIFIED — not captured from a reference system
+# Illustrative Redis service descriptor (profile illustrative-gateway) for the farm's tests.
+persona: illustrative-redis-persona      # redis-persona/<name>
+seed: illustrative-seed                  # redis-seed/<name> (rsh-proto-redis test seed)
+facts:                                   # ${fact:<name>} placeholders of the persona
+  os: { decoy_fact: kernel.release }
+  executable: { decoy_fact: kv.executable }
+  run_id: { kept: { octets: 20 } }       # 40 hex characters, kept per decoy
+keyspace:
+  max_actors: 64
+  max_keys: 256
+  max_bytes: 65536
+  keep_secs: 86400
+  max_saved_bytes: 262144
+capture:
+  event_queue: 1024
+  max_queued_bytes: 8388608
+  max_file_bytes: 1048576
+basis: synthetic

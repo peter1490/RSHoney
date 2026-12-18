@@ -1,0 +1,13 @@
+# UNVERIFIED — not captured from a reference system
+# Illustrative `snmp` service descriptor for the farm's datagram tests.
+persona: illustrative-farm-router
+tree: illustrative-device
+facts:
+  sysName: { decoy_fact: host.name }
+  serial: { kept: { octets: 8 } }
+community_accounts: [snmp-ro]
+basis: synthetic
+node:
+  max_fold_delay_ms: 500
+  max_outbox_per_peer: 8
+  events: { window_ms: 1000, max_sources: 64, max_kinds_per_source: 32, max_credentials_per_source: 16, max_samples: 4, burst: 400, per_sec: 50 }

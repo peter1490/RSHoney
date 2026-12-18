@@ -1,0 +1,14 @@
+---
+- name: Verify role bastion
+  hosts: rsh-deploy-target-bastion
+  become: true
+  gather_facts: false
+  tasks:
+    - name: sshd forwards only to the listed destinations
+      ansible.builtin.command: sshd -T
+      register: v
+      changed_when: false
+      failed_when: "'permitopen 10.66.1.10:22 10.66.2.1:6443' not in v.stdout or 'allowtcpforwarding local' not in v.stdout"
+    - name: The relay is valid
+      ansible.builtin.command: haproxy -c -f /etc/haproxy/haproxy.cfg
+      changed_when: false

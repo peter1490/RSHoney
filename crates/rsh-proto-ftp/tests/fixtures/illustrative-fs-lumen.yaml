@@ -1,0 +1,17 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Invented file tree for the illustrative "Lumen NAS" persona (case-insensitive names).
+case_insensitive: true
+defaults:
+  owner: admin
+  group: admin
+  uid: 0
+  gid: 0
+  dir_mode: "0777"
+  file_mode: "0666"
+  mtime: "2025-12-24T18:30:00Z"
+entries:
+  - { path: /Public/Photos, type: dir }
+  - { path: /Public/ReadMe.TXT, content: "Lumen shared folder\r\n" }
+  - { path: /Public/backup.zip, size: 3000, pattern: "PK" }
+  - { path: /Admin, type: dir, mtime: "2024-02-29T23:59:00Z" }

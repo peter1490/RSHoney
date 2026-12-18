@@ -1,0 +1,398 @@
+# Probes replayed against the Redis 8.12.2 reference (lab reference `redis-8.12.2`) and against
+# the engine running `persona.yaml`. Each probe is one connection; each step writes its bytes and
+# reads until the server is idle. The reference's replies are in `responses.yaml`.
+#
+# Step forms: `cmd: [..]` (one RESP multibulk request), `inline: '...'` (text + CRLF),
+# `raw: '...'` (escaped bytes: \r \n \t \\ \xHH), optional `repeat: [text, count]` and then
+# `suffix: '...'` appended to `raw`, optional `idle_ms` (default 300 against the reference).
+#
+# Groups: `session` probes do not change the server's state and were captured in the same
+# reference session as the persona (hash-table orders are per server start); `mutating` probes
+# were captured in a second, fresh session, in file order; `survey` probes are the commands of
+# `surveys.py s4` and `s5` (fresh sessions S4 and S5), whose replies make_persona.py takes from
+# those surveys.
+#
+# `stable: false` marks probes whose reply depends on the session's hash seed (they are not
+# replayed by the live check against a restarted reference). `normalise` names rules below,
+# applied to both sides before the byte comparison; `sort_pairs` compares a map's pairs as a set.
+
+rules:
+  int: { re: '^-?\d+$', with: 'N' }
+  hello_id: { after: '^id$', re: '^\d+$', with: 'N' }
+  any: { re: '(?s)^.*$', with: '*' }
+  hex40: { re: '^[0-9a-f]{40}$', with: 'HEX40' }
+  hex64: { re: '^[0-9a-f]{64}$', with: 'HEX64' }
+  client_line: { re: '\b(id|age|idle)=\d+|\baddr=([0-9.]+):\d+', with: '$1=N' }
+  monitor_feed: { re: '^\d+\.\d{6} \[(\d+) [0-9.]+:\d+\]', with: 'T [$1 ADDR]' }
+  lolwut_art: { re: '(?s)^.*\n(Georg Nees.*|Use: LOLWUT.*)$', with: 'ART$1' }
+  info_dynamic:
+    re: '(?m)^(server_time_usec|active_clients|client_recent_max_input_buffer|client_recent_max_output_buffer|io_threaded_total_prefetch_batches|io_threaded_total_prefetch_entries|uptime_in_seconds|uptime_in_days|lru_clock|connected_clients|used_memory|used_memory_human|used_memory_rss|used_memory_rss_human|used_memory_peak|used_memory_peak_human|used_memory_peak_time|used_memory_peak_perc|used_memory_overhead|used_memory_dataset|used_memory_dataset_perc|allocator_allocated|allocator_active|allocator_resident|allocator_muzzy|used_memory_lua|used_memory_vm_eval|used_memory_lua_human|used_memory_scripts_eval|number_of_cached_scripts|used_memory_vm_total|used_memory_vm_total_human|used_memory_scripts|used_memory_scripts_human|allocator_frag_ratio|allocator_frag_bytes|allocator_rss_ratio|allocator_rss_bytes|rss_overhead_ratio|rss_overhead_bytes|mem_fragmentation_ratio|mem_fragmentation_bytes|mem_not_counted_for_evict|mem_replication_backlog|mem_total_replication_buffers|mem_clients_slaves|mem_clients_normal|mem_cluster_links|mem_aof_buffer|mem_overhead_db_hashtable_rehashing|lazyfree_pending_objects|rdb_changes_since_last_save|rdb_last_save_time|rdb_saves|rdb_last_bgsave_time_sec|rdb_last_cow_size|current_cow_size|current_cow_size_age|current_save_keys_processed|io_thread_0|total_connections_received|total_commands_processed|instantaneous_ops_per_sec|total_net_input_bytes|total_net_output_bytes|total_net_repl_input_bytes|total_net_repl_output_bytes|instantaneous_input_kbps|instantaneous_output_kbps|instantaneous_input_repl_kbps|instantaneous_output_repl_kbps|rejected_connections|sync_full|sync_partial_ok|sync_partial_err|expired_keys|expire_cycle_cpu_milliseconds|evicted_clients|keyspace_hits|keyspace_misses|latest_fork_usec|total_forks|total_error_replies|unexpected_error_replies|total_reads_processed|total_writes_processed|io_threaded_reads_processed|io_threaded_writes_processed|client_query_buffer_limit_disconnections|client_output_buffer_limit_disconnections|reply_buffer_shrinks|reply_buffer_expands|eventloop_cycles|eventloop_duration_sum|eventloop_duration_cmd_sum|instantaneous_eventloop_cycles_per_sec|instantaneous_eventloop_duration_usec|acl_access_denied_auth|acl_access_denied_cmd|acl_access_denied_key|acl_access_denied_channel|eventloop_cycles_with_clients_processing|total_client_processing_events|avg_pipeline_length_sum|avg_pipeline_length_cnt|avg_pipeline_length|master_replid|master_repl_offset|second_repl_offset|repl_backlog_active|repl_backlog_first_byte_offset|repl_backlog_histlen|used_cpu_sys|used_cpu_user|used_cpu_sys_children|used_cpu_user_children|used_cpu_sys_main_thread|used_cpu_user_main_thread|search_used_memory_indexes|search_used_memory_indexes_human|search_total_indexing_time|search_global_idle|search_gc_bytes_collected|search_gc_total_cycles|search_gc_total_ms_run|search_gc_total_docs_not_collected|search_gc_marked_deleted_vectors|search_total_queries_processed|search_total_query_commands|search_total_query_execution_time_ms|search_total_active_queries|search_bytes_collected|search_total_cycles|search_total_ms_run|search_total_docs_not_collected_by_gc|search_marked_deleted_vectors|search_dialect_\d|search_number_of_indexes|search_number_of_active_indexes|search_number_of_active_indexes_running_queries|search_number_of_active_indexes_indexing|search_total_active_write_threads):[^\r]*'
+    with: '$1:*'
+  info_history: { re: '(?m)^(cmdstat_|errorstat_|latency_percentiles_usec_)[^\r]*\r\n', with: '' }
+  time_pair: { re: '^\d+$', with: 'N' }
+  # The module list of HELLO is in per-start hash order (S1 and S4 differ): compare its shape.
+  hello_modules: { after: '^(name|ver|path)$', re: '(?s)^.*$', with: '*' }
+  # Bytes sent so far include the HELLO reply, whose client id has as many digits as the
+  # session's history gives it (S4: 14; the persona: 735 and up).
+  net_out: { re: '\btot-net-out=\d+', with: 'tot-net-out=N' }
+
+probes:
+  # ---- session group: captured right after a clean start, in this order -------------------
+  - { id: slowlog-get, group: session, steps: [{ cmd: [SLOWLOG, GET] }] }
+  - { id: slowlog-len, group: session, steps: [{ cmd: [SLOWLOG, LEN] }] }
+  # Persona sources (hash-seeded orders; captured once, from this session).
+  - id: src-command-3
+    group: session
+    stable: false
+    steps: [{ cmd: [HELLO, '3'] }, { cmd: [COMMAND], idle_ms: 2500 }]
+    normalise: [hello_id]
+  - id: src-docs-3
+    group: session
+    stable: false
+    steps: [{ cmd: [HELLO, '3'] }, { cmd: [COMMAND, DOCS], idle_ms: 4000 }]
+    normalise: [hello_id]
+  - { id: src-command-2, group: session, stable: false, steps: [{ cmd: [COMMAND], idle_ms: 2500 }] }
+  - { id: src-docs-2, group: session, stable: false, steps: [{ cmd: [COMMAND, DOCS], idle_ms: 4000 }] }
+  - { id: src-config-all, group: session, stable: false, steps: [{ cmd: [CONFIG, GET, '*'], idle_ms: 1000 }] }
+  - id: src-scan-walk
+    group: session
+    stable: false
+    steps:
+      - { cmd: [SCAN, '0', COUNT, '1'] }
+      - { cmd: [SCAN, '1', COUNT, '1'] }
+      - { cmd: [SCAN, '2', COUNT, '1'] }
+      - { cmd: [SCAN, '3', COUNT, '1'] }
+      - { cmd: [SCAN, '4', COUNT, '1'] }
+      - { cmd: [SCAN, '5', COUNT, '1'] }
+      - { cmd: [SCAN, '6', COUNT, '1'] }
+      - { cmd: [SCAN, '7', COUNT, '1'] }
+      - { cmd: [SCAN, '8', COUNT, '1'] }
+      - { cmd: [SCAN, '12', COUNT, '1'] }
+      - { cmd: [KEYS, '*'] }
+      - { cmd: [SCAN, '0'] }
+  - id: src-info-everything
+    group: session
+    steps: [{ cmd: [INFO, everything], idle_ms: 800 }]
+    normalise: [info_dynamic, info_history]
+  # Connection and handshake.
+  - { id: ping, group: session, steps: [{ cmd: [PING] }] }
+  - { id: ping-msg, group: session, steps: [{ cmd: [PING, hello world] }] }
+  - { id: ping-inline, group: session, steps: [{ inline: PING }] }
+  - { id: ping-arity, group: session, steps: [{ cmd: [PING, a, b] }] }
+  - { id: echo, group: session, steps: [{ cmd: [ECHO, rshlab] }] }
+  - { id: inline-quoted, group: session, steps: [{ raw: 'ECHO "a b\\x41\\n"\r\n' }] }
+  - { id: inline-quoted-two, group: session, steps: [{ raw: 'ECHO "a\\x41\\n" ''b\\''c''\r\n' }] }
+  - { id: hello-2, group: session, steps: [{ cmd: [HELLO, '2'] }], normalise: [hello_id] }
+  - { id: hello-3, group: session, steps: [{ cmd: [HELLO, '3'] }], normalise: [hello_id] }
+  - { id: hello-none, group: session, steps: [{ cmd: [HELLO] }], normalise: [hello_id] }
+  - { id: hello-x, group: session, steps: [{ cmd: [HELLO, x] }] }
+  - { id: hello-1, group: session, steps: [{ cmd: [HELLO, '1'] }] }
+  - { id: hello-4, group: session, steps: [{ cmd: [HELLO, '4'] }] }
+  - { id: hello-option, group: session, steps: [{ cmd: [HELLO, '3', FOO] }] }
+  - { id: hello-auth-short, group: session, steps: [{ cmd: [HELLO, '3', AUTH, default] }] }
+  - { id: hello-setname-bad, group: session, steps: [{ cmd: [HELLO, '2', SETNAME, my name] }] }
+  - id: hello-setname
+    group: session
+    steps: [{ cmd: [HELLO, '2', SETNAME, rshlab] }, { cmd: [CLIENT, GETNAME] }]
+    normalise: [hello_id]
+  - { id: hello-auth-default, group: session, steps: [{ cmd: [HELLO, '3', AUTH, default, anything] }], normalise: [hello_id] }
+  - { id: hello-auth-unknown, group: session, steps: [{ cmd: [HELLO, '3', AUTH, bob, x] }] }
+  - { id: auth-password, group: session, steps: [{ cmd: [AUTH, wrongpass] }] }
+  - { id: auth-default, group: session, steps: [{ cmd: [AUTH, default, anything] }] }
+  - { id: auth-default-empty, group: session, steps: [{ cmd: [AUTH, default, ''] }] }
+  - { id: auth-unknown-user, group: session, steps: [{ cmd: [AUTH, bob, x] }] }
+  - { id: auth-three, group: session, steps: [{ cmd: [AUTH, a, b, c] }] }
+  - { id: auth-none, group: session, steps: [{ cmd: [AUTH] }] }
+  # ACL (read-only forms).
+  - { id: acl-whoami, group: session, steps: [{ cmd: [ACL, WHOAMI] }] }
+  - { id: acl-list, group: session, steps: [{ cmd: [ACL, LIST] }] }
+  - { id: acl-users, group: session, steps: [{ cmd: [ACL, USERS] }] }
+  - { id: acl-cat, group: session, steps: [{ cmd: [ACL, CAT] }] }
+  - { id: acl-getuser, group: session, steps: [{ cmd: [ACL, GETUSER, default] }] }
+  - { id: acl-getuser-unknown, group: session, steps: [{ cmd: [ACL, GETUSER, bob] }] }
+  - { id: acl-genpass, group: session, steps: [{ cmd: [ACL, GENPASS] }], normalise: [hex64] }
+  - { id: acl-dryrun, group: session, steps: [{ cmd: [ACL, DRYRUN, default, GET, x] }] }
+  - { id: acl-save, group: session, steps: [{ cmd: [ACL, SAVE] }] }
+  - { id: acl-load, group: session, steps: [{ cmd: [ACL, LOAD] }] }
+  - { id: acl-help, group: session, steps: [{ cmd: [ACL, HELP] }] }
+  - { id: acl-unknown, group: session, steps: [{ cmd: [ACL, NOPE] }] }
+  # CLIENT.
+  - { id: client-id, group: session, steps: [{ cmd: [CLIENT, ID] }], normalise: [int] }
+  - { id: client-getname, group: session, steps: [{ cmd: [CLIENT, GETNAME] }] }
+  - { id: client-setname, group: session, steps: [{ cmd: [CLIENT, SETNAME, rshlab] }, { cmd: [CLIENT, GETNAME] }] }
+  - { id: client-setname-bad, group: session, steps: [{ cmd: [CLIENT, SETNAME, a b] }] }
+  - { id: client-info, group: session, steps: [{ cmd: [CLIENT, INFO] }], normalise: [client_line] }
+  - id: client-info-later
+    group: session
+    steps:
+      - { cmd: [CLIENT, SETNAME, rshlab] }
+      - { cmd: [CLIENT, SETINFO, LIB-NAME, rshlab-client] }
+      - { cmd: [CLIENT, SETINFO, LIB-VER, '1.2.3'] }
+      - { cmd: [ECHO, '0123456789012345678901234567890123456789'] }
+      - { cmd: [CLIENT, INFO] }
+    normalise: [client_line]
+  - { id: client-list, group: session, steps: [{ cmd: [CLIENT, LIST] }], normalise: [client_line] }
+  - id: client-info-3
+    group: session
+    steps: [{ cmd: [HELLO, '3'] }, { cmd: [CLIENT, INFO] }]
+    normalise: [hello_id, client_line]
+  - { id: client-setinfo-bad, group: session, steps: [{ cmd: [CLIENT, SETINFO, FOO, bar] }] }
+  - { id: client-kill-addr, group: session, steps: [{ cmd: [CLIENT, KILL, '1.2.3.4:5'] }] }
+  - { id: client-kill-id, group: session, steps: [{ cmd: [CLIENT, KILL, ID, '99999'] }] }
+  - { id: client-no-evict, group: session, steps: [{ cmd: [CLIENT, NO-EVICT, 'on'] }] }
+  - { id: client-reply-on, group: session, steps: [{ cmd: [CLIENT, REPLY, 'ON'] }] }
+  - { id: client-no-touch, group: session, steps: [{ cmd: [CLIENT, NO-TOUCH, 'on'] }] }
+  - { id: client-trackinginfo, group: session, steps: [{ cmd: [CLIENT, TRACKINGINFO] }] }
+  - { id: client-getredir, group: session, steps: [{ cmd: [CLIENT, GETREDIR] }] }
+  - { id: client-help, group: session, steps: [{ cmd: [CLIENT, HELP] }] }
+  - { id: client-unknown, group: session, steps: [{ cmd: [CLIENT, NOPE] }] }
+  # COMMAND.
+  - { id: command-count, group: session, steps: [{ cmd: [COMMAND, COUNT] }] }
+  - { id: command-info-get, group: session, steps: [{ cmd: [COMMAND, INFO, get] }] }
+  - { id: command-info-sub, group: session, steps: [{ cmd: [COMMAND, INFO, config|get] }] }
+  - { id: command-info-unknown, group: session, steps: [{ cmd: [COMMAND, INFO, nosuch] }] }
+  - { id: command-info-mixed, group: session, steps: [{ cmd: [COMMAND, INFO, get, nosuch, SET] }] }
+  - { id: command-info-3, group: session, steps: [{ cmd: [HELLO, '3'] }, { cmd: [COMMAND, INFO, get, config] }], normalise: [hello_id] }
+  - { id: command-list, group: session, stable: false, steps: [{ cmd: [COMMAND, LIST], idle_ms: 800 }] }
+  - { id: command-list-aclcat, group: session, stable: false, steps: [{ cmd: [COMMAND, LIST, FILTERBY, ACLCAT, hyperloglog] }] }
+  - { id: command-list-pattern, group: session, stable: false, steps: [{ cmd: [COMMAND, LIST, FILTERBY, PATTERN, 'xa*'] }] }
+  - { id: command-docs-get, group: session, steps: [{ cmd: [COMMAND, DOCS, get] }] }
+  - { id: command-docs-sub, group: session, steps: [{ cmd: [COMMAND, DOCS, config|get] }] }
+  - { id: command-docs-unknown, group: session, steps: [{ cmd: [COMMAND, DOCS, nosuch] }] }
+  - { id: command-getkeys, group: session, steps: [{ cmd: [COMMAND, GETKEYS, get, k] }] }
+  - { id: command-getkeys-unknown, group: session, steps: [{ cmd: [COMMAND, GETKEYS, nosuch] }] }
+  - { id: command-help, group: session, steps: [{ cmd: [COMMAND, HELP] }] }
+  - { id: command-unknown, group: session, steps: [{ cmd: [COMMAND, NOPE] }] }
+  # CONFIG (reads and refused writes).
+  - { id: config-get-dir, group: session, steps: [{ cmd: [CONFIG, GET, dir] }] }
+  - { id: config-get-echo, group: session, steps: [{ cmd: [CONFIG, GET, DIR] }] }
+  - { id: config-get-alias, group: session, steps: [{ cmd: [CONFIG, GET, slave-read-only] }] }
+  - { id: config-get-save, group: session, steps: [{ cmd: [CONFIG, GET, save] }] }
+  - { id: config-get-two, group: session, stable: false, steps: [{ cmd: [CONFIG, GET, dir, dbfilename] }], sort_pairs: true }
+  - { id: config-get-unknown, group: session, steps: [{ cmd: [CONFIG, GET, nope] }] }
+  - { id: config-get-pattern, group: session, stable: false, steps: [{ cmd: [CONFIG, GET, '*max*'] }], sort_pairs: true }
+  - { id: config-help, group: session, steps: [{ cmd: [CONFIG, HELP] }] }
+  - { id: config-rewrite, group: session, steps: [{ cmd: [CONFIG, REWRITE] }] }
+  - { id: config-none, group: session, steps: [{ cmd: [CONFIG] }] }
+  - { id: config-unknown-sub, group: session, steps: [{ cmd: [CONFIG, FOO] }] }
+  - { id: config-set-dir, group: session, steps: [{ cmd: [CONFIG, SET, dir, /var/www/html] }] }
+  - { id: config-set-dbfilename, group: session, steps: [{ cmd: [CONFIG, SET, dbfilename, shell.php] }] }
+  - { id: config-set-unknown, group: session, steps: [{ cmd: [CONFIG, SET, nope, '1'] }] }
+  - { id: config-set-immutable, group: session, steps: [{ cmd: [CONFIG, SET, daemonize, 'yes'] }] }
+  - { id: config-set-debug, group: session, steps: [{ cmd: [CONFIG, SET, enable-debug-command, 'yes'] }] }
+  - { id: config-set-odd, group: session, steps: [{ cmd: [CONFIG, SET, dir] }] }
+  # INFO.
+  - { id: info, group: session, steps: [{ cmd: [INFO] }], normalise: [info_dynamic, info_history] }
+  - { id: info-default, group: session, steps: [{ cmd: [INFO, default] }], normalise: [info_dynamic, info_history] }
+  - { id: info-all, group: session, steps: [{ cmd: [INFO, all] }], normalise: [info_dynamic, info_history] }
+  - { id: info-server, group: session, steps: [{ cmd: [INFO, server] }], normalise: [info_dynamic] }
+  - { id: info-clients, group: session, steps: [{ cmd: [INFO, clients] }], normalise: [info_dynamic] }
+  - { id: info-memory, group: session, steps: [{ cmd: [INFO, memory] }], normalise: [info_dynamic] }
+  - { id: info-persistence, group: session, steps: [{ cmd: [INFO, persistence] }], normalise: [info_dynamic] }
+  - { id: info-stats, group: session, steps: [{ cmd: [INFO, stats] }], normalise: [info_dynamic] }
+  - { id: info-replication, group: session, steps: [{ cmd: [INFO, replication] }], normalise: [info_dynamic] }
+  - { id: info-cpu, group: session, steps: [{ cmd: [INFO, cpu] }], normalise: [info_dynamic] }
+  - { id: info-modules, group: session, steps: [{ cmd: [INFO, modules] }] }
+  - { id: info-keyspace, group: session, steps: [{ cmd: [INFO, keyspace] }] }
+  - { id: info-keysizes, group: session, steps: [{ cmd: [INFO, keysizes] }] }
+  - { id: info-cluster, group: session, steps: [{ cmd: [INFO, cluster] }] }
+  - { id: info-search, group: session, steps: [{ cmd: [INFO, search] }], normalise: [info_dynamic] }
+  - { id: info-unknown, group: session, steps: [{ cmd: [INFO, nosuch] }] }
+  - { id: info-two, group: session, steps: [{ cmd: [INFO, Server, keyspace] }], normalise: [info_dynamic] }
+  - id: info-3
+    group: session
+    steps: [{ cmd: [HELLO, '3'] }, { cmd: [INFO, keyspace] }]
+    normalise: [hello_id]
+  # Keyspace (seeded data).
+  - { id: dbsize, group: session, steps: [{ cmd: [DBSIZE] }] }
+  - { id: keys-all, group: session, stable: false, steps: [{ cmd: [KEYS, '*'] }] }
+  - { id: keys-pattern, group: session, stable: false, steps: [{ cmd: [KEYS, 'user:*'] }] }
+  - { id: keys-none, group: session, steps: [{ cmd: [KEYS] }] }
+  - { id: scan-0, group: session, stable: false, steps: [{ cmd: [SCAN, '0'] }] }
+  - { id: scan-match, group: session, stable: false, steps: [{ cmd: [SCAN, '0', MATCH, 'user:*'] }] }
+  - { id: scan-type, group: session, stable: false, steps: [{ cmd: [SCAN, '0', TYPE, hash] }] }
+  - { id: scan-count-bad, group: session, steps: [{ cmd: [SCAN, '0', COUNT, x] }] }
+  - { id: scan-count-zero, group: session, steps: [{ cmd: [SCAN, '0', COUNT, '0'] }] }
+  - { id: scan-cursor-bad, group: session, steps: [{ cmd: [SCAN, x] }] }
+  - { id: scan-option-bad, group: session, steps: [{ cmd: [SCAN, '0', FOO] }] }
+  - { id: scan-cursor-big, group: session, stable: false, steps: [{ cmd: [SCAN, '99999'] }] }
+  - { id: type-hash, group: session, steps: [{ cmd: [TYPE, 'user:1001'] }] }
+  - { id: type-none, group: session, steps: [{ cmd: [TYPE, nosuch] }] }
+  - { id: get-string, group: session, steps: [{ cmd: [GET, 'session:3f9c2b1e7d4a'] }] }
+  - { id: get-missing, group: session, steps: [{ cmd: [GET, nosuch] }] }
+  - { id: get-wrongtype, group: session, steps: [{ cmd: [GET, 'user:1001'] }] }
+  - { id: hgetall, group: session, steps: [{ cmd: [HGETALL, 'user:1002'] }] }
+  - { id: hget, group: session, steps: [{ cmd: [HGET, 'user:1001', email] }] }
+  - { id: lrange, group: session, steps: [{ cmd: [LRANGE, 'queue:invoices', '0', '-1'] }] }
+  - { id: smembers, group: session, steps: [{ cmd: [SMEMBERS, 'feature:flags'] }] }
+  - { id: ttl, group: session, steps: [{ cmd: [TTL, 'config:maintenance'] }] }
+  - { id: exists, group: session, steps: [{ cmd: [EXISTS, a, 'config:maintenance', 'user:1001'] }] }
+  - { id: mget, group: session, steps: [{ cmd: [MGET, 'config:maintenance', nosuch, 'user:1001'] }] }
+  - { id: select-db1, group: session, steps: [{ cmd: [SELECT, '1'] }, { cmd: [DBSIZE] }, { cmd: [KEYS, '*'] }] }
+  - { id: select-bad, group: session, steps: [{ cmd: [SELECT, x] }] }
+  - { id: select-range, group: session, steps: [{ cmd: [SELECT, '99'] }] }
+  - { id: incr-wrongtype, group: session, steps: [{ cmd: [INCR, 'user:1001'] }] }
+  # Errors.
+  - { id: unknown-command, group: session, steps: [{ cmd: [RSHLABCMD, a, b] }] }
+  - { id: unknown-noargs, group: session, steps: [{ cmd: [HELPME] }] }
+  - { id: unknown-binary, group: session, steps: [{ raw: '*2\r\n$4\r\n\x07a\xffc\r\n$2\r\n\xfe\x01\r\n' }] }
+  - id: unknown-long
+    group: session
+    steps:
+      - raw: '*3\r\n$200\r\n'
+        repeat: [X, 200]
+      - raw: '\r\n$100\r\n'
+        repeat: [a, 100]
+      - raw: '\r\n$60\r\n'
+        repeat: [b, 60]
+      - raw: '\r\n'
+  - id: unknown-many
+    group: session
+    steps: [{ cmd: [NOPE, '0123456789', '0123456789', '0123456789', '0123456789', '0123456789', '0123456789', '0123456789', '0123456789', '0123456789', '0123456789', '0123456789', '0123456789'] }]
+  - { id: unknown-crlf, group: session, steps: [{ cmd: ["NO\r\nPE", "x\ny"] }] }
+  - { id: wrong-arity, group: session, steps: [{ cmd: [GET] }] }
+  - { id: wrong-arity-set, group: session, steps: [{ cmd: [SET, k] }] }
+  # Server, scripting, protected commands.
+  - { id: time, group: session, steps: [{ cmd: [TIME] }], normalise: [time_pair] }
+  - { id: lastsave, group: session, steps: [{ cmd: [LASTSAVE] }], normalise: [int] }
+  - { id: role, group: session, steps: [{ cmd: [ROLE] }] }
+  - { id: memory-doctor, group: session, steps: [{ cmd: [MEMORY, DOCTOR] }] }
+  - { id: latency-doctor, group: session, steps: [{ cmd: [LATENCY, DOCTOR] }] }
+  - { id: lolwut, group: session, steps: [{ cmd: [LOLWUT] }], normalise: [lolwut_art] }
+  - { id: module-list, group: session, steps: [{ cmd: [MODULE, LIST] }] }
+  - { id: module-help, group: session, steps: [{ cmd: [MODULE, HELP] }] }
+  - { id: module-unknown, group: session, steps: [{ cmd: [MODULE, NOPE] }] }
+  - { id: module-load, group: session, steps: [{ cmd: [MODULE, LOAD, /tmp/exp.so] }] }
+  - { id: module-loadex, group: session, steps: [{ cmd: [MODULE, LOADEX, /tmp/exp.so, ARGS, x] }] }
+  - { id: module-unload, group: session, steps: [{ cmd: [MODULE, UNLOAD, bf] }] }
+  - { id: module-load-none, group: session, steps: [{ cmd: [MODULE, LOAD] }] }
+  - { id: debug-sleep, group: session, steps: [{ cmd: [DEBUG, SLEEP, '0'] }] }
+  - { id: debug-help, group: session, steps: [{ cmd: [DEBUG, HELP] }] }
+  - { id: debug-none, group: session, steps: [{ cmd: [DEBUG] }] }
+  - { id: function-list, group: session, steps: [{ cmd: [FUNCTION, LIST] }] }
+  - { id: fcall-unknown, group: session, steps: [{ cmd: [FCALL, x, '0'] }] }
+  - { id: cluster-info, group: session, steps: [{ cmd: [CLUSTER, INFO] }] }
+  - { id: eval-return, group: session, steps: [{ cmd: [EVAL, return 1, '0'] }, { cmd: [EVALSHA, e0e1f9fabfc9d4800c877a703b823ac0578ff8db, '0'] }] }
+  - { id: eval-ping, group: session, steps: [{ cmd: [EVAL, "return redis.call('ping')", '0'] }] }
+  - { id: eval-table, group: session, steps: [{ cmd: [EVAL, "return {1,2,'x'}", '0'] }] }
+  - { id: eval-compile-error, group: session, steps: [{ cmd: [EVAL, error(, '0'] }] }
+  - { id: eval-os-execute, group: session, steps: [{ cmd: [EVAL, "os.execute('id')", '0'] }] }
+  - { id: eval-numkeys-negative, group: session, steps: [{ cmd: [EVAL, return 1, '-1'] }] }
+  - { id: eval-numkeys-large, group: session, steps: [{ cmd: [EVAL, return 1, '5'] }] }
+  - { id: eval-numkeys-bad, group: session, steps: [{ cmd: [EVAL, return 1, x] }] }
+  - { id: eval-ro, group: session, steps: [{ cmd: [EVAL_RO, return 1, '0'] }] }
+  - { id: evalsha-unknown, group: session, steps: [{ cmd: [EVALSHA, ffffffffffffffffffffffffffffffffffffffff, '0'] }] }
+  - { id: script-load, group: session, steps: [{ cmd: [SCRIPT, LOAD, return 1] }, { cmd: [SCRIPT, EXISTS, e0e1f9fabfc9d4800c877a703b823ac0578ff8db, ffff] }] }
+  # Transactions, pub/sub, monitor, pipelining.
+  - { id: multi-exec, group: session, steps: [{ cmd: [MULTI] }, { cmd: [PING] }, { cmd: [GET, 'config:maintenance'] }, { cmd: [EXEC] }] }
+  - { id: multi-nested, group: session, steps: [{ cmd: [MULTI] }, { cmd: [MULTI] }, { cmd: [DISCARD] }] }
+  - { id: multi-abort, group: session, steps: [{ cmd: [MULTI] }, { cmd: [NOSUCH] }, { cmd: [EXEC] }] }
+  - { id: exec-alone, group: session, steps: [{ cmd: [EXEC] }] }
+  - { id: discard-alone, group: session, steps: [{ cmd: [DISCARD] }] }
+  - { id: subscribe-ping, group: session, steps: [{ cmd: [SUBSCRIBE, rshlab] }, { cmd: [PING] }, { cmd: [GET, x] }, { cmd: [UNSUBSCRIBE] }] }
+  - { id: psubscribe, group: session, steps: [{ cmd: [PSUBSCRIBE, 'rsh*'] }, { cmd: [PUNSUBSCRIBE] }] }
+  - { id: publish, group: session, steps: [{ cmd: [PUBLISH, rshlab-nobody, hello] }] }
+  - id: monitor
+    group: session
+    steps: [{ cmd: [MONITOR] }, { cmd: [PING] }, { cmd: [ECHO, "a\"b\x01"] }, { cmd: [GET, x] }, { cmd: [CONFIG, GET, dir] }, { cmd: [RESET] }]
+    normalise: [monitor_feed]
+  - { id: pipeline-three, group: session, steps: [{ raw: '*1\r\n$4\r\nPING\r\n*2\r\n$4\r\nECHO\r\n$1\r\nx\r\n*1\r\n$6\r\nDBSIZE\r\n' }] }
+  - { id: pipeline-inline, group: session, steps: [{ raw: "PING\r\nECHO a\r\nNOPE x\r\n" }] }
+  - { id: pipeline-many, group: session, steps: [{ raw: '', repeat: ["*1\r\n$4\r\nPING\r\n", 200] }] }
+  - { id: reset, group: session, steps: [{ cmd: [SELECT, '1'] }, { cmd: [RESET] }, { cmd: [DBSIZE] }] }
+  - { id: quit, group: session, steps: [{ cmd: [QUIT] }, { cmd: [PING] }] }
+  # Malformed input: what is answered and when the connection closes.
+  - { id: bulk-length-huge, group: session, steps: [{ raw: '*1\r\n$999999999999\r\n' }] }
+  - { id: bulk-length-max, group: session, steps: [{ raw: '*1\r\n$536870912\r\n' }] }
+  - { id: bulk-length-over, group: session, steps: [{ raw: '*1\r\n$536870913\r\n' }] }
+  - { id: bulk-length-negative, group: session, steps: [{ raw: '*1\r\n$-1\r\n' }] }
+  - { id: bulk-length-plus, group: session, steps: [{ raw: '*1\r\n$+4\r\nPING\r\n' }] }
+  - { id: multibulk-huge, group: session, steps: [{ raw: '*99999999999\r\n' }] }
+  - { id: multibulk-intmax-over, group: session, steps: [{ raw: '*2147483648\r\n' }] }
+  - { id: multibulk-large-wait, group: session, steps: [{ raw: '*2000000000\r\n' }] }
+  - { id: multibulk-negative, group: session, steps: [{ raw: '*-5\r\n' }, { cmd: [PING] }] }
+  - { id: multibulk-zero, group: session, steps: [{ raw: '*0\r\n' }, { cmd: [PING] }] }
+  - { id: multibulk-plus, group: session, steps: [{ raw: '*+1\r\n$4\r\nPING\r\n' }] }
+  - { id: multibulk-leading-zero, group: session, steps: [{ raw: '*01\r\n$4\r\nPING\r\n' }] }
+  - { id: missing-dollar, group: session, steps: [{ raw: '*1\r\nfoo\r\n' }] }
+  - { id: missing-dollar-binary, group: session, steps: [{ raw: '*1\r\n\xff\r\n' }] }
+  - { id: unbalanced-quotes, group: session, steps: [{ raw: '"PING\r\n' }] }
+  - { id: unbalanced-trailing, group: session, steps: [{ raw: 'ECHO "a"b\r\n' }] }
+  - { id: inline-too-big, group: session, steps: [{ raw: '', repeat: [A, 70000] }] }
+  - id: mbulk-count-too-big
+    group: session
+    steps: [{ raw: '*1', repeat: ['1', 70000] }]
+  - id: bulk-count-too-big
+    group: session
+    steps: [{ raw: '*1\r\n$1', repeat: ['1', 70000] }]
+  - { id: blank-lines, group: session, steps: [{ raw: "\r\n   \r\n\nPING\r\n" }] }
+  - { id: lf-only, group: session, steps: [{ raw: '*1\n$4\nPING\n' }, { raw: '\r\n' }] }
+  - { id: cr-then-junk, group: session, steps: [{ raw: '*1\rX$4\rXPING\r\n' }] }
+  - { id: bulk-unterminated, group: session, steps: [{ raw: '*1\r\n$4\r\nPINGxx*1\r\n$4\r\nPING\r\n' }] }
+  - { id: bulk-short, group: session, steps: [{ raw: '*2\r\n$4\r\nECHO\r\n$1\r\nabcd\r\n' }] }
+  - { id: inline-nul, group: session, steps: [{ raw: 'PI\x00NG\r\n' }, { cmd: [PING] }] }
+  - { id: http-get, group: session, steps: [{ raw: "GET / HTTP/1.1\r\nHost: nwt-cache01\r\nUser-Agent: rshlab\r\n\r\n" }] }
+  - { id: http-get-10, group: session, steps: [{ raw: "GET / HTTP/1.0\r\n\r\n" }, { cmd: [PING] }] }
+  - { id: http-post, group: session, steps: [{ raw: "POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nPING" }] }
+  - { id: http-options, group: session, steps: [{ raw: "OPTIONS / HTTP/1.0\r\n\r\n" }] }
+  - { id: ping-then-post, group: session, steps: [{ raw: "PING\r\nPOST / HTTP/1.1\r\n" }] }
+  - { id: ping-then-host, group: session, steps: [{ cmd: [PING] }, { raw: "Host: x\r\n" }] }
+  - { id: binary-garbage, group: session, steps: [{ raw: '\x16\x03\x01\x00\xa5\x01\x00\x00\xa1\x03\x03' }, { cmd: [PING] }] }
+
+  # ---- mutating group: a fresh reference session, in this order ---------------------------
+  - { id: m-config-set-ok, group: mutating, steps: [{ cmd: [CONFIG, SET, protected-mode, 'no'] }, { cmd: [CONFIG, GET, protected-mode] }] }
+  - { id: m-config-set-memory, group: mutating, steps: [{ cmd: [CONFIG, SET, maxmemory, abc] }] }
+  - { id: m-config-set-two, group: mutating, steps: [{ cmd: [CONFIG, SET, maxmemory-policy, noeviction, hz, '10'] }] }
+  - { id: m-config-resetstat, group: mutating, steps: [{ cmd: [CONFIG, RESETSTAT] }] }
+  - { id: m-acl-setuser, group: mutating, steps: [{ cmd: [ACL, SETUSER, rshlab, 'on', '>Secret123', '~*', '+@all'] }, { cmd: [ACL, USERS] }] }
+  - { id: m-acl-deluser, group: mutating, steps: [{ cmd: [ACL, DELUSER, rshlab] }, { cmd: [ACL, DELUSER, nobody] }] }
+  - { id: m-auth-after-setuser, group: mutating, steps: [{ cmd: [ACL, SETUSER, ops, 'on', '>opspass', '+@all', '~*'] }, { cmd: [AUTH, ops, wrong] }, { cmd: [AUTH, ops, opspass] }, { cmd: [ACL, WHOAMI] }, { cmd: [ACL, DELUSER, ops] }] }
+  - { id: m-slaveof, group: mutating, steps: [{ cmd: [SLAVEOF, 10.231.12.99, '6379'] }, { cmd: [ROLE] }, { cmd: [SLAVEOF, 'NO', 'ONE'] }] }
+  - { id: m-replicaof, group: mutating, steps: [{ cmd: [REPLICAOF, 10.231.12.99, '6380'] }, { cmd: [REPLICAOF, 'NO', 'ONE'] }] }
+  - { id: m-replicaof-bad, group: mutating, steps: [{ cmd: [REPLICAOF, host, port] }] }
+  - { id: m-save, group: mutating, steps: [{ cmd: [SAVE] }] }
+  - { id: m-bgsave, group: mutating, steps: [{ cmd: [BGSAVE], idle_ms: 1500 }] }
+  - { id: m-bgrewriteaof, group: mutating, steps: [{ cmd: [BGREWRITEAOF], idle_ms: 1500 }] }
+  - { id: m-set-get, group: mutating, steps: [{ cmd: [SET, rshlab:k, v] }, { cmd: [GET, rshlab:k] }, { cmd: [DEL, rshlab:k] }] }
+  - { id: m-flushall-bad, group: mutating, steps: [{ cmd: [FLUSHALL, FOO] }] }
+  - { id: m-shutdown, group: mutating, steps: [{ cmd: [SHUTDOWN, NOSAVE] }, { cmd: [PING] }] }
+
+  # ---- survey group: the commands of `surveys.py s4`, replies from session S4 -----------------
+  - id: s4-flags-multi
+    group: survey
+    steps: [{ cmd: [MULTI] }, { cmd: [CLIENT, INFO] }, { cmd: [EXEC] }]
+    normalise: [client_line]
+  - id: s4-flags-pubsub
+    group: survey
+    steps: [{ cmd: [HELLO, '3'] }, { cmd: [SUBSCRIBE, rshlab] }, { cmd: [CLIENT, INFO] }]
+    normalise: [hello_id, hello_modules, client_line, net_out]
+  - id: s4-flags-monitor
+    group: survey
+    steps: [{ cmd: [MONITOR] }, { cmd: [CLIENT, INFO] }]
+    normalise: [client_line, monitor_feed]
+  - id: s4-keysizes
+    group: survey
+    steps:
+      - { raw: '*3\r\n$3\r\nSET\r\n$9\r\nrshlab:k2\r\n$2048\r\n', repeat: [x, 2048], suffix: '\r\n' }
+      - { raw: '*3\r\n$3\r\nSET\r\n$10\r\nrshlab:k1m\r\n$1048576\r\n', repeat: [x, 1048576], suffix: '\r\n' }
+      - { cmd: [INFO, keysizes], idle_ms: 800 }
+      - { cmd: [DEL, 'rshlab:k2', 'rshlab:k1m'] }
+  - id: s4-oom
+    group: survey
+    steps: [{ cmd: [CONFIG, SET, maxmemory, '1'] }, { cmd: [SET, 'rshlab:oom', v] }, { cmd: [CONFIG, SET, maxmemory, '0'] }]
+
+  # ---- survey group: the commands of `surveys.py s5`, replies from session S5 -----------------
+  - { id: s5-readonly, group: survey, steps: [{ cmd: [READONLY] }] }
+  - { id: s5-replconf-capa-eof, group: survey, steps: [{ cmd: [REPLCONF, capa, eof] }] }
+  - { id: s5-replconf-rdb-only, group: survey, steps: [{ cmd: [REPLCONF, rdb-only, '1'] }] }
+  - id: s5-memory-usage
+    group: survey
+    steps:
+      - { cmd: [MEMORY, USAGE, 'session:3f9c2b1e7d4a'] }
+      - { cmd: [MEMORY, USAGE, 'config:maintenance'] }
+      - { cmd: [MEMORY, USAGE, 'user:1001'] }
+      - { cmd: [MEMORY, USAGE, 'user:1002'] }
+      - { cmd: [MEMORY, USAGE, 'queue:invoices'] }
+      - { cmd: [MEMORY, USAGE, 'feature:flags'] }
+      - { cmd: [MEMORY, USAGE, 'rshlab:nokey'] }
+  - { id: s5-acl-log, group: survey, steps: [{ cmd: [ACL, LOG] }] }

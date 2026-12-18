@@ -1,0 +1,278 @@
+//! Lab probe: runs scripted client conversations (`tests/scenario`) against a PostgreSQL
+//! server on a TCP port (the Golden Lab reference or a candidate), records every backend
+//! message with timings, and compares transcripts.
+//!
+//! ```text
+//! cargo run --example lab_probe -- run --target 127.0.0.1:18160 --scenarios S.yaml --out ref.json [--reps 3] [--only ID]...
+//! cargo run --example lab_probe -- compare --scenarios S.yaml --expected ref.json --actual cand.json
+//! cargo run --example lab_probe -- fixture --scenarios S.yaml --in ref.json --out reference-transcripts.json
+//! cargo run --example lab_probe -- timing --in ref.json [--in cand.json]
+//! cargo run --example lab_probe -- derive --scenarios S.yaml --in reference-transcripts.json \
+//!     --contexts pg_settings.txt --persona persona.yaml --exchanges exchanges.yaml
+//! ```
+//!
+//! `derive` writes the recorded-exchange descriptor and rewrites the generated settings block
+//! of the persona (between `# BEGIN GENERATED SETTINGS` and `# END GENERATED SETTINGS`) from
+//! the transcripts; see `derive.rs`.
+//!
+//! `compare` normalises both sides (SCRAM nonce, salt and signature, BackendKeyData, the
+//! scenario's masks) and exits 3 on any difference. `fixture` checks that every repetition of
+//! a scenario normalises to the same transcript and writes one normalised transcript per
+//! scenario. Nothing here acts on server output beyond recording it.
+
+#[path = "../../tests/scenario/mod.rs"]
+mod scenario;
+
+mod derive;
+
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use scenario::{Transcript, first_difference, load, normalize, run};
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn args_all(args: &[String], name: &str) -> Vec<String> {
+    args.iter()
+        .enumerate()
+        .filter(|(_, a)| *a == name)
+        .filter_map(|(i, _)| args.get(i + 1).cloned())
+        .collect()
+}
+
+fn read_transcripts(path: &str) -> Result<Vec<Transcript>, Box<dyn std::error::Error>> {
+    Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().cloned().unwrap_or_default();
+    match cmd.as_str() {
+        "run" => {
+            let target = arg(&args, "--target").ok_or("--target HOST:PORT")?;
+            let file = load(&std::fs::read_to_string(
+                arg(&args, "--scenarios").ok_or("--scenarios")?,
+            )?)?;
+            let out = arg(&args, "--out").ok_or("--out")?;
+            let reps: usize = arg(&args, "--reps")
+                .map(|r| r.parse())
+                .transpose()?
+                .unwrap_or(1);
+            let only = args_all(&args, "--only");
+            let pause: u64 = arg(&args, "--pause-ms")
+                .map(|r| r.parse())
+                .transpose()?
+                .unwrap_or(100);
+            let mut all = Vec::new();
+            for rep in 0..reps {
+                for sc in &file.scenarios {
+                    if !only.is_empty() && !only.contains(&sc.id) {
+                        continue;
+                    }
+                    let mut io = tokio::net::TcpStream::connect(&target).await?;
+                    io.set_nodelay(true)?;
+                    let t = run(&mut io, sc).await;
+                    eprintln!(
+                        "rep {rep} {}: {} replies{}",
+                        sc.id,
+                        t.replies.len(),
+                        t.note
+                            .as_deref()
+                            .map(|n| format!(" ({n})"))
+                            .unwrap_or_default()
+                    );
+                    all.push(t);
+                    drop(io);
+                    tokio::time::sleep(Duration::from_millis(pause)).await;
+                }
+            }
+            std::fs::write(&out, serde_json::to_string_pretty(&all)?)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "compare" => {
+            let file = load(&std::fs::read_to_string(
+                arg(&args, "--scenarios").ok_or("--scenarios")?,
+            )?)?;
+            let expected = read_transcripts(&arg(&args, "--expected").ok_or("--expected")?)?;
+            let actual = read_transcripts(&arg(&args, "--actual").ok_or("--actual")?)?;
+            let mut same = 0;
+            let mut differ = 0;
+            let mut missing = 0;
+            for sc in &file.scenarios {
+                let e = expected.iter().find(|t| t.scenario == sc.id);
+                let a = actual.iter().find(|t| t.scenario == sc.id);
+                match (e, a) {
+                    (Some(e), Some(a)) => {
+                        let (e, a) = (normalize(sc, e), normalize(sc, a));
+                        match first_difference(&e, &a) {
+                            None => {
+                                same += 1;
+                                println!("SAME    {}", sc.id);
+                            }
+                            Some(d) => {
+                                differ += 1;
+                                println!("DIFFER  {}: {d}", sc.id);
+                            }
+                        }
+                    }
+                    _ => {
+                        missing += 1;
+                        println!("MISSING {}", sc.id);
+                    }
+                }
+            }
+            println!("same {same}, different {differ}, missing {missing}");
+            Ok(if differ == 0 && missing == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(3)
+            })
+        }
+        "fixture" => {
+            let file = load(&std::fs::read_to_string(
+                arg(&args, "--scenarios").ok_or("--scenarios")?,
+            )?)?;
+            let input = read_transcripts(&arg(&args, "--in").ok_or("--in")?)?;
+            let out = arg(&args, "--out").ok_or("--out")?;
+            let mut fixture = Vec::new();
+            let mut unstable = 0;
+            for sc in &file.scenarios {
+                let runs: Vec<Transcript> = input
+                    .iter()
+                    .filter(|t| t.scenario == sc.id)
+                    .map(|t| normalize(sc, t))
+                    .collect();
+                let Some(first) = runs.first() else {
+                    eprintln!("no run of {}", sc.id);
+                    continue;
+                };
+                for (i, r) in runs.iter().enumerate().skip(1) {
+                    if let Some(d) = first_difference(first, r) {
+                        unstable += 1;
+                        eprintln!("UNSTABLE {} run {i}: {d}", sc.id);
+                    }
+                }
+                fixture.push(first.clone());
+            }
+            std::fs::write(&out, serde_json::to_string_pretty(&fixture)? + "\n")?;
+            eprintln!(
+                "{} scenarios, {unstable} unstable repetitions",
+                fixture.len()
+            );
+            Ok(if unstable == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(3)
+            })
+        }
+        "timing" => {
+            for path in args_all(&args, "--in") {
+                let ts = read_transcripts(&path)?;
+                let mut by: BTreeMap<(String, usize), Vec<f64>> = BTreeMap::new();
+                for t in &ts {
+                    for (i, r) in t.replies.iter().enumerate() {
+                        if let Some(ms) = r.first_byte_ms.or(r.total_ms) {
+                            by.entry((t.scenario.clone(), i)).or_default().push(ms);
+                        }
+                    }
+                }
+                println!("== {path}");
+                for ((sc, i), mut v) in by {
+                    v.sort_by(f64::total_cmp);
+                    let med = v.get(v.len() / 2).copied().unwrap_or(0.0);
+                    println!(
+                        "{sc:40} reply {i}: n={} min={:.2} median={med:.2} max={:.2} ms",
+                        v.len(),
+                        v.first().copied().unwrap_or(0.0),
+                        v.last().copied().unwrap_or(0.0)
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "derive" => {
+            let file = load(&std::fs::read_to_string(
+                arg(&args, "--scenarios").ok_or("--scenarios")?,
+            )?)?;
+            let input = read_transcripts(&arg(&args, "--in").ok_or("--in")?)?;
+            let contexts = std::fs::read_to_string(arg(&args, "--contexts").ok_or("--contexts")?)?;
+            let persona_path = arg(&args, "--persona").ok_or("--persona")?;
+            let exchanges_path = arg(&args, "--exchanges").ok_or("--exchanges")?;
+            let superuser = arg(&args, "--superuser").unwrap_or_else(|| "postgres".into());
+            let defaults = arg(&args, "--defaults").unwrap_or_else(|| "login-default-db".into());
+            let mut d = derive::Derived::default();
+            for sc in &file.scenarios {
+                if let Some(t) = input.iter().find(|t| t.scenario == sc.id) {
+                    d.add(sc, &derive::unmask(sc, &normalize(sc, t)));
+                }
+            }
+            let x = d.exchanges();
+            let n = x.exchanges.len();
+            rsh_proto_postgres::RecordedResponder::new(x.clone())?;
+            let header = "# Recorded exchanges of PostgreSQL 18.7 (lab reference postgres-18.7), written by\n\
+                          # `lab_probe derive` from reference-transcripts.json in this directory.\n\
+                          # Do not edit by hand: change scenarios.yaml, capture again and derive\n\
+                          # (PROVENANCE.md).\n";
+            // Enums as single-key maps (`{ template: … }`), the form the descriptor parser reads.
+            let mut yaml = Vec::new();
+            serde_yaml_ng::with::singleton_map_recursive::serialize(
+                &x,
+                &mut serde_yaml_ng::Serializer::new(&mut yaml),
+            )?;
+            let yaml = String::from_utf8(yaml)?;
+            rsh_proto_postgres::RecordedResponder::from_yaml(&yaml)?;
+            std::fs::write(&exchanges_path, format!("{header}{yaml}"))?;
+            // Persona: replace the generated settings block.
+            const BEGIN: &str = "# BEGIN GENERATED SETTINGS";
+            const END: &str = "# END GENERATED SETTINGS";
+            let text = std::fs::read_to_string(&persona_path)?;
+            let (Some(b), Some(e)) = (text.find(BEGIN), text.find(END)) else {
+                return Err("persona has no generated settings markers".into());
+            };
+            let head_end = text[..b].rfind('\n').map_or(0, |i| i + 1);
+            let after = text[b..].find('\n').map_or(text.len(), |i| b + i + 1);
+            let tail_start = text[..e].rfind('\n').map_or(0, |i| i + 1);
+            let without = format!("{}{}", &text[..head_end], &text[tail_start..]);
+            let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&without)?;
+            let skip: Vec<String> = v
+                .get("settings")
+                .and_then(|s| s.as_sequence())
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.get("name").and_then(|n| n.as_str()).map(str::to_owned))
+                .collect();
+            let lines = d.settings_yaml(&superuser, &contexts, &defaults, &skip);
+            let count = lines.len();
+            let new = format!(
+                "{}{}{}\n{}",
+                &text[..after],
+                "",
+                lines.join("\n"),
+                &text[tail_start..]
+            );
+            let persona: rsh_proto_postgres::PgPersona = serde_yaml_ng::from_str(&new)?;
+            persona.validate()?;
+            std::fs::write(&persona_path, new)?;
+            for note in &d.notes {
+                eprintln!("note: {note}");
+            }
+            eprintln!(
+                "{n} exchanges, {count} generated settings ({} hand-written)",
+                skip.len()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => {
+            eprintln!(
+                "usage: lab_probe run|compare|fixture|timing|derive … (see the source header)"
+            );
+            Ok(ExitCode::from(2))
+        }
+    }
+}

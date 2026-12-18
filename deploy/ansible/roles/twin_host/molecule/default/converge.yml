@@ -1,0 +1,7 @@
+---
+- name: Converge role twin_host in a container
+  hosts: rsh-deploy-target-twin_host
+  become: true
+  vars_files:
+    - ../../../../tests/container-vars.yml
+  roles: [base, twin_host]

@@ -1,0 +1,12 @@
+# {{ ansible_managed }} (role base)
+# Provider-local NTP only (flow ops-ntp). chronyd serves nobody and has no
+# command port.
+{% for server in base_ntp_servers %}
+server {{ server }} iburst
+{% endfor %}
+driftfile /var/lib/chrony/chrony.drift
+makestep 1.0 3
+rtcsync
+port 0
+cmdport 0
+leapsectz right/UTC

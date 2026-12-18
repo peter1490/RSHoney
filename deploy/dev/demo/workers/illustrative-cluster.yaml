@@ -1,0 +1,52 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Demo copy of the cluster stage's illustrative descriptor (rsh-workers tests/fixtures), with
+# singleton actors reported: every demo attack comes from 127.0.0.1, one source, and the
+# demo shows the actor that source forms. Illustrative descriptor of the cluster stage. The evidence mapping is written
+# from docs/06 §6 and rsh-cluster's README; the engine calibration is rsh-cluster's default
+# (itself not measured on traffic) except the sketch, made small for tests. Server-side
+# fingerprints (ja3s, ja4s, jarm, hassh_server, x509_shape, http_server_headers, favicon) are the
+# decoy's own and are deliberately not mapped.
+format: 1
+engine:
+  schema: 1
+  revision: illustrative-demo-cluster-1
+  sketch: { width: 4096, depth: 4 }
+  output: { singleton_actor_events: true }
+evidence:
+  fingerprints:
+    ja3: tls_client
+    ja4: tls_client
+    hassh: ssh_client
+    http_client_headers: http_header_order
+    ja4h: http_header_order
+    http2_akamai: http2_client
+    tcp_syn: tcp_client
+    ja4t: tcp_client
+  honeytokens: true
+  # A reused secret is identifying only when rare: rsh-cluster's population discount takes a
+  # common password's weight to zero (artifact class: full up to 20 sources, zero from 500).
+  credential_secret: webshell_secret
+  file_hash: payload_hash
+  file_name: dropped_file_name
+  callback_address: callback_address
+  callback_domain: callback_domain
+  tool: tool_identity
+  address: true
+  autonomous_system: true
+  activity: true
+link_types:
+  honeytoken: honeytoken_reuse
+  artifact: shared_artifact
+  fingerprint: shared_fingerprint
+  behaviour: shared_behaviour
+  infrastructure: shared_infrastructure
+default_link_type: cluster_link
+findings:
+  actors_merged: medium
+  actor_split: low
+  actor_review_required: high
+  source_joined: low
+  campaign_started: low
+  campaign_resumed: medium
+  capacity_limit: high

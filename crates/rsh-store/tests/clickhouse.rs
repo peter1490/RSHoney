@@ -1,0 +1,1241 @@
+//! Events store against a real ClickHouse (the dev stack's image, in a throwaway container
+//! limited to 1 GB). Skips when Docker or the image is missing.
+//!
+//! The in-memory double is the oracle: every query runs on both and the results must be equal.
+
+mod common;
+#[path = "../../rsh-core/tests/common/mod.rs"]
+#[allow(dead_code, clippy::all)]
+mod core_samples;
+
+use std::collections::BTreeSet;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use rsh_base::{Env, TestEnv};
+use rsh_core::Timestamp;
+use rsh_core::event::Event;
+use rsh_store::config::{ClickHouseConfig, QueryLimits};
+use rsh_store::events::{
+    AggregateQuery, AggregateResult, Aggregation, ClickHouseEventStore, DeleteRequest, DimFilter,
+    EventBatch, EventStore, ExportQuery, Filter, MemoryEventStore, Order, Rollup, RollupQuery,
+    SearchQuery, StoredEvent, TailQuery, TimeRange,
+};
+use rsh_store::{Secret, StoreError, StoreResult};
+
+use common::docker::{self, CLICKHOUSE_IMAGE, Container};
+use common::synth;
+
+const PASSWORD: &str = "rsh-store-test";
+
+type R<T> = Result<T, String>;
+
+fn err<E: std::fmt::Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
+    move |e| format!("{ctx}: {e}")
+}
+
+fn start_clickhouse() -> Option<Container> {
+    docker::start(
+        "ch",
+        CLICKHOUSE_IMAGE,
+        &[
+            ("CLICKHOUSE_DB", "rsh"),
+            ("CLICKHOUSE_USER", "rsh"),
+            ("CLICKHOUSE_PASSWORD", PASSWORD),
+            ("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1"),
+        ],
+        &[
+            "--memory",
+            "1g",
+            "--ulimit",
+            "nofile=262144:262144",
+            "-v",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../deploy/dev/clickhouse/config.d/rsh-dev.xml:/etc/clickhouse-server/config.d/rsh-dev.xml:ro"
+            ),
+            "-v",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/clickhouse-test-memory.xml:/etc/clickhouse-server/config.d/zz-rsh-store-test.xml:ro"
+            ),
+        ],
+        8123,
+        &[],
+    )
+}
+
+fn config(port: u16, table: &str) -> ClickHouseConfig {
+    ClickHouseConfig {
+        url: format!("http://127.0.0.1:{port}"),
+        database: "rsh".into(),
+        user: "rsh".into(),
+        password: Secret::new(PASSWORD),
+        table: table.into(),
+        ..ClickHouseConfig::default()
+    }
+}
+
+fn day(d: u32) -> Timestamp {
+    // 2026-12-01 + d days, 00:00 UTC.
+    Timestamp::from_unix_seconds(1_796_083_200 + i64::from(d) * 86_400)
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
+async fn insert(store: &dyn EventStore, events: &[Event]) -> R<()> {
+    let (batch, rejected) = EventBatch::from_events(events, 1 << 20);
+    if !rejected.is_empty() {
+        return Err(format!("rejected: {rejected:?}"));
+    }
+    for chunk in split(batch, 5_000) {
+        store.insert(&chunk).await.map_err(err("insert"))?;
+    }
+    Ok(())
+}
+
+fn split(batch: EventBatch, max: usize) -> Vec<EventBatch> {
+    let mut out = Vec::new();
+    let mut todo = vec![batch];
+    while let Some(b) = todo.pop() {
+        if b.len() <= max {
+            out.push(b);
+        } else {
+            let (a, c) = b.split();
+            todo.push(c);
+            todo.push(a);
+        }
+    }
+    out
+}
+
+fn strip(rows: &[StoredEvent]) -> Vec<(String, Timestamp, rsh_core::event::FlatRow)> {
+    rows.iter()
+        .map(|r| (r.key.clone(), r.timestamp, r.row.clone()))
+        .collect()
+}
+
+async fn search_all(store: &dyn EventStore, mut q: SearchQuery) -> StoreResult<Vec<StoredEvent>> {
+    let mut out = Vec::new();
+    loop {
+        let page = store.search(&q).await?;
+        out.extend(page.rows);
+        match page.next {
+            Some(c) => q.after = Some(c),
+            None => return Ok(out),
+        }
+    }
+}
+
+/// Same outcome on both stores: equal rows, or an error of the same class.
+async fn same_search(ch: &dyn EventStore, mem: &dyn EventStore, q: &SearchQuery) -> R<usize> {
+    let a = search_all(ch, q.clone()).await;
+    let b = search_all(mem, q.clone()).await;
+    match (a, b) {
+        (Ok(a), Ok(b)) => {
+            let (sa, sb) = (strip(&a), strip(&b));
+            if sa != sb {
+                let first = sa.iter().zip(sb.iter()).position(|(x, y)| x != y);
+                let detail = first.map(|i| {
+                    format!(
+                        "first difference at {i}:\n ch  {:?}\n mem {:?}",
+                        sa.get(i),
+                        sb.get(i)
+                    )
+                });
+                return Err(format!(
+                    "search differs for {q:?}: clickhouse {} rows, memory {} rows; {}",
+                    sa.len(),
+                    sb.len(),
+                    detail.unwrap_or_else(|| "one is a prefix of the other".into())
+                ));
+            }
+            Ok(sa.len())
+        }
+        (Err(a), Err(b)) if std::mem::discriminant(&a) == std::mem::discriminant(&b) => Ok(0),
+        (a, b) => Err(format!(
+            "outcome differs for {q:?}: clickhouse {:?} memory {:?}",
+            a.map(|r| r.len()),
+            b.map(|r| r.len())
+        )),
+    }
+}
+
+async fn same_aggregate(ch: &dyn EventStore, mem: &dyn EventStore, q: &AggregateQuery) -> R<()> {
+    let a = ch.aggregate(q).await;
+    let b = mem.aggregate(q).await;
+    match (&a, &b) {
+        (Ok(x), Ok(y)) if x == y => Ok(()),
+        (Err(x), Err(y)) if std::mem::discriminant(x) == std::mem::discriminant(y) => Ok(()),
+        _ => Err(format!(
+            "aggregate differs for {q:?}:\n ch  {a:?}\n mem {b:?}"
+        )),
+    }
+}
+
+async fn same_rollup(ch: &dyn EventStore, mem: &dyn EventStore, q: &RollupQuery) -> R<usize> {
+    let a = ch.rollup(q).await;
+    let b = mem.rollup(q).await;
+    match (&a, &b) {
+        (Ok(x), Ok(y)) if x == y => Ok(x.len()),
+        (Err(x), Err(y)) if std::mem::discriminant(x) == std::mem::discriminant(y) => Ok(0),
+        _ => Err(format!("rollup differs for {q:?}:\n ch  {a:?}\n mem {b:?}")),
+    }
+}
+
+fn filters() -> Vec<Filter> {
+    use Filter as F;
+    let s = |v: &str| v.to_owned();
+    vec![
+        F::All,
+        F::eq("event_dataset", "rshoney.credential"),
+        F::eq("source_ip", "203.0.113.5"),
+        F::eq("source_ip", "2001:db8:0:7::1"),
+        F::Cidr {
+            column: s("source_ip"),
+            value: s("203.0.113.0/28"),
+        },
+        F::Cidr {
+            column: s("source_ip"),
+            value: s("2001:db8::/32"),
+        },
+        F::Cidr {
+            column: s("source_ip"),
+            value: s("::ffff:203.0.113.0/124"),
+        },
+        F::Ne {
+            column: s("user_name"),
+            value: "root".into(),
+        },
+        F::Lt {
+            column: s("source_port"),
+            value: 20_000u64.into(),
+        },
+        F::Le {
+            column: s("source_port"),
+            value: 1_100u64.into(),
+        },
+        F::Gt {
+            column: s("rshoney_novelty"),
+            value: 0.5f64.into(),
+        },
+        F::Ge {
+            column: s("rshoney_novelty"),
+            value: 0.07f64.into(),
+        },
+        F::Lt {
+            column: s("user_name"),
+            value: "b".into(),
+        },
+        F::Ge {
+            column: s("source_ip"),
+            value: "203.0.113.30".into(),
+        },
+        F::Ge {
+            column: s("timestamp"),
+            value: "2026-12-02T00:30:00Z".into(),
+        },
+        F::is_in("user_name", ["root", "admin"]),
+        F::is_in("destination_port", [443u64, 22]),
+        F::is_in("source_ip", ["203.0.113.1", "2001:db8:0:e::1"]),
+        F::IsNull {
+            column: s("user_name"),
+        },
+        F::NotNull {
+            column: s("rshoney_novelty"),
+        },
+        F::Contains {
+            column: s("url_original"),
+            value: s("login"),
+            case_insensitive: false,
+        },
+        F::Contains {
+            column: s("user_name"),
+            value: s("ADMIN"),
+            case_insensitive: true,
+        },
+        F::Contains {
+            column: s("user_name"),
+            value: s("ADMIN"),
+            case_insensitive: false,
+        },
+        F::Prefix {
+            column: s("url_path"),
+            value: s("/cgi"),
+        },
+        F::Has {
+            column: s("rshoney_attribution_vuln"),
+            value: s("CVE-2024-21762"),
+        },
+        F::Has {
+            column: s("related_user"),
+            value: s("root"),
+        },
+        F::HasAny {
+            column: s("event_category"),
+            values: vec![s("authentication"), s("network")],
+        },
+        F::text("passwd"),
+        F::text("LOGIN"),
+        F::negate(F::eq("user_name", "root")),
+        F::eq("tls_established", true),
+        F::eq("event_id", "w-0000003"),
+        F::and([
+            F::eq("event_dataset", "rshoney.http"),
+            F::or([
+                F::text("wp-login"),
+                F::Prefix {
+                    column: s("url_path"),
+                    value: s("/owa"),
+                },
+            ]),
+        ]),
+        F::or([]),
+        F::and([]),
+        F::negate(F::or([
+            F::IsNull {
+                column: s("source_ip"),
+            },
+            F::Cidr {
+                column: s("source_ip"),
+                value: s("203.0.113.0/26"),
+            },
+        ])),
+    ]
+}
+
+fn aggregations() -> Vec<Aggregation> {
+    use Aggregation as A;
+    let s = |v: &str| v.to_owned();
+    vec![
+        A::Count,
+        A::CountDistinct {
+            column: s("source_ip"),
+        },
+        A::CountDistinct {
+            column: s("user_name"),
+        },
+        A::CountDistinct {
+            column: s("related_ip"),
+        },
+        A::TopN {
+            column: s("user_name"),
+            limit: 5,
+        },
+        A::TopN {
+            column: s("source_ip"),
+            limit: 10,
+        },
+        A::TopN {
+            column: s("event_category"),
+            limit: 5,
+        },
+        A::TopN {
+            column: s("rshoney_novelty"),
+            limit: 4,
+        },
+        A::TopN {
+            column: s("destination_port"),
+            limit: 3,
+        },
+        A::Histogram {
+            interval_seconds: 60,
+            split_by: None,
+        },
+        A::Histogram {
+            interval_seconds: 3_600,
+            split_by: Some(s("event_dataset")),
+        },
+        A::Histogram {
+            interval_seconds: 86_400,
+            split_by: Some(s("user_name")),
+        },
+    ]
+}
+
+fn rollup_queries(range: TimeRange) -> Vec<RollupQuery> {
+    let mut out = Vec::new();
+    for r in Rollup::ALL {
+        let spec = r.spec();
+        out.push(RollupQuery {
+            rollup: r,
+            range,
+            filters: Vec::new(),
+            group_by: Vec::new(),
+            order_by: None,
+            limit: 10,
+        });
+        out.push(RollupQuery {
+            rollup: r,
+            range,
+            filters: Vec::new(),
+            group_by: spec.dims.iter().map(|d| d.name.to_owned()).collect(),
+            order_by: None,
+            limit: 1_000,
+        });
+        if let Some(d) = spec.dims.first() {
+            out.push(RollupQuery {
+                rollup: r,
+                range,
+                filters: Vec::new(),
+                group_by: vec![d.name.to_owned()],
+                order_by: spec.metrics.get(1).map(|m| m.name.to_owned()),
+                limit: 3,
+            });
+        }
+    }
+    out.push(RollupQuery {
+        rollup: Rollup::SourceDaily,
+        range,
+        filters: vec![DimFilter {
+            dim: "source_ip".into(),
+            values: vec!["203.0.113.5".into(), "2001:db8:0:7::1".into()],
+        }],
+        group_by: vec!["source_ip".into()],
+        order_by: None,
+        limit: 10,
+    });
+    out.push(RollupQuery {
+        rollup: Rollup::UsernameDaily,
+        range,
+        filters: vec![DimFilter {
+            dim: "user_name".into(),
+            values: vec!["root".into()],
+        }],
+        group_by: vec!["user_name".into()],
+        order_by: Some("attempts".into()),
+        limit: 10,
+    });
+    out
+}
+
+async fn total(store: &dyn EventStore, range: TimeRange) -> R<u64> {
+    match store
+        .aggregate(&AggregateQuery {
+            range,
+            filter: Filter::All,
+            aggregation: Aggregation::Count,
+        })
+        .await
+        .map_err(err("count"))?
+    {
+        AggregateResult::Count(n) => Ok(n),
+        other => Err(format!("unexpected {other:?}")),
+    }
+}
+
+/// Starts the server (or attaches to `RSH_STORE_CH_CONTAINER=<name>:<port>`) and waits until
+/// the entrypoint has created the user and database. `None` when Docker is unavailable.
+async fn ready_clickhouse() -> Option<Container> {
+    let container = match std::env::var("RSH_STORE_CH_CONTAINER") {
+        Ok(spec) => Container::existing(&spec).expect("RSH_STORE_CH_CONTAINER=<name>:<port>"),
+        Err(_) => start_clickhouse()?,
+    };
+    let probe = ClickHouseEventStore::new(
+        config(container.host_port, "events"),
+        Default::default(),
+        Arc::new(TestEnv::default()),
+    )
+    .expect("store");
+    let probe = &probe;
+    let ready = docker::wait_until(Duration::from_secs(90), || async move {
+        probe.health().await.reachable
+    })
+    .await;
+    assert!(
+        ready,
+        "clickhouse did not start:\n{}",
+        docker::logs(&container)
+    );
+    // The entrypoint creates the user and database just after the server answers.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    Some(container)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clickhouse_backend() {
+    // RSH_STORE_CH_CONTAINER=<name>:<port> reuses a running container (debugging);
+    // RSH_STORE_STEPS=a,b runs only the named steps.
+    let steps = std::env::var("RSH_STORE_STEPS").ok();
+    let wanted = |name: &str| {
+        steps
+            .as_deref()
+            .is_none_or(|s| s.split(',').any(|x| x == name))
+    };
+    let Some(container) = ready_clickhouse().await else {
+        return;
+    };
+    let port = container.host_port;
+
+    let mut failures = Vec::new();
+    macro_rules! step {
+        ($name:literal, $e:expr) => {{
+            if !wanted($name) {
+                eprintln!("skip {}", $name);
+            } else {
+                let t = Instant::now();
+                match $e.await {
+                    Ok(()) => eprintln!("ok   {} ({:?})", $name, t.elapsed()),
+                    Err(e) => {
+                        eprintln!("FAIL {}: {e}", $name);
+                        failures.push(format!("{}: {e}", $name));
+                    }
+                }
+            }
+        }};
+    }
+    step!("init_sql_file_applies_twice", init_sql_file(&container));
+    step!("schema_and_health", schema_and_health(port));
+    step!("round_trip_every_dataset", round_trip(port));
+    step!("idempotent_reinsert_and_rollups", idempotent(port));
+    step!("differential_queries", differential(port));
+    step!("hostile_strings", hostile(port));
+    step!("pagination_under_concurrent_inserts", pagination(port));
+    step!("tail_export_delete", tail_export_delete(port));
+    step!("conformance", conformance_suite(port));
+    // The load step measures one events table on a fresh server, as a node runs it. In the
+    // container used above, ClickHouse 26 (memory_worker_dynamic_hard_limit) had lowered its
+    // hard limit to about 500 MiB, just above the resident memory the earlier steps had left
+    // in the allocator, and dropping their tables did not raise it. The first container is
+    // removed before the second starts (one container at a time).
+    let reused = std::env::var_os("RSH_STORE_CH_CONTAINER").is_some();
+    drop(container);
+    if wanted("load") {
+        match ready_clickhouse().await {
+            Some(c) => step!("load", async {
+                if reused {
+                    quiet_server(&c)?;
+                }
+                load(c.host_port).await?;
+                failed_merges(&c)
+            }),
+            None => failures.push("load: second container did not start".into()),
+        }
+    } else {
+        eprintln!("skip load");
+    }
+    assert!(
+        failures.is_empty(),
+        "{} step(s) failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The checked-in `deploy/dev/init/clickhouse/*.sql` run the way `just dev-migrate` runs them,
+/// twice, into a fresh database.
+async fn init_sql_file(c: &Container) -> R<()> {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/dev/init/clickhouse"
+    );
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .map_err(err("read init dir"))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "sql"))
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Err("no init files".into());
+    }
+    let run = |args: &[&str], input: Option<&[u8]>| -> R<String> {
+        use std::io::Write;
+        let mut child = Command::new("docker")
+            .args(["exec", "-i", &c.name])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(err("docker exec"))?;
+        if let (Some(mut stdin), Some(data)) = (child.stdin.take(), input) {
+            stdin.write_all(data).map_err(err("stdin"))?;
+        }
+        let out = child.wait_with_output().map_err(err("wait"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let client = ["clickhouse-client", "--user", "rsh", "--password", PASSWORD];
+    let mut q = client.to_vec();
+    q.extend(["--query", "CREATE DATABASE IF NOT EXISTS init_check"]);
+    run(&q, None)?;
+    for round in 0..2 {
+        for f in &files {
+            let sql = std::fs::read(f).map_err(err("read"))?;
+            let mut a = client.to_vec();
+            a.extend(["--database", "init_check", "--multiquery"]);
+            run(&a, Some(&sql)).map_err(|e| format!("round {round} {}: {e}", f.display()))?;
+        }
+    }
+    let mut q = client.to_vec();
+    q.extend([
+        "--query",
+        "SELECT count() FROM system.tables WHERE database = 'init_check'",
+    ]);
+    let n: u32 = run(&q, None)?.trim().parse().map_err(err("count"))?;
+    // events + version table + 5 roll-ups + 5 views.
+    if n != 12 {
+        return Err(format!("expected 12 tables in init_check, found {n}"));
+    }
+    let mut q = client.to_vec();
+    q.extend(["--query", "DROP DATABASE init_check SYNC"]);
+    run(&q, None)?;
+    Ok(())
+}
+
+/// Fails when a background merge of the load table failed. Inserts keep succeeding while
+/// merges fail and retry, so this is the only symptom of a merge that does not fit in memory
+/// (horizontal merges of the wide events table did not, before vertical merges were forced).
+fn failed_merges(c: &Container) -> R<()> {
+    let q = "SYSTEM FLUSH LOGS; SELECT count(), countIf(error != 0), \
+             anyIf(substring(exception, 1, 200), error != 0) FROM system.part_log \
+             WHERE event_type = 'MergeParts' AND table = 'events_load'";
+    let out = Command::new("docker")
+        .args(["exec", &c.name, "clickhouse-client", "--user", "rsh"])
+        .args(["--password", PASSWORD, "--multiquery", "--query", q])
+        .output()
+        .map_err(err("docker exec"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "part_log: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut cols = text.trim().splitn(3, '\t');
+    let merges: u64 = cols.next().unwrap_or("").parse().map_err(err("merges"))?;
+    let failed: u64 = cols.next().unwrap_or("").parse().map_err(err("failed"))?;
+    eprintln!("load: {merges} merges of the events table, {failed} failed");
+    if failed > 0 {
+        return Err(format!(
+            "{failed} of {merges} merges failed: {}",
+            cols.next().unwrap_or("")
+        ));
+    }
+    Ok(())
+}
+
+/// Drops what earlier steps left behind when the load step runs on a reused container
+/// (`RSH_STORE_CH_CONTAINER`), so it measures one events table.
+fn quiet_server(c: &Container) -> R<()> {
+    for q in ["DROP DATABASE IF EXISTS rsh SYNC", "CREATE DATABASE rsh"] {
+        let out = Command::new("docker")
+            .args(["exec", &c.name, "clickhouse-client", "--user", "rsh"])
+            .args(["--password", PASSWORD, "--query", q])
+            .output()
+            .map_err(err("docker exec"))?;
+        if !out.status.success() {
+            return Err(format!("{q}: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+    }
+    Ok(())
+}
+
+async fn schema_and_health(port: u16) -> R<()> {
+    let env: Arc<dyn Env> = Arc::new(TestEnv::default());
+    let store = ClickHouseEventStore::new(config(port, "events"), Default::default(), env)
+        .map_err(err("new"))?;
+    let before = store.health().await;
+    if before.schema_current {
+        return Err("schema reported current before ensure_schema".into());
+    }
+    let v1 = store
+        .ensure_schema()
+        .await
+        .map_err(err("ensure_schema 1"))?;
+    let v2 = store
+        .ensure_schema()
+        .await
+        .map_err(err("ensure_schema 2"))?;
+    if v1 != v2 || v1.checksum != store.expected_checksum() {
+        return Err(format!("schema versions differ: {v1:?} {v2:?}"));
+    }
+    let recorded = store
+        .schema_version()
+        .await
+        .map_err(err("schema_version"))?
+        .ok_or("no recorded version")?;
+    if recorded != v1 {
+        return Err(format!("recorded {recorded:?} expected {v1:?}"));
+    }
+    let h = store.health().await;
+    if !h.is_healthy() {
+        return Err(format!("unhealthy: {h:?}"));
+    }
+    // Wrong password: a typed, non-retryable error.
+    let mut bad = config(port, "events");
+    bad.password = Secret::new("wrong");
+    let bad = ClickHouseEventStore::new(bad, Default::default(), Arc::new(TestEnv::default()))
+        .map_err(err("new"))?;
+    match bad.health().await {
+        h if h.reachable && h.detail.is_some() && !h.is_healthy() => {}
+        h => return Err(format!("bad password health: {h:?}")),
+    }
+    match bad.ensure_schema().await {
+        Err(StoreError::Forbidden(_)) => Ok(()),
+        other => Err(format!("bad password ensure_schema: {other:?}")),
+    }
+}
+
+async fn fresh(
+    port: u16,
+    table: &str,
+) -> R<(ClickHouseEventStore, MemoryEventStore, Arc<TestEnv>)> {
+    let env = Arc::new(TestEnv::default());
+    let dyn_env: Arc<dyn Env> = env.clone();
+    let ch = ClickHouseEventStore::new(config(port, table), Default::default(), dyn_env.clone())
+        .map_err(err("new"))?;
+    ch.ensure_schema().await.map_err(err("ensure_schema"))?;
+    let mem = MemoryEventStore::new(dyn_env, QueryLimits::default(), 2_000_000);
+    Ok((ch, mem, env))
+}
+
+/// The shared events suite, on the real clock (the suite writes two days before now, inside
+/// the table's TTL).
+async fn conformance_suite(port: u16) -> R<()> {
+    let env: Arc<dyn Env> = Arc::new(rsh_base::SystemEnv::new());
+    let ch = ClickHouseEventStore::new(
+        config(port, "events_conformance"),
+        Default::default(),
+        env.clone(),
+    )
+    .map_err(err("new"))?;
+    ch.ensure_schema().await.map_err(err("ensure_schema"))?;
+    rsh_store::conformance::events::run(&ch, env.as_ref(), Timestamp::now(env.as_ref()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn round_trip(port: u16) -> R<()> {
+    let (ch, _mem, _env) = fresh(port, "events").await?;
+    let samples = synth::samples();
+    insert(&ch, &samples).await?;
+    let range = TimeRange::new(
+        core_samples::ts()
+            .checked_sub(Duration::from_secs(60))
+            .ok_or("ts")?,
+        core_samples::ts()
+            .checked_add(Duration::from_secs(60))
+            .ok_or("ts")?,
+    );
+    let rows = search_all(&ch, SearchQuery::new(range, Filter::All, 1_000))
+        .await
+        .map_err(err("search"))?;
+    if rows.len() != samples.len() {
+        return Err(format!("{} rows for {} samples", rows.len(), samples.len()));
+    }
+    for e in &samples {
+        let prepared = rsh_store::events::PreparedEvent::prepare(e, 1 << 20)?;
+        let stored = rows
+            .iter()
+            .find(|r| r.key == prepared.key)
+            .ok_or_else(|| format!("{} missing", prepared.key))?;
+        if stored.row != prepared.row {
+            let diff: Vec<_> = stored
+                .row
+                .0
+                .iter()
+                .zip(prepared.row.0.iter())
+                .filter(|(a, b)| a != b)
+                .collect();
+            return Err(format!("{}: values differ: {diff:?}", prepared.key));
+        }
+        let back = stored.event().map_err(err("event()"))?;
+        if back.to_flat_row() != e.to_flat_row() {
+            return Err(format!(
+                "{}: event_json does not decode to the same event",
+                prepared.key
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn idempotent(port: u16) -> R<()> {
+    let (ch, mem, _env) = fresh(port, "events_idem").await?;
+    let events = synth::events(300, day(1), 1_000, "i");
+    let (batch, _) = EventBatch::from_events(&events, 1 << 20);
+    let range = TimeRange::new(day(1), day(2));
+    for store in [&ch as &dyn EventStore, &mem] {
+        store.insert(&batch).await.map_err(err("insert"))?;
+        // Same batch again (a retry): deduplicated by the batch token, roll-ups too.
+        store.insert(&batch).await.map_err(err("retry"))?;
+        if total(store, range).await? != 300 {
+            return Err("retry was not deduplicated".into());
+        }
+    }
+    let q = RollupQuery {
+        rollup: Rollup::EventsHourly,
+        range,
+        filters: Vec::new(),
+        group_by: Vec::new(),
+        order_by: None,
+        limit: 1,
+    };
+    let count =
+        |rows: Vec<rsh_store::events::RollupRow>| rows.first().map_or(0, |r| r.count("events"));
+    if count(ch.rollup(&q).await.map_err(err("rollup"))?) != 300 {
+        return Err("roll-up counted the retried batch".into());
+    }
+    // The same events in a different batch (re-delivery): the table deduplicates, the roll-up
+    // counts them again until it is rebuilt — on both backends.
+    let (other, _) = EventBatch::from_events(&events[..100], 1 << 20);
+    for store in [&ch as &dyn EventStore, &mem] {
+        store.insert(&other).await.map_err(err("redeliver"))?;
+        if total(store, range).await? != 300 {
+            return Err("re-delivered events were not deduplicated".into());
+        }
+    }
+    same_rollup(&ch, &mem, &q).await?;
+    if count(ch.rollup(&q).await.map_err(err("rollup"))?) != 400 {
+        return Err("expected the roll-up to count re-delivered events before rebuild".into());
+    }
+    for store in [&ch as &dyn EventStore, &mem] {
+        store
+            .rebuild_rollups(&range)
+            .await
+            .map_err(err("rebuild"))?;
+    }
+    if count(ch.rollup(&q).await.map_err(err("rollup"))?) != 300 {
+        return Err("rebuild did not restore exact roll-up counts".into());
+    }
+    for q in rollup_queries(range) {
+        same_rollup(&ch, &mem, &q).await?;
+    }
+    Ok(())
+}
+
+async fn differential(port: u16) -> R<()> {
+    let (ch, mem, _env) = fresh(port, "events_diff").await?;
+    let events = synth::events(4_000, day(2), 1_800, "w");
+    insert(&ch, &events).await?;
+    insert(&mem, &events).await?;
+    let range = TimeRange::new(day(2), day(4));
+    let mut checked = 0usize;
+    for f in filters() {
+        for order in [Order::NewestFirst, Order::OldestFirst] {
+            let mut q = SearchQuery::new(range, f.clone(), 500);
+            q.order = order;
+            checked += same_search(&ch, &mem, &q).await?;
+        }
+        let mut q = SearchQuery::new(range, f.clone(), 333);
+        q.columns = Some(vec![
+            "source_ip".into(),
+            "user_name".into(),
+            "rshoney_novelty".into(),
+        ]);
+        same_search(&ch, &mem, &q).await?;
+        same_aggregate(
+            &ch,
+            &mem,
+            &AggregateQuery {
+                range,
+                filter: f.clone(),
+                aggregation: Aggregation::Count,
+            },
+        )
+        .await?;
+    }
+    for a in aggregations() {
+        for f in [
+            Filter::All,
+            Filter::eq("event_dataset", "rshoney.credential"),
+            Filter::text("login"),
+        ] {
+            same_aggregate(
+                &ch,
+                &mem,
+                &AggregateQuery {
+                    range,
+                    filter: f,
+                    aggregation: a.clone(),
+                },
+            )
+            .await?;
+        }
+    }
+    for q in rollup_queries(range) {
+        same_rollup(&ch, &mem, &q).await?;
+    }
+    // A few absolute expectations, so that agreeing on a wrong answer is not enough.
+    let n = total(&ch, range).await?;
+    if n != 4_000 {
+        return Err(format!("expected 4000 rows, counted {n}"));
+    }
+    let creds = events
+        .iter()
+        .filter(|e| e.event.dataset == rsh_core::Dataset::Credential)
+        .count() as u64;
+    match ch
+        .aggregate(&AggregateQuery {
+            range,
+            filter: Filter::eq("event_dataset", "rshoney.credential"),
+            aggregation: Aggregation::Count,
+        })
+        .await
+        .map_err(err("count"))?
+    {
+        AggregateResult::Count(c) if c == creds => {}
+        other => return Err(format!("credential count {other:?}, expected {creds}")),
+    }
+    if checked == 0 {
+        return Err("no rows compared".into());
+    }
+    Ok(())
+}
+
+async fn hostile(port: u16) -> R<()> {
+    let (ch, mem, _env) = fresh(port, "events_hostile").await?;
+    let start = day(5);
+    let events = synth::hostile_events(start);
+    insert(&ch, &events).await?;
+    insert(&mem, &events).await?;
+    let range = TimeRange::new(start, day(6));
+    let before = total(&ch, range).await?;
+    use Filter as F;
+    for (i, h) in synth::HOSTILE.iter().enumerate() {
+        let s = (*h).to_owned();
+        let filters = vec![
+            F::eq("user_name", s.as_str()),
+            F::Ne {
+                column: "user_name".into(),
+                value: s.as_str().into(),
+            },
+            F::Lt {
+                column: "user_name".into(),
+                value: s.as_str().into(),
+            },
+            F::is_in("url_path", [s.as_str(), "x"]),
+            F::Contains {
+                column: "url_original".into(),
+                value: s.clone(),
+                case_insensitive: false,
+            },
+            F::Contains {
+                column: "url_original".into(),
+                value: s.clone(),
+                case_insensitive: true,
+            },
+            F::Prefix {
+                column: "url_path".into(),
+                value: s.clone(),
+            },
+            F::Has {
+                column: "related_user".into(),
+                value: s.clone(),
+            },
+            F::HasAny {
+                column: "related_user".into(),
+                values: vec![s.clone()],
+            },
+            F::text(s.as_str()),
+            // Invalid positions: must be rejected as Invalid, never reach SQL.
+            F::eq(s.as_str(), "x"),
+            F::Cidr {
+                column: "source_ip".into(),
+                value: s.clone(),
+            },
+            F::eq("source_ip", s.as_str()),
+            F::eq("source_port", s.as_str()),
+            F::eq("timestamp", s.as_str()),
+        ];
+        for f in filters {
+            let q = SearchQuery::new(range, f, 100);
+            same_search(&ch, &mem, &q)
+                .await
+                .map_err(|e| format!("hostile #{i}: {e}"))?;
+        }
+        // Exact match finds exactly the event carrying it.
+        let rows = search_all(
+            &ch,
+            SearchQuery::new(range, F::eq("user_name", s.as_str()), 100),
+        )
+        .await
+        .map_err(err("search"))?;
+        let want = synth::HOSTILE.iter().filter(|x| **x == *h).count();
+        if rows.len() != want {
+            return Err(format!(
+                "hostile #{i} {h:?}: {} rows, expected {want}",
+                rows.len()
+            ));
+        }
+        for agg in [
+            Aggregation::CountDistinct { column: s.clone() },
+            Aggregation::TopN {
+                column: s.clone(),
+                limit: 3,
+            },
+            Aggregation::Histogram {
+                interval_seconds: 60,
+                split_by: Some(s.clone()),
+            },
+        ] {
+            let q = AggregateQuery {
+                range,
+                filter: Filter::All,
+                aggregation: agg,
+            };
+            match ch.aggregate(&q).await {
+                Err(StoreError::Invalid(_)) => {}
+                other => return Err(format!("hostile column accepted: {other:?}")),
+            }
+        }
+        let q = RollupQuery {
+            rollup: Rollup::UsernameDaily,
+            range: TimeRange::new(day(5), day(6)),
+            filters: vec![DimFilter {
+                dim: "user_name".into(),
+                values: vec![s.clone()],
+            }],
+            group_by: vec!["user_name".into()],
+            order_by: None,
+            limit: 10,
+        };
+        same_rollup(&ch, &mem, &q)
+            .await
+            .map_err(|e| format!("hostile #{i}: {e}"))?;
+    }
+    let after = total(&ch, range).await?;
+    if before != after || after != events.len() as u64 {
+        return Err(format!("row count changed: {before} -> {after}"));
+    }
+    Ok(())
+}
+
+async fn pagination(port: u16) -> R<()> {
+    let (ch, _mem, _env) = fresh(port, "events_page").await?;
+    let ch = Arc::new(ch);
+    let initial = synth::events(3_000, day(7), 10_000, "p");
+    insert(ch.as_ref(), &initial).await?;
+    let range = TimeRange::new(day(7), day(8));
+    let expected: BTreeSet<String> = initial
+        .iter()
+        .filter_map(|e| rsh_store::events::PreparedEvent::prepare(e, 1 << 20).ok())
+        .map(|p| p.key)
+        .collect();
+    // Concurrent writer: new events interleaved in the same range.
+    let writer = {
+        let ch = ch.clone();
+        tokio::spawn(async move {
+            for round in 0..10 {
+                let extra = synth::events(200, day(7), 7_919 + round, &format!("c{round}"));
+                if insert(ch.as_ref(), &extra).await.is_err() {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            true
+        })
+    };
+    let mut seen = BTreeSet::new();
+    let mut q = SearchQuery::new(range, Filter::All, 97);
+    let mut last: Option<(Timestamp, String)> = None;
+    loop {
+        let page = ch.search(&q).await.map_err(err("page"))?;
+        for r in &page.rows {
+            let k = (r.timestamp, r.key.clone());
+            if let Some(prev) = &last
+                && k >= *prev
+            {
+                return Err(format!("order broken: {k:?} after {prev:?}"));
+            }
+            last = Some(k);
+            if !seen.insert(r.key.clone()) {
+                return Err(format!("duplicate {}", r.key));
+            }
+        }
+        match page.next {
+            Some(c) => q.after = Some(c),
+            None => break,
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    if !writer.await.unwrap_or(false) {
+        return Err("concurrent writer failed".into());
+    }
+    let missing = expected.difference(&seen).count();
+    if missing != 0 {
+        return Err(format!("{missing} pre-existing rows skipped"));
+    }
+    Ok(())
+}
+
+async fn tail_export_delete(port: u16) -> R<()> {
+    let (ch, mem, env) = fresh(port, "events_tail").await?;
+    let first = synth::events(50, day(9), 1_000, "t1");
+    insert(&ch, &first).await?;
+    insert(&mem, &first).await?;
+    let mut tq = TailQuery {
+        filter: Filter::All,
+        after: None,
+        limit: 20,
+        window_seconds: 400 * 86_400,
+        columns: Some(vec!["user_name".into()]),
+    };
+    let a = ch.tail(&tq).await.map_err(err("tail"))?;
+    let b = mem.tail(&tq).await.map_err(err("tail"))?;
+    if strip(&a.rows) != strip(&b.rows) || a.cursor != b.cursor || a.rows.len() != 20 {
+        return Err(format!(
+            "tail differs: {} vs {} rows",
+            a.rows.len(),
+            b.rows.len()
+        ));
+    }
+    // Later inserts appear after the cursor, whatever their event time.
+    env.advance(Duration::from_secs(5));
+    let second = synth::events(7, day(3), 1_000, "t2");
+    insert(&ch, &second).await?;
+    insert(&mem, &second).await?;
+    tq.after = a.cursor.clone();
+    let a = ch.tail(&tq).await.map_err(err("tail"))?;
+    let b = mem.tail(&tq).await.map_err(err("tail"))?;
+    if strip(&a.rows) != strip(&b.rows) || a.rows.len() != 7 {
+        return Err(format!(
+            "tail after cursor: {} vs {} rows",
+            a.rows.len(),
+            b.rows.len()
+        ));
+    }
+    // Export streams everything, in order.
+    let range = TimeRange::new(day(1), day(20));
+    let eq = ExportQuery {
+        range,
+        filter: Filter::All,
+        columns: None,
+        order: Order::OldestFirst,
+    };
+    let (xa, xb) = (export_all(&ch, &eq).await?, export_all(&mem, &eq).await?);
+    if xa != xb || xa.len() != 57 {
+        return Err(format!("export differs: {} vs {}", xa.len(), xb.len()));
+    }
+    // Delete by filter.
+    let del = DeleteRequest {
+        range,
+        filter: Filter::Cidr {
+            column: "source_ip".into(),
+            value: "203.0.113.0/29".into(),
+        },
+    };
+    let na = ch.delete(&del).await.map_err(err("delete"))?;
+    let nb = mem.delete(&del).await.map_err(err("delete"))?;
+    if na != nb || na == 0 {
+        return Err(format!("deleted {na} vs {nb}"));
+    }
+    let q = SearchQuery::new(range, Filter::All, 1_000);
+    same_search(&ch, &mem, &q).await?;
+    Ok(())
+}
+
+async fn export_all(
+    s: &dyn EventStore,
+    q: &ExportQuery,
+) -> R<Vec<(String, Timestamp, rsh_core::event::FlatRow)>> {
+    let mut out = Vec::new();
+    let mut stream = s.export(q).await.map_err(err("export"))?;
+    while let Some(r) = stream.next().await {
+        out.push(r.map_err(err("export row"))?);
+    }
+    Ok(strip(&out))
+}
+
+async fn load(port: u16) -> R<()> {
+    let (ch, _mem, _env) = fresh(port, "events_load").await?;
+    let n = 300_000usize;
+    let events = synth::events(n, day(10), 250, "l");
+    let (batch, rejected) = EventBatch::from_events(&events, 1 << 20);
+    drop(events);
+    if !rejected.is_empty() {
+        return Err("rejected".into());
+    }
+    let started = Instant::now();
+    for chunk in split(batch, 10_000) {
+        ch.insert(&chunk).await.map_err(err("insert"))?;
+    }
+    let elapsed = started.elapsed();
+    let rate = n as f64 / elapsed.as_secs_f64();
+    eprintln!("load: inserted {n} events in {elapsed:?} ({rate:.0} events/s)");
+    let end = Timestamp::from_unix_millis(day(10).unix_millis() + (n as i64) * 250).ok_or("end")?;
+    let last_hour = TimeRange::last(end, Duration::from_secs(3_600));
+    let whole = TimeRange::new(
+        day(10),
+        end.checked_add(Duration::from_secs(1)).ok_or("end")?,
+    );
+    let mut timings = Vec::new();
+    let t = Instant::now();
+    let page = ch
+        .search(&SearchQuery::new(last_hour, Filter::All, 100))
+        .await
+        .map_err(err("search"))?;
+    timings.push(("newest 100, last hour", t.elapsed(), page.rows.len()));
+    let t = Instant::now();
+    let page = ch
+        .search(&SearchQuery::new(
+            whole,
+            Filter::eq("source_ip", "203.0.113.5"),
+            100,
+        ))
+        .await
+        .map_err(err("search"))?;
+    timings.push(("by source, whole range", t.elapsed(), page.rows.len()));
+    let t = Instant::now();
+    let page = ch
+        .search(&SearchQuery::new(whole, Filter::text("wp-login"), 100))
+        .await
+        .map_err(err("search"))?;
+    timings.push(("full text, whole range", t.elapsed(), page.rows.len()));
+    let t = Instant::now();
+    let _ = ch
+        .aggregate(&AggregateQuery {
+            range: whole,
+            filter: Filter::All,
+            aggregation: Aggregation::TopN {
+                column: "source_ip".into(),
+                limit: 10,
+            },
+        })
+        .await
+        .map_err(err("top"))?;
+    timings.push(("top 10 sources", t.elapsed(), 10));
+    let t = Instant::now();
+    let _ = ch
+        .aggregate(&AggregateQuery {
+            range: whole,
+            filter: Filter::All,
+            aggregation: Aggregation::Histogram {
+                interval_seconds: 3_600,
+                split_by: Some("event_dataset".into()),
+            },
+        })
+        .await
+        .map_err(err("histogram"))?;
+    timings.push(("hourly histogram by dataset", t.elapsed(), 0));
+    let t = Instant::now();
+    let rows = ch
+        .rollup(&RollupQuery {
+            rollup: Rollup::EventsHourly,
+            range: whole,
+            filters: Vec::new(),
+            group_by: vec!["event_dataset".into()],
+            order_by: None,
+            limit: 100,
+        })
+        .await
+        .map_err(err("rollup"))?;
+    timings.push(("overview roll-up", t.elapsed(), rows.len()));
+    for (name, d, rows) in &timings {
+        eprintln!("load: {name}: {d:?} ({rows} rows)");
+    }
+    if rate < 2_000.0 {
+        return Err(format!("insert rate {rate:.0}/s below 2000/s"));
+    }
+    if let Some((name, d, _)) = timings
+        .iter()
+        .find(|(_, d, _)| *d > Duration::from_secs(10))
+    {
+        return Err(format!("{name} took {d:?}"));
+    }
+    Ok(())
+}

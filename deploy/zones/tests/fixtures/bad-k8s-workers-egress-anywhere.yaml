@@ -1,0 +1,14 @@
+# Deliberately bad: an extra NetworkPolicy letting the workers reach anything.
+fixture: k8s
+env: prod
+documents:
+  - apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata: { name: workers-egress-anywhere, namespace: rsh-workers }
+    spec:
+      podSelector: { matchLabels: { app.kubernetes.io/name: rsh-workers } }
+      policyTypes: [Ingress, Egress]
+      egress:
+        - to: [{ ipBlock: { cidr: 0.0.0.0/0 } }]
+expect:
+  - "egress rule 1: permits internet <- z3_workers any/any, which no flow lists"

@@ -1,0 +1,23 @@
+---
+- name: Verify role farm
+  hosts: rsh-deploy-target-farm
+  become: true
+  gather_facts: false
+  tasks:
+    - name: The service is sandboxed
+      ansible.builtin.command: systemctl show rsh-farm.service -p User -p NoNewPrivileges -p ProtectSystem -p CapabilityBoundingSet
+      register: v
+      changed_when: false
+      failed_when: >-
+        'User=rsh-farm' not in v.stdout or 'NoNewPrivileges=yes' not in v.stdout or
+        'ProtectSystem=strict' not in v.stdout or 'CapabilityBoundingSet=cap_net_bind_service' not in v.stdout
+    - name: The bus credentials are not world-readable
+      ansible.builtin.stat:
+        path: /etc/rsh/farm/bus.creds
+      register: v
+      failed_when: v.stat.mode != '0440'
+    - name: The decoy-leak guard is loaded
+      ansible.builtin.command: nft list chain inet rsh_zone output
+      register: v
+      changed_when: false
+      failed_when: "'guard:decoy-leak' not in v.stdout"

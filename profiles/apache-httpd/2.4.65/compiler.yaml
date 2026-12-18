@@ -1,0 +1,11 @@
+# Compiler configuration for Apache httpd 2.4.65 (lab reference httpd-2.4.65, variant A).
+# Identity fields the target definition does not carry. They are metadata of the bundle,
+# never served: vendor is the maintainer of the pinned image, build is the image reference
+# the captures were taken from (lab/refs/httpd-2.4.65/a/target.yaml, product.image).
+profile:
+  id: apache-httpd-2.4.65
+  vendor: The Apache Software Foundation (official Docker image)
+  name: Apache httpd
+  version: 2.4.65
+  build: httpd:2.4.65-alpine@sha256:07b2fabb7029a0b8aeb2e0fd02651c28fe22c21c5b5a59d6ff5b022791fcd89e
+  platform: linux

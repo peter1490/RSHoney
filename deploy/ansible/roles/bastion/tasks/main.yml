@@ -1,0 +1,44 @@
+---
+- name: Check that the bastion is the SSH path with certificates
+  ansible.builtin.assert:
+    that:
+      - base_ssh_enabled | default(false)
+      - base_ssh_allow_tcp_forwarding | default('no') == 'local'
+      - base_ssh_permit_open | default([]) | sort == bastion_permit_open | sort
+      - bastion_permit_open | select('search', '\*') | list | length == 0
+    fail_msg: >-
+      On the bastion set base_ssh_enabled true, base_ssh_allow_tcp_forwarding local
+      and base_ssh_permit_open equal to bastion_permit_open (no wildcard).
+    quiet: true
+
+- name: Install the relay
+  when: bastion_relay_enabled
+  ansible.builtin.apt:
+    name: haproxy
+    state: present
+    install_recommends: false
+
+- name: Configure the console and API relay (TCP, TLS ends at the cluster gateway)
+  when: bastion_relay_enabled
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: /etc/haproxy/haproxy.cfg
+    owner: root
+    group: root
+    mode: "0644"
+    validate: haproxy -c -f %s
+  notify: Reload haproxy
+
+- name: Enable the relay
+  when: bastion_relay_enabled
+  ansible.builtin.systemd_service:
+    name: haproxy
+    enabled: true
+    state: started
+
+- name: Install the controller prerequisites
+  when: bastion_controller_enabled
+  ansible.builtin.apt:
+    name: "{{ bastion_controller_packages }}"
+    state: present
+    install_recommends: false

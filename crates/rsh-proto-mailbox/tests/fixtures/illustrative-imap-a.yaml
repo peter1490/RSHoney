@@ -1,0 +1,190 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative IMAP persona "A": invented texts, CRLF or LF accepted, capabilities in the
+# greeting, LITERAL+, plain-text LOGIN allowed before STARTTLS. For engine tests only.
+identity:
+  hostname: mail.example.test
+greeting:
+  reply: "OK [CAPABILITY {capabilities}] Mailhost A ready."
+  delay_ms: 0
+  early_talker: { action: tolerate }
+capabilities:
+  plain: [IMAP4rev1, SASL-IR, ID, ENABLE, IDLE, LITERAL+, STARTTLS, AUTH=PLAIN, AUTH=LOGIN, AUTH=CRAM-MD5, AUTH=XOAUTH2, AUTH=OAUTHBEARER, AUTH=NTLM]
+  tls: [IMAP4rev1, SASL-IR, ID, ENABLE, IDLE, LITERAL+, AUTH=PLAIN, AUTH=LOGIN, AUTH=CRAM-MD5, AUTH=XOAUTH2, AUTH=OAUTHBEARER, AUTH=NTLM]
+  authenticated: [IMAP4rev1, SASL-IR, ID, ENABLE, IDLE, LITERAL+, NAMESPACE, UNSELECT, UIDPLUS, MOVE, CHILDREN, SPECIAL-USE]
+syntax:
+  line_ending: lf_accepted
+  verbs_case_insensitive: true
+  mailbox_encoding: modified_utf7
+  mailbox_quoting: when_needed
+  max_quoted_len: 4096
+limits:
+  line_max: 8192
+  command_max: 65536
+  literal_max: 16384
+  literals_per_command: 8
+  append_max: 1048576
+  sequence_ranges_max: 256
+  search_keys_max: 64
+  nesting_max: 16
+  fetch_items_max: 32
+  id_fields_max: 30
+  flags_max: 32
+  mime_depth_max: 16
+  mime_parts_max: 256
+  search_scan_bytes_max: 4194304
+  list_results_max: 1000
+  auth_line_max: 8192
+  auth_legs_max: 4
+  session: { max_input_bytes: 67108864, max_secs: 3600, write_timeout_secs: 30 }
+timeouts:
+  not_authenticated_secs: 60
+  authenticated_secs: 1800
+  idle_secs: 1800
+  literal_secs: 60
+  auth_secs: 60
+  tls_handshake_secs: 30
+  autologout: "BYE Disconnected for inactivity."
+commands:
+  not_authenticated: [CAPABILITY, NOOP, LOGOUT, STARTTLS, LOGIN, AUTHENTICATE, ID]
+  authenticated: [CAPABILITY, NOOP, LOGOUT, ID, ENABLE, NAMESPACE, LIST, LSUB, STATUS, SELECT, EXAMINE, CREATE, DELETE, RENAME, SUBSCRIBE, UNSUBSCRIBE, APPEND, IDLE]
+  selected: [CAPABILITY, NOOP, LOGOUT, ID, ENABLE, NAMESPACE, LIST, LSUB, STATUS, SELECT, EXAMINE, CREATE, DELETE, RENAME, SUBSCRIBE, UNSUBSCRIBE, APPEND, IDLE, CHECK, CLOSE, UNSELECT, EXPUNGE, SEARCH, FETCH, STORE, COPY, MOVE, UID]
+errors:
+  unknown_command: "BAD Unknown command {command}."
+  syntax_error: "BAD Malformed {command} arguments."
+  missing_tag: "BAD Missing tag."
+  needs_auth: "BAD Log in first."
+  needs_selected: "BAD Select a mailbox first."
+  already_authenticated: "BAD Already logged in."
+  no_such_mailbox: "NO [NONEXISTENT] Mailbox does not exist: {mailbox}"
+  read_only: "NO Mailbox is read-only."
+  invalid_sequence: "BAD Invalid message number."
+  server_failure: "NO [SERVERBUG] Internal error."
+  over_long_line: { reply: "BAD Line too long.", tagged: false }
+  command_too_large: { line: "BYE Command too large.", close: true }
+  bad_limit: 10
+  bad_limit_reply: "BYE Too many invalid commands."
+  shutdown: "BYE Server shutting down."
+literals:
+  continuation: "OK"
+  too_large: "NO [TOOBIG] Literal larger than {limit} bytes."
+  nonsync_too_large: discard
+  nonsync_unadvertised: { action: tolerate }
+starttls:
+  ok: "OK Begin TLS negotiation now."
+  unavailable: "BAD TLS not available."
+  already_active: "BAD TLS already active."
+  pipelined_input: { action: discard }
+auth:
+  login_ok: "OK [CAPABILITY {capabilities}] Logged in"
+  authenticate_ok: "OK [CAPABILITY {capabilities}] Logged in"
+  untagged_capability_on_success: false
+  login_failed: { line: "NO [AUTHENTICATIONFAILED] Authentication failed.", delay_ms: 1000 }
+  authenticate_failed: { line: "NO [AUTHENTICATIONFAILED] Authentication failed.", delay_ms: 1000 }
+  login_disabled: "NO [PRIVACYREQUIRED] Plaintext login disabled."
+  mechanisms:
+    PLAIN: { kind: plain }
+    LOGIN: { kind: login }
+    CRAM-MD5: { kind: cram_md5 }
+    XOAUTH2: { kind: xoauth2 }
+    OAUTHBEARER: { kind: oauthbearer }
+    NTLM: { kind: token_exchange, mechanism: ntlm }
+  accept_unadvertised: false
+  cram_md5_challenge: "<{rand_digits:10}.{unix_time}@{hostname}>"
+  login_username_prompt: "Username:"
+  login_password_prompt: "Password:"
+  empty_continuation: ""
+  oauth_failure: '{{"status":"401","schemes":"bearer"}}'
+  final_token: omit
+  unsupported: "NO Unsupported authentication mechanism."
+  cancelled: "BAD Authentication aborted by client."
+  bad_base64: "BAD Invalid base64 data."
+  max_failures: 3
+  too_many_failures: "BYE Too many authentication failures."
+id:
+  fields:
+    - { name: name, value: "Mailhost" }
+    - { name: version, value: "4.1" }
+  ok: "OK ID completed."
+enable:
+  enableable: [UTF8=ACCEPT]
+  ok: "OK Enabled."
+namespace:
+  personal: [{ prefix: "" }]
+  ok: "OK Namespace completed."
+list:
+  ok: "OK List completed."
+  lsub_ok: "OK Lsub completed."
+  children_attributes: true
+  special_use_attributes: true
+  special_use_first: false
+status:
+  ok: "OK Status completed."
+select:
+  untagged:
+    - "FLAGS ({flags})"
+    - { line: "OK [PERMANENTFLAGS ({permanent_flags})] Flags permitted.", when: read_write }
+    - { line: "OK [PERMANENTFLAGS ()] Read-only mailbox.", when: read_only }
+    - "{exists} EXISTS"
+    - "{recent} RECENT"
+    - { line: "OK [UNSEEN {first_unseen}] First unseen.", when: has_unseen }
+    - "OK [UIDVALIDITY {uid_validity}] UIDs valid"
+    - "OK [UIDNEXT {uid_next}] Predicted next UID"
+  ok_read_write: "OK [READ-WRITE] Select completed."
+  ok_read_only: "OK [READ-ONLY] Examine completed."
+mailboxes:
+  create_ok: "OK Create completed."
+  delete_ok: "OK Delete completed."
+  rename_ok: "OK Rename completed."
+  subscribe_ok: "OK Subscribe completed."
+  unsubscribe_ok: "OK Unsubscribe completed."
+  already_exists: "NO [ALREADYEXISTS] Mailbox already exists."
+  inbox_refused: "NO INBOX cannot be changed."
+  has_children: "NO [INUSE] Mailbox has children."
+  invalid_name: "NO Invalid mailbox name."
+  limit_reached: "NO [LIMIT] Too many mailboxes."
+fetch:
+  ok: "OK Fetch completed."
+  uid_placement: first
+  header_fields_case: upper
+  report_implicit_seen: true
+  internaldate_day: zero
+  bodystructure_case: upper
+search:
+  ok: "OK Search completed."
+  charsets: [US-ASCII, UTF-8]
+  bad_charset: "NO [BADCHARSET (US-ASCII UTF-8)] Unsupported charset."
+  empty_trailing_space: false
+store:
+  ok: "OK Store completed."
+copy:
+  copy_ok: "OK Copy completed."
+  copy_ok_uidplus: "OK [COPYUID {uid_validity} {source_uids} {dest_uids}] Copy completed."
+  move_ok: "OK Move completed."
+  move_copyuid: "OK [COPYUID {uid_validity} {source_uids} {dest_uids}] Moved UIDs."
+  trycreate: "NO [TRYCREATE] Mailbox does not exist."
+append:
+  ok: "OK Append completed."
+  ok_uidplus: "OK [APPENDUID {uid_validity} {uid}] Append completed."
+  trycreate: "NO [TRYCREATE] Mailbox does not exist."
+  too_big: "NO [TOOBIG] Message larger than {limit} bytes."
+  over_quota: "NO [OVERQUOTA] Quota exceeded."
+  early_checks: true
+idle:
+  continuation: "idling"
+  done_ok: "OK Idle completed."
+  bad_done: "BAD Expected DONE."
+  keepalive: { every_secs: 120, reply: "OK Still here" }
+  poll_secs: 30
+flags:
+  mailbox: ['\Answered', '\Flagged', '\Deleted', '\Seen', '\Draft']
+  permanent: ['\Answered', '\Flagged', '\Deleted', '\Seen', '\Draft', '\*']
+replies:
+  capability_ok: "OK Capability completed."
+  noop_ok: "OK NOOP completed."
+  check_ok: "OK Check completed."
+  close_ok: "OK Close completed."
+  unselect_ok: "OK Unselect completed."
+  expunge_ok: "OK Expunge completed."
+  logout_bye: "BYE Logging out"
+  logout_ok: "OK Logout completed."

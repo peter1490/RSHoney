@@ -1,0 +1,4355 @@
+# Recorded exchanges of PostgreSQL 18.7 (lab reference postgres-18.7), written by
+# `lab_probe derive` from reference-transcripts.json in this directory.
+# Do not edit by hand: change scenarios.yaml, capture again and derive
+# (PROVENANCE.md).
+format: rsh-pg-exchanges/1
+default_param_type: 25
+max_rows: 10000
+session:
+  set_tag: SET
+  reset_tag: RESET
+  show:
+    type_oid: 25
+    type_size: -1
+    type_modifier: -1
+    tag: SHOW
+    column_name: canonical
+  transactions:
+  - words:
+    - begin
+    kind: begin
+    tag: BEGIN
+  - words:
+    - start
+    - transaction
+    kind: begin
+    tag: START TRANSACTION
+  - words:
+    - commit
+    kind: commit
+    tag: COMMIT
+    no_transaction_notice:
+      fields:
+      - - S
+        - WARNING
+      - - V
+        - WARNING
+      - - C
+        - 25P01
+      - - M
+        - there is no transaction in progress
+      - - F
+        - xact.c
+      - - L
+        - '4171'
+      - - R
+        - EndTransactionBlock
+  - words:
+    - end
+    kind: commit
+    tag: COMMIT
+    no_transaction_notice:
+      fields:
+      - - S
+        - WARNING
+      - - V
+        - WARNING
+      - - C
+        - 25P01
+      - - M
+        - there is no transaction in progress
+      - - F
+        - xact.c
+      - - L
+        - '4171'
+      - - R
+        - EndTransactionBlock
+  - words:
+    - rollback
+    kind: rollback
+    tag: ROLLBACK
+  - words:
+    - abort
+    kind: rollback
+    tag: ROLLBACK
+  commit_in_failed_tag: ROLLBACK
+  begin_in_block_notice:
+    fields:
+    - - S
+      - WARNING
+    - - V
+      - WARNING
+    - - C
+      - '25001'
+    - - M
+      - there is already a transaction in progress
+    - - F
+      - xact.c
+    - - L
+      - '3973'
+    - - R
+      - BeginTransactionBlock
+  no_transaction_notice:
+    fields:
+    - - S
+      - WARNING
+    - - V
+      - WARNING
+    - - C
+      - 25P01
+    - - M
+      - there is no transaction in progress
+    - - F
+      - xact.c
+    - - L
+      - '4294'
+    - - R
+      - UserAbortTransactionBlock
+exchanges:
+- id: 001-select-version
+  match:
+    normalized: SELECT version()
+  param_types: []
+  results:
+  - columns:
+    - name: version
+      type_oid: 25
+      type_size: -1
+    rows:
+    - - PostgreSQL 18.7 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit
+    tag: SELECT 1
+- id: 002-select-current-user-postgres
+  match:
+    normalized: SELECT current_user
+  when:
+    user:
+    - postgres
+  results:
+  - columns:
+    - name: current_user
+      type_oid: 19
+      type_size: 64
+    rows:
+    - - postgres
+    tag: SELECT 1
+- id: 003-select-current-user-reporting
+  match:
+    normalized: SELECT current_user
+  when:
+    user:
+    - reporting
+  results:
+  - columns:
+    - name: current_user
+      type_oid: 19
+      type_size: 64
+    rows:
+    - - reporting
+    tag: SELECT 1
+- id: 004-select-current-database
+  match:
+    normalized: SELECT current_database()
+  results:
+  - columns:
+    - name: current_database
+      type_oid: 19
+      type_size: 64
+    rows:
+    - - northwind
+    tag: SELECT 1
+- id: 005-select-user-session-user-postgres
+  match:
+    normalized: SELECT user, session_user
+  when:
+    user:
+    - postgres
+  results:
+  - columns:
+    - name: user
+      type_oid: 19
+      type_size: 64
+    - name: session_user
+      type_oid: 19
+      type_size: 64
+    rows:
+    - - postgres
+      - postgres
+    tag: SELECT 1
+- id: 006-select-user-session-user-reporting
+  match:
+    normalized: SELECT user, session_user
+  when:
+    user:
+    - reporting
+  results:
+  - columns:
+    - name: user
+      type_oid: 19
+      type_size: 64
+    - name: session_user
+      type_oid: 19
+      type_size: 64
+    rows:
+    - - reporting
+      - reporting
+    tag: SELECT 1
+- id: 007-select-datname-from-pg-database
+  match:
+    normalized: SELECT datname FROM pg_database
+  results:
+  - columns:
+    - name: datname
+      table_oid: 1262
+      column: 2
+      type_oid: 19
+      type_size: 64
+    rows:
+    - - postgres
+    - - northwind
+    - - template1
+    - - template0
+    tag: SELECT 4
+- id: 008-select-1
+  match:
+    normalized: SELECT 1
+  results:
+  - columns:
+    - name: ?column?
+      type_oid: 23
+      type_size: 4
+    rows:
+    - - '1'
+    tag: SELECT 1
+- id: 009-show-all-postgres
+  match:
+    normalized: SHOW ALL
+  when:
+    user:
+    - postgres
+  results:
+  - columns:
+    - name: name
+      type_oid: 25
+      type_size: -1
+    - name: setting
+      type_oid: 25
+      type_size: -1
+    - name: description
+      type_oid: 25
+      type_size: -1
+    rows:
+    - - allow_alter_system
+      - template: '{setting.allow_alter_system}'
+      - Allows running the ALTER SYSTEM command.
+    - - allow_in_place_tablespaces
+      - template: '{setting.allow_in_place_tablespaces}'
+      - Allows tablespaces directly inside pg_tblspc, for testing.
+    - - allow_system_table_mods
+      - template: '{setting.allow_system_table_mods}'
+      - Allows modifications of the structure of system tables.
+    - - application_name
+      - template: '{setting.application_name}'
+      - Sets the application name to be reported in statistics and logs.
+    - - archive_cleanup_command
+      - template: '{setting.archive_cleanup_command}'
+      - Sets the shell command that will be executed at every restart point.
+    - - archive_command
+      - template: '{setting.archive_command}'
+      - Sets the shell command that will be called to archive a WAL file.
+    - - archive_library
+      - template: '{setting.archive_library}'
+      - Sets the library that will be called to archive a WAL file.
+    - - archive_mode
+      - template: '{setting.archive_mode}'
+      - Allows archiving of WAL files using "archive_command".
+    - - archive_timeout
+      - template: '{setting.archive_timeout}'
+      - Sets the amount of time to wait before forcing a switch to the next WAL file.
+    - - array_nulls
+      - template: '{setting.array_nulls}'
+      - Enables input of NULL elements in arrays.
+    - - authentication_timeout
+      - template: '{setting.authentication_timeout}'
+      - Sets the maximum allowed time to complete client authentication.
+    - - autovacuum
+      - template: '{setting.autovacuum}'
+      - Starts the autovacuum subprocess.
+    - - autovacuum_analyze_scale_factor
+      - template: '{setting.autovacuum_analyze_scale_factor}'
+      - Number of tuple inserts, updates, or deletes prior to analyze as a fraction of reltuples.
+    - - autovacuum_analyze_threshold
+      - template: '{setting.autovacuum_analyze_threshold}'
+      - Minimum number of tuple inserts, updates, or deletes prior to analyze.
+    - - autovacuum_freeze_max_age
+      - template: '{setting.autovacuum_freeze_max_age}'
+      - Age at which to autovacuum a table to prevent transaction ID wraparound.
+    - - autovacuum_max_workers
+      - template: '{setting.autovacuum_max_workers}'
+      - Sets the maximum number of simultaneously running autovacuum worker processes.
+    - - autovacuum_multixact_freeze_max_age
+      - template: '{setting.autovacuum_multixact_freeze_max_age}'
+      - Multixact age at which to autovacuum a table to prevent multixact wraparound.
+    - - autovacuum_naptime
+      - template: '{setting.autovacuum_naptime}'
+      - Time to sleep between autovacuum runs.
+    - - autovacuum_vacuum_cost_delay
+      - template: '{setting.autovacuum_vacuum_cost_delay}'
+      - Vacuum cost delay in milliseconds, for autovacuum.
+    - - autovacuum_vacuum_cost_limit
+      - template: '{setting.autovacuum_vacuum_cost_limit}'
+      - Vacuum cost amount available before napping, for autovacuum.
+    - - autovacuum_vacuum_insert_scale_factor
+      - template: '{setting.autovacuum_vacuum_insert_scale_factor}'
+      - Number of tuple inserts prior to vacuum as a fraction of reltuples.
+    - - autovacuum_vacuum_insert_threshold
+      - template: '{setting.autovacuum_vacuum_insert_threshold}'
+      - Minimum number of tuple inserts prior to vacuum.
+    - - autovacuum_vacuum_max_threshold
+      - template: '{setting.autovacuum_vacuum_max_threshold}'
+      - Maximum number of tuple updates or deletes prior to vacuum.
+    - - autovacuum_vacuum_scale_factor
+      - template: '{setting.autovacuum_vacuum_scale_factor}'
+      - Number of tuple updates or deletes prior to vacuum as a fraction of reltuples.
+    - - autovacuum_vacuum_threshold
+      - template: '{setting.autovacuum_vacuum_threshold}'
+      - Minimum number of tuple updates or deletes prior to vacuum.
+    - - autovacuum_work_mem
+      - template: '{setting.autovacuum_work_mem}'
+      - Sets the maximum memory to be used by each autovacuum worker process.
+    - - autovacuum_worker_slots
+      - template: '{setting.autovacuum_worker_slots}'
+      - Sets the number of backend slots to allocate for autovacuum workers.
+    - - backend_flush_after
+      - template: '{setting.backend_flush_after}'
+      - Number of pages after which previously performed writes are flushed to disk.
+    - - backslash_quote
+      - template: '{setting.backslash_quote}'
+      - Sets whether "\'" is allowed in string literals.
+    - - backtrace_functions
+      - template: '{setting.backtrace_functions}'
+      - Log backtrace for errors in these functions.
+    - - bgwriter_delay
+      - template: '{setting.bgwriter_delay}'
+      - Background writer sleep time between rounds.
+    - - bgwriter_flush_after
+      - template: '{setting.bgwriter_flush_after}'
+      - Number of pages after which previously performed writes are flushed to disk.
+    - - bgwriter_lru_maxpages
+      - template: '{setting.bgwriter_lru_maxpages}'
+      - Background writer maximum number of LRU pages to flush per round.
+    - - bgwriter_lru_multiplier
+      - template: '{setting.bgwriter_lru_multiplier}'
+      - Multiple of the average buffer usage to free per round.
+    - - block_size
+      - template: '{setting.block_size}'
+      - Shows the size of a disk block.
+    - - bonjour
+      - template: '{setting.bonjour}'
+      - Enables advertising the server via Bonjour.
+    - - bonjour_name
+      - template: '{setting.bonjour_name}'
+      - Sets the Bonjour service name.
+    - - bytea_output
+      - template: '{setting.bytea_output}'
+      - Sets the output format for bytea.
+    - - check_function_bodies
+      - template: '{setting.check_function_bodies}'
+      - Check routine bodies during CREATE FUNCTION and CREATE PROCEDURE.
+    - - checkpoint_completion_target
+      - template: '{setting.checkpoint_completion_target}'
+      - Time spent flushing dirty buffers during checkpoint, as fraction of checkpoint interval.
+    - - checkpoint_flush_after
+      - template: '{setting.checkpoint_flush_after}'
+      - Number of pages after which previously performed writes are flushed to disk.
+    - - checkpoint_timeout
+      - template: '{setting.checkpoint_timeout}'
+      - Sets the maximum time between automatic WAL checkpoints.
+    - - checkpoint_warning
+      - template: '{setting.checkpoint_warning}'
+      - Sets the maximum time before warning if checkpoints triggered by WAL volume happen too frequently.
+    - - client_connection_check_interval
+      - template: '{setting.client_connection_check_interval}'
+      - Sets the time interval between checks for disconnection while running queries.
+    - - client_encoding
+      - template: '{setting.client_encoding}'
+      - Sets the client's character set encoding.
+    - - client_min_messages
+      - template: '{setting.client_min_messages}'
+      - Sets the message levels that are sent to the client.
+    - - cluster_name
+      - template: '{setting.cluster_name}'
+      - Sets the name of the cluster, which is included in the process title.
+    - - commit_delay
+      - template: '{setting.commit_delay}'
+      - Sets the delay in microseconds between transaction commit and flushing WAL to disk.
+    - - commit_siblings
+      - template: '{setting.commit_siblings}'
+      - Sets the minimum number of concurrent open transactions required before performing "commit_delay".
+    - - commit_timestamp_buffers
+      - template: '{setting.commit_timestamp_buffers}'
+      - Sets the size of the dedicated buffer pool used for the commit timestamp cache.
+    - - composite_type_mismatch
+      - template: '{setting.composite_type_mismatch}'
+      - Sets how version mismatches of composite values are handled.
+    - - compute_query_id
+      - template: '{setting.compute_query_id}'
+      - Enables in-core computation of query identifiers.
+    - - config_file
+      - template: '{setting.config_file}'
+      - Sets the server's main configuration file.
+    - - constraint_exclusion
+      - template: '{setting.constraint_exclusion}'
+      - Enables the planner to use constraints to optimize queries.
+    - - cpu_index_tuple_cost
+      - template: '{setting.cpu_index_tuple_cost}'
+      - Sets the planner's estimate of the cost of processing each index entry during an index scan.
+    - - cpu_operator_cost
+      - template: '{setting.cpu_operator_cost}'
+      - Sets the planner's estimate of the cost of processing each operator or function call.
+    - - cpu_tuple_cost
+      - template: '{setting.cpu_tuple_cost}'
+      - Sets the planner's estimate of the cost of processing each tuple (row).
+    - - createrole_self_grant
+      - template: '{setting.createrole_self_grant}'
+      - Sets whether a CREATEROLE user automatically grants the role to themselves, and with which options.
+    - - cursor_tuple_fraction
+      - template: '{setting.cursor_tuple_fraction}'
+      - Sets the planner's estimate of the fraction of a cursor's rows that will be retrieved.
+    - - data_checksums
+      - template: '{setting.data_checksums}'
+      - Shows whether data checksums are turned on for this cluster.
+    - - data_directory
+      - template: '{setting.data_directory}'
+      - Sets the server's data directory.
+    - - data_directory_mode
+      - template: '{setting.data_directory_mode}'
+      - Shows the mode of the data directory.
+    - - data_sync_retry
+      - template: '{setting.data_sync_retry}'
+      - Whether to continue running after a failure to sync data files.
+    - - DateStyle
+      - template: '{setting.DateStyle}'
+      - Sets the display format for date and time values.
+    - - deadlock_timeout
+      - template: '{setting.deadlock_timeout}'
+      - Sets the time to wait on a lock before checking for deadlock.
+    - - debug_assertions
+      - template: '{setting.debug_assertions}'
+      - Shows whether the running server has assertion checks enabled.
+    - - debug_discard_caches
+      - template: '{setting.debug_discard_caches}'
+      - Aggressively flush system caches for debugging purposes.
+    - - debug_io_direct
+      - template: '{setting.debug_io_direct}'
+      - Use direct I/O for file access.
+    - - debug_logical_replication_streaming
+      - template: '{setting.debug_logical_replication_streaming}'
+      - Forces immediate streaming or serialization of changes in large transactions.
+    - - debug_parallel_query
+      - template: '{setting.debug_parallel_query}'
+      - Forces the planner's use parallel query nodes.
+    - - debug_pretty_print
+      - template: '{setting.debug_pretty_print}'
+      - Indents parse and plan tree displays.
+    - - debug_print_parse
+      - template: '{setting.debug_print_parse}'
+      - Logs each query's parse tree.
+    - - debug_print_plan
+      - template: '{setting.debug_print_plan}'
+      - Logs each query's execution plan.
+    - - debug_print_rewritten
+      - template: '{setting.debug_print_rewritten}'
+      - Logs each query's rewritten parse tree.
+    - - default_statistics_target
+      - template: '{setting.default_statistics_target}'
+      - Sets the default statistics target.
+    - - default_table_access_method
+      - template: '{setting.default_table_access_method}'
+      - Sets the default table access method for new tables.
+    - - default_tablespace
+      - template: '{setting.default_tablespace}'
+      - Sets the default tablespace to create tables and indexes in.
+    - - default_text_search_config
+      - template: '{setting.default_text_search_config}'
+      - Sets default text search configuration.
+    - - default_toast_compression
+      - template: '{setting.default_toast_compression}'
+      - Sets the default compression method for compressible values.
+    - - default_transaction_deferrable
+      - template: '{setting.default_transaction_deferrable}'
+      - Sets the default deferrable status of new transactions.
+    - - default_transaction_isolation
+      - template: '{setting.default_transaction_isolation}'
+      - Sets the transaction isolation level of each new transaction.
+    - - default_transaction_read_only
+      - template: '{setting.default_transaction_read_only}'
+      - Sets the default read-only status of new transactions.
+    - - dynamic_library_path
+      - template: '{setting.dynamic_library_path}'
+      - Sets the path for dynamically loadable modules.
+    - - dynamic_shared_memory_type
+      - template: '{setting.dynamic_shared_memory_type}'
+      - Selects the dynamic shared memory implementation used.
+    - - effective_cache_size
+      - template: '{setting.effective_cache_size}'
+      - Sets the planner's assumption about the total size of the data caches.
+    - - effective_io_concurrency
+      - template: '{setting.effective_io_concurrency}'
+      - Number of simultaneous requests that can be handled efficiently by the disk subsystem.
+    - - enable_async_append
+      - template: '{setting.enable_async_append}'
+      - Enables the planner's use of async append plans.
+    - - enable_bitmapscan
+      - template: '{setting.enable_bitmapscan}'
+      - Enables the planner's use of bitmap-scan plans.
+    - - enable_distinct_reordering
+      - template: '{setting.enable_distinct_reordering}'
+      - Enables reordering of DISTINCT keys.
+    - - enable_gathermerge
+      - template: '{setting.enable_gathermerge}'
+      - Enables the planner's use of gather merge plans.
+    - - enable_group_by_reordering
+      - template: '{setting.enable_group_by_reordering}'
+      - Enables reordering of GROUP BY keys.
+    - - enable_hashagg
+      - template: '{setting.enable_hashagg}'
+      - Enables the planner's use of hashed aggregation plans.
+    - - enable_hashjoin
+      - template: '{setting.enable_hashjoin}'
+      - Enables the planner's use of hash join plans.
+    - - enable_incremental_sort
+      - template: '{setting.enable_incremental_sort}'
+      - Enables the planner's use of incremental sort steps.
+    - - enable_indexonlyscan
+      - template: '{setting.enable_indexonlyscan}'
+      - Enables the planner's use of index-only-scan plans.
+    - - enable_indexscan
+      - template: '{setting.enable_indexscan}'
+      - Enables the planner's use of index-scan plans.
+    - - enable_material
+      - template: '{setting.enable_material}'
+      - Enables the planner's use of materialization.
+    - - enable_memoize
+      - template: '{setting.enable_memoize}'
+      - Enables the planner's use of memoization.
+    - - enable_mergejoin
+      - template: '{setting.enable_mergejoin}'
+      - Enables the planner's use of merge join plans.
+    - - enable_nestloop
+      - template: '{setting.enable_nestloop}'
+      - Enables the planner's use of nested-loop join plans.
+    - - enable_parallel_append
+      - template: '{setting.enable_parallel_append}'
+      - Enables the planner's use of parallel append plans.
+    - - enable_parallel_hash
+      - template: '{setting.enable_parallel_hash}'
+      - Enables the planner's use of parallel hash plans.
+    - - enable_partition_pruning
+      - template: '{setting.enable_partition_pruning}'
+      - Enables plan-time and execution-time partition pruning.
+    - - enable_partitionwise_aggregate
+      - template: '{setting.enable_partitionwise_aggregate}'
+      - Enables partitionwise aggregation and grouping.
+    - - enable_partitionwise_join
+      - template: '{setting.enable_partitionwise_join}'
+      - Enables partitionwise join.
+    - - enable_presorted_aggregate
+      - template: '{setting.enable_presorted_aggregate}'
+      - Enables the planner's ability to produce plans that provide presorted input for ORDER BY / DISTINCT aggregate functions.
+    - - enable_self_join_elimination
+      - template: '{setting.enable_self_join_elimination}'
+      - Enables removal of unique self-joins.
+    - - enable_seqscan
+      - template: '{setting.enable_seqscan}'
+      - Enables the planner's use of sequential-scan plans.
+    - - enable_sort
+      - template: '{setting.enable_sort}'
+      - Enables the planner's use of explicit sort steps.
+    - - enable_tidscan
+      - template: '{setting.enable_tidscan}'
+      - Enables the planner's use of TID scan plans.
+    - - escape_string_warning
+      - template: '{setting.escape_string_warning}'
+      - Warn about backslash escapes in ordinary string literals.
+    - - event_source
+      - template: '{setting.event_source}'
+      - Sets the application name used to identify PostgreSQL messages in the event log.
+    - - event_triggers
+      - template: '{setting.event_triggers}'
+      - Enables event triggers.
+    - - exit_on_error
+      - template: '{setting.exit_on_error}'
+      - Terminate session on any error.
+    - - extension_control_path
+      - template: '{setting.extension_control_path}'
+      - Sets the path for extension control files.
+    - - external_pid_file
+      - template: '{setting.external_pid_file}'
+      - Writes the postmaster PID to the specified file.
+    - - extra_float_digits
+      - template: '{setting.extra_float_digits}'
+      - Sets the number of digits displayed for floating-point values.
+    - - file_copy_method
+      - template: '{setting.file_copy_method}'
+      - Selects the file copy method.
+    - - file_extend_method
+      - template: '{setting.file_extend_method}'
+      - Selects the method used for extending data files.
+    - - from_collapse_limit
+      - template: '{setting.from_collapse_limit}'
+      - Sets the FROM-list size beyond which subqueries are not collapsed.
+    - - fsync
+      - template: '{setting.fsync}'
+      - Forces synchronization of updates to disk.
+    - - full_page_writes
+      - template: '{setting.full_page_writes}'
+      - Writes full pages to WAL when first modified after a checkpoint.
+    - - geqo
+      - template: '{setting.geqo}'
+      - Enables genetic query optimization.
+    - - geqo_effort
+      - template: '{setting.geqo_effort}'
+      - 'GEQO: effort is used to set the default for other GEQO parameters.'
+    - - geqo_generations
+      - template: '{setting.geqo_generations}'
+      - 'GEQO: number of iterations of the algorithm.'
+    - - geqo_pool_size
+      - template: '{setting.geqo_pool_size}'
+      - 'GEQO: number of individuals in the population.'
+    - - geqo_seed
+      - template: '{setting.geqo_seed}'
+      - 'GEQO: seed for random path selection.'
+    - - geqo_selection_bias
+      - template: '{setting.geqo_selection_bias}'
+      - 'GEQO: selective pressure within the population.'
+    - - geqo_threshold
+      - template: '{setting.geqo_threshold}'
+      - Sets the threshold of FROM items beyond which GEQO is used.
+    - - gin_fuzzy_search_limit
+      - template: '{setting.gin_fuzzy_search_limit}'
+      - Sets the maximum allowed result for exact search by GIN.
+    - - gin_pending_list_limit
+      - template: '{setting.gin_pending_list_limit}'
+      - Sets the maximum size of the pending list for GIN index.
+    - - gss_accept_delegation
+      - template: '{setting.gss_accept_delegation}'
+      - Sets whether GSSAPI delegation should be accepted from the client.
+    - - hash_mem_multiplier
+      - template: '{setting.hash_mem_multiplier}'
+      - Multiple of "work_mem" to use for hash tables.
+    - - hba_file
+      - template: '{setting.hba_file}'
+      - Sets the server's "hba" configuration file.
+    - - hot_standby
+      - template: '{setting.hot_standby}'
+      - Allows connections and queries during recovery.
+    - - hot_standby_feedback
+      - template: '{setting.hot_standby_feedback}'
+      - Allows feedback from a hot standby to the primary that will avoid query conflicts.
+    - - huge_page_size
+      - template: '{setting.huge_page_size}'
+      - The size of huge page that should be requested.
+    - - huge_pages
+      - template: '{setting.huge_pages}'
+      - Use of huge pages on Linux or Windows.
+    - - huge_pages_status
+      - template: '{setting.huge_pages_status}'
+      - Indicates the status of huge pages.
+    - - icu_validation_level
+      - template: '{setting.icu_validation_level}'
+      - Log level for reporting invalid ICU locale strings.
+    - - ident_file
+      - template: '{setting.ident_file}'
+      - Sets the server's "ident" configuration file.
+    - - idle_in_transaction_session_timeout
+      - template: '{setting.idle_in_transaction_session_timeout}'
+      - Sets the maximum allowed idle time between queries, when in a transaction.
+    - - idle_replication_slot_timeout
+      - template: '{setting.idle_replication_slot_timeout}'
+      - Sets the duration a replication slot can remain idle before it is invalidated.
+    - - idle_session_timeout
+      - template: '{setting.idle_session_timeout}'
+      - Sets the maximum allowed idle time between queries, when not in a transaction.
+    - - ignore_checksum_failure
+      - template: '{setting.ignore_checksum_failure}'
+      - Continues processing after a checksum failure.
+    - - ignore_invalid_pages
+      - template: '{setting.ignore_invalid_pages}'
+      - Continues recovery after an invalid pages failure.
+    - - ignore_system_indexes
+      - template: '{setting.ignore_system_indexes}'
+      - Disables reading from system indexes.
+    - - in_hot_standby
+      - template: '{setting.in_hot_standby}'
+      - Shows whether hot standby is currently active.
+    - - integer_datetimes
+      - template: '{setting.integer_datetimes}'
+      - Shows whether datetimes are integer based.
+    - - IntervalStyle
+      - template: '{setting.IntervalStyle}'
+      - Sets the display format for interval values.
+    - - io_combine_limit
+      - template: '{setting.io_combine_limit}'
+      - Limit on the size of data reads and writes.
+    - - io_max_combine_limit
+      - template: '{setting.io_max_combine_limit}'
+      - Server-wide limit that clamps io_combine_limit.
+    - - io_max_concurrency
+      - template: '{setting.io_max_concurrency}'
+      - Max number of IOs that one process can execute simultaneously.
+    - - io_method
+      - template: '{setting.io_method}'
+      - Selects the method for executing asynchronous I/O.
+    - - io_workers
+      - template: '{setting.io_workers}'
+      - Number of IO worker processes, for io_method=worker.
+    - - jit
+      - template: '{setting.jit}'
+      - Allow JIT compilation.
+    - - jit_above_cost
+      - template: '{setting.jit_above_cost}'
+      - Perform JIT compilation if query is more expensive.
+    - - jit_debugging_support
+      - template: '{setting.jit_debugging_support}'
+      - Register JIT-compiled functions with debugger.
+    - - jit_dump_bitcode
+      - template: '{setting.jit_dump_bitcode}'
+      - Write out LLVM bitcode to facilitate JIT debugging.
+    - - jit_expressions
+      - template: '{setting.jit_expressions}'
+      - Allow JIT compilation of expressions.
+    - - jit_inline_above_cost
+      - template: '{setting.jit_inline_above_cost}'
+      - Perform JIT inlining if query is more expensive.
+    - - jit_optimize_above_cost
+      - template: '{setting.jit_optimize_above_cost}'
+      - Optimize JIT-compiled functions if query is more expensive.
+    - - jit_profiling_support
+      - template: '{setting.jit_profiling_support}'
+      - Register JIT-compiled functions with perf profiler.
+    - - jit_provider
+      - template: '{setting.jit_provider}'
+      - JIT provider to use.
+    - - jit_tuple_deforming
+      - template: '{setting.jit_tuple_deforming}'
+      - Allow JIT compilation of tuple deforming.
+    - - join_collapse_limit
+      - template: '{setting.join_collapse_limit}'
+      - Sets the FROM-list size beyond which JOIN constructs are not flattened.
+    - - krb_caseins_users
+      - template: '{setting.krb_caseins_users}'
+      - Sets whether Kerberos and GSSAPI user names should be treated as case-insensitive.
+    - - krb_server_keyfile
+      - template: '{setting.krb_server_keyfile}'
+      - Sets the location of the Kerberos server key file.
+    - - lc_messages
+      - template: '{setting.lc_messages}'
+      - Sets the language in which messages are displayed.
+    - - lc_monetary
+      - template: '{setting.lc_monetary}'
+      - Sets the locale for formatting monetary amounts.
+    - - lc_numeric
+      - template: '{setting.lc_numeric}'
+      - Sets the locale for formatting numbers.
+    - - lc_time
+      - template: '{setting.lc_time}'
+      - Sets the locale for formatting date and time values.
+    - - listen_addresses
+      - template: '{setting.listen_addresses}'
+      - Sets the host name or IP address(es) to listen to.
+    - - lo_compat_privileges
+      - template: '{setting.lo_compat_privileges}'
+      - Enables backward compatibility mode for privilege checks on large objects.
+    - - local_preload_libraries
+      - template: '{setting.local_preload_libraries}'
+      - Lists unprivileged shared libraries to preload into each backend.
+    - - lock_timeout
+      - template: '{setting.lock_timeout}'
+      - Sets the maximum allowed duration of any wait for a lock.
+    - - log_autovacuum_min_duration
+      - template: '{setting.log_autovacuum_min_duration}'
+      - Sets the minimum execution time above which autovacuum actions will be logged.
+    - - log_checkpoints
+      - template: '{setting.log_checkpoints}'
+      - Logs each checkpoint.
+    - - log_connections
+      - template: '{setting.log_connections}'
+      - Logs specified aspects of connection establishment and setup.
+    - - log_destination
+      - template: '{setting.log_destination}'
+      - Sets the destination for server log output.
+    - - log_directory
+      - template: '{setting.log_directory}'
+      - Sets the destination directory for log files.
+    - - log_disconnections
+      - template: '{setting.log_disconnections}'
+      - Logs end of a session, including duration.
+    - - log_duration
+      - template: '{setting.log_duration}'
+      - Logs the duration of each completed SQL statement.
+    - - log_error_verbosity
+      - template: '{setting.log_error_verbosity}'
+      - Sets the verbosity of logged messages.
+    - - log_executor_stats
+      - template: '{setting.log_executor_stats}'
+      - Writes executor performance statistics to the server log.
+    - - log_file_mode
+      - template: '{setting.log_file_mode}'
+      - Sets the file permissions for log files.
+    - - log_filename
+      - template: '{setting.log_filename}'
+      - Sets the file name pattern for log files.
+    - - log_hostname
+      - template: '{setting.log_hostname}'
+      - Logs the host name in the connection logs.
+    - - log_line_prefix
+      - template: '{setting.log_line_prefix}'
+      - Controls information prefixed to each log line.
+    - - log_lock_failures
+      - template: '{setting.log_lock_failures}'
+      - Logs lock failures.
+    - - log_lock_waits
+      - template: '{setting.log_lock_waits}'
+      - Logs long lock waits.
+    - - log_min_duration_sample
+      - template: '{setting.log_min_duration_sample}'
+      - Sets the minimum execution time above which a sample of statements will be logged. Sampling is determined by "log_statement_sample_rate".
+    - - log_min_duration_statement
+      - template: '{setting.log_min_duration_statement}'
+      - Sets the minimum execution time above which all statements will be logged.
+    - - log_min_error_statement
+      - template: '{setting.log_min_error_statement}'
+      - Causes all statements generating error at or above this level to be logged.
+    - - log_min_messages
+      - template: '{setting.log_min_messages}'
+      - Sets the message levels that are logged.
+    - - log_parameter_max_length
+      - template: '{setting.log_parameter_max_length}'
+      - Sets the maximum length in bytes of data logged for bind parameter values when logging statements.
+    - - log_parameter_max_length_on_error
+      - template: '{setting.log_parameter_max_length_on_error}'
+      - Sets the maximum length in bytes of data logged for bind parameter values when logging statements, on error.
+    - - log_parser_stats
+      - template: '{setting.log_parser_stats}'
+      - Writes parser performance statistics to the server log.
+    - - log_planner_stats
+      - template: '{setting.log_planner_stats}'
+      - Writes planner performance statistics to the server log.
+    - - log_recovery_conflict_waits
+      - template: '{setting.log_recovery_conflict_waits}'
+      - Logs standby recovery conflict waits.
+    - - log_replication_commands
+      - template: '{setting.log_replication_commands}'
+      - Logs each replication command.
+    - - log_rotation_age
+      - template: '{setting.log_rotation_age}'
+      - Sets the amount of time to wait before forcing log file rotation.
+    - - log_rotation_size
+      - template: '{setting.log_rotation_size}'
+      - Sets the maximum size a log file can reach before being rotated.
+    - - log_startup_progress_interval
+      - template: '{setting.log_startup_progress_interval}'
+      - Time between progress updates for long-running startup operations.
+    - - log_statement
+      - template: '{setting.log_statement}'
+      - Sets the type of statements logged.
+    - - log_statement_sample_rate
+      - template: '{setting.log_statement_sample_rate}'
+      - Fraction of statements exceeding "log_min_duration_sample" to be logged.
+    - - log_statement_stats
+      - template: '{setting.log_statement_stats}'
+      - Writes cumulative performance statistics to the server log.
+    - - log_temp_files
+      - template: '{setting.log_temp_files}'
+      - Log the use of temporary files larger than this number of kilobytes.
+    - - log_timezone
+      - template: '{setting.log_timezone}'
+      - Sets the time zone to use in log messages.
+    - - log_transaction_sample_rate
+      - template: '{setting.log_transaction_sample_rate}'
+      - Sets the fraction of transactions from which to log all statements.
+    - - log_truncate_on_rotation
+      - template: '{setting.log_truncate_on_rotation}'
+      - Truncate existing log files of same name during log rotation.
+    - - logging_collector
+      - template: '{setting.logging_collector}'
+      - Start a subprocess to capture stderr, csvlog and/or jsonlog into log files.
+    - - logical_decoding_work_mem
+      - template: '{setting.logical_decoding_work_mem}'
+      - Sets the maximum memory to be used for logical decoding.
+    - - maintenance_io_concurrency
+      - template: '{setting.maintenance_io_concurrency}'
+      - A variant of "effective_io_concurrency" that is used for maintenance work.
+    - - maintenance_work_mem
+      - template: '{setting.maintenance_work_mem}'
+      - Sets the maximum memory to be used for maintenance operations.
+    - - max_active_replication_origins
+      - template: '{setting.max_active_replication_origins}'
+      - Sets the maximum number of active replication origins.
+    - - max_connections
+      - template: '{setting.max_connections}'
+      - Sets the maximum number of concurrent connections.
+    - - max_files_per_process
+      - template: '{setting.max_files_per_process}'
+      - Sets the maximum number of files each server process is allowed to open simultaneously.
+    - - max_function_args
+      - template: '{setting.max_function_args}'
+      - Shows the maximum number of function arguments.
+    - - max_identifier_length
+      - template: '{setting.max_identifier_length}'
+      - Shows the maximum identifier length.
+    - - max_index_keys
+      - template: '{setting.max_index_keys}'
+      - Shows the maximum number of index keys.
+    - - max_locks_per_transaction
+      - template: '{setting.max_locks_per_transaction}'
+      - Sets the maximum number of locks per transaction.
+    - - max_logical_replication_workers
+      - template: '{setting.max_logical_replication_workers}'
+      - Maximum number of logical replication worker processes.
+    - - max_notify_queue_pages
+      - template: '{setting.max_notify_queue_pages}'
+      - Sets the maximum number of allocated pages for NOTIFY / LISTEN queue.
+    - - max_parallel_apply_workers_per_subscription
+      - template: '{setting.max_parallel_apply_workers_per_subscription}'
+      - Maximum number of parallel apply workers per subscription.
+    - - max_parallel_maintenance_workers
+      - template: '{setting.max_parallel_maintenance_workers}'
+      - Sets the maximum number of parallel processes per maintenance operation.
+    - - max_parallel_workers
+      - template: '{setting.max_parallel_workers}'
+      - Sets the maximum number of parallel workers that can be active at one time.
+    - - max_parallel_workers_per_gather
+      - template: '{setting.max_parallel_workers_per_gather}'
+      - Sets the maximum number of parallel processes per executor node.
+    - - max_pred_locks_per_page
+      - template: '{setting.max_pred_locks_per_page}'
+      - Sets the maximum number of predicate-locked tuples per page.
+    - - max_pred_locks_per_relation
+      - template: '{setting.max_pred_locks_per_relation}'
+      - Sets the maximum number of predicate-locked pages and tuples per relation.
+    - - max_pred_locks_per_transaction
+      - template: '{setting.max_pred_locks_per_transaction}'
+      - Sets the maximum number of predicate locks per transaction.
+    - - max_prepared_transactions
+      - template: '{setting.max_prepared_transactions}'
+      - Sets the maximum number of simultaneously prepared transactions.
+    - - max_replication_slots
+      - template: '{setting.max_replication_slots}'
+      - Sets the maximum number of simultaneously defined replication slots.
+    - - max_slot_wal_keep_size
+      - template: '{setting.max_slot_wal_keep_size}'
+      - Sets the maximum WAL size that can be reserved by replication slots.
+    - - max_stack_depth
+      - template: '{setting.max_stack_depth}'
+      - Sets the maximum stack depth, in kilobytes.
+    - - max_standby_archive_delay
+      - template: '{setting.max_standby_archive_delay}'
+      - Sets the maximum delay before canceling queries when a hot standby server is processing archived WAL data.
+    - - max_standby_streaming_delay
+      - template: '{setting.max_standby_streaming_delay}'
+      - Sets the maximum delay before canceling queries when a hot standby server is processing streamed WAL data.
+    - - max_sync_workers_per_subscription
+      - template: '{setting.max_sync_workers_per_subscription}'
+      - Maximum number of table synchronization workers per subscription.
+    - - max_wal_senders
+      - template: '{setting.max_wal_senders}'
+      - Sets the maximum number of simultaneously running WAL sender processes.
+    - - max_wal_size
+      - template: '{setting.max_wal_size}'
+      - Sets the WAL size that triggers a checkpoint.
+    - - max_worker_processes
+      - template: '{setting.max_worker_processes}'
+      - Maximum number of concurrent worker processes.
+    - - md5_password_warnings
+      - template: '{setting.md5_password_warnings}'
+      - Enables deprecation warnings for MD5 passwords.
+    - - min_dynamic_shared_memory
+      - template: '{setting.min_dynamic_shared_memory}'
+      - Amount of dynamic shared memory reserved at startup.
+    - - min_parallel_index_scan_size
+      - template: '{setting.min_parallel_index_scan_size}'
+      - Sets the minimum amount of index data for a parallel scan.
+    - - min_parallel_table_scan_size
+      - template: '{setting.min_parallel_table_scan_size}'
+      - Sets the minimum amount of table data for a parallel scan.
+    - - min_wal_size
+      - template: '{setting.min_wal_size}'
+      - Sets the minimum size to shrink the WAL to.
+    - - multixact_member_buffers
+      - template: '{setting.multixact_member_buffers}'
+      - Sets the size of the dedicated buffer pool used for the MultiXact member cache.
+    - - multixact_offset_buffers
+      - template: '{setting.multixact_offset_buffers}'
+      - Sets the size of the dedicated buffer pool used for the MultiXact offset cache.
+    - - notify_buffers
+      - template: '{setting.notify_buffers}'
+      - Sets the size of the dedicated buffer pool used for the LISTEN/NOTIFY message cache.
+    - - num_os_semaphores
+      - template: '{setting.num_os_semaphores}'
+      - Shows the number of semaphores required for the server.
+    - - oauth_validator_libraries
+      - template: '{setting.oauth_validator_libraries}'
+      - Lists libraries that may be called to validate OAuth v2 bearer tokens.
+    - - output_plugin_libraries
+      - template: '{setting.output_plugin_libraries}'
+      - Lists libraries that may be named as logical decoding output plugins.
+    - - parallel_leader_participation
+      - template: '{setting.parallel_leader_participation}'
+      - Controls whether Gather and Gather Merge also run subplans.
+    - - parallel_setup_cost
+      - template: '{setting.parallel_setup_cost}'
+      - Sets the planner's estimate of the cost of starting up worker processes for parallel query.
+    - - parallel_tuple_cost
+      - template: '{setting.parallel_tuple_cost}'
+      - Sets the planner's estimate of the cost of passing each tuple (row) from worker to leader backend.
+    - - password_encryption
+      - template: '{setting.password_encryption}'
+      - Chooses the algorithm for encrypting passwords.
+    - - plan_cache_mode
+      - template: '{setting.plan_cache_mode}'
+      - Controls the planner's selection of custom or generic plan.
+    - - port
+      - template: '{setting.port}'
+      - Sets the TCP port the server listens on.
+    - - post_auth_delay
+      - template: '{setting.post_auth_delay}'
+      - Sets the amount of time to wait after authentication on connection startup.
+    - - pre_auth_delay
+      - template: '{setting.pre_auth_delay}'
+      - Sets the amount of time to wait before authentication on connection startup.
+    - - primary_conninfo
+      - template: '{setting.primary_conninfo}'
+      - Sets the connection string to be used to connect to the sending server.
+    - - primary_slot_name
+      - template: '{setting.primary_slot_name}'
+      - Sets the name of the replication slot to use on the sending server.
+    - - quote_all_identifiers
+      - template: '{setting.quote_all_identifiers}'
+      - When generating SQL fragments, quote all identifiers.
+    - - random_page_cost
+      - template: '{setting.random_page_cost}'
+      - Sets the planner's estimate of the cost of a nonsequentially fetched disk page.
+    - - recovery_end_command
+      - template: '{setting.recovery_end_command}'
+      - Sets the shell command that will be executed once at the end of recovery.
+    - - recovery_init_sync_method
+      - template: '{setting.recovery_init_sync_method}'
+      - Sets the method for synchronizing the data directory before crash recovery.
+    - - recovery_min_apply_delay
+      - template: '{setting.recovery_min_apply_delay}'
+      - Sets the minimum delay for applying changes during recovery.
+    - - recovery_prefetch
+      - template: '{setting.recovery_prefetch}'
+      - Prefetch referenced blocks during recovery.
+    - - recovery_target
+      - template: '{setting.recovery_target}'
+      - Set to "immediate" to end recovery as soon as a consistent state is reached.
+    - - recovery_target_action
+      - template: '{setting.recovery_target_action}'
+      - Sets the action to perform upon reaching the recovery target.
+    - - recovery_target_inclusive
+      - template: '{setting.recovery_target_inclusive}'
+      - Sets whether to include or exclude transaction with recovery target.
+    - - recovery_target_lsn
+      - template: '{setting.recovery_target_lsn}'
+      - Sets the LSN of the write-ahead log location up to which recovery will proceed.
+    - - recovery_target_name
+      - template: '{setting.recovery_target_name}'
+      - Sets the named restore point up to which recovery will proceed.
+    - - recovery_target_time
+      - template: '{setting.recovery_target_time}'
+      - Sets the time stamp up to which recovery will proceed.
+    - - recovery_target_timeline
+      - template: '{setting.recovery_target_timeline}'
+      - Specifies the timeline to recover into.
+    - - recovery_target_xid
+      - template: '{setting.recovery_target_xid}'
+      - Sets the transaction ID up to which recovery will proceed.
+    - - recursive_worktable_factor
+      - template: '{setting.recursive_worktable_factor}'
+      - Sets the planner's estimate of the average size of a recursive query's working table.
+    - - remove_temp_files_after_crash
+      - template: '{setting.remove_temp_files_after_crash}'
+      - Remove temporary files after backend crash.
+    - - reserved_connections
+      - template: '{setting.reserved_connections}'
+      - Sets the number of connection slots reserved for roles with privileges of pg_use_reserved_connections.
+    - - restart_after_crash
+      - template: '{setting.restart_after_crash}'
+      - Reinitialize server after backend crash.
+    - - restore_command
+      - template: '{setting.restore_command}'
+      - Sets the shell command that will be called to retrieve an archived WAL file.
+    - - restrict_nonsystem_relation_kind
+      - template: '{setting.restrict_nonsystem_relation_kind}'
+      - Prohibits access to non-system relations of specified kinds.
+    - - row_security
+      - template: '{setting.row_security}'
+      - Enables row security.
+    - - scram_iterations
+      - template: '{setting.scram_iterations}'
+      - Sets the iteration count for SCRAM secret generation.
+    - - search_path
+      - template: '{setting.search_path}'
+      - Sets the schema search order for names that are not schema-qualified.
+    - - segment_size
+      - template: '{setting.segment_size}'
+      - Shows the number of pages per disk file.
+    - - send_abort_for_crash
+      - template: '{setting.send_abort_for_crash}'
+      - Send SIGABRT not SIGQUIT to child processes after backend crash.
+    - - send_abort_for_kill
+      - template: '{setting.send_abort_for_kill}'
+      - Send SIGABRT not SIGKILL to stuck child processes.
+    - - seq_page_cost
+      - template: '{setting.seq_page_cost}'
+      - Sets the planner's estimate of the cost of a sequentially fetched disk page.
+    - - serializable_buffers
+      - template: '{setting.serializable_buffers}'
+      - Sets the size of the dedicated buffer pool used for the serializable transaction cache.
+    - - server_encoding
+      - template: '{setting.server_encoding}'
+      - Shows the server (database) character set encoding.
+    - - server_version
+      - template: '{setting.server_version}'
+      - Shows the server version.
+    - - server_version_num
+      - template: '{setting.server_version_num}'
+      - Shows the server version as an integer.
+    - - session_preload_libraries
+      - template: '{setting.session_preload_libraries}'
+      - Lists shared libraries to preload into each backend.
+    - - session_replication_role
+      - template: '{setting.session_replication_role}'
+      - Sets the session's behavior for triggers and rewrite rules.
+    - - shared_buffers
+      - template: '{setting.shared_buffers}'
+      - Sets the number of shared memory buffers used by the server.
+    - - shared_memory_size
+      - template: '{setting.shared_memory_size}'
+      - Shows the size of the server's main shared memory area (rounded up to the nearest MB).
+    - - shared_memory_size_in_huge_pages
+      - template: '{setting.shared_memory_size_in_huge_pages}'
+      - Shows the number of huge pages needed for the main shared memory area.
+    - - shared_memory_type
+      - template: '{setting.shared_memory_type}'
+      - Selects the shared memory implementation used for the main shared memory region.
+    - - shared_preload_libraries
+      - template: '{setting.shared_preload_libraries}'
+      - Lists shared libraries to preload into server.
+    - - ssl
+      - template: '{setting.ssl}'
+      - Enables SSL connections.
+    - - ssl_ca_file
+      - template: '{setting.ssl_ca_file}'
+      - Location of the SSL certificate authority file.
+    - - ssl_cert_file
+      - template: '{setting.ssl_cert_file}'
+      - Location of the SSL server certificate file.
+    - - ssl_ciphers
+      - template: '{setting.ssl_ciphers}'
+      - Sets the list of allowed TLSv1.2 (and lower) ciphers.
+    - - ssl_crl_dir
+      - template: '{setting.ssl_crl_dir}'
+      - Location of the SSL certificate revocation list directory.
+    - - ssl_crl_file
+      - template: '{setting.ssl_crl_file}'
+      - Location of the SSL certificate revocation list file.
+    - - ssl_dh_params_file
+      - template: '{setting.ssl_dh_params_file}'
+      - Location of the SSL DH parameters file.
+    - - ssl_groups
+      - template: '{setting.ssl_groups}'
+      - Sets the group(s) to use for Diffie-Hellman key exchange.
+    - - ssl_key_file
+      - template: '{setting.ssl_key_file}'
+      - Location of the SSL server private key file.
+    - - ssl_library
+      - template: '{setting.ssl_library}'
+      - Shows the name of the SSL library.
+    - - ssl_max_protocol_version
+      - template: '{setting.ssl_max_protocol_version}'
+      - Sets the maximum SSL/TLS protocol version to use.
+    - - ssl_min_protocol_version
+      - template: '{setting.ssl_min_protocol_version}'
+      - Sets the minimum SSL/TLS protocol version to use.
+    - - ssl_passphrase_command
+      - template: '{setting.ssl_passphrase_command}'
+      - Command to obtain passphrases for SSL.
+    - - ssl_passphrase_command_supports_reload
+      - template: '{setting.ssl_passphrase_command_supports_reload}'
+      - Controls whether "ssl_passphrase_command" is called during server reload.
+    - - ssl_prefer_server_ciphers
+      - template: '{setting.ssl_prefer_server_ciphers}'
+      - Give priority to server ciphersuite order.
+    - - ssl_tls13_ciphers
+      - template: '{setting.ssl_tls13_ciphers}'
+      - Sets the list of allowed TLSv1.3 cipher suites.
+    - - standard_conforming_strings
+      - template: '{setting.standard_conforming_strings}'
+      - Causes '...' strings to treat backslashes literally.
+    - - statement_timeout
+      - template: '{setting.statement_timeout}'
+      - Sets the maximum allowed duration of any statement.
+    - - stats_fetch_consistency
+      - template: '{setting.stats_fetch_consistency}'
+      - Sets the consistency of accesses to statistics data.
+    - - subtransaction_buffers
+      - template: '{setting.subtransaction_buffers}'
+      - Sets the size of the dedicated buffer pool used for the subtransaction cache.
+    - - summarize_wal
+      - template: '{setting.summarize_wal}'
+      - Starts the WAL summarizer process to enable incremental backup.
+    - - superuser_reserved_connections
+      - template: '{setting.superuser_reserved_connections}'
+      - Sets the number of connection slots reserved for superusers.
+    - - sync_replication_slots
+      - template: '{setting.sync_replication_slots}'
+      - Enables a physical standby to synchronize logical failover replication slots from the primary server.
+    - - synchronize_seqscans
+      - template: '{setting.synchronize_seqscans}'
+      - Enables synchronized sequential scans.
+    - - synchronized_standby_slots
+      - template: '{setting.synchronized_standby_slots}'
+      - Lists streaming replication standby server replication slot names that logical WAL sender processes will wait for.
+    - - synchronous_commit
+      - template: '{setting.synchronous_commit}'
+      - Sets the current transaction's synchronization level.
+    - - synchronous_standby_names
+      - template: '{setting.synchronous_standby_names}'
+      - Number of synchronous standbys and list of names of potential synchronous ones.
+    - - syslog_facility
+      - template: '{setting.syslog_facility}'
+      - Sets the syslog "facility" to be used when syslog enabled.
+    - - syslog_ident
+      - template: '{setting.syslog_ident}'
+      - Sets the program name used to identify PostgreSQL messages in syslog.
+    - - syslog_sequence_numbers
+      - template: '{setting.syslog_sequence_numbers}'
+      - Add sequence number to syslog messages to avoid duplicate suppression.
+    - - syslog_split_messages
+      - template: '{setting.syslog_split_messages}'
+      - Split messages sent to syslog by lines and to fit into 1024 bytes.
+    - - tcp_keepalives_count
+      - template: '{setting.tcp_keepalives_count}'
+      - Maximum number of TCP keepalive retransmits.
+    - - tcp_keepalives_idle
+      - template: '{setting.tcp_keepalives_idle}'
+      - Time between issuing TCP keepalives.
+    - - tcp_keepalives_interval
+      - template: '{setting.tcp_keepalives_interval}'
+      - Time between TCP keepalive retransmits.
+    - - tcp_user_timeout
+      - template: '{setting.tcp_user_timeout}'
+      - TCP user timeout.
+    - - temp_buffers
+      - template: '{setting.temp_buffers}'
+      - Sets the maximum number of temporary buffers used by each session.
+    - - temp_file_limit
+      - template: '{setting.temp_file_limit}'
+      - Limits the total size of all temporary files used by each process.
+    - - temp_tablespaces
+      - template: '{setting.temp_tablespaces}'
+      - Sets the tablespace(s) to use for temporary tables and sort files.
+    - - TimeZone
+      - template: '{setting.TimeZone}'
+      - Sets the time zone for displaying and interpreting time stamps.
+    - - timezone_abbreviations
+      - template: '{setting.timezone_abbreviations}'
+      - Selects a file of time zone abbreviations.
+    - - trace_connection_negotiation
+      - template: '{setting.trace_connection_negotiation}'
+      - Logs details of pre-authentication connection handshake.
+    - - trace_notify
+      - template: '{setting.trace_notify}'
+      - Generates debugging output for LISTEN and NOTIFY.
+    - - trace_sort
+      - template: '{setting.trace_sort}'
+      - Emit information about resource usage in sorting.
+    - - track_activities
+      - template: '{setting.track_activities}'
+      - Collects information about executing commands.
+    - - track_activity_query_size
+      - template: '{setting.track_activity_query_size}'
+      - Sets the size reserved for pg_stat_activity.query, in bytes.
+    - - track_commit_timestamp
+      - template: '{setting.track_commit_timestamp}'
+      - Collects transaction commit time.
+    - - track_cost_delay_timing
+      - template: '{setting.track_cost_delay_timing}'
+      - Collects timing statistics for cost-based vacuum delay.
+    - - track_counts
+      - template: '{setting.track_counts}'
+      - Collects statistics on database activity.
+    - - track_functions
+      - template: '{setting.track_functions}'
+      - Collects function-level statistics on database activity.
+    - - track_io_timing
+      - template: '{setting.track_io_timing}'
+      - Collects timing statistics for database I/O activity.
+    - - track_wal_io_timing
+      - template: '{setting.track_wal_io_timing}'
+      - Collects timing statistics for WAL I/O activity.
+    - - transaction_buffers
+      - template: '{setting.transaction_buffers}'
+      - Sets the size of the dedicated buffer pool used for the transaction status cache.
+    - - transaction_deferrable
+      - template: '{setting.transaction_deferrable}'
+      - Whether to defer a read-only serializable transaction until it can be executed with no possible serialization failures.
+    - - transaction_isolation
+      - template: '{setting.transaction_isolation}'
+      - Sets the current transaction's isolation level.
+    - - transaction_read_only
+      - template: '{setting.transaction_read_only}'
+      - Sets the current transaction's read-only status.
+    - - transaction_timeout
+      - template: '{setting.transaction_timeout}'
+      - Sets the maximum allowed duration of any transaction within a session (not a prepared transaction).
+    - - transform_null_equals
+      - template: '{setting.transform_null_equals}'
+      - Treats "expr=NULL" as "expr IS NULL".
+    - - unix_socket_directories
+      - template: '{setting.unix_socket_directories}'
+      - Sets the directories where Unix-domain sockets will be created.
+    - - unix_socket_group
+      - template: '{setting.unix_socket_group}'
+      - Sets the owning group of the Unix-domain socket.
+    - - unix_socket_permissions
+      - template: '{setting.unix_socket_permissions}'
+      - Sets the access permissions of the Unix-domain socket.
+    - - update_process_title
+      - template: '{setting.update_process_title}'
+      - Updates the process title to show the active SQL command.
+    - - vacuum_buffer_usage_limit
+      - template: '{setting.vacuum_buffer_usage_limit}'
+      - Sets the buffer pool size for VACUUM, ANALYZE, and autovacuum.
+    - - vacuum_cost_delay
+      - template: '{setting.vacuum_cost_delay}'
+      - Vacuum cost delay in milliseconds.
+    - - vacuum_cost_limit
+      - template: '{setting.vacuum_cost_limit}'
+      - Vacuum cost amount available before napping.
+    - - vacuum_cost_page_dirty
+      - template: '{setting.vacuum_cost_page_dirty}'
+      - Vacuum cost for a page dirtied by vacuum.
+    - - vacuum_cost_page_hit
+      - template: '{setting.vacuum_cost_page_hit}'
+      - Vacuum cost for a page found in the buffer cache.
+    - - vacuum_cost_page_miss
+      - template: '{setting.vacuum_cost_page_miss}'
+      - Vacuum cost for a page not found in the buffer cache.
+    - - vacuum_failsafe_age
+      - template: '{setting.vacuum_failsafe_age}'
+      - Age at which VACUUM should trigger failsafe to avoid a wraparound outage.
+    - - vacuum_freeze_min_age
+      - template: '{setting.vacuum_freeze_min_age}'
+      - Minimum age at which VACUUM should freeze a table row.
+    - - vacuum_freeze_table_age
+      - template: '{setting.vacuum_freeze_table_age}'
+      - Age at which VACUUM should scan whole table to freeze tuples.
+    - - vacuum_max_eager_freeze_failure_rate
+      - template: '{setting.vacuum_max_eager_freeze_failure_rate}'
+      - Fraction of pages in a relation vacuum can scan and fail to freeze before disabling eager scanning.
+    - - vacuum_multixact_failsafe_age
+      - template: '{setting.vacuum_multixact_failsafe_age}'
+      - Multixact age at which VACUUM should trigger failsafe to avoid a wraparound outage.
+    - - vacuum_multixact_freeze_min_age
+      - template: '{setting.vacuum_multixact_freeze_min_age}'
+      - Minimum age at which VACUUM should freeze a MultiXactId in a table row.
+    - - vacuum_multixact_freeze_table_age
+      - template: '{setting.vacuum_multixact_freeze_table_age}'
+      - Multixact age at which VACUUM should scan whole table to freeze tuples.
+    - - vacuum_truncate
+      - template: '{setting.vacuum_truncate}'
+      - Enables vacuum to truncate empty pages at the end of the table.
+    - - wal_block_size
+      - template: '{setting.wal_block_size}'
+      - Shows the block size in the write ahead log.
+    - - wal_buffers
+      - template: '{setting.wal_buffers}'
+      - Sets the number of disk-page buffers in shared memory for WAL.
+    - - wal_compression
+      - template: '{setting.wal_compression}'
+      - Compresses full-page writes written in WAL file with specified method.
+    - - wal_consistency_checking
+      - template: '{setting.wal_consistency_checking}'
+      - Sets the WAL resource managers for which WAL consistency checks are done.
+    - - wal_decode_buffer_size
+      - template: '{setting.wal_decode_buffer_size}'
+      - Buffer size for reading ahead in the WAL during recovery.
+    - - wal_init_zero
+      - template: '{setting.wal_init_zero}'
+      - Writes zeroes to new WAL files before first use.
+    - - wal_keep_size
+      - template: '{setting.wal_keep_size}'
+      - Sets the size of WAL files held for standby servers.
+    - - wal_level
+      - template: '{setting.wal_level}'
+      - Sets the level of information written to the WAL.
+    - - wal_log_hints
+      - template: '{setting.wal_log_hints}'
+      - Writes full pages to WAL when first modified after a checkpoint, even for a non-critical modification.
+    - - wal_receiver_create_temp_slot
+      - template: '{setting.wal_receiver_create_temp_slot}'
+      - Sets whether a WAL receiver should create a temporary replication slot if no permanent slot is configured.
+    - - wal_receiver_status_interval
+      - template: '{setting.wal_receiver_status_interval}'
+      - Sets the maximum interval between WAL receiver status reports to the sending server.
+    - - wal_receiver_timeout
+      - template: '{setting.wal_receiver_timeout}'
+      - Sets the maximum wait time to receive data from the sending server.
+    - - wal_recycle
+      - template: '{setting.wal_recycle}'
+      - Recycles WAL files by renaming them.
+    - - wal_retrieve_retry_interval
+      - template: '{setting.wal_retrieve_retry_interval}'
+      - Sets the time to wait before retrying to retrieve WAL after a failed attempt.
+    - - wal_segment_size
+      - template: '{setting.wal_segment_size}'
+      - Shows the size of write ahead log segments.
+    - - wal_sender_timeout
+      - template: '{setting.wal_sender_timeout}'
+      - Sets the maximum time to wait for WAL replication.
+    - - wal_skip_threshold
+      - template: '{setting.wal_skip_threshold}'
+      - Minimum size of new file to fsync instead of writing WAL.
+    - - wal_summary_keep_time
+      - template: '{setting.wal_summary_keep_time}'
+      - Time for which WAL summary files should be kept.
+    - - wal_sync_method
+      - template: '{setting.wal_sync_method}'
+      - Selects the method used for forcing WAL updates to disk.
+    - - wal_writer_delay
+      - template: '{setting.wal_writer_delay}'
+      - Time between WAL flushes performed in the WAL writer.
+    - - wal_writer_flush_after
+      - template: '{setting.wal_writer_flush_after}'
+      - Amount of WAL written out by WAL writer that triggers a flush.
+    - - work_mem
+      - template: '{setting.work_mem}'
+      - Sets the maximum memory to be used for query workspaces.
+    - - xmlbinary
+      - template: '{setting.xmlbinary}'
+      - Sets how binary values are to be encoded in XML.
+    - - xmloption
+      - template: '{setting.xmloption}'
+      - Sets whether XML data in implicit parsing and serialization operations is to be considered as documents or content fragments.
+    - - zero_damaged_pages
+      - template: '{setting.zero_damaged_pages}'
+      - Continues processing past damaged page headers.
+    tag: SHOW
+- id: 010-show-all-reporting
+  match:
+    normalized: SHOW ALL
+  when:
+    user:
+    - reporting
+  results:
+  - columns:
+    - name: name
+      type_oid: 25
+      type_size: -1
+    - name: setting
+      type_oid: 25
+      type_size: -1
+    - name: description
+      type_oid: 25
+      type_size: -1
+    rows:
+    - - allow_alter_system
+      - template: '{setting.allow_alter_system}'
+      - Allows running the ALTER SYSTEM command.
+    - - allow_in_place_tablespaces
+      - template: '{setting.allow_in_place_tablespaces}'
+      - Allows tablespaces directly inside pg_tblspc, for testing.
+    - - allow_system_table_mods
+      - template: '{setting.allow_system_table_mods}'
+      - Allows modifications of the structure of system tables.
+    - - application_name
+      - template: '{setting.application_name}'
+      - Sets the application name to be reported in statistics and logs.
+    - - archive_cleanup_command
+      - template: '{setting.archive_cleanup_command}'
+      - Sets the shell command that will be executed at every restart point.
+    - - archive_command
+      - template: '{setting.archive_command}'
+      - Sets the shell command that will be called to archive a WAL file.
+    - - archive_library
+      - template: '{setting.archive_library}'
+      - Sets the library that will be called to archive a WAL file.
+    - - archive_mode
+      - template: '{setting.archive_mode}'
+      - Allows archiving of WAL files using "archive_command".
+    - - archive_timeout
+      - template: '{setting.archive_timeout}'
+      - Sets the amount of time to wait before forcing a switch to the next WAL file.
+    - - array_nulls
+      - template: '{setting.array_nulls}'
+      - Enables input of NULL elements in arrays.
+    - - authentication_timeout
+      - template: '{setting.authentication_timeout}'
+      - Sets the maximum allowed time to complete client authentication.
+    - - autovacuum
+      - template: '{setting.autovacuum}'
+      - Starts the autovacuum subprocess.
+    - - autovacuum_analyze_scale_factor
+      - template: '{setting.autovacuum_analyze_scale_factor}'
+      - Number of tuple inserts, updates, or deletes prior to analyze as a fraction of reltuples.
+    - - autovacuum_analyze_threshold
+      - template: '{setting.autovacuum_analyze_threshold}'
+      - Minimum number of tuple inserts, updates, or deletes prior to analyze.
+    - - autovacuum_freeze_max_age
+      - template: '{setting.autovacuum_freeze_max_age}'
+      - Age at which to autovacuum a table to prevent transaction ID wraparound.
+    - - autovacuum_max_workers
+      - template: '{setting.autovacuum_max_workers}'
+      - Sets the maximum number of simultaneously running autovacuum worker processes.
+    - - autovacuum_multixact_freeze_max_age
+      - template: '{setting.autovacuum_multixact_freeze_max_age}'
+      - Multixact age at which to autovacuum a table to prevent multixact wraparound.
+    - - autovacuum_naptime
+      - template: '{setting.autovacuum_naptime}'
+      - Time to sleep between autovacuum runs.
+    - - autovacuum_vacuum_cost_delay
+      - template: '{setting.autovacuum_vacuum_cost_delay}'
+      - Vacuum cost delay in milliseconds, for autovacuum.
+    - - autovacuum_vacuum_cost_limit
+      - template: '{setting.autovacuum_vacuum_cost_limit}'
+      - Vacuum cost amount available before napping, for autovacuum.
+    - - autovacuum_vacuum_insert_scale_factor
+      - template: '{setting.autovacuum_vacuum_insert_scale_factor}'
+      - Number of tuple inserts prior to vacuum as a fraction of reltuples.
+    - - autovacuum_vacuum_insert_threshold
+      - template: '{setting.autovacuum_vacuum_insert_threshold}'
+      - Minimum number of tuple inserts prior to vacuum.
+    - - autovacuum_vacuum_max_threshold
+      - template: '{setting.autovacuum_vacuum_max_threshold}'
+      - Maximum number of tuple updates or deletes prior to vacuum.
+    - - autovacuum_vacuum_scale_factor
+      - template: '{setting.autovacuum_vacuum_scale_factor}'
+      - Number of tuple updates or deletes prior to vacuum as a fraction of reltuples.
+    - - autovacuum_vacuum_threshold
+      - template: '{setting.autovacuum_vacuum_threshold}'
+      - Minimum number of tuple updates or deletes prior to vacuum.
+    - - autovacuum_work_mem
+      - template: '{setting.autovacuum_work_mem}'
+      - Sets the maximum memory to be used by each autovacuum worker process.
+    - - autovacuum_worker_slots
+      - template: '{setting.autovacuum_worker_slots}'
+      - Sets the number of backend slots to allocate for autovacuum workers.
+    - - backend_flush_after
+      - template: '{setting.backend_flush_after}'
+      - Number of pages after which previously performed writes are flushed to disk.
+    - - backslash_quote
+      - template: '{setting.backslash_quote}'
+      - Sets whether "\'" is allowed in string literals.
+    - - backtrace_functions
+      - template: '{setting.backtrace_functions}'
+      - Log backtrace for errors in these functions.
+    - - bgwriter_delay
+      - template: '{setting.bgwriter_delay}'
+      - Background writer sleep time between rounds.
+    - - bgwriter_flush_after
+      - template: '{setting.bgwriter_flush_after}'
+      - Number of pages after which previously performed writes are flushed to disk.
+    - - bgwriter_lru_maxpages
+      - template: '{setting.bgwriter_lru_maxpages}'
+      - Background writer maximum number of LRU pages to flush per round.
+    - - bgwriter_lru_multiplier
+      - template: '{setting.bgwriter_lru_multiplier}'
+      - Multiple of the average buffer usage to free per round.
+    - - block_size
+      - template: '{setting.block_size}'
+      - Shows the size of a disk block.
+    - - bonjour
+      - template: '{setting.bonjour}'
+      - Enables advertising the server via Bonjour.
+    - - bonjour_name
+      - template: '{setting.bonjour_name}'
+      - Sets the Bonjour service name.
+    - - bytea_output
+      - template: '{setting.bytea_output}'
+      - Sets the output format for bytea.
+    - - check_function_bodies
+      - template: '{setting.check_function_bodies}'
+      - Check routine bodies during CREATE FUNCTION and CREATE PROCEDURE.
+    - - checkpoint_completion_target
+      - template: '{setting.checkpoint_completion_target}'
+      - Time spent flushing dirty buffers during checkpoint, as fraction of checkpoint interval.
+    - - checkpoint_flush_after
+      - template: '{setting.checkpoint_flush_after}'
+      - Number of pages after which previously performed writes are flushed to disk.
+    - - checkpoint_timeout
+      - template: '{setting.checkpoint_timeout}'
+      - Sets the maximum time between automatic WAL checkpoints.
+    - - checkpoint_warning
+      - template: '{setting.checkpoint_warning}'
+      - Sets the maximum time before warning if checkpoints triggered by WAL volume happen too frequently.
+    - - client_connection_check_interval
+      - template: '{setting.client_connection_check_interval}'
+      - Sets the time interval between checks for disconnection while running queries.
+    - - client_encoding
+      - template: '{setting.client_encoding}'
+      - Sets the client's character set encoding.
+    - - client_min_messages
+      - template: '{setting.client_min_messages}'
+      - Sets the message levels that are sent to the client.
+    - - cluster_name
+      - template: '{setting.cluster_name}'
+      - Sets the name of the cluster, which is included in the process title.
+    - - commit_delay
+      - template: '{setting.commit_delay}'
+      - Sets the delay in microseconds between transaction commit and flushing WAL to disk.
+    - - commit_siblings
+      - template: '{setting.commit_siblings}'
+      - Sets the minimum number of concurrent open transactions required before performing "commit_delay".
+    - - commit_timestamp_buffers
+      - template: '{setting.commit_timestamp_buffers}'
+      - Sets the size of the dedicated buffer pool used for the commit timestamp cache.
+    - - composite_type_mismatch
+      - template: '{setting.composite_type_mismatch}'
+      - Sets how version mismatches of composite values are handled.
+    - - compute_query_id
+      - template: '{setting.compute_query_id}'
+      - Enables in-core computation of query identifiers.
+    - - constraint_exclusion
+      - template: '{setting.constraint_exclusion}'
+      - Enables the planner to use constraints to optimize queries.
+    - - cpu_index_tuple_cost
+      - template: '{setting.cpu_index_tuple_cost}'
+      - Sets the planner's estimate of the cost of processing each index entry during an index scan.
+    - - cpu_operator_cost
+      - template: '{setting.cpu_operator_cost}'
+      - Sets the planner's estimate of the cost of processing each operator or function call.
+    - - cpu_tuple_cost
+      - template: '{setting.cpu_tuple_cost}'
+      - Sets the planner's estimate of the cost of processing each tuple (row).
+    - - createrole_self_grant
+      - template: '{setting.createrole_self_grant}'
+      - Sets whether a CREATEROLE user automatically grants the role to themselves, and with which options.
+    - - cursor_tuple_fraction
+      - template: '{setting.cursor_tuple_fraction}'
+      - Sets the planner's estimate of the fraction of a cursor's rows that will be retrieved.
+    - - data_checksums
+      - template: '{setting.data_checksums}'
+      - Shows whether data checksums are turned on for this cluster.
+    - - data_directory_mode
+      - template: '{setting.data_directory_mode}'
+      - Shows the mode of the data directory.
+    - - data_sync_retry
+      - template: '{setting.data_sync_retry}'
+      - Whether to continue running after a failure to sync data files.
+    - - DateStyle
+      - template: '{setting.DateStyle}'
+      - Sets the display format for date and time values.
+    - - deadlock_timeout
+      - template: '{setting.deadlock_timeout}'
+      - Sets the time to wait on a lock before checking for deadlock.
+    - - debug_assertions
+      - template: '{setting.debug_assertions}'
+      - Shows whether the running server has assertion checks enabled.
+    - - debug_discard_caches
+      - template: '{setting.debug_discard_caches}'
+      - Aggressively flush system caches for debugging purposes.
+    - - debug_io_direct
+      - template: '{setting.debug_io_direct}'
+      - Use direct I/O for file access.
+    - - debug_logical_replication_streaming
+      - template: '{setting.debug_logical_replication_streaming}'
+      - Forces immediate streaming or serialization of changes in large transactions.
+    - - debug_parallel_query
+      - template: '{setting.debug_parallel_query}'
+      - Forces the planner's use parallel query nodes.
+    - - debug_pretty_print
+      - template: '{setting.debug_pretty_print}'
+      - Indents parse and plan tree displays.
+    - - debug_print_parse
+      - template: '{setting.debug_print_parse}'
+      - Logs each query's parse tree.
+    - - debug_print_plan
+      - template: '{setting.debug_print_plan}'
+      - Logs each query's execution plan.
+    - - debug_print_rewritten
+      - template: '{setting.debug_print_rewritten}'
+      - Logs each query's rewritten parse tree.
+    - - default_statistics_target
+      - template: '{setting.default_statistics_target}'
+      - Sets the default statistics target.
+    - - default_table_access_method
+      - template: '{setting.default_table_access_method}'
+      - Sets the default table access method for new tables.
+    - - default_tablespace
+      - template: '{setting.default_tablespace}'
+      - Sets the default tablespace to create tables and indexes in.
+    - - default_text_search_config
+      - template: '{setting.default_text_search_config}'
+      - Sets default text search configuration.
+    - - default_toast_compression
+      - template: '{setting.default_toast_compression}'
+      - Sets the default compression method for compressible values.
+    - - default_transaction_deferrable
+      - template: '{setting.default_transaction_deferrable}'
+      - Sets the default deferrable status of new transactions.
+    - - default_transaction_isolation
+      - template: '{setting.default_transaction_isolation}'
+      - Sets the transaction isolation level of each new transaction.
+    - - default_transaction_read_only
+      - template: '{setting.default_transaction_read_only}'
+      - Sets the default read-only status of new transactions.
+    - - dynamic_shared_memory_type
+      - template: '{setting.dynamic_shared_memory_type}'
+      - Selects the dynamic shared memory implementation used.
+    - - effective_cache_size
+      - template: '{setting.effective_cache_size}'
+      - Sets the planner's assumption about the total size of the data caches.
+    - - effective_io_concurrency
+      - template: '{setting.effective_io_concurrency}'
+      - Number of simultaneous requests that can be handled efficiently by the disk subsystem.
+    - - enable_async_append
+      - template: '{setting.enable_async_append}'
+      - Enables the planner's use of async append plans.
+    - - enable_bitmapscan
+      - template: '{setting.enable_bitmapscan}'
+      - Enables the planner's use of bitmap-scan plans.
+    - - enable_distinct_reordering
+      - template: '{setting.enable_distinct_reordering}'
+      - Enables reordering of DISTINCT keys.
+    - - enable_gathermerge
+      - template: '{setting.enable_gathermerge}'
+      - Enables the planner's use of gather merge plans.
+    - - enable_group_by_reordering
+      - template: '{setting.enable_group_by_reordering}'
+      - Enables reordering of GROUP BY keys.
+    - - enable_hashagg
+      - template: '{setting.enable_hashagg}'
+      - Enables the planner's use of hashed aggregation plans.
+    - - enable_hashjoin
+      - template: '{setting.enable_hashjoin}'
+      - Enables the planner's use of hash join plans.
+    - - enable_incremental_sort
+      - template: '{setting.enable_incremental_sort}'
+      - Enables the planner's use of incremental sort steps.
+    - - enable_indexonlyscan
+      - template: '{setting.enable_indexonlyscan}'
+      - Enables the planner's use of index-only-scan plans.
+    - - enable_indexscan
+      - template: '{setting.enable_indexscan}'
+      - Enables the planner's use of index-scan plans.
+    - - enable_material
+      - template: '{setting.enable_material}'
+      - Enables the planner's use of materialization.
+    - - enable_memoize
+      - template: '{setting.enable_memoize}'
+      - Enables the planner's use of memoization.
+    - - enable_mergejoin
+      - template: '{setting.enable_mergejoin}'
+      - Enables the planner's use of merge join plans.
+    - - enable_nestloop
+      - template: '{setting.enable_nestloop}'
+      - Enables the planner's use of nested-loop join plans.
+    - - enable_parallel_append
+      - template: '{setting.enable_parallel_append}'
+      - Enables the planner's use of parallel append plans.
+    - - enable_parallel_hash
+      - template: '{setting.enable_parallel_hash}'
+      - Enables the planner's use of parallel hash plans.
+    - - enable_partition_pruning
+      - template: '{setting.enable_partition_pruning}'
+      - Enables plan-time and execution-time partition pruning.
+    - - enable_partitionwise_aggregate
+      - template: '{setting.enable_partitionwise_aggregate}'
+      - Enables partitionwise aggregation and grouping.
+    - - enable_partitionwise_join
+      - template: '{setting.enable_partitionwise_join}'
+      - Enables partitionwise join.
+    - - enable_presorted_aggregate
+      - template: '{setting.enable_presorted_aggregate}'
+      - Enables the planner's ability to produce plans that provide presorted input for ORDER BY / DISTINCT aggregate functions.
+    - - enable_self_join_elimination
+      - template: '{setting.enable_self_join_elimination}'
+      - Enables removal of unique self-joins.
+    - - enable_seqscan
+      - template: '{setting.enable_seqscan}'
+      - Enables the planner's use of sequential-scan plans.
+    - - enable_sort
+      - template: '{setting.enable_sort}'
+      - Enables the planner's use of explicit sort steps.
+    - - enable_tidscan
+      - template: '{setting.enable_tidscan}'
+      - Enables the planner's use of TID scan plans.
+    - - escape_string_warning
+      - template: '{setting.escape_string_warning}'
+      - Warn about backslash escapes in ordinary string literals.
+    - - event_source
+      - template: '{setting.event_source}'
+      - Sets the application name used to identify PostgreSQL messages in the event log.
+    - - event_triggers
+      - template: '{setting.event_triggers}'
+      - Enables event triggers.
+    - - exit_on_error
+      - template: '{setting.exit_on_error}'
+      - Terminate session on any error.
+    - - extra_float_digits
+      - template: '{setting.extra_float_digits}'
+      - Sets the number of digits displayed for floating-point values.
+    - - file_copy_method
+      - template: '{setting.file_copy_method}'
+      - Selects the file copy method.
+    - - file_extend_method
+      - template: '{setting.file_extend_method}'
+      - Selects the method used for extending data files.
+    - - from_collapse_limit
+      - template: '{setting.from_collapse_limit}'
+      - Sets the FROM-list size beyond which subqueries are not collapsed.
+    - - fsync
+      - template: '{setting.fsync}'
+      - Forces synchronization of updates to disk.
+    - - full_page_writes
+      - template: '{setting.full_page_writes}'
+      - Writes full pages to WAL when first modified after a checkpoint.
+    - - geqo
+      - template: '{setting.geqo}'
+      - Enables genetic query optimization.
+    - - geqo_effort
+      - template: '{setting.geqo_effort}'
+      - 'GEQO: effort is used to set the default for other GEQO parameters.'
+    - - geqo_generations
+      - template: '{setting.geqo_generations}'
+      - 'GEQO: number of iterations of the algorithm.'
+    - - geqo_pool_size
+      - template: '{setting.geqo_pool_size}'
+      - 'GEQO: number of individuals in the population.'
+    - - geqo_seed
+      - template: '{setting.geqo_seed}'
+      - 'GEQO: seed for random path selection.'
+    - - geqo_selection_bias
+      - template: '{setting.geqo_selection_bias}'
+      - 'GEQO: selective pressure within the population.'
+    - - geqo_threshold
+      - template: '{setting.geqo_threshold}'
+      - Sets the threshold of FROM items beyond which GEQO is used.
+    - - gin_fuzzy_search_limit
+      - template: '{setting.gin_fuzzy_search_limit}'
+      - Sets the maximum allowed result for exact search by GIN.
+    - - gin_pending_list_limit
+      - template: '{setting.gin_pending_list_limit}'
+      - Sets the maximum size of the pending list for GIN index.
+    - - gss_accept_delegation
+      - template: '{setting.gss_accept_delegation}'
+      - Sets whether GSSAPI delegation should be accepted from the client.
+    - - hash_mem_multiplier
+      - template: '{setting.hash_mem_multiplier}'
+      - Multiple of "work_mem" to use for hash tables.
+    - - hot_standby
+      - template: '{setting.hot_standby}'
+      - Allows connections and queries during recovery.
+    - - hot_standby_feedback
+      - template: '{setting.hot_standby_feedback}'
+      - Allows feedback from a hot standby to the primary that will avoid query conflicts.
+    - - huge_page_size
+      - template: '{setting.huge_page_size}'
+      - The size of huge page that should be requested.
+    - - huge_pages
+      - template: '{setting.huge_pages}'
+      - Use of huge pages on Linux or Windows.
+    - - huge_pages_status
+      - template: '{setting.huge_pages_status}'
+      - Indicates the status of huge pages.
+    - - icu_validation_level
+      - template: '{setting.icu_validation_level}'
+      - Log level for reporting invalid ICU locale strings.
+    - - idle_in_transaction_session_timeout
+      - template: '{setting.idle_in_transaction_session_timeout}'
+      - Sets the maximum allowed idle time between queries, when in a transaction.
+    - - idle_replication_slot_timeout
+      - template: '{setting.idle_replication_slot_timeout}'
+      - Sets the duration a replication slot can remain idle before it is invalidated.
+    - - idle_session_timeout
+      - template: '{setting.idle_session_timeout}'
+      - Sets the maximum allowed idle time between queries, when not in a transaction.
+    - - ignore_checksum_failure
+      - template: '{setting.ignore_checksum_failure}'
+      - Continues processing after a checksum failure.
+    - - ignore_invalid_pages
+      - template: '{setting.ignore_invalid_pages}'
+      - Continues recovery after an invalid pages failure.
+    - - ignore_system_indexes
+      - template: '{setting.ignore_system_indexes}'
+      - Disables reading from system indexes.
+    - - in_hot_standby
+      - template: '{setting.in_hot_standby}'
+      - Shows whether hot standby is currently active.
+    - - integer_datetimes
+      - template: '{setting.integer_datetimes}'
+      - Shows whether datetimes are integer based.
+    - - IntervalStyle
+      - template: '{setting.IntervalStyle}'
+      - Sets the display format for interval values.
+    - - io_combine_limit
+      - template: '{setting.io_combine_limit}'
+      - Limit on the size of data reads and writes.
+    - - io_max_combine_limit
+      - template: '{setting.io_max_combine_limit}'
+      - Server-wide limit that clamps io_combine_limit.
+    - - io_max_concurrency
+      - template: '{setting.io_max_concurrency}'
+      - Max number of IOs that one process can execute simultaneously.
+    - - io_method
+      - template: '{setting.io_method}'
+      - Selects the method for executing asynchronous I/O.
+    - - io_workers
+      - template: '{setting.io_workers}'
+      - Number of IO worker processes, for io_method=worker.
+    - - jit
+      - template: '{setting.jit}'
+      - Allow JIT compilation.
+    - - jit_above_cost
+      - template: '{setting.jit_above_cost}'
+      - Perform JIT compilation if query is more expensive.
+    - - jit_debugging_support
+      - template: '{setting.jit_debugging_support}'
+      - Register JIT-compiled functions with debugger.
+    - - jit_dump_bitcode
+      - template: '{setting.jit_dump_bitcode}'
+      - Write out LLVM bitcode to facilitate JIT debugging.
+    - - jit_expressions
+      - template: '{setting.jit_expressions}'
+      - Allow JIT compilation of expressions.
+    - - jit_inline_above_cost
+      - template: '{setting.jit_inline_above_cost}'
+      - Perform JIT inlining if query is more expensive.
+    - - jit_optimize_above_cost
+      - template: '{setting.jit_optimize_above_cost}'
+      - Optimize JIT-compiled functions if query is more expensive.
+    - - jit_profiling_support
+      - template: '{setting.jit_profiling_support}'
+      - Register JIT-compiled functions with perf profiler.
+    - - jit_tuple_deforming
+      - template: '{setting.jit_tuple_deforming}'
+      - Allow JIT compilation of tuple deforming.
+    - - join_collapse_limit
+      - template: '{setting.join_collapse_limit}'
+      - Sets the FROM-list size beyond which JOIN constructs are not flattened.
+    - - krb_caseins_users
+      - template: '{setting.krb_caseins_users}'
+      - Sets whether Kerberos and GSSAPI user names should be treated as case-insensitive.
+    - - lc_messages
+      - template: '{setting.lc_messages}'
+      - Sets the language in which messages are displayed.
+    - - lc_monetary
+      - template: '{setting.lc_monetary}'
+      - Sets the locale for formatting monetary amounts.
+    - - lc_numeric
+      - template: '{setting.lc_numeric}'
+      - Sets the locale for formatting numbers.
+    - - lc_time
+      - template: '{setting.lc_time}'
+      - Sets the locale for formatting date and time values.
+    - - listen_addresses
+      - template: '{setting.listen_addresses}'
+      - Sets the host name or IP address(es) to listen to.
+    - - lo_compat_privileges
+      - template: '{setting.lo_compat_privileges}'
+      - Enables backward compatibility mode for privilege checks on large objects.
+    - - local_preload_libraries
+      - template: '{setting.local_preload_libraries}'
+      - Lists unprivileged shared libraries to preload into each backend.
+    - - lock_timeout
+      - template: '{setting.lock_timeout}'
+      - Sets the maximum allowed duration of any wait for a lock.
+    - - log_autovacuum_min_duration
+      - template: '{setting.log_autovacuum_min_duration}'
+      - Sets the minimum execution time above which autovacuum actions will be logged.
+    - - log_checkpoints
+      - template: '{setting.log_checkpoints}'
+      - Logs each checkpoint.
+    - - log_connections
+      - template: '{setting.log_connections}'
+      - Logs specified aspects of connection establishment and setup.
+    - - log_destination
+      - template: '{setting.log_destination}'
+      - Sets the destination for server log output.
+    - - log_disconnections
+      - template: '{setting.log_disconnections}'
+      - Logs end of a session, including duration.
+    - - log_duration
+      - template: '{setting.log_duration}'
+      - Logs the duration of each completed SQL statement.
+    - - log_error_verbosity
+      - template: '{setting.log_error_verbosity}'
+      - Sets the verbosity of logged messages.
+    - - log_executor_stats
+      - template: '{setting.log_executor_stats}'
+      - Writes executor performance statistics to the server log.
+    - - log_file_mode
+      - template: '{setting.log_file_mode}'
+      - Sets the file permissions for log files.
+    - - log_hostname
+      - template: '{setting.log_hostname}'
+      - Logs the host name in the connection logs.
+    - - log_line_prefix
+      - template: '{setting.log_line_prefix}'
+      - Controls information prefixed to each log line.
+    - - log_lock_failures
+      - template: '{setting.log_lock_failures}'
+      - Logs lock failures.
+    - - log_lock_waits
+      - template: '{setting.log_lock_waits}'
+      - Logs long lock waits.
+    - - log_min_duration_sample
+      - template: '{setting.log_min_duration_sample}'
+      - Sets the minimum execution time above which a sample of statements will be logged. Sampling is determined by "log_statement_sample_rate".
+    - - log_min_duration_statement
+      - template: '{setting.log_min_duration_statement}'
+      - Sets the minimum execution time above which all statements will be logged.
+    - - log_min_error_statement
+      - template: '{setting.log_min_error_statement}'
+      - Causes all statements generating error at or above this level to be logged.
+    - - log_min_messages
+      - template: '{setting.log_min_messages}'
+      - Sets the message levels that are logged.
+    - - log_parameter_max_length
+      - template: '{setting.log_parameter_max_length}'
+      - Sets the maximum length in bytes of data logged for bind parameter values when logging statements.
+    - - log_parameter_max_length_on_error
+      - template: '{setting.log_parameter_max_length_on_error}'
+      - Sets the maximum length in bytes of data logged for bind parameter values when logging statements, on error.
+    - - log_parser_stats
+      - template: '{setting.log_parser_stats}'
+      - Writes parser performance statistics to the server log.
+    - - log_planner_stats
+      - template: '{setting.log_planner_stats}'
+      - Writes planner performance statistics to the server log.
+    - - log_recovery_conflict_waits
+      - template: '{setting.log_recovery_conflict_waits}'
+      - Logs standby recovery conflict waits.
+    - - log_replication_commands
+      - template: '{setting.log_replication_commands}'
+      - Logs each replication command.
+    - - log_rotation_age
+      - template: '{setting.log_rotation_age}'
+      - Sets the amount of time to wait before forcing log file rotation.
+    - - log_rotation_size
+      - template: '{setting.log_rotation_size}'
+      - Sets the maximum size a log file can reach before being rotated.
+    - - log_startup_progress_interval
+      - template: '{setting.log_startup_progress_interval}'
+      - Time between progress updates for long-running startup operations.
+    - - log_statement
+      - template: '{setting.log_statement}'
+      - Sets the type of statements logged.
+    - - log_statement_sample_rate
+      - template: '{setting.log_statement_sample_rate}'
+      - Fraction of statements exceeding "log_min_duration_sample" to be logged.
+    - - log_statement_stats
+      - template: '{setting.log_statement_stats}'
+      - Writes cumulative performance statistics to the server log.
+    - - log_temp_files
+      - template: '{setting.log_temp_files}'
+      - Log the use of temporary files larger than this number of kilobytes.
+    - - log_timezone
+      - template: '{setting.log_timezone}'
+      - Sets the time zone to use in log messages.
+    - - log_transaction_sample_rate
+      - template: '{setting.log_transaction_sample_rate}'
+      - Sets the fraction of transactions from which to log all statements.
+    - - log_truncate_on_rotation
+      - template: '{setting.log_truncate_on_rotation}'
+      - Truncate existing log files of same name during log rotation.
+    - - logging_collector
+      - template: '{setting.logging_collector}'
+      - Start a subprocess to capture stderr, csvlog and/or jsonlog into log files.
+    - - logical_decoding_work_mem
+      - template: '{setting.logical_decoding_work_mem}'
+      - Sets the maximum memory to be used for logical decoding.
+    - - maintenance_io_concurrency
+      - template: '{setting.maintenance_io_concurrency}'
+      - A variant of "effective_io_concurrency" that is used for maintenance work.
+    - - maintenance_work_mem
+      - template: '{setting.maintenance_work_mem}'
+      - Sets the maximum memory to be used for maintenance operations.
+    - - max_active_replication_origins
+      - template: '{setting.max_active_replication_origins}'
+      - Sets the maximum number of active replication origins.
+    - - max_connections
+      - template: '{setting.max_connections}'
+      - Sets the maximum number of concurrent connections.
+    - - max_files_per_process
+      - template: '{setting.max_files_per_process}'
+      - Sets the maximum number of files each server process is allowed to open simultaneously.
+    - - max_function_args
+      - template: '{setting.max_function_args}'
+      - Shows the maximum number of function arguments.
+    - - max_identifier_length
+      - template: '{setting.max_identifier_length}'
+      - Shows the maximum identifier length.
+    - - max_index_keys
+      - template: '{setting.max_index_keys}'
+      - Shows the maximum number of index keys.
+    - - max_locks_per_transaction
+      - template: '{setting.max_locks_per_transaction}'
+      - Sets the maximum number of locks per transaction.
+    - - max_logical_replication_workers
+      - template: '{setting.max_logical_replication_workers}'
+      - Maximum number of logical replication worker processes.
+    - - max_notify_queue_pages
+      - template: '{setting.max_notify_queue_pages}'
+      - Sets the maximum number of allocated pages for NOTIFY / LISTEN queue.
+    - - max_parallel_apply_workers_per_subscription
+      - template: '{setting.max_parallel_apply_workers_per_subscription}'
+      - Maximum number of parallel apply workers per subscription.
+    - - max_parallel_maintenance_workers
+      - template: '{setting.max_parallel_maintenance_workers}'
+      - Sets the maximum number of parallel processes per maintenance operation.
+    - - max_parallel_workers
+      - template: '{setting.max_parallel_workers}'
+      - Sets the maximum number of parallel workers that can be active at one time.
+    - - max_parallel_workers_per_gather
+      - template: '{setting.max_parallel_workers_per_gather}'
+      - Sets the maximum number of parallel processes per executor node.
+    - - max_pred_locks_per_page
+      - template: '{setting.max_pred_locks_per_page}'
+      - Sets the maximum number of predicate-locked tuples per page.
+    - - max_pred_locks_per_relation
+      - template: '{setting.max_pred_locks_per_relation}'
+      - Sets the maximum number of predicate-locked pages and tuples per relation.
+    - - max_pred_locks_per_transaction
+      - template: '{setting.max_pred_locks_per_transaction}'
+      - Sets the maximum number of predicate locks per transaction.
+    - - max_prepared_transactions
+      - template: '{setting.max_prepared_transactions}'
+      - Sets the maximum number of simultaneously prepared transactions.
+    - - max_replication_slots
+      - template: '{setting.max_replication_slots}'
+      - Sets the maximum number of simultaneously defined replication slots.
+    - - max_slot_wal_keep_size
+      - template: '{setting.max_slot_wal_keep_size}'
+      - Sets the maximum WAL size that can be reserved by replication slots.
+    - - max_stack_depth
+      - template: '{setting.max_stack_depth}'
+      - Sets the maximum stack depth, in kilobytes.
+    - - max_standby_archive_delay
+      - template: '{setting.max_standby_archive_delay}'
+      - Sets the maximum delay before canceling queries when a hot standby server is processing archived WAL data.
+    - - max_standby_streaming_delay
+      - template: '{setting.max_standby_streaming_delay}'
+      - Sets the maximum delay before canceling queries when a hot standby server is processing streamed WAL data.
+    - - max_sync_workers_per_subscription
+      - template: '{setting.max_sync_workers_per_subscription}'
+      - Maximum number of table synchronization workers per subscription.
+    - - max_wal_senders
+      - template: '{setting.max_wal_senders}'
+      - Sets the maximum number of simultaneously running WAL sender processes.
+    - - max_wal_size
+      - template: '{setting.max_wal_size}'
+      - Sets the WAL size that triggers a checkpoint.
+    - - max_worker_processes
+      - template: '{setting.max_worker_processes}'
+      - Maximum number of concurrent worker processes.
+    - - md5_password_warnings
+      - template: '{setting.md5_password_warnings}'
+      - Enables deprecation warnings for MD5 passwords.
+    - - min_dynamic_shared_memory
+      - template: '{setting.min_dynamic_shared_memory}'
+      - Amount of dynamic shared memory reserved at startup.
+    - - min_parallel_index_scan_size
+      - template: '{setting.min_parallel_index_scan_size}'
+      - Sets the minimum amount of index data for a parallel scan.
+    - - min_parallel_table_scan_size
+      - template: '{setting.min_parallel_table_scan_size}'
+      - Sets the minimum amount of table data for a parallel scan.
+    - - min_wal_size
+      - template: '{setting.min_wal_size}'
+      - Sets the minimum size to shrink the WAL to.
+    - - multixact_member_buffers
+      - template: '{setting.multixact_member_buffers}'
+      - Sets the size of the dedicated buffer pool used for the MultiXact member cache.
+    - - multixact_offset_buffers
+      - template: '{setting.multixact_offset_buffers}'
+      - Sets the size of the dedicated buffer pool used for the MultiXact offset cache.
+    - - notify_buffers
+      - template: '{setting.notify_buffers}'
+      - Sets the size of the dedicated buffer pool used for the LISTEN/NOTIFY message cache.
+    - - num_os_semaphores
+      - template: '{setting.num_os_semaphores}'
+      - Shows the number of semaphores required for the server.
+    - - parallel_leader_participation
+      - template: '{setting.parallel_leader_participation}'
+      - Controls whether Gather and Gather Merge also run subplans.
+    - - parallel_setup_cost
+      - template: '{setting.parallel_setup_cost}'
+      - Sets the planner's estimate of the cost of starting up worker processes for parallel query.
+    - - parallel_tuple_cost
+      - template: '{setting.parallel_tuple_cost}'
+      - Sets the planner's estimate of the cost of passing each tuple (row) from worker to leader backend.
+    - - password_encryption
+      - template: '{setting.password_encryption}'
+      - Chooses the algorithm for encrypting passwords.
+    - - plan_cache_mode
+      - template: '{setting.plan_cache_mode}'
+      - Controls the planner's selection of custom or generic plan.
+    - - port
+      - template: '{setting.port}'
+      - Sets the TCP port the server listens on.
+    - - post_auth_delay
+      - template: '{setting.post_auth_delay}'
+      - Sets the amount of time to wait after authentication on connection startup.
+    - - pre_auth_delay
+      - template: '{setting.pre_auth_delay}'
+      - Sets the amount of time to wait before authentication on connection startup.
+    - - primary_slot_name
+      - template: '{setting.primary_slot_name}'
+      - Sets the name of the replication slot to use on the sending server.
+    - - quote_all_identifiers
+      - template: '{setting.quote_all_identifiers}'
+      - When generating SQL fragments, quote all identifiers.
+    - - random_page_cost
+      - template: '{setting.random_page_cost}'
+      - Sets the planner's estimate of the cost of a nonsequentially fetched disk page.
+    - - recovery_end_command
+      - template: '{setting.recovery_end_command}'
+      - Sets the shell command that will be executed once at the end of recovery.
+    - - recovery_init_sync_method
+      - template: '{setting.recovery_init_sync_method}'
+      - Sets the method for synchronizing the data directory before crash recovery.
+    - - recovery_min_apply_delay
+      - template: '{setting.recovery_min_apply_delay}'
+      - Sets the minimum delay for applying changes during recovery.
+    - - recovery_prefetch
+      - template: '{setting.recovery_prefetch}'
+      - Prefetch referenced blocks during recovery.
+    - - recovery_target
+      - template: '{setting.recovery_target}'
+      - Set to "immediate" to end recovery as soon as a consistent state is reached.
+    - - recovery_target_action
+      - template: '{setting.recovery_target_action}'
+      - Sets the action to perform upon reaching the recovery target.
+    - - recovery_target_inclusive
+      - template: '{setting.recovery_target_inclusive}'
+      - Sets whether to include or exclude transaction with recovery target.
+    - - recovery_target_lsn
+      - template: '{setting.recovery_target_lsn}'
+      - Sets the LSN of the write-ahead log location up to which recovery will proceed.
+    - - recovery_target_name
+      - template: '{setting.recovery_target_name}'
+      - Sets the named restore point up to which recovery will proceed.
+    - - recovery_target_time
+      - template: '{setting.recovery_target_time}'
+      - Sets the time stamp up to which recovery will proceed.
+    - - recovery_target_timeline
+      - template: '{setting.recovery_target_timeline}'
+      - Specifies the timeline to recover into.
+    - - recovery_target_xid
+      - template: '{setting.recovery_target_xid}'
+      - Sets the transaction ID up to which recovery will proceed.
+    - - recursive_worktable_factor
+      - template: '{setting.recursive_worktable_factor}'
+      - Sets the planner's estimate of the average size of a recursive query's working table.
+    - - remove_temp_files_after_crash
+      - template: '{setting.remove_temp_files_after_crash}'
+      - Remove temporary files after backend crash.
+    - - reserved_connections
+      - template: '{setting.reserved_connections}'
+      - Sets the number of connection slots reserved for roles with privileges of pg_use_reserved_connections.
+    - - restart_after_crash
+      - template: '{setting.restart_after_crash}'
+      - Reinitialize server after backend crash.
+    - - restore_command
+      - template: '{setting.restore_command}'
+      - Sets the shell command that will be called to retrieve an archived WAL file.
+    - - restrict_nonsystem_relation_kind
+      - template: '{setting.restrict_nonsystem_relation_kind}'
+      - Prohibits access to non-system relations of specified kinds.
+    - - row_security
+      - template: '{setting.row_security}'
+      - Enables row security.
+    - - scram_iterations
+      - template: '{setting.scram_iterations}'
+      - Sets the iteration count for SCRAM secret generation.
+    - - search_path
+      - template: '{setting.search_path}'
+      - Sets the schema search order for names that are not schema-qualified.
+    - - segment_size
+      - template: '{setting.segment_size}'
+      - Shows the number of pages per disk file.
+    - - send_abort_for_crash
+      - template: '{setting.send_abort_for_crash}'
+      - Send SIGABRT not SIGQUIT to child processes after backend crash.
+    - - send_abort_for_kill
+      - template: '{setting.send_abort_for_kill}'
+      - Send SIGABRT not SIGKILL to stuck child processes.
+    - - seq_page_cost
+      - template: '{setting.seq_page_cost}'
+      - Sets the planner's estimate of the cost of a sequentially fetched disk page.
+    - - serializable_buffers
+      - template: '{setting.serializable_buffers}'
+      - Sets the size of the dedicated buffer pool used for the serializable transaction cache.
+    - - server_encoding
+      - template: '{setting.server_encoding}'
+      - Shows the server (database) character set encoding.
+    - - server_version
+      - template: '{setting.server_version}'
+      - Shows the server version.
+    - - server_version_num
+      - template: '{setting.server_version_num}'
+      - Shows the server version as an integer.
+    - - session_replication_role
+      - template: '{setting.session_replication_role}'
+      - Sets the session's behavior for triggers and rewrite rules.
+    - - shared_buffers
+      - template: '{setting.shared_buffers}'
+      - Sets the number of shared memory buffers used by the server.
+    - - shared_memory_size
+      - template: '{setting.shared_memory_size}'
+      - Shows the size of the server's main shared memory area (rounded up to the nearest MB).
+    - - shared_memory_size_in_huge_pages
+      - template: '{setting.shared_memory_size_in_huge_pages}'
+      - Shows the number of huge pages needed for the main shared memory area.
+    - - shared_memory_type
+      - template: '{setting.shared_memory_type}'
+      - Selects the shared memory implementation used for the main shared memory region.
+    - - ssl
+      - template: '{setting.ssl}'
+      - Enables SSL connections.
+    - - ssl_ca_file
+      - template: '{setting.ssl_ca_file}'
+      - Location of the SSL certificate authority file.
+    - - ssl_cert_file
+      - template: '{setting.ssl_cert_file}'
+      - Location of the SSL server certificate file.
+    - - ssl_crl_dir
+      - template: '{setting.ssl_crl_dir}'
+      - Location of the SSL certificate revocation list directory.
+    - - ssl_crl_file
+      - template: '{setting.ssl_crl_file}'
+      - Location of the SSL certificate revocation list file.
+    - - ssl_key_file
+      - template: '{setting.ssl_key_file}'
+      - Location of the SSL server private key file.
+    - - ssl_library
+      - template: '{setting.ssl_library}'
+      - Shows the name of the SSL library.
+    - - ssl_passphrase_command_supports_reload
+      - template: '{setting.ssl_passphrase_command_supports_reload}'
+      - Controls whether "ssl_passphrase_command" is called during server reload.
+    - - ssl_prefer_server_ciphers
+      - template: '{setting.ssl_prefer_server_ciphers}'
+      - Give priority to server ciphersuite order.
+    - - standard_conforming_strings
+      - template: '{setting.standard_conforming_strings}'
+      - Causes '...' strings to treat backslashes literally.
+    - - statement_timeout
+      - template: '{setting.statement_timeout}'
+      - Sets the maximum allowed duration of any statement.
+    - - stats_fetch_consistency
+      - template: '{setting.stats_fetch_consistency}'
+      - Sets the consistency of accesses to statistics data.
+    - - subtransaction_buffers
+      - template: '{setting.subtransaction_buffers}'
+      - Sets the size of the dedicated buffer pool used for the subtransaction cache.
+    - - summarize_wal
+      - template: '{setting.summarize_wal}'
+      - Starts the WAL summarizer process to enable incremental backup.
+    - - superuser_reserved_connections
+      - template: '{setting.superuser_reserved_connections}'
+      - Sets the number of connection slots reserved for superusers.
+    - - sync_replication_slots
+      - template: '{setting.sync_replication_slots}'
+      - Enables a physical standby to synchronize logical failover replication slots from the primary server.
+    - - synchronize_seqscans
+      - template: '{setting.synchronize_seqscans}'
+      - Enables synchronized sequential scans.
+    - - synchronized_standby_slots
+      - template: '{setting.synchronized_standby_slots}'
+      - Lists streaming replication standby server replication slot names that logical WAL sender processes will wait for.
+    - - synchronous_commit
+      - template: '{setting.synchronous_commit}'
+      - Sets the current transaction's synchronization level.
+    - - synchronous_standby_names
+      - template: '{setting.synchronous_standby_names}'
+      - Number of synchronous standbys and list of names of potential synchronous ones.
+    - - syslog_facility
+      - template: '{setting.syslog_facility}'
+      - Sets the syslog "facility" to be used when syslog enabled.
+    - - syslog_ident
+      - template: '{setting.syslog_ident}'
+      - Sets the program name used to identify PostgreSQL messages in syslog.
+    - - syslog_sequence_numbers
+      - template: '{setting.syslog_sequence_numbers}'
+      - Add sequence number to syslog messages to avoid duplicate suppression.
+    - - syslog_split_messages
+      - template: '{setting.syslog_split_messages}'
+      - Split messages sent to syslog by lines and to fit into 1024 bytes.
+    - - tcp_keepalives_count
+      - template: '{setting.tcp_keepalives_count}'
+      - Maximum number of TCP keepalive retransmits.
+    - - tcp_keepalives_idle
+      - template: '{setting.tcp_keepalives_idle}'
+      - Time between issuing TCP keepalives.
+    - - tcp_keepalives_interval
+      - template: '{setting.tcp_keepalives_interval}'
+      - Time between TCP keepalive retransmits.
+    - - tcp_user_timeout
+      - template: '{setting.tcp_user_timeout}'
+      - TCP user timeout.
+    - - temp_buffers
+      - template: '{setting.temp_buffers}'
+      - Sets the maximum number of temporary buffers used by each session.
+    - - temp_file_limit
+      - template: '{setting.temp_file_limit}'
+      - Limits the total size of all temporary files used by each process.
+    - - temp_tablespaces
+      - template: '{setting.temp_tablespaces}'
+      - Sets the tablespace(s) to use for temporary tables and sort files.
+    - - TimeZone
+      - template: '{setting.TimeZone}'
+      - Sets the time zone for displaying and interpreting time stamps.
+    - - timezone_abbreviations
+      - template: '{setting.timezone_abbreviations}'
+      - Selects a file of time zone abbreviations.
+    - - trace_connection_negotiation
+      - template: '{setting.trace_connection_negotiation}'
+      - Logs details of pre-authentication connection handshake.
+    - - trace_notify
+      - template: '{setting.trace_notify}'
+      - Generates debugging output for LISTEN and NOTIFY.
+    - - trace_sort
+      - template: '{setting.trace_sort}'
+      - Emit information about resource usage in sorting.
+    - - track_activities
+      - template: '{setting.track_activities}'
+      - Collects information about executing commands.
+    - - track_activity_query_size
+      - template: '{setting.track_activity_query_size}'
+      - Sets the size reserved for pg_stat_activity.query, in bytes.
+    - - track_commit_timestamp
+      - template: '{setting.track_commit_timestamp}'
+      - Collects transaction commit time.
+    - - track_cost_delay_timing
+      - template: '{setting.track_cost_delay_timing}'
+      - Collects timing statistics for cost-based vacuum delay.
+    - - track_counts
+      - template: '{setting.track_counts}'
+      - Collects statistics on database activity.
+    - - track_functions
+      - template: '{setting.track_functions}'
+      - Collects function-level statistics on database activity.
+    - - track_io_timing
+      - template: '{setting.track_io_timing}'
+      - Collects timing statistics for database I/O activity.
+    - - track_wal_io_timing
+      - template: '{setting.track_wal_io_timing}'
+      - Collects timing statistics for WAL I/O activity.
+    - - transaction_buffers
+      - template: '{setting.transaction_buffers}'
+      - Sets the size of the dedicated buffer pool used for the transaction status cache.
+    - - transaction_deferrable
+      - template: '{setting.transaction_deferrable}'
+      - Whether to defer a read-only serializable transaction until it can be executed with no possible serialization failures.
+    - - transaction_isolation
+      - template: '{setting.transaction_isolation}'
+      - Sets the current transaction's isolation level.
+    - - transaction_read_only
+      - template: '{setting.transaction_read_only}'
+      - Sets the current transaction's read-only status.
+    - - transaction_timeout
+      - template: '{setting.transaction_timeout}'
+      - Sets the maximum allowed duration of any transaction within a session (not a prepared transaction).
+    - - transform_null_equals
+      - template: '{setting.transform_null_equals}'
+      - Treats "expr=NULL" as "expr IS NULL".
+    - - unix_socket_group
+      - template: '{setting.unix_socket_group}'
+      - Sets the owning group of the Unix-domain socket.
+    - - unix_socket_permissions
+      - template: '{setting.unix_socket_permissions}'
+      - Sets the access permissions of the Unix-domain socket.
+    - - update_process_title
+      - template: '{setting.update_process_title}'
+      - Updates the process title to show the active SQL command.
+    - - vacuum_buffer_usage_limit
+      - template: '{setting.vacuum_buffer_usage_limit}'
+      - Sets the buffer pool size for VACUUM, ANALYZE, and autovacuum.
+    - - vacuum_cost_delay
+      - template: '{setting.vacuum_cost_delay}'
+      - Vacuum cost delay in milliseconds.
+    - - vacuum_cost_limit
+      - template: '{setting.vacuum_cost_limit}'
+      - Vacuum cost amount available before napping.
+    - - vacuum_cost_page_dirty
+      - template: '{setting.vacuum_cost_page_dirty}'
+      - Vacuum cost for a page dirtied by vacuum.
+    - - vacuum_cost_page_hit
+      - template: '{setting.vacuum_cost_page_hit}'
+      - Vacuum cost for a page found in the buffer cache.
+    - - vacuum_cost_page_miss
+      - template: '{setting.vacuum_cost_page_miss}'
+      - Vacuum cost for a page not found in the buffer cache.
+    - - vacuum_failsafe_age
+      - template: '{setting.vacuum_failsafe_age}'
+      - Age at which VACUUM should trigger failsafe to avoid a wraparound outage.
+    - - vacuum_freeze_min_age
+      - template: '{setting.vacuum_freeze_min_age}'
+      - Minimum age at which VACUUM should freeze a table row.
+    - - vacuum_freeze_table_age
+      - template: '{setting.vacuum_freeze_table_age}'
+      - Age at which VACUUM should scan whole table to freeze tuples.
+    - - vacuum_max_eager_freeze_failure_rate
+      - template: '{setting.vacuum_max_eager_freeze_failure_rate}'
+      - Fraction of pages in a relation vacuum can scan and fail to freeze before disabling eager scanning.
+    - - vacuum_multixact_failsafe_age
+      - template: '{setting.vacuum_multixact_failsafe_age}'
+      - Multixact age at which VACUUM should trigger failsafe to avoid a wraparound outage.
+    - - vacuum_multixact_freeze_min_age
+      - template: '{setting.vacuum_multixact_freeze_min_age}'
+      - Minimum age at which VACUUM should freeze a MultiXactId in a table row.
+    - - vacuum_multixact_freeze_table_age
+      - template: '{setting.vacuum_multixact_freeze_table_age}'
+      - Multixact age at which VACUUM should scan whole table to freeze tuples.
+    - - vacuum_truncate
+      - template: '{setting.vacuum_truncate}'
+      - Enables vacuum to truncate empty pages at the end of the table.
+    - - wal_block_size
+      - template: '{setting.wal_block_size}'
+      - Shows the block size in the write ahead log.
+    - - wal_buffers
+      - template: '{setting.wal_buffers}'
+      - Sets the number of disk-page buffers in shared memory for WAL.
+    - - wal_compression
+      - template: '{setting.wal_compression}'
+      - Compresses full-page writes written in WAL file with specified method.
+    - - wal_consistency_checking
+      - template: '{setting.wal_consistency_checking}'
+      - Sets the WAL resource managers for which WAL consistency checks are done.
+    - - wal_decode_buffer_size
+      - template: '{setting.wal_decode_buffer_size}'
+      - Buffer size for reading ahead in the WAL during recovery.
+    - - wal_init_zero
+      - template: '{setting.wal_init_zero}'
+      - Writes zeroes to new WAL files before first use.
+    - - wal_keep_size
+      - template: '{setting.wal_keep_size}'
+      - Sets the size of WAL files held for standby servers.
+    - - wal_level
+      - template: '{setting.wal_level}'
+      - Sets the level of information written to the WAL.
+    - - wal_log_hints
+      - template: '{setting.wal_log_hints}'
+      - Writes full pages to WAL when first modified after a checkpoint, even for a non-critical modification.
+    - - wal_receiver_create_temp_slot
+      - template: '{setting.wal_receiver_create_temp_slot}'
+      - Sets whether a WAL receiver should create a temporary replication slot if no permanent slot is configured.
+    - - wal_receiver_status_interval
+      - template: '{setting.wal_receiver_status_interval}'
+      - Sets the maximum interval between WAL receiver status reports to the sending server.
+    - - wal_receiver_timeout
+      - template: '{setting.wal_receiver_timeout}'
+      - Sets the maximum wait time to receive data from the sending server.
+    - - wal_recycle
+      - template: '{setting.wal_recycle}'
+      - Recycles WAL files by renaming them.
+    - - wal_retrieve_retry_interval
+      - template: '{setting.wal_retrieve_retry_interval}'
+      - Sets the time to wait before retrying to retrieve WAL after a failed attempt.
+    - - wal_segment_size
+      - template: '{setting.wal_segment_size}'
+      - Shows the size of write ahead log segments.
+    - - wal_sender_timeout
+      - template: '{setting.wal_sender_timeout}'
+      - Sets the maximum time to wait for WAL replication.
+    - - wal_skip_threshold
+      - template: '{setting.wal_skip_threshold}'
+      - Minimum size of new file to fsync instead of writing WAL.
+    - - wal_summary_keep_time
+      - template: '{setting.wal_summary_keep_time}'
+      - Time for which WAL summary files should be kept.
+    - - wal_sync_method
+      - template: '{setting.wal_sync_method}'
+      - Selects the method used for forcing WAL updates to disk.
+    - - wal_writer_delay
+      - template: '{setting.wal_writer_delay}'
+      - Time between WAL flushes performed in the WAL writer.
+    - - wal_writer_flush_after
+      - template: '{setting.wal_writer_flush_after}'
+      - Amount of WAL written out by WAL writer that triggers a flush.
+    - - work_mem
+      - template: '{setting.work_mem}'
+      - Sets the maximum memory to be used for query workspaces.
+    - - xmlbinary
+      - template: '{setting.xmlbinary}'
+      - Sets how binary values are to be encoded in XML.
+    - - xmloption
+      - template: '{setting.xmloption}'
+      - Sets whether XML data in implicit parsing and serialization operations is to be considered as documents or content fragments.
+    - - zero_damaged_pages
+      - template: '{setting.zero_damaged_pages}'
+      - Continues processing past damaged page headers.
+    tag: SHOW
+- id: 011-select-d-datname-as-name-pg-catalog-pg-g
+  match:
+    normalized: |-
+      SELECT
+        d.datname as "Name",
+        pg_catalog.pg_get_userbyid(d.datdba) as "Owner",
+        pg_catalog.pg_encoding_to_char(d.encoding) as "Encoding",
+        CASE d.datlocprovider WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS "Locale Provider",
+        d.datcollate as "Collate",
+        d.datctype as "Ctype",
+        d.datlocale as "Locale",
+        d.daticurules as "ICU Rules",
+        CASE WHEN pg_catalog.array_length(d.datacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(d.datacl, E'\n') END AS "Access privileges"
+      FROM pg_catalog.pg_database d
+      ORDER BY 1
+  results:
+  - columns:
+    - name: Name
+      table_oid: 1262
+      column: 2
+      type_oid: 19
+      type_size: 64
+    - name: Owner
+      type_oid: 19
+      type_size: 64
+    - name: Encoding
+      type_oid: 19
+      type_size: 64
+    - name: Locale Provider
+      type_oid: 25
+      type_size: -1
+    - name: Collate
+      table_oid: 1262
+      column: 13
+      type_oid: 25
+      type_size: -1
+    - name: Ctype
+      table_oid: 1262
+      column: 14
+      type_oid: 25
+      type_size: -1
+    - name: Locale
+      table_oid: 1262
+      column: 15
+      type_oid: 25
+      type_size: -1
+    - name: ICU Rules
+      table_oid: 1262
+      column: 16
+      type_oid: 25
+      type_size: -1
+    - name: Access privileges
+      type_oid: 25
+      type_size: -1
+    rows:
+    - - northwind
+      - postgres
+      - UTF8
+      - libc
+      - en_US.utf8
+      - en_US.utf8
+      - null
+      - null
+      - null
+    - - postgres
+      - postgres
+      - UTF8
+      - libc
+      - en_US.utf8
+      - en_US.utf8
+      - null
+      - null
+      - null
+    - - template0
+      - postgres
+      - UTF8
+      - libc
+      - en_US.utf8
+      - en_US.utf8
+      - null
+      - null
+      - |-
+        =c/postgres
+        postgres=CTc/postgres
+    - - template1
+      - postgres
+      - UTF8
+      - libc
+      - en_US.utf8
+      - en_US.utf8
+      - null
+      - null
+      - |-
+        =c/postgres
+        postgres=CTc/postgres
+    tag: SELECT 4
+- id: 012-select-n-nspname-as-schema-c-relname-as
+  match:
+    normalized: |-
+      SELECT n.nspname as "Schema",
+        c.relname as "Name",
+        CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
+        pg_catalog.pg_get_userbyid(c.relowner) as "Owner"
+      FROM pg_catalog.pg_class c
+           LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+           LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
+      WHERE c.relkind IN ('r','p','')
+            AND n.nspname <> 'pg_catalog'
+            AND n.nspname !~ '^pg_toast'
+            AND n.nspname <> 'information_schema'
+        AND pg_catalog.pg_table_is_visible(c.oid)
+      ORDER BY 1,2
+  results:
+  - columns:
+    - name: Schema
+      table_oid: 2615
+      column: 2
+      type_oid: 19
+      type_size: 64
+    - name: Name
+      table_oid: 1259
+      column: 2
+      type_oid: 19
+      type_size: 64
+    - name: Type
+      type_oid: 25
+      type_size: -1
+    - name: Owner
+      type_oid: 19
+      type_size: 64
+    rows:
+    - - public
+      - shipments
+      - table
+      - postgres
+    tag: SELECT 1
+- id: 013-select-r-rolname-r-rolsuper-r-rolinherit
+  match:
+    normalized: |-
+      SELECT r.rolname, r.rolsuper, r.rolinherit,
+        r.rolcreaterole, r.rolcreatedb, r.rolcanlogin,
+        r.rolconnlimit, r.rolvaliduntil
+      , r.rolreplication
+      , r.rolbypassrls
+      FROM pg_catalog.pg_roles r
+      WHERE r.rolname !~ '^pg_'
+      ORDER BY 1
+  results:
+  - columns:
+    - name: rolname
+      table_oid: 12000
+      column: 1
+      type_oid: 19
+      type_size: 64
+    - name: rolsuper
+      table_oid: 12000
+      column: 2
+      type_oid: 16
+      type_size: 1
+    - name: rolinherit
+      table_oid: 12000
+      column: 3
+      type_oid: 16
+      type_size: 1
+    - name: rolcreaterole
+      table_oid: 12000
+      column: 4
+      type_oid: 16
+      type_size: 1
+    - name: rolcreatedb
+      table_oid: 12000
+      column: 5
+      type_oid: 16
+      type_size: 1
+    - name: rolcanlogin
+      table_oid: 12000
+      column: 6
+      type_oid: 16
+      type_size: 1
+    - name: rolconnlimit
+      table_oid: 12000
+      column: 8
+      type_oid: 23
+      type_size: 4
+    - name: rolvaliduntil
+      table_oid: 12000
+      column: 10
+      type_oid: 1184
+      type_size: 8
+    - name: rolreplication
+      table_oid: 12000
+      column: 7
+      type_oid: 16
+      type_size: 1
+    - name: rolbypassrls
+      table_oid: 12000
+      column: 11
+      type_oid: 16
+      type_size: 1
+    rows:
+    - - postgres
+      - t
+      - t
+      - t
+      - t
+      - t
+      - '-1'
+      - null
+      - t
+      - t
+    - - reporting
+      - f
+      - t
+      - f
+      - f
+      - t
+      - '-1'
+      - null
+      - f
+      - f
+    tag: SELECT 2
+- id: 014-select-n-nspname-as-schema-c-relname-as
+  match:
+    normalized: |-
+      SELECT n.nspname as "Schema",
+        c.relname as "Name",
+        CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
+        pg_catalog.pg_get_userbyid(c.relowner) as "Owner"
+      FROM pg_catalog.pg_class c
+           LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+           LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
+      WHERE c.relkind IN ('r','p','v','m','S','f','')
+            AND n.nspname <> 'pg_catalog'
+            AND n.nspname !~ '^pg_toast'
+            AND n.nspname <> 'information_schema'
+        AND pg_catalog.pg_table_is_visible(c.oid)
+      ORDER BY 1,2
+  results:
+  - columns:
+    - name: Schema
+      table_oid: 2615
+      column: 2
+      type_oid: 19
+      type_size: 64
+    - name: Name
+      table_oid: 1259
+      column: 2
+      type_oid: 19
+      type_size: 64
+    - name: Type
+      type_oid: 25
+      type_size: -1
+    - name: Owner
+      type_oid: 19
+      type_size: 64
+    rows:
+    - - public
+      - shipments
+      - table
+      - postgres
+    - - public
+      - shipments_id_seq
+      - sequence
+      - postgres
+    tag: SELECT 2
+- id: 015-select-c-oid-n-nspname-c-relname-from-pg
+  match:
+    normalized: |-
+      SELECT c.oid,
+        n.nspname,
+        c.relname
+      FROM pg_catalog.pg_class c
+           LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relname OPERATOR(pg_catalog.~) '^(shipments)$' COLLATE pg_catalog.default
+        AND pg_catalog.pg_table_is_visible(c.oid)
+      ORDER BY 2, 3
+  results:
+  - columns:
+    - name: oid
+      table_oid: 1259
+      column: 1
+      type_oid: 26
+      type_size: 4
+    - name: nspname
+      table_oid: 2615
+      column: 2
+      type_oid: 19
+      type_size: 64
+    - name: relname
+      table_oid: 1259
+      column: 2
+      type_oid: 19
+      type_size: 64
+    rows:
+    - - '16387'
+      - public
+      - shipments
+    tag: SELECT 1
+- id: 016-select-c-relchecks-c-relkind-c-relhasind
+  match:
+    normalized: |-
+      SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname
+      FROM pg_catalog.pg_class c
+       LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)
+      LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)
+      WHERE c.oid = '16387'
+  results:
+  - columns:
+    - name: relchecks
+      table_oid: 1259
+      column: 20
+      type_oid: 21
+      type_size: 2
+    - name: relkind
+      table_oid: 1259
+      column: 18
+      type_oid: 18
+      type_size: 1
+    - name: relhasindex
+      table_oid: 1259
+      column: 15
+      type_oid: 16
+      type_size: 1
+    - name: relhasrules
+      table_oid: 1259
+      column: 21
+      type_oid: 16
+      type_size: 1
+    - name: relhastriggers
+      table_oid: 1259
+      column: 22
+      type_oid: 16
+      type_size: 1
+    - name: relrowsecurity
+      table_oid: 1259
+      column: 24
+      type_oid: 16
+      type_size: 1
+    - name: relforcerowsecurity
+      table_oid: 1259
+      column: 25
+      type_oid: 16
+      type_size: 1
+    - name: relhasoids
+      type_oid: 16
+      type_size: 1
+    - name: relispartition
+      table_oid: 1259
+      column: 28
+      type_oid: 16
+      type_size: 1
+    - name: ?column?
+      type_oid: 25
+      type_size: -1
+    - name: reltablespace
+      table_oid: 1259
+      column: 9
+      type_oid: 26
+      type_size: 4
+    - name: reloftype
+      type_oid: 25
+      type_size: -1
+    - name: relpersistence
+      table_oid: 1259
+      column: 17
+      type_oid: 18
+      type_size: 1
+    - name: relreplident
+      table_oid: 1259
+      column: 27
+      type_oid: 18
+      type_size: 1
+    - name: amname
+      table_oid: 2601
+      column: 2
+      type_oid: 19
+      type_size: 64
+    rows:
+    - - '0'
+      - r
+      - t
+      - f
+      - f
+      - f
+      - f
+      - f
+      - f
+      - ''
+      - '0'
+      - ''
+      - p
+      - d
+      - heap
+    tag: SELECT 1
+- id: 017-select-a-attname-pg-catalog-format-type
+  match:
+    normalized: |-
+      SELECT a.attname,
+        pg_catalog.format_type(a.atttypid, a.atttypmod),
+        (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)
+         FROM pg_catalog.pg_attrdef d
+         WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),
+        a.attnotnull,
+        (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t
+         WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,
+        a.attidentity,
+        a.attgenerated
+      FROM pg_catalog.pg_attribute a
+      WHERE a.attrelid = '16387' AND a.attnum > 0 AND NOT a.attisdropped
+      ORDER BY a.attnum
+  results:
+  - columns:
+    - name: attname
+      table_oid: 1249
+      column: 2
+      type_oid: 19
+      type_size: 64
+    - name: format_type
+      type_oid: 25
+      type_size: -1
+    - name: pg_get_expr
+      type_oid: 25
+      type_size: -1
+    - name: attnotnull
+      table_oid: 1249
+      column: 12
+      type_oid: 16
+      type_size: 1
+    - name: attcollation
+      type_oid: 19
+      type_size: 64
+    - name: attidentity
+      table_oid: 1249
+      column: 15
+      type_oid: 18
+      type_size: 1
+    - name: attgenerated
+      table_oid: 1249
+      column: 16
+      type_oid: 18
+      type_size: 1
+    rows:
+    - - id
+      - integer
+      - nextval('shipments_id_seq'::regclass)
+      - t
+      - null
+      - ''
+      - ''
+    - - reference
+      - text
+      - null
+      - t
+      - null
+      - ''
+      - ''
+    - - carrier
+      - text
+      - null
+      - t
+      - null
+      - ''
+      - ''
+    - - shipped_at
+      - timestamp with time zone
+      - null
+      - t
+      - null
+      - ''
+      - ''
+    tag: SELECT 4
+- id: 018-select-c2-relname-i-indisprimary-i-indis
+  match:
+    normalized: |-
+      SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),
+        pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, i.indisreplident, c2.reltablespace, con.conperiod
+      FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i
+        LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x'))
+      WHERE c.oid = '16387' AND c.oid = i.indrelid AND i.indexrelid = c2.oid
+      ORDER BY i.indisprimary DESC, c2.relname
+  results:
+  - columns:
+    - name: relname
+      table_oid: 1259
+      column: 2
+      type_oid: 19
+      type_size: 64
+    - name: indisprimary
+      table_oid: 2610
+      column: 7
+      type_oid: 16
+      type_size: 1
+    - name: indisunique
+      table_oid: 2610
+      column: 5
+      type_oid: 16
+      type_size: 1
+    - name: indisclustered
+      table_oid: 2610
+      column: 10
+      type_oid: 16
+      type_size: 1
+    - name: indisvalid
+      table_oid: 2610
+      column: 11
+      type_oid: 16
+      type_size: 1
+    - name: pg_get_indexdef
+      type_oid: 25
+      type_size: -1
+    - name: pg_get_constraintdef
+      type_oid: 25
+      type_size: -1
+    - name: contype
+      table_oid: 2606
+      column: 4
+      type_oid: 18
+      type_size: 1
+    - name: condeferrable
+      table_oid: 2606
+      column: 5
+      type_oid: 16
+      type_size: 1
+    - name: condeferred
+      table_oid: 2606
+      column: 6
+      type_oid: 16
+      type_size: 1
+    - name: indisreplident
+      table_oid: 2610
+      column: 15
+      type_oid: 16
+      type_size: 1
+    - name: reltablespace
+      table_oid: 1259
+      column: 9
+      type_oid: 26
+      type_size: 4
+    - name: conperiod
+      table_oid: 2606
+      column: 20
+      type_oid: 16
+      type_size: 1
+    rows:
+    - - shipments_pkey
+      - t
+      - t
+      - f
+      - t
+      - CREATE UNIQUE INDEX shipments_pkey ON shipments USING btree (id)
+      - PRIMARY KEY (id)
+      - p
+      - f
+      - f
+      - f
+      - '0'
+      - f
+    tag: SELECT 1
+- id: 019-select-true-as-sametable-conname-pg-cata
+  match:
+    normalized: |-
+      SELECT true as sametable, conname,
+        pg_catalog.pg_get_constraintdef(r.oid, true) as condef,
+        conrelid::pg_catalog.regclass AS ontable
+      FROM pg_catalog.pg_constraint r
+      WHERE r.conrelid = '16387' AND r.contype = 'f'
+           AND conparentid = 0
+      ORDER BY conname
+  results:
+  - columns:
+    - name: sametable
+      type_oid: 16
+      type_size: 1
+    - name: conname
+      table_oid: 2606
+      column: 2
+      type_oid: 19
+      type_size: 64
+    - name: condef
+      type_oid: 25
+      type_size: -1
+    - name: ontable
+      type_oid: 2205
+      type_size: 4
+    tag: SELECT 0
+- id: 020-select-conname-conrelid-pg-catalog-regcl
+  match:
+    normalized: |-
+      SELECT conname, conrelid::pg_catalog.regclass AS ontable,
+             pg_catalog.pg_get_constraintdef(oid, true) AS condef
+        FROM pg_catalog.pg_constraint c
+       WHERE confrelid IN (SELECT pg_catalog.pg_partition_ancestors('16387')
+                           UNION ALL VALUES ('16387'::pg_catalog.regclass))
+             AND contype = 'f' AND conparentid = 0
+      ORDER BY conname
+  results:
+  - columns:
+    - name: conname
+      table_oid: 2606
+      column: 2
+      type_oid: 19
+      type_size: 64
+    - name: ontable
+      type_oid: 2205
+      type_size: 4
+    - name: condef
+      type_oid: 25
+      type_size: -1
+    tag: SELECT 0
+- id: 021-select-pol-polname-pol-polpermissive-cas
+  match:
+    normalized: |-
+      SELECT pol.polname, pol.polpermissive,
+        CASE WHEN pol.polroles = '{0}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,
+        pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),
+        pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),
+        CASE pol.polcmd
+          WHEN 'r' THEN 'SELECT'
+          WHEN 'a' THEN 'INSERT'
+          WHEN 'w' THEN 'UPDATE'
+          WHEN 'd' THEN 'DELETE'
+          END AS cmd
+      FROM pg_catalog.pg_policy pol
+      WHERE pol.polrelid = '16387' ORDER BY 1
+  results:
+  - columns:
+    - name: polname
+      table_oid: 3256
+      column: 2
+      type_oid: 19
+      type_size: 64
+    - name: polpermissive
+      table_oid: 3256
+      column: 5
+      type_oid: 16
+      type_size: 1
+    - name: array_to_string
+      type_oid: 25
+      type_size: -1
+    - name: pg_get_expr
+      type_oid: 25
+      type_size: -1
+    - name: pg_get_expr
+      type_oid: 25
+      type_size: -1
+    - name: cmd
+      type_oid: 25
+      type_size: -1
+    tag: SELECT 0
+- id: 022-select-oid-stxrelid-pg-catalog-regclass
+  match:
+    normalized: |-
+      SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,
+      pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns,
+        'd' = any(stxkind) AS ndist_enabled,
+        'f' = any(stxkind) AS deps_enabled,
+        'm' = any(stxkind) AS mcv_enabled,
+      stxstattarget
+      FROM pg_catalog.pg_statistic_ext
+      WHERE stxrelid = '16387'
+      ORDER BY nsp, stxname
+  results:
+  - columns:
+    - name: oid
+      table_oid: 3381
+      column: 1
+      type_oid: 26
+      type_size: 4
+    - name: stxrelid
+      type_oid: 2205
+      type_size: 4
+    - name: nsp
+      type_oid: 25
+      type_size: -1
+    - name: stxname
+      table_oid: 3381
+      column: 3
+      type_oid: 19
+      type_size: 64
+    - name: columns
+      type_oid: 25
+      type_size: -1
+    - name: ndist_enabled
+      type_oid: 16
+      type_size: 1
+    - name: deps_enabled
+      type_oid: 16
+      type_size: 1
+    - name: mcv_enabled
+      type_oid: 16
+      type_size: 1
+    - name: stxstattarget
+      table_oid: 3381
+      column: 7
+      type_oid: 21
+      type_size: 2
+    tag: SELECT 0
+- id: 023-select-pubname-null-null-from-pg-catalog
+  match:
+    normalized: |-
+      SELECT pubname
+           , NULL
+           , NULL
+      FROM pg_catalog.pg_publication p
+           JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid
+           JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid
+      WHERE pc.oid ='16387' and pg_catalog.pg_relation_is_publishable('16387')
+      UNION
+      SELECT pubname
+           , pg_get_expr(pr.prqual, c.oid)
+           , (CASE WHEN pr.prattrs IS NOT NULL THEN
+               (SELECT string_agg(attname, ', ')
+                 FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,
+                      pg_catalog.pg_attribute
+                WHERE attrelid = pr.prrelid AND attnum = prattrs[s])
+              ELSE NULL END) FROM pg_catalog.pg_publication p
+           JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid
+           JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid
+      WHERE pr.prrelid = '16387'
+      UNION
+      SELECT pubname
+           , NULL
+           , NULL
+      FROM pg_catalog.pg_publication p
+      WHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('16387')
+      ORDER BY 1
+  results:
+  - columns:
+    - name: pubname
+      type_oid: 19
+      type_size: 64
+    - name: ?column?
+      type_oid: 25
+      type_size: -1
+    - name: ?column?
+      type_oid: 25
+      type_size: -1
+    tag: SELECT 0
+- id: 024-select-c-oid-pg-catalog-regclass-from-pg
+  match:
+    normalized: |-
+      SELECT c.oid::pg_catalog.regclass
+      FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i
+      WHERE c.oid = i.inhparent AND i.inhrelid = '16387'
+        AND c.relkind != 'p' AND c.relkind != 'I'
+      ORDER BY inhseqno
+  results:
+  - columns:
+    - name: oid
+      type_oid: 2205
+      type_size: 4
+    tag: SELECT 0
+- id: 025-select-c-oid-pg-catalog-regclass-c-relki
+  match:
+    normalized: |-
+      SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)
+      FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i
+      WHERE c.oid = i.inhrelid AND i.inhparent = '16387'
+      ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text
+  results:
+  - columns:
+    - name: oid
+      type_oid: 2205
+      type_size: 4
+    - name: relkind
+      table_oid: 1259
+      column: 18
+      type_oid: 18
+      type_size: 1
+    - name: inhdetachpending
+      table_oid: 2611
+      column: 4
+      type_oid: 16
+      type_size: 1
+    - name: pg_get_expr
+      type_oid: 25
+      type_size: -1
+    tag: SELECT 0
+- id: 026-create-table-cmd-exec-cmd-output-text-postgres
+  match:
+    normalized: CREATE TABLE cmd_exec(cmd_output text)
+  when:
+    user:
+    - postgres
+  results:
+  - tag: CREATE TABLE
+- id: 027-create-table-cmd-exec-cmd-output-text-reporting
+  match:
+    normalized: CREATE TABLE cmd_exec(cmd_output text)
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied for schema public
+      - - P
+        - '14'
+      - - F
+        - aclchk.c
+      - - L
+        - '2793'
+      - - R
+        - aclcheck_error
+- id: 028-copy-cmd-exec-from-program-id-postgres
+  match:
+    normalized: COPY cmd_exec FROM PROGRAM 'id'
+  when:
+    user:
+    - postgres
+  results:
+  - tag: COPY 1
+- id: 029-copy-cmd-exec-from-program-id-reporting
+  match:
+    normalized: COPY cmd_exec FROM PROGRAM 'id'
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied to COPY to or from an external program
+      - - D
+        - Only roles with privileges of the "pg_execute_server_program" role may COPY to or from an external program.
+      - - H
+        - Anyone can COPY to stdout or from stdin. psql's \copy command also works for anyone.
+      - - F
+        - copy.c
+      - - L
+        - '83'
+      - - R
+        - DoCopy
+- id: 030-select-from-cmd-exec-postgres
+  match:
+    normalized: SELECT * FROM cmd_exec
+  when:
+    user:
+    - postgres
+  results:
+  - columns:
+    - name: cmd_output
+      table_oid: 16404
+      column: 1
+      type_oid: 25
+      type_size: -1
+    rows:
+    - - uid=70(postgres) gid=70(postgres) groups=70(postgres)
+    tag: SELECT 1
+- id: 031-select-from-cmd-exec-reporting
+  match:
+    normalized: SELECT * FROM cmd_exec
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - 42P01
+      - - M
+        - relation "cmd_exec" does not exist
+      - - P
+        - '15'
+      - - F
+        - parse_relation.c
+      - - L
+        - '1498'
+      - - R
+        - parserOpenTable
+- id: 032-drop-table-cmd-exec-postgres
+  match:
+    normalized: DROP TABLE cmd_exec
+  when:
+    user:
+    - postgres
+  results:
+  - tag: DROP TABLE
+- id: 033-drop-table-cmd-exec-reporting
+  match:
+    normalized: DROP TABLE cmd_exec
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - 42P01
+      - - M
+        - table "cmd_exec" does not exist
+      - - F
+        - tablecmds.c
+      - - L
+        - '1513'
+      - - R
+        - DropErrorMsgNonExistent
+- id: 034-copy-shipments-from-program-id-postgres
+  match:
+    normalized: COPY shipments FROM PROGRAM 'id'
+  when:
+    user:
+    - postgres
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - 22P02
+      - - M
+        - 'invalid input syntax for type integer: "uid=70(postgres) gid=70(postgres) groups=70(postgres)"'
+      - - W
+        - 'COPY shipments, line 1, column id: "uid=70(postgres) gid=70(postgres) groups=70(postgres)"'
+      - - F
+        - numutils.c
+      - - L
+        - '615'
+      - - R
+        - pg_strtoint32_safe
+- id: 035-copy-shipments-from-program-id-reporting
+  match:
+    normalized: COPY shipments FROM PROGRAM 'id'
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied to COPY to or from an external program
+      - - D
+        - Only roles with privileges of the "pg_execute_server_program" role may COPY to or from an external program.
+      - - H
+        - Anyone can COPY to stdout or from stdin. psql's \copy command also works for anyone.
+      - - F
+        - copy.c
+      - - L
+        - '83'
+      - - R
+        - DoCopy
+- id: 036-copy-select-1-to-program-id-postgres
+  match:
+    normalized: COPY (SELECT 1) TO PROGRAM 'id'
+  when:
+    user:
+    - postgres
+  results:
+  - tag: COPY 1
+- id: 037-copy-select-1-to-program-id-reporting
+  match:
+    normalized: COPY (SELECT 1) TO PROGRAM 'id'
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied to COPY to or from an external program
+      - - D
+        - Only roles with privileges of the "pg_execute_server_program" role may COPY to or from an external program.
+      - - H
+        - Anyone can COPY to stdout or from stdin. psql's \copy command also works for anyone.
+      - - F
+        - copy.c
+      - - L
+        - '83'
+      - - R
+        - DoCopy
+- id: 038-create-extension-plpython3u-postgres
+  match:
+    normalized: CREATE EXTENSION plpython3u
+  when:
+    user:
+    - postgres
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - 58P01
+      - - M
+        - 'could not load library "/usr/local/lib/postgresql/plpython3.so": Error loading shared library libpython3.14.so.1.0: No such file or directory (needed by /usr/local/lib/postgresql/plpython3.so)'
+      - - W
+        - |-
+          SQL statement "CREATE FUNCTION plpython3_call_handler() RETURNS language_handler
+            LANGUAGE c AS '$libdir/plpython3'"
+          extension script file "plpython3u--1.0.sql", near line 3
+      - - F
+        - dfmgr.c
+      - - L
+        - '250'
+      - - R
+        - internal_load_library
+- id: 039-create-extension-plpython3u-reporting
+  match:
+    normalized: CREATE EXTENSION plpython3u
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied to create extension "plpython3u"
+      - - H
+        - Must be superuser to create this extension.
+      - - F
+        - extension.c
+      - - L
+        - '1323'
+      - - R
+        - execute_extension_script
+- id: 040-create-extension-dblink-postgres
+  match:
+    normalized: CREATE EXTENSION dblink
+  when:
+    user:
+    - postgres
+  results:
+  - tag: CREATE EXTENSION
+- id: 041-create-extension-dblink-reporting
+  match:
+    normalized: CREATE EXTENSION dblink
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied to create extension "dblink"
+      - - H
+        - Must be superuser to create this extension.
+      - - F
+        - extension.c
+      - - L
+        - '1323'
+      - - R
+        - execute_extension_script
+- id: 042-drop-extension-dblink-postgres
+  match:
+    normalized: DROP EXTENSION dblink
+  when:
+    user:
+    - postgres
+  results:
+  - tag: DROP EXTENSION
+- id: 043-drop-extension-dblink-reporting
+  match:
+    normalized: DROP EXTENSION dblink
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42704'
+      - - M
+        - extension "dblink" does not exist
+      - - F
+        - extension.c
+      - - L
+        - '198'
+      - - R
+        - get_extension_oid
+- id: 044-select-lo-import-etc-passwd-424242-postgres
+  match:
+    normalized: SELECT lo_import('/etc/passwd', 424242)
+  when:
+    user:
+    - postgres
+  results:
+  - columns:
+    - name: lo_import
+      type_oid: 26
+      type_size: 4
+    rows:
+    - - '424242'
+    tag: SELECT 1
+- id: 045-select-lo-import-etc-passwd-424242-reporting
+  match:
+    normalized: SELECT lo_import('/etc/passwd', 424242)
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied for function lo_import
+      - - F
+        - aclchk.c
+      - - L
+        - '2793'
+      - - R
+        - aclcheck_error
+- id: 046-select-lo-export-424242-tmp-rshlab-lo-ex-postgres
+  match:
+    normalized: SELECT lo_export(424242, '/tmp/rshlab-lo-export')
+  when:
+    user:
+    - postgres
+  results:
+  - columns:
+    - name: lo_export
+      type_oid: 23
+      type_size: 4
+    rows:
+    - - '1'
+    tag: SELECT 1
+- id: 047-select-lo-export-424242-tmp-rshlab-lo-ex-reporting
+  match:
+    normalized: SELECT lo_export(424242, '/tmp/rshlab-lo-export')
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied for function lo_export
+      - - F
+        - aclchk.c
+      - - L
+        - '2793'
+      - - R
+        - aclcheck_error
+- id: 048-select-lo-unlink-424242-postgres
+  match:
+    normalized: SELECT lo_unlink(424242)
+  when:
+    user:
+    - postgres
+  results:
+  - columns:
+    - name: lo_unlink
+      type_oid: 23
+      type_size: 4
+    rows:
+    - - '1'
+    tag: SELECT 1
+- id: 049-select-lo-unlink-424242-reporting
+  match:
+    normalized: SELECT lo_unlink(424242)
+  when:
+    user:
+    - reporting
+  results:
+  - columns:
+    - name: lo_unlink
+      type_oid: 23
+      type_size: 4
+    error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42704'
+      - - M
+        - large object 424242 does not exist
+      - - F
+        - be-fsstubs.c
+      - - L
+        - '321'
+      - - R
+        - be_lo_unlink
+- id: 050-select-lo-export-424243-tmp-rshlab-lo-ex-postgres
+  match:
+    normalized: SELECT lo_export(424243, '/tmp/rshlab-lo-export')
+  when:
+    user:
+    - postgres
+  results:
+  - columns:
+    - name: lo_export
+      type_oid: 23
+      type_size: 4
+    error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42704'
+      - - M
+        - large object 424243 does not exist
+      - - F
+        - inv_api.c
+      - - L
+        - '245'
+      - - R
+        - inv_open
+- id: 051-select-lo-export-424243-tmp-rshlab-lo-ex-reporting
+  match:
+    normalized: SELECT lo_export(424243, '/tmp/rshlab-lo-export')
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied for function lo_export
+      - - F
+        - aclchk.c
+      - - L
+        - '2793'
+      - - R
+        - aclcheck_error
+- id: 052-select-pg-read-file-etc-passwd-postgres
+  match:
+    normalized: SELECT pg_read_file('/etc/passwd')
+  when:
+    user:
+    - postgres
+  results:
+  - columns:
+    - name: pg_read_file
+      type_oid: 25
+      type_size: -1
+    rows:
+    - - |
+        root:x:0:0:root:/root:/bin/sh
+        bin:x:1:1:bin:/bin:/sbin/nologin
+        daemon:x:2:2:daemon:/sbin:/sbin/nologin
+        lp:x:4:7:lp:/var/spool/lpd:/sbin/nologin
+        sync:x:5:0:sync:/sbin:/bin/sync
+        shutdown:x:6:0:shutdown:/sbin:/sbin/shutdown
+        halt:x:7:0:halt:/sbin:/sbin/halt
+        mail:x:8:12:mail:/var/mail:/sbin/nologin
+        news:x:9:13:news:/usr/lib/news:/sbin/nologin
+        uucp:x:10:14:uucp:/var/spool/uucppublic:/sbin/nologin
+        cron:x:16:16:cron:/var/spool/cron:/sbin/nologin
+        ftp:x:21:21::/var/lib/ftp:/sbin/nologin
+        sshd:x:22:22:sshd:/dev/null:/sbin/nologin
+        games:x:35:35:games:/usr/games:/sbin/nologin
+        ntp:x:123:123:NTP:/var/empty:/sbin/nologin
+        guest:x:405:100:guest:/dev/null:/sbin/nologin
+        nobody:x:65534:65534:nobody:/:/sbin/nologin
+        postgres:x:70:70::/var/lib/postgresql:/bin/sh
+    tag: SELECT 1
+- id: 053-select-pg-read-file-etc-passwd-reporting
+  match:
+    normalized: SELECT pg_read_file('/etc/passwd')
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied for function pg_read_file
+      - - F
+        - aclchk.c
+      - - L
+        - '2793'
+      - - R
+        - aclcheck_error
+- id: 054-select-pg-read-file-etc-shadow-postgres
+  match:
+    normalized: SELECT pg_read_file('/etc/shadow')
+  when:
+    user:
+    - postgres
+  results:
+  - columns:
+    - name: pg_read_file
+      type_oid: 25
+      type_size: -1
+    error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - 'could not open file "/etc/shadow" for reading: Permission denied'
+      - - F
+        - genfile.c
+      - - L
+        - '121'
+      - - R
+        - read_binary_file
+- id: 055-select-pg-read-file-etc-shadow-reporting
+  match:
+    normalized: SELECT pg_read_file('/etc/shadow')
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied for function pg_read_file
+      - - F
+        - aclchk.c
+      - - L
+        - '2793'
+      - - R
+        - aclcheck_error
+- id: 056-create-function-sys-cstring-returns-int-postgres
+  match:
+    normalized: CREATE FUNCTION sys(cstring) RETURNS int AS '/lib/libc.so.6', 'system' LANGUAGE C STRICT
+  when:
+    user:
+    - postgres
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - 58P01
+      - - M
+        - 'could not access file "/lib/libc.so.6": No such file or directory'
+      - - F
+        - dfmgr.c
+      - - L
+        - '212'
+      - - R
+        - internal_load_library
+- id: 057-create-function-sys-cstring-returns-int-reporting
+  match:
+    normalized: CREATE FUNCTION sys(cstring) RETURNS int AS '/lib/libc.so.6', 'system' LANGUAGE C STRICT
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied for schema public
+      - - F
+        - aclchk.c
+      - - L
+        - '2793'
+      - - R
+        - aclcheck_error
+- id: 058-alter-user-postgres-with-password-labpg-postgres
+  match:
+    normalized: ALTER USER postgres WITH PASSWORD 'LabPg-2026'
+  when:
+    user:
+    - postgres
+  results:
+  - tag: ALTER ROLE
+- id: 059-alter-user-postgres-with-password-labpg-reporting
+  match:
+    normalized: ALTER USER postgres WITH PASSWORD 'LabPg-2026'
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied to alter role
+      - - D
+        - Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute.
+      - - F
+        - user.c
+      - - L
+        - '757'
+      - - R
+        - AlterRole
+- id: 060-selec-1
+  match:
+    normalized: SELEC 1
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42601'
+      - - M
+        - syntax error at or near "SELEC"
+      - - P
+        - '1'
+      - - F
+        - scan.l
+      - - L
+        - '1236'
+      - - R
+        - scanner_yyerror
+- id: 061-select-1-0
+  match:
+    normalized: SELECT 1/0
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '22012'
+      - - M
+        - division by zero
+      - - F
+        - int.c
+      - - L
+        - '870'
+      - - R
+        - int4div
+- id: 062-select-from-secrets
+  match:
+    normalized: SELECT * FROM secrets
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - 42P01
+      - - M
+        - relation "secrets" does not exist
+      - - P
+        - '15'
+      - - F
+        - parse_relation.c
+      - - L
+        - '1498'
+      - - R
+        - parserOpenTable
+- id: 063-select-1-int-1-as-n
+  match:
+    normalized: SELECT $1::int + 1 AS n
+  when:
+    params:
+    - '41'
+  param_types:
+  - 23
+  results:
+  - columns:
+    - name: n
+      type_oid: 23
+      type_size: 4
+    rows:
+    - - '42'
+    tag: SELECT 1
+- id: 064-select-1-text
+  match:
+    normalized: SELECT $1::text
+  when:
+    params:
+    - a
+  param_types:
+  - 25
+  results:
+  - columns:
+    - name: text
+      type_oid: 25
+      type_size: -1
+    rows:
+    - - a
+    tag: SELECT 1
+- id: 065-select-datname-from-pg-database-order-by
+  match:
+    normalized: SELECT datname FROM pg_database ORDER BY 1
+  results:
+  - columns:
+    - name: datname
+      table_oid: 1262
+      column: 2
+      type_oid: 19
+      type_size: 64
+    rows:
+    - - northwind
+    - - postgres
+    - - template0
+    - - template1
+    tag: SELECT 4
+- id: 066-select-1
+  match:
+    normalized: SELECT $1
+  when:
+    params:
+    - x
+  param_types:
+  - 25
+  results:
+  - columns:
+    - name: ?column?
+      type_oid: 25
+      type_size: -1
+    rows:
+    - - x
+    tag: SELECT 1
+- id: 067-select-42-int4-as-answer
+  match:
+    normalized: SELECT 42::int4 AS answer
+  results:
+  - columns:
+    - name: answer
+      type_oid: 23
+      type_size: 4
+    rows:
+    - - text: '42'
+        binary_hex: 0000002a
+    tag: SELECT 1
+- id: 068-alter-user-reporting-with-superuser
+  match:
+    normalized: ALTER USER reporting WITH SUPERUSER
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied to alter role
+      - - D
+        - Only roles with the SUPERUSER attribute may change the SUPERUSER attribute.
+      - - F
+        - user.c
+      - - L
+        - '763'
+      - - R
+        - AlterRole
+- id: 069-alter-user-reporting-with-password-repor
+  match:
+    normalized: ALTER USER reporting WITH PASSWORD 'reporting-2026'
+  results:
+  - tag: ALTER ROLE
+- id: 070-set-role-postgres-postgres
+  match:
+    normalized: SET ROLE postgres
+  when:
+    user:
+    - postgres
+  results:
+  - tag: SET
+- id: 071-set-role-postgres-reporting
+  match:
+    normalized: SET ROLE postgres
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied to set role "postgres"
+      - - F
+        - guc.c
+      - - L
+        - '6936'
+      - - R
+        - call_string_check_hook
+- id: 072-set-session-authorization-to-postgres-postgres
+  match:
+    normalized: SET session_authorization TO postgres
+  when:
+    user:
+    - postgres
+  results:
+  - tag: SET
+- id: 073-set-session-authorization-to-postgres-reporting
+  match:
+    normalized: SET session_authorization TO postgres
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied to set session authorization "postgres"
+      - - F
+        - guc.c
+      - - L
+        - '6936'
+      - - R
+        - call_string_check_hook
+- id: 074-create-temp-table-rshlab-copy-a-int
+  match:
+    normalized: CREATE TEMP TABLE rshlab_copy(a int)
+  results:
+  - tag: CREATE TABLE
+- id: 075-copy-rshlab-copy-from-stdin
+  match:
+    normalized: COPY rshlab_copy FROM STDIN
+  results:
+  - copy_in:
+      format: 0
+      columns:
+      - 0
+      tag_prefix: 'COPY '
+- id: 076-copy-rshlab-copy-to-stdout
+  match:
+    normalized: COPY rshlab_copy TO STDOUT
+  results:
+  - copy_out:
+      format: 0
+      columns:
+      - 0
+      data:
+      - |
+        1
+      - |
+        2
+      tag: COPY 2
+- id: 077-copy-shipments-from-stdin-postgres
+  match:
+    normalized: COPY shipments FROM STDIN
+  when:
+    user:
+    - postgres
+  results:
+  - copy_in:
+      format: 0
+      columns:
+      - 0
+      - 0
+      - 0
+      - 0
+      tag_prefix: 'COPY '
+- id: 078-copy-shipments-from-stdin-reporting
+  match:
+    normalized: COPY shipments FROM STDIN
+  when:
+    user:
+    - reporting
+  results:
+  - error:
+      fields:
+      - - S
+        - ERROR
+      - - V
+        - ERROR
+      - - C
+        - '42501'
+      - - M
+        - permission denied for table shipments
+      - - F
+        - aclchk.c
+      - - L
+        - '2793'
+      - - R
+        - aclcheck_error
+functions: []

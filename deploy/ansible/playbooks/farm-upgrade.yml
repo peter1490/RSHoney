@@ -1,0 +1,57 @@
+---
+# Rolling upgrade of farm nodes and twin hosts, one host at a time, with a
+# drain (deploy/runbooks/farm-upgrade.md). Sensors fail over to the other farm
+# nodes of their farm_nodes list while a node is drained.
+#   ansible-playbook playbooks/farm-upgrade.yml --limit farm
+- name: Rolling upgrade
+  hosts: farm:twin_host
+  become: true
+  serial: 1
+  max_fail_percentage: 0
+  vars:
+    # ASSUMED interface of rsh-farm / rsh-twin (cross-crate request): a drain
+    # command that stops accepting new sessions and a status command that
+    # prints the number of active sessions.
+    upgrade_drain_cmd: "{{ ('farm' in group_names) | ternary('/usr/local/bin/rsh-farm drain', '/usr/local/bin/rsh-twin-agent drain') }}"
+    upgrade_sessions_cmd: "{{ ('farm' in group_names) | ternary('/usr/local/bin/rsh-farm sessions --count', '/usr/local/bin/rsh-twin-agent sessions --count') }}"
+    upgrade_drain_timeout: 900
+  tasks:
+    - name: Drain (no new sessions)
+      ansible.builtin.command:
+        cmd: "{{ upgrade_drain_cmd }}"
+      changed_when: true
+
+    - name: Wait for active sessions to end
+      ansible.builtin.command:
+        cmd: "{{ upgrade_sessions_cmd }}"
+      register: upgrade_sessions
+      changed_when: false
+      until: upgrade_sessions.stdout | trim == '0'
+      retries: "{{ (upgrade_drain_timeout / 15) | int }}"
+      delay: 15
+      failed_when: false
+
+    - name: Upgrade packages
+      ansible.builtin.apt:
+        upgrade: safe
+        update_cache: true
+
+    - name: Converge the host (base and its role)
+      ansible.builtin.include_role:
+        name: "{{ item }}"
+      loop: "{{ ['base'] + (('farm' in group_names) | ternary(['farm'], ['twin_host'])) }}"
+
+    - name: Reboot
+      ansible.builtin.reboot:
+        reboot_timeout: 900
+
+    - name: Twin hosts must pass the egress self-test before taking twins again
+      when: "'twin_host' in group_names"
+      ansible.builtin.command:
+        cmd: /usr/local/sbin/rsh-twin-egress-selftest /etc/rsh/twin/selftest.conf
+      changed_when: false
+
+    - name: Services are up
+      ansible.builtin.systemd_service:
+        name: "{{ ('farm' in group_names) | ternary('rsh-farm.service', 'rsh-twin-agent.service') }}"
+        state: started

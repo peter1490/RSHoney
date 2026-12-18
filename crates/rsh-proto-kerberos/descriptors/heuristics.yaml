@@ -1,0 +1,91 @@
+# HEURISTIC — facts table for the KDC façade.
+#
+# Each rule counts one signal per source address within a window and raises a *fact* once
+# per window when both thresholds are met. Facts are neutral observations for a later
+# attribution stage, not conclusions. The thresholds below are judgement calls made for an
+# internal decoy (where any request at all is already a signal); they are not measured
+# against real traffic. Tune per deployment.
+heuristic: true
+
+# Encryption types treated as weak for the downgrade signals (rc4-hmac, rc4-hmac-exp, DES).
+weak_etypes: [23, 24, -135, 1, 2, 3]
+
+max_sources: 4096
+
+rules:
+  - id: user_enumeration
+    description: "Several distinct client names unknown to the directory, from one source (name enumeration through error-code differences)"
+    signal: client_unknown
+    window_secs: 300
+    min_count: 3
+    min_distinct: 3
+
+  - id: name_probing
+    description: "Several distinct client names probed without pre-authentication, from one source"
+    signal: as_req_without_preauth
+    window_secs: 300
+    min_count: 5
+    min_distinct: 5
+
+  - id: preauth_spraying
+    description: "Failed pre-authentication for several distinct accounts, from one source (password spraying)"
+    signal: preauth_failed
+    window_secs: 1800
+    min_count: 3
+    min_distinct: 3
+
+  - id: preauth_guessing
+    description: "Repeated failed pre-authentication, from one source (password guessing against few accounts)"
+    signal: preauth_failed
+    window_secs: 600
+    min_count: 5
+    min_distinct: 1
+
+  - id: request_without_preauth_answered
+    description: "An authentication reply was obtained without pre-authentication (material attackable offline)"
+    signal: as_rep_without_preauth
+    window_secs: 3600
+    min_count: 1
+    min_distinct: 1
+
+  - id: bulk_service_tickets
+    description: "Service tickets requested for several distinct services, from one source"
+    signal: tgs_request
+    window_secs: 300
+    min_count: 4
+    min_distinct: 4
+
+  - id: weak_etype_only
+    description: "Client offered only weak encryption types (possible downgrade to make replies easier to attack offline)"
+    signal: weak_etype_only
+    window_secs: 3600
+    min_count: 1
+    min_distinct: 1
+
+  - id: weak_etype_first
+    description: "Client preferred a weak encryption type"
+    signal: weak_etype_first
+    window_secs: 3600
+    min_count: 1
+    min_distinct: 1
+
+  - id: foreign_or_forged_ticket
+    description: "A ticket this decoy did not issue, or that did not verify, was presented"
+    signal: ticket_rejected
+    window_secs: 3600
+    min_count: 1
+    min_distinct: 1
+
+  - id: delegation_extensions
+    description: "Delegation extensions (service-for-user, constrained delegation, user-to-user) were requested"
+    signal: delegation
+    window_secs: 3600
+    min_count: 1
+    min_distinct: 1
+
+  - id: malformed_requests
+    description: "Several undecodable requests, from one source (fuzzing or a broken tool)"
+    signal: malformed
+    window_secs: 300
+    min_count: 5
+    min_distinct: 1

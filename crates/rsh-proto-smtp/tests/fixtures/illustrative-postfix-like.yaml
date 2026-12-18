@@ -1,0 +1,386 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative persona shaped like a Postfix MTA with Cyrus-style SASL, written from memory to
+# exercise the engine (undated banner, AUTH only after STARTTLS, recipient enumeration through
+# RCPT and VRFY, LF-tolerant command lines, bare-LF rejection in DATA, soft and hard error
+# limits, replies batched while pipelined input remains). Do not deploy.
+
+identity:
+  hostname: mx.example.test
+
+greeting:
+  reply:
+    code: 220
+    text: "{hostname} ESMTP Postfix"
+  early_talker:
+    action: reject
+    reply:
+      code: 554
+      enhanced: "5.5.1"
+      text: "Error: SMTP protocol synchronization"
+      close: true
+
+helo:
+  reply:
+    code: 250
+    text: "{hostname}"
+  syntax:
+    code: 501
+    text: "Syntax: HELO hostname"
+
+ehlo:
+  first_line: "{hostname}"
+  syntax:
+    code: 501
+    text: "Syntax: EHLO hostname"
+  keywords:
+    plain:
+      - "PIPELINING"
+      - "SIZE {max_size}"
+      - "VRFY"
+      - "ETRN"
+      - "STARTTLS"
+      - "ENHANCEDSTATUSCODES"
+      - "8BITMIME"
+      - "DSN"
+      - "SMTPUTF8"
+      - "CHUNKING"
+    tls:
+      - "PIPELINING"
+      - "SIZE {max_size}"
+      - "VRFY"
+      - "ETRN"
+      - "AUTH PLAIN LOGIN CRAM-MD5"
+      - "ENHANCEDSTATUSCODES"
+      - "8BITMIME"
+      - "DSN"
+      - "SMTPUTF8"
+      - "CHUNKING"
+
+syntax:
+  verbs_case_insensitive: true
+  allow_leading_whitespace: false
+  allow_trailing_whitespace: true
+  allow_space_after_colon: true
+  allow_missing_brackets: true
+  line_ending: lf_accepted
+  require_helo: false
+  params_require_ehlo: false
+  require_smtputf8_for_non_ascii: false
+
+limits:
+  command_line_max: 2048
+  auth_line_max: 12288
+  over_long_line:
+    action: truncate
+  max_message_size: 10240000
+  check_declared_size_at_mail: true
+  max_recipients: 1000
+  max_session_input_bytes: 67108864
+  max_session_secs: 3600
+  write_timeout_secs: 300
+  max_auth_legs: 4
+
+timeouts:
+  command_secs: 300
+  data_secs: 300
+  auth_secs: 300
+  tls_handshake_secs: 300
+
+errors:
+  limit: 20
+  count: negative
+  enforce: next_command
+  soft_limit: 10
+  soft_delay_ms: 1000
+  reply:
+    code: 421
+    enhanced: "4.7.0"
+    text: "{hostname} Error: too many errors"
+    close: true
+
+pipelining:
+  violation:
+    action: tolerate
+  flush: when_input_drained
+
+starttls:
+  ready:
+    code: 220
+    enhanced: "2.0.0"
+    text: "Ready to start TLS"
+  unavailable:
+    code: 502
+    enhanced: "5.5.1"
+    text: "Error: command not implemented"
+  already_active:
+    code: 554
+    enhanced: "5.5.1"
+    text: "Error: TLS already active"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: STARTTLS"
+  pipelined_input:
+    action: discard
+
+auth:
+  mechanisms:
+    PLAIN: { kind: plain }
+    LOGIN: { kind: login }
+    CRAM-MD5: { kind: cram_md5 }
+  accept_unadvertised: false
+  allow_initial_response: true
+  required_for_mail: false
+  plain_prompt:
+    code: 334
+    text: ""
+  login_username_prompt:
+    code: 334
+    text: "VXNlcm5hbWU6"
+  login_password_prompt:
+    code: 334
+    text: "UGFzc3dvcmQ6"
+  cram_md5_challenge: "<{rand_digits:10}.{unix_time}@{hostname}>"
+  challenge_prompt:
+    code: 334
+    text: "{challenge}"
+  token_initial_prompt:
+    code: 334
+    text: ""
+  final_token: challenge
+  success:
+    code: 235
+    enhanced: "2.7.0"
+    text: "Authentication successful"
+  failed:
+    code: 535
+    enhanced: "5.7.8"
+    text: "Error: authentication failed: authentication failure"
+  unsupported:
+    code: 535
+    enhanced: "5.7.8"
+    text: "Error: authentication failed: Invalid authentication mechanism"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: AUTH mechanism"
+  already_authenticated:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: already authenticated"
+  in_transaction:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: MAIL transaction in progress"
+  cancelled:
+    code: 501
+    enhanced: "5.7.0"
+    text: "Authentication aborted"
+  bad_base64:
+    code: 501
+    enhanced: "5.5.2"
+    text: "Cannot decode response"
+  encryption_required:
+    code: 538
+    enhanced: "5.7.11"
+    text: "Encryption required for requested authentication mechanism"
+  not_advertised:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: authentication not enabled"
+
+mail:
+  ok:
+    code: 250
+    enhanced: "2.1.0"
+    text: "Ok"
+  syntax:
+    code: 501
+    enhanced: "5.1.7"
+    text: "Bad sender address syntax"
+  nested:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: nested MAIL command"
+  auth_required:
+    code: 530
+    enhanced: "5.7.0"
+    text: "Authentication required"
+  param_not_implemented:
+    code: 555
+    enhanced: "5.5.4"
+    text: "Unsupported option"
+  param_syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Bad parameter syntax"
+  size_exceeded:
+    code: 552
+    enhanced: "5.3.4"
+    text: "Message size exceeds fixed limit"
+
+rcpt:
+  ok:
+    code: 250
+    enhanced: "2.1.5"
+    text: "Ok"
+  syntax:
+    code: 501
+    enhanced: "5.1.3"
+    text: "Bad recipient address syntax"
+  need_mail:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: need MAIL command"
+  unknown_user:
+    code: 550
+    enhanced: "5.1.1"
+    text: "<{recipient}>: Recipient address rejected: User unknown in virtual mailbox table"
+  relay_denied:
+    code: 454
+    enhanced: "4.7.1"
+    text: "<{recipient}>: Relay access denied"
+  too_many:
+    code: 452
+    enhanced: "4.5.3"
+    text: "Error: too many recipients"
+  reject_unknown: true
+
+data:
+  start:
+    code: 354
+    text: "End data with <CR><LF>.<CR><LF>"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: DATA"
+  need_rcpt:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: need RCPT command"
+  accepted:
+    code: 250
+    enhanced: "2.0.0"
+    text: "Ok: queued as {queue_id}"
+  failed:
+    code: 451
+    enhanced: "4.3.0"
+    text: "Error: queue file write error"
+  too_large:
+    code: 552
+    enhanced: "5.3.4"
+    text: "Message size exceeds fixed limit"
+  queue_id: "{rand_HEX:10}"
+  end_of_data: crlf_only
+  bare_lf:
+    action: reject
+    reply:
+      code: 521
+      enhanced: "5.5.2"
+      text: "{hostname} Error: bare <LF> received"
+      close: true
+  oversize: read_and_reject
+  bdat_ok:
+    code: 250
+    enhanced: "2.0.0"
+    text: "Ok: {chunk_size} bytes"
+  bdat_syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: BDAT count [LAST]"
+    close: true
+
+recipients:
+  domains: [example.test]
+  users: [alice, bob, postmaster]
+  relay_for_authenticated: true
+
+vrfy:
+  mode: lookup
+  known:
+    code: 252
+    enhanced: "2.0.0"
+    text: "{recipient}"
+  unknown:
+    code: 550
+    enhanced: "5.1.1"
+    text: "<{recipient}>: Recipient address rejected: User unknown in virtual mailbox table"
+  not_local:
+    code: 554
+    enhanced: "5.7.1"
+    text: "<{recipient}>: Relay access denied"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: VRFY address"
+
+expn:
+  mode: static
+  reply:
+    code: 502
+    enhanced: "5.5.2"
+    text: "Error: command not recognized"
+
+replies:
+  unknown_command:
+    code: 502
+    enhanced: "5.5.2"
+    text: "Error: command not recognized"
+  empty_command:
+    code: 500
+    enhanced: "5.5.2"
+    text: "Error: bad syntax"
+  syntax_error:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax error"
+  bad_sequence:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: bad sequence of commands"
+  need_helo:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: send HELO/EHLO first"
+  noop:
+    code: 250
+    enhanced: "2.0.0"
+    text: "Ok"
+  rset:
+    code: 250
+    enhanced: "2.0.0"
+    text: "Ok"
+  help:
+    code: 502
+    enhanced: "5.5.2"
+    text: "Error: command not recognized"
+  quit:
+    code: 221
+    enhanced: "2.0.0"
+    text: "Bye"
+  timeout:
+    code: 421
+    enhanced: "4.4.2"
+    text: "{hostname} Error: timeout exceeded"
+  shutdown:
+    code: 421
+    enhanced: "4.3.0"
+    text: "{hostname} Server shutting down"
+
+custom_commands:
+  CONNECT:
+    code: 221
+    enhanced: "2.7.0"
+    text: "Error: I can break rules, too. Goodbye."
+    close: true
+  GET:
+    code: 221
+    enhanced: "2.7.0"
+    text: "Error: I can break rules, too. Goodbye."
+    close: true
+  POST:
+    code: 221
+    enhanced: "2.7.0"
+    text: "Error: I can break rules, too. Goodbye."
+    close: true

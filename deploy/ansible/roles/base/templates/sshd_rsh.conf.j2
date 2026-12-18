@@ -1,0 +1,43 @@
+# {{ ansible_managed }} (role base)
+# Certificates only, issued by the SSH CA after SSO + MFA (docs/07 §2.1 Z5).
+{% for address in base_ssh_listen_addresses %}
+ListenAddress {{ address }}
+{% endfor %}
+HostKey /etc/ssh/ssh_host_ed25519_key
+TrustedUserCAKeys /etc/ssh/rsh_user_ca.pub
+AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u
+AuthorizedKeysFile none
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+HostbasedAuthentication no
+PermitEmptyPasswords no
+PermitRootLogin no
+AllowUsers {{ base_ssh_admin_user }}
+PubkeyAcceptedAlgorithms ssh-ed25519-cert-v01@openssh.com,ssh-ed25519
+CASignatureAlgorithms ssh-ed25519
+KexAlgorithms sntrup761x25519-sha512,mlkem768x25519-sha256,curve25519-sha256
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
+MACs hmac-sha2-512-etm@openssh.com
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitUserRC no
+GatewayPorts no
+AllowTcpForwarding {{ base_ssh_allow_tcp_forwarding }}
+{% if base_ssh_permit_open | length > 0 %}
+PermitOpen {{ base_ssh_permit_open | join(' ') }}
+{% else %}
+PermitOpen none
+{% endif %}
+DisableForwarding {{ (base_ssh_allow_tcp_forwarding == 'no') | ternary('yes', 'no') }}
+LoginGraceTime 20
+MaxAuthTries 2
+MaxSessions 4
+ClientAliveInterval 300
+ClientAliveCountMax 2
+LogLevel VERBOSE
+Banner none
+PrintMotd no

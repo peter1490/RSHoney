@@ -1,0 +1,365 @@
+coverage:
+  connection_outcomes:
+    fin by client: 1
+    fin by server: 169
+    open by none: 6
+  distinct_paths: 39
+  exact_share: 0.9808917197452229
+  families:
+  - compiled: 7
+    family: absolute-uri
+    probes:
+    - http-core/absolute-uri-ftp
+    - http-core/absolute-uri-host-missing
+    - http-core/absolute-uri-https
+    - http-core/absolute-uri-no-path
+    - http-core/absolute-uri-other-host
+    - http-core/absolute-uri-proxy
+    - http-core/absolute-uri-self
+  - compiled: 0
+    family: bad-framing
+    probes: []
+  - compiled: 2
+    family: duplicate-header
+    probes:
+    - http-core/host-duplicate
+    - http-core/host-duplicate-same
+  - compiled: 15
+    family: invalid-method
+    probes:
+    - http-core/copy
+    - http-core/h2-prior-knowledge
+    - http-core/lock
+    - http-core/method-brew
+    - http-core/method-digits
+    - http-core/method-long
+    - http-core/method-lowercase
+    - http-core/method-mixed-case
+    - http-core/method-unknown
+    - http-core/mkcol
+    - http-core/move
+    - http-core/propfind-no-body
+    - http-core/propfind-root
+    - http-core/search
+    - http-core/tls-clienthello-no-sni
+    - http-core/tls-garbage
+    - http-core/unlock
+  - compiled: 2
+    family: invalid-version
+    probes:
+    - http-core/h2-prior-knowledge
+    - http-core/http09
+  - compiled: 3
+    family: missing-host
+    probes:
+    - http-core/absolute-uri-host-missing
+    - http-core/h2-prior-knowledge
+    - http-core/http11-no-host
+    - http-core/tls-no-host
+  - compiled: 0
+    family: oversized-header
+    probes: []
+  - compiled: 8
+    family: pipelining
+    probes:
+    - http-core/h2-prior-knowledge
+    - http-core/http10-keepalive
+    - http-core/keepalive-default-11
+    - http-core/keepalive-two
+    - http-core/pipeline-120
+    - http-core/pipeline-head-get
+    - http-core/pipeline-three
+    - http-core/pipeline-two
+    - http-core/tls-keepalive-two
+  - compiled: 0
+    family: slow-or-partial
+    probes: []
+  - compiled: 0
+    family: unknown-header-family
+    probes: []
+  - compiled: 6
+    family: unknown-method-family
+    probes:
+    - http-core/method-brew
+    - http-core/method-digits
+    - http-core/method-long
+    - http-core/method-lowercase
+    - http-core/method-mixed-case
+    - http-core/method-unknown
+  - compiled: 4
+    family: unknown-path-family
+    probes:
+    - http-core/get-404-dir
+    - http-core/get-404-fixed
+    - http-core/get-404-no-ext
+    - http-core/head-404
+    - http-core/tls-get-404
+  generalised_share: 0.01910828025477707
+  methods:
+    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA…(+32 bytes): 1
+    BREW: 1
+    CONNECT: 2
+    COPY: 1
+    DELETE: 1
+    FOO: 1
+    G3T: 1
+    GET: 260
+    GeT: 1
+    HEAD: 6
+    LOCK: 1
+    MKCOL: 1
+    MOVE: 1
+    OPTIONS: 4
+    PATCH: 1
+    POST: 7
+    PRI: 1
+    PROPFIND: 2
+    PUT: 2
+    SEARCH: 1
+    SM: 1
+    TRACE: 2
+    UNLOCK: 1
+    \x00\x00\x12\x04\x00\x00\x00\x00\x00\x00\x01\x00\x00\x10\x00\x00\x03\x00\x00\x00d\x00\x04\x00\x01\x00\x00: 1
+    \x00\x01\x02\x03\x04\x05\x06\x07\x08: 1
+    \x16\x03\x01\x00a\x01\x00\x00]\x03\x03: 1
+    get: 1
+  missing:
+  - bad-framing
+  - oversized-header
+  - slow-or-partial
+  - unknown-header-family
+  probes: 176
+  request_anomalies:
+    absolute-form-target: 7
+    asterisk-form-target: 2
+    authority-form-target: 3
+    duplicate-host: 2
+    http09-simple-request: 1
+    http2-preface: 1
+    missing-host: 4
+    missing-target: 1
+    missing-version: 1
+    non-http: 3
+    pipelined-data: 124
+    trailing-garbage: 1
+    unparseable: 3
+    unusual-version: 1
+  requests: 304
+  response_framing:
+    chunked: 5
+    contentlength: 286
+    incomplete: 6
+    nobody: 2
+    none: 2
+  stateful_flows: 5
+  status_classes:
+    2xx: 231
+    3xx: 6
+    4xx: 62
+  tiers:
+    class: 3
+    exact: 154
+    skipped: 19
+required_facts:
+- note: persona fact admin_email
+  path: admin_email
+- note: host name the reference names without reading it from the request
+  path: canonical_host
+- note: persona fact city
+  path: city
+- note: persona fact content_mtime.epoch_hex
+  path: content_mtime.epoch_hex
+- note: persona fact content_mtime.http_date
+  path: content_mtime.http_date
+- note: persona fact content_mtime.nginx_autoindex
+  path: content_mtime.nginx_autoindex
+- note: persona fact domain
+  path: domain
+- note: persona fact organisation
+  path: organisation
+- note: persona fact phone
+  path: phone
+- note: persona fact server_names
+  path: server_names
+- note: persona fact site_title
+  path: site_title
+- note: persona fact tagline
+  path: tagline
+schema: rsh-lab/coverage@1
+tiers:
+  http-core/absolute-uri-ftp: exact
+  http-core/absolute-uri-host-missing: exact
+  http-core/absolute-uri-https: exact
+  http-core/absolute-uri-no-path: exact
+  http-core/absolute-uri-other-host: exact
+  http-core/absolute-uri-proxy: exact
+  http-core/absolute-uri-self: exact
+  http-core/accept-bogus: exact
+  http-core/accept-json-404: exact
+  http-core/accept-language-fr: exact
+  http-core/accept-none: exact
+  http-core/ae-br: exact
+  http-core/ae-gzip: exact
+  http-core/ae-gzip-html: exact
+  http-core/ae-identity-refused: exact
+  http-core/ae-star: exact
+  http-core/authority-form-get: exact
+  http-core/cache-control-no-cache: exact
+  http-core/connect-external: exact
+  http-core/connect-self: exact
+  http-core/connection-list: exact
+  http-core/connection-upper: exact
+  http-core/cookie-sent: exact
+  http-core/copy: exact
+  http-core/delete-file: exact
+  http-core/dnt-gpc: exact
+  http-core/forwarded-headers: exact
+  http-core/get-404-dir: class
+  http-core/get-404-fixed: class
+  http-core/get-404-no-ext: class
+  http-core/get-about: exact
+  http-core/get-autoindex: exact
+  http-core/get-autoindex-no-slash: exact
+  http-core/get-autoindex-sub: exact
+  http-core/get-contact: exact
+  http-core/get-css: exact
+  http-core/get-csv: exact
+  http-core/get-dir-index: exact
+  http-core/get-dir-no-slash: exact
+  http-core/get-dir-no-slash-query: exact
+  http-core/get-favicon: exact
+  http-core/get-index-html: exact
+  http-core/get-js: exact
+  http-core/get-page-in-dir: exact
+  http-core/get-robots: exact
+  http-core/get-root: exact
+  http-core/get-root-curl: exact
+  http-core/get-root-minimal: exact
+  http-core/get-root-query: exact
+  http-core/get-security-txt: exact
+  http-core/get-sitemap: exact
+  http-core/get-svg: exact
+  http-core/get-txt: exact
+  http-core/get-with-body: exact
+  http-core/h2-prior-knowledge: exact
+  http-core/half-close-after-request: skipped
+  http-core/head-404: exact
+  http-core/head-root: exact
+  http-core/head-with-body: exact
+  http-core/host-addr: exact
+  http-core/host-addr-port: exact
+  http-core/host-dotdot: exact
+  http-core/host-duplicate: exact
+  http-core/host-duplicate-same: exact
+  http-core/host-empty: exact
+  http-core/host-ipv6: exact
+  http-core/host-ipv6-unbracketed: exact
+  http-core/host-localhost: exact
+  http-core/host-long: exact
+  http-core/host-port-empty: exact
+  http-core/host-port-invalid: exact
+  http-core/host-port-mismatch: exact
+  http-core/host-random: exact
+  http-core/host-slash: exact
+  http-core/host-space: exact
+  http-core/host-trailing-dot: exact
+  http-core/host-underscore: exact
+  http-core/host-unknown: exact
+  http-core/host-upper: exact
+  http-core/host-userinfo: exact
+  http-core/http09: exact
+  http-core/http10-host: exact
+  http-core/http10-keepalive: exact
+  http-core/http10-no-host: exact
+  http-core/http11-no-host: exact
+  http-core/if-range-date: exact
+  http-core/if-range-wrong: exact
+  http-core/im-on-404: exact
+  http-core/im-star: exact
+  http-core/im-wrong: exact
+  http-core/ims-asctime: exact
+  http-core/ims-epoch: exact
+  http-core/ims-future: exact
+  http-core/ims-invalid: exact
+  http-core/ims-on-dir: exact
+  http-core/ims-past: exact
+  http-core/ims-persona-a: exact
+  http-core/ims-persona-b: exact
+  http-core/ims-rfc850: exact
+  http-core/inm-list: exact
+  http-core/inm-star: exact
+  http-core/inm-unquoted: exact
+  http-core/inm-weak: exact
+  http-core/inm-wrong: exact
+  http-core/ius-future: exact
+  http-core/ius-past: exact
+  http-core/keepalive-default-11: exact
+  http-core/keepalive-timeout: exact
+  http-core/keepalive-two: exact
+  http-core/lock: exact
+  http-core/method-brew: exact
+  http-core/method-digits: exact
+  http-core/method-long: exact
+  http-core/method-lowercase: exact
+  http-core/method-mixed-case: exact
+  http-core/method-unknown: exact
+  http-core/mkcol: exact
+  http-core/move: exact
+  http-core/options-root: exact
+  http-core/options-star: exact
+  http-core/options-static: exact
+  http-core/patch-root: exact
+  http-core/pipeline-120: exact
+  http-core/pipeline-head-get: exact
+  http-core/pipeline-three: exact
+  http-core/pipeline-two: exact
+  http-core/post-404: exact
+  http-core/post-chunked: exact
+  http-core/post-empty: exact
+  http-core/post-expect-100: exact
+  http-core/post-no-length: exact
+  http-core/post-root: exact
+  http-core/post-static: exact
+  http-core/propfind-no-body: exact
+  http-core/propfind-root: exact
+  http-core/put-file: exact
+  http-core/put-root: exact
+  http-core/range-first: exact
+  http-core/range-head: exact
+  http-core/range-invalid: exact
+  http-core/range-many: exact
+  http-core/range-multi: exact
+  http-core/range-on-404: exact
+  http-core/range-on-dir: exact
+  http-core/range-open: exact
+  http-core/range-reversed: exact
+  http-core/range-suffix: exact
+  http-core/range-unit: exact
+  http-core/range-unsatisfiable: exact
+  http-core/referer: exact
+  http-core/search: exact
+  http-core/te-trailers: exact
+  http-core/tls-autoindex: skipped
+  http-core/tls-clienthello-no-sni: skipped
+  http-core/tls-dir-redirect: skipped
+  http-core/tls-garbage: skipped
+  http-core/tls-get-404: skipped
+  http-core/tls-get-robots: skipped
+  http-core/tls-get-root: skipped
+  http-core/tls-head-root: skipped
+  http-core/tls-host-mismatch: skipped
+  http-core/tls-http10-no-host: skipped
+  http-core/tls-idle: skipped
+  http-core/tls-keepalive-two: skipped
+  http-core/tls-no-host: skipped
+  http-core/tls-options: skipped
+  http-core/tls-plain-http: skipped
+  http-core/tls-plain-http10: skipped
+  http-core/tls-sni-addr-like: skipped
+  http-core/tls-sni-other: skipped
+  http-core/trace-max-forwards: exact
+  http-core/trace-root: exact
+  http-core/unlock: exact
+  http-core/upgrade-h2c: exact
+  http-core/upgrade-tls: exact
+  http-core/upgrade-websocket: exact

@@ -1,0 +1,160 @@
+# Dex: OIDC provider for local sign-in testing. DEVELOPMENT ONLY.
+#
+# The image's entrypoint renders this file with gomplate before Dex reads it,
+# so the getenv template calls below pull values from the environment set in
+# deploy/dev/compose.yaml (itself fed by deploy/dev/.env or .env.example).
+#
+# Accounts: one per role of docs/05 §4, plus a second Deception and a second
+# Admin account to exercise the two-person rule (◐). All accounts are fake,
+# live under the reserved `.test` TLD, and share one development password:
+#
+#     rshoney-dev-only
+#
+# (bcrypt, cost 10, below). Roles are carried in the `groups` claim (request
+# the `groups` scope). See deploy/dev/README.md for the role/group table.
+#
+# Not modelled here: MFA, named grants beyond one example group, account
+# lifecycle. Production sign-in uses the organisation's identity provider.
+
+issuer: {{ getenv "OIDC_ISSUER" "http://127.0.0.1:5556/dex" }}
+
+storage:
+  # In-memory: sessions and refresh tokens vanish on restart, which is fine
+  # for development and keeps the container stateless.
+  type: memory
+
+web:
+  http: 0.0.0.0:5556
+  # Browser origins allowed to call the token and userinfo endpoints (SPA
+  # code exchange with PKCE). Vite dev server, Vite preview, console image.
+  allowedOrigins:
+    - http://127.0.0.1:5173
+    - http://localhost:5173
+    - http://127.0.0.1:4173
+    - http://localhost:4173
+    - http://127.0.0.1:8080
+    - http://localhost:8080
+  headers:
+    X-Frame-Options: DENY
+    X-Content-Type-Options: nosniff
+    Referrer-Policy: no-referrer
+
+telemetry:
+  http: 0.0.0.0:5558
+
+logger:
+  level: info
+  format: json
+
+oauth2:
+  skipApprovalScreen: true
+  responseTypes: [code]
+  pkce:
+    # Every authorization-code flow must use PKCE (S256 only).
+    enforce: true
+    codeChallengeMethodsSupported: [S256]
+
+expiry:
+  idTokens: 1h
+  signingKeys: 24h
+  refreshTokens:
+    validIfNotUsedFor: 24h
+    absoluteLifetime: 72h
+
+enablePasswordDB: true
+
+staticClients:
+  # Admin console (single-page app): public client, authorization code + PKCE.
+  # No redirectURIs: Dex then accepts any http://localhost or
+  # http://127.0.0.1 redirect for a public client, whatever port or path the
+  # console uses in development.
+  - id: rsh-console
+    name: RSHoney console (development)
+    public: true
+
+  # Command line (rsh-cli): public client, device authorization grant.
+  - id: rsh-cli
+    name: RSHoney CLI (development)
+    public: true
+
+  # Control-plane API. Console and CLI may request tokens whose audience is
+  # the API with the scope `audience:server:client_id:rsh-api`.
+  - id: rsh-api
+    name: RSHoney API (development)
+    secret: {{ getenv "OIDC_API_CLIENT_SECRET" }}
+    trustedPeers: [rsh-console, rsh-cli]
+    redirectURIs:
+      - http://127.0.0.1:8081/oidc/callback
+
+  # Grafana in the optional `monitoring` profile.
+  - id: rsh-grafana
+    name: Grafana (development)
+    secret: {{ getenv "OIDC_GRAFANA_CLIENT_SECRET" }}
+    redirectURIs:
+      - http://127.0.0.1:{{ getenv "GRAFANA_PORT" "3000" }}/login/generic_oauth
+      - http://localhost:{{ getenv "GRAFANA_PORT" "3000" }}/login/generic_oauth
+
+staticPasswords:
+  - email: viewer@rsh-dev.test
+    username: viewer
+    name: Dev Viewer
+    userID: 00000000-0000-4000-8000-000000000001
+    hash: "$2y$10$nxnpFfDUUZGV2C6rLuVaDen.jXuYP0.OyuNF5raexBPs2133ypGFe"
+    groups: [rsh-viewer]
+
+  - email: analyst@rsh-dev.test
+    username: analyst
+    name: Dev Analyst
+    userID: 00000000-0000-4000-8000-000000000002
+    hash: "$2y$10$nxnpFfDUUZGV2C6rLuVaDen.jXuYP0.OyuNF5raexBPs2133ypGFe"
+    groups: [rsh-analyst]
+
+  - email: intel@rsh-dev.test
+    username: intel
+    name: Dev Intel
+    userID: 00000000-0000-4000-8000-000000000003
+    hash: "$2y$10$nxnpFfDUUZGV2C6rLuVaDen.jXuYP0.OyuNF5raexBPs2133ypGFe"
+    # Example of a named grant (○ in docs/05 §4): clear-text attempted passwords.
+    groups: [rsh-intel, rsh-grant-cleartext-passwords]
+
+  - email: detection@rsh-dev.test
+    username: detection
+    name: Dev Detection
+    userID: 00000000-0000-4000-8000-000000000004
+    hash: "$2y$10$nxnpFfDUUZGV2C6rLuVaDen.jXuYP0.OyuNF5raexBPs2133ypGFe"
+    groups: [rsh-detection]
+
+  - email: deception@rsh-dev.test
+    username: deception
+    name: Dev Deception
+    userID: 00000000-0000-4000-8000-000000000005
+    hash: "$2y$10$nxnpFfDUUZGV2C6rLuVaDen.jXuYP0.OyuNF5raexBPs2133ypGFe"
+    groups: [rsh-deception]
+
+  - email: deception2@rsh-dev.test
+    username: deception2
+    name: Dev Deception (second approver)
+    userID: 00000000-0000-4000-8000-000000000006
+    hash: "$2y$10$nxnpFfDUUZGV2C6rLuVaDen.jXuYP0.OyuNF5raexBPs2133ypGFe"
+    groups: [rsh-deception]
+
+  - email: admin@rsh-dev.test
+    username: admin
+    name: Dev Admin
+    userID: 00000000-0000-4000-8000-000000000007
+    hash: "$2y$10$nxnpFfDUUZGV2C6rLuVaDen.jXuYP0.OyuNF5raexBPs2133ypGFe"
+    groups: [rsh-admin]
+
+  - email: admin2@rsh-dev.test
+    username: admin2
+    name: Dev Admin (second approver)
+    userID: 00000000-0000-4000-8000-000000000008
+    hash: "$2y$10$nxnpFfDUUZGV2C6rLuVaDen.jXuYP0.OyuNF5raexBPs2133ypGFe"
+    groups: [rsh-admin]
+
+  - email: auditor@rsh-dev.test
+    username: auditor
+    name: Dev Auditor
+    userID: 00000000-0000-4000-8000-000000000009
+    hash: "$2y$10$nxnpFfDUUZGV2C6rLuVaDen.jXuYP0.OyuNF5raexBPs2133ypGFe"
+    groups: [rsh-auditor]

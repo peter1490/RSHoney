@@ -1,0 +1,196 @@
+# UNVERIFIED — not captured from a reference system
+#
+# "Lumen NAS" is an invented embedded file server. Every text, code choice and limit below was
+# made up to exercise the engine (strict CRLF, literal Telnet bytes, upper-case-only verbs,
+# DOS-style listings, MLST/MLSD, no TLS, no anonymous access, a leaked internal passive
+# address). It describes no real product and must not be deployed as a decoy profile.
+identity:
+  hostname: LUMEN-NAS
+wire:
+  verbs_case_insensitive: false
+  line_ending: crlf_only
+  reply_line_ending: crlf
+  telnet: literal
+  skip_extra_spaces: true
+  trim_trailing_whitespace: true
+  pipelining:
+    extra_input: discard
+    flush: when_input_drained
+greeting:
+  delay_ms: 250
+  reply:
+    code: 220
+    text:
+      - "Lumen NAS file service"
+      - "Authorised users only"
+limits:
+  line_max: 256
+  over_long_line: { action: disconnect, reply: { code: 500, text: "Lumen: line rejected" } }
+  argument_anomaly_len: 128
+  max_failed_logins: 2
+  max_session_input_bytes: 262144
+  max_session_secs: 900
+  write_timeout_secs: 20
+  max_upload_bytes: 1024
+  max_listing_entries: 200
+  data_chunk_bytes: 1024
+  max_path_bytes: 255
+timeouts:
+  idle_secs: 60
+  data_connect_secs: 10
+  data_stall_secs: 30
+  tls_handshake_secs: 10
+replies:
+  unknown_command: { code: 500, text: "Lumen: bad command" }
+  not_implemented: { code: 502, text: "Lumen: not supported" }
+  syntax_error: { code: 501, text: "Lumen: bad parameter" }
+  missing_argument: { code: 501, text: "Lumen: parameter required" }
+  empty_line: { code: 500, text: "Lumen: empty command" }
+  permission_denied: { code: 550, text: "Lumen: access is denied" }
+  idle_timeout: { code: 421, text: "Lumen: timeout" }
+pre_login:
+  allowed: [SYST, FEAT, QUIT]
+  reply: { code: 530, text: "Lumen: not logged in" }
+  unknown: { code: 530, text: "Lumen: not logged in" }
+login:
+  user_ok: { code: 331, text: "Lumen: password required" }
+  logged_in: { code: 230, text: "Lumen: logged in" }
+  failed: { code: 530, text: "Lumen: login failed" }
+  pass_without_user: { code: 503, text: "Lumen: send USER" }
+  already_logged_in: { code: 503, text: "Lumen: already logged in" }
+  user_after_login: { code: 503, text: "Lumen: already logged in" }
+  check_delay: { min_ms: 100, max_ms: 300 }
+  home: "/"
+  chroot: false
+  writable: true
+paths:
+  backslash_separator: true
+  empty_argument: invalid
+  dotdot_above_root: fail
+listing:
+  line: "{mtime} {size_or_dir:>14} {name}"
+  recent_date: "[month]-[day]-[year repr:last_two]  [hour repr:12]:[minute][period]"
+  old_date: "[month]-[day]-[year repr:last_two]  [hour repr:12]:[minute][period]"
+  recent_window_secs: 15552000
+  future_tolerance_secs: 0
+  utc_offset_minutes: 60
+  line_ending: crlf
+  sort: dirs_first
+  hidden: always
+  dot_entries: false
+  flags: ignore
+  dir_size_text: "<DIR>"
+  link_arrow: ""
+  missing: { code: 550, text: "Lumen: path not found" }
+  nlst_prefix: false
+mlst:
+  facts:
+    - { fact: type, name: Type, default: true }
+    - { fact: size, name: Size, default: true }
+    - { fact: modify, name: Modify, default: true }
+    - { fact: perm, name: Perm, default: true }
+    - { fact: unix.mode, name: UNIX.mode, default: false }
+  type_values: { file: file, dir: dir, cdir: cdir, pdir: pdir, link: OS.unix=symlink }
+  modify_format: "[year][month][day][hour][minute][second]"
+  perm: { file: r, file_writable: rwadf, dir: el, dir_writable: elcmpf }
+  mlsd_cdir: true
+  mlsd_pdir: false
+  mlst_code: 250
+  mlst_first: "Lumen facts:"
+  mlst_last: "Lumen end"
+  mlst_path: absolute
+  not_found: { code: 550, text: "Lumen: path not found" }
+  mlsd_not_dir: { code: 501, text: "Lumen: not a folder" }
+  mlsd:
+    opening_ascii: { code: 150, text: "Lumen: opening data for MLSD" }
+    opening_binary: { code: 150, text: "Lumen: opening data for MLSD" }
+    complete: { code: 226, text: "Lumen: MLSD complete" }
+  opts_ok: { code: 200, text: "MLST OPTS {facts}" }
+passive:
+  pasv: { code: 227, text: "Lumen passive ({pasv})." }
+  announce: { kind: fixed, address: 10.20.30.40 }
+  port_range: { min: 50000, max: 50099 }
+  pasv_on_ipv6: { code: 500, text: "Lumen: bad command" }
+  epsv_bad_protocol: { code: 500, text: "Lumen: bad command" }
+  epsv_all: { code: 500, text: "Lumen: bad command" }
+  after_epsv_all: { code: 500, text: "Lumen: bad command" }
+  unavailable: { code: 421, text: "Lumen: no data port" }
+  check_peer: false
+  bad_peer: { code: 425, text: "Lumen: wrong peer" }
+active:
+  port: { code: 200, text: "Lumen: PORT ok" }
+  bad_syntax: { code: 501, text: "Lumen: bad PORT" }
+  eprt_bad_protocol: { code: 501, text: "Lumen: bad PORT" }
+  refuse_privileged: { code: 504, text: "Lumen: port refused" }
+transfer:
+  list:
+    opening_ascii: { code: 125, text: "Lumen: data open, sending list" }
+    opening_binary: { code: 125, text: "Lumen: data open, sending list" }
+    complete: { code: 226, text: "Lumen: list complete" }
+  retr:
+    opening_ascii: { code: 125, text: "Lumen: data open, sending" }
+    opening_binary: { code: 125, text: "Lumen: data open, sending" }
+    complete: { code: 226, text: "Lumen: transfer complete" }
+  stor:
+    opening_ascii: { code: 125, text: "Lumen: data open, receiving" }
+    opening_binary: { code: 125, text: "Lumen: data open, receiving" }
+    complete: { code: 226, text: "Lumen: transfer complete" }
+  stou_name: "LUMEN{rand_HEX:4}"
+  mark_before_connect: true
+  no_data_connection: { code: 425, text: "Lumen: no data connection" }
+  cant_open: { code: 425, text: "Lumen: cannot open data connection" }
+  aborted: { code: 426, text: "Lumen: connection closed, transfer aborted" }
+  not_found: { code: 550, text: "Lumen: file not found" }
+  is_directory: { code: 550, text: "Lumen: that is a folder" }
+  upload_denied: { code: 550, text: "Lumen: access is denied" }
+  over_cap: { action: truncate }
+  ascii_download: none
+  ascii_upload: none
+commands:
+  syst: { code: 215, text: "UNIX emulated by Lumen" }
+  feat:
+    plain:
+      code: 211
+      continuation: bare
+      text:
+        - "Extensions:"
+        - " MDTM"
+        - " MLST Type*;Size*;Modify*;Perm*;UNIX.mode;"
+        - " SIZE"
+        - "END"
+  quit: { code: 221, text: "Lumen: goodbye" }
+  noop: { code: 200, text: "Lumen: ok" }
+  pwd: { code: 257, text: "\"{cwd_quoted}\" is current folder." }
+  cwd:
+    ok: { code: 250, text: "Lumen: folder changed" }
+    fail: { code: 550, text: "Lumen: folder not found" }
+  cdup:
+    ok: { code: 250, text: "Lumen: folder changed" }
+    fail: { code: 550, text: "Lumen: folder not found" }
+  size:
+    ok: { code: 213, text: "{size}" }
+    fail: { code: 550, text: "Lumen: file not found" }
+    ascii_refused: { code: 550, text: "Lumen: SIZE needs binary type" }
+  mdtm:
+    ok: { code: 213, text: "{mtime}" }
+    fail: { code: 550, text: "Lumen: file not found" }
+    format: "[year][month][day][hour][minute][second]"
+    utc_offset_minutes: 0
+  rest:
+    ok: { code: 350, text: "Lumen: restart at {offset}" }
+    bad: { code: 501, text: "Lumen: bad restart" }
+  type:
+    ascii: { code: 200, text: "Lumen: type set to A" }
+    image: { code: 200, text: "Lumen: type set to I" }
+    local8: { code: 200, text: "Lumen: type set to L 8" }
+    unknown: { code: 501, text: "Lumen: bad type" }
+  abor:
+    idle: { code: 226, text: "Lumen: ABOR ok" }
+    aborted: { code: 426, text: "Lumen: transfer aborted" }
+    success: { code: 226, text: "Lumen: ABOR ok" }
+  opts:
+    utf8_on: { code: 200, text: "Lumen: UTF8 on" }
+    utf8_off: { code: 200, text: "Lumen: UTF8 off" }
+    unknown: { code: 501, text: "Lumen: bad option" }
+custom_commands:
+  CLNT: { code: 200, text: "Lumen: noted" }

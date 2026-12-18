@@ -1,0 +1,7 @@
+HTTP/1.1 200 OK
+Content-Type: application/octet-stream
+Content-Length: 116
+
+# store d70d3259 on gw-edge-01
+admin:admin-hash-for-dcy-illustrative:0
+svc-backup:backup-key-for-dcy-illustrative:1

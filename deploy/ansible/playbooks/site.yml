@@ -1,0 +1,35 @@
+---
+# Converges every long-lived host. Run from the bastion (the controller):
+#   ansible-playbook playbooks/site.yml --check --diff   # first, always
+#   ansible-playbook playbooks/site.yml
+# Sensors are images (playbooks/sensor-image.yml), not converged in place.
+
+- name: Bastion (the single administration path)
+  hosts: bastion
+  become: true
+  roles:
+    - role: base
+    - role: bastion
+
+- name: Fetch egress host
+  hosts: fetch_proxy
+  become: true
+  roles:
+    - role: base
+    - role: fetch_proxy
+
+- name: Farm nodes
+  hosts: farm
+  become: true
+  serial: 1
+  roles:
+    - role: base
+    - role: farm
+
+- name: Twin hosts
+  hosts: twin_host
+  become: true
+  serial: 1
+  roles:
+    - role: base
+    - role: twin_host

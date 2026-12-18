@@ -1,0 +1,1353 @@
+# Persona of MySQL 8.4.13 LTS (official image), captured from the Golden Lab reference
+# `mysql-8.4.13` on 2026-12-16. Every observable value below was read from a capture of that
+# reference; PROVENANCE.md says where each came from and lists what is assumed. The values
+# tied to one installation (host name, server UUID, RSA key) are the lab persona's
+# (Northwind Trading, fictional) or freshly generated: a deployment must replace them.
+facts:
+  version: "8.4.13"
+  version_comment: "MySQL Community Server - GPL"
+  hostname: nwt-db01
+  server_uuid: "3e067676-f93c-11f1-b23f-d74331fa16f7"
+  # Start of the server for {uptime} (COM_STATISTICS); a deployment sets its own.
+  boot_unix: "1797403200"
+greeting:
+  layout:
+    - u8: 10
+    - cstr: "{fact.version}"
+    - conn_id
+    - scramble: [0, 8]
+    - u8: 0
+    - caps_low
+    - charset
+    - status
+    - caps_high
+    - scramble_len_plus_one
+    - zeros: 10
+    - scramble: [8, 20]
+    - u8: 0
+    - default_plugin
+  # 0xdfffffff: every flag but bit 29.
+  capabilities: [long_password, found_rows, long_flag, connect_with_db, no_schema, compress, odbc, local_files, ignore_space, protocol_41, interactive, ssl, ignore_sigpipe, transactions, reserved, secure_connection, multi_statements, multi_results, ps_multi_results, plugin_auth, connect_attrs, plugin_auth_lenenc_client_data, can_handle_expired_passwords, session_track, deprecate_eof, optional_resultset_metadata, zstd_compression_algorithm, query_attributes, multi_factor_authentication, ssl_verify_server_cert, remember_options]
+  # Advertised by the reference; not implemented by the engine (a client that asks for one
+  # of them is answered as if it had not).
+  advertised_only: [optional_resultset_metadata, zstd_compression_algorithm, multi_factor_authentication]
+  charset: 255
+  status: 2
+  scramble:
+    len: 20
+    min: 1
+    max: 127
+    exclude: [36]
+  # Used only when the handler does not number connections (MyServices::with_sequential_ids
+  # reproduces the reference, which counts every connection, failed ones included).
+  connection_id:
+    min: 277
+    max: 430
+  admission: before_greeting
+  early_error_sql_state: true
+tls:
+  # Assumed (not captured): non-TLS bytes after the SSL request are handed to TLS, which fails.
+  early_data:
+    action: carry
+auth:
+  default_plugin: caching_sha2_password
+  rules:
+    # Accounts that do not exist: switch to sha256_password with a fresh scramble, then refuse.
+    - account: unknown
+      plugin: sha256_password
+      switch_scramble: new
+    - plugin: caching_sha2_password
+  switch_scramble: same
+  fast_auth: cached
+  no_plugin_auth_error: auth_protocol_unsupported
+  malformed_scramble: fail
+  change_user: always_switch_new
+  # Lab-only key pair generated for this persona (RSA-2048, like the reference's
+  # auto-generated key); never reuse it in a deployment.
+  key_pair:
+    private_key_pem: |
+      -----BEGIN PRIVATE KEY-----
+      MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCtatx4Yv8mGCYM
+      PXr/UOkFUwkMILb5HIb5Un96xtb42ro8gnN11DS8mi4RR9JGbC0hNvbFWXPiS1Vi
+      4eUO5n/3N5n0dukd+k1MgTflG9E686kEpnv1zQ4roeXWy3jquVocQO/GCfgCHClu
+      L0O2DNOSC6YYuqLopgQK+9QX66Wf3T+euhMByEnm89LVB9D9is+Z1uVAg0NH6NeF
+      aHTdsriAeiXVzWKBesfjRNsmUpgkyGMv2L5QjBHd6iBABswoiml8c08wYq5JNBSF
+      hU4jysunzrtwgobzlXQrMdv2Ovwmcst9Ig+RX3ypP71rLPez+7j8xsz3z5HZWgbQ
+      l9tcvQoNAgMBAAECggEAIPSyYkR59ZzYOjJC2htftS3TBdV/wDaeJep6JHR+LPuw
+      McietZE21nK8d3c9LDnpl6rQ2a9GuQYU+34vYBYI0ovj+5PPeG11XCkgXK9dI0Vj
+      5OjYnN0zqLITMi8n0v+XctAaYPnLAmekrfZYeVPVryb8kS2CwRCvqwCxjTwwlQEP
+      +iAa0osAuyqaYRYluwpyXhx47EfkzWgx+/qorV2TWOXRTla6W5BxHxGn0bvR0vLN
+      YWLzBj8DpWMcTUUUO4Z8YnZQ1s/Vhtuja5manC0EMRyubl0yLA8xWZDMk5MtCh20
+      eRhAJ8eZQncfeCPf2htZ0BNcck3fGh1kjJ6mQf91cQKBgQDkc0jk5DV+iMA1cBo+
+      aICMi2h2Gsxknj0RiT4HiOwLr/pO9rRBTnOu1G2SEvC/DZwZphDexa1oD7x7pGju
+      +1gAamSl5b+K3zrqPJ9tkdNzRUYYRt16LjVVvvS/gggigiCintyNWPsTnax1rrNe
+      pyhituDQd0KHfwEZp9MIx3yktQKBgQDCVJn45WPxwCi1pSFlIbFtBzMKUhsyNkF3
+      UXHaE2/4b6mH1cFbR/9tV8DkrY+h955mnpCvc1ArUsWsPxdyGBUnCgwLbYvKl7bz
+      z0EIlax6H3yM3BlbzI1HlruVAA8H8iWQatIeeja8mWfuc3JqAsKBFxoNHgkR9V82
+      emCumUk++QKBgQDVa2IY+52CFW1DPvQ1g1k8c2xmkYiLI0032bgKP/8MuB0msdEa
+      BZmLJccrJOimA6fmSj8ObywdwD28YI7rXAINeVeHqIf1y6/1bicerJIW6Quf2GxG
+      HW8UKO3rDyZcXqbwZWrz3cHJxI597nSBo7XV6rVB63hKrvqvJhq/4+Vs1QKBgH2L
+      MGnGsFnG/cXT544xRTGdnBDH2IAI4yRVfosXUZgbc1eo9aCmE9MtBRX3Nrq5gSDk
+      wa5HffxvHftYSypPeqLc78kWPWBlwTEjrO0B3QqMeud5bfyLWp5sN8Vb41oLys7Q
+      4+wCoogXRziaZskr/UJujUr6I3vxnFBSoVFLADHpAoGAehYcQKtM3RYSefxExKwy
+      yhjOkhXaQQMOa6GyzXRAetY5k8dw3qVv6r/YjqS2ckNQihhLyjRC1lZ2cpWyn4Bk
+      cEY3BUdIUYI6ELdLiUCZF+3AxmFAtsbyZZINU60USEdGPtRs23tDEg8zCU6Wu16q
+      wKyMMvPyV7fSAt9SWOdZBso=
+      -----END PRIVATE KEY-----
+    public_key_pem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArWrceGL/JhgmDD16/1Dp
+      BVMJDCC2+RyG+VJ/esbW+Nq6PIJzddQ0vJouEUfSRmwtITb2xVlz4ktVYuHlDuZ/
+      9zeZ9HbpHfpNTIE35RvROvOpBKZ79c0OK6Hl1st46rlaHEDvxgn4Ahwpbi9DtgzT
+      kgumGLqi6KYECvvUF+uln90/nroTAchJ5vPS1QfQ/YrPmdblQINDR+jXhWh03bK4
+      gHol1c1igXrH40TbJlKYJMhjL9i+UIwR3eogQAbMKIppfHNPMGKuSTQUhYVOI8rL
+      p867cIKG85V0KzHb9jr8JnLLfSIPkV98qT+9ayz3s/u4/MbM98+R2VoG0JfbXL0K
+      DQIDAQAB
+      -----END PUBLIC KEY-----
+compression:
+  # The reference advertises `compress`; the compressed protocol itself was not captured.
+  zlib: true
+  min_length: 50
+  level: 6
+session:
+  databases: [information_schema, mysql, northwind_erp, performance_schema, sys]
+  database_access:
+    - users: [erp_app]
+      databases: [information_schema, northwind_erp, performance_schema]
+  autocommit: true
+  track:
+    schema: true
+    state_change: false
+    system_variables: true
+    login_schema: true
+  set_option_reply: end
+  # Format observed; the counters other than Uptime are a fixed snapshot (heuristic).
+  statistics: "Uptime: {uptime}  Threads: 2  Questions: {conn_id}  Slow queries: 0  Opens: 210  Flush tables: 3  Open tables: 129  Queries per second avg: 0.212"
+  param_column:
+    catalog: def
+    name: "?"
+    charset: 255
+    length: 65532
+    type: var_string
+    flags: 0
+    decimals: 31
+  prepare_miss: error
+  diagnostics:
+    carry: true
+  # With autocommit off, SELECT @@character_set_results and SELECT DATABASE() leave the
+  # status at 0x0000 (session-state-erp). Which other statements open a transaction is
+  # assumed: those that name a table.
+  implicit_transaction_words: [from, into, update, table, join]
+  # BEGIN derived (derive.py persona): SHOW VARIABLES, SET SESSION … = DEFAULT, SELECT @@…
+  variables:
+    - { name: activate_all_roles_on_login, value: "OFF", set_error: global_variable, values: &boolean { "1": "ON", "0": "OFF", "on": "ON", "off": "OFF", "true": "ON", "false": "OFF" } }
+    - { name: admin_address, value: "", read_only: true }
+    - { name: admin_port, value: "33062", read_only: true }
+    - { name: admin_ssl_ca, value: "", set_error: global_variable }
+    - { name: admin_ssl_capath, value: "", set_error: global_variable }
+    - { name: admin_ssl_cert, value: "", set_error: global_variable }
+    - { name: admin_ssl_cipher, value: "", set_error: global_variable }
+    - { name: admin_ssl_crl, value: "", set_error: global_variable }
+    - { name: admin_ssl_crlpath, value: "", set_error: global_variable }
+    - { name: admin_ssl_key, value: "", set_error: global_variable }
+    - { name: admin_tls_ciphersuites, value: "", set_error: global_variable }
+    - { name: admin_tls_version, value: "TLSv1.2,TLSv1.3", set_error: global_variable }
+    - { name: authentication_policy, value: "*,,", set_error: global_variable }
+    - { name: auto_generate_certs, value: "ON", read_only: true, values: *boolean }
+    - { name: auto_increment_increment, value: "1" }
+    - { name: auto_increment_offset, value: "1" }
+    - { name: autocommit, value: "ON", track: true, values: *boolean }
+    - { name: automatic_sp_privileges, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: back_log, value: "151", read_only: true }
+    - { name: basedir, value: "/usr/", read_only: true }
+    - { name: big_tables, value: "OFF", values: *boolean }
+    - { name: bind_address, value: "*", read_only: true }
+    - { name: binlog_cache_size, value: "32768", set_error: global_variable }
+    - { name: binlog_checksum, value: "CRC32", set_error: global_variable }
+    - { name: binlog_direct_non_transactional_updates, value: "OFF", set_error: variable_admin_required, set_error_exempt: &admins [root], values: *boolean }
+    - { name: binlog_encryption, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: binlog_error_action, value: "ABORT_SERVER", set_error: global_variable }
+    - { name: binlog_expire_logs_auto_purge, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: binlog_expire_logs_seconds, value: "2592000", set_error: global_variable }
+    - { name: binlog_format, value: "ROW", set_error: variable_admin_required, set_error_exempt: *admins }
+    - { name: binlog_group_commit_sync_delay, value: "0", set_error: global_variable }
+    - { name: binlog_group_commit_sync_no_delay_count, value: "0", set_error: global_variable }
+    - { name: binlog_gtid_simple_recovery, value: "ON", read_only: true, values: *boolean }
+    - { name: binlog_max_flush_queue_time, value: "0", set_error: global_variable }
+    - { name: binlog_order_commits, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: binlog_rotate_encryption_master_key_at_startup, value: "OFF", read_only: true, values: *boolean }
+    - { name: binlog_row_event_max_size, value: "8192", read_only: true }
+    - { name: binlog_row_image, value: "FULL", set_error: variable_admin_required, set_error_exempt: *admins }
+    - { name: binlog_row_metadata, value: "MINIMAL", set_error: global_variable }
+    - { name: binlog_row_value_options, value: "", set_error: variable_admin_required, set_error_exempt: *admins }
+    - { name: binlog_rows_query_log_events, value: "OFF", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean }
+    - { name: binlog_stmt_cache_size, value: "32768", set_error: global_variable }
+    - { name: binlog_transaction_compression, value: "OFF", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean }
+    - { name: binlog_transaction_compression_level_zstd, value: "3", set_error: variable_admin_required, set_error_exempt: *admins }
+    - { name: binlog_transaction_dependency_history_size, value: "25000", set_error: global_variable }
+    - { name: block_encryption_mode, value: "aes-128-ecb" }
+    - { name: build_id, value: "8f7b5f24517bbc74a4df8b956f55c6d3f2285495", read_only: true }
+    - { name: bulk_insert_buffer_size, value: "8388608", set_error: variable_admin_required, set_error_exempt: *admins }
+    - { name: caching_sha2_password_auto_generate_rsa_keys, value: "ON", read_only: true, values: *boolean }
+    - { name: caching_sha2_password_digest_rounds, value: "5000", read_only: true }
+    - { name: caching_sha2_password_private_key_path, value: "private_key.pem", read_only: true }
+    - { name: caching_sha2_password_public_key_path, value: "public_key.pem", read_only: true }
+    - { name: character_set_client, value: "utf8mb4", track: true }
+    - { name: character_set_connection, value: "utf8mb4", track: true }
+    - { name: character_set_database, value: "utf8mb4", set_error: variable_admin_required, set_error_exempt: *admins }
+    - { name: character_set_filesystem, value: "binary", set_error: variable_admin_required, set_error_exempt: *admins }
+    - { name: character_set_results, value: "utf8mb4", track: true, values: { "null": "" } }
+    - { name: character_set_server, value: "utf8mb4" }
+    - { name: character_set_system, value: "utf8mb3", read_only: true }
+    - { name: character_sets_dir, value: "/usr/share/mysql-8.4/charsets/", read_only: true }
+    - { name: check_proxy_users, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: collation_connection, value: "utf8mb4_0900_ai_ci" }
+    - { name: collation_database, value: "utf8mb4_0900_ai_ci", set_warnings: 1 }
+    - { name: collation_server, value: "utf8mb4_0900_ai_ci" }
+    - { name: completion_type, value: "NO_CHAIN" }
+    - { name: concurrent_insert, value: "AUTO", set_error: global_variable }
+    - { name: connect_timeout, value: "10", set_error: global_variable }
+    - { name: connection_memory_chunk_size, value: "8192", set_error: variable_admin_required, set_error_exempt: *admins }
+    - { name: connection_memory_limit, value: "18446744073709551615", set_error: variable_admin_required, set_error_exempt: *admins }
+    - { name: core_file, value: "OFF", read_only: true, values: *boolean }
+    - { name: create_admin_listener_thread, value: "OFF", read_only: true, values: *boolean }
+    - { name: cte_max_recursion_depth, value: "1000" }
+    - { name: datadir, value: "/var/lib/mysql/", read_only: true }
+    - { name: default_collation_for_utf8mb4, value: "utf8mb4_0900_ai_ci", set_warnings: 1 }
+    - { name: default_password_lifetime, value: "0", set_error: global_variable }
+    - { name: default_storage_engine, value: "InnoDB" }
+    - { name: default_table_encryption, value: "OFF", values: *boolean }
+    - { name: default_tmp_storage_engine, value: "InnoDB" }
+    - { name: default_week_format, value: "0" }
+    - { name: delay_key_write, value: "ON", set_error: global_variable }
+    - { name: delayed_insert_limit, value: "100", set_error: global_variable }
+    - { name: delayed_insert_timeout, value: "300", set_error: global_variable }
+    - { name: delayed_queue_size, value: "1000", set_error: global_variable }
+    - { name: disabled_storage_engines, value: "", read_only: true }
+    - { name: disconnect_on_expired_password, value: "ON", read_only: true, values: *boolean }
+    - { name: div_precision_increment, value: "4" }
+    - { name: end_markers_in_json, value: "OFF", values: *boolean }
+    - { name: enforce_gtid_consistency, value: "OFF", set_error: global_variable }
+    - { name: eq_range_index_dive_limit, value: "200" }
+    - { name: error_count, value: "0", read_only: true }
+    - { name: event_scheduler, value: "ON", set_error: global_variable }
+    - { name: explain_format, value: "TRADITIONAL" }
+    - { name: explain_json_format_version, value: "1" }
+    - { name: explicit_defaults_for_timestamp, value: "ON", values: *boolean }
+    - { name: external_user, value: "", read_only: true }
+    - { name: flush, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: flush_time, value: "0", set_error: global_variable }
+    - { name: foreign_key_checks, value: "ON", values: *boolean }
+    - { name: ft_boolean_syntax, value: "+ -><()~*:\"\"&|", set_error: global_variable }
+    - { name: ft_max_word_len, value: "84", read_only: true }
+    - { name: ft_min_word_len, value: "4", read_only: true }
+    - { name: ft_query_expansion_limit, value: "20", read_only: true }
+    - { name: ft_stopword_file, value: "(built-in)", read_only: true }
+    - { name: general_log, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: general_log_file, value: "/var/lib/mysql/{fact.hostname}.log", set_error: global_variable }
+    - { name: generated_random_password_length, value: "20" }
+    - { name: global_connection_memory_limit, value: "18446744073709551615", set_error: global_variable }
+    - { name: global_connection_memory_tracking, value: "OFF", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean }
+    - { name: group_concat_max_len, value: "1024" }
+    - { name: group_replication_consistency, value: "BEFORE_ON_PRIMARY_FAILOVER" }
+    - { name: gtid_executed, value: "", read_only: true }
+    - { name: gtid_executed_compression_period, value: "0", set_error: global_variable }
+    - { name: gtid_mode, value: "OFF", set_error: global_variable }
+    - { name: gtid_next, value: "AUTOMATIC", set_error: variable_admin_required_applier, set_error_exempt: *admins }
+    - { name: gtid_owned, value: "", read_only: true }
+    - { name: gtid_purged, value: "", set_error: global_variable }
+    - { name: have_compress, value: "YES", read_only: true }
+    - { name: have_dynamic_loading, value: "YES", read_only: true }
+    - { name: have_geometry, value: "YES", read_only: true }
+    - { name: have_profiling, value: "YES", read_only: true }
+    - { name: have_query_cache, value: "NO", read_only: true }
+    - { name: have_rtree_keys, value: "YES", read_only: true }
+    - { name: have_statement_timeout, value: "YES", read_only: true }
+    - { name: have_symlink, value: "DISABLED", read_only: true }
+    - { name: histogram_generation_max_mem_size, value: "20000000", set_error: variable_admin_required, set_error_exempt: *admins }
+    - { name: host_cache_size, value: "0", set_error: global_variable }
+    - { name: hostname, value: "{fact.hostname}", read_only: true }
+    - { name: identity, value: "0", default_error: no_default_value }
+    - { name: immediate_server_version, value: "999999", set_error: variable_admin_required_applier, set_error_exempt: *admins }
+    - { name: information_schema_stats_expiry, value: "86400" }
+    - { name: init_connect, value: "", set_error: global_variable }
+    - { name: init_file, value: "", read_only: true }
+    - { name: init_replica, value: "", set_error: global_variable }
+    - { name: init_slave, value: "", set_error: global_variable }
+    - { name: innodb_adaptive_flushing, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: innodb_adaptive_flushing_lwm, value: "10", set_error: global_variable }
+    - { name: innodb_adaptive_hash_index, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_adaptive_hash_index_parts, value: "8", read_only: true }
+    - { name: innodb_adaptive_max_sleep_delay, value: "150000", set_error: global_variable }
+    - { name: innodb_api_bk_commit_interval, value: "5", set_error: global_variable }
+    - { name: innodb_api_disable_rowlock, value: "OFF", read_only: true, values: *boolean }
+    - { name: innodb_api_enable_binlog, value: "OFF", read_only: true, values: *boolean }
+    - { name: innodb_api_enable_mdl, value: "OFF", read_only: true, values: *boolean }
+    - { name: innodb_api_trx_level, value: "0", set_error: global_variable }
+    - { name: innodb_autoextend_increment, value: "64", set_error: global_variable }
+    - { name: innodb_autoinc_lock_mode, value: "2", read_only: true }
+    - { name: innodb_buffer_pool_chunk_size, value: "134217728", read_only: true }
+    - { name: innodb_buffer_pool_dump_at_shutdown, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: innodb_buffer_pool_dump_now, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_buffer_pool_dump_pct, value: "25", set_error: global_variable }
+    - { name: innodb_buffer_pool_filename, value: "ib_buffer_pool", set_error: global_variable }
+    - { name: innodb_buffer_pool_in_core_file, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_buffer_pool_instances, value: "1", read_only: true }
+    - { name: innodb_buffer_pool_load_abort, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_buffer_pool_load_at_startup, value: "ON", read_only: true, values: *boolean }
+    - { name: innodb_buffer_pool_load_now, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_buffer_pool_size, value: "134217728", set_error: global_variable }
+    - { name: innodb_change_buffer_max_size, value: "25", set_error: global_variable }
+    - { name: innodb_change_buffering, value: "none", set_error: global_variable }
+    - { name: innodb_checksum_algorithm, value: "crc32", set_error: global_variable }
+    - { name: innodb_cmp_per_index_enabled, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_commit_concurrency, value: "0", set_error: global_variable }
+    - { name: innodb_compression_failure_threshold_pct, value: "5", set_error: global_variable }
+    - { name: innodb_compression_level, value: "6", set_error: global_variable }
+    - { name: innodb_compression_pad_pct_max, value: "50", set_error: global_variable }
+    - { name: innodb_concurrency_tickets, value: "5000", set_error: global_variable }
+    - { name: innodb_data_file_path, value: "ibdata1:12M:autoextend", read_only: true }
+    - { name: innodb_data_home_dir, value: "", read_only: true }
+    - { name: innodb_ddl_buffer_size, value: "1048576" }
+    - { name: innodb_ddl_threads, value: "4" }
+    - { name: innodb_deadlock_detect, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: innodb_dedicated_server, value: "OFF", read_only: true, values: *boolean }
+    - { name: innodb_default_row_format, value: "dynamic", set_error: global_variable }
+    - { name: innodb_directories, value: "", read_only: true }
+    - { name: innodb_disable_sort_file_cache, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_doublewrite, value: "ON", set_error: global_variable }
+    - { name: innodb_doublewrite_batch_size, value: "0", read_only: true }
+    - { name: innodb_doublewrite_dir, value: "", read_only: true }
+    - { name: innodb_doublewrite_files, value: "2", read_only: true }
+    - { name: innodb_doublewrite_pages, value: "128", read_only: true }
+    - { name: innodb_extend_and_initialize, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: innodb_fast_shutdown, value: "1", set_error: global_variable }
+    - { name: innodb_file_per_table, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: innodb_fill_factor, value: "100", set_error: global_variable }
+    - { name: innodb_flush_log_at_timeout, value: "1", set_error: global_variable }
+    - { name: innodb_flush_log_at_trx_commit, value: "1", set_error: global_variable }
+    - { name: innodb_flush_method, value: "O_DIRECT", read_only: true }
+    - { name: innodb_flush_neighbors, value: "0", set_error: global_variable }
+    - { name: innodb_flush_sync, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: innodb_flushing_avg_loops, value: "30", set_error: global_variable }
+    - { name: innodb_force_load_corrupted, value: "OFF", read_only: true, values: *boolean }
+    - { name: innodb_force_recovery, value: "0", read_only: true }
+    - { name: innodb_fsync_threshold, value: "0", set_error: global_variable }
+    - { name: innodb_ft_aux_table, value: "", set_error: global_variable }
+    - { name: innodb_ft_cache_size, value: "8000000", read_only: true }
+    - { name: innodb_ft_enable_diag_print, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_ft_enable_stopword, value: "ON", values: *boolean }
+    - { name: innodb_ft_max_token_size, value: "84", read_only: true }
+    - { name: innodb_ft_min_token_size, value: "3", read_only: true }
+    - { name: innodb_ft_num_word_optimize, value: "2000", set_error: global_variable }
+    - { name: innodb_ft_result_cache_limit, value: "2000000000", set_error: global_variable }
+    - { name: innodb_ft_server_stopword_table, value: "", set_error: global_variable }
+    - { name: innodb_ft_sort_pll_degree, value: "2", read_only: true }
+    - { name: innodb_ft_total_cache_size, value: "640000000", read_only: true }
+    - { name: innodb_ft_user_stopword_table, value: "" }
+    - { name: innodb_idle_flush_pct, value: "100", set_error: global_variable }
+    - { name: innodb_io_capacity, value: "10000", set_error: global_variable }
+    - { name: innodb_io_capacity_max, value: "20000", set_error: global_variable }
+    - { name: innodb_lock_wait_timeout, value: "50" }
+    - { name: innodb_log_buffer_size, value: "67108864", set_error: global_variable }
+    - { name: innodb_log_checksums, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: innodb_log_compressed_pages, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: innodb_log_file_size, value: "50331648", read_only: true }
+    - { name: innodb_log_files_in_group, value: "2", read_only: true }
+    - { name: innodb_log_group_home_dir, value: "./", read_only: true }
+    - { name: innodb_log_spin_cpu_abs_lwm, value: "80", set_error: global_variable }
+    - { name: innodb_log_spin_cpu_pct_hwm, value: "50", set_error: global_variable }
+    - { name: innodb_log_wait_for_flush_spin_hwm, value: "400", set_error: global_variable }
+    - { name: innodb_log_write_ahead_size, value: "8192", set_error: global_variable }
+    - { name: innodb_log_writer_threads, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: innodb_lru_scan_depth, value: "1024", set_error: global_variable }
+    - { name: innodb_max_dirty_pages_pct, value: "90.000000", set_error: global_variable }
+    - { name: innodb_max_dirty_pages_pct_lwm, value: "10.000000", set_error: global_variable }
+    - { name: innodb_max_purge_lag, value: "0", set_error: global_variable }
+    - { name: innodb_max_purge_lag_delay, value: "0", set_error: global_variable }
+    - { name: innodb_max_undo_log_size, value: "1073741824", set_error: global_variable }
+    - { name: innodb_monitor_disable, value: "", set_error: global_variable }
+    - { name: innodb_monitor_enable, value: "", set_error: global_variable }
+    - { name: innodb_monitor_reset, value: "", set_error: global_variable }
+    - { name: innodb_monitor_reset_all, value: "", set_error: global_variable }
+    - { name: innodb_old_blocks_pct, value: "37", set_error: global_variable }
+    - { name: innodb_old_blocks_time, value: "1000", set_error: global_variable }
+    - { name: innodb_online_alter_log_max_size, value: "134217728", set_error: global_variable }
+    - { name: innodb_open_files, value: "4000", read_only: true }
+    - { name: innodb_optimize_fulltext_only, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_page_cleaners, value: "1", read_only: true }
+    - { name: innodb_page_size, value: "16384", read_only: true }
+    - { name: innodb_parallel_read_threads, value: "4" }
+    - { name: innodb_print_all_deadlocks, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_print_ddl_logs, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_purge_batch_size, value: "300", set_error: global_variable }
+    - { name: innodb_purge_rseg_truncate_frequency, value: "128", set_error: global_variable }
+    - { name: innodb_purge_threads, value: "1", read_only: true }
+    - { name: innodb_random_read_ahead, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_read_ahead_threshold, value: "56", set_error: global_variable }
+    - { name: innodb_read_io_threads, value: "7", read_only: true }
+    - { name: innodb_read_only, value: "OFF", read_only: true, values: *boolean }
+    - { name: innodb_redo_log_archive_dirs, value: "", set_error: global_variable }
+    - { name: innodb_redo_log_capacity, value: "104857600", set_error: global_variable }
+    - { name: innodb_redo_log_encrypt, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_replication_delay, value: "0", set_error: global_variable }
+    - { name: innodb_rollback_on_timeout, value: "OFF", read_only: true, values: *boolean }
+    - { name: innodb_rollback_segments, value: "128", set_error: global_variable }
+    - { name: innodb_segment_reserve_factor, value: "12.500000", set_error: global_variable }
+    - { name: innodb_sort_buffer_size, value: "1048576", read_only: true }
+    - { name: innodb_spin_wait_delay, value: "6", set_error: global_variable }
+    - { name: innodb_spin_wait_pause_multiplier, value: "50", set_error: global_variable }
+    - { name: innodb_stats_auto_recalc, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: innodb_stats_include_delete_marked, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_stats_method, value: "nulls_equal", set_error: global_variable }
+    - { name: innodb_stats_on_metadata, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_stats_persistent, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: innodb_stats_persistent_sample_pages, value: "20", set_error: global_variable }
+    - { name: innodb_stats_transient_sample_pages, value: "8", set_error: global_variable }
+    - { name: innodb_status_output, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_status_output_locks, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_strict_mode, value: "ON", values: *boolean }
+    - { name: innodb_sync_array_size, value: "1", read_only: true }
+    - { name: innodb_sync_spin_loops, value: "30", set_error: global_variable }
+    - { name: innodb_table_locks, value: "ON", values: *boolean }
+    - { name: innodb_temp_data_file_path, value: "ibtmp1:12M:autoextend", read_only: true }
+    - { name: innodb_temp_tablespaces_dir, value: "./#innodb_temp/", read_only: true }
+    - { name: innodb_thread_concurrency, value: "0", set_error: global_variable }
+    - { name: innodb_thread_sleep_delay, value: "10000", set_error: global_variable }
+    - { name: innodb_tmpdir, value: "" }
+    - { name: innodb_undo_directory, value: "./", read_only: true }
+    - { name: innodb_undo_log_encrypt, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: innodb_undo_log_truncate, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: innodb_undo_tablespaces, value: "2", set_error: global_variable }
+    - { name: innodb_use_fdatasync, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: innodb_use_native_aio, value: "ON", read_only: true, values: *boolean }
+    - { name: innodb_validate_tablespace_paths, value: "ON", read_only: true, values: *boolean }
+    - { name: innodb_version, value: "8.4.13", read_only: true }
+    - { name: innodb_write_io_threads, value: "4", read_only: true }
+    - { name: insert_id, value: "0", default_error: no_default_value }
+    - { name: interactive_timeout, value: "28800" }
+    - { name: internal_tmp_mem_storage_engine, value: "TempTable", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
+    - { name: join_buffer_size, value: "262144" }
+    - { name: keep_files_on_create, value: "OFF", values: *boolean }
+    - { name: key_buffer_size, value: "8388608", set_error: global_variable }
+    - { name: key_cache_age_threshold, value: "300", set_error: global_variable }
+    - { name: key_cache_block_size, value: "1024", set_error: global_variable }
+    - { name: key_cache_division_limit, value: "100", set_error: global_variable }
+    - { name: keyring_operations, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: large_files_support, value: "ON", read_only: true, values: *boolean }
+    - { name: large_page_size, value: "0", read_only: true }
+    - { name: large_pages, value: "OFF", read_only: true, values: *boolean }
+    - { name: last_insert_id, value: "0", default_error: no_default_value }
+    - { name: lc_messages, value: "en_US" }
+    - { name: lc_messages_dir, value: "/usr/share/mysql-8.4/", read_only: true }
+    - { name: lc_time_names, value: "en_US" }
+    - { name: license, value: "GPL", read_only: true }
+    - { name: local_infile, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: lock_wait_timeout, value: "31536000" }
+    - { name: locked_in_memory, value: "OFF", read_only: true, values: *boolean }
+    - { name: log_bin, value: "ON", read_only: true, values: *boolean }
+    - { name: log_bin_basename, value: "/var/lib/mysql/binlog", read_only: true }
+    - { name: log_bin_index, value: "/var/lib/mysql/binlog.index", read_only: true }
+    - { name: log_bin_trust_function_creators, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: log_error, value: "stderr", read_only: true }
+    - { name: log_error_services, value: "log_filter_internal; log_sink_internal", set_error: global_variable }
+    - { name: log_error_suppression_list, value: "", set_error: global_variable }
+    - { name: log_error_verbosity, value: "2", set_error: global_variable }
+    - { name: log_output, value: "FILE", set_error: global_variable }
+    - { name: log_queries_not_using_indexes, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: log_raw, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: log_replica_updates, value: "ON", read_only: true, values: *boolean }
+    - { name: log_slave_updates, value: "ON", read_only: true, values: *boolean }
+    - { name: log_slow_admin_statements, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: log_slow_extra, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: log_slow_replica_statements, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: log_slow_slave_statements, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: log_statements_unsafe_for_binlog, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: log_throttle_queries_not_using_indexes, value: "0", set_error: global_variable }
+    - { name: log_timestamps, value: "UTC", set_error: global_variable }
+    - { name: long_query_time, value: "10.000000" }
+    - { name: low_priority_updates, value: "OFF", set_error: variable_admin_required_no_super, set_error_exempt: *admins, values: *boolean }
+    - { name: lower_case_file_system, value: "OFF", read_only: true, values: *boolean }
+    - { name: lower_case_table_names, value: "0", read_only: true }
+    - { name: mandatory_roles, value: "", set_error: global_variable }
+    - { name: master_verify_checksum, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: max_allowed_packet, value: "67108864", set_error: session_read_only }
+    - { name: max_binlog_cache_size, value: "18446744073709547520", set_error: global_variable }
+    - { name: max_binlog_size, value: "1073741824", set_error: global_variable }
+    - { name: max_binlog_stmt_cache_size, value: "18446744073709547520", set_error: global_variable }
+    - { name: max_connect_errors, value: "100", set_error: global_variable }
+    - { name: max_connections, value: "151", set_error: global_variable }
+    - { name: max_delayed_threads, value: "20", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
+    - { name: max_digest_length, value: "1024", read_only: true }
+    - { name: max_error_count, value: "1024", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
+    - { name: max_execution_time, value: "0" }
+    - { name: max_heap_table_size, value: "16777216" }
+    - { name: max_insert_delayed_threads, value: "20", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
+    - { name: max_join_size, value: "18446744073709551615" }
+    - { name: max_length_for_sort_data, value: "4096", set_warnings: 1 }
+    - { name: max_points_in_geometry, value: "65536" }
+    - { name: max_prepared_stmt_count, value: "16382", set_error: global_variable }
+    - { name: max_relay_log_size, value: "0", set_error: global_variable }
+    - { name: max_seeks_for_key, value: "18446744073709551615" }
+    - { name: max_sort_length, value: "1024" }
+    - { name: max_sp_recursion_depth, value: "0" }
+    - { name: max_user_connections, value: "0", set_error: session_read_only }
+    - { name: max_write_lock_count, value: "18446744073709551615", set_error: global_variable }
+    - { name: min_examined_row_limit, value: "0", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
+    - { name: myisam_data_pointer_size, value: "6", set_error: global_variable }
+    - { name: myisam_max_sort_file_size, value: "9223372036853727232", set_error: global_variable }
+    - { name: myisam_mmap_size, value: "18446744073709551615", read_only: true }
+    - { name: myisam_recover_options, value: "OFF", read_only: true }
+    - { name: myisam_sort_buffer_size, value: "8388608" }
+    - { name: myisam_stats_method, value: "nulls_unequal" }
+    - { name: myisam_use_mmap, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: mysql_native_password_proxy_users, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: mysqlx_bind_address, value: "*", read_only: true }
+    - { name: mysqlx_compression_algorithms, value: "DEFLATE_STREAM,LZ4_MESSAGE,ZSTD_STREAM", set_error: global_variable }
+    - { name: mysqlx_connect_timeout, value: "30", set_error: global_variable }
+    - { name: mysqlx_deflate_default_compression_level, value: "3", set_error: global_variable }
+    - { name: mysqlx_deflate_max_client_compression_level, value: "5", set_error: global_variable }
+    - { name: mysqlx_document_id_unique_prefix, value: "0", set_error: global_variable }
+    - { name: mysqlx_enable_hello_notice, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: mysqlx_idle_worker_thread_timeout, value: "60", set_error: global_variable }
+    - { name: mysqlx_interactive_timeout, value: "28800", set_error: global_variable }
+    - { name: mysqlx_lz4_default_compression_level, value: "2", set_error: global_variable }
+    - { name: mysqlx_lz4_max_client_compression_level, value: "8", set_error: global_variable }
+    - { name: mysqlx_max_allowed_packet, value: "67108864", set_error: global_variable }
+    - { name: mysqlx_max_connections, value: "100", set_error: global_variable }
+    - { name: mysqlx_min_worker_threads, value: "2", set_error: global_variable }
+    - { name: mysqlx_port, value: "33060", read_only: true }
+    - { name: mysqlx_port_open_timeout, value: "0", read_only: true }
+    - { name: mysqlx_read_timeout, value: "30" }
+    - { name: mysqlx_socket, value: "/var/run/mysqld/mysqlx.sock", read_only: true }
+    - { name: mysqlx_ssl_ca, value: "", read_only: true }
+    - { name: mysqlx_ssl_capath, value: "", read_only: true }
+    - { name: mysqlx_ssl_cert, value: "", read_only: true }
+    - { name: mysqlx_ssl_cipher, value: "", read_only: true }
+    - { name: mysqlx_ssl_crl, value: "", read_only: true }
+    - { name: mysqlx_ssl_crlpath, value: "", read_only: true }
+    - { name: mysqlx_ssl_key, value: "", read_only: true }
+    - { name: mysqlx_wait_timeout, value: "28800" }
+    - { name: mysqlx_write_timeout, value: "60" }
+    - { name: mysqlx_zstd_default_compression_level, value: "3", set_error: global_variable }
+    - { name: mysqlx_zstd_max_client_compression_level, value: "11", set_error: global_variable }
+    - { name: net_buffer_length, value: "16384", set_error: session_read_only }
+    - { name: net_read_timeout, value: "30" }
+    - { name: net_retry_count, value: "10" }
+    - { name: net_write_timeout, value: "60" }
+    - { name: ngram_token_size, value: "2", read_only: true }
+    - { name: offline_mode, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: old_alter_table, value: "OFF", values: *boolean }
+    - { name: open_files_limit, value: "1048576", read_only: true }
+    - { name: optimizer_max_subgraph_pairs, value: "100000" }
+    - { name: optimizer_prune_level, value: "1" }
+    - { name: optimizer_search_depth, value: "62" }
+    - { name: optimizer_switch, value: "index_merge=on,index_merge_union=on,index_merge_sort_union=on,index_merge_intersection=on,engine_condition_pushdown=on,index_condition_pushdown=on,mrr=on,mrr_cost_based=on,block_nested_loop=on,batched_key_access=off,materialization=on,semijoin=on,loosescan=on,firstmatch=on,duplicateweedout=on,subquery_materialization_cost_based=on,use_index_extensions=on,condition_fanout_filter=on,derived_merge=on,use_invisible_indexes=off,skip_scan=on,hash_join=on,subquery_to_derived=off,prefer_ordering_index=on,hypergraph_optimizer=off,derived_condition_pushdown=on,hash_set_operations=on" }
+    - { name: optimizer_trace, value: "enabled=off,one_line=off" }
+    - { name: optimizer_trace_features, value: "greedy_search=on,range_optimizer=on,dynamic_range=on,repeated_subselect=on" }
+    - { name: optimizer_trace_limit, value: "1" }
+    - { name: optimizer_trace_max_mem_size, value: "1048576" }
+    - { name: optimizer_trace_offset, value: "-1" }
+    - { name: original_commit_timestamp, value: "36028797018963968", set_error: variable_admin_required_applier, set_error_exempt: *admins }
+    - { name: original_server_version, value: "999999", set_error: variable_admin_required_applier, set_error_exempt: *admins }
+    - { name: parser_max_mem_size, value: "18446744073709551615" }
+    - { name: partial_revokes, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: password_history, value: "0", set_error: global_variable }
+    - { name: password_require_current, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: password_reuse_interval, value: "0", set_error: global_variable }
+    - { name: performance_schema, value: "ON", read_only: true, values: *boolean }
+    - { name: performance_schema_accounts_size, value: "-1", read_only: true }
+    - { name: performance_schema_digests_size, value: "10000", read_only: true }
+    - { name: performance_schema_error_size, value: "5566", read_only: true }
+    - { name: performance_schema_events_stages_history_long_size, value: "10000", read_only: true }
+    - { name: performance_schema_events_stages_history_size, value: "10", read_only: true }
+    - { name: performance_schema_events_statements_history_long_size, value: "10000", read_only: true }
+    - { name: performance_schema_events_statements_history_size, value: "10", read_only: true }
+    - { name: performance_schema_events_transactions_history_long_size, value: "10000", read_only: true }
+    - { name: performance_schema_events_transactions_history_size, value: "10", read_only: true }
+    - { name: performance_schema_events_waits_history_long_size, value: "10000", read_only: true }
+    - { name: performance_schema_events_waits_history_size, value: "10", read_only: true }
+    - { name: performance_schema_hosts_size, value: "-1", read_only: true }
+    - { name: performance_schema_max_cond_classes, value: "150", read_only: true }
+    - { name: performance_schema_max_cond_instances, value: "-1", read_only: true }
+    - { name: performance_schema_max_digest_length, value: "1024", read_only: true }
+    - { name: performance_schema_max_digest_sample_age, value: "60", set_error: global_variable }
+    - { name: performance_schema_max_file_classes, value: "80", read_only: true }
+    - { name: performance_schema_max_file_handles, value: "32768", read_only: true }
+    - { name: performance_schema_max_file_instances, value: "-1", read_only: true }
+    - { name: performance_schema_max_index_stat, value: "-1", read_only: true }
+    - { name: performance_schema_max_logger_classes, value: "80", read_only: true }
+    - { name: performance_schema_max_memory_classes, value: "470", read_only: true }
+    - { name: performance_schema_max_metadata_locks, value: "-1", read_only: true }
+    - { name: performance_schema_max_meter_classes, value: "30", read_only: true }
+    - { name: performance_schema_max_metric_classes, value: "600", read_only: true }
+    - { name: performance_schema_max_mutex_classes, value: "350", read_only: true }
+    - { name: performance_schema_max_mutex_instances, value: "-1", read_only: true }
+    - { name: performance_schema_max_prepared_statements_instances, value: "-1", read_only: true }
+    - { name: performance_schema_max_program_instances, value: "-1", read_only: true }
+    - { name: performance_schema_max_rwlock_classes, value: "100", read_only: true }
+    - { name: performance_schema_max_rwlock_instances, value: "-1", read_only: true }
+    - { name: performance_schema_max_socket_classes, value: "10", read_only: true }
+    - { name: performance_schema_max_socket_instances, value: "-1", read_only: true }
+    - { name: performance_schema_max_sql_text_length, value: "1024", read_only: true }
+    - { name: performance_schema_max_stage_classes, value: "175", read_only: true }
+    - { name: performance_schema_max_statement_classes, value: "220", read_only: true }
+    - { name: performance_schema_max_statement_stack, value: "10", read_only: true }
+    - { name: performance_schema_max_table_handles, value: "-1", read_only: true }
+    - { name: performance_schema_max_table_instances, value: "-1", read_only: true }
+    - { name: performance_schema_max_table_lock_stat, value: "-1", read_only: true }
+    - { name: performance_schema_max_thread_classes, value: "100", read_only: true }
+    - { name: performance_schema_max_thread_instances, value: "-1", read_only: true }
+    - { name: performance_schema_session_connect_attrs_size, value: "512", read_only: true }
+    - { name: performance_schema_setup_actors_size, value: "-1", read_only: true }
+    - { name: performance_schema_setup_objects_size, value: "-1", read_only: true }
+    - { name: performance_schema_show_processlist, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: performance_schema_users_size, value: "-1", read_only: true }
+    - { name: persist_only_admin_x509_subject, value: "", read_only: true }
+    - { name: persist_sensitive_variables_in_plaintext, value: "ON", read_only: true, values: *boolean }
+    - { name: persisted_globals_load, value: "ON", read_only: true, values: *boolean }
+    - { name: pid_file, value: "/var/run/mysqld/mysqld.pid", read_only: true }
+    - { name: plugin_dir, value: "/usr/lib64/mysql/plugin/", read_only: true }
+    - { name: port, value: "3306", read_only: true }
+    - { name: preload_buffer_size, value: "32768", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
+    - { name: print_identified_with_as_hex, value: "OFF", values: *boolean }
+    - { name: profiling, value: "OFF", values: *boolean, set_warnings: 1 }
+    - { name: profiling_history_size, value: "15", set_warnings: 1 }
+    - { name: protocol_compression_algorithms, value: "zlib,zstd,uncompressed", set_error: global_variable }
+    - { name: protocol_version, value: "10", read_only: true }
+    - { name: proxy_user, value: "", read_only: true }
+    - { name: pseudo_replica_mode, value: "OFF", set_error: variable_admin_required_applier, set_error_exempt: *admins, values: *boolean }
+    - { name: pseudo_slave_mode, value: "OFF", set_error: variable_admin_required_applier, set_error_exempt: *admins, values: *boolean }
+    - { name: pseudo_thread_id, value: "{conn_id}", set_error: variable_admin_required, set_error_exempt: *admins }
+    - { name: query_alloc_block_size, value: "8192" }
+    - { name: query_prealloc_size, value: "8192", set_warnings: 1 }
+    - { name: rand_seed1, value: "0", default_error: no_default_value }
+    - { name: rand_seed2, value: "0", default_error: no_default_value }
+    - { name: range_alloc_block_size, value: "4096" }
+    - { name: range_optimizer_max_mem_size, value: "8388608" }
+    - { name: rbr_exec_mode, value: "STRICT" }
+    - { name: read_buffer_size, value: "131072" }
+    - { name: read_only, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: read_rnd_buffer_size, value: "262144" }
+    - { name: regexp_stack_limit, value: "8000000", set_error: global_variable }
+    - { name: regexp_time_limit, value: "32", set_error: global_variable }
+    - { name: relay_log, value: "{fact.hostname}-relay-bin", read_only: true }
+    - { name: relay_log_basename, value: "/var/lib/mysql/nwt-db01-relay-bin", read_only: true }
+    - { name: relay_log_index, value: "/var/lib/mysql/{fact.hostname}-relay-bin.index", read_only: true }
+    - { name: relay_log_purge, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: relay_log_recovery, value: "OFF", read_only: true, values: *boolean }
+    - { name: relay_log_space_limit, value: "0", read_only: true }
+    - { name: replica_allow_batching, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: replica_checkpoint_group, value: "512", set_error: global_variable }
+    - { name: replica_checkpoint_period, value: "300", set_error: global_variable }
+    - { name: replica_compressed_protocol, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: replica_exec_mode, value: "STRICT", set_error: global_variable }
+    - { name: replica_load_tmpdir, value: "/tmp", read_only: true }
+    - { name: replica_max_allowed_packet, value: "1073741824", set_error: global_variable }
+    - { name: replica_net_timeout, value: "60", set_error: global_variable }
+    - { name: replica_parallel_type, value: "LOGICAL_CLOCK", set_error: global_variable }
+    - { name: replica_parallel_workers, value: "4", set_error: global_variable }
+    - { name: replica_pending_jobs_size_max, value: "134217728", set_error: global_variable }
+    - { name: replica_preserve_commit_order, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: replica_skip_errors, value: "OFF", read_only: true }
+    - { name: replica_sql_verify_checksum, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: replica_transaction_retries, value: "10", set_error: global_variable }
+    - { name: replica_type_conversions, value: "", set_error: global_variable }
+    - { name: replication_optimize_for_static_plugin_config, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: replication_sender_observe_commit_only, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: report_host, value: "", read_only: true }
+    - { name: report_password, value: "", read_only: true }
+    - { name: report_port, value: "3306", read_only: true }
+    - { name: report_user, value: "", read_only: true }
+    - { name: require_row_format, value: "OFF", values: *boolean }
+    - { name: require_secure_transport, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: restrict_fk_on_non_standard_key, value: "ON", values: *boolean, set_warnings: 1 }
+    - { name: resultset_metadata, value: "FULL" }
+    - { name: rpl_read_size, value: "8192", set_error: global_variable }
+    - { name: rpl_stop_replica_timeout, value: "31536000", set_error: global_variable }
+    - { name: rpl_stop_slave_timeout, value: "31536000", set_error: global_variable }
+    - { name: schema_definition_cache, value: "256", set_error: global_variable }
+    - { name: secondary_engine_cost_threshold, value: "100000.000000" }
+    - { name: secure_file_priv, value: "/var/lib/mysql-files/", read_only: true }
+    - { name: select_into_buffer_size, value: "131072", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
+    - { name: select_into_disk_sync, value: "OFF", values: *boolean }
+    - { name: select_into_disk_sync_delay, value: "0", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
+    - { name: server_id, value: "1", set_error: global_variable }
+    - { name: server_id_bits, value: "32", set_error: global_variable }
+    - { name: server_uuid, value: "{fact.server_uuid}", read_only: true }
+    - { name: session_track_gtids, value: "OFF" }
+    - { name: session_track_schema, value: "ON", values: *boolean }
+    - { name: session_track_state_change, value: "OFF", values: *boolean }
+    - { name: session_track_system_variables, value: "time_zone,autocommit,character_set_client,character_set_results,character_set_connection" }
+    - { name: session_track_transaction_info, value: "OFF" }
+    - { name: set_operations_buffer_size, value: "262144" }
+    - { name: sha256_password_auto_generate_rsa_keys, value: "ON", read_only: true, values: *boolean }
+    - { name: sha256_password_private_key_path, value: "private_key.pem", read_only: true }
+    - { name: sha256_password_proxy_users, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: sha256_password_public_key_path, value: "public_key.pem", read_only: true }
+    - { name: show_create_table_skip_secondary_engine, value: "OFF", values: *boolean }
+    - { name: show_create_table_verbosity, value: "OFF", values: *boolean }
+    - { name: show_gipk_in_create_table_and_information_schema, value: "ON", values: *boolean }
+    - { name: skip_external_locking, value: "ON", read_only: true, values: *boolean }
+    - { name: skip_name_resolve, value: "ON", read_only: true, values: *boolean }
+    - { name: skip_networking, value: "OFF", read_only: true, values: *boolean }
+    - { name: skip_replica_start, value: "OFF", read_only: true, values: *boolean }
+    - { name: skip_show_database, value: "OFF", read_only: true, values: *boolean }
+    - { name: skip_slave_start, value: "OFF", read_only: true, values: *boolean }
+    - { name: slave_allow_batching, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: slave_checkpoint_group, value: "512", set_error: global_variable }
+    - { name: slave_checkpoint_period, value: "300", set_error: global_variable }
+    - { name: slave_compressed_protocol, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: slave_exec_mode, value: "STRICT", set_error: global_variable }
+    - { name: slave_load_tmpdir, value: "/tmp", read_only: true }
+    - { name: slave_max_allowed_packet, value: "1073741824", set_error: global_variable }
+    - { name: slave_net_timeout, value: "60", set_error: global_variable }
+    - { name: slave_parallel_type, value: "LOGICAL_CLOCK", set_error: global_variable }
+    - { name: slave_parallel_workers, value: "4", set_error: global_variable }
+    - { name: slave_pending_jobs_size_max, value: "134217728", set_error: global_variable }
+    - { name: slave_preserve_commit_order, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: slave_skip_errors, value: "OFF", read_only: true }
+    - { name: slave_sql_verify_checksum, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: slave_transaction_retries, value: "10", set_error: global_variable }
+    - { name: slave_type_conversions, value: "", set_error: global_variable }
+    - { name: slow_launch_time, value: "2", set_error: global_variable }
+    - { name: slow_query_log, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: slow_query_log_file, value: "/var/lib/mysql/{fact.hostname}-slow.log", set_error: global_variable }
+    - { name: socket, value: "/var/run/mysqld/mysqld.sock", read_only: true }
+    - { name: sort_buffer_size, value: "262144" }
+    - { name: source_verify_checksum, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: sql_auto_is_null, value: "OFF", values: *boolean }
+    - { name: sql_big_selects, value: "ON", values: *boolean }
+    - { name: sql_buffer_result, value: "OFF", values: *boolean }
+    - { name: sql_generate_invisible_primary_key, value: "OFF", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean }
+    - { name: sql_log_bin, value: "ON", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean }
+    - { name: sql_log_off, value: "OFF", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean }
+    - { name: sql_mode, value: "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION" }
+    - { name: sql_notes, value: "ON", values: *boolean }
+    - { name: sql_quote_show_create, value: "ON", values: *boolean }
+    - { name: sql_replica_skip_counter, value: "0", set_error: global_variable }
+    - { name: sql_require_primary_key, value: "OFF", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean }
+    - { name: sql_safe_updates, value: "OFF", values: *boolean }
+    - { name: sql_select_limit, value: "18446744073709551615" }
+    - { name: sql_slave_skip_counter, value: "0", set_error: global_variable }
+    - { name: sql_warnings, value: "OFF", values: *boolean }
+    - { name: ssl_ca, value: "ca.pem", set_error: global_variable }
+    - { name: ssl_capath, value: "", set_error: global_variable }
+    - { name: ssl_cert, value: "server-cert.pem", set_error: global_variable }
+    - { name: ssl_cipher, value: "", set_error: global_variable }
+    - { name: ssl_crl, value: "", set_error: global_variable }
+    - { name: ssl_crlpath, value: "", set_error: global_variable }
+    - { name: ssl_fips_mode, value: "OFF", read_only: true }
+    - { name: ssl_key, value: "server-key.pem", set_error: global_variable }
+    - { name: ssl_session_cache_mode, value: "ON", set_error: global_variable, values: *boolean }
+    - { name: ssl_session_cache_timeout, value: "300", set_error: global_variable }
+    - { name: statement_id, value: "150", read_only: true }
+    - { name: stored_program_cache, value: "256", set_error: global_variable }
+    - { name: stored_program_definition_cache, value: "256", set_error: global_variable }
+    - { name: super_read_only, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: sync_binlog, value: "1", set_error: global_variable }
+    - { name: sync_master_info, value: "10000", set_error: global_variable }
+    - { name: sync_relay_log, value: "10000", set_error: global_variable }
+    - { name: sync_relay_log_info, value: "10000", set_error: global_variable }
+    - { name: sync_source_info, value: "10000", set_error: global_variable }
+    - { name: system_time_zone, value: "UTC", read_only: true }
+    - { name: table_definition_cache, value: "2000", set_error: global_variable }
+    - { name: table_encryption_privilege_check, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: table_open_cache, value: "4000", set_error: global_variable }
+    - { name: table_open_cache_instances, value: "16", read_only: true }
+    - { name: tablespace_definition_cache, value: "256", set_error: global_variable }
+    - { name: temptable_max_mmap, value: "0", set_error: global_variable }
+    - { name: temptable_max_ram, value: "1073741824", set_error: global_variable }
+    - { name: temptable_use_mmap, value: "OFF", set_error: global_variable, values: *boolean }
+    - { name: terminology_use_previous, value: "NONE", set_warnings: 1 }
+    - { name: thread_cache_size, value: "9", set_error: global_variable }
+    - { name: thread_handling, value: "one-thread-per-connection", read_only: true }
+    - { name: thread_stack, value: "1048576", read_only: true }
+    - { name: time_zone, value: "SYSTEM", track: true }
+    - { name: timestamp, value: "{now_unix}.{now:[subsecond digits:6]}" }
+    - { name: tls_certificates_enforced_validation, value: "OFF", read_only: true, values: *boolean }
+    - { name: tls_ciphersuites, value: "", set_error: global_variable }
+    - { name: tls_version, value: "TLSv1.2,TLSv1.3", set_error: global_variable }
+    - { name: tmp_table_size, value: "16777216" }
+    - { name: tmpdir, value: "/tmp", read_only: true }
+    - { name: transaction_alloc_block_size, value: "8192" }
+    - { name: transaction_allow_batching, value: "OFF", values: *boolean }
+    - { name: transaction_isolation, value: "REPEATABLE-READ" }
+    - { name: transaction_prealloc_size, value: "4096", set_warnings: 1 }
+    - { name: transaction_read_only, value: "OFF", values: *boolean }
+    - { name: unique_checks, value: "ON", values: *boolean }
+    - { name: updatable_views_with_limit, value: "YES" }
+    - { name: use_secondary_engine, value: "ON" }
+    - { name: version, value: "{fact.version}", read_only: true }
+    - { name: version_comment, value: "{fact.version_comment}", read_only: true }
+    - { name: version_compile_machine, value: "aarch64", read_only: true }
+    - { name: version_compile_os, value: "Linux", read_only: true }
+    - { name: version_compile_zlib, value: "1.3.2", read_only: true }
+    - { name: version_with_update, value: "8.4.13.1", read_only: true }
+    - { name: wait_timeout, value: "28800" }
+    - { name: warning_count, value: "0", read_only: true }
+    - { name: windowing_use_high_precision, value: "ON", values: *boolean }
+    - { name: xa_detach_on_prepare, value: "ON", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean }
+  # END derived
+limits:
+  # max_allowed_packet of the reference.
+  max_payload: 67108864
+  # Above max_allowed_packet: not captured, the engine closes.
+  oversized:
+    action: close
+  max_attrs: 64
+  max_statements: 16
+  max_tokens: 8192
+  max_prepared: 16382
+  max_params: 65535
+  max_upload_bytes: 1048576
+  max_input_bytes: 134217728
+  max_event_bytes: 4096
+  max_auth_rounds: 6
+timeouts:
+  # connect_timeout = 10 s; the error was captured (corpus probe `idle`).
+  connect:
+    ms: 10000
+    error: net_read_timeout
+  # wait_timeout = 28800 s, read from the session variable (SET SESSION wait_timeout = 2).
+  wait:
+    ms: 28800000
+    error: client_idle_disconnected
+    variable: wait_timeout
+  session_ms: 28800000
+pacing:
+  auth_ok_ms: 0
+  auth_failure_ms: 0
+  query_ms: [0, 0]
+clock:
+  utc_offset_minutes: 0
+protocol:
+  out_of_order_seq: expected
+  require_protocol_41: true
+  # From the opcode sweep (scenario opcode-sweep-erp) and unknown-commands-erp, as erp_app.
+  command_errors:
+    0: unknown_command
+    5: unknown_command
+    6: unknown_command
+    7: unknown_command
+    8: unknown_command
+    10: unknown_command
+    11: unknown_command
+    12: unknown_command
+    13: super_required
+    15: unknown_command
+    16: unknown_command
+    18: replication_slave_required
+    19: unknown_command
+    20: unknown_command
+    21: register_replica_denied
+    29: unknown_command
+    30: replication_slave_required
+    32: backup_admin_required
+    33: group_replication_stream_denied
+  # An empty packet (scenario empty-command) and COM_FIELD_LIST alone (opcode-sweep-erp).
+  empty_packet_error: unknown_command
+  empty_body_errors:
+    4: malformed_packet
+  # COM_INIT_DB "nosuchdb\0" is refused for 'nosuchdb' (commands-erp).
+  init_db_until_nul: true
+  # The login after an SSL request is read with the SSL request's flags (tls-caps-mismatch).
+  tls_response_caps: ssl_request
+# BEGIN derived charsets: derive.py <charset-sweep.json> charsets (see PROVENANCE.md)
+charsets:
+  # information_schema.COLLATIONS and CHARACTER_SETS on the reference; the handshake
+  # sweep (one login per collation byte) refused exactly these character sets.
+  refused_client:
+    ucs2: client_charset_refused
+    utf16: client_charset_refused
+    utf16le: client_charset_refused
+    utf32: client_charset_refused
+  client_charset_variables: [character_set_client, character_set_connection, character_set_results]
+  client_collation_variables: [collation_connection]
+  results_variable: character_set_results
+  linked:
+    - { charset: character_set_connection, collation: collation_connection }
+  sets:
+    armscii8: { default_collation: armscii8_general_ci, maxlen: 1 }
+    ascii: { default_collation: ascii_general_ci, maxlen: 1 }
+    big5: { default_collation: big5_chinese_ci, maxlen: 2 }
+    binary: { default_collation: binary, maxlen: 1 }
+    cp1250: { default_collation: cp1250_general_ci, maxlen: 1 }
+    cp1251: { default_collation: cp1251_general_ci, maxlen: 1 }
+    cp1256: { default_collation: cp1256_general_ci, maxlen: 1 }
+    cp1257: { default_collation: cp1257_general_ci, maxlen: 1 }
+    cp850: { default_collation: cp850_general_ci, maxlen: 1 }
+    cp852: { default_collation: cp852_general_ci, maxlen: 1 }
+    cp866: { default_collation: cp866_general_ci, maxlen: 1 }
+    cp932: { default_collation: cp932_japanese_ci, maxlen: 2 }
+    dec8: { default_collation: dec8_swedish_ci, maxlen: 1 }
+    eucjpms: { default_collation: eucjpms_japanese_ci, maxlen: 3 }
+    euckr: { default_collation: euckr_korean_ci, maxlen: 2 }
+    gb18030: { default_collation: gb18030_chinese_ci, maxlen: 4 }
+    gb2312: { default_collation: gb2312_chinese_ci, maxlen: 2 }
+    gbk: { default_collation: gbk_chinese_ci, maxlen: 2 }
+    geostd8: { default_collation: geostd8_general_ci, maxlen: 1 }
+    greek: { default_collation: greek_general_ci, maxlen: 1 }
+    hebrew: { default_collation: hebrew_general_ci, maxlen: 1 }
+    hp8: { default_collation: hp8_english_ci, maxlen: 1 }
+    keybcs2: { default_collation: keybcs2_general_ci, maxlen: 1 }
+    koi8r: { default_collation: koi8r_general_ci, maxlen: 1 }
+    koi8u: { default_collation: koi8u_general_ci, maxlen: 1 }
+    latin1: { default_collation: latin1_swedish_ci, maxlen: 1 }
+    latin2: { default_collation: latin2_general_ci, maxlen: 1 }
+    latin5: { default_collation: latin5_turkish_ci, maxlen: 1 }
+    latin7: { default_collation: latin7_general_ci, maxlen: 1 }
+    macce: { default_collation: macce_general_ci, maxlen: 1 }
+    macroman: { default_collation: macroman_general_ci, maxlen: 1 }
+    sjis: { default_collation: sjis_japanese_ci, maxlen: 2 }
+    swe7: { default_collation: swe7_swedish_ci, maxlen: 1 }
+    tis620: { default_collation: tis620_thai_ci, maxlen: 1 }
+    ucs2: { default_collation: ucs2_general_ci, maxlen: 2 }
+    ujis: { default_collation: ujis_japanese_ci, maxlen: 3 }
+    utf16: { default_collation: utf16_general_ci, maxlen: 4 }
+    utf16le: { default_collation: utf16le_general_ci, maxlen: 4 }
+    utf32: { default_collation: utf32_general_ci, maxlen: 4 }
+    utf8mb3: { default_collation: utf8mb3_general_ci, maxlen: 3 }
+    utf8mb4: { default_collation: utf8mb4_0900_ai_ci, maxlen: 4 }
+  collations:
+    - { id: 1, charset: big5, name: big5_chinese_ci }
+    - { id: 2, charset: latin2, name: latin2_czech_cs }
+    - { id: 3, charset: dec8, name: dec8_swedish_ci }
+    - { id: 4, charset: cp850, name: cp850_general_ci }
+    - { id: 5, charset: latin1, name: latin1_german1_ci }
+    - { id: 6, charset: hp8, name: hp8_english_ci }
+    - { id: 7, charset: koi8r, name: koi8r_general_ci }
+    - { id: 8, charset: latin1, name: latin1_swedish_ci }
+    - { id: 9, charset: latin2, name: latin2_general_ci }
+    - { id: 10, charset: swe7, name: swe7_swedish_ci }
+    - { id: 11, charset: ascii, name: ascii_general_ci }
+    - { id: 12, charset: ujis, name: ujis_japanese_ci }
+    - { id: 13, charset: sjis, name: sjis_japanese_ci }
+    - { id: 14, charset: cp1251, name: cp1251_bulgarian_ci }
+    - { id: 15, charset: latin1, name: latin1_danish_ci }
+    - { id: 16, charset: hebrew, name: hebrew_general_ci }
+    - { id: 18, charset: tis620, name: tis620_thai_ci }
+    - { id: 19, charset: euckr, name: euckr_korean_ci }
+    - { id: 20, charset: latin7, name: latin7_estonian_cs }
+    - { id: 21, charset: latin2, name: latin2_hungarian_ci }
+    - { id: 22, charset: koi8u, name: koi8u_general_ci }
+    - { id: 23, charset: cp1251, name: cp1251_ukrainian_ci }
+    - { id: 24, charset: gb2312, name: gb2312_chinese_ci }
+    - { id: 25, charset: greek, name: greek_general_ci }
+    - { id: 26, charset: cp1250, name: cp1250_general_ci }
+    - { id: 27, charset: latin2, name: latin2_croatian_ci }
+    - { id: 28, charset: gbk, name: gbk_chinese_ci }
+    - { id: 29, charset: cp1257, name: cp1257_lithuanian_ci }
+    - { id: 30, charset: latin5, name: latin5_turkish_ci }
+    - { id: 31, charset: latin1, name: latin1_german2_ci }
+    - { id: 32, charset: armscii8, name: armscii8_general_ci }
+    - { id: 33, charset: utf8mb3, name: utf8mb3_general_ci }
+    - { id: 34, charset: cp1250, name: cp1250_czech_cs }
+    - { id: 35, charset: ucs2, name: ucs2_general_ci }
+    - { id: 36, charset: cp866, name: cp866_general_ci }
+    - { id: 37, charset: keybcs2, name: keybcs2_general_ci }
+    - { id: 38, charset: macce, name: macce_general_ci }
+    - { id: 39, charset: macroman, name: macroman_general_ci }
+    - { id: 40, charset: cp852, name: cp852_general_ci }
+    - { id: 41, charset: latin7, name: latin7_general_ci }
+    - { id: 42, charset: latin7, name: latin7_general_cs }
+    - { id: 43, charset: macce, name: macce_bin }
+    - { id: 44, charset: cp1250, name: cp1250_croatian_ci }
+    - { id: 45, charset: utf8mb4, name: utf8mb4_general_ci }
+    - { id: 46, charset: utf8mb4, name: utf8mb4_bin }
+    - { id: 47, charset: latin1, name: latin1_bin }
+    - { id: 48, charset: latin1, name: latin1_general_ci }
+    - { id: 49, charset: latin1, name: latin1_general_cs }
+    - { id: 50, charset: cp1251, name: cp1251_bin }
+    - { id: 51, charset: cp1251, name: cp1251_general_ci }
+    - { id: 52, charset: cp1251, name: cp1251_general_cs }
+    - { id: 53, charset: macroman, name: macroman_bin }
+    - { id: 54, charset: utf16, name: utf16_general_ci }
+    - { id: 55, charset: utf16, name: utf16_bin }
+    - { id: 56, charset: utf16le, name: utf16le_general_ci }
+    - { id: 57, charset: cp1256, name: cp1256_general_ci }
+    - { id: 58, charset: cp1257, name: cp1257_bin }
+    - { id: 59, charset: cp1257, name: cp1257_general_ci }
+    - { id: 60, charset: utf32, name: utf32_general_ci }
+    - { id: 61, charset: utf32, name: utf32_bin }
+    - { id: 62, charset: utf16le, name: utf16le_bin }
+    - { id: 63, charset: binary, name: binary }
+    - { id: 64, charset: armscii8, name: armscii8_bin }
+    - { id: 65, charset: ascii, name: ascii_bin }
+    - { id: 66, charset: cp1250, name: cp1250_bin }
+    - { id: 67, charset: cp1256, name: cp1256_bin }
+    - { id: 68, charset: cp866, name: cp866_bin }
+    - { id: 69, charset: dec8, name: dec8_bin }
+    - { id: 70, charset: greek, name: greek_bin }
+    - { id: 71, charset: hebrew, name: hebrew_bin }
+    - { id: 72, charset: hp8, name: hp8_bin }
+    - { id: 73, charset: keybcs2, name: keybcs2_bin }
+    - { id: 74, charset: koi8r, name: koi8r_bin }
+    - { id: 75, charset: koi8u, name: koi8u_bin }
+    - { id: 76, charset: utf8mb3, name: utf8mb3_tolower_ci }
+    - { id: 77, charset: latin2, name: latin2_bin }
+    - { id: 78, charset: latin5, name: latin5_bin }
+    - { id: 79, charset: latin7, name: latin7_bin }
+    - { id: 80, charset: cp850, name: cp850_bin }
+    - { id: 81, charset: cp852, name: cp852_bin }
+    - { id: 82, charset: swe7, name: swe7_bin }
+    - { id: 83, charset: utf8mb3, name: utf8mb3_bin }
+    - { id: 84, charset: big5, name: big5_bin }
+    - { id: 85, charset: euckr, name: euckr_bin }
+    - { id: 86, charset: gb2312, name: gb2312_bin }
+    - { id: 87, charset: gbk, name: gbk_bin }
+    - { id: 88, charset: sjis, name: sjis_bin }
+    - { id: 89, charset: tis620, name: tis620_bin }
+    - { id: 90, charset: ucs2, name: ucs2_bin }
+    - { id: 91, charset: ujis, name: ujis_bin }
+    - { id: 92, charset: geostd8, name: geostd8_general_ci }
+    - { id: 93, charset: geostd8, name: geostd8_bin }
+    - { id: 94, charset: latin1, name: latin1_spanish_ci }
+    - { id: 95, charset: cp932, name: cp932_japanese_ci }
+    - { id: 96, charset: cp932, name: cp932_bin }
+    - { id: 97, charset: eucjpms, name: eucjpms_japanese_ci }
+    - { id: 98, charset: eucjpms, name: eucjpms_bin }
+    - { id: 99, charset: cp1250, name: cp1250_polish_ci }
+    - { id: 101, charset: utf16, name: utf16_unicode_ci }
+    - { id: 102, charset: utf16, name: utf16_icelandic_ci }
+    - { id: 103, charset: utf16, name: utf16_latvian_ci }
+    - { id: 104, charset: utf16, name: utf16_romanian_ci }
+    - { id: 105, charset: utf16, name: utf16_slovenian_ci }
+    - { id: 106, charset: utf16, name: utf16_polish_ci }
+    - { id: 107, charset: utf16, name: utf16_estonian_ci }
+    - { id: 108, charset: utf16, name: utf16_spanish_ci }
+    - { id: 109, charset: utf16, name: utf16_swedish_ci }
+    - { id: 110, charset: utf16, name: utf16_turkish_ci }
+    - { id: 111, charset: utf16, name: utf16_czech_ci }
+    - { id: 112, charset: utf16, name: utf16_danish_ci }
+    - { id: 113, charset: utf16, name: utf16_lithuanian_ci }
+    - { id: 114, charset: utf16, name: utf16_slovak_ci }
+    - { id: 115, charset: utf16, name: utf16_spanish2_ci }
+    - { id: 116, charset: utf16, name: utf16_roman_ci }
+    - { id: 117, charset: utf16, name: utf16_persian_ci }
+    - { id: 118, charset: utf16, name: utf16_esperanto_ci }
+    - { id: 119, charset: utf16, name: utf16_hungarian_ci }
+    - { id: 120, charset: utf16, name: utf16_sinhala_ci }
+    - { id: 121, charset: utf16, name: utf16_german2_ci }
+    - { id: 122, charset: utf16, name: utf16_croatian_ci }
+    - { id: 123, charset: utf16, name: utf16_unicode_520_ci }
+    - { id: 124, charset: utf16, name: utf16_vietnamese_ci }
+    - { id: 128, charset: ucs2, name: ucs2_unicode_ci }
+    - { id: 129, charset: ucs2, name: ucs2_icelandic_ci }
+    - { id: 130, charset: ucs2, name: ucs2_latvian_ci }
+    - { id: 131, charset: ucs2, name: ucs2_romanian_ci }
+    - { id: 132, charset: ucs2, name: ucs2_slovenian_ci }
+    - { id: 133, charset: ucs2, name: ucs2_polish_ci }
+    - { id: 134, charset: ucs2, name: ucs2_estonian_ci }
+    - { id: 135, charset: ucs2, name: ucs2_spanish_ci }
+    - { id: 136, charset: ucs2, name: ucs2_swedish_ci }
+    - { id: 137, charset: ucs2, name: ucs2_turkish_ci }
+    - { id: 138, charset: ucs2, name: ucs2_czech_ci }
+    - { id: 139, charset: ucs2, name: ucs2_danish_ci }
+    - { id: 140, charset: ucs2, name: ucs2_lithuanian_ci }
+    - { id: 141, charset: ucs2, name: ucs2_slovak_ci }
+    - { id: 142, charset: ucs2, name: ucs2_spanish2_ci }
+    - { id: 143, charset: ucs2, name: ucs2_roman_ci }
+    - { id: 144, charset: ucs2, name: ucs2_persian_ci }
+    - { id: 145, charset: ucs2, name: ucs2_esperanto_ci }
+    - { id: 146, charset: ucs2, name: ucs2_hungarian_ci }
+    - { id: 147, charset: ucs2, name: ucs2_sinhala_ci }
+    - { id: 148, charset: ucs2, name: ucs2_german2_ci }
+    - { id: 149, charset: ucs2, name: ucs2_croatian_ci }
+    - { id: 150, charset: ucs2, name: ucs2_unicode_520_ci }
+    - { id: 151, charset: ucs2, name: ucs2_vietnamese_ci }
+    - { id: 159, charset: ucs2, name: ucs2_general_mysql500_ci }
+    - { id: 160, charset: utf32, name: utf32_unicode_ci }
+    - { id: 161, charset: utf32, name: utf32_icelandic_ci }
+    - { id: 162, charset: utf32, name: utf32_latvian_ci }
+    - { id: 163, charset: utf32, name: utf32_romanian_ci }
+    - { id: 164, charset: utf32, name: utf32_slovenian_ci }
+    - { id: 165, charset: utf32, name: utf32_polish_ci }
+    - { id: 166, charset: utf32, name: utf32_estonian_ci }
+    - { id: 167, charset: utf32, name: utf32_spanish_ci }
+    - { id: 168, charset: utf32, name: utf32_swedish_ci }
+    - { id: 169, charset: utf32, name: utf32_turkish_ci }
+    - { id: 170, charset: utf32, name: utf32_czech_ci }
+    - { id: 171, charset: utf32, name: utf32_danish_ci }
+    - { id: 172, charset: utf32, name: utf32_lithuanian_ci }
+    - { id: 173, charset: utf32, name: utf32_slovak_ci }
+    - { id: 174, charset: utf32, name: utf32_spanish2_ci }
+    - { id: 175, charset: utf32, name: utf32_roman_ci }
+    - { id: 176, charset: utf32, name: utf32_persian_ci }
+    - { id: 177, charset: utf32, name: utf32_esperanto_ci }
+    - { id: 178, charset: utf32, name: utf32_hungarian_ci }
+    - { id: 179, charset: utf32, name: utf32_sinhala_ci }
+    - { id: 180, charset: utf32, name: utf32_german2_ci }
+    - { id: 181, charset: utf32, name: utf32_croatian_ci }
+    - { id: 182, charset: utf32, name: utf32_unicode_520_ci }
+    - { id: 183, charset: utf32, name: utf32_vietnamese_ci }
+    - { id: 192, charset: utf8mb3, name: utf8mb3_unicode_ci }
+    - { id: 193, charset: utf8mb3, name: utf8mb3_icelandic_ci }
+    - { id: 194, charset: utf8mb3, name: utf8mb3_latvian_ci }
+    - { id: 195, charset: utf8mb3, name: utf8mb3_romanian_ci }
+    - { id: 196, charset: utf8mb3, name: utf8mb3_slovenian_ci }
+    - { id: 197, charset: utf8mb3, name: utf8mb3_polish_ci }
+    - { id: 198, charset: utf8mb3, name: utf8mb3_estonian_ci }
+    - { id: 199, charset: utf8mb3, name: utf8mb3_spanish_ci }
+    - { id: 200, charset: utf8mb3, name: utf8mb3_swedish_ci }
+    - { id: 201, charset: utf8mb3, name: utf8mb3_turkish_ci }
+    - { id: 202, charset: utf8mb3, name: utf8mb3_czech_ci }
+    - { id: 203, charset: utf8mb3, name: utf8mb3_danish_ci }
+    - { id: 204, charset: utf8mb3, name: utf8mb3_lithuanian_ci }
+    - { id: 205, charset: utf8mb3, name: utf8mb3_slovak_ci }
+    - { id: 206, charset: utf8mb3, name: utf8mb3_spanish2_ci }
+    - { id: 207, charset: utf8mb3, name: utf8mb3_roman_ci }
+    - { id: 208, charset: utf8mb3, name: utf8mb3_persian_ci }
+    - { id: 209, charset: utf8mb3, name: utf8mb3_esperanto_ci }
+    - { id: 210, charset: utf8mb3, name: utf8mb3_hungarian_ci }
+    - { id: 211, charset: utf8mb3, name: utf8mb3_sinhala_ci }
+    - { id: 212, charset: utf8mb3, name: utf8mb3_german2_ci }
+    - { id: 213, charset: utf8mb3, name: utf8mb3_croatian_ci }
+    - { id: 214, charset: utf8mb3, name: utf8mb3_unicode_520_ci }
+    - { id: 215, charset: utf8mb3, name: utf8mb3_vietnamese_ci }
+    - { id: 223, charset: utf8mb3, name: utf8mb3_general_mysql500_ci }
+    - { id: 224, charset: utf8mb4, name: utf8mb4_unicode_ci }
+    - { id: 225, charset: utf8mb4, name: utf8mb4_icelandic_ci }
+    - { id: 226, charset: utf8mb4, name: utf8mb4_latvian_ci }
+    - { id: 227, charset: utf8mb4, name: utf8mb4_romanian_ci }
+    - { id: 228, charset: utf8mb4, name: utf8mb4_slovenian_ci }
+    - { id: 229, charset: utf8mb4, name: utf8mb4_polish_ci }
+    - { id: 230, charset: utf8mb4, name: utf8mb4_estonian_ci }
+    - { id: 231, charset: utf8mb4, name: utf8mb4_spanish_ci }
+    - { id: 232, charset: utf8mb4, name: utf8mb4_swedish_ci }
+    - { id: 233, charset: utf8mb4, name: utf8mb4_turkish_ci }
+    - { id: 234, charset: utf8mb4, name: utf8mb4_czech_ci }
+    - { id: 235, charset: utf8mb4, name: utf8mb4_danish_ci }
+    - { id: 236, charset: utf8mb4, name: utf8mb4_lithuanian_ci }
+    - { id: 237, charset: utf8mb4, name: utf8mb4_slovak_ci }
+    - { id: 238, charset: utf8mb4, name: utf8mb4_spanish2_ci }
+    - { id: 239, charset: utf8mb4, name: utf8mb4_roman_ci }
+    - { id: 240, charset: utf8mb4, name: utf8mb4_persian_ci }
+    - { id: 241, charset: utf8mb4, name: utf8mb4_esperanto_ci }
+    - { id: 242, charset: utf8mb4, name: utf8mb4_hungarian_ci }
+    - { id: 243, charset: utf8mb4, name: utf8mb4_sinhala_ci }
+    - { id: 244, charset: utf8mb4, name: utf8mb4_german2_ci }
+    - { id: 245, charset: utf8mb4, name: utf8mb4_croatian_ci }
+    - { id: 246, charset: utf8mb4, name: utf8mb4_unicode_520_ci }
+    - { id: 247, charset: utf8mb4, name: utf8mb4_vietnamese_ci }
+    - { id: 248, charset: gb18030, name: gb18030_chinese_ci }
+    - { id: 249, charset: gb18030, name: gb18030_bin }
+    - { id: 250, charset: gb18030, name: gb18030_unicode_520_ci }
+    - { id: 255, charset: utf8mb4, name: utf8mb4_0900_ai_ci }
+    - { id: 256, charset: utf8mb4, name: utf8mb4_de_pb_0900_ai_ci }
+    - { id: 257, charset: utf8mb4, name: utf8mb4_is_0900_ai_ci }
+    - { id: 258, charset: utf8mb4, name: utf8mb4_lv_0900_ai_ci }
+    - { id: 259, charset: utf8mb4, name: utf8mb4_ro_0900_ai_ci }
+    - { id: 260, charset: utf8mb4, name: utf8mb4_sl_0900_ai_ci }
+    - { id: 261, charset: utf8mb4, name: utf8mb4_pl_0900_ai_ci }
+    - { id: 262, charset: utf8mb4, name: utf8mb4_et_0900_ai_ci }
+    - { id: 263, charset: utf8mb4, name: utf8mb4_es_0900_ai_ci }
+    - { id: 264, charset: utf8mb4, name: utf8mb4_sv_0900_ai_ci }
+    - { id: 265, charset: utf8mb4, name: utf8mb4_tr_0900_ai_ci }
+    - { id: 266, charset: utf8mb4, name: utf8mb4_cs_0900_ai_ci }
+    - { id: 267, charset: utf8mb4, name: utf8mb4_da_0900_ai_ci }
+    - { id: 268, charset: utf8mb4, name: utf8mb4_lt_0900_ai_ci }
+    - { id: 269, charset: utf8mb4, name: utf8mb4_sk_0900_ai_ci }
+    - { id: 270, charset: utf8mb4, name: utf8mb4_es_trad_0900_ai_ci }
+    - { id: 271, charset: utf8mb4, name: utf8mb4_la_0900_ai_ci }
+    - { id: 273, charset: utf8mb4, name: utf8mb4_eo_0900_ai_ci }
+    - { id: 274, charset: utf8mb4, name: utf8mb4_hu_0900_ai_ci }
+    - { id: 275, charset: utf8mb4, name: utf8mb4_hr_0900_ai_ci }
+    - { id: 277, charset: utf8mb4, name: utf8mb4_vi_0900_ai_ci }
+    - { id: 278, charset: utf8mb4, name: utf8mb4_0900_as_cs }
+    - { id: 279, charset: utf8mb4, name: utf8mb4_de_pb_0900_as_cs }
+    - { id: 280, charset: utf8mb4, name: utf8mb4_is_0900_as_cs }
+    - { id: 281, charset: utf8mb4, name: utf8mb4_lv_0900_as_cs }
+    - { id: 282, charset: utf8mb4, name: utf8mb4_ro_0900_as_cs }
+    - { id: 283, charset: utf8mb4, name: utf8mb4_sl_0900_as_cs }
+    - { id: 284, charset: utf8mb4, name: utf8mb4_pl_0900_as_cs }
+    - { id: 285, charset: utf8mb4, name: utf8mb4_et_0900_as_cs }
+    - { id: 286, charset: utf8mb4, name: utf8mb4_es_0900_as_cs }
+    - { id: 287, charset: utf8mb4, name: utf8mb4_sv_0900_as_cs }
+    - { id: 288, charset: utf8mb4, name: utf8mb4_tr_0900_as_cs }
+    - { id: 289, charset: utf8mb4, name: utf8mb4_cs_0900_as_cs }
+    - { id: 290, charset: utf8mb4, name: utf8mb4_da_0900_as_cs }
+    - { id: 291, charset: utf8mb4, name: utf8mb4_lt_0900_as_cs }
+    - { id: 292, charset: utf8mb4, name: utf8mb4_sk_0900_as_cs }
+    - { id: 293, charset: utf8mb4, name: utf8mb4_es_trad_0900_as_cs }
+    - { id: 294, charset: utf8mb4, name: utf8mb4_la_0900_as_cs }
+    - { id: 296, charset: utf8mb4, name: utf8mb4_eo_0900_as_cs }
+    - { id: 297, charset: utf8mb4, name: utf8mb4_hu_0900_as_cs }
+    - { id: 298, charset: utf8mb4, name: utf8mb4_hr_0900_as_cs }
+    - { id: 300, charset: utf8mb4, name: utf8mb4_vi_0900_as_cs }
+    - { id: 303, charset: utf8mb4, name: utf8mb4_ja_0900_as_cs }
+    - { id: 304, charset: utf8mb4, name: utf8mb4_ja_0900_as_cs_ks }
+    - { id: 305, charset: utf8mb4, name: utf8mb4_0900_as_ci }
+    - { id: 306, charset: utf8mb4, name: utf8mb4_ru_0900_ai_ci }
+    - { id: 307, charset: utf8mb4, name: utf8mb4_ru_0900_as_cs }
+    - { id: 308, charset: utf8mb4, name: utf8mb4_zh_0900_as_cs }
+    - { id: 309, charset: utf8mb4, name: utf8mb4_0900_bin }
+    - { id: 310, charset: utf8mb4, name: utf8mb4_nb_0900_ai_ci }
+    - { id: 311, charset: utf8mb4, name: utf8mb4_nb_0900_as_cs }
+    - { id: 312, charset: utf8mb4, name: utf8mb4_nn_0900_ai_ci }
+    - { id: 313, charset: utf8mb4, name: utf8mb4_nn_0900_as_cs }
+    - { id: 314, charset: utf8mb4, name: utf8mb4_sr_latn_0900_ai_ci }
+    - { id: 315, charset: utf8mb4, name: utf8mb4_sr_latn_0900_as_cs }
+    - { id: 316, charset: utf8mb4, name: utf8mb4_bs_0900_ai_ci }
+    - { id: 317, charset: utf8mb4, name: utf8mb4_bs_0900_as_cs }
+    - { id: 318, charset: utf8mb4, name: utf8mb4_bg_0900_ai_ci }
+    - { id: 319, charset: utf8mb4, name: utf8mb4_bg_0900_as_cs }
+    - { id: 320, charset: utf8mb4, name: utf8mb4_gl_0900_ai_ci }
+    - { id: 321, charset: utf8mb4, name: utf8mb4_gl_0900_as_cs }
+    - { id: 322, charset: utf8mb4, name: utf8mb4_mn_cyrl_0900_ai_ci }
+    - { id: 323, charset: utf8mb4, name: utf8mb4_mn_cyrl_0900_as_cs }
+# END derived charsets
+errors:
+  # A client collation of a refused character set (charset-ucs2-erp, charset-utf32-unknown-user,
+  # charset-change-user-utf16-erp): sent instead of authentication, then the connection closes.
+  client_charset_refused:
+    code: 1231
+    state: "42000"
+    message: "Variable 'character_set_client' can't be set to the value of '{value}'"
+    fatal: true
+  access_denied:
+    code: 1045
+    state: "28000"
+    message: "Access denied for user '{user}'@'{host}' (using password: {using_password})"
+    fatal: true
+  unknown_database:
+    code: 1049
+    state: "42000"
+    message: "Unknown database '{database}'"
+  database_access_denied:
+    code: 1044
+    state: "42000"
+    message: "Access denied for user '{user}'@'%' to database '{database}'"
+  no_database:
+    code: 1046
+    state: "3D000"
+    message: "No database selected"
+  # Connection 153 (max_connections 151 plus the admin slot): instead of the greeting, at
+  # sequence 0 and without the SQL-state marker, then close.
+  too_many_connections:
+    raw_hex: "ff1004546f6f206d616e7920636f6e6e656374696f6e73"
+    fatal: true
+  handshake_error:
+    code: 1043
+    state: "08S01"
+    message: "Bad handshake"
+    fatal: true
+  unknown_command:
+    code: 1047
+    state: "08S01"
+    message: "Unknown command"
+  malformed_packet:
+    code: 1835
+    state: "HY000"
+    message: "Malformed communication packet."
+  # Unanswered statements: the reference's syntax error (heuristic for valid statements).
+  miss:
+    code: 1064
+    state: "42000"
+    message: "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{statement}' at line 1"
+  packets_out_of_order:
+    code: 1156
+    state: "08S01"
+    message: "Got packets out of order"
+    fatal: true
+  local_infile_refused:
+    code: 3948
+    state: "42000"
+    message: "Loading local data is disabled; this must be enabled on both the client and server sides"
+  unknown_statement:
+    code: 1243
+    state: "HY000"
+    message: "Unknown prepared statement handler ({name}) given to mysql_stmt_precheck"
+  # A prepare with 65536 placeholders.
+  statement_param_count:
+    code: 1390
+    state: "HY000"
+    message: "Prepared statement contains too many placeholders"
+  unknown_variable:
+    code: 1193
+    state: "HY000"
+    message: "Unknown system variable '{name}'"
+  read_only_variable:
+    code: 1238
+    state: "HY000"
+    message: "Variable '{name}' is a read only variable"
+  global_variable:
+    code: 1229
+    state: "HY000"
+    message: "Variable '{name}' is a GLOBAL variable and should be set with SET GLOBAL"
+  session_read_only:
+    code: 1621
+    state: "HY000"
+    message: "SESSION variable '{name}' is read-only. Use SET GLOBAL to assign the value"
+  variable_admin_required:
+    code: 1227
+    state: "42000"
+    message: "Access denied; you need (at least one of) the SUPER, SYSTEM_VARIABLES_ADMIN or SESSION_VARIABLES_ADMIN privilege(s) for this operation"
+  # The replication-applier session variables (gtid_next, pseudo_replica_mode, …).
+  variable_admin_required_applier:
+    code: 1227
+    state: "42000"
+    message: "Access denied; you need (at least one of) the SUPER, SYSTEM_VARIABLES_ADMIN, SESSION_VARIABLES_ADMIN or REPLICATION_APPLIER privilege(s) for this operation"
+  # Variables SUPER no longer covers (max_error_count, low_priority_updates, …).
+  variable_admin_required_no_super:
+    code: 1227
+    state: "42000"
+    message: "Access denied; you need (at least one of) the SYSTEM_VARIABLES_ADMIN or SESSION_VARIABLES_ADMIN privilege(s) for this operation"
+  no_default_value:
+    code: 1230
+    state: "42000"
+    message: "Variable '{name}' doesn't have a default value"
+  # COM_STMT_FETCH on a statement without a cursor.
+  cursor_unsupported:
+    code: 1421
+    state: "HY000"
+    message: "The statement ({name}) has no open cursor."
+  unsupported_command:
+    code: 1047
+    state: "08S01"
+    message: "Unknown command"
+  empty_query:
+    code: 1065
+    state: "42000"
+    message: "Query was empty"
+  # max_prepared_stmt_count reached (global, 16382; the engine counts per connection).
+  too_many_prepared:
+    code: 1461
+    state: "42000"
+    message: "Can't create more than max_prepared_stmt_count statements (current value: {max})"
+  auth_protocol_unsupported:
+    code: 1251
+    state: "08004"
+    message: "Client does not support authentication protocol requested by server; consider upgrading MySQL client"
+    fatal: true
+  net_read_timeout:
+    code: 1159
+    state: "08S01"
+    message: "Got timeout reading communication packets"
+    fatal: true
+  client_idle_disconnected:
+    code: 4031
+    state: "HY000"
+    message: "The client was disconnected by the server because of inactivity. See wait_timeout and interactive_timeout for configuring this behavior."
+    fatal: true
+  super_required:
+    code: 1227
+    state: "42000"
+    message: "Access denied; you need (at least one of) the SUPER privilege(s) for this operation"
+  replication_slave_required:
+    code: 1227
+    state: "42000"
+    message: "Access denied; you need (at least one of) the REPLICATION SLAVE privilege(s) for this operation"
+  backup_admin_required:
+    code: 1227
+    state: "42000"
+    message: "Access denied; you need (at least one of) the BACKUP_ADMIN privilege(s) for this operation"
+  register_replica_denied:
+    code: 1045
+    state: "28000"
+    message: "Access denied for user '{user}'@'%' (using password: YES)"
+  group_replication_stream_denied:
+    code: 1227
+    state: "42000"
+    message: "Access denied; you need (at least one of) the  privilege(s) for this operation"
+    fatal: true

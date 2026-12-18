@@ -1,0 +1,40 @@
+# UNVERIFIED — not captured from a reference system
+# Service descriptor of the farm's tds tests over the fact-bearing alpha copy. The answers to
+# captured statements are invented: no real server's output, numbers or wording.
+persona: illustrative-tds-persona
+exchanges: illustrative-exchanges
+classifier: shipped
+facts:
+  server_name: { decoy_fact: host.name }
+  machine_name: { decoy_fact: sql.machine }
+tls: { tls_persona: illustrative-modern, certificate: db }
+captured:
+  - name: command-shell
+    categories: [command_execution]
+    response:
+      - col_metadata:
+          columns:
+            - { name: "output", flags: 1, sql_type: { nvarchar: { len: 510, collation: "0904d00034" } } }
+      - row: [ "Alpha: shell output withheld." ]
+      - row: [ null ]
+      - done_in_proc: { status: 16, curcmd: 193, rowcount: 2 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: configuration-change
+    categories: [command_execution_enable]
+    response:
+      - info: { number: 60300, state: 1, class: 0, message: "Alpha: option changed; run RECONFIGURE.", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 0, curcmd: 0, rowcount: 0 }
+  - name: remote-data
+    categories: [outbound_connection]
+    response:
+      - error: { number: 60310, state: 1, class: 16, message: "Alpha: the remote data source did not answer.", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 0, rowcount: 0 }
+  - name: host-procedures
+    categories: [automation_procedure, file_procedure, registry_procedure, assembly_loading, extended_procedure_loading, bulk_operation, job_creation]
+    response:
+      - error: { number: 60320, state: 1, class: 16, message: "Alpha: permission denied on the procedure.", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 0, rowcount: 0 }
+lockout: { max_accounts: 1000, max_entries: 16 }
+capture: { event_queue: 1024, max_queued_bytes: 8388608, max_statement_bytes: 262144 }
+basis: synthetic

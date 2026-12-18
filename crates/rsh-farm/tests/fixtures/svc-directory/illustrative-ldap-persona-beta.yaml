@@ -1,0 +1,195 @@
+# UNVERIFIED — not captured from a reference system.
+# Derived for the farm's svc-directory tests from rsh-proto-ldap/tests/fixtures/illustrative-dc-beta.yaml:
+# names come from the decoy's facts (placeholders base_dn, host_fqdn, dns_domain); the referral URLs point
+# at names the tests watch (they must never be followed). Everything else is that invented persona.
+# Invented persona "beta" for engine tests. It differs from "alpha" on purpose: texts,
+# length encoding, attribute-name echo, matchedDN rule, anonymous access, paging cookies,
+# referrals, write refusal and reactions to malformed input.
+name: illustrative-farm-dc-beta
+root_dse:
+  anonymous_readable: true
+  attributes:
+    - name: objectClass
+      values: [top, rootEntry]
+    - name: namingContexts
+      values: ["{{base_dn}}"]
+    - name: supportedLDAPVersion
+      values: ["2", "3"]
+    - name: supportedControl
+      values: [1.2.840.113556.1.4.319, 2.16.840.1.113730.3.4.2]
+    - name: supportedExtension
+      values: [1.3.6.1.4.1.1466.20037, 1.3.6.1.4.1.4203.1.11.1]
+    - name: supportedSASLMechanisms
+      values: [X-EXAMPLE-NEGOTIATE]
+    - name: serverName
+      values: ["{{host_fqdn}}"]
+    - name: currentTime
+      values: [{ rule: time, format: "%Y%m%d%H%M%SZ", offset_secs: 0 }]
+encoding:
+  lengths: { message: long4, protocol_op: long4, constructed: minimal, primitive: minimal }
+  empty_sasl_creds_on_success: true
+  echo_unknown_extended_name: true
+  explicit_false_criticality: true
+tolerance: {}
+limits:
+  decode:
+    max_message_bytes: 262144
+    max_depth: 32
+    max_elements: 50000
+    max_filter_items: 200
+    max_filter_depth: 16
+    max_attributes: 128
+    max_values: 5000
+    max_controls: 8
+  max_examined_entries: 200000
+  max_filter_steps: 2000000
+  max_event_bytes: 2048
+results:
+  success: { code: 0 }
+  compare_true: { code: 6 }
+  compare_false: { code: 5 }
+  bind_success: { code: 0 }
+  bind_no_such_user: { code: 49, message: "BETA[0049] invalid credentials" }
+  bind_wrong_password: { code: 49, message: "BETA[0049] invalid credentials" }
+  bind_account_disabled: { code: 53, message: "BETA[0053] account inactive" }
+  bind_account_expired: { code: 53, message: "BETA[0053] account inactive" }
+  bind_password_expired: { code: 49, message: "BETA[0049] password expired" }
+  bind_locked_out: { code: 19, message: "BETA[0019] too many failures" }
+  bind_must_change_password: { code: 49, message: "BETA[0049] reset required" }
+  bind_restricted: { code: 50, message: "BETA[0050] not permitted now" }
+  bind_anonymous_refused: { code: 48, message: "BETA[0048] anonymous refused" }
+  bind_unauthenticated_refused: { code: 53, message: "BETA[0053] empty password" }
+  bind_version_unsupported: { code: 2, message: "BETA[0002] version" }
+  bind_method_unsupported: { code: 7, message: "BETA[0007] {mechanism}" }
+  bind_sasl_in_progress: { code: 14 }
+  bind_sasl_failed: { code: 49, message: "BETA[0049] negotiation failed" }
+  bind_invalid_dn: { code: 34, message: "BETA[0034] bad name" }
+  anonymous_denied: { code: 50, message: "BETA[0050] anonymous access denied" }
+  insufficient_access: { code: 50, message: "BETA[0050] denied" }
+  no_such_object: { code: 32, message: "BETA[0032] {dn}" }
+  invalid_dn_syntax: { code: 34, message: "BETA[0034] bad DN" }
+  outside_naming_contexts: { code: 32, message: "BETA[0032] outside" }
+  referral: { code: 10, message: "BETA[0010] see elsewhere" }
+  root_dse_non_base: { code: 32 }
+  size_limit_exceeded: { code: 4, message: "BETA[0004] size limit" }
+  time_limit_exceeded: { code: 3, message: "BETA[0003] time limit" }
+  admin_limit_exceeded: { code: 11, message: "BETA[0011] admin limit" }
+  unavailable_critical_extension: { code: 12, message: "BETA[0012] {oid}" }
+  protocol_error: { code: 2, message: "BETA[0002] protocol" }
+  no_such_attribute: { code: 16, message: "BETA[0016]" }
+  undefined_attribute: { code: 17, message: "BETA[0017]" }
+  paging_invalid_cookie: { code: 2, message: "BETA[0002] cookie" }
+  unwilling_to_perform: { code: 53, message: "BETA[0053]" }
+  write_refused: { code: 53, message: "BETA[0053] read-only replica" }
+  write_accepted: { code: 0 }
+  entry_already_exists: { code: 68 }
+  not_allowed_on_non_leaf: { code: 66 }
+  overlay_full: { code: 51 }
+  extended_unsupported: { code: 2, message: "BETA[0002] extended {oid}" }
+  extended_success: { code: 0 }
+  start_tls_success: { code: 0 }
+  start_tls_unavailable: { code: 52 }
+  start_tls_already_active: { code: 1 }
+  password_modify_accepted: { code: 0 }
+  password_modify_refused: { code: 53, message: "BETA[0053] use the portal" }
+  notice_of_disconnection: { code: 52 }
+  busy: { code: 51 }
+  idle_timeout: { code: 52 }
+  sasl_layer_refused: { code: 1 }
+  stronger_auth_required: { code: 8, message: "BETA[0008] signing required" }
+  confidentiality_required: { code: 13, message: "BETA[0013] use TLS" }
+bind:
+  versions: [2, 3]
+  anonymous: allow
+  unauthenticated: allow
+  identity:
+    - { form: dn }
+    - { form: plain, attribute: uid }
+  state_rules:
+    - { filter: "(accountState=locked)", outcome: bind_locked_out, requires_valid_password: true }
+    - { filter: "(accountFlags:1.3.6.1.4.1.55555.1.1:=2)", outcome: bind_account_disabled }
+sasl:
+  mechanisms:
+    - { name: X-EXAMPLE-NEGOTIATE, behaviour: exchange, mechanism: ntlm }
+  max_legs: 3
+controls:
+  - { oid: 1.2.840.113556.1.4.319, kind: paged_results }
+  - { oid: 2.16.840.1.113730.3.4.2, kind: manage_dsa_it }
+extended:
+  - { oid: 1.3.6.1.4.1.1466.20037, kind: start_tls, anonymous: true, response_name: false }
+  - { oid: 1.3.6.1.4.1.4203.1.11.1, kind: password_modify, accept: false, anonymous: false, response_name: false }
+  - { oid: 1.3.6.1.4.1.4203.1.11.3, kind: refuse, outcome: extended_unsupported, anonymous: true, response_name: false }
+access:
+  never_returned: [userPassword, quotedPassword]
+  privileged_principals: ["uid=alice,ou=people,{{base_dn}}"]
+  anonymous:
+    search: true
+    compare: false
+    denied: anonymous_denied
+    hidden_attributes: [mail, servicePrincipal, secretNote]
+    hidden_entries: "(objectClass=serviceAccount)"
+    size_limit: 5
+    time_limit_secs: 10
+  authenticated:
+    search: true
+    compare: true
+    denied: insufficient_access
+    size_limit: 0
+    time_limit_secs: 0
+  privileged:
+    search: true
+    compare: true
+    denied: insufficient_access
+    size_limit: 0
+    time_limit_secs: 0
+paging:
+  max_page_size: 1000
+  max_concurrent: 2
+  cookie: { format: counter, length: 4, start: 256 }
+  report_total: true
+  bypasses_size_limit: false
+  strict_cookie: false
+malformed:
+  oversized: { action: close }
+  undecodable: { action: close }
+  bad_operation: { action: close }
+  limit_exceeded: { action: close }
+  unknown_operation: { action: ignore }
+  response_from_client: { action: close }
+  notice_name: null
+security:
+  - { transport: clear, method: simple, outcome: confidentiality_required }
+start_tls:
+  pipelined: close
+  allowed_after_bind: false
+connection:
+  idle_timeout_secs: 30
+  idle_reaction: { action: notice, outcome: idle_timeout }
+  max_connection_secs: 600
+  max_operations: 100
+  over_operations: { action: close }
+  max_read_ahead: 8
+referrals:
+  outside: { mode: referral, urls: ["ldap://{{referral_host}}/{dn}"] }
+  continuations:
+    - { at: "dc=branch,{{base_dn}}", urls: ["ldap://{{referral_host}}/dc=branch,{{base_dn}}"] }
+writes:
+  mode: refuse
+  anonymous: anonymous_denied
+  max_entries_per_principal: 1
+  max_bytes_per_principal: 1024
+  max_principals: 1
+matching:
+  unknown_attribute: "false"
+  unsupported_rule: "false"
+  approx: "false"
+  objectclass_always_present: false
+  hidden_is_undefined: true
+  max_chain_depth: 4
+  max_chain_nodes: 100
+search:
+  selectors: { all_user: "*", all_operational: null, no_attributes: "1.1" }
+  attribute_names: as_requested
+  attribute_order: request
+  work_exhausted: admin_limit_exceeded
+  bad_scope: protocol_error

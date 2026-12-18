@@ -1,0 +1,88 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative POP3 persona "B": invented texts, no APOP, plain-text login only after STLS,
+# no PIPELINING, CRLF only, pipelined bytes after STLS rejected. For engine tests only.
+identity:
+  hostname: groupware.example.test
+greeting:
+  reply: "+OK The groupware POP3 service is ready."
+  delay_ms: 0
+  early_talker: { action: discard_input }
+capabilities:
+  authorization: [TOP, UIDL, STLS, "SASL NTLM", "IMPLEMENTATION Groupware POP3"]
+  authorization_tls: [TOP, UIDL, USER, "SASL PLAIN NTLM", "IMPLEMENTATION Groupware POP3"]
+  transaction: [TOP, UIDL, "IMPLEMENTATION Groupware POP3"]
+syntax:
+  line_ending: crlf_only
+  verbs_case_insensitive: true
+limits:
+  line_max: 1024
+  auth_line_max: 4096
+  auth_legs_max: 3
+  over_long_line: { line: "-ERR Protocol error.", close: true }
+  session: { max_input_bytes: 8388608, max_secs: 1800, write_timeout_secs: 20 }
+timeouts:
+  authorization_secs: 30
+  transaction_secs: 300
+  auth_secs: 30
+  tls_handshake_secs: 15
+  reply: "-ERR Connection timed out."
+commands:
+  authorization: [USER, PASS, AUTH, CAPA, STLS, NOOP, QUIT]
+  transaction: [STAT, LIST, UIDL, RETR, TOP, DELE, NOOP, RSET, QUIT, CAPA]
+errors:
+  unknown_command: "-ERR Protocol error. 14"
+  syntax_error: "-ERR Protocol error. 22"
+  needs_auth: "-ERR Command is not valid in this state."
+  already_authenticated: "-ERR Command is not valid in this state."
+  empty_line: "-ERR Protocol error. 14"
+  invalid_number: "-ERR Protocol error. 22"
+  no_such_message: "-ERR The specified message is out of range."
+  message_deleted: "-ERR The message has been deleted."
+  server_failure: "-ERR Server Unavailable. 21"
+  bad_limit: 5
+  bad_limit_reply: "-ERR Connection is closed. 13"
+  shutdown: "-ERR Connection is closed. 13"
+auth:
+  user_ok: "+OK"
+  pass_without_user: "-ERR Protocol error. 22"
+  ok: "+OK User successfully logged on."
+  failed: "-ERR Logon failure: unknown user name or bad password."
+  plaintext_disabled: "-ERR Command is not valid in this state."
+  apop_unsupported: "-ERR Protocol error. 14"
+  mechanisms:
+    PLAIN: { kind: plain }
+    NTLM: { kind: token_exchange, mechanism: ntlm }
+  accept_unadvertised: false
+  login_username_prompt: "Username:"
+  login_password_prompt: "Password:"
+  empty_continuation: ""
+  final_token: omit
+  auth_failed: "-ERR Logon failure: unknown user name or bad password."
+  unsupported: "-ERR Unrecognized authentication type."
+  cancelled: "-ERR Protocol error. 22"
+  bad_base64: "-ERR Protocol error. 22"
+stls:
+  ok: "+OK Begin TLS negotiation"
+  unavailable: "-ERR Protocol error. 14"
+  already_active: "-ERR Command is not valid in this state."
+  pipelined_input: { action: reject, reply: { line: "-ERR Protocol error.", close: true } }
+maildrop:
+  stat_ok: "+OK {count} {size}"
+  list_all_ok: "+OK {count} {size}"
+  list_one_ok: "+OK {msg} {octets}"
+  uidl_all_ok: "+OK"
+  uidl_one_ok: "+OK {msg} {uidl}"
+  uidl_format: "{guid}"
+  retr_ok: "+OK"
+  top_ok: "+OK"
+  dele_ok: "+OK"
+  retr_marks_seen: false
+replies:
+  capa_ok: "+OK"
+  noop_ok: "+OK"
+  rset_ok: "+OK"
+  quit_ok: "+OK Goodbye."
+  quit_update_ok: "+OK"
+pipelining:
+  flush: each_reply

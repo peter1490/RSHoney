@@ -1,0 +1,926 @@
+//! The virtual filesystem behind a disk share.
+//!
+//! The engine never touches the host filesystem: every directory listing, metadata query, read
+//! and write goes through [`SmbFilesystem`], supplied by the caller. [`MemFs`] is an in-memory
+//! implementation for tests and simple decoys.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::Bytes;
+use parking_lot::RwLock;
+use rsh_base::BoxFuture;
+use serde::{Deserialize, Serialize};
+
+/// `FILE_ATTRIBUTE_READONLY`.
+pub const ATTR_READONLY: u32 = 0x0000_0001;
+/// `FILE_ATTRIBUTE_HIDDEN`.
+pub const ATTR_HIDDEN: u32 = 0x0000_0002;
+/// `FILE_ATTRIBUTE_SYSTEM`.
+pub const ATTR_SYSTEM: u32 = 0x0000_0004;
+/// `FILE_ATTRIBUTE_DIRECTORY`.
+pub const ATTR_DIRECTORY: u32 = 0x0000_0010;
+/// `FILE_ATTRIBUTE_ARCHIVE`.
+pub const ATTR_ARCHIVE: u32 = 0x0000_0020;
+/// `FILE_ATTRIBUTE_NORMAL`.
+pub const ATTR_NORMAL: u32 = 0x0000_0080;
+
+/// A path inside a share: case-preserving components, no separators, no `.` or `..`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SmbPath(Vec<String>);
+
+impl SmbPath {
+    /// The root of the share.
+    pub fn root() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Builds a path from components that the engine has already validated.
+    pub fn from_components(components: Vec<String>) -> Self {
+        Self(components)
+    }
+
+    /// Parses `a\b\c` or `a/b/c` (test and builder convenience; the engine validates network
+    /// paths itself). Empty components are dropped.
+    pub fn parse(s: &str) -> Self {
+        Self(
+            s.split(['\\', '/'])
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    pub fn components(&self) -> &[String] {
+        &self.0
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The last component, or an empty string for the root.
+    pub fn name(&self) -> &str {
+        self.0.last().map(String::as_str).unwrap_or("")
+    }
+
+    /// The parent path; the root is its own parent.
+    pub fn parent(&self) -> SmbPath {
+        let mut v = self.0.clone();
+        v.pop();
+        SmbPath(v)
+    }
+
+    /// `self\name`.
+    pub fn join(&self, name: &str) -> SmbPath {
+        let mut v = self.0.clone();
+        v.push(name.to_owned());
+        SmbPath(v)
+    }
+}
+
+impl fmt::Display for SmbPath {
+    /// Backslash-separated, with a leading backslash (`\` for the root).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("\\");
+        }
+        for c in &self.0 {
+            write!(f, "\\{c}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Metadata of a file or directory. Times are FILETIME values (100 ns since 1601).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMeta {
+    /// Name of the entry as listed (last path component, case preserved).
+    pub name: String,
+    pub is_directory: bool,
+    /// `EndOfFile`.
+    pub size: u64,
+    pub allocation_size: u64,
+    pub creation_time: u64,
+    pub last_access_time: u64,
+    pub last_write_time: u64,
+    pub change_time: u64,
+    /// `FILE_ATTRIBUTE_*` bits.
+    pub attributes: u32,
+    /// Stable file index (`IndexNumber`, `FileId` of listings).
+    pub file_id: u64,
+    /// 8.3 name, when the volume generates one.
+    pub short_name: Option<String>,
+    pub ea_size: u32,
+    /// Self-relative security descriptor; `None` uses the share default.
+    pub security_descriptor: Option<Vec<u8>>,
+}
+
+/// Why the engine opens an object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenIntent {
+    /// `DesiredAccess` after generic mapping.
+    pub access: u32,
+    pub directory_required: bool,
+    pub non_directory_required: bool,
+}
+
+/// `FileBasicInformation` set by a client: each `Some` replaces the stored value, `None` keeps
+/// it. The engine has already applied the protocol rules (0 and -1 mean "unchanged"; attribute
+/// bits limited to the settable set, `FILE_ATTRIBUTE_DIRECTORY` kept on directories,
+/// `FILE_ATTRIBUTE_NORMAL` alone on a file with no other attribute).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasicInfo {
+    pub creation_time: Option<u64>,
+    pub last_access_time: Option<u64>,
+    pub last_write_time: Option<u64>,
+    pub change_time: Option<u64>,
+    pub attributes: Option<u32>,
+}
+
+/// Filesystem failure, mapped to an NT status through the persona.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FsError {
+    #[error("object not found")]
+    NotFound,
+    #[error("path not found")]
+    PathNotFound,
+    #[error("not a directory")]
+    NotADirectory,
+    #[error("is a directory")]
+    IsADirectory,
+    #[error("already exists")]
+    AlreadyExists,
+    #[error("directory not empty")]
+    NotEmpty,
+    #[error("access denied")]
+    AccessDenied,
+    #[error("read-only filesystem")]
+    ReadOnly,
+    #[error("size limit reached")]
+    NoSpace,
+    #[error("filesystem error: {0}")]
+    Other(String),
+}
+
+/// A virtual filesystem behind one disk share. All paths are relative to the share root.
+///
+/// Lookups are case-insensitive and case-preserving, as on NTFS. Write operations are optional:
+/// their default implementations return [`FsError::ReadOnly`].
+pub trait SmbFilesystem: Send + Sync + 'static {
+    /// Metadata of `path`.
+    fn stat<'a>(&'a self, path: &'a SmbPath) -> BoxFuture<'a, Result<FileMeta, FsError>>;
+
+    /// Opens `path`; the default is [`stat`](Self::stat). Lets an implementation refuse or log.
+    fn open<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        intent: OpenIntent,
+    ) -> BoxFuture<'a, Result<FileMeta, FsError>> {
+        let _ = intent;
+        self.stat(path)
+    }
+
+    /// Entries of the directory `path` (without `.` and `..`), at most `limit` of them.
+    fn list<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<FileMeta>, FsError>>;
+
+    /// Up to `len` bytes of `path` from `offset`; empty at or past the end.
+    fn read<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        offset: u64,
+        len: u32,
+    ) -> BoxFuture<'a, Result<Bytes, FsError>>;
+
+    /// Whether the write operations below are implemented.
+    fn writable(&self) -> bool {
+        false
+    }
+
+    /// Creates a file or directory; `now` is the FILETIME to stamp.
+    fn create<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        directory: bool,
+        now: u64,
+    ) -> BoxFuture<'a, Result<FileMeta, FsError>> {
+        let _ = (path, directory, now);
+        Box::pin(async { Err(FsError::ReadOnly) })
+    }
+
+    /// Writes `data` at `offset`; returns the number of bytes written.
+    fn write<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        offset: u64,
+        data: &'a [u8],
+        now: u64,
+    ) -> BoxFuture<'a, Result<u32, FsError>> {
+        let _ = (path, offset, data, now);
+        Box::pin(async { Err(FsError::ReadOnly) })
+    }
+
+    /// Sets the end of file.
+    fn set_len<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        len: u64,
+        now: u64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let _ = (path, len, now);
+        Box::pin(async { Err(FsError::ReadOnly) })
+    }
+
+    /// Deletes a file or an empty directory.
+    fn delete<'a>(&'a self, path: &'a SmbPath) -> BoxFuture<'a, Result<(), FsError>> {
+        let _ = path;
+        Box::pin(async { Err(FsError::ReadOnly) })
+    }
+
+    /// Renames `from` to `to`.
+    fn rename<'a>(
+        &'a self,
+        from: &'a SmbPath,
+        to: &'a SmbPath,
+        replace: bool,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let _ = (from, to, replace);
+        Box::pin(async { Err(FsError::ReadOnly) })
+    }
+
+    /// [`delete`](Self::delete) at FILETIME `now`, for filesystems that stamp the parent
+    /// directory. The default ignores `now`.
+    fn delete_at<'a>(&'a self, path: &'a SmbPath, now: u64) -> BoxFuture<'a, Result<(), FsError>> {
+        let _ = now;
+        self.delete(path)
+    }
+
+    /// [`rename`](Self::rename) at FILETIME `now`, for filesystems that stamp the parent
+    /// directories. The default ignores `now`.
+    fn rename_at<'a>(
+        &'a self,
+        from: &'a SmbPath,
+        to: &'a SmbPath,
+        replace: bool,
+        now: u64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let _ = now;
+        self.rename(from, to, replace)
+    }
+
+    /// Stores times and attributes set through `FileBasicInformation` (only called on a
+    /// writable share). `now` is the FILETIME of the change. The default accepts the change
+    /// without storing it.
+    fn set_basic<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        info: BasicInfo,
+        now: u64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let _ = (path, info, now);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Timestamps for [`MemFs`] builders, FILETIME values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileTimes {
+    pub created: u64,
+    pub accessed: u64,
+    pub written: u64,
+    pub changed: u64,
+}
+
+impl FileTimes {
+    /// All four times equal to `t`.
+    pub fn all(t: u64) -> Self {
+        Self {
+            created: t,
+            accessed: t,
+            written: t,
+            changed: t,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MemNode {
+    meta: FileMeta,
+    content: Vec<u8>,
+    children: BTreeMap<String, MemNode>,
+    /// Creation order, for [`MemFs::with_insertion_order`].
+    seq: u64,
+}
+
+/// In-memory [`SmbFilesystem`]. Writes, when enabled, change the in-memory tree only.
+pub struct MemFs {
+    root: RwLock<MemNode>,
+    writable: bool,
+    next_id: AtomicU64,
+    cluster: u64,
+    max_file_size: u64,
+    insertion_order: bool,
+    next_seq: AtomicU64,
+}
+
+impl fmt::Debug for MemFs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemFs")
+            .field("writable", &self.writable)
+            .finish_non_exhaustive()
+    }
+}
+
+fn key(name: &str) -> String {
+    name.to_uppercase()
+}
+
+fn round_up(size: u64, cluster: u64) -> u64 {
+    if cluster == 0 {
+        return size;
+    }
+    size.div_ceil(cluster).saturating_mul(cluster)
+}
+
+impl MemFs {
+    /// An empty, read-only filesystem whose root directory has `root_times`.
+    /// Allocation sizes are rounded to 4096-byte clusters; file ids start at `first_file_id`.
+    pub fn new(root_times: FileTimes, first_file_id: u64) -> Self {
+        let meta = FileMeta {
+            name: String::new(),
+            is_directory: true,
+            size: 0,
+            allocation_size: 0,
+            creation_time: root_times.created,
+            last_access_time: root_times.accessed,
+            last_write_time: root_times.written,
+            change_time: root_times.changed,
+            attributes: ATTR_DIRECTORY,
+            file_id: first_file_id,
+            short_name: None,
+            ea_size: 0,
+            security_descriptor: None,
+        };
+        Self {
+            root: RwLock::new(MemNode {
+                meta,
+                content: Vec::new(),
+                children: BTreeMap::new(),
+                seq: 0,
+            }),
+            writable: false,
+            next_id: AtomicU64::new(first_file_id.saturating_add(1)),
+            cluster: 4096,
+            max_file_size: 64 * 1024 * 1024,
+            insertion_order: false,
+            next_seq: AtomicU64::new(1),
+        }
+    }
+
+    /// Lists directories in the order entries were added or created instead of by name (a
+    /// server that returns its disk's directory order; add entries in the order it listed them).
+    pub fn with_insertion_order(mut self) -> Self {
+        self.insertion_order = true;
+        self
+    }
+
+    fn seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Enables writes (into memory), with `max_file_size` bytes per file.
+    pub fn with_writes(mut self, max_file_size: u64) -> Self {
+        self.writable = true;
+        self.max_file_size = max_file_size;
+        self
+    }
+
+    /// Sets the cluster size used for allocation sizes.
+    pub fn with_cluster_size(mut self, cluster: u64) -> Self {
+        self.cluster = cluster;
+        self
+    }
+
+    fn new_meta(&self, name: &str, directory: bool, size: u64, times: FileTimes) -> FileMeta {
+        FileMeta {
+            name: name.to_owned(),
+            is_directory: directory,
+            size,
+            allocation_size: if directory {
+                0
+            } else {
+                round_up(size, self.cluster)
+            },
+            creation_time: times.created,
+            last_access_time: times.accessed,
+            last_write_time: times.written,
+            change_time: times.changed,
+            attributes: if directory {
+                ATTR_DIRECTORY
+            } else {
+                ATTR_ARCHIVE
+            },
+            file_id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            short_name: None,
+            ea_size: 0,
+            security_descriptor: None,
+        }
+    }
+
+    /// Adds a directory (and missing parents) at `path` (`a\b` or `a/b`).
+    pub fn add_dir(&self, path: &str, times: FileTimes) -> Result<(), FsError> {
+        let p = SmbPath::parse(path);
+        let mut root = self.root.write();
+        let mut node = &mut *root;
+        for c in p.components() {
+            if !node.meta.is_directory {
+                return Err(FsError::NotADirectory);
+            }
+            let meta = self.new_meta(c, true, 0, times);
+            let seq = self.seq();
+            node = node.children.entry(key(c)).or_insert_with(|| MemNode {
+                meta,
+                content: Vec::new(),
+                children: BTreeMap::new(),
+                seq,
+            });
+        }
+        Ok(())
+    }
+
+    /// Adds or replaces a file at `path`, creating missing parent directories with `times`.
+    pub fn add_file(
+        &self,
+        path: &str,
+        content: impl Into<Vec<u8>>,
+        times: FileTimes,
+    ) -> Result<(), FsError> {
+        self.add_file_with(path, content, times, |_| {})
+    }
+
+    /// Like [`add_file`](Self::add_file), letting `edit` adjust the generated metadata
+    /// (attributes, short name, security descriptor…).
+    pub fn add_file_with(
+        &self,
+        path: &str,
+        content: impl Into<Vec<u8>>,
+        times: FileTimes,
+        edit: impl FnOnce(&mut FileMeta),
+    ) -> Result<(), FsError> {
+        let p = SmbPath::parse(path);
+        let Some((name, parents)) = p.components().split_last() else {
+            return Err(FsError::IsADirectory);
+        };
+        let content = content.into();
+        let mut meta = self.new_meta(name, false, content.len() as u64, times);
+        edit(&mut meta);
+        let mut root = self.root.write();
+        let mut node = &mut *root;
+        for c in parents {
+            let dmeta = self.new_meta(c, true, 0, times);
+            let seq = self.seq();
+            node = node.children.entry(key(c)).or_insert_with(|| MemNode {
+                meta: dmeta,
+                content: Vec::new(),
+                children: BTreeMap::new(),
+                seq,
+            });
+            if !node.meta.is_directory {
+                return Err(FsError::NotADirectory);
+            }
+        }
+        let seq = self.seq();
+        node.children.insert(
+            key(name),
+            MemNode {
+                meta,
+                content,
+                children: BTreeMap::new(),
+                seq,
+            },
+        );
+        Ok(())
+    }
+
+    /// Content of the file at `path`, for assertions in tests.
+    pub fn content(&self, path: &str) -> Option<Vec<u8>> {
+        let p = SmbPath::parse(path);
+        let root = self.root.read();
+        let node = Self::find(&root, &p).ok()?;
+        (!node.meta.is_directory).then(|| node.content.clone())
+    }
+
+    fn find<'n>(root: &'n MemNode, path: &SmbPath) -> Result<&'n MemNode, FsError> {
+        let mut node = root;
+        let n = path.components().len();
+        for (i, c) in path.components().iter().enumerate() {
+            if !node.meta.is_directory {
+                return Err(FsError::PathNotFound);
+            }
+            node = match node.children.get(&key(c)) {
+                Some(child) => child,
+                None if i + 1 == n => return Err(FsError::NotFound),
+                None => return Err(FsError::PathNotFound),
+            };
+        }
+        Ok(node)
+    }
+
+    fn find_mut<'n>(root: &'n mut MemNode, path: &SmbPath) -> Result<&'n mut MemNode, FsError> {
+        let mut node = root;
+        let n = path.components().len();
+        for (i, c) in path.components().iter().enumerate() {
+            if !node.meta.is_directory {
+                return Err(FsError::PathNotFound);
+            }
+            node = match node.children.get_mut(&key(c)) {
+                Some(child) => child,
+                None if i + 1 == n => return Err(FsError::NotFound),
+                None => return Err(FsError::PathNotFound),
+            };
+        }
+        Ok(node)
+    }
+
+    fn touch(meta: &mut FileMeta, now: u64) {
+        meta.last_write_time = now;
+        meta.change_time = now;
+        meta.last_access_time = now;
+    }
+
+    /// A directory whose entries changed: write and change times move, access time does not.
+    fn touch_dir(meta: &mut FileMeta, now: u64) {
+        meta.last_write_time = now;
+        meta.change_time = now;
+    }
+
+    fn delete_inner(&self, path: &SmbPath, now: Option<u64>) -> Result<(), FsError> {
+        if !self.writable {
+            return Err(FsError::ReadOnly);
+        }
+        let Some((name, _)) = path.components().split_last() else {
+            return Err(FsError::AccessDenied);
+        };
+        let mut root = self.root.write();
+        let parent = Self::find_mut(&mut root, &path.parent())?;
+        match parent.children.get(&key(name)) {
+            None => Err(FsError::NotFound),
+            Some(n) if n.meta.is_directory && !n.children.is_empty() => Err(FsError::NotEmpty),
+            Some(_) => {
+                parent.children.remove(&key(name));
+                if let Some(now) = now {
+                    Self::touch_dir(&mut parent.meta, now);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn rename_inner(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace: bool,
+        now: Option<u64>,
+    ) -> Result<(), FsError> {
+        if !self.writable {
+            return Err(FsError::ReadOnly);
+        }
+        let (Some((from_name, _)), Some((to_name, _))) =
+            (from.components().split_last(), to.components().split_last())
+        else {
+            return Err(FsError::AccessDenied);
+        };
+        let mut root = self.root.write();
+        if Self::find(&root, &to.parent()).is_err() {
+            return Err(FsError::PathNotFound);
+        }
+        if Self::find(&root, to).is_ok() && !replace {
+            return Err(FsError::AlreadyExists);
+        }
+        let parent = Self::find_mut(&mut root, &from.parent())?;
+        let mut node = parent
+            .children
+            .remove(&key(from_name))
+            .ok_or(FsError::NotFound)?;
+        if let Some(now) = now {
+            Self::touch_dir(&mut parent.meta, now);
+            node.meta.change_time = now;
+        }
+        node.meta.name = to_name.clone();
+        let dest = Self::find_mut(&mut root, &to.parent())?;
+        if let Some(now) = now {
+            Self::touch_dir(&mut dest.meta, now);
+        }
+        dest.children.insert(key(to_name), node);
+        Ok(())
+    }
+}
+
+impl SmbFilesystem for MemFs {
+    fn stat<'a>(&'a self, path: &'a SmbPath) -> BoxFuture<'a, Result<FileMeta, FsError>> {
+        let r = Self::find(&self.root.read(), path).map(|n| n.meta.clone());
+        Box::pin(async move { r })
+    }
+
+    fn list<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<FileMeta>, FsError>> {
+        let r = Self::find(&self.root.read(), path).and_then(|n| {
+            if n.meta.is_directory {
+                let mut nodes: Vec<&MemNode> = n.children.values().collect();
+                if self.insertion_order {
+                    nodes.sort_by_key(|c| c.seq);
+                }
+                Ok(nodes
+                    .into_iter()
+                    .take(limit)
+                    .map(|c| c.meta.clone())
+                    .collect())
+            } else {
+                Err(FsError::NotADirectory)
+            }
+        });
+        Box::pin(async move { r })
+    }
+
+    fn read<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        offset: u64,
+        len: u32,
+    ) -> BoxFuture<'a, Result<Bytes, FsError>> {
+        let r = Self::find(&self.root.read(), path).and_then(|n| {
+            if n.meta.is_directory {
+                return Err(FsError::IsADirectory);
+            }
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            let Some(tail) = n.content.get(start..) else {
+                return Ok(Bytes::new());
+            };
+            let take = tail.len().min(len as usize);
+            Ok(Bytes::copy_from_slice(&tail[..take]))
+        });
+        Box::pin(async move { r })
+    }
+
+    fn writable(&self) -> bool {
+        self.writable
+    }
+
+    fn create<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        directory: bool,
+        now: u64,
+    ) -> BoxFuture<'a, Result<FileMeta, FsError>> {
+        let r = (|| {
+            if !self.writable {
+                return Err(FsError::ReadOnly);
+            }
+            let Some((name, _)) = path.components().split_last() else {
+                return Err(FsError::AlreadyExists);
+            };
+            let meta = self.new_meta(name, directory, 0, FileTimes::all(now));
+            let mut root = self.root.write();
+            let parent = Self::find_mut(&mut root, &path.parent()).map_err(|e| match e {
+                FsError::NotFound => FsError::PathNotFound,
+                e => e,
+            })?;
+            if !parent.meta.is_directory {
+                return Err(FsError::PathNotFound);
+            }
+            if parent.children.contains_key(&key(name)) {
+                return Err(FsError::AlreadyExists);
+            }
+            Self::touch_dir(&mut parent.meta, now);
+            let seq = self.seq();
+            parent.children.insert(
+                key(name),
+                MemNode {
+                    meta: meta.clone(),
+                    content: Vec::new(),
+                    children: BTreeMap::new(),
+                    seq,
+                },
+            );
+            Ok(meta)
+        })();
+        Box::pin(async move { r })
+    }
+
+    fn write<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        offset: u64,
+        data: &'a [u8],
+        now: u64,
+    ) -> BoxFuture<'a, Result<u32, FsError>> {
+        let r = (|| {
+            if !self.writable {
+                return Err(FsError::ReadOnly);
+            }
+            let end = offset
+                .checked_add(data.len() as u64)
+                .filter(|e| *e <= self.max_file_size)
+                .ok_or(FsError::NoSpace)?;
+            let mut root = self.root.write();
+            let node = Self::find_mut(&mut root, path)?;
+            if node.meta.is_directory {
+                return Err(FsError::IsADirectory);
+            }
+            let start = usize::try_from(offset).map_err(|_| FsError::NoSpace)?;
+            let end_us = usize::try_from(end).map_err(|_| FsError::NoSpace)?;
+            if node.content.len() < end_us {
+                node.content.resize(end_us, 0);
+            }
+            if let Some(dst) = node.content.get_mut(start..end_us) {
+                dst.copy_from_slice(data);
+            }
+            node.meta.size = node.content.len() as u64;
+            node.meta.allocation_size = round_up(node.meta.size, self.cluster);
+            Self::touch(&mut node.meta, now);
+            u32::try_from(data.len()).map_err(|_| FsError::NoSpace)
+        })();
+        Box::pin(async move { r })
+    }
+
+    fn set_len<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        len: u64,
+        now: u64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let r = (|| {
+            if !self.writable {
+                return Err(FsError::ReadOnly);
+            }
+            if len > self.max_file_size {
+                return Err(FsError::NoSpace);
+            }
+            let mut root = self.root.write();
+            let node = Self::find_mut(&mut root, path)?;
+            if node.meta.is_directory {
+                return Err(FsError::IsADirectory);
+            }
+            let l = usize::try_from(len).map_err(|_| FsError::NoSpace)?;
+            node.content.resize(l, 0);
+            node.meta.size = len;
+            node.meta.allocation_size = round_up(len, self.cluster);
+            Self::touch(&mut node.meta, now);
+            Ok(())
+        })();
+        Box::pin(async move { r })
+    }
+
+    fn delete<'a>(&'a self, path: &'a SmbPath) -> BoxFuture<'a, Result<(), FsError>> {
+        let r = self.delete_inner(path, None);
+        Box::pin(async move { r })
+    }
+
+    fn rename<'a>(
+        &'a self,
+        from: &'a SmbPath,
+        to: &'a SmbPath,
+        replace: bool,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let r = self.rename_inner(from, to, replace, None);
+        Box::pin(async move { r })
+    }
+
+    fn delete_at<'a>(&'a self, path: &'a SmbPath, now: u64) -> BoxFuture<'a, Result<(), FsError>> {
+        let r = self.delete_inner(path, Some(now));
+        Box::pin(async move { r })
+    }
+
+    fn rename_at<'a>(
+        &'a self,
+        from: &'a SmbPath,
+        to: &'a SmbPath,
+        replace: bool,
+        now: u64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let r = self.rename_inner(from, to, replace, Some(now));
+        Box::pin(async move { r })
+    }
+
+    fn set_basic<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        info: BasicInfo,
+        now: u64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let r = (|| {
+            if !self.writable {
+                return Err(FsError::ReadOnly);
+            }
+            let mut root = self.root.write();
+            let node = Self::find_mut(&mut root, path)?;
+            let m = &mut node.meta;
+            if let Some(t) = info.creation_time {
+                m.creation_time = t;
+            }
+            if let Some(t) = info.last_access_time {
+                m.last_access_time = t;
+            }
+            if let Some(t) = info.last_write_time {
+                m.last_write_time = t;
+            }
+            if let Some(a) = info.attributes {
+                m.attributes = a;
+            }
+            // A change of attributes or times is itself a change (MS-FSA 2.1.5.14.2), unless
+            // the client set the change time explicitly.
+            match info.change_time {
+                Some(t) => m.change_time = t,
+                None if info != BasicInfo::default() => m.change_time = now,
+                None => {}
+            }
+            Ok(())
+        })();
+        Box::pin(async move { r })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block<T>(f: BoxFuture<'_, T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map(|rt| rt.block_on(f))
+            .unwrap_or_else(|e| panic!("runtime: {e}"))
+    }
+
+    #[test]
+    fn memfs_lookup_is_case_insensitive() {
+        let fs = MemFs::new(FileTimes::all(1), 100);
+        fs.add_file(
+            "Finance\\Budget 2026.xlsx",
+            b"PK".to_vec(),
+            FileTimes::all(2),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let m = block(fs.stat(&SmbPath::parse("FINANCE\\budget 2026.XLSX")))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(m.name, "Budget 2026.xlsx");
+        assert_eq!(m.size, 2);
+        assert_eq!(m.allocation_size, 4096);
+        assert_eq!(
+            block(fs.stat(&SmbPath::parse("nope\\x"))),
+            Err(FsError::PathNotFound)
+        );
+        assert_eq!(
+            block(fs.stat(&SmbPath::parse("Finance\\x"))),
+            Err(FsError::NotFound)
+        );
+        let list = block(fs.list(&SmbPath::root(), 10)).unwrap_or_default();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].is_directory);
+    }
+
+    #[test]
+    fn memfs_read_bounds() {
+        let fs = MemFs::new(FileTimes::all(1), 1);
+        fs.add_file("a.txt", b"hello".to_vec(), FileTimes::all(2))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let p = SmbPath::parse("a.txt");
+        assert_eq!(
+            block(fs.read(&p, 1, 3)).ok(),
+            Some(Bytes::from_static(b"ell"))
+        );
+        assert_eq!(block(fs.read(&p, 99, 3)).ok(), Some(Bytes::new()));
+        assert_eq!(block(fs.read(&p, u64::MAX, 3)).ok(), Some(Bytes::new()));
+    }
+
+    #[test]
+    fn memfs_writes_only_when_enabled() {
+        let ro = MemFs::new(FileTimes::all(1), 1);
+        assert_eq!(
+            block(ro.create(&SmbPath::parse("x"), false, 5)),
+            Err(FsError::ReadOnly)
+        );
+        let rw = MemFs::new(FileTimes::all(1), 1).with_writes(16);
+        let p = SmbPath::parse("x.bin");
+        assert!(block(rw.create(&p, false, 5)).is_ok());
+        assert_eq!(block(rw.write(&p, 2, b"ab", 6)), Ok(2));
+        assert_eq!(rw.content("x.bin"), Some(vec![0, 0, b'a', b'b']));
+        assert_eq!(block(rw.write(&p, 15, b"ab", 6)), Err(FsError::NoSpace));
+        assert_eq!(
+            block(rw.write(&p, u64::MAX, b"ab", 6)),
+            Err(FsError::NoSpace)
+        );
+        assert!(block(rw.rename(&p, &SmbPath::parse("y.bin"), false)).is_ok());
+        assert!(rw.content("y.bin").is_some());
+        assert!(block(rw.delete(&SmbPath::parse("y.bin"))).is_ok());
+        assert_eq!(rw.content("y.bin"), None);
+    }
+}

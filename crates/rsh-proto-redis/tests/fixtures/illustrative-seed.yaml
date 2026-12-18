@@ -1,0 +1,17 @@
+# UNVERIFIED — not captured from a reference system
+# Illustrative keyspace seed: invented keys and values for tests.
+note: "invented for rsh-proto-redis tests"
+databases:
+  - db: 0
+    keys:
+      - { key: "user:1001", string: "alice" }
+      - { key: "user:1002", string: "bob" }
+      - { key: "counter", string: "41" }
+      - { key: "blob", string_hex: "00ff10 80" }
+      - { key: "settings", hash: [["theme", "dark"], ["lang", "en"]] }
+      - { key: "jobs", list: ["job-a", "job-b", "job-c"] }
+      - { key: "tags", set: ["red", "green"] }
+      - { key: "session:9f2c", string: "token-1", ttl_secs: 3600 }
+  - db: 2
+    keys:
+      - { key: "cache:home", string: "<html>home</html>" }

@@ -1,0 +1,59 @@
+---
+# Role `sensor`: rsh-edge on a Z0 host (docs/02 §sensor, docs/07 §2.1 Z0).
+# Every variable is documented in meta/argument_specs.yml.
+
+# image: bake the host into a provider image; the per-sensor configuration
+#        and key arrive at first boot (cloud-init, see deploy/tofu/modules/sensor-cloudinit).
+# host:  configure a running host (T3 internal sensor VM, tests).
+sensor_mode: host
+
+# The rsh-edge release artefact on the controller, verified before install.
+sensor_edge_artifact: "{{ playbook_dir }}/../artifacts/rsh-edge-{{ sensor_edge_version }}-linux-{{ ansible_facts['architecture'] }}"
+sensor_edge_version: "0.0.0-placeholder"
+sensor_edge_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+sensor_install_binary: true
+
+sensor_user: rsh-edge
+sensor_uid: 65532
+sensor_config_dir: /etc/rsh/edge
+sensor_state_dir: /var/lib/rsh-edge
+sensor_config_file: "{{ sensor_config_dir }}/sensor.yaml"
+
+# Private tunnel key. secret_store: copied from the secret store reference;
+# generate: created on the host at first boot (T3: the private key never
+# leaves the machine, the public key is printed for enrolment);
+# delivered: written by cloud-init from user data (T1 image mode).
+sensor_key_source: generate
+sensor_key_ref: "sensors/{{ inventory_hostname }}/tunnel-key"
+sensor_key_file: "{{ sensor_state_dir }}/tunnel.key"
+
+# rsh-edge SensorConfig (crates/rsh-edge/src/config.rs), rendered to YAML in
+# host mode. Placeholders only; the inventory supplies real values.
+sensor_config:
+  sensor_id: "{{ inventory_hostname }}"
+  private_key_file: "{{ sensor_key_file }}"
+  decoys: []
+  farm_nodes: []
+  capture:
+    interface: eth0
+    kernel_drop: true
+    require_forwarding_disabled: true
+  # The unit grants CAP_NET_RAW and CAP_NET_ADMIN to an unprivileged user,
+  # so rsh-edge has no identity to switch to.
+  privileges:
+    uid: null
+    gid: null
+
+# Static addressing (T3: no DHCP, no DNS, no NTP from the corporate network;
+# the only flow is the tunnel). Empty: leave the provider's network config.
+sensor_network: {}
+#   interface: eth0
+#   addresses: ["192.0.2.80/24"]
+#   gateway: "192.0.2.1"
+
+# Fail the play when anything listens on the sensor (docs/07: sensors accept
+# no management connection).
+sensor_assert_no_listeners: true
+
+sensor_memory_max: 512M
+sensor_tasks_max: 64

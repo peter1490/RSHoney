@@ -1,0 +1,20 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative qualification policy. Rules are evaluated in order; the first match wins; no
+# match means deny. Source and exposure class names are placeholders agreed with the caller.
+rules:
+  - name: deny-research-scanners
+    effect: deny
+    when: { source_class_in: [research-scanner] }
+  - name: deny-branded-exposure
+    effect: deny
+    when: { exposure_class_in: [branded] }
+  - name: exploit-trigger
+    effect: grant
+    when: { min_exploit_stage: trigger }
+  - name: honey-credential
+    effect: grant
+    when: { honey_credential_used: true }
+  - name: watched-actor-windows-only
+    effect: grant
+    when: { actor_watchlisted: true, kinds: [windows-server] }

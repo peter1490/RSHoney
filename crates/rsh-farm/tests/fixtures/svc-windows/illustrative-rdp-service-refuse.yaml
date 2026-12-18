@@ -1,0 +1,13 @@
+# UNVERIFIED — not captured from a reference system.
+# Variant of illustrative-rdp-service.yaml that only refuses after authentication (descriptor
+# kind `rdp`). The engine persona is rsh-proto-rdp's illustrative NLA fixture. Not evidence.
+persona: illustrative-windows-server-nla
+tls:
+  tls_persona: illustrative-modern
+  certificate: rdp
+ntlm_persona: illustrative-ntlm-fs-store
+after_auth:
+  action: refuse
+limits:
+  event_queue: 1024
+  max_events: 500

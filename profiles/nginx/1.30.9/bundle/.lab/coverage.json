@@ -1,0 +1,203 @@
+{
+  "probes": 176,
+  "requests": 304,
+  "methods": {
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA…(+32 bytes)": 1,
+    "BREW": 1,
+    "CONNECT": 2,
+    "COPY": 1,
+    "DELETE": 1,
+    "FOO": 1,
+    "G3T": 1,
+    "GET": 260,
+    "GeT": 1,
+    "HEAD": 6,
+    "LOCK": 1,
+    "MKCOL": 1,
+    "MOVE": 1,
+    "OPTIONS": 4,
+    "PATCH": 1,
+    "POST": 7,
+    "PRI": 1,
+    "PROPFIND": 2,
+    "PUT": 2,
+    "SEARCH": 1,
+    "SM": 1,
+    "TRACE": 2,
+    "UNLOCK": 1,
+    "\\x00\\x00\\x12\\x04\\x00\\x00\\x00\\x00\\x00\\x00\\x01\\x00\\x00\\x10\\x00\\x00\\x03\\x00\\x00\\x00d\\x00\\x04\\x00\\x01\\x00\\x00": 1,
+    "\\x00\\x01\\x02\\x03\\x04\\x05\\x06\\x07\\x08": 1,
+    "\\x16\\x03\\x01\\x00a\\x01\\x00\\x00]\\x03\\x03": 1,
+    "get": 1
+  },
+  "distinct_paths": 39,
+  "status_classes": {
+    "2xx": 229,
+    "3xx": 6,
+    "4xx": 64
+  },
+  "request_anomalies": {
+    "absolute-form-target": 7,
+    "asterisk-form-target": 2,
+    "authority-form-target": 3,
+    "duplicate-host": 2,
+    "http09-simple-request": 1,
+    "http2-preface": 1,
+    "missing-host": 4,
+    "missing-target": 1,
+    "missing-version": 1,
+    "non-http": 3,
+    "pipelined-data": 124,
+    "trailing-garbage": 1,
+    "unparseable": 3,
+    "unusual-version": 1
+  },
+  "response_framing": {
+    "chunked": 5,
+    "contentlength": 286,
+    "incomplete": 6,
+    "nobody": 2,
+    "none": 2
+  },
+  "connection_outcomes": {
+    "fin by client": 1,
+    "fin by server": 169,
+    "open by none": 6
+  },
+  "stateful_flows": 5,
+  "families": [
+    {
+      "family": "absolute-uri",
+      "probes": [
+        "http-core/absolute-uri-ftp",
+        "http-core/absolute-uri-host-missing",
+        "http-core/absolute-uri-https",
+        "http-core/absolute-uri-no-path",
+        "http-core/absolute-uri-other-host",
+        "http-core/absolute-uri-proxy",
+        "http-core/absolute-uri-self"
+      ],
+      "compiled": 7
+    },
+    {
+      "family": "bad-framing",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "duplicate-header",
+      "probes": [
+        "http-core/host-duplicate",
+        "http-core/host-duplicate-same"
+      ],
+      "compiled": 2
+    },
+    {
+      "family": "invalid-method",
+      "probes": [
+        "http-core/copy",
+        "http-core/h2-prior-knowledge",
+        "http-core/lock",
+        "http-core/method-brew",
+        "http-core/method-digits",
+        "http-core/method-long",
+        "http-core/method-lowercase",
+        "http-core/method-mixed-case",
+        "http-core/method-unknown",
+        "http-core/mkcol",
+        "http-core/move",
+        "http-core/propfind-no-body",
+        "http-core/propfind-root",
+        "http-core/search",
+        "http-core/tls-clienthello-no-sni",
+        "http-core/tls-garbage",
+        "http-core/unlock"
+      ],
+      "compiled": 15
+    },
+    {
+      "family": "invalid-version",
+      "probes": [
+        "http-core/h2-prior-knowledge",
+        "http-core/http09"
+      ],
+      "compiled": 2
+    },
+    {
+      "family": "missing-host",
+      "probes": [
+        "http-core/absolute-uri-host-missing",
+        "http-core/h2-prior-knowledge",
+        "http-core/http11-no-host",
+        "http-core/tls-no-host"
+      ],
+      "compiled": 3
+    },
+    {
+      "family": "oversized-header",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "pipelining",
+      "probes": [
+        "http-core/h2-prior-knowledge",
+        "http-core/http10-keepalive",
+        "http-core/keepalive-default-11",
+        "http-core/keepalive-two",
+        "http-core/pipeline-120",
+        "http-core/pipeline-head-get",
+        "http-core/pipeline-three",
+        "http-core/pipeline-two",
+        "http-core/tls-keepalive-two"
+      ],
+      "compiled": 8
+    },
+    {
+      "family": "slow-or-partial",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "unknown-header-family",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "unknown-method-family",
+      "probes": [
+        "http-core/method-brew",
+        "http-core/method-digits",
+        "http-core/method-long",
+        "http-core/method-lowercase",
+        "http-core/method-mixed-case",
+        "http-core/method-unknown"
+      ],
+      "compiled": 6
+    },
+    {
+      "family": "unknown-path-family",
+      "probes": [
+        "http-core/get-404-dir",
+        "http-core/get-404-fixed",
+        "http-core/get-404-no-ext",
+        "http-core/head-404",
+        "http-core/tls-get-404"
+      ],
+      "compiled": 4
+    }
+  ],
+  "tiers": {
+    "class": 3,
+    "exact": 154,
+    "skipped": 19
+  },
+  "exact_share": 0.9808917197452229,
+  "generalised_share": 0.01910828025477707,
+  "missing": [
+    "bad-framing",
+    "oversized-header",
+    "slow-or-partial",
+    "unknown-header-family"
+  ]
+}

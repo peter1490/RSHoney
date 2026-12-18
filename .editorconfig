@@ -1,0 +1,47 @@
+# https://editorconfig.org
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.rs]
+# rustfmt.toml is authoritative (max_width = 100).
+max_line_length = 100
+
+[*.{ts,tsx,js,jsx,mjs,cjs,json,css,scss,html,vue}]
+indent_size = 2
+
+[*.{yml,yaml,xml,conf}]
+indent_size = 2
+
+[*.toml]
+indent_size = 4
+
+[*.md]
+# Two trailing spaces are a hard line break in Markdown.
+trim_trailing_whitespace = false
+
+[{justfile,Justfile,*.just}]
+indent_size = 4
+
+[Makefile]
+indent_style = tab
+
+[*.{sh,bash}]
+indent_size = 2
+
+[{*.Dockerfile,Dockerfile,*.dockerignore}]
+indent_size = 4
+
+[*.{pcap,pcapng,bin,der,wasm}]
+charset = unset
+end_of_line = unset
+insert_final_newline = unset
+trim_trailing_whitespace = unset
+indent_style = unset
+indent_size = unset

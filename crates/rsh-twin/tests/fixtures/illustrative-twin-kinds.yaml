@@ -1,0 +1,80 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative twin kinds, one per driver, to show the descriptor shape. Image names, paths,
+# addresses and limits are placeholders. Parsed and validated by tests/descriptors.rs.
+
+# Docker: an internal network with no route out; DNS points at the fake internet.
+- warm: 2
+  max_twins: 4
+  session_time_limit_ms: 1800000
+  session_idle_limit_ms: 300000
+  max_warm_age_ms: 86400000
+  spec:
+    kind: web-nginx
+    services: [{ name: http, port: 80 }]
+    limits: { cpu_millis: 500, memory_mib: 128, disk_mib: 32, bandwidth_kbit: 2048, max_pids: 64 }
+    network:
+      dns_servers: [10.66.0.53]
+    backend:
+      driver: docker
+      image: nginx:alpine
+      read_only_root: true
+      tmpfs:
+        - { path: /var/cache/nginx, size_mib: 16 }
+        - { path: /var/run, size_mib: 1 }
+        - { path: /tmp, size_mib: 8 }
+      cap_add: [CHOWN, SETUID, SETGID, NET_BIND_SERVICE]
+      hostname: web01
+
+# Firecracker: restore a snapshot taken with exactly this network attachment.
+- warm: 1
+  max_twins: 2
+  session_time_limit_ms: 3600000
+  session_idle_limit_ms: 600000
+  spec:
+    kind: linux-appliance
+    services: [{ name: ssh, port: 22 }, { name: https, port: 443 }]
+    limits: { cpu_millis: 1000, memory_mib: 512, disk_mib: 1024, bandwidth_kbit: 4096, max_pids: 512 }
+    network:
+      subnet: 10.77.0.0/24
+      twin_address: 10.77.0.10
+      gateway: 10.77.0.1
+      dns_servers: [10.77.0.1]
+    backend:
+      driver: firecracker
+      guest_mac: "02:fc:00:00:00:10"
+      source:
+        from: snapshot
+        snapshot_path: /var/lib/rsh-twin/linux-appliance/vm.snap
+        mem_path: /var/lib/rsh-twin/linux-appliance/vm.mem
+        baked_network:
+          subnet: 10.77.0.0/24
+          twin_address: 10.77.0.10
+          gateway: 10.77.0.1
+          dns_servers: [10.77.0.1]
+
+# QEMU/KVM: one qcow2 image per slot, each holding the internal snapshot "golden".
+- warm: 1
+  max_twins: 2
+  session_time_limit_ms: 3600000
+  session_idle_limit_ms: 900000
+  spec:
+    kind: windows-server
+    services: [{ name: smb, port: 445 }, { name: rdp, port: 3389 }]
+    limits: { cpu_millis: 2000, memory_mib: 4096, disk_mib: 40960, bandwidth_kbit: 8192, max_pids: 4096 }
+    network:
+      subnet: 10.78.0.0/24
+      twin_address: 10.78.0.20
+      gateway: 10.78.0.1
+      dns_servers: [10.78.0.1]
+    backend:
+      driver: qemu
+      accel: kvm
+      disk_format: qcow2
+      mac: "52:54:00:00:00:20"
+      restore:
+        restore: internal_snapshot
+        tag: golden
+        slots:
+          - /var/lib/rsh-twin/windows-server/slot0.qcow2
+          - /var/lib/rsh-twin/windows-server/slot1.qcow2

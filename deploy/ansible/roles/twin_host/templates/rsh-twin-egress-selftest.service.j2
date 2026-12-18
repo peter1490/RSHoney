@@ -1,0 +1,12 @@
+# {{ ansible_managed }} (role twin_host)
+[Unit]
+Description=RSHoney twin egress self-test (nothing may leave a twin network)
+After=nftables.service systemd-networkd.service
+Requires=nftables.service
+OnFailure=rsh-twin-contain.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+ExecStart=/usr/local/sbin/rsh-twin-egress-selftest /etc/rsh/twin/selftest.conf
+TimeoutStartSec=300

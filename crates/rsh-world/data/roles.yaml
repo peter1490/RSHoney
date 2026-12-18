@@ -1,0 +1,233 @@
+# Roles pack: organisational practice per host role. These are generic habits of corporate IT
+# (how many of each server, which zone, who administers them, how often they are patched),
+# not product facts. Product-specific behaviour (ports of a database engine, a firewall's
+# factory certificate) comes from the catalogue and overrides what is here.
+# `hq` and `branch`: [minimum headcount, count]; the last row whose minimum is reached wins.
+roles:
+  - role: domain_controller
+    code: dc
+    zone: servers
+    hq: [[0, 1], [100, 2], [3000, 3]]
+    branch: [[80, 1]]
+    services:
+      - { name: dns, transport: udp, port: 53 }
+      - { name: kerberos, transport: tcp, port: 88 }
+      - { name: ldap, transport: tcp, port: 389 }
+      - { name: ldaps, transport: tcp, port: 636 }
+      - { name: smb, transport: tcp, port: 445 }
+    clients: [users, servers, management, dmz]
+    certificate: { id: internal-ca-server, issuer: internal_ca, validity_days: 365, renew_before_days: 42, key_algorithm: rsa, key_bits: 2048, usage: [ldaps] }
+    admins: server
+    install_age_days: [200, 2400]
+    patch_lag_days: [5, 45]
+  - role: file_server
+    code: fs
+    zone: servers
+    hq: [[0, 1], [1500, 2]]
+    branch: [[150, 1]]
+    services:
+      - { name: smb, transport: tcp, port: 445 }
+    clients: [users, servers]
+    admins: server
+    install_age_days: [300, 2600]
+    patch_lag_days: [5, 60]
+  - role: mail_server
+    code: mail
+    zone: servers
+    hq: [[0, 1], [2500, 2]]
+    services:
+      - { name: smtp, transport: tcp, port: 25 }
+      - { name: submission, transport: tcp, port: 587 }
+      - { name: imaps, transport: tcp, port: 993 }
+      - { name: https, transport: tcp, port: 443 }
+    clients: [users, servers, dmz]
+    certificate: { id: internal-ca-server, issuer: internal_ca, validity_days: 365, renew_before_days: 42, key_algorithm: rsa, key_bits: 2048, usage: [smtp, imap, https] }
+    service_account: mail
+    admins: server
+    install_age_days: [300, 2000]
+    patch_lag_days: [5, 45]
+  - role: web_server
+    code: web
+    zone: dmz
+    hq: [[0, 1]]
+    services:
+      - { name: http, transport: tcp, port: 80 }
+      - { name: https, transport: tcp, port: 443 }
+    clients: [users]
+    certificate: { id: internal-ca-server, issuer: internal_ca, validity_days: 365, renew_before_days: 42, key_algorithm: rsa, key_bits: 2048, usage: [https] }
+    admins: server
+    install_age_days: [200, 2000]
+    patch_lag_days: [3, 30]
+  - role: cms
+    code: www
+    zone: dmz
+    services:
+      - { name: http, transport: tcp, port: 80 }
+      - { name: https, transport: tcp, port: 443 }
+    clients: [users]
+    certificate: { id: internal-ca-server, issuer: internal_ca, validity_days: 365, renew_before_days: 42, key_algorithm: rsa, key_bits: 2048, usage: [https] }
+    service_account: web
+    admins: server
+    install_age_days: [200, 1800]
+    patch_lag_days: [3, 60]
+  - role: database
+    code: db
+    zone: servers
+    hq: [[0, 1], [1000, 2], [3000, 3]]
+    clients: [servers]
+    service_account: sql
+    admins: server
+    install_age_days: [300, 2400]
+    patch_lag_days: [10, 90]
+  - role: app_server
+    code: app
+    zone: servers
+    hq: [[0, 1], [800, 2], [2500, 3]]
+    services:
+      - { name: https, transport: tcp, port: 443 }
+    clients: [users]
+    certificate: { id: internal-ca-server, issuer: internal_ca, validity_days: 730, renew_before_days: 30, key_algorithm: rsa, key_bits: 2048, usage: [https] }
+    service_account: app
+    admins: server
+    install_age_days: [200, 2200]
+    patch_lag_days: [10, 90]
+  - role: print_server
+    code: prt
+    zone: servers
+    hq: [[30, 1]]
+    branch: [[40, 1]]
+    services:
+      - { name: ipp, transport: tcp, port: 631 }
+      - { name: smb, transport: tcp, port: 445 }
+    clients: [users]
+    service_account: scan
+    admins: server
+    install_age_days: [400, 2800]
+    patch_lag_days: [10, 120]
+  - role: backup
+    code: bkp
+    zone: servers
+    hq: [[0, 1]]
+    clients: []
+    service_account: backup
+    admins: server
+    install_age_days: [300, 2400]
+    patch_lag_days: [10, 90]
+  - role: monitoring
+    code: mon
+    zone: management
+    hq: [[0, 1]]
+    services:
+      - { name: https, transport: tcp, port: 443 }
+      - { name: syslog, transport: udp, port: 514 }
+      - { name: snmp-trap, transport: udp, port: 162 }
+    clients: [servers, management]
+    certificate: { id: internal-ca-server, issuer: internal_ca, validity_days: 730, renew_before_days: 30, key_algorithm: rsa, key_bits: 2048, usage: [https] }
+    service_account: monitoring
+    admins: server
+    install_age_days: [200, 2000]
+    patch_lag_days: [10, 90]
+  - role: jump_host
+    code: jmp
+    zone: management
+    hq: [[50, 1]]
+    clients: [users]
+    admins: server
+    install_age_days: [200, 1800]
+    patch_lag_days: [5, 40]
+  - role: hypervisor
+    code: hv
+    zone: management
+    hq: [[0, 2], [500, 3], [1500, 4], [3000, 6]]
+    services:
+      - { name: https, transport: tcp, port: 443 }
+    clients: [management]
+    admins: server
+    install_age_days: [300, 2000]
+    patch_lag_days: [20, 180]
+  - role: pki
+    code: ca
+    zone: servers
+    hq: [[0, 1]]
+    services:
+      - { name: http, transport: tcp, port: 80 }
+    clients: [users, servers]
+    certificate: { id: internal-root-ca, issuer: self_signed, validity_days: 7300, renew_before_days: 0, key_algorithm: rsa, key_bits: 4096, usage: [ca], subject_org: true, common_name: organisation }
+    admins: server
+    install_age_days: [1500, 3000]
+    patch_lag_days: [20, 120]
+  - role: firewall
+    code: fw
+    zone: management
+    hq: [[0, 1]]
+    branch: [[0, 1]]
+    clients: [management]
+    certificate: { id: appliance-self-signed, issuer: self_signed, validity_days: 3650, renew_before_days: 0, key_algorithm: rsa, key_bits: 2048, usage: [https-admin] }
+    admins: network
+    install_age_days: [200, 2200]
+    patch_lag_days: [15, 120]
+  - role: vpn_gateway
+    code: vpn
+    zone: dmz
+    hq: [[200, 1]]
+    clients: []
+    certificate: { id: internal-ca-server, issuer: internal_ca, validity_days: 365, renew_before_days: 42, key_algorithm: rsa, key_bits: 2048, usage: [https, sslvpn] }
+    admins: network
+    install_age_days: [200, 2000]
+    patch_lag_days: [10, 90]
+  - role: router
+    code: rtr
+    zone: management
+    hq: [[300, 1], [2000, 2]]
+    clients: [management]
+    admins: network
+    install_age_days: [400, 3000]
+    patch_lag_days: [30, 365]
+  - role: switch
+    code: sw
+    zone: management
+    hq: [[0, 2], [500, 4], [1500, 8]]
+    branch: [[0, 1], [100, 2]]
+    clients: [management]
+    admins: network
+    install_age_days: [400, 3000]
+    patch_lag_days: [60, 500]
+  - role: wireless_controller
+    code: wlc
+    zone: management
+    hq: [[150, 1], [2500, 2]]
+    services:
+      - { name: https, transport: tcp, port: 443 }
+      - { name: capwap-control, transport: udp, port: 5246 }
+    clients: [management]
+    admins: network
+    install_age_days: [300, 2400]
+    patch_lag_days: [30, 240]
+  - role: access_point
+    code: ap
+    zone: management
+    hq: [[0, 2], [60, 4], [300, 10], [1000, 24], [3000, 48]]
+    branch: [[0, 1], [60, 2], [200, 4]]
+    clients: [management]
+    admins: network
+    install_age_days: [300, 2600]
+    patch_lag_days: [60, 500]
+  - role: printer
+    code: prn
+    zone: users
+    hq: [[0, 2], [60, 4], [250, 8], [1000, 20]]
+    branch: [[0, 1], [40, 2], [150, 4]]
+    services:
+      - { name: ipp, transport: tcp, port: 631 }
+      - { name: jetdirect, transport: tcp, port: 9100 }
+      - { name: https, transport: tcp, port: 443 }
+    clients: [users, servers]
+    admins: none
+    install_age_days: [300, 3000]
+    patch_lag_days: [90, 900]
+  - role: workstation
+    code: pc
+    zone: users
+    admins: none
+    install_age_days: [20, 1400]
+    patch_lag_days: [3, 40]

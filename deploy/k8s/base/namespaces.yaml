@@ -1,0 +1,46 @@
+# Namespaces of the managed Z3 zones (deploy/zones/zones.yaml): restricted
+# Pod Security on all, signature verification opted in, and a default-deny
+# NetworkPolicy each (generated, overlays/<env>/generated/).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rsh-gateway
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.34
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+    policy.sigstore.dev/include: "true"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rsh-control
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.34
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+    policy.sigstore.dev/include: "true"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rsh-workers
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.34
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+    policy.sigstore.dev/include: "true"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rsh-data
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.34
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+    policy.sigstore.dev/include: "true"

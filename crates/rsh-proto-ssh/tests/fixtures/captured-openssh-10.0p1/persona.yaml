@@ -1,0 +1,219 @@
+# Captured persona: OpenSSH 10.0p1 as packaged by Debian 13 (openssh-server 1:10.0p1-7+deb13u4),
+# Golden Lab reference `openssh-10.0p1`. Every attacker-observable value below was read from
+# captures of that reference on 2026-12-16; PROVENANCE.md (same directory) gives, field by
+# field, the capture that shows it and the few values that are taken from the source code.
+name: captured-openssh-10.0p1
+identification:
+  version: "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4"
+  line_ending: crlf
+  timing: immediately
+  kexinit_timing: after_client_identification
+  accepted_client_versions: ["2.*", "1.99"]
+  delay: { min_ms: 2, max_ms: 5 }
+  kexinit_delay: { min_ms: 3, max_ms: 5, shape: mean_of_three }
+  delay_after_idle: { from_ms: 10, to_ms: 100, delay: { min_ms: 3, max_ms: 9 } }
+  kexinit_delay_after_idle: { from_ms: 10, to_ms: 100, delay: { min_ms: 3, max_ms: 11 } }
+  client_line:
+    reject_nul: true
+    reject_bare_cr: true
+    numeric_version: true
+    require_software: true
+    max_content_length: 8192
+kexinit:
+  kex_algorithms:
+    - mlkem768x25519-sha256
+    - sntrup761x25519-sha512
+    - sntrup761x25519-sha512@openssh.com
+    - curve25519-sha256
+    - curve25519-sha256@libssh.org
+    - ecdh-sha2-nistp256
+    - ecdh-sha2-nistp384
+    - ecdh-sha2-nistp521
+    - ext-info-s
+    - kex-strict-s-v00@openssh.com
+  server_host_key_algorithms: [rsa-sha2-512, rsa-sha2-256, ecdsa-sha2-nistp256, ssh-ed25519]
+  encryption_client_to_server: &enc
+    - chacha20-poly1305@openssh.com
+    - aes128-gcm@openssh.com
+    - aes256-gcm@openssh.com
+    - aes128-ctr
+    - aes192-ctr
+    - aes256-ctr
+  encryption_server_to_client: *enc
+  mac_client_to_server: &mac
+    - umac-64-etm@openssh.com
+    - umac-128-etm@openssh.com
+    - hmac-sha2-256-etm@openssh.com
+    - hmac-sha2-512-etm@openssh.com
+    - hmac-sha1-etm@openssh.com
+    - umac-64@openssh.com
+    - umac-128@openssh.com
+    - hmac-sha2-256
+    - hmac-sha2-512
+    - hmac-sha1
+  mac_server_to_client: *mac
+  compression_client_to_server: &comp [none, zlib@openssh.com]
+  compression_server_to_client: *comp
+ext_info:
+  after_first_newkeys:
+    - name: server-sig-algs
+      value: "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256"
+    - name: publickey-hostbound@openssh.com
+      value: "0"
+    - name: ping@openssh.com
+      value: "0"
+  at_first_auth_request:
+    - name: server-sig-algs
+      value: "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256"
+  in_auth_requires_client_extension: ext-info-in-auth@openssh.com
+packet:
+  padding_fill: zero
+  max_incoming_packet_length: 262144
+auth:
+  methods: [publickey, password]
+  max_attempts: 6
+  count_none: true
+  none_free_on_first_request: true
+  failure_delay: { min_ms: 1000, max_ms: 3000, shape: mean_of_three }
+  failure_delay_methods: [password]
+  success_delay: { min_ms: 22, max_ms: 26 }
+  user_delay:
+    base_us: 5000
+    spread_us: 4295
+    exempt_methods: [none]
+    double_until_elapsed: true
+    max_elapsed_us: 5000000
+  on_max_attempts:
+    send_failure_first: false
+    reaction:
+      action: disconnect
+      code: 2
+      description: "Too many authentication failures"
+  on_user_change:
+    action: disconnect
+    code: 2
+    description: "Change of username or service not allowed: ({old_user},{old_service}) -> ({user},{service})"
+  on_unknown_service: { action: close }
+  unknown_service_fails_auth: true
+  refuse_password_change: true
+  after_success: { action: unimplemented }
+connection:
+  initial_window_size: 0
+  max_packet_size: 32768
+  window_adjust_threshold: 98305
+  max_channels: 10
+  session:
+    pty_req: success
+    x11_req: failure
+    x11_refusal_debug: "No xauth program; cannot forward X11."
+    agent_req: success
+    env_accept: [LANG, "LC_*", COLORTERM, NO_COLOR]
+    close_sequence: [eof, exit_status, eow, close]
+    close_sequence_pty: [exit_status, eow, eof, close]
+    # The reference races the child's end of output against its exit status (PROVENANCE.md,
+    # "Known reference variability"): weights are the counts observed. A client EOF sent with
+    # the request (stdin /dev/null) races; one sent later (the probes, 12 of 12) does not.
+    close_orders:
+      - pty: false
+        client_eof_within_ms: 100
+        weight: 17
+        sequence: [eof, exit_status, eow, close]
+      - pty: false
+        client_eof_within_ms: 100
+        weight: 10
+        sequence: [exit_status, eow, eof, close]
+      - { pty: true, weight: 10, sequence: [exit_status, eow, eof, close] }
+      - { pty: true, weight: 5, sequence: [eof, exit_status, eow, close] }
+    eow_client_software: ["OpenSSH*"]
+    window_on_start: 2097152
+    start_delay: { min_ms: 1, max_ms: 2 }
+    backend_delay: { min_ms: 1, max_ms: 2 }
+  direct_tcpip:
+    action: refuse
+    code: 2
+    description: "Connection refused"
+  tcpip_forward:
+    reply: success
+    assigned_port_range: [32768, 60999]
+    cancel_requires_forward: true
+    refuse_ports_below: 0
+  unknown_channel_type: { code: 2, description: "open failed" }
+  too_many_channels: { code: 2, description: "open failed" }
+  global_requests_success: []
+  session_after_no_more_sessions:
+    action: disconnect
+    code: 2
+    description: "Possible attack: attempt to open a session after additional sessions disabled"
+  hostkeys_announcement:
+    request: hostkeys-00@openssh.com
+    key_types: [ssh-rsa, ecdsa-sha2-nistp256, ssh-ed25519]
+    delay: { min_ms: 2, max_ms: 4 }
+    prove_request: hostkeys-prove-00@openssh.com
+    rsa_proof_preference: [rsa-sha2-512, rsa-sha2-256]
+    rsa_proof_fallback: ssh-rsa
+rekey:
+  accept_client_rekey: true
+  # The reference's rekey KEXINIT drops the ext-info-s and kex-strict-s markers.
+  rekey_kexinit:
+    kex_algorithms:
+      - mlkem768x25519-sha256
+      - sntrup761x25519-sha512
+      - sntrup761x25519-sha512@openssh.com
+      - curve25519-sha256
+      - curve25519-sha256@libssh.org
+      - ecdh-sha2-nistp256
+      - ecdh-sha2-nistp384
+      - ecdh-sha2-nistp521
+    server_host_key_algorithms: [rsa-sha2-512, rsa-sha2-256, ecdsa-sha2-nistp256, ssh-ed25519]
+    encryption_client_to_server: *enc
+    encryption_server_to_client: *enc
+    mac_client_to_server: *mac
+    mac_server_to_client: *mac
+    compression_client_to_server: *comp
+    compression_server_to_client: *comp
+timeouts:
+  login_grace_ms: 120000
+  on_login_grace: { action: close }
+transport:
+  ping: { request: 192, reply: 193, before_auth: false, during_kex: false }
+violations:
+  bad_identification: { action: line, text: "Invalid SSH identification string." }
+  unsupported_version: { action: line, text: "Protocol major versions differ." }
+  identification_too_long: { action: line, text: "Invalid SSH identification string." }
+  bad_packet_length: { action: close }
+  bad_padding: { action: close }
+  mac_error: { action: close }
+  no_common_algorithm: { action: close }
+  unimplemented_algorithm: { action: close }
+  bad_kex_value: { action: close }
+  kex_unexpected_message: { action: unimplemented }
+  unexpected_message: { action: unimplemented }
+  unknown_message: { action: unimplemented }
+  non_transport_before_kex: { action: close }
+  strict_kex:
+    action: disconnect
+    code: 2
+    description: "strict KEX violation: unexpected packet type {msg_type} (seqnr {seqnr})"
+  strict_kex_not_first:
+    action: disconnect
+    code: 2
+    description: "strict KEX violation: KEXINIT was not the first packet"
+  strict_kex_covers_sequence: true
+  malformed_message: { action: close }
+  unknown_service:
+    action: disconnect
+    code: 2
+    description: "bad service request {detail}"
+  window_exceeded: { action: ignore }
+  unknown_channel: { action: ignore }
+  unknown_channel_by_message:
+    94: { action: disconnect, code: 2, description: "data packet referred to nonexistent channel {channel_id}" }
+    95: { action: disconnect, code: 2, description: "extended data packet referred to nonexistent channel {channel_id}" }
+    96: { action: disconnect, code: 2, description: "ieof packet referred to nonexistent channel {channel_id}" }
+    97: { action: disconnect, code: 2, description: "oclose packet referred to nonexistent channel {channel_id}" }
+    98: { action: disconnect, code: 2, description: "server_input_channel_req: unknown channel {channel_id}" }
+  compression_error: { action: close }
+  resource_limit: { action: close }
+limits:
+  max_identification_line: 8194
+  max_pre_identification_lines: 0

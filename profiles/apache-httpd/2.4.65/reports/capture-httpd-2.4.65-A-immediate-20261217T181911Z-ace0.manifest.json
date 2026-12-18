@@ -1,0 +1,3252 @@
+{
+  "schema": "rsh-lab/capture@1",
+  "capture_id": "httpd-2.4.65-A-immediate-20261217T181911Z-ace0",
+  "created_at": "2026-12-17T18:19:11Z",
+  "tool": "rsh-lab 0.1.0",
+  "condition": {
+    "kind": "immediate",
+    "label": "immediate"
+  },
+  "target": {
+    "ref": "httpd-2.4.65",
+    "variant": "A",
+    "description": "Apache httpd 2.4.65, persona northwind (www.northwind-trading.example)",
+    "product": {
+      "alpn": "none (mod_http2 not loaded)",
+      "config": "lab/refs/httpd-2.4.65/conf/httpd.conf and conf/extra/httpd-ssl.conf (stock + mod_ssl, ServerName/ServerAdmin from env, ServerSignature On)",
+      "deployment": {
+        "certificate_file": "lab/out/certs/northwind/www/cert.pem",
+        "compose": "lab/refs/httpd-2.4.65/compose.yaml",
+        "content_dir": "lab/refs/_shared/personas/northwind/site",
+        "internal_http": "web-a:80",
+        "internal_https": "web-a:443",
+        "network": "rshlab-httpd-2-4-65_lab",
+        "published_via": "socat gateway; the server sees every client as the gateway address",
+        "restart": [
+          "docker",
+          "restart",
+          "rshlab-httpd-2-4-65-web-a-1"
+        ],
+        "restart_settle_ms": 3000,
+        "service": "web-a"
+      },
+      "image": "httpd:2.4.65-alpine@sha256:07b2fabb7029a0b8aeb2e0fd02651c28fe22c21c5b5a59d6ff5b022791fcd89e",
+      "name": "apache-httpd",
+      "os": "Alpine Linux 3.22.2, container",
+      "server_header": "Apache/2.4.65 (Unix) OpenSSL/3.5.4",
+      "tls_library": "OpenSSL 3.5.4 (libssl3-3.5.4-r0)",
+      "version": "2.4.65"
+    },
+    "host": "www.northwind-trading.example",
+    "services": {
+      "http": {
+        "host": "127.0.0.1",
+        "port": 18060
+      },
+      "https": {
+        "host": "127.0.0.1",
+        "port": 18061,
+        "sni": "www.northwind-trading.example"
+      }
+    },
+    "facts": {
+      "addresses.client_seen_by_server": [
+        "10.231.4.2"
+      ],
+      "addresses.server": [
+        "10.231.4.10"
+      ],
+      "admin_email": [
+        "webmaster@northwind-trading.example"
+      ],
+      "city": [
+        "London"
+      ],
+      "content_mtime.apache_autoindex": [
+        "2026-03-14 09:26"
+      ],
+      "content_mtime.epoch": [
+        "1773480413"
+      ],
+      "content_mtime.epoch_hex": [
+        "69b529dd"
+      ],
+      "content_mtime.epoch_us_hex": [
+        "64cf896087140"
+      ],
+      "content_mtime.http_date": [
+        "Sat, 14 Mar 2026 09:26:53 GMT"
+      ],
+      "content_mtime.iso": [
+        "2026-03-14T09:26:53Z"
+      ],
+      "content_mtime.nginx_autoindex": [
+        "14-Mar-2026 09:26"
+      ],
+      "domain": [
+        "northwind-trading.example"
+      ],
+      "fqdn": [
+        "nwt-web02.northwind-trading.example"
+      ],
+      "hostname": [
+        "nwt-web02"
+      ],
+      "organisation": [
+        "Northwind Trading Ltd"
+      ],
+      "phone": [
+        "+44 20 7946 0321"
+      ],
+      "server_names": [
+        "www.northwind-trading.example",
+        "northwind-trading.example"
+      ],
+      "site_title": [
+        "Northwind Trading"
+      ],
+      "tagline": [
+        "Wholesale coffee, tea and dry goods since 1998"
+      ],
+      "tls.c": [
+        "GB"
+      ],
+      "tls.cn": [
+        "www.northwind-trading.example"
+      ],
+      "tls.l": [
+        "London"
+      ],
+      "tls.o": [
+        "Northwind Trading Ltd"
+      ],
+      "tls.san": [
+        "www.northwind-trading.example",
+        "northwind-trading.example"
+      ]
+    }
+  },
+  "corpus": {
+    "set": "http-class",
+    "version": 1,
+    "sha256": "6392f0e0162e8574b67f326f61aeb07629964b92bcd72859df66f106ef47bc4a"
+  },
+  "reps": 10,
+  "interval_ms": 0,
+  "client": {
+    "tls": {
+      "versions": [],
+      "cipher_suites": [],
+      "alpn": [],
+      "sni": null,
+      "no_sni": false
+    }
+  },
+  "probes": [
+    {
+      "id": "enc-pct-dot",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-letter",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-lower-hex",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-slash",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-dotdot",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-dotdot-upper",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-dotdot-mixed",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-dotdot-slash",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-dotdot-backslash",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-all-encoded",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-above-root",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-double",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-overlong",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-u-encoding",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-nul",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-space",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-lf",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-crlf-inject",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-invalid",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-truncated",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-truncated-1",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-utf8",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-utf8-invalid",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-rtl",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-high",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-tilde",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-question",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-hash",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-pct-plus",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "enc-backslash-dotdot",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-html",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-htm",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-php",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-php5",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-phtml",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-asp",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-aspx",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-jsp",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-do",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-action",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-cgi",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-pl",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-py",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-rb",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-sh",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-txt",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-md",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-json",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-xml",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-yml",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-yaml",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-ini",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-conf",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-cfg",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-config",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-env",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-log",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-sql",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-db",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-sqlite",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-bak",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-old",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-orig",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-save",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-swp",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-tmp",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-zip",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-tar",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-tar-gz",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-tgz",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-gz",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-7z",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-rar",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-war",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-jar",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-js",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-css",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-map",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-png",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-jpg",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-gif",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-ico",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-svg",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-webp",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-pdf",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-doc",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-xls",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-csv",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-exe",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-dll",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-bin",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-key",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-pem",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-crt",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ext-p12",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ua-empty",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ua-sqlmap",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ua-nmap",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ua-zgrab",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ua-python",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ua-go",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ua-masscan",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ua-long",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-header",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-headers-10",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-cookie",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-auth-basic",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-auth-bearer",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-content-type",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "x-original-url",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "x-http-method-override",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "origin-cors",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "cors-preflight",
+      "tags": [
+        "class-probe",
+        "class:header"
+      ],
+      "route_class": "header",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-path",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-path-12",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-path-hex",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-path-digits",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-dir",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-dir-file",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-in-docs",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-in-downloads",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-in-assets",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-head",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-post",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-options",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-dotfile",
+      "tags": [
+        "class-probe",
+        "class:dotfile"
+      ],
+      "route_class": "dotfile",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-dotdir",
+      "tags": [
+        "class-probe",
+        "class:dotfile"
+      ],
+      "route_class": "dotfile",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-tilde",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rand-upper",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "deep-10",
+      "tags": [
+        "class-probe",
+        "class:deep"
+      ],
+      "route_class": "deep",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "deep-50",
+      "tags": [
+        "class-probe",
+        "class:deep"
+      ],
+      "route_class": "deep",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "deep-200",
+      "tags": [
+        "class-probe",
+        "class:deep"
+      ],
+      "route_class": "deep",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "deep-existing",
+      "tags": [
+        "class-probe",
+        "class:deep"
+      ],
+      "route_class": "deep",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "path-4k",
+      "tags": [
+        "class-probe",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "double-slash-root",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "double-slash-mid",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "dot-segment",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "dot-dot-inside",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "dot-dot-above-root",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "trailing-dot",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "trailing-slash-file",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "path-info",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "path-info-html",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "case-upper",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "case-mixed",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "semicolon",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "dir-semicolon",
+      "tags": [
+        "class-probe",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "index-php",
+      "tags": [
+        "class-probe",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-empty",
+      "tags": [
+        "class-probe",
+        "class:query"
+      ],
+      "route_class": "query",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-simple",
+      "tags": [
+        "class-probe",
+        "class:query"
+      ],
+      "route_class": "query",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-rand",
+      "tags": [
+        "class-probe",
+        "class:query"
+      ],
+      "route_class": "query",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-on-static",
+      "tags": [
+        "class-probe",
+        "class:query"
+      ],
+      "route_class": "query",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-on-404",
+      "tags": [
+        "class-probe",
+        "class:query"
+      ],
+      "route_class": "query",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-1k",
+      "tags": [
+        "class-probe",
+        "query",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-4k",
+      "tags": [
+        "class-probe",
+        "query",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-8k",
+      "tags": [
+        "class-probe",
+        "query",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-16k",
+      "tags": [
+        "class-probe",
+        "query",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-many-params",
+      "tags": [
+        "class-probe",
+        "query",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-repeated",
+      "tags": [
+        "class-probe",
+        "class:query"
+      ],
+      "route_class": "query",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-special",
+      "tags": [
+        "class-probe",
+        "class:query"
+      ],
+      "route_class": "query",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-unicode",
+      "tags": [
+        "class-probe",
+        "class:query"
+      ],
+      "route_class": "query",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-fragment",
+      "tags": [
+        "class-probe",
+        "class:query"
+      ],
+      "route_class": "query",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-sql",
+      "tags": [
+        "class-probe",
+        "class:query"
+      ],
+      "route_class": "query",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "q-xss",
+      "tags": [
+        "class-probe",
+        "class:query"
+      ],
+      "route_class": "query",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "autoindex-sort-mod",
+      "tags": [
+        "class-probe",
+        "query",
+        "class:autoindex"
+      ],
+      "route_class": "autoindex",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "autoindex-sort-name-desc",
+      "tags": [
+        "class-probe",
+        "query",
+        "class:autoindex"
+      ],
+      "route_class": "autoindex",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "autoindex-sort-size",
+      "tags": [
+        "class-probe",
+        "query",
+        "class:autoindex"
+      ],
+      "route_class": "autoindex",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "autoindex-format",
+      "tags": [
+        "class-probe",
+        "query",
+        "class:autoindex"
+      ],
+      "route_class": "autoindex",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "autoindex-pattern",
+      "tags": [
+        "class-probe",
+        "query",
+        "class:autoindex"
+      ],
+      "route_class": "autoindex",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "autoindex-version-sort",
+      "tags": [
+        "class-probe",
+        "query",
+        "class:autoindex"
+      ],
+      "route_class": "autoindex",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-admin",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-administrator",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-login",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-wp-login",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-xmlrpc",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-phpmyadmin",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-pma",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-git-head",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-git-config",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-svn-entries",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-hg",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-env",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-env-prod",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-ds-store",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-htaccess",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-htpasswd",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-aws-credentials",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-server-status",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-server-status-auto",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-server-info",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-nginx-status",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-status",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-cgi-bin",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-cgi-bin-test",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-cgi-bin-printenv",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-icons",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-icons-readme",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-icons-apache",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-manual",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-config-php",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-info-php",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-phpinfo",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-backup-zip",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-dump-sql",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-actuator",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-api",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-api-v1",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-swagger",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-graphql",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-console",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-owa",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-autodiscover",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-ecp",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-remote-login",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-global-protect",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-vpn-tmui",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-phpunit",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-boaform",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-hnap",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-solr",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-jenkins",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-manager-html",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-druid",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-telescope",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-debug-default",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-well-known-openid",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-ads-txt",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-humans-txt",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-crossdomain",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-apple-touch",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-sitemap-gz",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-shell-php",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "scan-cmd-asp",
+      "tags": [
+        "class-probe",
+        "scanner-path",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    }
+  ],
+  "skipped": [],
+  "runs": 2330
+}

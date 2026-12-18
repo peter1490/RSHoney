@@ -1,0 +1,64 @@
+#!/usr/sbin/nft -f
+# {{ ansible_managed }} (role base; changed by playbooks/kill-switch.yml)
+# Kill table: deny only, separate from inet rsh_zone so that reloading the
+# zone ruleset never lifts a kill. Drop in any base chain is final.
+{% for a in kill_state_addresses | default([]) %}
+# kill-address {{ a }}
+{% endfor %}
+# kill-plane {{ (kill_state_plane | default(false)) | ternary('on', 'off') }}
+
+table inet rsh_kill {}
+delete table inet rsh_kill
+
+table inet rsh_kill {
+  set addr4 {
+    type ipv4_addr; flags interval;
+{% set v4 = kill_state_addresses | default([]) | reject('search', ':') | list %}
+{% if v4 %}
+    elements = { {{ v4 | join(', ') }} }
+{% endif %}
+  }
+  set addr6 {
+    type ipv6_addr; flags interval;
+{% set v6 = kill_state_addresses | default([]) | select('search', ':') | list %}
+{% if v6 %}
+    elements = { {{ v6 | join(', ') }} }
+{% endif %}
+  }
+  counter killed { }
+  chain input {
+    type filter hook input priority filter - 10; policy accept;
+    ip daddr @addr4 counter name "killed" drop comment "kill:decoy"
+    ip6 daddr @addr6 counter name "killed" drop comment "kill:decoy"
+    ip saddr @addr4 counter name "killed" drop comment "kill:sensor"
+    ip6 saddr @addr6 counter name "killed" drop comment "kill:sensor"
+{% if kill_state_plane | default(false) %}
+    iifname "rshtun*" counter name "killed" drop comment "kill:plane"
+    iifname "rshtw*" counter name "killed" drop comment "kill:plane"
+    udp dport 51820 counter name "killed" drop comment "kill:plane-hub"
+{% endif %}
+  }
+  chain forward {
+    type filter hook forward priority filter - 10; policy accept;
+    ip daddr @addr4 counter name "killed" drop comment "kill:decoy"
+    ip saddr @addr4 counter name "killed" drop comment "kill:decoy"
+    ip6 daddr @addr6 counter name "killed" drop comment "kill:decoy"
+    ip6 saddr @addr6 counter name "killed" drop comment "kill:decoy"
+{% if kill_state_plane | default(false) %}
+    iifname "rshtun*" counter name "killed" drop comment "kill:plane"
+    iifname "rshtw*" counter name "killed" drop comment "kill:plane"
+    oifname "rshtun*" counter name "killed" drop comment "kill:plane"
+    oifname "rshtw*" counter name "killed" drop comment "kill:plane"
+{% endif %}
+  }
+  chain output {
+    type filter hook output priority filter - 10; policy accept;
+    ip saddr @addr4 counter name "killed" drop comment "kill:decoy"
+    ip6 saddr @addr6 counter name "killed" drop comment "kill:decoy"
+{% if kill_state_plane | default(false) %}
+    oifname "rshtun*" counter name "killed" drop comment "kill:plane"
+    oifname "rshtw*" counter name "killed" drop comment "kill:plane"
+    udp sport 51820 counter name "killed" drop comment "kill:plane-hub"
+{% endif %}
+  }
+}

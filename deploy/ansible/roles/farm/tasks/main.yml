@@ -1,0 +1,103 @@
+---
+- name: Check the preconditions of a farm node
+  ansible.builtin.assert:
+    that:
+      - farm_hub_port | int > 0
+      - farm_decoy_prefixes is iterable
+    quiet: true
+
+- name: Create the rsh-farm account
+  ansible.builtin.user:
+    name: "{{ farm_user }}"
+    uid: "{{ farm_uid }}"
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+    password: "!"
+
+- name: Storage
+  ansible.builtin.import_tasks: storage.yml
+
+- name: Create the configuration directory
+  ansible.builtin.file:
+    path: "{{ farm_config_dir }}"
+    state: directory
+    owner: root
+    group: "{{ farm_user }}"
+    mode: "0750"
+
+- name: Install secrets from the secret store (hub key, write-only bus credentials)
+  no_log: true
+  ansible.builtin.copy:
+    dest: "{{ farm_config_dir }}/{{ item.file }}"
+    content: "{{ lookup('rsh_secret', item.ref) }}\n"
+    owner: root
+    group: "{{ farm_user }}"
+    mode: "0440"
+  loop:
+    - { file: hub.key, ref: "{{ farm_hub_key_ref }}" }
+    - { file: bus.creds, ref: "{{ farm_bus_creds_ref }}" }
+    - { file: bus-ca.pem, ref: "{{ farm_bus_ca_ref }}" }
+  notify: Restart rsh-farm
+
+- name: Install rsh-farm
+  when: farm_install_binary
+  block:
+    - name: Verify the release artefact on the controller
+      ansible.builtin.stat:
+        path: "{{ farm_farm_artifact }}"
+        checksum_algorithm: sha256
+      delegate_to: localhost
+      become: false
+      register: farm_artifact
+
+    - name: Refuse an artefact whose digest is not the pinned one
+      ansible.builtin.assert:
+        that:
+          - farm_artifact.stat.exists
+          - farm_artifact.stat.checksum == farm_sha256
+        fail_msg: "{{ farm_farm_artifact }} is missing or does not match farm_sha256"
+        quiet: true
+
+    - name: Copy the binary
+      ansible.builtin.copy:
+        src: "{{ farm_farm_artifact }}"
+        dest: /usr/local/bin/rsh-farm
+        owner: root
+        group: root
+        mode: "0755"
+        checksum: "{{ farm_sha256 }}"
+      notify: Restart rsh-farm
+
+- name: Write the rsh-farm configuration
+  ansible.builtin.copy:
+    dest: "{{ farm_config_dir }}/farm.yaml"
+    content: "{{ farm_config | to_nice_yaml(indent=2, sort_keys=false) }}"
+    owner: root
+    group: "{{ farm_user }}"
+    mode: "0640"
+  notify: Restart rsh-farm
+
+- name: Decoy-plane network (TUN owned by the service, policy routing back into it)
+  ansible.builtin.import_tasks: network.yml
+
+- name: Install the rsh-farm unit
+  ansible.builtin.template:
+    src: rsh-farm.service.j2
+    dest: /etc/systemd/system/rsh-farm.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart rsh-farm
+
+- name: Enable rsh-farm
+  ansible.builtin.systemd_service:
+    name: rsh-farm.service
+    enabled: true
+    daemon_reload: true
+
+- name: Sensor log relay
+  when: farm_log_relay_enabled
+  ansible.builtin.import_tasks: log-relay.yml

@@ -1,0 +1,202 @@
+# UNVERIFIED — not captured from a reference system
+# Illustrative recorded exchanges: invented schemas, rows and texts. Not a product profile.
+format: rsh-mysql-exchanges/1
+max_rows: 100
+session:
+  transactions:
+    - { words: [begin], kind: begin }
+    - { words: [start, transaction], kind: begin }
+    - { words: [commit], kind: commit }
+    - { words: [rollback], kind: rollback }
+  select_variables:
+    column:
+      catalog: def
+      charset: 255
+      length: 1024
+      type: var_string
+  show_variables:
+    name_column:
+      catalog: def
+      table: session_variables
+      org_table: session_variables
+      name: Variable_name
+      org_name: VARIABLE_NAME
+      charset: 255
+      length: 256
+      type: var_string
+      flags: 1
+    value_column:
+      catalog: def
+      table: session_variables
+      org_table: session_variables
+      name: Value
+      org_name: VARIABLE_VALUE
+      charset: 255
+      length: 4096
+      type: var_string
+exchanges:
+  - id: select-one
+    match:
+      exact: "SELECT 1"
+    results:
+      - columns:
+          - { name: "1", charset: 63, length: 1, type: longlong, flags: 129 }
+        rows: [["1"]]
+
+  - id: version
+    match:
+      normalized: "SELECT VERSION()"
+    results:
+      - columns:
+          - { name: "VERSION()", charset: 255, length: 120, type: var_string }
+        rows:
+          - [{ template: "{var.version}" }]
+
+  - id: whoami
+    match:
+      normalized: "select current_user(), database(), connection_id()"
+    results:
+      - columns:
+          - { name: "current_user()", charset: 255, length: 1152, type: var_string }
+          - { name: "database()", charset: 255, length: 256, type: var_string }
+          - { name: "connection_id()", charset: 63, length: 21, type: longlong, flags: 161 }
+        rows:
+          - [{ template: "{session.user}@%" }, { template: "{session.database}" }, { template: "{conn.id}" }]
+
+  - id: databases
+    match:
+      prefix: "SHOW DATABASES"
+    results:
+      - columns:
+          - { name: Database, org_name: SCHEMA_NAME, table: SCHEMATA, org_table: SCHEMATA, schema: information_schema, charset: 255, length: 256, type: var_string, flags: 1 }
+        rows: [["app"], ["information_schema"], ["shop"]]
+
+  - id: tables-app
+    match:
+      normalized: "show tables"
+    when:
+      database: [app]
+    results:
+      - columns:
+          - { name: Tables_in_app, charset: 255, length: 256, type: var_string, flags: 1 }
+        rows: [["audit"], ["users"]]
+
+  - id: tables-shop
+    match:
+      normalized: "show tables"
+    when:
+      database: [shop]
+    results:
+      - columns:
+          - { name: Tables_in_shop, charset: 255, length: 256, type: var_string, flags: 1 }
+        rows: [["orders"]]
+
+  - id: user-two
+    match:
+      normalized_literals: "SELECT name, balance, created FROM app.users WHERE id = ?"
+    when:
+      params: ["2"]
+    results:
+      - columns:
+          - { name: name, org_name: name, table: users, org_table: users, schema: app, charset: 255, length: 256, type: var_string }
+          - { name: balance, org_name: balance, table: users, org_table: users, schema: app, charset: 63, length: 11, type: long }
+          - { name: created, org_name: created, table: users, org_table: users, schema: app, charset: 63, length: 19, type: datetime, flags: 128 }
+        rows:
+          - ["bob", "-7", "2025-02-03 04:05:06"]
+
+  - id: user-by-id
+    match:
+      normalized_literals: "SELECT name, balance, created FROM app.users WHERE id = ?"
+    results:
+      - columns:
+          - { name: name, org_name: name, table: users, org_table: users, schema: app, charset: 255, length: 256, type: var_string }
+          - { name: balance, org_name: balance, table: users, org_table: users, schema: app, charset: 63, length: 11, type: long }
+          - { name: created, org_name: created, table: users, org_table: users, schema: app, charset: 63, length: 19, type: datetime, flags: 128 }
+        rows:
+          - ["alice", "1200", "2024-01-02 03:04:05"]
+          - ["carol", null, "2024-06-30 23:59:59"]
+
+  - id: sleep
+    match:
+      pattern: "^select sleep\\((\\d+)\\)$"
+    results:
+      - columns:
+          - { name: "SLEEP({match.1})", charset: 63, length: 21, type: longlong, flags: 129 }
+        rows: [["0"]]
+
+  - id: audit-insert
+    match:
+      normalized_literals: "INSERT INTO app.audit (msg) VALUES ('x')"
+    results:
+      - ok: { affected_rows: 1, last_insert_id: 42 }
+
+  - id: drop-users
+    match:
+      exact: "DROP TABLE app.users"
+    results:
+      - error: { code: 7142, state: "42000", message: "Illustrative: DROP refused for {session.user}" }
+
+  - id: report
+    match:
+      exact: "CALL app.report()"
+    results:
+      - columns:
+          - { name: total, charset: 63, length: 21, type: longlong, flags: 129 }
+        rows: [["3"]]
+      - columns:
+          - { name: label, charset: 255, length: 64, type: var_string }
+        rows: [["a"], ["b"]]
+      - ok: { affected_rows: 0 }
+
+  - id: warn
+    match:
+      exact: "SELECT 1/0"
+    results:
+      - columns:
+          - { name: "1/0", charset: 63, length: 7, type: newdecimal, decimals: 4, flags: 128 }
+        rows: [[null]]
+        warnings: 1
+
+  - id: binary-blob
+    match:
+      exact: "SELECT secret FROM app.keys"
+    results:
+      - columns:
+          - { name: secret, charset: 63, length: 64, type: blob, flags: 144 }
+        rows:
+          - [{ hex: "00ff10" }]
+
+  - id: missing-key-error
+    match:
+      exact: "SELECT * FROM app.locked"
+    results:
+      - error: { key: unknown_variable, vars: { name: "locked-{session.database}" } }
+
+  - id: set-isolation
+    match:
+      normalized: "set session transaction isolation level read committed"
+    results:
+      - ok: {}
+        effects:
+          - set: { name: transaction_isolation, value: READ-COMMITTED }
+
+  - id: field-list-users
+    match:
+      exact: "field_list users"
+    results:
+      - columns:
+          - { name: id, org_name: id, table: users, org_table: users, schema: app, charset: 63, length: 11, type: long, flags: 16899 }
+          - { name: name, org_name: name, table: users, org_table: users, schema: app, charset: 255, length: 256, type: var_string }
+        rows:
+          - [null, "anonymous"]
+
+  - id: multi-whole
+    match:
+      exact: "SELECT 1; SELECT 2"
+    results:
+      - columns:
+          - { name: "1", charset: 63, length: 1, type: longlong, flags: 129 }
+        rows: [["1"]]
+      - columns:
+          - { name: "2", charset: 63, length: 1, type: longlong, flags: 129 }
+        rows: [["2"]]

@@ -1,0 +1,14 @@
+---
+# Shared settings of every host. Placeholders only: no secret here, ever;
+# secrets are references resolved by the rsh_secret lookup at run time.
+rsh_env: prod
+ansible_user: rsh-admin
+ansible_become: true
+ansible_ssh_common_args: >-
+  -o ProxyJump=rsh-admin@bastion.example.net
+  -o StrictHostKeyChecking=yes
+  -o UserKnownHostsFile=~/.ssh/known_hosts.rsh
+
+base_ssh_principals: ["rsh-admin"]
+base_log_target_host: "10.66.3.12"
+base_log_target_name: "intake.rsh.internal.example"

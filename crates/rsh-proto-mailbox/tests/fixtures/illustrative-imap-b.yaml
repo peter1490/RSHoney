@@ -1,0 +1,177 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative IMAP persona "B": invented texts, CRLF only, LOGINDISABLED before STARTTLS,
+# LITERAL-, quoted mailbox names, UID last in UID FETCH. For engine tests only.
+identity:
+  hostname: groupware.example.test
+greeting:
+  reply: "OK The groupware IMAP4 service is ready."
+  delay_ms: 0
+  early_talker: { action: discard_input }
+capabilities:
+  plain: [IMAP4, IMAP4rev1, LITERAL-, STARTTLS, LOGINDISABLED, AUTH=NTLM, ID]
+  tls: [IMAP4, IMAP4rev1, LITERAL-, AUTH=PLAIN, AUTH=NTLM, SASL-IR, ID]
+  authenticated: [IMAP4, IMAP4rev1, LITERAL-, AUTH=PLAIN, AUTH=NTLM, SASL-IR, UIDPLUS, MOVE, ID, UNSELECT, CHILDREN, IDLE, NAMESPACE]
+syntax:
+  line_ending: crlf_only
+  verbs_case_insensitive: true
+  mailbox_encoding: modified_utf7
+  mailbox_quoting: always
+  max_quoted_len: 1024
+limits:
+  line_max: 4096
+  command_max: 32768
+  literal_max: 8192
+  literals_per_command: 4
+  append_max: 262144
+  sequence_ranges_max: 64
+  search_keys_max: 32
+  nesting_max: 8
+  fetch_items_max: 24
+  id_fields_max: 10
+  flags_max: 16
+  mime_depth_max: 8
+  mime_parts_max: 128
+  search_scan_bytes_max: 1048576
+  list_results_max: 500
+  auth_line_max: 4096
+  auth_legs_max: 3
+  session: { max_input_bytes: 16777216, max_secs: 1800, write_timeout_secs: 20 }
+timeouts:
+  not_authenticated_secs: 30
+  authenticated_secs: 900
+  idle_secs: 900
+  literal_secs: 30
+  auth_secs: 30
+  tls_handshake_secs: 15
+  autologout: "BYE Connection timed out."
+commands:
+  not_authenticated: [CAPABILITY, NOOP, LOGOUT, STARTTLS, LOGIN, AUTHENTICATE, ID]
+  authenticated: [CAPABILITY, NOOP, LOGOUT, ID, NAMESPACE, LIST, LSUB, STATUS, SELECT, EXAMINE, CREATE, DELETE, RENAME, SUBSCRIBE, UNSUBSCRIBE, APPEND, IDLE]
+  selected: [CAPABILITY, NOOP, LOGOUT, ID, NAMESPACE, LIST, LSUB, STATUS, SELECT, EXAMINE, CREATE, DELETE, RENAME, SUBSCRIBE, UNSUBSCRIBE, APPEND, IDLE, CHECK, CLOSE, UNSELECT, EXPUNGE, SEARCH, FETCH, STORE, COPY, MOVE, UID]
+errors:
+  unknown_command: "BAD Command Error."
+  syntax_error: "BAD Command Argument Error."
+  missing_tag: "BAD Command Error."
+  empty_line: "BAD Command Error."
+  needs_auth: "BAD Command received in Invalid state."
+  needs_selected: "BAD Command received in Invalid state."
+  already_authenticated: "BAD Command received in Invalid state."
+  no_such_mailbox: "NO {command} failed."
+  read_only: "NO Command received in Invalid state."
+  invalid_sequence: "BAD Command Argument Error."
+  server_failure: "NO Server Unavailable."
+  over_long_line: { reply: "BAD Command Argument Error.", tagged: true }
+  command_too_large: { line: "BAD Command Error.", close: false }
+  bad_limit: 5
+  bad_limit_reply: "BYE Connection is closed."
+  shutdown: "BYE Connection is closed."
+literals:
+  continuation: "Ready for additional command text."
+  too_large: "BAD Command Argument Error."
+  nonsync_too_large: disconnect
+  nonsync_unadvertised: { action: reject, reply: "BAD Command Argument Error." }
+starttls:
+  ok: "OK Begin TLS negotiation now."
+  unavailable: "BAD Command Error."
+  already_active: "BAD Command received in Invalid state."
+  pipelined_input: { action: reject, reply: { line: "BAD Command Error.", close: true } }
+auth:
+  login_ok: "OK LOGIN completed."
+  authenticate_ok: "OK AUTHENTICATE completed."
+  untagged_capability_on_success: true
+  login_failed: "NO LOGIN failed."
+  authenticate_failed: "NO AUTHENTICATE failed."
+  login_disabled: "BAD Command received in Invalid state."
+  mechanisms:
+    PLAIN: { kind: plain }
+    NTLM: { kind: token_exchange, mechanism: ntlm }
+  accept_unadvertised: false
+  login_username_prompt: "Username:"
+  login_password_prompt: "Password:"
+  empty_continuation: ""
+  final_token: challenge
+  unsupported: "NO The specified authentication mechanism is not supported."
+  cancelled: "BAD Command Argument Error."
+  bad_base64: "BAD Command Argument Error."
+id:
+  ok: "OK ID completed."
+enable:
+  enableable: []
+  ok: "OK ENABLE completed."
+namespace:
+  personal: [{ prefix: "" }]
+  ok: "OK NAMESPACE completed."
+list:
+  ok: "OK LIST completed."
+  lsub_ok: "OK LSUB completed."
+  children_attributes: true
+  special_use_attributes: true
+  special_use_first: true
+status:
+  ok: "OK STATUS completed."
+select:
+  untagged:
+    - "{exists} EXISTS"
+    - "{recent} RECENT"
+    - "FLAGS ({flags})"
+    - "OK [PERMANENTFLAGS ({permanent_flags})] Permanent flags"
+    - { line: "OK [UNSEEN {first_unseen}] Is the first unseen message", when: has_unseen }
+    - "OK [UIDVALIDITY {uid_validity}] UIDVALIDITY value"
+    - "OK [UIDNEXT {uid_next}] The next unique identifier value"
+  ok_read_write: "OK [READ-WRITE] SELECT completed."
+  ok_read_only: "OK [READ-ONLY] EXAMINE completed."
+mailboxes:
+  create_ok: "OK CREATE completed."
+  delete_ok: "OK DELETE completed."
+  rename_ok: "OK RENAME completed."
+  subscribe_ok: "OK SUBSCRIBE completed."
+  unsubscribe_ok: "OK UNSUBSCRIBE completed."
+  already_exists: "NO Mailbox already exists."
+  inbox_refused: "NO Special mailboxes cannot be changed."
+  has_children: "NO Mailbox has children."
+  invalid_name: "BAD Command Argument Error."
+  limit_reached: "NO Mailbox limit reached."
+fetch:
+  ok: "OK FETCH completed."
+  uid_placement: last
+  header_fields_case: as_requested
+  report_implicit_seen: false
+  internaldate_day: space
+  bodystructure_case: preserve
+search:
+  ok: "OK SEARCH completed."
+  charsets: [US-ASCII]
+  bad_charset: "NO [BADCHARSET (US-ASCII)] The specified charset is not supported."
+  empty_trailing_space: true
+store:
+  ok: "OK STORE completed."
+copy:
+  copy_ok: "OK COPY completed."
+  copy_ok_uidplus: "OK [COPYUID {uid_validity} {source_uids} {dest_uids}] COPY completed."
+  move_ok: "OK MOVE completed."
+  trycreate: "NO [TRYCREATE] COPY failed."
+append:
+  ok: "OK APPEND completed."
+  ok_uidplus: "OK [APPENDUID {uid_validity} {uid}] APPEND completed."
+  trycreate: "NO [TRYCREATE] APPEND failed."
+  too_big: "NO APPEND failed: message too large."
+  over_quota: "NO APPEND failed: quota exceeded."
+  early_checks: false
+idle:
+  continuation: "IDLE accepted, awaiting DONE command."
+  done_ok: "OK IDLE completed."
+  bad_done: "BAD Command Argument Error."
+  poll_secs: 60
+flags:
+  mailbox: ['\Seen', '\Answered', '\Flagged', '\Deleted', '\Draft', '$MDNSent']
+  permanent: ['\Seen', '\Answered', '\Flagged', '\Deleted', '\Draft', '$MDNSent']
+replies:
+  capability_ok: "OK CAPABILITY completed."
+  noop_ok: "OK NOOP completed."
+  check_ok: "OK CHECK completed."
+  close_ok: "OK CLOSE completed."
+  unselect_ok: "OK UNSELECT completed."
+  expunge_ok: "OK EXPUNGE completed."
+  logout_bye: "BYE Session ended."
+  logout_ok: "OK LOGOUT completed."

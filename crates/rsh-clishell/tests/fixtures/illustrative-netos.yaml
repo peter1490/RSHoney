@@ -1,0 +1,312 @@
+# UNVERIFIED — not captured from a reference system
+#
+# A fictional network-appliance CLI ("Acme NetOS") written to exercise the engine: modes,
+# abbreviation, errors with a caret marker, `?` help, filters, paging, an enable password,
+# configuration mutations and a running-config rendered from the configuration model with
+# honeytoken placements. Texts and layouts imitate the general style of such CLIs and must
+# not be deployed: a real dialect is compiled from lab captures.
+name: illustrative-netos
+provenance:
+  source: "UNVERIFIED — not captured from a reference system"
+  verified: false
+  product: Acme NetOS (fictional)
+terminal:
+  newline: "\r\n"
+  submit_echo: "\r\n"
+  swallow_after_cr: [10, 0]
+  keymap:
+    "\r": submit
+    "\n": submit
+    "\x7f": erase
+    "\b": erase
+    "\x15": kill_line
+    "\x17": kill_word
+    "\x0b": kill_to_end
+    "\x01": home
+    "\x05": end
+    "\x02": left
+    "\x06": right
+    "\e[D": left
+    "\e[C": right
+    "\e[A": history_prev
+    "\e[B": history_next
+    "\x10": history_prev
+    "\x0e": history_next
+    "\t": complete
+    "?": help
+    "\x03": interrupt
+    "\x04": eof
+    "\x1a": suspend
+    "\x0c": redraw
+  texts:
+    erase: "\b \b"
+    left: "\b"
+    bell: "\a"
+    interrupt: "^C\r\n"
+    eof: ""
+    suspend: "^Z\r\n"
+    help: "?\r\n"
+    redraw: "\r\n"
+  pager:
+    prompt: " --More-- "
+    erase: "\b\b\b\b\b\b\b\b\b\b          \b\b\b\b\b\b\b\b\b\b"
+    next_page: [32]
+    next_line: [13, 10]
+    quit: [113, 81]
+    other: quit
+    quit_text: ""
+  default_size: {cols: 80, rows: 24}
+matching:
+  caret: token_start
+initial_mode: exec
+modes:
+  exec:
+    prompt: "{{ config.hostname }}>"
+    include: [common]
+    commands:
+      - kw: enable
+        help: Turn on privileged commands
+        do:
+          - ask: {prompt: "Password: ", var: pw}
+          - authenticate:
+              service: cli-enable
+              username: enable
+              secret_var: pw
+              then:
+                - enter: {mode: priv}
+              else:
+                - text: "% Access denied\n"
+      - &show_exec
+        kw: show
+        help: Show running system information
+        children:
+          - &show_version {kw: version, help: System hardware and software status, do: [output: version]}
+          - &show_clock {kw: clock, help: Display the system clock, do: [text: "{{ now|strftime('*%H:%M:%S.000 %Z %a %b %e %Y', facts.tz_offset, facts.tz_name) }}\n"]}
+          - &show_interfaces
+            kw: interfaces
+            help: Interface status and configuration
+            do: [output: interfaces]
+            children:
+              - arg: {name: ifname, label: WORD, type: keys, from: {source: config, path: [interfaces]}}
+                help: Interface name
+                do: [output: interface_one]
+  priv:
+    prompt: "{{ config.hostname }}#"
+    include: [common]
+    commands:
+      - kw: configure
+        help: Enter configuration mode
+        children:
+          - kw: terminal
+            help: Configure from the terminal
+            do:
+              - text: "Enter configuration commands, one per line.  End with CNTL/Z.\n"
+              - enter: {mode: config}
+      - kw: disable
+        help: Turn off privileged commands
+        do: [pop_to: exec]
+      - kw: write
+        help: Write running configuration to memory
+        children:
+          - kw: memory
+            help: Write to NV memory
+            timing: {ms: 1200, jitter_ms: 300}
+            do: [text: "Building configuration...\n[OK]\n"]
+      - kw: show
+        help: Show running system information
+        children:
+          - *show_version
+          - *show_clock
+          - *show_interfaces
+          - kw: running-config
+            help: Current operating configuration
+            do: [output: running_config]
+          - kw: users
+            help: Display information about terminal lines
+            do: [miss]
+  config:
+    prompt: "{{ config.hostname }}(config)#"
+    commands:
+      - kw: hostname
+        help: Set system's network name
+        children:
+          - arg: {name: name, label: WORD, type: regex, pattern: "[A-Za-z][A-Za-z0-9-]{0,62}"}
+            help: This system's network name
+            do: [set: {path: [hostname], value: "{{ args.name }}", kind: string}]
+      - kw: interface
+        help: Select an interface to configure
+        children:
+          - arg: {name: ifname, label: WORD, type: keys, from: {source: config, path: [interfaces]}}
+            help: Interface name
+            do: [enter: {mode: config-if, vars: {ifname: "{{ args.ifname }}"}}]
+      - kw: snmp-server
+        help: Modify SNMP engine parameters
+        children:
+          - kw: community
+            help: Enable SNMP; set community string and access privs
+            children:
+              - arg: {name: community, label: WORD, type: word}
+                help: SNMP community string
+                do: [append: {path: [snmp, communities], value: "{{ args.community }}", kind: string}]
+      - kw: exit
+        help: Exit from configure mode
+        do: [exit]
+      - kw: end
+        help: Exit from configure mode
+        do: [pop_to: priv]
+  config-if:
+    prompt: "{{ config.hostname }}(config-if)#"
+    commands:
+      - kw: description
+        help: Interface specific description
+        children:
+          - arg: {name: text, label: LINE, type: line}
+            help: Up to 240 characters describing this interface
+            do: [set: {path: [interfaces, "{{ vars.ifname }}", description], value: "{{ args.text }}", kind: string}]
+      - kw: shutdown
+        help: Shutdown the selected interface
+        do: [set: {path: [interfaces, "{{ vars.ifname }}", shutdown], value: "true", kind: bool}]
+      - kw: "no"
+        help: Negate a command or set its defaults
+        children:
+          - kw: shutdown
+            help: Shutdown the selected interface
+            do: [set: {path: [interfaces, "{{ vars.ifname }}", shutdown], value: "false", kind: bool}]
+      - kw: ip
+        help: Interface Internet Protocol config commands
+        children:
+          - kw: address
+            help: Set the IP address of an interface
+            children:
+              - arg: {name: ip, label: A.B.C.D, type: ipv4}
+                help: IP address
+                children:
+                  - arg: {name: mask, label: A.B.C.D, type: ipv4}
+                    help: IP subnet mask
+                    do:
+                      - set: {path: [interfaces, "{{ vars.ifname }}", ip], value: "{{ args.ip }}", kind: string}
+                      - set: {path: [interfaces, "{{ vars.ifname }}", mask], value: "{{ args.mask }}", kind: string}
+      - kw: exit
+        help: Exit from interface configuration mode
+        do: [exit]
+      - kw: end
+        help: Exit from configure mode
+        do: [pop_to: priv]
+groups:
+  common:
+    - kw: terminal
+      help: Set terminal line parameters
+      children:
+        - kw: length
+          help: Set number of lines on a screen
+          children:
+            - arg: {name: n, label: "<0-512>", type: int, min: 0, max: 512}
+              help: Number of lines on screen (0 for no pausing)
+              do: [terminal: {length: "{{ args.n }}"}]
+    - kw: ping
+      help: Send echo messages
+      children:
+        - arg: {name: host, label: WORD, type: ipv4}
+          help: Ping destination address
+          do: [miss]
+    - kw: exit
+      help: Exit from the EXEC
+      do: [logout]
+    - kw: logout
+      help: Exit from the EXEC
+      do: [logout]
+errors:
+  invalid_input: "{{ ''|ljust(marker) }}^\n% Invalid input detected at '^' marker.\n\n"
+  ambiguous: "% Ambiguous command:  \"{{ line }}\"\n"
+  incomplete: "% Incomplete command.\n\n"
+help:
+  list: |
+    {% for i in items %}
+      {{ i.name|ljust(width) }}  {{ i.help }}
+    {% endfor %}
+
+  partial: |
+    {% for i in items %}{{ i.name }}  {% endfor %}
+
+  cr_label: "<cr>"
+completion:
+  on_ambiguous: bell
+banner: "\n{{ data.motd }}\n\n"
+logout_text: ""
+on_suspend:
+  - if:
+      cond: "mode in ['config', 'config-if']"
+      then: [pop_to: priv]
+comment_prefixes: ["!"]
+filters:
+  separator: "|"
+  commands:
+    - {kw: include, help: Include lines that match, op: include}
+    - {kw: exclude, help: Exclude lines that match, op: exclude}
+    - {kw: begin, help: Begin with the line that matches, op: begin}
+    - {kw: count, help: Count number of lines which match regexp, op: count, template: "Number of lines which match regexp = {{ count }}\n"}
+data:
+  motd: "Authorized access only. (illustrative fixture)"
+templates:
+  version: |
+    Acme NetOS Software, Version {{ facts.version }}
+    ROM: Bootstrap program is Acme boot loader
+
+    {{ config.hostname }} uptime is {{ facts.uptime }}
+    System image file is "flash:{{ facts.image }}"
+
+    Processor board ID {{ facts.serial }}
+    {{ config.interfaces|length }} Ethernet interfaces
+
+    Configuration register is 0x2102
+  interfaces: |
+    {% for name, i in config.interfaces|items %}
+    {{ name }} is {{ 'administratively down' if i.shutdown else 'up' }}, line protocol is {{ 'down' if i.shutdown else 'up' }}
+    {% if i.description %}
+      Description: {{ i.description }}
+    {% endif %}
+    {% if i.ip %}
+      Internet address is {{ i.ip }}/{{ i.mask }}
+    {% endif %}
+    {% endfor %}
+  interface_one: |
+    {% set i = config.interfaces[args.ifname] %}
+    {{ args.ifname }} is {{ 'administratively down' if i.shutdown else 'up' }}, line protocol is {{ 'down' if i.shutdown else 'up' }}
+  running_config: |
+    Building configuration...
+
+    Current configuration:
+    !
+    version {{ facts.version }}
+    !
+    hostname {{ config.hostname }}
+    !
+    enable secret 5 {{ secret("netos.enable_secret") }}
+    !
+    {% for u in config.users %}
+    username {{ u.name }} privilege {{ u.privilege }} secret 5 {{ secret("netos.user." ~ u.name, "$1$mERr$9cTjUIEqNGurQiFU.ZeCi1") }}
+    {% endfor %}
+    !
+    {% for name, i in config.interfaces|items %}
+    interface {{ name }}
+    {% if i.description %}
+     description {{ i.description }}
+    {% endif %}
+    {% if i.ip %}
+     ip address {{ i.ip }} {{ i.mask }}
+    {% else %}
+     no ip address
+    {% endif %}
+    {% if i.shutdown %}
+     shutdown
+    {% endif %}
+    !
+    {% endfor %}
+    {% for c in config.snmp.communities %}
+    snmp-server community {{ c }} RO
+    {% endfor %}
+    {% for r in config.routes %}
+    ip route {{ r.prefix }} {{ r.mask }} {{ r.next_hop }}
+    {% endfor %}
+    !
+    end

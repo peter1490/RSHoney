@@ -1,0 +1,11 @@
+# Deliberately bad: the egress host may reach any address on 443 (reserved
+# ranges no longer excluded), and the fake internet's uid restriction dropped
+# on the twin host is simulated by a relabelled rule.
+fixture: nft
+env: prod
+zone: z2_fetch_egress
+inject:
+  chain: output
+  rule: 'meta nfproto ipv4 tcp dport { 443 } accept comment "flow:fetch-egress-out"'
+expect:
+  - "permits z2_fetch_egress -> internet tcp/443, which no flow of the model lists"

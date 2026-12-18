@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# The local demo's scripted attack (deploy/dev/demo/lib/attack.py): HTTP scan and honeytoken use,
+# SSH guessing and login, FTP upload, Redis file drop, SMTP relay probe, database logins.
+# Targets 127.0.0.1 only. Usage: deploy/dev/demo/attack [http ssh ftp redis smtp postgresql mysql] [--quiet]
+set -euo pipefail
+DEMO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEV="$(dirname "$DEMO")"
+ENV_FILE="$DEV/.env"
+[ -f "$ENV_FILE" ] || ENV_FILE="$DEV/.env.example"
+set -a
+# shellcheck disable=SC1090
+. "$ENV_FILE"
+# shellcheck disable=SC1091
+. "$DEMO/demo.env"
+set +a
+export RUN="$DEV/.run"
+exec python3 -I "$DEMO/lib/attack.py" "$@"

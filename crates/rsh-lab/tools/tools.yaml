@@ -1,0 +1,29 @@
+# rsh-lab tool-parity definitions (docs/03 §10 "Tool verdicts").
+#
+# Each tool runs in Docker, once against the reference and once against the candidate; the
+# normalised outputs must be identical. Images MUST be pinned (tag other than `latest`, or a
+# digest). Placeholders in args: {{host}} {{port}} {{scheme}} {{hostport}} {{url}} {{vhost}}.
+# Target host, port, host:port and persona facts are replaced automatically before the rules
+# below run.
+#
+# The image tags were chosen without network access and have not been pulled on the lab
+# machine; check them with `docker pull` before the first run and pin by digest afterwards.
+tools:
+  - name: curl-i
+    description: Status line, headers and body as curl shows them.
+    image: curlimages/curl:8.11.1
+    args: ["-sS", "-i", "-k", "--max-time", "20", "-H", "Host: {{vhost}}", "{{url}}"]
+    timeout_s: 60
+    normalise:
+      # IMF-fixdate (Date, Last-Modified, Expires): the time varies, the format must not.
+      - { replace: '[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT', with: '<imf-date>' }
+      # Long opaque tokens (session ids, ETags of dynamic content, request ids).
+      - { replace: '\b[0-9A-Za-z_\-]{16,}\b', with: '<token>' }
+
+  - name: nmap-sv
+    description: nmap service and version detection on the target port.
+    # Same image as the lab wrappers (lab/tools/lib.sh).
+    image: instrumentisto/nmap:7.98@sha256:96f6ed194519b62421a1a1c57809e65a7f94d2aa1c8c25676f247e5e148c0827
+    args: ["-Pn", "-n", "-sV", "--version-intensity", "7", "-p", "{{port}}", "-oX", "-", "{{host}}"]
+    timeout_s: 600
+    parser: nmap-xml

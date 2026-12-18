@@ -1,0 +1,15 @@
+---
+rsh_zone: z2_twin_host
+# sshd binds the private address only: the twin redirection delivers to the
+# bridge address, so nothing but the fake internet may listen on a wildcard.
+base_ssh_listen_addresses: ["{{ ansible_host }}"]
+base_auto_reboot: false
+twin_host_drivers: [qemu]
+twin_host_networks:
+  - { name: rshtw0, subnet: 10.77.0.0/24, gateway: 10.77.0.1 }
+  - { name: rshtw1, subnet: 10.77.1.0/24, gateway: 10.77.1.1 }
+  - { name: rshtw2, subnet: 10.77.2.0/24, gateway: 10.77.2.1 }
+  - { name: rshtw3, subnet: 10.77.3.0/24, gateway: 10.77.3.1 }
+twin_host_selftest_targets:
+  - { address: "203.0.113.30", port: 443 }
+  - { address: "203.0.113.200", port: 53 }

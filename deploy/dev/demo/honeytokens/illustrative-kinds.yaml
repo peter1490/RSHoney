@@ -1,0 +1,16 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative honeytoken kind for the local demo only. The API mints with it
+# ([honeytokens] kinds_file) and the workers' enrich stage scans for it
+# (stages.enrich.honeytokens.kinds_file): both read this same file and the keyring
+# the demo generates under deploy/dev/.run/honeytokens/. The shape imitates no product.
+- type: template
+  id: illustrative-demo-api-key
+  class: api_key
+  carriers:
+    - role: secret
+      format:
+        templates:
+          - - literal: "dkey_"
+            - { chars: base62, len: 30 }
+            - { checksum: crc32, alphabet: base62, len: 6, skip_prefix: true }

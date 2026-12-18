@@ -1,0 +1,16 @@
+---
+argument_specs:
+  main:
+    short_description: Fetch egress host (z2_fetch_egress)
+    description:
+      - tinyproxy on the private address, serving twin hosts only. The host firewall from the zone
+        model lets only the tinyproxy account reach the internet, on 80/443, excluding reserved ranges.
+    options:
+      fetch_proxy_listen: {type: str, required: true, description: Private address to listen on.}
+      fetch_proxy_port: {type: int, default: 3128, description: Port (zone model service fetch_proxy).}
+      fetch_proxy_allow: {type: list, elements: str, required: true, description: Twin host private addresses allowed to connect.}
+      fetch_proxy_connect_ports: {type: list, elements: int, default: [443], description: "CONNECT destination ports (subset of 80, 443)."}
+      fetch_proxy_max_clients: {type: int, default: 64, description: Concurrent clients.}
+      fetch_proxy_timeout: {type: int, default: 30, description: Idle timeout in seconds.}
+      fetch_proxy_disable_via: {type: bool, default: true, description: Do not add a Via header.}
+      fetch_proxy_log_level: {type: str, default: Info, description: tinyproxy log level.}

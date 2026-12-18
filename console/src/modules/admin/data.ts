@@ -1,0 +1,298 @@
+/**
+ * Administration data: every operation of the `admin` and `approvals` API modules the pages
+ * call, typed from the contract. Pages import these hooks and never call the transport.
+ */
+
+import {
+  rangeParams,
+  useApiInfiniteList,
+  useApiMutation,
+  useApiQuery,
+  useExport,
+  useInvalidateModules,
+  useSecretMutation,
+} from '@/api';
+import type {
+  AdminChange,
+  IntegrationSpec,
+  Licence,
+  NewApiKey,
+  NewApproval,
+  NewBackup,
+  NewGrant,
+  RetentionSettings,
+} from '@/api/schemas';
+
+/** Rows per page of the administration lists (the API accepts up to 500). */
+export const ADMIN_PAGE_SIZE = 100;
+
+export interface ListArgs {
+  q?: string;
+  sort?: string;
+  range?: { from: number; to: number } | null;
+}
+
+const listQuery = ({ q, sort, range }: ListArgs) => ({
+  q: q || undefined,
+  sort: sort || undefined,
+  ...(range ? rangeParams(range) : {}),
+});
+
+// --- Approvals (two-person changes) --------------------------------------------------------
+
+export function useApprovals(args: ListArgs, enabled = true) {
+  return useApiInfiniteList(
+    'listApprovals',
+    { query: listQuery(args) },
+    { limit: ADMIN_PAGE_SIZE, enabled },
+  );
+}
+
+export function useApproval(id: string) {
+  return useApiQuery('getApproval', id ? { path: { id } } : null);
+}
+
+export function useCreateApproval() {
+  const m = useApiMutation('createApproval');
+  return { ...m, run: (body: NewApproval) => m.mutateAsync({ body }) };
+}
+
+/** Approve, reject, cancel and execute one request. Each is one call per user action. */
+export function useApprovalDecisions(id: string) {
+  const approve = useApiMutation('approveApproval');
+  const reject = useApiMutation('rejectApproval');
+  const cancel = useApiMutation('cancelApproval');
+  const execute = useApiMutation('executeApproval');
+  return {
+    pending: approve.isPending || reject.isPending || cancel.isPending || execute.isPending,
+    approve: (comment?: string) =>
+      approve.mutateAsync({ path: { id }, body: { comment: comment || null } }),
+    reject: (comment: string) => reject.mutateAsync({ path: { id }, body: { comment } }),
+    cancel: () => cancel.mutateAsync({ path: { id } }),
+    execute: () => execute.mutateAsync({ path: { id } }),
+  };
+}
+
+// --- Administrative changes ------------------------------------------------------------------
+
+export function useAdminChanges(args: ListArgs, enabled = true) {
+  return useApiInfiniteList(
+    'listAdminChanges',
+    { query: listQuery(args) },
+    { limit: ADMIN_PAGE_SIZE, enabled },
+  );
+}
+
+export function useAdminChange(id: string) {
+  return useApiQuery('getAdminChange', id ? { path: { id } } : null);
+}
+
+export function useRequestAdminChange() {
+  const m = useApiMutation('requestAdminChange');
+  return {
+    ...m,
+    run: (change: AdminChange, reason: string, expiresAt?: string | null) =>
+      m.mutateAsync({ body: { change, reason, expires_at: expiresAt ?? null } }),
+  };
+}
+
+export function useAdminChangeDecisions(id: string) {
+  const approve = useApiMutation('approveAdminChange');
+  const reject = useApiMutation('rejectAdminChange');
+  const cancel = useApiMutation('cancelAdminChange');
+  const execute = useApiMutation('executeAdminChange');
+  return {
+    pending: approve.isPending || reject.isPending || cancel.isPending || execute.isPending,
+    approve: (comment?: string) =>
+      approve.mutateAsync({ path: { id }, body: { comment: comment || null } }),
+    reject: (comment: string) => reject.mutateAsync({ path: { id }, body: { comment } }),
+    cancel: () => cancel.mutateAsync({ path: { id } }),
+    execute: () => execute.mutateAsync({ path: { id } }),
+  };
+}
+
+// --- API keys ----------------------------------------------------------------------------------
+
+export function useApiKeys(args: ListArgs) {
+  return useApiInfiniteList('listApiKeys', { query: listQuery(args) }, { limit: ADMIN_PAGE_SIZE });
+}
+
+export function useApiKey(id: string) {
+  return useApiQuery('getApiKey', id ? { path: { id } } : null);
+}
+
+/**
+ * Creates a key. The answer carries the token, shown once: it stays in the calling component's
+ * memory (`useSecretMutation`), never in the query cache, and is dropped on navigation.
+ */
+/**
+ * Creates a key through `useSecretMutation`: the token stays in the calling component's memory.
+ * The key list is refetched afterwards (a secret mutation invalidates nothing by itself).
+ */
+export function useCreateApiKey() {
+  const m = useSecretMutation('createApiKey');
+  const invalidate = useInvalidateModules();
+  return {
+    ...m,
+    create: async (body: NewApiKey) => {
+      const r = await m.reveal({ body });
+      void invalidate(['admin']);
+      return r;
+    },
+  };
+}
+
+export function useRevokeApiKey() {
+  const m = useApiMutation('revokeApiKey');
+  return {
+    ...m,
+    run: (id: string, etag: string) => m.mutateAsync({ path: { id }, ifMatch: etag }),
+  };
+}
+
+// --- Audit log ---------------------------------------------------------------------------------
+
+export function useAuditRecords(args: ListArgs, enabled = true) {
+  return useApiInfiniteList(
+    'listAuditRecords',
+    { query: listQuery(args) },
+    { limit: ADMIN_PAGE_SIZE, enabled },
+  );
+}
+
+export function useAuditRecord(id: string) {
+  return useApiQuery('getAuditRecord', id ? { path: { id } } : null);
+}
+
+/** Exports every matching audit record through the API (the export is itself audited). */
+export function useAuditExport() {
+  const run = useExport();
+  return (args: ListArgs, format: 'csv' | 'jsonl') =>
+    run('listAuditRecords', { query: listQuery(args) }, format, 'audit-log');
+}
+
+// --- Named grants ------------------------------------------------------------------------------
+
+export function useGrants(args: ListArgs) {
+  return useApiInfiniteList('listGrants', { query: listQuery(args) }, { limit: ADMIN_PAGE_SIZE });
+}
+
+export function useGrant(id: string) {
+  return useApiQuery('getGrant', id ? { path: { id } } : null);
+}
+
+export function useCreateGrant() {
+  const m = useApiMutation('createGrant');
+  return { ...m, run: (body: NewGrant) => m.mutateAsync({ body }) };
+}
+
+export function useRevokeGrant() {
+  const m = useApiMutation('revokeGrant');
+  return {
+    ...m,
+    run: (id: string, etag: string) => m.mutateAsync({ path: { id }, ifMatch: etag }),
+  };
+}
+
+// --- Integrations ------------------------------------------------------------------------------
+
+export function useIntegrations(args: ListArgs) {
+  return useApiInfiniteList(
+    'listIntegrations',
+    { query: listQuery(args) },
+    { limit: ADMIN_PAGE_SIZE },
+  );
+}
+
+export function useIntegration(id: string) {
+  return useApiQuery('getIntegration', id ? { path: { id } } : null);
+}
+
+export function useCreateIntegration() {
+  const m = useApiMutation('createIntegration');
+  return { ...m, run: (body: IntegrationSpec) => m.mutateAsync({ body }) };
+}
+
+/** Replaces an integration, sending the revision read (`If-Match`): a 412 means it changed. */
+export function useReplaceIntegration() {
+  const m = useApiMutation('replaceIntegration');
+  return {
+    ...m,
+    run: (id: string, etag: string, body: IntegrationSpec) =>
+      m.mutateAsync({ path: { id }, ifMatch: etag, body }),
+  };
+}
+
+export function useDeleteIntegration() {
+  const m = useApiMutation('deleteIntegration');
+  return {
+    ...m,
+    run: (id: string, etag: string) => m.mutateAsync({ path: { id }, ifMatch: etag }),
+  };
+}
+
+// --- Retention and single sign-on ----------------------------------------------------------
+
+export function useRetention(enabled = true) {
+  return useApiQuery('getRetention', undefined, { enabled });
+}
+
+export function useReplaceRetention() {
+  const m = useApiMutation('replaceRetention');
+  return {
+    ...m,
+    run: (etag: string, body: RetentionSettings) => m.mutateAsync({ ifMatch: etag, body }),
+  };
+}
+
+export function useSsoSettings(enabled = true) {
+  return useApiQuery('getSsoSettings', undefined, { enabled });
+}
+
+// --- Licence register --------------------------------------------------------------------------
+
+export function useLicences(args: ListArgs) {
+  return useApiInfiniteList('listLicences', { query: listQuery(args) }, { limit: ADMIN_PAGE_SIZE });
+}
+
+export function useLicence(id: string) {
+  return useApiQuery('getLicence', id ? { path: { id } } : null);
+}
+
+export function useAddLicence() {
+  const m = useApiMutation('addLicence');
+  return { ...m, run: (body: Licence) => m.mutateAsync({ body }) };
+}
+
+export function useReplaceLicence() {
+  const m = useApiMutation('replaceLicence');
+  return {
+    ...m,
+    run: (id: string, etag: string, body: Licence) =>
+      m.mutateAsync({ path: { id }, ifMatch: etag, body }),
+  };
+}
+
+export function useDeleteLicence() {
+  const m = useApiMutation('deleteLicence');
+  return {
+    ...m,
+    run: (id: string, etag: string) => m.mutateAsync({ path: { id }, ifMatch: etag }),
+  };
+}
+
+// --- Backups -----------------------------------------------------------------------------------
+
+export function useBackups(args: ListArgs) {
+  return useApiInfiniteList('listBackups', { query: listQuery(args) }, { limit: ADMIN_PAGE_SIZE });
+}
+
+export function useBackup(id: string) {
+  return useApiQuery('getBackup', id ? { path: { id } } : null);
+}
+
+/** Starts a backup: the API answers 202 with the record of the queued work. */
+export function useStartBackup() {
+  const m = useApiMutation('startBackup');
+  return { ...m, run: (body: NewBackup) => m.mutateAsync({ body }) };
+}

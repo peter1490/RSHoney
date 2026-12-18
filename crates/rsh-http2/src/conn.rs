@@ -1,0 +1,3576 @@
+//! The connection engine: one task per connection, a single loop that reads frames, runs
+//! handler futures, writes responses as flow control and persona delays allow, and applies
+//! the persona's reaction to every violation.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use bytes::{Buf, Bytes, BytesMut};
+use futures::future::{AbortHandle, Aborted, abortable};
+use futures::stream::{FuturesUnordered, StreamExt};
+use rsh_base::{CapturedCredential, CapturedSecret, ConnInfo, Env, Io};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::time::Instant;
+
+use crate::frame::{
+    self, ErrorCode, FRAME_HEADER_LEN, Frame, FrameError, FrameHeader, MAX_WINDOW, PREFACE,
+    PrioritySpec, SettingEntry, SettingId, kind,
+};
+use crate::hpack::{DecodedField, Decoder, EncField, Encoder, FieldRepresentation};
+use crate::http1::{self, Sniff};
+use crate::persona::{
+    ClientGoawayReaction, EmptyBodyPolicy, EndStreamPlacement, FlushPolicy, H2Persona,
+    Http1Reaction, LastStreamPolicy, LocalSettings, NameCase, PrefaceFrame, PrefaceTiming,
+    PriorityMode, PriorityShare, PseudoPlacement, PushPlacement, RateLimit, Reaction, RfcDefault,
+    Scheduling, Violation, WindowUpdatePolicy,
+};
+use crate::stream::{BodyChunk, Ctl, RequestBodyStream, ResponseWriter, StreamingRequest};
+use crate::types::{
+    AppliedReaction, BodyFraming, ClientFingerprint, CloseReason, EntryMode, GoawayInfo, H2Error,
+    H2Event, H2Handler, H2Request, H2Summary, PriorityFrameInfo, Response, ResponseField,
+    ResponsePlan, StreamEnd, StreamMeta,
+};
+
+const READ_CHUNK: usize = 16 * 1024;
+/// Largest stream identifier (31 bits).
+const MAX_STREAM_ID: u32 = 0x7fff_ffff;
+
+/// Serves one HTTP/2 connection on `io` until it ends.
+///
+/// The engine never binds or listens. `conn.tls` decides whether cleartext rules apply.
+/// Time is read from `env`; waiting (delays, timeouts) uses the tokio timer.
+pub async fn serve_connection(
+    io: impl Io,
+    conn: ConnInfo,
+    persona: Arc<H2Persona>,
+    handler: Arc<dyn H2Handler>,
+    env: Arc<dyn Env>,
+) -> Result<H2Summary, H2Error> {
+    persona.validate().map_err(H2Error::InvalidPersona)?;
+    let engine = Engine::new(Arc::new(conn), persona, handler, env);
+    Ok(engine.run(io).await)
+}
+
+type HandlerFuture = Pin<Box<dyn Future<Output = Result<(u32, ResponsePlan), Aborted>> + Send>>;
+
+fn ms(v: u64) -> Duration {
+    Duration::from_millis(v)
+}
+
+/// Sliding-window event counter backed by `Env::monotonic`.
+#[derive(Default)]
+struct Window {
+    start: Duration,
+    count: u32,
+}
+
+impl Window {
+    /// Counts one event; true when the limit is exceeded.
+    fn hit(&mut self, now: Duration, limit: RateLimit) -> bool {
+        if self.count == 0 || now.saturating_sub(self.start) > ms(limit.window_ms) {
+            self.start = now;
+            self.count = 0;
+        }
+        self.count = self.count.saturating_add(1);
+        self.count > limit.max
+    }
+}
+
+#[derive(Default)]
+struct Rates {
+    rapid_reset: Window,
+    settings: Window,
+    ping: Window,
+    priority: Window,
+    window_update: Window,
+    empty: Window,
+    reset: Window,
+}
+
+struct Stream {
+    /// The client may still send on the stream.
+    remote_open: bool,
+    /// The server may still send on the stream.
+    local_open: bool,
+    dispatched: bool,
+    recv_window: i64,
+    recv_unacked: u64,
+    send_window: i64,
+    fields: Vec<DecodedField>,
+    body: BytesMut,
+    trailers: Vec<DecodedField>,
+    meta: StreamMeta,
+    anomalies: Vec<crate::persona::Violation>,
+    content_length: Option<u64>,
+    body_limit_hit: bool,
+    abort: Option<AbortHandle>,
+    /// Streamed request: where body parts go.
+    body_tx: Option<mpsc::UnboundedSender<BodyChunk>>,
+    /// Streamed body bytes delivered and not yet taken by the handler.
+    outstanding: u64,
+    /// Response bytes a streaming handler may still queue.
+    budget: Option<Arc<Semaphore>>,
+    /// Current RFC 7540 priority (HEADERS block, then PRIORITY frames).
+    priority: Option<PrioritySpec>,
+    /// RFC 9218 urgency (3 when unsignalled).
+    urgency: u8,
+    /// RFC 9218 incremental flag (false when unsignalled).
+    incremental: bool,
+    /// What a promised request copies from this request (persona `push`).
+    push_source: Option<PushSource>,
+}
+
+/// The parts of a request that its promised requests reuse.
+struct PushSource {
+    method: Bytes,
+    path: Bytes,
+    scheme: Bytes,
+    authority: Bytes,
+    copied: Vec<OutField>,
+}
+
+struct PendingBlock {
+    stream_id: u32,
+    block: BytesMut,
+    end_stream: bool,
+    priority: Option<PrioritySpec>,
+    padded: bool,
+    flags: u8,
+    frames: u32,
+}
+
+#[derive(Clone)]
+struct OutField {
+    name: Bytes,
+    value: Bytes,
+    sensitive: bool,
+}
+
+enum Step {
+    Sleep(Duration),
+    Headers {
+        fields: Vec<OutField>,
+        end_stream: bool,
+    },
+    Data {
+        chunk: Bytes,
+        end_stream: bool,
+        /// Writer budget released once the chunk is written.
+        release: u32,
+    },
+    Rst(ErrorCode),
+    Goaway(ErrorCode, String),
+    Close,
+    /// A PUSH_PROMISE on this stream; the promised stream id is chosen when it is written.
+    PushPromise {
+        fields: Vec<OutField>,
+        method: String,
+        path: String,
+    },
+}
+
+#[derive(Default)]
+struct Job {
+    steps: VecDeque<Step>,
+    wake_at: Option<Instant>,
+    stall_since: Option<Instant>,
+    /// Virtual finishing time under `priority_share: proportional`.
+    pass: u64,
+}
+
+enum StepResult {
+    Wrote,
+    Blocked,
+    Finished,
+}
+
+enum DataOutcome {
+    Done,
+    Partial(Bytes),
+    Blocked(Bytes),
+}
+
+enum TimedKind {
+    PingAck([u8; 8]),
+    SettingsAck,
+}
+
+struct Timed {
+    due: Instant,
+    seq: u64,
+    kind: TimedKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Continue { deliver: bool },
+    StreamReset,
+    Closed,
+}
+
+impl Outcome {
+    fn proceed(self) -> bool {
+        matches!(self, Outcome::Continue { .. })
+    }
+}
+
+enum Resolved {
+    Goaway(ErrorCode, String),
+    Rst(u32, ErrorCode),
+    Close,
+    Ignore,
+    Deliver,
+}
+
+enum ReadResult {
+    Data,
+    Eof,
+    Timeout,
+    Error(String),
+}
+
+#[derive(Default)]
+struct FpBuilder {
+    fp: ClientFingerprint,
+    have_settings: bool,
+    done: bool,
+}
+
+struct Engine {
+    persona: Arc<H2Persona>,
+    handler: Arc<dyn H2Handler>,
+    env: Arc<dyn Env>,
+    conn: Arc<ConnInfo>,
+    local: LocalSettings,
+    is_tls: bool,
+
+    rbuf: BytesMut,
+    out: BytesMut,
+
+    peer_max_frame: u32,
+    peer_initial_window: u32,
+    /// The client's SETTINGS_ENABLE_PUSH (1 until it says otherwise).
+    peer_enable_push: bool,
+    /// The client's SETTINGS_MAX_CONCURRENT_STREAMS (unlimited until it says otherwise).
+    peer_max_concurrent: u32,
+    /// Next promised stream identifier.
+    next_push_id: u32,
+    /// Promises planned on this connection (bounded by `push.max_per_connection`).
+    pushes_planned: u32,
+    /// Virtual time of the proportional scheduler.
+    vtime: u64,
+
+    send_conn_window: i64,
+    recv_conn_window: i64,
+    recv_conn_unacked: u64,
+
+    decoder: Decoder,
+    encoder: Encoder,
+
+    streams: BTreeMap<u32, Stream>,
+    recently_reset: VecDeque<u32>,
+    last_client_stream: u32,
+    highest_accepted: u32,
+    pending_block: Option<PendingBlock>,
+
+    jobs: BTreeMap<u32, Job>,
+    handlers: FuturesUnordered<HandlerFuture>,
+    timed: Vec<Timed>,
+    timed_seq: u64,
+
+    expect_preface: bool,
+    preface_deadline: Option<Instant>,
+    preface_sent: bool,
+    first_frame_seen: bool,
+    peer_eof: bool,
+    draining: bool,
+    drain_reason: CloseReason,
+    stop: Option<CloseReason>,
+    linger: bool,
+    write_failed: bool,
+
+    rates: Rates,
+    buffered_body: u64,
+
+    fp: FpBuilder,
+    settings_count: u32,
+    unknown_count: u32,
+    summary: H2Summary,
+
+    started: Instant,
+    last_input: Instant,
+
+    /// Handler-side objects (body streams, response writers) talk to the engine here.
+    ctl_tx: mpsc::UnboundedSender<Ctl>,
+    ctl_rx: mpsc::UnboundedReceiver<Ctl>,
+    /// When our SETTINGS must have been acknowledged.
+    settings_ack_deadline: Option<Instant>,
+    /// Offsets in `out` where a transport write ends (`data.flush`).
+    boundaries: Vec<usize>,
+    /// Per violation kind: `Anomaly` events emitted, and occurrences not emitted.
+    anomaly_counts: BTreeMap<Violation, (u32, u32)>,
+}
+
+impl Engine {
+    fn new(
+        conn: Arc<ConnInfo>,
+        persona: Arc<H2Persona>,
+        handler: Arc<dyn H2Handler>,
+        env: Arc<dyn Env>,
+    ) -> Self {
+        let local = persona.local_settings();
+        let now = Instant::now();
+        let decoder_max = local.header_table_size.max(4096) as usize;
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        Self {
+            ctl_tx,
+            ctl_rx,
+            settings_ack_deadline: None,
+            boundaries: Vec::new(),
+            anomaly_counts: BTreeMap::new(),
+            encoder: Encoder::new(persona.hpack.clone()),
+            decoder: Decoder::for_connection(decoder_max),
+            is_tls: conn.tls.is_some(),
+            local,
+            rbuf: BytesMut::new(),
+            out: BytesMut::new(),
+            peer_max_frame: frame::DEFAULT_MAX_FRAME_SIZE,
+            peer_initial_window: frame::DEFAULT_INITIAL_WINDOW,
+            peer_enable_push: true,
+            peer_max_concurrent: u32::MAX,
+            next_push_id: 2,
+            pushes_planned: 0,
+            vtime: 0,
+            send_conn_window: i64::from(frame::DEFAULT_INITIAL_WINDOW),
+            recv_conn_window: i64::from(frame::DEFAULT_INITIAL_WINDOW),
+            recv_conn_unacked: 0,
+            streams: BTreeMap::new(),
+            recently_reset: VecDeque::new(),
+            last_client_stream: 0,
+            highest_accepted: 0,
+            pending_block: None,
+            jobs: BTreeMap::new(),
+            handlers: FuturesUnordered::new(),
+            timed: Vec::new(),
+            timed_seq: 0,
+            expect_preface: false,
+            preface_deadline: None,
+            preface_sent: false,
+            first_frame_seen: false,
+            peer_eof: false,
+            draining: false,
+            drain_reason: CloseReason::Handler,
+            stop: None,
+            linger: false,
+            write_failed: false,
+            rates: Rates::default(),
+            buffered_body: 0,
+            fp: FpBuilder::default(),
+            settings_count: 0,
+            unknown_count: 0,
+            summary: H2Summary::default(),
+            started: now,
+            last_input: now,
+            persona,
+            handler,
+            env,
+            conn,
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Top level
+    // -----------------------------------------------------------------------------------------
+
+    async fn run<T: Io>(mut self, io: T) -> H2Summary {
+        let (mut rd, mut wr) = tokio::io::split(io);
+        let mut tmp = vec![0u8; READ_CHUNK].into_boxed_slice();
+        if self.persona.preface.timing == PrefaceTiming::OnConnect {
+            self.send_preface();
+        }
+        let h2 = self.entry(&mut rd, &mut wr, &mut tmp).await;
+        if h2 {
+            self.main_loop(&mut rd, &mut wr, &mut tmp).await;
+        }
+        self.finish(&mut rd, &mut wr, &mut tmp).await
+    }
+
+    async fn main_loop<R, W>(&mut self, rd: &mut R, wr: &mut W, tmp: &mut [u8])
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        loop {
+            let now = Instant::now();
+            if self.stop.is_none() {
+                self.fire_timed(now);
+                self.pump(now);
+                if (self.draining || self.peer_eof) && !self.has_work() {
+                    let reason = if self.draining {
+                        self.drain_reason.clone()
+                    } else {
+                        CloseReason::PeerClosed
+                    };
+                    self.stop_with(reason);
+                }
+            }
+            self.track_peak();
+            if !self.flush(wr).await || self.stop.is_some() {
+                return;
+            }
+            let deadline = self.next_deadline(now);
+            let reading = !self.peer_eof;
+            let has_handlers = !self.handlers.is_empty();
+            tokio::select! {
+                r = rd.read(tmp), if reading => match r {
+                    Ok(0) => {
+                        self.peer_eof = true;
+                    }
+                    Ok(n) => {
+                        self.summary.bytes_received += n as u64;
+                        self.rbuf.extend_from_slice(tmp.get(..n).unwrap_or_default());
+                        self.last_input = Instant::now();
+                        self.process_input();
+                    }
+                    Err(e) => self.stop_with(CloseReason::IoError { message: e.to_string() }),
+                },
+                Some(res) = self.handlers.next(), if has_handlers => {
+                    if let Ok((sid, plan)) = res {
+                        self.on_plan(sid, plan);
+                    }
+                }
+                Some(msg) = self.ctl_rx.recv() => {
+                    self.on_ctl(msg);
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    self.on_timer(Instant::now());
+                }
+            }
+        }
+    }
+
+    async fn finish<R, W>(mut self, rd: &mut R, wr: &mut W, tmp: &mut [u8]) -> H2Summary
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let _ = self.flush(wr).await;
+        if self.linger && !self.write_failed && !self.peer_eof {
+            let until = Instant::now() + ms(self.persona.goaway.linger_ms);
+            loop {
+                tokio::select! {
+                    r = rd.read(tmp) => match r {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => self.summary.bytes_received += n as u64,
+                    },
+                    _ = tokio::time::sleep_until(until) => break,
+                }
+            }
+        }
+        if !self.write_failed {
+            let _ = tokio::time::timeout(ms(self.persona.timeouts.write_ms), wr.shutdown()).await;
+        }
+        for (_, s) in std::mem::take(&mut self.streams) {
+            if let Some(a) = s.abort {
+                a.abort();
+            }
+        }
+        if !self.fp.done && self.fp.have_settings {
+            self.fp.done = true;
+            let fp = self.fp.fp.clone();
+            self.emit(H2Event::ClientFingerprint(fp.clone()));
+            self.summary.fingerprint = Some(fp);
+        }
+        for (violation, (_, count)) in std::mem::take(&mut self.anomaly_counts) {
+            if count > 0 {
+                self.emit(H2Event::AnomaliesSuppressed { violation, count });
+            }
+        }
+        if let Some(reason) = self.stop.take() {
+            self.summary.close = reason;
+        }
+        self.summary
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Entry: client preface, HTTP/1 detection, h2c upgrade
+    // -----------------------------------------------------------------------------------------
+
+    async fn read_more<R: AsyncRead + Unpin>(
+        &mut self,
+        rd: &mut R,
+        tmp: &mut [u8],
+        deadline: Instant,
+    ) -> ReadResult {
+        match tokio::time::timeout_at(deadline, rd.read(tmp)).await {
+            Err(_) => ReadResult::Timeout,
+            Ok(Ok(0)) => ReadResult::Eof,
+            Ok(Ok(n)) => {
+                self.summary.bytes_received += n as u64;
+                self.rbuf
+                    .extend_from_slice(tmp.get(..n).unwrap_or_default());
+                self.last_input = Instant::now();
+                ReadResult::Data
+            }
+            Ok(Err(e)) => ReadResult::Error(e.to_string()),
+        }
+    }
+
+    /// Returns true when the connection continues as HTTP/2.
+    async fn entry<R, W>(&mut self, rd: &mut R, wr: &mut W, tmp: &mut [u8]) -> bool
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        if !self.flush(wr).await {
+            return false;
+        }
+        let deadline = self.started + ms(self.persona.timeouts.preface_ms);
+        let preface_allowed = self.is_tls || self.persona.cleartext.prior_knowledge;
+        loop {
+            match http1::sniff(&self.rbuf) {
+                Sniff::Preface if preface_allowed => {
+                    self.rbuf.advance(PREFACE.len());
+                    self.set_mode(if self.is_tls {
+                        EntryMode::Tls
+                    } else {
+                        EntryMode::PriorKnowledge
+                    });
+                    if self.persona.preface.timing == PrefaceTiming::AfterClientPreface {
+                        self.send_preface();
+                    }
+                    self.process_input();
+                    return self.stop.is_none();
+                }
+                Sniff::Preface | Sniff::Http1 => {
+                    return self.http1(rd, tmp, deadline).await;
+                }
+                Sniff::Garbage => {
+                    self.set_mode(EntryMode::BadPreface);
+                    self.violation(
+                        Violation::BadPreface,
+                        None,
+                        "bytes are neither a client preface nor HTTP/1".into(),
+                        true,
+                    );
+                    return false;
+                }
+                Sniff::Undecided => match self.read_more(rd, tmp, deadline).await {
+                    ReadResult::Data => {}
+                    ReadResult::Eof => {
+                        self.stop_with(CloseReason::PeerClosed);
+                        return false;
+                    }
+                    ReadResult::Timeout => {
+                        self.violation(
+                            Violation::PrefaceTimeout,
+                            None,
+                            "no client preface".into(),
+                            true,
+                        );
+                        return false;
+                    }
+                    ReadResult::Error(message) => {
+                        self.stop_with(CloseReason::IoError { message });
+                        return false;
+                    }
+                },
+            }
+        }
+    }
+
+    async fn http1<R>(&mut self, rd: &mut R, tmp: &mut [u8], deadline: Instant) -> bool
+    where
+        R: AsyncRead + Unpin,
+    {
+        let max_head = self.persona.limits.max_http1_head_bytes as usize;
+        let mut complete = false;
+        loop {
+            if http1::head_end(&self.rbuf).is_some_and(|e| e <= max_head) {
+                complete = true;
+                break;
+            }
+            if self.rbuf.len() >= max_head {
+                break;
+            }
+            match self.read_more(rd, tmp, deadline).await {
+                ReadResult::Data => {}
+                ReadResult::Eof => break,
+                ReadResult::Timeout => {
+                    self.set_mode(EntryMode::Http1Rejected);
+                    self.violation(
+                        Violation::PrefaceTimeout,
+                        None,
+                        "incomplete HTTP/1 request head".into(),
+                        true,
+                    );
+                    return false;
+                }
+                ReadResult::Error(message) => {
+                    self.stop_with(CloseReason::IoError { message });
+                    return false;
+                }
+            }
+        }
+        let end = http1::head_end(&self.rbuf)
+            .filter(|_| complete)
+            .unwrap_or_else(|| self.rbuf.len().min(max_head));
+        let raw = self.rbuf.split_to(end).freeze();
+        let head = http1::parse_head(raw);
+        let upgrade = if complete && !self.is_tls {
+            self.persona
+                .cleartext
+                .h2c_upgrade
+                .clone()
+                .zip(http1::h2c_upgrade(&head))
+        } else {
+            None
+        };
+        self.emit(H2Event::Http1Request {
+            raw_head: head.raw.clone(),
+            method: head.method.clone(),
+            target: head.target.clone(),
+            version: head.version.clone(),
+            upgrade_h2c: upgrade.is_some(),
+        });
+        if let Some((policy, up)) = upgrade
+            && up.content_length <= u64::from(self.persona.limits.max_request_body_bytes)
+        {
+            let cl = usize::try_from(up.content_length).unwrap_or(usize::MAX);
+            while self.rbuf.len() < cl {
+                match self.read_more(rd, tmp, deadline).await {
+                    ReadResult::Data => {}
+                    ReadResult::Eof => {
+                        self.stop_with(CloseReason::PeerClosed);
+                        return false;
+                    }
+                    ReadResult::Timeout => {
+                        self.violation(
+                            Violation::PrefaceTimeout,
+                            None,
+                            "incomplete h2c upgrade body".into(),
+                            true,
+                        );
+                        return false;
+                    }
+                    ReadResult::Error(message) => {
+                        self.stop_with(CloseReason::IoError { message });
+                        return false;
+                    }
+                }
+            }
+            let body = self.rbuf.split_to(cl).freeze();
+            self.out.extend_from_slice(policy.response.as_bytes());
+            self.set_mode(EntryMode::H2cUpgrade);
+            self.start_upgraded(&head, up.settings, body);
+            return self.stop.is_none();
+        }
+        self.set_mode(EntryMode::Http1Rejected);
+        match self.persona.http1_on_h2_endpoint.clone() {
+            Http1Reaction::Close => {}
+            Http1Reaction::Respond { raw } => {
+                self.out.extend_from_slice(raw.as_bytes());
+                self.linger = true;
+            }
+            Http1Reaction::Goaway { code, debug } => {
+                self.send_goaway(code, debug.as_bytes());
+                self.linger = true;
+            }
+        }
+        self.stop_with(CloseReason::Http1Rejected);
+        false
+    }
+
+    fn start_upgraded(
+        &mut self,
+        head: &http1::Http1Head,
+        settings: Vec<SettingEntry>,
+        body: Bytes,
+    ) {
+        if self.persona.preface.timing == PrefaceTiming::OnConnect {
+            self.send_preface();
+        }
+        // The client's settings arrive in HTTP2-Settings; the 101 acknowledges them.
+        self.fp.have_settings = true;
+        self.fp.fp.settings_via_upgrade = true;
+        self.fp.fp.settings = settings.iter().take(self.tel()).copied().collect();
+        self.settings_count = 1;
+        self.emit(H2Event::ClientSettings {
+            index: 0,
+            params: settings.clone(),
+        });
+        self.apply_settings(&settings);
+        let static_field = |name: &'static str, value: Bytes| DecodedField {
+            name: Bytes::from_static(name.as_bytes()),
+            value,
+            representation: crate::hpack::FieldRepresentation::WithoutIndexing,
+            index: None,
+            huffman_name: false,
+            huffman_value: false,
+        };
+        let mut fields = vec![
+            static_field(":method", head.method.clone()),
+            static_field(":scheme", Bytes::from_static(b"http")),
+        ];
+        if let Some(host) = head.values("host").next() {
+            fields.push(static_field(":authority", host.clone()));
+        }
+        fields.push(static_field(":path", head.target.clone()));
+        for (n, v) in &head.headers {
+            fields.push(DecodedField {
+                name: n.clone(),
+                value: v.clone(),
+                representation: crate::hpack::FieldRepresentation::WithoutIndexing,
+                index: None,
+                huffman_name: false,
+                huffman_value: false,
+            });
+        }
+        let mut s = self.new_stream();
+        s.remote_open = false;
+        s.meta.upgraded = true;
+        s.meta.body_bytes_received = body.len() as u64;
+        s.meta.end_stream_on_headers = body.is_empty();
+        s.fields = fields;
+        self.buffered_body += body.len() as u64;
+        s.body = BytesMut::from(&body[..]);
+        self.streams.insert(1, s);
+        self.last_client_stream = 1;
+        self.highest_accepted = 1;
+        self.summary.streams_opened = 1;
+        self.expect_preface = true;
+        self.preface_deadline = Some(Instant::now() + ms(self.persona.timeouts.preface_ms));
+        self.dispatch(1);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Output helpers
+    // -----------------------------------------------------------------------------------------
+
+    fn send_preface(&mut self) {
+        if self.preface_sent {
+            return;
+        }
+        self.preface_sent = true;
+        let p = Arc::clone(&self.persona);
+        frame::encode_settings(&mut self.out, false, &p.preface.settings);
+        self.summary.frames_sent += 1;
+        if let Some(t) = p.timeouts.settings_ack_ms {
+            self.settings_ack_deadline = Some(Instant::now() + ms(t));
+        }
+        for f in &p.preface.then {
+            match f {
+                PrefaceFrame::WindowUpdate { increment } => {
+                    frame::encode_window_update(&mut self.out, 0, *increment);
+                    self.recv_conn_window = self
+                        .recv_conn_window
+                        .saturating_add(i64::from(*increment & MAX_WINDOW))
+                        .min(i64::from(MAX_WINDOW));
+                }
+                PrefaceFrame::Ping { opaque } => {
+                    frame::encode_ping(&mut self.out, false, *opaque);
+                }
+            }
+            self.summary.frames_sent += 1;
+        }
+    }
+
+    fn send_goaway(&mut self, code: ErrorCode, debug: &[u8]) {
+        if self.summary.goaway_sent.is_some() {
+            return;
+        }
+        if !self.preface_sent {
+            self.send_preface();
+        }
+        let last = match self.persona.goaway.last_stream {
+            LastStreamPolicy::HighestProcessed => self.highest_accepted,
+            LastStreamPolicy::HighestSeen => self.last_client_stream,
+            LastStreamPolicy::Zero => 0,
+        };
+        frame::encode_goaway(&mut self.out, last, code, debug, self.peer_max_frame);
+        self.summary.frames_sent += 1;
+        let room = (self.peer_max_frame as usize).saturating_sub(8);
+        self.summary.goaway_sent = Some(GoawayInfo {
+            last_stream_id: last,
+            code,
+            debug: Bytes::copy_from_slice(debug.get(..room.min(debug.len())).unwrap_or_default()),
+        });
+        self.draining = true;
+    }
+
+    fn reset_stream(&mut self, sid: u32, code: ErrorCode) {
+        frame::encode_rst_stream(&mut self.out, sid, code);
+        self.summary.frames_sent += 1;
+        self.boundary(false);
+        self.summary.server_resets += 1;
+        self.drop_stream(sid);
+        self.recently_reset.push_back(sid);
+        while self.recently_reset.len() > self.persona.limits.max_concurrent_streams as usize {
+            self.recently_reset.pop_front();
+        }
+        let now = self.env.monotonic();
+        if self.rates.reset.hit(now, self.persona.limits.reset_flood) {
+            self.violation(
+                Violation::ResetFlood,
+                None,
+                "too many streams reset by the server".into(),
+                false,
+            );
+        }
+    }
+
+    fn drop_stream(&mut self, sid: u32) {
+        if let Some(s) = self.streams.remove(&sid) {
+            self.buffered_body = self.buffered_body.saturating_sub(s.body.len() as u64);
+            if let Some(a) = s.abort {
+                a.abort();
+            }
+            if let Some(b) = &s.budget {
+                b.close();
+            }
+            if s.outstanding > 0 {
+                // Bytes the handler will never take still count against the connection
+                // window: give them back.
+                self.buffered_body = self.buffered_body.saturating_sub(s.outstanding);
+                self.recv_conn_unacked = self.recv_conn_unacked.saturating_add(s.outstanding);
+                self.credit_connection();
+            }
+        }
+        self.jobs.remove(&sid);
+    }
+
+    /// Ends a transport write here when `data.flush` asks for it after this kind of frame.
+    fn boundary(&mut self, headers: bool) {
+        let mark = match self.persona.data.flush {
+            FlushPolicy::Batch => false,
+            FlushPolicy::AfterHeaders => headers,
+            FlushPolicy::PerFrame => true,
+        };
+        if mark && self.boundaries.last() != Some(&self.out.len()) {
+            self.boundaries.push(self.out.len());
+        }
+    }
+
+    fn queue_timed(&mut self, kind: TimedKind, delay_ms: u64, flood: Violation) {
+        if delay_ms == 0 {
+            self.write_timed(kind);
+            return;
+        }
+        if self.timed.len() >= self.persona.limits.max_pending_control_frames as usize {
+            self.violation(flood, None, "too many pending control frames".into(), false);
+            return;
+        }
+        self.timed_seq += 1;
+        self.timed.push(Timed {
+            due: Instant::now() + ms(delay_ms),
+            seq: self.timed_seq,
+            kind,
+        });
+    }
+
+    fn write_timed(&mut self, kind: TimedKind) {
+        match kind {
+            TimedKind::PingAck(opaque) => frame::encode_ping(&mut self.out, true, opaque),
+            TimedKind::SettingsAck => frame::encode_settings(&mut self.out, true, &[]),
+        }
+        self.summary.frames_sent += 1;
+    }
+
+    fn fire_timed(&mut self, now: Instant) {
+        if self.timed.is_empty() {
+            return;
+        }
+        self.timed.sort_by_key(|t| (t.due, t.seq));
+        let due = self.timed.iter().take_while(|t| t.due <= now).count();
+        let fired: Vec<Timed> = self.timed.drain(..due).collect();
+        for t in fired {
+            self.write_timed(t.kind);
+        }
+    }
+
+    async fn flush<W: AsyncWrite + Unpin>(&mut self, wr: &mut W) -> bool {
+        if self.out.is_empty() {
+            return true;
+        }
+        if self.write_failed {
+            self.out.clear();
+            self.boundaries.clear();
+            return false;
+        }
+        let data = self.out.split().freeze();
+        let cuts = std::mem::take(&mut self.boundaries);
+        self.summary.bytes_sent += data.len() as u64;
+        let write = async {
+            let mut start = 0usize;
+            for end in cuts.iter().copied().chain(std::iter::once(data.len())) {
+                let end = end.min(data.len());
+                if end > start {
+                    wr.write_all(data.get(start..end).unwrap_or_default())
+                        .await?;
+                    wr.flush().await?;
+                    start = end;
+                }
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        match tokio::time::timeout(ms(self.persona.timeouts.write_ms), write).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                self.write_failed = true;
+                self.stop_with(CloseReason::IoError {
+                    message: e.to_string(),
+                });
+                false
+            }
+            Err(_) => {
+                self.write_failed = true;
+                self.stop_with(CloseReason::WriteTimeout);
+                false
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // State helpers
+    // -----------------------------------------------------------------------------------------
+
+    fn tel(&self) -> usize {
+        self.persona.limits.max_telemetry_items as usize
+    }
+
+    fn emit(&self, event: H2Event) {
+        self.handler.on_event(&self.conn, &event);
+    }
+
+    fn set_mode(&mut self, mode: EntryMode) {
+        self.summary.mode = mode;
+        self.emit(H2Event::Entry { mode });
+    }
+
+    fn stop_with(&mut self, reason: CloseReason) {
+        if self.stop.is_none() {
+            self.stop = Some(reason);
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        !self.handlers.is_empty() || !self.jobs.is_empty() || !self.timed.is_empty()
+    }
+
+    fn track_peak(&mut self) {
+        let pending = self.pending_block.as_ref().map_or(0, |p| p.block.len());
+        let total = (self.rbuf.len() + pending + self.out.len()) as u64 + self.buffered_body;
+        self.summary.peak_buffered_bytes = self.summary.peak_buffered_bytes.max(total);
+    }
+
+    fn new_stream(&self) -> Stream {
+        // Until the client acknowledges our SETTINGS it may use the default window.
+        let recv = self
+            .local
+            .initial_window_size
+            .max(frame::DEFAULT_INITIAL_WINDOW);
+        Stream {
+            remote_open: true,
+            local_open: true,
+            dispatched: false,
+            recv_window: i64::from(recv),
+            recv_unacked: 0,
+            send_window: i64::from(self.peer_initial_window),
+            fields: Vec::new(),
+            body: BytesMut::new(),
+            trailers: Vec::new(),
+            meta: StreamMeta::default(),
+            anomalies: Vec::new(),
+            content_length: None,
+            body_limit_hit: false,
+            abort: None,
+            body_tx: None,
+            outstanding: 0,
+            budget: None,
+            priority: None,
+            urgency: 3,
+            incremental: false,
+            push_source: None,
+        }
+    }
+
+    /// No frame has opened or reserved `sid` yet.
+    fn is_idle(&self, sid: u32) -> bool {
+        if sid.is_multiple_of(2) {
+            sid >= self.next_push_id
+        } else {
+            sid > self.last_client_stream
+        }
+    }
+
+    fn next_deadline(&self, now: Instant) -> Instant {
+        let t = &self.persona.timeouts;
+        let mut d = self.started + ms(t.lifetime_ms);
+        if let Some(p) = self.preface_deadline.filter(|_| self.expect_preface) {
+            d = d.min(p);
+        }
+        if let Some(s) = self.settings_ack_deadline {
+            d = d.min(s);
+        }
+        if !self.has_work() && !self.peer_eof {
+            d = d.min(self.last_input + ms(t.idle_ms));
+        }
+        for x in &self.timed {
+            d = d.min(x.due);
+        }
+        for j in self.jobs.values() {
+            if let Some(w) = j.wake_at {
+                d = d.min(w);
+            }
+            if let Some(s) = j.stall_since {
+                d = d.min(s + ms(t.send_stall_ms));
+            }
+        }
+        d.max(now)
+    }
+
+    fn on_timer(&mut self, now: Instant) {
+        let t = self.persona.timeouts;
+        if now >= self.started + ms(t.lifetime_ms) {
+            self.violation(
+                Violation::LifetimeExceeded,
+                None,
+                "connection lifetime reached".into(),
+                true,
+            );
+            return;
+        }
+        if self.expect_preface && self.preface_deadline.is_some_and(|p| now >= p) {
+            self.violation(
+                Violation::PrefaceTimeout,
+                None,
+                "no client preface".into(),
+                true,
+            );
+            return;
+        }
+        if self.settings_ack_deadline.is_some_and(|s| now >= s) {
+            self.settings_ack_deadline = None;
+            let o = self.violation(
+                Violation::SettingsTimeout,
+                None,
+                "SETTINGS not acknowledged".into(),
+                false,
+            );
+            if !o.proceed() {
+                return;
+            }
+        }
+        if !self.has_work() && !self.peer_eof && now >= self.last_input + ms(t.idle_ms) {
+            self.violation(Violation::IdleTimeout, None, "idle connection".into(), true);
+            return;
+        }
+        let stalled: Vec<u32> = self
+            .jobs
+            .iter()
+            .filter(|(_, j)| {
+                j.stall_since
+                    .is_some_and(|s| now >= s + ms(t.send_stall_ms))
+            })
+            .map(|(sid, _)| *sid)
+            .collect();
+        for sid in stalled {
+            if self.stop.is_some() {
+                return;
+            }
+            let o = self.violation(
+                Violation::SendStall,
+                Some(sid),
+                "response blocked by flow control".into(),
+                false,
+            );
+            if o.proceed()
+                && let Some(j) = self.jobs.get_mut(&sid)
+            {
+                j.stall_since = Some(now);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Violations
+    // -----------------------------------------------------------------------------------------
+
+    fn resolve_explicit(r: &Reaction, stream: Option<u32>) -> Option<Resolved> {
+        Some(match r {
+            Reaction::Rfc => return None,
+            Reaction::Goaway { code, debug } => Resolved::Goaway(*code, debug.clone()),
+            Reaction::RstStream { code } => match stream {
+                Some(s) => Resolved::Rst(s, *code),
+                None => Resolved::Goaway(*code, String::new()),
+            },
+            Reaction::Close => Resolved::Close,
+            Reaction::Ignore => Resolved::Ignore,
+            Reaction::Deliver => Resolved::Deliver,
+        })
+    }
+
+    fn resolve(&self, v: Violation, stream: Option<u32>) -> Resolved {
+        let configured = self
+            .persona
+            .errors
+            .reactions
+            .get(&v)
+            .cloned()
+            .unwrap_or(Reaction::Rfc);
+        if let Some(r) = Self::resolve_explicit(&configured, stream) {
+            return r;
+        }
+        match v.rfc_default() {
+            RfcDefault::Connection(c) => Resolved::Goaway(c, String::new()),
+            RfcDefault::Stream(c) | RfcDefault::Either(c) => match stream {
+                Some(s) => Resolved::Rst(s, c),
+                None => Resolved::Goaway(c, String::new()),
+            },
+            RfcDefault::Ignore => Resolved::Ignore,
+            RfcDefault::Unspecified => {
+                Self::resolve_explicit(&self.persona.errors.fallback, stream)
+                    .unwrap_or(Resolved::Close)
+            }
+        }
+    }
+
+    /// Applies the persona's reaction to `v`. `fatal` means the connection cannot continue
+    /// whatever the reaction (HPACK state lost, framing lost, timeouts).
+    fn violation(
+        &mut self,
+        v: Violation,
+        stream: Option<u32>,
+        detail: String,
+        fatal: bool,
+    ) -> Outcome {
+        self.summary.violations_total = self.summary.violations_total.saturating_add(1);
+        if self.summary.violations.len() < self.tel() {
+            self.summary.violations.push(v);
+        }
+        let resolved = self.resolve(v, stream);
+        let (applied, outcome) = match resolved {
+            Resolved::Goaway(code, debug) => {
+                self.send_goaway(code, debug.as_bytes());
+                self.linger = true;
+                self.stop_with(CloseReason::Violation { violation: v });
+                (AppliedReaction::Goaway { code, debug }, Outcome::Closed)
+            }
+            Resolved::Rst(sid, code) => {
+                let applied = AppliedReaction::RstStream {
+                    stream_id: sid,
+                    code,
+                };
+                self.emit_anomaly(v, stream, detail, applied);
+                self.reset_stream(sid, code);
+                if fatal {
+                    self.stop_with(CloseReason::Violation { violation: v });
+                    return Outcome::Closed;
+                }
+                return Outcome::StreamReset;
+            }
+            Resolved::Close => {
+                self.stop_with(CloseReason::Violation { violation: v });
+                (AppliedReaction::Close, Outcome::Closed)
+            }
+            Resolved::Ignore if fatal => {
+                self.stop_with(CloseReason::Violation { violation: v });
+                (AppliedReaction::Ignore, Outcome::Closed)
+            }
+            Resolved::Deliver if fatal => {
+                self.stop_with(CloseReason::Violation { violation: v });
+                (AppliedReaction::Deliver, Outcome::Closed)
+            }
+            Resolved::Ignore => (
+                AppliedReaction::Ignore,
+                Outcome::Continue { deliver: false },
+            ),
+            Resolved::Deliver => (
+                AppliedReaction::Deliver,
+                Outcome::Continue { deliver: true },
+            ),
+        };
+        self.emit_anomaly(v, stream, detail, applied);
+        outcome
+    }
+
+    /// Emits an `Anomaly` event unless this kind already reached
+    /// `limits.max_anomaly_events_per_kind` (then it is counted for `AnomaliesSuppressed`).
+    fn emit_anomaly(
+        &mut self,
+        v: Violation,
+        stream: Option<u32>,
+        detail: String,
+        reaction: AppliedReaction,
+    ) {
+        let max = self.persona.limits.max_anomaly_events_per_kind;
+        let c = self.anomaly_counts.entry(v).or_insert((0, 0));
+        if c.0 >= max {
+            c.1 = c.1.saturating_add(1);
+            return;
+        }
+        c.0 = c.0.saturating_add(1);
+        self.emit(H2Event::Anomaly {
+            violation: v,
+            stream_id: stream,
+            detail,
+            reaction,
+        });
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Input
+    // -----------------------------------------------------------------------------------------
+
+    fn process_input(&mut self) {
+        loop {
+            if self.stop.is_some() {
+                return;
+            }
+            if self.expect_preface {
+                let n = self.rbuf.len().min(PREFACE.len());
+                if self.rbuf.get(..n) != PREFACE.get(..n) {
+                    self.violation(
+                        Violation::BadPreface,
+                        None,
+                        "client preface mismatch after upgrade".into(),
+                        true,
+                    );
+                    return;
+                }
+                if n < PREFACE.len() {
+                    return;
+                }
+                self.rbuf.advance(PREFACE.len());
+                self.expect_preface = false;
+                if self.persona.preface.timing == PrefaceTiming::AfterClientPreface {
+                    self.send_preface();
+                }
+                continue;
+            }
+            let Some(h) = FrameHeader::parse(&self.rbuf) else {
+                return;
+            };
+            if h.length > self.local.max_frame_size {
+                self.violation(
+                    Violation::FrameTooLarge,
+                    (h.stream_id != 0).then_some(h.stream_id),
+                    format!("{} frame of {} bytes", frame::kind_name(h.kind), h.length),
+                    true,
+                );
+                return;
+            }
+            let total = FRAME_HEADER_LEN + h.length as usize;
+            if self.rbuf.len() < total {
+                return;
+            }
+            let mut bytes = self.rbuf.split_to(total);
+            bytes.advance(FRAME_HEADER_LEN);
+            self.summary.frames_received += 1;
+            self.on_frame(h, bytes.freeze());
+        }
+    }
+
+    fn on_frame(&mut self, h: FrameHeader, payload: Bytes) {
+        if h.reserved
+            && !self
+                .violation(
+                    Violation::ReservedBitSet,
+                    None,
+                    "reserved stream-identifier bit set".into(),
+                    false,
+                )
+                .proceed()
+        {
+            return;
+        }
+        if !self.fp.done && self.fp.fp.frames_before_request.len() < self.tel() {
+            self.fp.fp.frames_before_request.push(h.kind);
+        }
+        if !self.first_frame_seen {
+            self.first_frame_seen = true;
+            if h.kind != kind::SETTINGS {
+                let o = self.violation(
+                    Violation::FirstFrameNotSettings,
+                    None,
+                    format!("first frame is {}", frame::kind_name(h.kind)),
+                    false,
+                );
+                if !o.proceed() {
+                    return;
+                }
+                self.send_preface();
+            }
+        }
+        if let Some(p) = &self.pending_block
+            && (h.kind != kind::CONTINUATION || h.stream_id != p.stream_id)
+        {
+            self.violation(
+                Violation::ContinuationExpected,
+                None,
+                format!("{} while a header block is open", frame::kind_name(h.kind)),
+                true,
+            );
+            return;
+        }
+        let frame = match frame::decode_payload(&h, payload) {
+            Ok(f) => f,
+            Err(e) => {
+                let stream = (h.stream_id != 0).then_some(h.stream_id);
+                let v = match e {
+                    FrameError::StreamIdRequired => Violation::StreamIdRequired,
+                    FrameError::StreamIdForbidden => Violation::StreamIdForbidden,
+                    FrameError::BadLength if h.kind == kind::PRIORITY => {
+                        Violation::InvalidPriorityFrame
+                    }
+                    FrameError::BadLength => Violation::InvalidFrameLength,
+                    FrameError::BadPadding => Violation::InvalidPadding,
+                };
+                let carries_block = matches!(
+                    h.kind,
+                    kind::HEADERS | kind::CONTINUATION | kind::PUSH_PROMISE
+                );
+                self.violation(
+                    v,
+                    stream,
+                    format!("{} frame: {e:?}", frame::kind_name(h.kind)),
+                    carries_block,
+                );
+                return;
+            }
+        };
+        match frame {
+            Frame::Settings { ack, params } => self.on_settings(ack, params),
+            Frame::Ping { ack, opaque } => self.on_ping(ack, opaque),
+            Frame::Goaway {
+                last_stream_id,
+                code,
+                debug,
+            } => self.on_goaway(last_stream_id, code, debug),
+            Frame::WindowUpdate {
+                stream_id,
+                increment,
+            } => self.on_window_update(stream_id, increment),
+            Frame::RstStream { stream_id, code } => self.on_rst_stream(stream_id, code),
+            Frame::Priority { stream_id, spec } => self.on_priority(stream_id, spec),
+            Frame::Headers {
+                stream_id,
+                end_stream,
+                end_headers,
+                priority,
+                fragment,
+                pad_len,
+            } => self.on_headers(
+                h.flags,
+                stream_id,
+                end_stream,
+                end_headers,
+                priority,
+                fragment,
+                pad_len.is_some(),
+            ),
+            Frame::Continuation {
+                end_headers,
+                fragment,
+                ..
+            } => self.on_continuation(end_headers, fragment),
+            Frame::Data {
+                stream_id,
+                end_stream,
+                data,
+                flow_len,
+                ..
+            } => self.on_data(stream_id, end_stream, data, flow_len),
+            Frame::PushPromise { stream_id, .. } => {
+                self.violation(
+                    Violation::PushPromiseReceived,
+                    Some(stream_id),
+                    "PUSH_PROMISE from a client".into(),
+                    true,
+                );
+            }
+            Frame::Unknown {
+                kind,
+                stream_id: 0,
+                payload,
+                ..
+            } if kind == PRIORITY_UPDATE && self.persona.data.priority == PriorityMode::Rfc9218 => {
+                self.on_priority_update(&payload);
+            }
+            Frame::Unknown {
+                kind,
+                flags,
+                stream_id,
+                payload,
+            } => {
+                if self.unknown_count < self.persona.limits.max_telemetry_items {
+                    self.unknown_count += 1;
+                    self.emit(H2Event::UnknownFrame {
+                        kind,
+                        flags,
+                        stream_id,
+                        length: payload.len() as u32,
+                    });
+                }
+                self.violation(
+                    Violation::UnknownFrameType,
+                    (stream_id != 0).then_some(stream_id),
+                    format!("frame type 0x{kind:02x}"),
+                    false,
+                );
+            }
+        }
+    }
+
+    fn on_settings(&mut self, ack: bool, params: Vec<SettingEntry>) {
+        if ack {
+            if self.preface_sent {
+                self.settings_ack_deadline = None;
+            }
+            return;
+        }
+        let now = self.env.monotonic();
+        if self
+            .rates
+            .settings
+            .hit(now, self.persona.limits.settings_flood)
+        {
+            self.violation(
+                Violation::SettingsFlood,
+                None,
+                "SETTINGS flood".into(),
+                false,
+            );
+            return;
+        }
+        let index = self.settings_count;
+        self.settings_count = self.settings_count.saturating_add(1);
+        if (index as usize) < self.tel() {
+            self.emit(H2Event::ClientSettings {
+                index,
+                params: params.iter().take(self.tel()).copied().collect(),
+            });
+        }
+        if !self.fp.have_settings {
+            self.fp.have_settings = true;
+            self.fp.fp.settings = params.iter().take(self.tel()).copied().collect();
+        }
+        if !self.apply_settings(&params) {
+            return;
+        }
+        let ack_policy = self.persona.settings_ack;
+        let need_preface =
+            !self.preface_sent && self.persona.preface.timing == PrefaceTiming::AfterClientSettings;
+        if need_preface && !ack_policy.before_server_preface {
+            self.send_preface();
+        }
+        if ack_policy.send {
+            self.queue_timed(
+                TimedKind::SettingsAck,
+                ack_policy.delay_ms,
+                Violation::SettingsFlood,
+            );
+        }
+        if need_preface && ack_policy.before_server_preface {
+            self.send_preface();
+        }
+    }
+
+    /// Applies peer settings in order. False when the connection is closing.
+    fn apply_settings(&mut self, params: &[SettingEntry]) -> bool {
+        for e in params {
+            let v = e.value;
+            match e.id {
+                SettingId::HEADER_TABLE_SIZE => self.encoder.set_peer_table_size(v),
+                SettingId::ENABLE_PUSH if v <= 1 => self.peer_enable_push = v == 1,
+                SettingId::MAX_CONCURRENT_STREAMS => self.peer_max_concurrent = v,
+                SettingId::ENABLE_PUSH
+                | SettingId::ENABLE_CONNECT_PROTOCOL
+                | SettingId::NO_RFC7540_PRIORITIES
+                    if v > 1 =>
+                {
+                    if !self
+                        .violation(
+                            Violation::InvalidSettingValue,
+                            None,
+                            format!("{} = {v}", e.id),
+                            false,
+                        )
+                        .proceed()
+                    {
+                        return false;
+                    }
+                }
+                SettingId::INITIAL_WINDOW_SIZE => {
+                    if v > MAX_WINDOW {
+                        if !self
+                            .violation(
+                                Violation::InitialWindowTooLarge,
+                                None,
+                                format!("INITIAL_WINDOW_SIZE = {v}"),
+                                false,
+                            )
+                            .proceed()
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+                    let delta = i64::from(v) - i64::from(self.peer_initial_window);
+                    self.peer_initial_window = v;
+                    let mut overflow = false;
+                    for s in self.streams.values_mut() {
+                        s.send_window += delta;
+                        if s.send_window > i64::from(MAX_WINDOW) {
+                            overflow = true;
+                            s.send_window = i64::from(MAX_WINDOW);
+                        }
+                    }
+                    if overflow
+                        && !self
+                            .violation(
+                                Violation::WindowOverflow,
+                                None,
+                                "INITIAL_WINDOW_SIZE change overflows a stream window".into(),
+                                false,
+                            )
+                            .proceed()
+                    {
+                        return false;
+                    }
+                }
+                SettingId::MAX_FRAME_SIZE => {
+                    if !(frame::DEFAULT_MAX_FRAME_SIZE..=frame::MAX_MAX_FRAME_SIZE).contains(&v) {
+                        if !self
+                            .violation(
+                                Violation::InvalidSettingValue,
+                                None,
+                                format!("MAX_FRAME_SIZE = {v}"),
+                                false,
+                            )
+                            .proceed()
+                        {
+                            return false;
+                        }
+                    } else {
+                        self.peer_max_frame = v;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn on_ping(&mut self, ack: bool, opaque: [u8; 8]) {
+        if ack {
+            return;
+        }
+        let now = self.env.monotonic();
+        if self.rates.ping.hit(now, self.persona.limits.ping_flood) {
+            self.violation(Violation::PingFlood, None, "PING flood".into(), false);
+            return;
+        }
+        let p = self.persona.ping;
+        if p.respond {
+            self.queue_timed(TimedKind::PingAck(opaque), p.delay_ms, Violation::PingFlood);
+        }
+    }
+
+    fn on_goaway(&mut self, last_stream_id: u32, code: ErrorCode, debug: Bytes) {
+        let cap = self.persona.limits.max_header_block_bytes as usize;
+        let debug = debug.slice(..debug.len().min(cap));
+        self.summary.goaway_received = Some(GoawayInfo {
+            last_stream_id,
+            code,
+            debug: debug.clone(),
+        });
+        self.emit(H2Event::ClientGoaway {
+            last_stream_id,
+            code,
+            debug,
+        });
+        match self.persona.goaway.on_client_goaway.clone() {
+            ClientGoawayReaction::Close => self.stop_with(CloseReason::ClientGoaway),
+            ClientGoawayReaction::FinishStreams => {
+                self.draining = true;
+                self.drain_reason = CloseReason::ClientGoaway;
+            }
+            ClientGoawayReaction::Reply { code, debug } => {
+                self.send_goaway(code, debug.as_bytes());
+                self.linger = true;
+                self.drain_reason = CloseReason::ClientGoaway;
+            }
+        }
+    }
+
+    fn on_window_update(&mut self, sid: u32, inc: u32) {
+        let now = self.env.monotonic();
+        if self
+            .rates
+            .window_update
+            .hit(now, self.persona.limits.window_update_flood)
+        {
+            self.violation(
+                Violation::WindowUpdateFlood,
+                None,
+                "WINDOW_UPDATE flood".into(),
+                false,
+            );
+            return;
+        }
+        if sid == 0 {
+            if !self.fp.done && self.fp.fp.window_update.is_none() {
+                self.fp.fp.window_update = Some(inc);
+            }
+            if inc == 0 {
+                self.violation(
+                    Violation::ZeroWindowIncrement,
+                    None,
+                    "connection WINDOW_UPDATE of 0".into(),
+                    false,
+                );
+                return;
+            }
+            self.send_conn_window += i64::from(inc);
+            if self.send_conn_window > i64::from(MAX_WINDOW) {
+                self.send_conn_window = i64::from(MAX_WINDOW);
+                self.violation(
+                    Violation::WindowOverflow,
+                    None,
+                    "connection window above 2^31-1".into(),
+                    false,
+                );
+            }
+            return;
+        }
+        if inc == 0 {
+            self.violation(
+                Violation::ZeroWindowIncrement,
+                Some(sid),
+                "stream WINDOW_UPDATE of 0".into(),
+                false,
+            );
+            return;
+        }
+        if let Some(s) = self.streams.get_mut(&sid) {
+            s.send_window += i64::from(inc);
+            if s.send_window > i64::from(MAX_WINDOW) {
+                s.send_window = i64::from(MAX_WINDOW);
+                self.violation(
+                    Violation::WindowOverflow,
+                    Some(sid),
+                    "stream window above 2^31-1".into(),
+                    false,
+                );
+            }
+        } else if self.is_idle(sid) {
+            self.violation(
+                Violation::FrameOnIdleStream,
+                Some(sid),
+                "WINDOW_UPDATE on an idle stream".into(),
+                false,
+            );
+        }
+    }
+
+    fn on_rst_stream(&mut self, sid: u32, code: ErrorCode) {
+        if self.is_idle(sid) {
+            self.violation(
+                Violation::FrameOnIdleStream,
+                Some(sid),
+                "RST_STREAM on an idle stream".into(),
+                false,
+            );
+            return;
+        }
+        self.summary.client_resets += 1;
+        self.emit(H2Event::StreamReset {
+            stream_id: sid,
+            code,
+        });
+        if self.streams.contains_key(&sid) {
+            self.drop_stream(sid);
+            // A cancelled push is not a client-opened stream: no rapid-reset accounting.
+            if sid.is_multiple_of(2) {
+                return;
+            }
+            let now = self.env.monotonic();
+            if self
+                .rates
+                .rapid_reset
+                .hit(now, self.persona.limits.rapid_reset)
+            {
+                self.violation(
+                    Violation::RapidReset,
+                    None,
+                    "streams reset by the client in rapid succession".into(),
+                    false,
+                );
+            }
+        }
+    }
+
+    fn on_priority(&mut self, sid: u32, spec: PrioritySpec) {
+        let now = self.env.monotonic();
+        if self
+            .rates
+            .priority
+            .hit(now, self.persona.limits.priority_flood)
+        {
+            self.violation(
+                Violation::PriorityFlood,
+                None,
+                "PRIORITY flood".into(),
+                false,
+            );
+            return;
+        }
+        if spec.dependency == sid {
+            self.violation(
+                Violation::SelfDependency,
+                Some(sid),
+                "stream depends on itself".into(),
+                false,
+            );
+            return;
+        }
+        if !self.fp.done && self.fp.fp.priorities.len() < self.tel() {
+            self.fp.fp.priorities.push(PriorityFrameInfo {
+                stream_id: sid,
+                spec,
+            });
+        }
+        if let Some(s) = self.streams.get_mut(&sid) {
+            s.priority = Some(spec);
+        }
+    }
+
+    /// RFC 9218 PRIORITY_UPDATE: prioritized stream (31 bits), then a priority field value.
+    fn on_priority_update(&mut self, payload: &[u8]) {
+        let now = self.env.monotonic();
+        if self
+            .rates
+            .priority
+            .hit(now, self.persona.limits.priority_flood)
+        {
+            self.violation(
+                Violation::PriorityFlood,
+                None,
+                "PRIORITY_UPDATE flood".into(),
+                false,
+            );
+            return;
+        }
+        let Some(id) = payload.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()) else {
+            self.violation(
+                Violation::InvalidFrameLength,
+                None,
+                "PRIORITY_UPDATE shorter than 4 bytes".into(),
+                false,
+            );
+            return;
+        };
+        let sid = u32::from_be_bytes(id) & 0x7fff_ffff;
+        let value = payload.get(4..).unwrap_or_default();
+        if let Some(s) = self.streams.get_mut(&sid) {
+            if let Some(u) = urgency(value) {
+                s.urgency = u;
+            }
+            if let Some(i) = incremental(value) {
+                s.incremental = i;
+            }
+        }
+    }
+
+    fn empty_frame(&mut self) -> bool {
+        let now = self.env.monotonic();
+        if self
+            .rates
+            .empty
+            .hit(now, self.persona.limits.empty_frame_flood)
+        {
+            return self
+                .violation(
+                    Violation::EmptyFrameFlood,
+                    None,
+                    "empty frame flood".into(),
+                    false,
+                )
+                .proceed();
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_headers(
+        &mut self,
+        flags: u8,
+        sid: u32,
+        end_stream: bool,
+        end_headers: bool,
+        priority: Option<PrioritySpec>,
+        fragment: Bytes,
+        padded: bool,
+    ) {
+        if fragment.is_empty() && !end_headers && !self.empty_frame() {
+            return;
+        }
+        if fragment.len() > self.persona.limits.max_header_block_bytes as usize {
+            self.violation(
+                Violation::HeaderBlockTooLarge,
+                Some(sid),
+                format!("header block fragment of {} bytes", fragment.len()),
+                true,
+            );
+            return;
+        }
+        self.pending_block = Some(PendingBlock {
+            stream_id: sid,
+            block: BytesMut::from(&fragment[..]),
+            end_stream,
+            priority,
+            padded,
+            flags,
+            frames: 1,
+        });
+        if end_headers {
+            self.complete_block();
+        }
+    }
+
+    fn on_continuation(&mut self, end_headers: bool, fragment: Bytes) {
+        let max_frames = self.persona.limits.max_continuation_frames;
+        let max_bytes = self.persona.limits.max_header_block_bytes as usize;
+        let Some(p) = self.pending_block.as_mut() else {
+            self.violation(
+                Violation::UnexpectedContinuation,
+                None,
+                "CONTINUATION without an open header block".into(),
+                true,
+            );
+            return;
+        };
+        p.frames = p.frames.saturating_add(1);
+        let sid = p.stream_id;
+        if p.frames - 1 > max_frames {
+            self.violation(
+                Violation::ContinuationFlood,
+                Some(sid),
+                "too many CONTINUATION frames".into(),
+                true,
+            );
+            return;
+        }
+        if p.block.len() + fragment.len() > max_bytes {
+            self.violation(
+                Violation::HeaderBlockTooLarge,
+                Some(sid),
+                "header block too large".into(),
+                true,
+            );
+            return;
+        }
+        p.block.extend_from_slice(&fragment);
+        if fragment.is_empty() && !end_headers && !self.empty_frame() {
+            return;
+        }
+        if end_headers {
+            self.complete_block();
+        }
+    }
+
+    fn complete_block(&mut self) {
+        let Some(p) = self.pending_block.take() else {
+            return;
+        };
+        let block = p.block.freeze();
+        let decoded = match self
+            .decoder
+            .decode(&block, u64::from(self.persona.limits.max_header_list_size))
+        {
+            Ok(d) => d,
+            Err(e) => {
+                self.violation(
+                    Violation::CompressionError,
+                    Some(p.stream_id),
+                    e.to_string(),
+                    true,
+                );
+                return;
+            }
+        };
+        let sid = p.stream_id;
+        if let Some(s) = self.streams.get(&sid) {
+            if !s.remote_open {
+                self.violation(
+                    Violation::StreamClosed,
+                    Some(sid),
+                    "HEADERS on a half-closed stream".into(),
+                    false,
+                );
+                return;
+            }
+            // Trailers.
+            if !p.end_stream
+                && !self
+                    .violation(
+                        Violation::InvalidTrailers,
+                        Some(sid),
+                        "trailers without END_STREAM".into(),
+                        false,
+                    )
+                    .proceed()
+            {
+                return;
+            }
+            if decoded.fields.iter().any(|f| f.name.first() == Some(&b':')) {
+                match self.violation(
+                    Violation::InvalidTrailers,
+                    Some(sid),
+                    "pseudo-header in trailers".into(),
+                    false,
+                ) {
+                    Outcome::Continue { deliver } => {
+                        if deliver && let Some(s) = self.streams.get_mut(&sid) {
+                            s.anomalies.push(Violation::InvalidTrailers);
+                        }
+                    }
+                    _ => return,
+                }
+            }
+            if let Some(s) = self.streams.get_mut(&sid) {
+                match &s.body_tx {
+                    Some(tx) => {
+                        let _ = tx.send(BodyChunk::Trailers(decoded.fields));
+                    }
+                    None => s.trailers = decoded.fields,
+                }
+                if p.end_stream {
+                    s.remote_open = false;
+                }
+            }
+            if p.end_stream {
+                self.request_complete(sid);
+            }
+            return;
+        }
+        if sid % 2 == 0 {
+            self.violation(
+                Violation::EvenStreamId,
+                Some(sid),
+                "client opened an even stream".into(),
+                false,
+            );
+            return;
+        }
+        if sid <= self.last_client_stream {
+            if self.recently_reset.contains(&sid) {
+                return;
+            }
+            self.violation(
+                Violation::StreamIdRegression,
+                Some(sid),
+                format!("stream {sid} after {}", self.last_client_stream),
+                false,
+            );
+            return;
+        }
+        self.last_client_stream = sid;
+        if self.draining {
+            return;
+        }
+        self.summary.streams_opened = self.summary.streams_opened.saturating_add(1);
+        if self.summary.streams_opened > self.persona.limits.max_streams_per_connection {
+            self.violation(
+                Violation::StreamsPerConnectionExceeded,
+                Some(sid),
+                "stream budget of the connection used".into(),
+                false,
+            );
+            return;
+        }
+        // Pushed (even) streams count against the client's limit, not ours.
+        let open = self.streams.keys().filter(|k| *k % 2 == 1).count();
+        if open >= self.persona.limits.max_concurrent_streams as usize {
+            self.violation(
+                Violation::ConcurrentStreamsExceeded,
+                Some(sid),
+                format!("{open} streams open"),
+                false,
+            );
+            return;
+        }
+        if let Some(pr) = p.priority
+            && pr.dependency == sid
+        {
+            self.violation(
+                Violation::SelfDependency,
+                Some(sid),
+                "stream depends on itself".into(),
+                false,
+            );
+            return;
+        }
+        let mut s = self.new_stream();
+        s.meta = StreamMeta {
+            priority: p.priority,
+            headers_flags: p.flags,
+            header_frames: p.frames,
+            header_block_len: block.len() as u32,
+            header_list_size: decoded.list_size,
+            headers_truncated: decoded.truncated,
+            padded: p.padded,
+            end_stream_on_headers: p.end_stream,
+            ..StreamMeta::default()
+        };
+        if !self.fp.done {
+            self.fingerprint_first_request(p.flags, p.priority, &decoded.fields, &block);
+        }
+        let check = self
+            .persona
+            .connect
+            .check_protocol
+            .then_some(self.local.connect_protocol);
+        let (mut problems, content_length) = validate_request_with(&decoded.fields, check);
+        if self.persona.data.priority == PriorityMode::Rfc9218 {
+            let values = || {
+                decoded
+                    .fields
+                    .iter()
+                    .filter(|f| f.name.as_ref() == b"priority")
+            };
+            if let Some(u) = values().filter_map(|f| urgency(&f.value)).next_back() {
+                s.urgency = u;
+            }
+            if let Some(i) = values().filter_map(|f| incremental(&f.value)).next_back() {
+                s.incremental = i;
+            }
+        }
+        s.priority = p.priority;
+        if decoded.truncated {
+            problems.push((
+                Violation::HeaderListTooLarge,
+                format!("header list of {} bytes", decoded.list_size),
+            ));
+        }
+        s.content_length = content_length;
+        s.fields = decoded.fields;
+        self.highest_accepted = sid;
+        self.streams.insert(sid, s);
+        for (v, detail) in problems {
+            match self.violation(v, Some(sid), detail, false) {
+                Outcome::Continue { deliver } => {
+                    if deliver && let Some(s) = self.streams.get_mut(&sid) {
+                        s.anomalies.push(v);
+                    }
+                }
+                Outcome::StreamReset | Outcome::Closed => return,
+            }
+        }
+        if p.end_stream {
+            if let Some(s) = self.streams.get_mut(&sid) {
+                s.remote_open = false;
+            }
+            self.request_complete(sid);
+        } else if let Some(preview) = self.streams.get(&sid).map(|s| H2Request {
+            stream_id: sid,
+            fields: s.fields.clone(),
+            body: Bytes::new(),
+            trailers: Vec::new(),
+            meta: s.meta.clone(),
+            anomalies: s.anomalies.clone(),
+        }) && self.handler.stream_request(&self.conn, &preview)
+        {
+            self.dispatch_streaming(sid);
+        }
+    }
+
+    fn fingerprint_first_request(
+        &mut self,
+        flags: u8,
+        priority: Option<PrioritySpec>,
+        fields: &[DecodedField],
+        block: &Bytes,
+    ) {
+        let tel = self.tel();
+        let fp = &mut self.fp.fp;
+        fp.first_headers_flags = Some(flags);
+        fp.first_headers_priority = priority;
+        for f in fields.iter().take(tel) {
+            let name = String::from_utf8_lossy(&f.name).into_owned();
+            if f.name.first() == Some(&b':') {
+                fp.pseudo_order.push(name);
+            } else {
+                fp.header_order.push(name);
+            }
+            fp.representations.push(f.representation);
+            fp.huffman_values.push(f.huffman_value);
+        }
+        fp.first_header_block = block.clone();
+        self.fp.done = true;
+        let fp = self.fp.fp.clone();
+        self.emit(H2Event::ClientFingerprint(fp.clone()));
+        self.summary.fingerprint = Some(fp);
+    }
+
+    fn on_data(&mut self, sid: u32, end_stream: bool, data: Bytes, flow_len: u32) {
+        let flow = i64::from(flow_len);
+        if flow > self.recv_conn_window
+            && !self
+                .violation(
+                    Violation::FlowControlViolation,
+                    None,
+                    format!(
+                        "{flow_len} bytes over a connection window of {}",
+                        self.recv_conn_window
+                    ),
+                    false,
+                )
+                .proceed()
+        {
+            return;
+        }
+        self.recv_conn_window -= flow;
+        self.recv_conn_unacked += u64::from(flow_len);
+        if flow_len == 0 && !end_stream && !self.empty_frame() {
+            return;
+        }
+        let state = self.streams.get(&sid).map(|s| s.remote_open);
+        match state {
+            None => {
+                self.credit_connection();
+                if sid > self.last_client_stream {
+                    self.violation(
+                        Violation::FrameOnIdleStream,
+                        Some(sid),
+                        "DATA on an idle stream".into(),
+                        false,
+                    );
+                } else if !self.recently_reset.contains(&sid) {
+                    self.violation(
+                        Violation::StreamClosed,
+                        Some(sid),
+                        "DATA on a closed stream".into(),
+                        false,
+                    );
+                }
+                return;
+            }
+            Some(false) => {
+                self.credit_connection();
+                self.violation(
+                    Violation::StreamClosed,
+                    Some(sid),
+                    "DATA after END_STREAM".into(),
+                    false,
+                );
+                return;
+            }
+            Some(true) => {}
+        }
+        let window = self.streams.get(&sid).map_or(0, |s| s.recv_window);
+        if flow > window
+            && !self
+                .violation(
+                    Violation::FlowControlViolation,
+                    Some(sid),
+                    format!("{flow_len} bytes over a stream window of {window}"),
+                    false,
+                )
+                .proceed()
+        {
+            self.credit_connection();
+            return;
+        }
+        let max_body = self.persona.limits.max_request_body_bytes as usize;
+        let mut exceeded_cl = false;
+        let mut hit_limit = false;
+        // Streamed body bytes are credited when the handler takes them, not now.
+        let mut deferred = 0u64;
+        if let Some(s) = self.streams.get_mut(&sid) {
+            s.recv_window -= flow;
+            s.meta.data_frames = s.meta.data_frames.saturating_add(1);
+            s.meta.body_bytes_received =
+                s.meta.body_bytes_received.saturating_add(data.len() as u64);
+            exceeded_cl = s
+                .content_length
+                .is_some_and(|cl| s.meta.body_bytes_received > cl);
+            if let Some(tx) = &s.body_tx {
+                if !data.is_empty() && tx.send(BodyChunk::Data(data.clone())).is_ok() {
+                    deferred = data.len() as u64;
+                    s.outstanding = s.outstanding.saturating_add(deferred);
+                    self.buffered_body += deferred;
+                }
+            } else if !s.dispatched {
+                let room = max_body.saturating_sub(s.body.len());
+                let keep = room.min(data.len());
+                s.body
+                    .extend_from_slice(data.get(..keep).unwrap_or_default());
+                self.buffered_body += keep as u64;
+                if keep < data.len() {
+                    s.meta.body_truncated = true;
+                    if !s.body_limit_hit {
+                        s.body_limit_hit = true;
+                        hit_limit = true;
+                    }
+                }
+            }
+            s.recv_unacked += u64::from(flow_len).saturating_sub(deferred);
+            if end_stream {
+                s.remote_open = false;
+            }
+        }
+        self.recv_conn_unacked = self.recv_conn_unacked.saturating_sub(deferred);
+        if exceeded_cl {
+            match self.violation(
+                Violation::ContentLengthMismatch,
+                Some(sid),
+                "DATA beyond content-length".into(),
+                false,
+            ) {
+                Outcome::Continue { deliver } => {
+                    if deliver && let Some(s) = self.streams.get_mut(&sid) {
+                        s.content_length = None;
+                        s.anomalies.push(Violation::ContentLengthMismatch);
+                    } else if let Some(s) = self.streams.get_mut(&sid) {
+                        s.content_length = None;
+                    }
+                }
+                _ => {
+                    self.credit_connection();
+                    return;
+                }
+            }
+        }
+        if hit_limit {
+            match self.violation(
+                Violation::RequestBodyTooLarge,
+                Some(sid),
+                format!("request body above {max_body} bytes"),
+                false,
+            ) {
+                Outcome::Continue { deliver: true } => {
+                    if let Some(s) = self.streams.get_mut(&sid) {
+                        s.anomalies.push(Violation::RequestBodyTooLarge);
+                    }
+                    self.dispatch(sid);
+                }
+                Outcome::Continue { deliver: false } => {}
+                _ => {
+                    self.credit_connection();
+                    return;
+                }
+            }
+        }
+        self.credit_connection();
+        if end_stream {
+            self.request_complete(sid);
+        } else {
+            self.credit_stream(sid);
+        }
+    }
+
+    fn credit_connection(&mut self) {
+        let unacked = self.recv_conn_unacked;
+        let send = match self.persona.flow_control.connection {
+            WindowUpdatePolicy::Never => false,
+            WindowUpdatePolicy::EveryFrame => unacked > 0,
+            WindowUpdatePolicy::Threshold { bytes } => unacked >= u64::from(bytes.max(1)),
+        };
+        if send {
+            let inc = u32::try_from(unacked).unwrap_or(MAX_WINDOW).min(MAX_WINDOW);
+            frame::encode_window_update(&mut self.out, 0, inc);
+            self.summary.frames_sent += 1;
+            self.recv_conn_window =
+                (self.recv_conn_window + i64::from(inc)).min(i64::from(MAX_WINDOW));
+            self.recv_conn_unacked = 0;
+        }
+    }
+
+    fn credit_stream(&mut self, sid: u32) {
+        let policy = self.persona.flow_control.stream;
+        let Some(s) = self.streams.get_mut(&sid) else {
+            return;
+        };
+        if !s.remote_open {
+            return;
+        }
+        let unacked = s.recv_unacked;
+        let send = match policy {
+            WindowUpdatePolicy::Never => false,
+            WindowUpdatePolicy::EveryFrame => unacked > 0,
+            WindowUpdatePolicy::Threshold { bytes } => unacked >= u64::from(bytes.max(1)),
+        };
+        if send {
+            let inc = u32::try_from(unacked).unwrap_or(MAX_WINDOW).min(MAX_WINDOW);
+            s.recv_window = (s.recv_window + i64::from(inc)).min(i64::from(MAX_WINDOW));
+            s.recv_unacked = 0;
+            frame::encode_window_update(&mut self.out, sid, inc);
+            self.summary.frames_sent += 1;
+        }
+    }
+
+    /// The client finished sending the request: check its length and dispatch it.
+    fn request_complete(&mut self, sid: u32) {
+        let mismatch = self.streams.get(&sid).and_then(|s| {
+            s.content_length
+                .filter(|&cl| cl != s.meta.body_bytes_received)
+                .map(|cl| (cl, s.meta.body_bytes_received))
+        });
+        if let Some((cl, got)) = mismatch {
+            match self.violation(
+                Violation::ContentLengthMismatch,
+                Some(sid),
+                format!("content-length {cl}, body {got}"),
+                false,
+            ) {
+                Outcome::Continue { deliver } => {
+                    if deliver && let Some(s) = self.streams.get_mut(&sid) {
+                        s.anomalies.push(Violation::ContentLengthMismatch);
+                    }
+                }
+                _ => return,
+            }
+        }
+        if let Some(tx) = self.streams.get_mut(&sid).and_then(|s| s.body_tx.take()) {
+            let _ = tx.send(BodyChunk::End);
+        }
+        let dispatched = self.streams.get(&sid).is_none_or(|s| s.dispatched);
+        if !dispatched {
+            self.dispatch(sid);
+        } else {
+            self.maybe_close_stream(sid);
+        }
+    }
+
+    fn dispatch(&mut self, sid: u32) {
+        let Some(s) = self.streams.get_mut(&sid) else {
+            return;
+        };
+        if s.dispatched {
+            return;
+        }
+        s.dispatched = true;
+        let source = push_source(self.persona.push.as_ref(), &s.fields);
+        s.push_source = source;
+        let body = std::mem::take(&mut s.body).freeze();
+        let req = H2Request {
+            stream_id: sid,
+            fields: std::mem::take(&mut s.fields),
+            body,
+            trailers: std::mem::take(&mut s.trailers),
+            meta: s.meta.clone(),
+            anomalies: s.anomalies.clone(),
+        };
+        self.buffered_body = self.buffered_body.saturating_sub(req.body.len() as u64);
+        self.extract_credentials(sid, &req.fields);
+        self.summary.requests = self.summary.requests.saturating_add(1);
+        let handler = Arc::clone(&self.handler);
+        let conn = Arc::clone(&self.conn);
+        let (fut, abort) = abortable(async move {
+            let plan = handler.handle(&conn, req).await;
+            (sid, plan)
+        });
+        if let Some(s) = self.streams.get_mut(&sid) {
+            s.abort = Some(abort);
+        }
+        self.handlers.push(Box::pin(fut));
+    }
+
+    /// Hands a request over before its body ([`H2Handler::stream_request`]).
+    fn dispatch_streaming(&mut self, sid: u32) {
+        let limits = self.persona.limits;
+        let Some(s) = self.streams.get_mut(&sid) else {
+            return;
+        };
+        if s.dispatched {
+            return;
+        }
+        s.dispatched = true;
+        s.meta.body_streamed = true;
+        let source = push_source(self.persona.push.as_ref(), &s.fields);
+        s.push_source = source;
+        let (tx, rx) = mpsc::unbounded_channel();
+        s.body_tx = Some(tx);
+        let max_queued = limits.max_queued_response_bytes.max(1);
+        let budget = Arc::new(Semaphore::new(max_queued as usize));
+        s.budget = Some(Arc::clone(&budget));
+        let req = H2Request {
+            stream_id: sid,
+            fields: std::mem::take(&mut s.fields),
+            body: Bytes::new(),
+            trailers: Vec::new(),
+            meta: s.meta.clone(),
+            anomalies: s.anomalies.clone(),
+        };
+        self.extract_credentials(sid, &req.fields);
+        self.summary.requests = self.summary.requests.saturating_add(1);
+        let stream = StreamingRequest {
+            request: req,
+            body: RequestBodyStream::new(
+                sid,
+                rx,
+                self.ctl_tx.clone(),
+                limits.max_request_body_bytes as usize,
+            ),
+            writer: ResponseWriter::new(sid, self.ctl_tx.clone(), budget, max_queued),
+        };
+        let handler = Arc::clone(&self.handler);
+        let conn = Arc::clone(&self.conn);
+        let (fut, abort) = abortable(async move {
+            let plan = handler.handle_stream(&conn, stream).await;
+            (sid, plan)
+        });
+        if let Some(s) = self.streams.get_mut(&sid) {
+            s.abort = Some(abort);
+        }
+        self.handlers.push(Box::pin(fut));
+    }
+
+    /// A message from a body stream or a response writer.
+    fn on_ctl(&mut self, msg: Ctl) {
+        match msg {
+            Ctl::Consumed { sid, n } => {
+                let n = n as u64;
+                let Some(s) = self.streams.get_mut(&sid) else {
+                    // Credited when the stream was dropped.
+                    return;
+                };
+                let n = n.min(s.outstanding);
+                s.outstanding -= n;
+                s.recv_unacked = s.recv_unacked.saturating_add(n);
+                self.buffered_body = self.buffered_body.saturating_sub(n);
+                self.recv_conn_unacked = self.recv_conn_unacked.saturating_add(n);
+                self.credit_connection();
+                self.credit_stream(sid);
+            }
+            Ctl::Headers {
+                sid,
+                status,
+                fields,
+                end_stream,
+            } => {
+                if !self.streams.get(&sid).is_some_and(|s| s.local_open) {
+                    return;
+                }
+                let fields = self.out_fields(status, &fields);
+                self.jobs
+                    .entry(sid)
+                    .or_default()
+                    .steps
+                    .push_back(Step::Headers { fields, end_stream });
+            }
+            Ctl::Data {
+                sid,
+                chunk,
+                end_stream,
+                permits,
+            } => {
+                if !self.streams.get(&sid).is_some_and(|s| s.local_open) {
+                    // Nothing will be written: give the budget back.
+                    if let Some(b) = self.streams.get(&sid).and_then(|s| s.budget.as_ref()) {
+                        b.add_permits(permits as usize);
+                    }
+                    return;
+                }
+                let size = self.persona.data.max_frame_size as usize;
+                let mut pieces = split_body(&chunk, &BodyFraming::PolicyDefault, size);
+                if pieces.is_empty() {
+                    pieces.push(Bytes::new());
+                }
+                let n = pieces.len();
+                let job = self.jobs.entry(sid).or_default();
+                for (i, piece) in pieces.into_iter().enumerate() {
+                    let last = i + 1 == n;
+                    job.steps.push_back(Step::Data {
+                        chunk: piece,
+                        end_stream: end_stream && last,
+                        release: if last { permits } else { 0 },
+                    });
+                }
+            }
+            Ctl::Reset { sid, code } => {
+                if !self.streams.contains_key(&sid) {
+                    return;
+                }
+                self.jobs
+                    .entry(sid)
+                    .or_default()
+                    .steps
+                    .push_back(Step::Rst(code));
+            }
+        }
+    }
+
+    fn extract_credentials(&self, sid: u32, fields: &[DecodedField]) {
+        for f in fields {
+            if !(f.name.eq_ignore_ascii_case(b"authorization")
+                || f.name.eq_ignore_ascii_case(b"proxy-authorization"))
+            {
+                continue;
+            }
+            let v = f.value.trim_ascii();
+            let Some(scheme) = v.get(..6) else {
+                continue;
+            };
+            if !scheme.eq_ignore_ascii_case(b"basic ") {
+                continue;
+            }
+            let mut b64 = v.get(6..).unwrap_or_default().trim_ascii();
+            while let Some(rest) = b64.strip_suffix(b"=") {
+                b64 = rest;
+            }
+            let Ok(raw) = base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64) else {
+                continue;
+            };
+            let (user, pass) = match raw.iter().position(|&b| b == b':') {
+                Some(i) => {
+                    let (u, rest) = raw.split_at(i);
+                    (u, rest.get(1..).unwrap_or_default())
+                }
+                None => (&raw[..], &[][..]),
+            };
+            let secret = match std::str::from_utf8(pass) {
+                Ok(p) => CapturedSecret::Plaintext {
+                    password: p.to_owned(),
+                },
+                Err(_) => CapturedSecret::PlaintextBytes {
+                    password: pass.to_vec(),
+                },
+            };
+            self.emit(H2Event::Credential {
+                stream_id: sid,
+                credential: CapturedCredential {
+                    mechanism: "basic".into(),
+                    username: Some(String::from_utf8_lossy(user).into_owned()),
+                    domain: None,
+                    workstation: None,
+                    secret,
+                },
+            });
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Responses
+    // -----------------------------------------------------------------------------------------
+
+    fn on_plan(&mut self, sid: u32, plan: ResponsePlan) {
+        // What the handler wrote before returning goes first.
+        while let Ok(msg) = self.ctl_rx.try_recv() {
+            self.on_ctl(msg);
+        }
+        let Some(s) = self.streams.get_mut(&sid) else {
+            return;
+        };
+        s.abort = None;
+        let mut job = Job::default();
+        let sleep = |job: &mut Job, d: u64| {
+            if d > 0 {
+                job.steps.push_back(Step::Sleep(ms(d)));
+            }
+        };
+        match plan {
+            ResponsePlan::Respond(r) => {
+                let promises = self.plan_pushes(sid, &r);
+                self.plan_response(&mut job, r);
+                self.place_pushes(&mut job, promises);
+            }
+            ResponsePlan::Reset { code, delay_ms } => {
+                sleep(&mut job, delay_ms);
+                job.steps.push_back(Step::Rst(code));
+            }
+            ResponsePlan::Goaway {
+                code,
+                debug,
+                delay_ms,
+            } => {
+                sleep(&mut job, delay_ms);
+                job.steps.push_back(Step::Goaway(code, debug));
+            }
+            ResponsePlan::Close { delay_ms } => {
+                sleep(&mut job, delay_ms);
+                job.steps.push_back(Step::Close);
+            }
+            ResponsePlan::NoResponse => {
+                // A streaming handler may have finished the response with its writer.
+                self.maybe_close_stream(sid);
+                return;
+            }
+        }
+        match self.jobs.get_mut(&sid) {
+            Some(existing) => existing.steps.extend(job.steps),
+            None => {
+                self.jobs.insert(sid, job);
+            }
+        }
+    }
+
+    fn out_fields(&self, status: Option<u16>, fields: &[ResponseField]) -> Vec<OutField> {
+        let rules = self.persona.response_headers;
+        let mut out: Vec<OutField> = fields
+            .iter()
+            .map(|f| OutField {
+                name: match rules.name_case {
+                    NameCase::Lowercase => Bytes::from(f.name.to_ascii_lowercase()),
+                    NameCase::Preserve => f.name.clone(),
+                },
+                value: f.value.clone(),
+                sensitive: f.sensitive,
+            })
+            .collect();
+        if let Some(status) = status {
+            let st = OutField {
+                name: Bytes::from_static(b":status"),
+                value: Bytes::from(status.to_string()),
+                sensitive: false,
+            };
+            match rules.pseudo_placement {
+                PseudoPlacement::First => out.insert(0, st),
+                PseudoPlacement::Last => out.push(st),
+            }
+        }
+        out
+    }
+
+    fn plan_response(&self, job: &mut Job, r: Response) {
+        let d = self.persona.data;
+        let ends = matches!(r.end, StreamEnd::EndStream);
+        let has_trailers = !r.trailers.is_empty();
+        if r.delay_ms > 0 {
+            job.steps.push_back(Step::Sleep(ms(r.delay_ms)));
+        }
+        let headers = self.out_fields(Some(r.status), &r.headers);
+        if r.body.is_empty() && !has_trailers {
+            match d.empty_body {
+                EmptyBodyPolicy::EndStreamOnHeaders => {
+                    job.steps.push_back(Step::Headers {
+                        fields: headers,
+                        end_stream: ends,
+                    });
+                }
+                EmptyBodyPolicy::EmptyDataFrame => {
+                    job.steps.push_back(Step::Headers {
+                        fields: headers,
+                        end_stream: false,
+                    });
+                    if ends {
+                        job.steps.push_back(Step::Data {
+                            chunk: Bytes::new(),
+                            end_stream: true,
+                            release: 0,
+                        });
+                    }
+                }
+            }
+        } else {
+            job.steps.push_back(Step::Headers {
+                fields: headers,
+                end_stream: false,
+            });
+            let chunks = split_body(&r.body, &r.framing, d.max_frame_size as usize);
+            let n = chunks.len();
+            let separate = d.end_stream == EndStreamPlacement::SeparateEmptyFrame;
+            for (i, chunk) in chunks.into_iter().enumerate() {
+                if r.data_delay_ms > 0 {
+                    job.steps.push_back(Step::Sleep(ms(r.data_delay_ms)));
+                }
+                let last = i + 1 == n;
+                job.steps.push_back(Step::Data {
+                    chunk,
+                    end_stream: last && ends && !has_trailers && !separate,
+                    release: 0,
+                });
+            }
+            if ends && !has_trailers && (separate || n == 0) {
+                job.steps.push_back(Step::Data {
+                    chunk: Bytes::new(),
+                    end_stream: true,
+                    release: 0,
+                });
+            }
+            if has_trailers {
+                if r.trailers_delay_ms > 0 {
+                    job.steps.push_back(Step::Sleep(ms(r.trailers_delay_ms)));
+                }
+                job.steps.push_back(Step::Headers {
+                    fields: self.out_fields(None, &r.trailers),
+                    end_stream: ends,
+                });
+            }
+        }
+        match r.end {
+            StreamEnd::EndStream | StreamEnd::KeepOpen => {}
+            StreamEnd::Reset { code } => job.steps.push_back(Step::Rst(code)),
+            StreamEnd::Goaway { code, debug } => job.steps.push_back(Step::Goaway(code, debug)),
+            StreamEnd::Close => job.steps.push_back(Step::Close),
+        }
+    }
+
+    fn pump(&mut self, now: Instant) {
+        if !self.preface_sent || self.jobs.is_empty() {
+            return;
+        }
+        if self.persona.data.priority_share == PriorityShare::Proportional
+            && self.persona.data.priority != PriorityMode::Ignore
+        {
+            self.pump_shared(now);
+            return;
+        }
+        let ids = self.job_order();
+        match self.persona.data.scheduling {
+            Scheduling::RoundRobin => loop {
+                let mut progress = false;
+                for &sid in &ids {
+                    if self.stop.is_some() {
+                        return;
+                    }
+                    if matches!(self.step_job(sid, now), StepResult::Wrote) {
+                        progress = true;
+                    }
+                }
+                if !progress {
+                    break;
+                }
+            },
+            Scheduling::Sequential => {
+                for sid in ids {
+                    loop {
+                        if self.stop.is_some() {
+                            return;
+                        }
+                        match self.step_job(sid, now) {
+                            StepResult::Wrote => {}
+                            StepResult::Blocked | StepResult::Finished => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `priority_share: proportional`: one frame at a time to the eligible stream with the
+    /// smallest virtual time, which then advances by the bytes written over the weight.
+    fn pump_shared(&mut self, now: Instant) {
+        let mut blocked: BTreeSet<u32> = BTreeSet::new();
+        loop {
+            if self.stop.is_some() {
+                return;
+            }
+            let ready: Vec<u32> = self
+                .jobs
+                .keys()
+                .copied()
+                .filter(|sid| !blocked.contains(sid))
+                .collect();
+            let Some((sid, weight)) = self.pick_shared(&ready) else {
+                return;
+            };
+            let start = self.jobs.get(&sid).map_or(0, |j| j.pass).max(self.vtime);
+            self.vtime = start;
+            let before = self.out.len();
+            match self.step_job(sid, now) {
+                StepResult::Wrote => {
+                    let cost = (self.out.len().saturating_sub(before).max(1)) as u64;
+                    let advance = cost.saturating_mul(256) / weight.max(1);
+                    if let Some(j) = self.jobs.get_mut(&sid) {
+                        j.pass = start.saturating_add(advance);
+                    }
+                }
+                StepResult::Blocked => {
+                    blocked.insert(sid);
+                }
+                StepResult::Finished => {}
+            }
+        }
+    }
+
+    /// The stream `pump_shared` serves next among `ready`, and its weight (1..=256).
+    fn pick_shared(&self, ready: &[u32]) -> Option<(u32, u64)> {
+        let pass = |sid: &u32| self.jobs.get(sid).map_or(0, |j| j.pass).max(self.vtime);
+        let set: BTreeSet<u32> = ready.iter().copied().collect();
+        match self.persona.data.priority {
+            PriorityMode::Rfc7540 => {
+                let eligible: Vec<u32> = ready
+                    .iter()
+                    .copied()
+                    .filter(|&sid| !self.has_ready_ancestor(sid, &set))
+                    .collect();
+                // A dependency cycle leaves nobody eligible: serve the ready streams.
+                let pool = if eligible.is_empty() {
+                    ready
+                } else {
+                    &eligible
+                };
+                let sid = pool.iter().copied().min_by_key(|sid| (pass(sid), *sid))?;
+                let weight = self
+                    .streams
+                    .get(&sid)
+                    .and_then(|s| s.priority)
+                    .map_or(16, |p| u64::from(p.weight) + 1);
+                Some((sid, weight))
+            }
+            PriorityMode::Rfc9218 | PriorityMode::Ignore => {
+                let urg = |sid: &u32| self.streams.get(sid).map_or(3, |s| s.urgency);
+                let inc = |sid: &u32| self.streams.get(sid).is_some_and(|s| s.incremental);
+                let lowest = ready.iter().map(urg).min()?;
+                let group = ready.iter().copied().filter(|sid| urg(sid) == lowest);
+                let first_sequential = group.clone().filter(|sid| !inc(sid)).min();
+                let sid = group
+                    .filter(|sid| inc(sid) || Some(*sid) == first_sequential)
+                    .min_by_key(|sid| (pass(sid), *sid))?;
+                Some((sid, 256))
+            }
+        }
+    }
+
+    /// Whether an RFC 7540 ancestor of `sid` (bounded walk) is in `ready`.
+    fn has_ready_ancestor(&self, sid: u32, ready: &BTreeSet<u32>) -> bool {
+        const MAX_DEPTH: u32 = 64;
+        let mut cur = sid;
+        for _ in 0..MAX_DEPTH {
+            let Some(dep) = self
+                .streams
+                .get(&cur)
+                .and_then(|s| s.priority)
+                .map(|p| p.dependency)
+                .filter(|&d| d != 0 && d != cur)
+            else {
+                return false;
+            };
+            if dep == sid {
+                return false;
+            }
+            if ready.contains(&dep) {
+                return true;
+            }
+            cur = dep;
+        }
+        false
+    }
+
+    /// The PUSH_PROMISE steps for the response `r` on `sid` (persona `push`).
+    fn plan_pushes(&mut self, sid: u32, r: &Response) -> Vec<Step> {
+        let Some(push) = self.persona.push.as_ref() else {
+            return Vec::new();
+        };
+        if sid.is_multiple_of(2)
+            || !self.peer_enable_push
+            || self.draining
+            || self.summary.goaway_sent.is_some()
+            || self.summary.goaway_received.is_some()
+        {
+            return Vec::new();
+        }
+        let Some(src) = self.streams.get(&sid).and_then(|s| s.push_source.as_ref()) else {
+            return Vec::new();
+        };
+        let path_matches = |pattern: &str| match pattern.strip_suffix('*') {
+            Some(prefix) => src.path.starts_with(prefix.as_bytes()),
+            None => src.path.as_ref() == pattern.as_bytes(),
+        };
+        let Some(rule) = push.rules.iter().find(|rule| {
+            src.method.as_ref() == rule.method.as_bytes()
+                && path_matches(&rule.path)
+                && if rule.statuses.is_empty() {
+                    r.status == 200
+                } else {
+                    rule.statuses.contains(&r.status)
+                }
+        }) else {
+            return Vec::new();
+        };
+        let room = push
+            .max_per_connection
+            .saturating_sub(self.pushes_planned)
+            .min(push.max_per_response) as usize;
+        let mut steps = Vec::new();
+        for p in rule.promises.iter().take(room) {
+            let mut fields = Vec::with_capacity(4 + src.copied.len() + p.headers.len());
+            for name in &push.pseudo_order {
+                let value = match name.as_str() {
+                    ":method" => Bytes::from(p.method.clone()),
+                    ":scheme" => src.scheme.clone(),
+                    ":authority" => src.authority.clone(),
+                    _ => Bytes::from(p.path.clone()),
+                };
+                fields.push(OutField {
+                    name: Bytes::from(name.clone()),
+                    value,
+                    sensitive: false,
+                });
+            }
+            fields.extend(src.copied.iter().cloned());
+            fields.extend(p.headers.iter().map(|f| OutField {
+                name: Bytes::from(f.name.clone()),
+                value: Bytes::from(f.value.clone()),
+                sensitive: false,
+            }));
+            steps.push(Step::PushPromise {
+                fields,
+                method: p.method.clone(),
+                path: p.path.clone(),
+            });
+        }
+        self.pushes_planned = self.pushes_planned.saturating_add(steps.len() as u32);
+        steps
+    }
+
+    /// Puts the PUSH_PROMISE steps around the response HEADERS per `push.placement`.
+    fn place_pushes(&self, job: &mut Job, promises: Vec<Step>) {
+        let Some(push) = self.persona.push.as_ref() else {
+            return;
+        };
+        if promises.is_empty() {
+            return;
+        }
+        let Some((at, ends)) = job.steps.iter().enumerate().find_map(|(i, st)| match st {
+            Step::Headers { end_stream, .. } => Some((i, *end_stream)),
+            _ => None,
+        }) else {
+            return;
+        };
+        let at = match push.placement {
+            PushPlacement::AfterHeaders if !ends => at.saturating_add(1),
+            _ => at,
+        };
+        for (k, step) in promises.into_iter().enumerate() {
+            job.steps.insert(at.saturating_add(k), step);
+        }
+    }
+
+    /// Writes a PUSH_PROMISE on `sid` when push is still allowed, opens the promised stream
+    /// and hands its request to the handler.
+    fn write_push_promise(&mut self, sid: u32, fields: &[OutField], method: String, path: String) {
+        let Some(push) = self.persona.push.as_ref() else {
+            return;
+        };
+        let (urgency, incremental) = (push.urgency, push.incremental);
+        let pushed_open = self.streams.keys().filter(|k| *k % 2 == 0).count();
+        let cap = (self.peer_max_concurrent as usize)
+            .min(self.persona.limits.max_concurrent_streams as usize);
+        let allowed = self.peer_enable_push
+            && !self.draining
+            && self.summary.goaway_sent.is_none()
+            && self.summary.goaway_received.is_none()
+            && self.streams.get(&sid).is_some_and(|s| s.local_open)
+            && pushed_open < cap
+            && self.next_push_id <= MAX_STREAM_ID;
+        if !allowed {
+            return;
+        }
+        let promised = self.next_push_id;
+        self.next_push_id = self.next_push_id.saturating_add(2);
+        let enc: Vec<EncField<'_>> = fields
+            .iter()
+            .map(|f| EncField {
+                name: &f.name,
+                value: &f.value,
+                sensitive: f.sensitive,
+            })
+            .collect();
+        let mut block = BytesMut::new();
+        self.encoder.encode(&enc, &mut block);
+        let max_fragment = (self.persona.response_headers.max_fragment_size)
+            .min(self.peer_max_frame)
+            .max(5) as usize;
+        let frames = frame::encode_push_promise(&mut self.out, sid, promised, &block, max_fragment);
+        self.summary.frames_sent += frames as u64;
+        self.summary.pushes_promised = self.summary.pushes_promised.saturating_add(1);
+        self.boundary(true);
+        self.emit(H2Event::PushPromised {
+            stream_id: sid,
+            promised_stream_id: promised,
+            method,
+            path,
+        });
+        let mut s = self.new_stream();
+        s.remote_open = false;
+        s.dispatched = true;
+        s.priority = Some(PrioritySpec {
+            exclusive: false,
+            dependency: sid,
+            weight: 15,
+        });
+        s.urgency = urgency;
+        s.incremental = incremental;
+        s.meta = StreamMeta {
+            header_frames: u32::try_from(frames).unwrap_or(u32::MAX),
+            header_block_len: u32::try_from(block.len()).unwrap_or(u32::MAX),
+            end_stream_on_headers: true,
+            pushed_from: Some(sid),
+            ..StreamMeta::default()
+        };
+        let req = H2Request {
+            stream_id: promised,
+            fields: fields
+                .iter()
+                .map(|f| DecodedField {
+                    name: f.name.clone(),
+                    value: f.value.clone(),
+                    representation: FieldRepresentation::WithoutIndexing,
+                    index: None,
+                    huffman_name: false,
+                    huffman_value: false,
+                })
+                .collect(),
+            body: Bytes::new(),
+            trailers: Vec::new(),
+            meta: s.meta.clone(),
+            anomalies: Vec::new(),
+        };
+        self.streams.insert(promised, s);
+        let handler = Arc::clone(&self.handler);
+        let conn = Arc::clone(&self.conn);
+        let (fut, abort) = abortable(async move {
+            let plan = handler.handle(&conn, req).await;
+            (promised, plan)
+        });
+        if let Some(s) = self.streams.get_mut(&promised) {
+            s.abort = Some(abort);
+        }
+        self.handlers.push(Box::pin(fut));
+    }
+
+    /// Streams with a job, in the order `data.priority` serves them.
+    fn job_order(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.jobs.keys().copied().collect();
+        match self.persona.data.priority {
+            PriorityMode::Ignore => {}
+            PriorityMode::Rfc9218 => {
+                ids.sort_by_key(|sid| (self.streams.get(sid).map_or(3, |s| s.urgency), *sid));
+            }
+            PriorityMode::Rfc7540 => {
+                ids.sort_by_key(|sid| {
+                    let (depth, weight) = self.dependency_rank(*sid);
+                    (depth, std::cmp::Reverse(weight), *sid)
+                });
+            }
+        }
+        ids
+    }
+
+    /// Depth of `sid` in the RFC 7540 dependency tree of open streams (bounded walk) and its
+    /// weight (wire value; 15, weight 16, when unsignalled).
+    fn dependency_rank(&self, sid: u32) -> (u32, u8) {
+        const MAX_DEPTH: u32 = 64;
+        let weight = self
+            .streams
+            .get(&sid)
+            .and_then(|s| s.priority)
+            .map_or(15, |p| p.weight);
+        let mut depth = 0u32;
+        let mut cur = sid;
+        while depth < MAX_DEPTH {
+            let Some(dep) = self
+                .streams
+                .get(&cur)
+                .and_then(|s| s.priority)
+                .map(|p| p.dependency)
+                .filter(|&d| d != 0 && d != cur && self.streams.contains_key(&d))
+            else {
+                break;
+            };
+            depth += 1;
+            cur = dep;
+        }
+        (depth, weight)
+    }
+
+    /// Runs `sid`'s job up to and including one frame-producing step.
+    fn step_job(&mut self, sid: u32, now: Instant) -> StepResult {
+        loop {
+            let Some(job) = self.jobs.get_mut(&sid) else {
+                return StepResult::Finished;
+            };
+            if let Some(w) = job.wake_at {
+                if now < w {
+                    return StepResult::Blocked;
+                }
+                job.wake_at = None;
+            }
+            let Some(step) = job.steps.pop_front() else {
+                self.jobs.remove(&sid);
+                self.maybe_close_stream(sid);
+                return StepResult::Finished;
+            };
+            match step {
+                Step::Sleep(d) => {
+                    job.wake_at = Some(now + d);
+                }
+                Step::Headers { fields, end_stream } => {
+                    self.write_headers(sid, &fields, end_stream);
+                    return StepResult::Wrote;
+                }
+                Step::Data {
+                    chunk,
+                    end_stream,
+                    release,
+                } => {
+                    match self.write_data(sid, chunk, end_stream) {
+                        DataOutcome::Done => {
+                            if let Some(j) = self.jobs.get_mut(&sid) {
+                                j.stall_since = None;
+                            }
+                            if release > 0
+                                && let Some(b) =
+                                    self.streams.get(&sid).and_then(|s| s.budget.as_ref())
+                            {
+                                b.add_permits(release as usize);
+                            }
+                        }
+                        DataOutcome::Partial(rest) => {
+                            if let Some(j) = self.jobs.get_mut(&sid) {
+                                j.stall_since = None;
+                                j.steps.push_front(Step::Data {
+                                    chunk: rest,
+                                    end_stream,
+                                    release,
+                                });
+                            }
+                        }
+                        DataOutcome::Blocked(chunk) => {
+                            if let Some(j) = self.jobs.get_mut(&sid) {
+                                j.stall_since.get_or_insert(now);
+                                j.steps.push_front(Step::Data {
+                                    chunk,
+                                    end_stream,
+                                    release,
+                                });
+                            }
+                            return StepResult::Blocked;
+                        }
+                    }
+                    return StepResult::Wrote;
+                }
+                Step::Rst(code) => {
+                    self.jobs.remove(&sid);
+                    self.reset_stream(sid, code);
+                    return StepResult::Wrote;
+                }
+                Step::Goaway(code, debug) => {
+                    self.send_goaway(code, debug.as_bytes());
+                    self.drain_reason = CloseReason::Handler;
+                    return StepResult::Wrote;
+                }
+                Step::Close => {
+                    self.jobs.remove(&sid);
+                    self.stop_with(CloseReason::Handler);
+                    return StepResult::Finished;
+                }
+                Step::PushPromise {
+                    fields,
+                    method,
+                    path,
+                } => {
+                    self.write_push_promise(sid, &fields, method, path);
+                    return StepResult::Wrote;
+                }
+            }
+        }
+    }
+
+    fn maybe_close_stream(&mut self, sid: u32) {
+        let done = self
+            .streams
+            .get(&sid)
+            .is_some_and(|s| !s.local_open && !s.remote_open && s.dispatched && s.abort.is_none());
+        if done && !self.jobs.contains_key(&sid) {
+            self.drop_stream(sid);
+        }
+    }
+
+    fn write_headers(&mut self, sid: u32, fields: &[OutField], end_stream: bool) {
+        let enc: Vec<EncField<'_>> = fields
+            .iter()
+            .map(|f| EncField {
+                name: &f.name,
+                value: &f.value,
+                sensitive: f.sensitive,
+            })
+            .collect();
+        let mut block = BytesMut::new();
+        self.encoder.encode(&enc, &mut block);
+        let max_fragment = (self.persona.response_headers.max_fragment_size)
+            .min(self.peer_max_frame)
+            .max(1) as usize;
+        frame::encode_header_block(&mut self.out, sid, &block, end_stream, max_fragment);
+        self.summary.frames_sent += block.len().div_ceil(max_fragment).max(1) as u64;
+        self.boundary(true);
+        if end_stream && let Some(s) = self.streams.get_mut(&sid) {
+            s.local_open = false;
+        }
+    }
+
+    fn write_data(&mut self, sid: u32, chunk: Bytes, end_stream: bool) -> DataOutcome {
+        let pad = self.persona.data.padding;
+        let overhead: usize = if pad > 0 { 1 + usize::from(pad) } else { 0 };
+        let stream_window = self.streams.get(&sid).map_or(0, |s| s.send_window);
+        let window = usize::try_from(self.send_conn_window.min(stream_window).max(0)).unwrap_or(0);
+        let max_payload = (self.peer_max_frame as usize)
+            .saturating_sub(overhead)
+            .max(1);
+        let n = if chunk.is_empty() {
+            if window < overhead {
+                return DataOutcome::Blocked(chunk);
+            }
+            0
+        } else {
+            let avail = window.saturating_sub(overhead);
+            let n = chunk.len().min(max_payload).min(avail);
+            let full = chunk.len().min(max_payload);
+            if n == 0 || (n < full && !self.persona.data.split_to_window) {
+                return DataOutcome::Blocked(chunk);
+            }
+            n
+        };
+        let last = n == chunk.len();
+        frame::encode_data(
+            &mut self.out,
+            sid,
+            chunk.get(..n).unwrap_or_default(),
+            end_stream && last,
+            pad,
+        );
+        self.summary.frames_sent += 1;
+        self.boundary(false);
+        let used = (n + overhead) as i64;
+        self.send_conn_window -= used;
+        if let Some(s) = self.streams.get_mut(&sid) {
+            s.send_window -= used;
+            if end_stream && last {
+                s.local_open = false;
+            }
+        }
+        if last {
+            DataOutcome::Done
+        } else {
+            DataOutcome::Partial(chunk.slice(n..))
+        }
+    }
+}
+
+/// Cuts a body into planned DATA payloads.
+fn split_body(body: &Bytes, framing: &BodyFraming, default: usize) -> Vec<Bytes> {
+    let default = default.max(1);
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    if let BodyFraming::Sizes(sizes) = framing {
+        for &sz in sizes {
+            let end = pos.saturating_add(sz as usize).min(body.len());
+            out.push(body.slice(pos..end));
+            pos = end;
+            if pos >= body.len() {
+                break;
+            }
+        }
+    }
+    while pos < body.len() {
+        let end = pos.saturating_add(default).min(body.len());
+        out.push(body.slice(pos..end));
+        pos = end;
+    }
+    out
+}
+
+/// Frame type of RFC 9218 PRIORITY_UPDATE.
+const PRIORITY_UPDATE: u8 = 0x10;
+
+/// The urgency (`u=0`..`u=7`) of an RFC 9218 priority field value, if it has one.
+fn urgency(value: &[u8]) -> Option<u8> {
+    value
+        .split(|&b| b == b',')
+        .filter_map(|member| {
+            let m = member.trim_ascii();
+            let v = m.strip_prefix(b"u=")?;
+            match v {
+                [d @ b'0'..=b'7'] => Some(d.saturating_sub(b'0')),
+                _ => None,
+            }
+        })
+        .next_back()
+}
+
+/// The incremental flag (`i`, `i=?1`, `i=?0`) of an RFC 9218 priority field value, if it
+/// has one.
+fn incremental(value: &[u8]) -> Option<bool> {
+    value
+        .split(|&b| b == b',')
+        .filter_map(|member| {
+            let m = member.split(|&b| b == b';').next().unwrap_or_default();
+            match m.trim_ascii() {
+                b"i" | b"i=?1" => Some(true),
+                b"i=?0" => Some(false),
+                _ => None,
+            }
+        })
+        .next_back()
+}
+
+/// What promised requests copy from a request, when the persona pushes.
+fn push_source(
+    push: Option<&crate::persona::PushPolicy>,
+    fields: &[DecodedField],
+) -> Option<PushSource> {
+    let push = push?;
+    let get = |name: &[u8]| {
+        fields
+            .iter()
+            .find(|f| f.name.as_ref() == name)
+            .map(|f| f.value.clone())
+    };
+    let authority = get(b":authority").or_else(|| get(b"host"))?;
+    let copied = push
+        .copy_headers
+        .iter()
+        .filter_map(|name| {
+            fields
+                .iter()
+                .find(|f| f.name.as_ref() == name.as_bytes())
+                .map(|f| OutField {
+                    name: f.name.clone(),
+                    value: f.value.clone(),
+                    sensitive: false,
+                })
+        })
+        .collect();
+    Some(PushSource {
+        method: get(b":method")?,
+        path: get(b":path")?,
+        scheme: get(b":scheme")?,
+        authority,
+        copied,
+    })
+}
+
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// Checks a request header list against RFC 9113 §8. Returns the problems found (each kind
+/// once) and the declared content length.
+#[cfg(test)]
+fn validate_request(fields: &[DecodedField]) -> (Vec<(Violation, String)>, Option<u64>) {
+    validate_request_with(fields, None)
+}
+
+/// [`validate_request`]; `connect_protocol` is `Some(advertised)` when `:protocol` is checked
+/// against RFC 8441 (allowed on CONNECT only, and only once advertised).
+fn validate_request_with(
+    fields: &[DecodedField],
+    connect_protocol: Option<bool>,
+) -> (Vec<(Violation, String)>, Option<u64>) {
+    let mut problems: Vec<(Violation, String)> = Vec::new();
+    let mut add = |v: Violation, d: String| {
+        if !problems.iter().any(|(x, _)| *x == v) {
+            problems.push((v, d));
+        }
+    };
+    let mut seen_regular = false;
+    let mut pseudo: Vec<&[u8]> = Vec::new();
+    let mut content_length: Option<u64> = None;
+    for f in fields {
+        let name = &f.name[..];
+        let lossy = || String::from_utf8_lossy(name).into_owned();
+        if let Some(rest) = name.strip_prefix(b":") {
+            if seen_regular {
+                add(Violation::PseudoHeaderAfterRegular, lossy());
+            }
+            if matches!(
+                rest,
+                b"method" | b"scheme" | b"authority" | b"path" | b"protocol"
+            ) {
+                if pseudo.contains(&name) {
+                    add(Violation::DuplicatePseudoHeader, lossy());
+                }
+                pseudo.push(name);
+            } else {
+                add(Violation::UnknownPseudoHeader, lossy());
+            }
+        } else {
+            seen_regular = true;
+            if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+                add(Violation::InvalidHeaderName, lossy());
+            } else if name.iter().any(u8::is_ascii_uppercase) {
+                add(Violation::UppercaseHeaderName, lossy());
+            }
+            let lower = name.to_ascii_lowercase();
+            match &lower[..] {
+                b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding"
+                | b"upgrade" => add(Violation::ConnectionSpecificHeader, lossy()),
+                b"te" if &f.value[..] != b"trailers" => {
+                    add(Violation::ConnectionSpecificHeader, lossy());
+                }
+                b"content-length" => {
+                    match std::str::from_utf8(&f.value)
+                        .ok()
+                        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        Some(n) if content_length.is_none_or(|c| c == n) => {
+                            content_length = Some(n);
+                        }
+                        _ => add(Violation::InvalidHeaderValue, lossy()),
+                    }
+                }
+                _ => {}
+            }
+        }
+        let v = &f.value[..];
+        if v.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n'))
+            || v.first().is_some_and(|b| matches!(b, b' ' | b'\t'))
+            || v.last().is_some_and(|b| matches!(b, b' ' | b'\t'))
+        {
+            add(Violation::InvalidHeaderValue, lossy());
+        }
+    }
+    let has = |n: &[u8]| pseudo.contains(&n);
+    let field = |n: &[u8]| fields.iter().find(|f| f.name == n).map(|f| f.value.clone());
+    if let Some(advertised) = connect_protocol
+        && has(b":protocol")
+    {
+        let connect = field(b":method").is_some_and(|m| &m[..] == b"CONNECT");
+        if !connect || !advertised {
+            add(
+                Violation::ProtocolNotEnabled,
+                if connect {
+                    ":protocol without SETTINGS_ENABLE_CONNECT_PROTOCOL".into()
+                } else {
+                    ":protocol on a request that is not CONNECT".into()
+                },
+            );
+        }
+    }
+    match field(b":method") {
+        None => add(Violation::MissingPseudoHeader, ":method".into()),
+        Some(m) if &m[..] == b"CONNECT" && !has(b":protocol") => {
+            if !has(b":authority") {
+                add(Violation::MissingPseudoHeader, ":authority".into());
+            }
+        }
+        Some(_) => {
+            if !has(b":scheme") {
+                add(Violation::MissingPseudoHeader, ":scheme".into());
+            }
+            if field(b":path").is_none_or(|p| p.is_empty()) {
+                add(Violation::MissingPseudoHeader, ":path".into());
+            }
+        }
+    }
+    (problems, content_length)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hpack::FieldRepresentation;
+
+    fn f(n: &str, v: &str) -> DecodedField {
+        DecodedField {
+            name: Bytes::copy_from_slice(n.as_bytes()),
+            value: Bytes::copy_from_slice(v.as_bytes()),
+            representation: FieldRepresentation::Indexed,
+            index: None,
+            huffman_name: false,
+            huffman_value: false,
+        }
+    }
+
+    fn kinds(fields: &[DecodedField]) -> Vec<Violation> {
+        validate_request(fields)
+            .0
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect()
+    }
+
+    #[test]
+    fn request_validation() {
+        let ok = [
+            f(":method", "GET"),
+            f(":scheme", "https"),
+            f(":path", "/"),
+            f(":authority", "a"),
+            f("accept", "*/*"),
+        ];
+        assert!(kinds(&ok).is_empty());
+        let bad = [
+            f(":method", "GET"),
+            f("accept", "*/*"),
+            f(":path", "/"),
+            f(":path", "/x"),
+            f(":foo", "x"),
+            f("Accept", "x"),
+            f("connection", "close"),
+            f("te", "gzip"),
+            f("x", " lead"),
+        ];
+        let k = kinds(&bad);
+        for v in [
+            Violation::PseudoHeaderAfterRegular,
+            Violation::DuplicatePseudoHeader,
+            Violation::UnknownPseudoHeader,
+            Violation::UppercaseHeaderName,
+            Violation::ConnectionSpecificHeader,
+            Violation::InvalidHeaderValue,
+            Violation::MissingPseudoHeader,
+        ] {
+            assert!(k.contains(&v), "{v:?} missing from {k:?}");
+        }
+        let connect = [f(":method", "CONNECT"), f(":authority", "h:443")];
+        assert!(kinds(&connect).is_empty());
+        let (_, cl) = validate_request(&[
+            f(":method", "POST"),
+            f(":scheme", "http"),
+            f(":path", "/"),
+            f("content-length", "12"),
+        ]);
+        assert_eq!(cl, Some(12));
+        let k = kinds(&[
+            f(":method", "POST"),
+            f(":scheme", "http"),
+            f(":path", "/"),
+            f("content-length", "1"),
+            f("content-length", "2"),
+        ]);
+        assert_eq!(k, vec![Violation::InvalidHeaderValue]);
+    }
+
+    #[test]
+    fn body_splitting() {
+        let body = Bytes::from_static(b"abcdefghij");
+        let sizes = |v: Vec<Bytes>| v.iter().map(Bytes::len).collect::<Vec<_>>();
+        assert_eq!(
+            sizes(split_body(&body, &BodyFraming::PolicyDefault, 4)),
+            vec![4, 4, 2]
+        );
+        assert_eq!(
+            sizes(split_body(&body, &BodyFraming::Sizes(vec![1, 0, 2]), 4)),
+            vec![1, 0, 2, 4, 3]
+        );
+        assert_eq!(
+            sizes(split_body(&body, &BodyFraming::Sizes(vec![20, 5]), 4)),
+            vec![10]
+        );
+        assert!(split_body(&Bytes::new(), &BodyFraming::PolicyDefault, 4).is_empty());
+    }
+
+    #[test]
+    fn rate_window() {
+        let mut w = Window::default();
+        let lim = RateLimit {
+            max: 2,
+            window_ms: 1000,
+        };
+        assert!(!w.hit(Duration::from_millis(0), lim));
+        assert!(!w.hit(Duration::from_millis(10), lim));
+        assert!(w.hit(Duration::from_millis(20), lim));
+        assert!(!w.hit(Duration::from_millis(2000), lim));
+    }
+}

@@ -1,0 +1,73 @@
+# Address plan of the `prod` environment — PLACEHOLDERS.
+#
+# Every public address below is from the documentation ranges (RFC 5737:
+# 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24; RFC 3849: 2001:db8::/32).
+# Private ranges are RFC 1918 placeholders that must be checked against the
+# corporate address plan before first use (they must not overlap it, so that
+# no route could ever be created by accident). Nothing here is a real
+# deployment. See deploy/README.md "Assumptions to confirm".
+#
+# Per zone: `public` (addresses on provider public interfaces or on the
+# internet), `private` (addresses on the platform's private network; for
+# Kubernetes zones, the internal load-balancer address that hosts use),
+# `local` (host-local networks: twin bridges, decoy prefixes).
+
+environment: prod
+
+# Artefacts generated for this environment (zonectl.py generate).
+outputs: [nft, cloud, k8s, corp]
+
+zones:
+  internet: { public: ["0.0.0.0/0", "::/0"] }
+  corp: { public: ["192.0.2.0/26"] }
+  admin_clients: { public: ["192.0.2.64/28", "2001:db8:5::/48"] }
+  ops_mirror: { public: ["203.0.113.200/29", "2001:db8:200::/48"] }
+  provider_metadata: { local: ["169.254.169.254/32"] }
+  idp: { public: ["203.0.113.220/32"] }
+  secret_store: { public: ["203.0.113.221/32"] }
+  ext_integrations: { public: ["203.0.113.224/28"] }
+  objstore: { public: ["203.0.113.240/28", "2001:db8:240::/48"] }
+  z3_kube_api: { private: ["10.66.2.1/32"] }
+  z4_lab: {}
+
+  z0_sensor: { public: ["198.51.100.0/26", "2001:db8:100::/48"] }
+  # Corporate NAT egress addresses of internal sensors, as the farm sees them.
+  z0_sensor_internal: { public: ["192.0.2.80/32"] }
+
+  z1_farm: { public: ["203.0.113.10/31", "2001:db8:10::/64"], private: ["10.66.1.10/31"] }
+  # External decoy prefixes, then internal decoy addresses (corporate
+  # addresses claimed by internal sensors).
+  z1_decoys: { local: ["198.51.100.128/25", "2001:db8:100:d::/64", "192.0.2.128/27"] }
+
+  z2_twin_host: { public: ["203.0.113.20/31"], private: ["10.66.1.20/31"] }
+  z2_twin: { local: ["10.77.0.0/22"] }
+  z2_fakenet: { local: ["10.77.0.1/32", "10.77.1.1/32", "10.77.2.1/32", "10.77.3.1/32"] }
+  z2_fetch_egress: { public: ["203.0.113.30/32"], private: ["10.66.1.30/32"] }
+
+  # Kubernetes zones: `private` is the internal load-balancer address hosts
+  # use; NetworkPolicies select pods by label instead.
+  z3_gateway: { private: ["10.66.3.13/32"] }
+  z3_sso: {}
+  z3_console: {}
+  z3_api: { private: ["10.66.3.11/32"] }
+  z3_workers: {}
+  z3_intake: { private: ["10.66.3.12/32"] }
+  z3_nats: { private: ["10.66.3.10/32"] }
+  z3_clickhouse: {}
+  z3_clickhouse_keeper: {}
+  z3_postgres: {}
+  z3_kube_dns: {}
+  z3_monitoring: {}
+  z3_op_envoy_gateway: {}
+  z3_op_cnpg: {}
+  z3_op_clickhouse: {}
+
+  z5_bastion: { public: ["203.0.113.5/32"], private: ["10.66.1.5/32"] }
+
+# Twin networks (one isolated bridge each). The twin_host role creates them;
+# z2_twin and z2_fakenet above must list exactly these subnets and gateways.
+twin_networks:
+  - { name: rshtw0, subnet: 10.77.0.0/24, gateway: 10.77.0.1 }
+  - { name: rshtw1, subnet: 10.77.1.0/24, gateway: 10.77.1.1 }
+  - { name: rshtw2, subnet: 10.77.2.0/24, gateway: 10.77.2.1 }
+  - { name: rshtw3, subnet: 10.77.3.0/24, gateway: 10.77.3.1 }

@@ -1,0 +1,43 @@
+# Words and sequences that betray unfinished, default or obviously fake content. Phrases match
+# whole words, ignoring case and accents. The organisation names below are the sample
+# companies of vendor documentation and tutorials: an attacker recognises them at once.
+phrases:
+  - lorem
+  - ipsum
+  - dolor sit amet
+  - todo
+  - fixme
+  - placeholder
+  - changeme
+  - change me
+  - dummy
+  - foobar
+  - foo bar
+  - test user
+  - testuser
+  - john doe
+  - jane doe
+  - sample text
+  - insert name
+  - your name here
+  - example user
+  - contoso
+  - fabrikam
+  - northwind traders
+  - adventure works
+  - wide world importers
+  - tailspin toys
+  - acme corp
+  - acme corporation
+  - initech
+  - globex
+  - hello world
+  - asdf
+  - xxx
+sequences:
+  - "{{"
+  - "}}"
+  - "${"
+  - "%s"
+  - "<placeholder"
+  - "\\n"

@@ -1,0 +1,205 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Routes that exercise the remaining condition kinds, credential sources and formats.
+routes:
+  # --- TLS and SNI, protocol version. ---------------------------------------------------------
+  - id: api-info-tls
+    layer: framework
+    match: { exact: { method: GET, target: /api/info } }
+    priority: 2
+    when:
+      all:
+        - tls: true
+        - sni: { equals: GW.EXAMPLE.TEST, case_insensitive: true }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Strict-Transport-Security, max-age=31536000]
+        - [Content-Length, "${body.length}"]
+      body: { text: "info (tls)\n" }
+
+  - id: api-info-http10
+    layer: framework
+    match: { exact: { method: GET, target: /api/info } }
+    priority: 1
+    when: { version: { equals: HTTP/1.0 } }
+    response:
+      status: HTTP/1.0 200 OK
+      headers:
+        - [Connection, close]
+      body: { text: "info (1.0)\n" }
+      framing: close_delimited
+      connection: close
+
+  - id: api-info
+    layer: framework
+    match: { exact: { method: GET, target: /api/info } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Length, "${body.length}"]
+      body: { text: "info\n" }
+
+  # --- Header order, header count, header absence. -------------------------------------------
+  - id: api-probe-ua-first
+    layer: framework
+    match: { exact: { method: GET, target: /api/probe } }
+    priority: 1
+    when:
+      all:
+        - header_order: { names: [user-agent, host], mode: subsequence }
+        - header_count: { max: 3 }
+        - header: { name: Accept, present: false }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Length, "${body.length}"]
+      body: { literal: probe-a }
+
+  - id: api-probe
+    layer: framework
+    match: { exact: { method: GET, target: /api/probe } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Length, "${body.length}"]
+      body: { literal: probe-b }
+
+  # --- Body size and content. ----------------------------------------------------------------
+  - id: api-upload-too-large
+    layer: framework
+    match: { parametric: { method: { equals: POST }, path: /api/upload } }
+    priority: 2
+    when: { body: { length: { min: 1025 } } }
+    response:
+      status: HTTP/1.1 413 Payload Too Large
+      headers:
+        - [Content-Length, "0"]
+      connection: close
+
+  - id: api-upload-zip
+    layer: framework
+    match: { parametric: { method: { equals: POST }, path: /api/upload } }
+    priority: 1
+    when: { body: { content: { prefix: { hex: "504b0304" } } } }
+    vars:
+      upload_id: { random: { hex: { bytes: 4, upper: true } } }
+    response:
+      status: HTTP/1.1 201 Created
+      headers:
+        - [Location, "/api/upload/${upload_id}"]
+        - [Content-Length, "0"]
+
+  - id: api-upload
+    layer: framework
+    match: { parametric: { method: { equals: POST }, path: /api/upload } }
+    response:
+      status: HTTP/1.1 415 Unsupported Media Type
+      headers:
+        - [Content-Length, "0"]
+
+  # --- Query presence, cookies, flow-variable text. ------------------------------------------
+  - id: api-prefs-admin
+    layer: framework
+    match: { parametric: { method: { equals: GET }, path: /api/prefs } }
+    priority: 2
+    when: { flow_var: { flow: login, var: user, text: { prefix: adm } } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Length, "${body.length}"]
+      body: { text: "admin prefs for ${flow.login.vars.user | html}\n" }
+
+  - id: api-prefs-dark
+    layer: framework
+    match: { parametric: { method: { equals: GET }, path: /api/prefs } }
+    priority: 1
+    when:
+      all:
+        - query_present: true
+        - field: { from: cookie, name: theme, value: { equals: dark } }
+        - field: { from: query, name: lang, present: true }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Length, "${body.length}"]
+      body: { text: "dark ${req.query.lang | html} ${req.cookie.theme}\n" }
+
+  - id: api-prefs
+    layer: framework
+    match: { parametric: { method: { equals: GET }, path: /api/prefs } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Length, "${body.length}"]
+      body: { text: "default prefs\n" }
+
+  # --- Auth verdicts. -------------------------------------------------------------------------
+  - id: api-whoami-accepted
+    layer: framework
+    match: { exact: { method: GET, target: /api/whoami } }
+    priority: 2
+    when: { auth: { state: accepted } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Length, "${body.length}"]
+      body: { text: "${auth.principal} (${auth.username})\n" }
+
+  - id: api-whoami-rejected
+    layer: framework
+    match: { exact: { method: GET, target: /api/whoami } }
+    priority: 1
+    when: { auth: { state: rejected, extractor: basic } }
+    response:
+      status: HTTP/1.1 403 Forbidden
+      headers:
+        - [Content-Length, "0"]
+
+  - id: api-whoami
+    layer: framework
+    match: { exact: { method: GET, target: /api/whoami } }
+    when: { auth: { state: none } }
+    response:
+      status: HTTP/1.1 401 Unauthorized
+      headers:
+        - [WWW-Authenticate, Basic realm="Demo Gateway"]
+        - [Content-Length, "0"]
+
+  # --- JSON credentials (extractor `api-token`). ---------------------------------------------
+  - id: api-token
+    layer: framework
+    match: { exact: { method: POST, target: /api/token } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Type, application/json]
+        - [Content-Length, "${body.length}"]
+      body: { text: '{"token":"${token_b64}","user":"${auth.username | js_string}"}' }
+
+  # --- Every remaining time, random and digest format. ---------------------------------------
+  - id: api-formats
+    layer: framework
+    match: { exact: { method: GET, target: /api/formats } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Type, text/plain]
+        - [Content-Length, "${body.length}"]
+      body:
+        text: |
+          rfc850=${date_rfc850}
+          asctime=${date_asctime}
+          rfc3339=${date_rfc3339}
+          epoch_hex=${epoch_hex}
+          boot_unix=${boot_unix}
+          fixed=${fixed_date}
+          uptime_hex=${uptime_hex}
+          guid_braced=${guid_braced}
+          guid_compact=${guid_compact}
+          pin=${pin}
+          token=${token_b64}
+          dice=${dice}
+          sha1=${host_sha1}
+          sha256=${host_sha256}
+          filters=${hostname | upper}|${server_name | lower}|${hostname | hex}|${hostname | base64}|${hostname | base64url}|${version_label | truncate:5}|${in_spaces | trim}

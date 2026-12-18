@@ -1,0 +1,39 @@
+# UNVERIFIED — not captured from a reference system
+# Invented principals for the farm's svc-directory tests, in the decoy's realm (filled from its
+# facts). Bait keys derive from the decoy persona's honey-account passwords
+# (`password_from_auth_policy`): no password is written here.
+realm: "{{realm}}"
+principals:
+  - { name: [krbtgt, "{{realm}}"], name_type: 2, kind: ticket_granting, state: active, preauth_required: true, etypes: [18, 17, 23], kvno: 2 }
+  # Honey account: pre-authentication with its password is a honeytoken trip.
+  - name: [alice]
+    name_type: 1
+    kind: user
+    state: active
+    preauth_required: true
+    etypes: [18, 17, 23]
+    kvno: 3
+    bait: { role: honey_account, honeytoken_id: ht-krb-alice, password_from_auth_policy: true }
+  # AS-REP roasting bait: no pre-authentication required.
+  - name: [legacy.scanner]
+    name_type: 1
+    kind: user
+    state: active
+    preauth_required: false
+    etypes: [23, 18, 17]
+    kvno: 1
+    bait: { role: roastable, honeytoken_id: ht-krb-asrep-legacy, password_from_auth_policy: true }
+  # Kerberoasting bait.
+  - name: [svc-backup]
+    name_type: 1
+    kind: service
+    state: active
+    preauth_required: true
+    spns: ["backup/files01.{{dns_domain}}"]
+    etypes: [23, 18, 17]
+    kvno: 5
+    bait: { role: roastable, honeytoken_id: ht-krb-spn-backup, password_from_auth_policy: true }
+  # Names without key material.
+  - { name: [bob], name_type: 1, kind: user, state: active, preauth_required: true, etypes: [18, 17, 23], kvno: 2 }
+  - { name: [carol], name_type: 1, kind: user, state: locked, preauth_required: true, etypes: [18, 17, 23], kvno: 1 }
+  - { name: ["{{netbios_host}}$"], name_type: 1, kind: machine, state: active, preauth_required: true, spns: ["host/{{host_fqdn}}", "ldap/{{host_fqdn}}"], etypes: [18, 17], kvno: 9 }

@@ -1,0 +1,37 @@
+# Lab target (mysql-8.4.13, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh mysql-8.4.13; see lab/refs/mysql-8.4.13/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: mysql-8.4.13
+variant: A
+description: "mysql 8.4.13, persona northwind (db01.northwind-trading.example)"
+product:
+  name: mysql
+  version: "8.4.13"
+  edition: "MySQL Community Server (LTS)"
+  image: mysql:8.4.13@sha256:32e5836cf9530d670b55a27114f647c7d6bca27efacb87b47f83b41e7362c378
+  os: "Oracle Linux 9, container"
+  config: "image defaults; auto-generated self-signed TLS certificates (new on every bring-up)"
+  deployment:
+    compose: lab/refs/mysql-8.4.13/compose.yaml
+    service: db
+    # fresh_server probes (corpus format 2): MySQL's host cache (max_connect_errors) and connection counters reset by a container restart.
+    # Settle pause: the socat gateway accepts at once (engineering value, not measured).
+    restart: [docker, restart, rshlab-mysql-8-4-13-db-1]
+    restart_settle_ms: 10000
+    network: rshlab-mysql-8-4-13_lab
+    published_via: "socat gateway; the server sees every client as the gateway address"
+    internal_mysql: db:3306
+    init_sql: lab/refs/mysql-8.4.13/initdb/10-northwind-erp.sql
+host: db01.northwind-trading.example
+services:
+  mysql: { host: "127.0.0.1", port: 18150 }
+facts:
+  hostname: nwt-db01
+  fqdn: nwt-db01.northwind-trading.example
+  domain: northwind-trading.example
+  service_name: db01.northwind-trading.example
+  organisation: "Northwind Trading Ltd"
+  databases: [northwind_erp]
+  users: [root, erp_app]
+  addresses: { server: "10.231.10.10", client_seen_by_server: "10.231.10.2" }

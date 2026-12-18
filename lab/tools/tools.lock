@@ -1,0 +1,11 @@
+# Pinned inputs of the lab tool wrappers: <file> <sha256> <url>
+# Fetched into lab/out/cache/tools/ by lab/tools/fetch-tools.sh and verified before use.
+# GitHub codeload archives (whatweb, nuclei-templates) were hashed on first download
+# (2026-12-15); the nuclei binaries match the project's published nuclei_3.11.1_checksums.txt;
+# the gems match the sha256 published by rubygems.org.
+whatweb-0.6.4.tar.gz 611cde154ad864ffc430ac34e87ca746dbe0f0cc47a116ba06de3cb61e923b15 https://codeload.github.com/urbanadventurer/WhatWeb/tar.gz/refs/tags/v0.6.4
+addressable-2.10.0.gem 5e13b9c001adf01dd65ad6e0d2a91d2bc07885c0ff2b83f48cbcd95e08d9de62 https://rubygems.org/downloads/addressable-2.10.0.gem
+public_suffix-7.1.0.gem 065ce917c650e71ed3b79f29f950cc64bcec8bf360baf664e0d850a8f3d79db9 https://rubygems.org/downloads/public_suffix-7.1.0.gem
+nuclei_3.11.1_linux_arm64.zip 8044e3d9768ba0a744b2872c1a87e813006f013da97ca9f50f7661a4203bec07 https://github.com/projectdiscovery/nuclei/releases/download/v3.11.1/nuclei_3.11.1_linux_arm64.zip
+nuclei_3.11.1_linux_amd64.zip ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6 https://github.com/projectdiscovery/nuclei/releases/download/v3.11.1/nuclei_3.11.1_linux_amd64.zip
+nuclei-templates-10.5.4.zip eafbbda9fa5a59451860076a32896487006d93d794ffb39300b70f2dd9bfde12 https://codeload.github.com/projectdiscovery/nuclei-templates/zip/refs/tags/v10.5.4

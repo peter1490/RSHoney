@@ -1,0 +1,996 @@
+# Client conversations replayed against the reference (vsftpd-3.0.5 in the Golden Lab) and
+# against the engine with the captured persona. Format: tests/parity/scenario.rs.
+# Credentials are the lab's fictional accounts (lab/refs/vsftpd-3.0.5/README.md).
+description: vsftpd 3.0.5 (Debian 13) — sessions, listings, transfers, active mode, TLS, timeouts
+scenarios:
+  # ---------------------------------------------------------------------------------------------
+  # Login
+  # ---------------------------------------------------------------------------------------------
+  - id: login-ok
+    description: Successful login, then the commands that reveal session state
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: PWD
+      - cmd: SYST
+      - cmd: STAT
+      - cmd: TYPE I
+      - cmd: STAT
+      - quit
+  - id: login-fail-limit
+    description: Three failed logins close the connection after the third 530
+    steps:
+      - reply
+      - cmd: USER jsmith
+      - send: 'PASS wrong-1\r\n'
+      - reply_within: 8000
+      - cmd: USER nosuchuser
+      - send: 'PASS wrong-2\r\n'
+      - reply_within: 8000
+      - cmd: USER root
+      - send: 'PASS root\r\n'
+      - reply_within: 8000
+      - eof: 5000
+  - id: login-fail-then-ok
+    description: A failure, then a successful login on the same connection
+    steps:
+      - reply
+      - cmd: USER upload
+      - send: 'PASS nope\r\n'
+      - reply_within: 8000
+      - login: upload upload2024
+      - cmd: PWD
+      - quit
+  - id: login-edge
+    description: USER without argument, PASS without USER, PASS and USER after login
+    steps:
+      - reply
+      - cmd: PASS x
+      - cmd: USER
+      - send: 'PASS\r\n'
+      - reply_within: 8000
+      - cmd: USER jsmith
+      - cmd: USER upload
+      - cmd: PASS upload2024
+      - cmd: PASS again
+      - cmd: USER jsmith
+      - cmd: PWD
+      - quit
+  - id: login-anonymous
+    description: Anonymous login is disabled (Debian default)
+    steps:
+      - reply
+      - cmd: USER anonymous
+      - send: 'PASS probe@example.com\r\n'
+      - reply_within: 8000
+      - cmd: USER ftp
+      - send: 'PASS \r\n'
+      - reply_within: 8000
+      - quit
+  # ---------------------------------------------------------------------------------------------
+  # Before login
+  # ---------------------------------------------------------------------------------------------
+  - id: pre-login-info
+    description: Informational commands before login (each 530 counts toward the error limit)
+    steps:
+      - reply
+      - cmd: SYST
+      - cmd: FEAT
+      - cmd: HELP
+      - cmd: STAT
+      - cmd: NOOP
+      - cmd: OPTS UTF8 ON
+      - cmd: OPTS UTF8 OFF
+      - cmd: OPTS FOO
+      - cmd: PWD
+      - cmd: CWD /
+      - cmd: CDUP
+      - cmd: XPWD
+      - quit
+  - id: pre-login-transfer
+    description: Transfer and data-channel commands before login
+    steps:
+      - reply
+      - cmd: LIST
+      - cmd: NLST
+      - cmd: RETR /etc/passwd
+      - cmd: STOR x
+      - cmd: PASV
+      - cmd: EPSV
+      - cmd: PORT 192,0,2,1,4,1
+      - cmd: EPRT |1|192.0.2.1|1025|
+      - cmd: TYPE I
+      - cmd: MODE S
+      - quit
+  - id: pre-login-misc
+    description: Other commands before login
+    steps:
+      - reply
+      - cmd: STRU F
+      - cmd: ABOR
+      - cmd: REIN
+      - cmd: SMNT x
+      - cmd: ACCT x
+      - cmd: ALLO 10
+      - cmd: REST 0
+      - cmd: SITE HELP
+      - cmd: SIZE x
+      - cmd: MDTM x
+      - quit
+  - id: pre-login-write
+    description: Write and extension commands before login
+    steps:
+      - reply
+      - cmd: MKD x
+      - cmd: RMD x
+      - cmd: DELE x
+      - cmd: RNFR x
+      - cmd: RNTO x
+      - cmd: MLSD
+      - cmd: MLST
+      - cmd: CCC
+      - cmd: HOST ftp.example.com
+      - cmd: CLNT rshlab
+      - quit
+  - id: pre-login-security
+    description: Security commands and unknown verbs before login
+    steps:
+      - reply
+      - cmd: PBSZ 0
+      - cmd: PROT P
+      - cmd: PROT C
+      - cmd: AUTH KERBEROS_V4
+      - cmd: AUTH
+      - cmd: FOOBAR
+      - cmd: PASS x
+      - cmd: USER
+      - quit
+  - id: pre-login-error-limit
+    description: The eleventh "Please login" reply is replaced by 500 Too many errors and the close; other replies do not count
+    steps:
+      - reply
+      - cmd: NOOP
+      - cmd: SYST
+      - cmd: FEAT
+      - cmd: OPTS FOO
+      - cmd: PASS x
+      - cmd: PBSZ 0
+      - cmd: AUTH X
+      - cmd: USER jsmith
+      - cmd: NOOP
+      - cmd: NOOP
+      - cmd: NOOP
+      - cmd: NOOP
+      - cmd: NOOP
+      - cmd: NOOP
+      - cmd: NOOP
+      - cmd: NOOP
+      - send: 'NOOP\r\n'
+      - reply
+      - eof: 5000
+  - id: pre-login-more
+    description: Verbs that look like HTTP but are not filtered, and the line terminators
+    steps:
+      - reply
+      - cmd: PUT /
+      - cmd: TRACE /
+      - cmd: DELETE /
+      - cmd: GETX
+      - send: 'SYST\n'
+      - reply
+      - send: 'SYST\r\r\n'
+      - reply
+      - send: '\r\n\r\n'
+      - quiet: 1500
+      - quit
+  - id: http-get
+    description: An HTTP request line before login
+    steps:
+      - reply
+      - send: 'GET / HTTP/1.0\r\n'
+      - reply
+      - eof: 5000
+  - id: http-verbs-lowercase
+    description: The HTTP filter is case-insensitive
+    steps:
+      - reply
+      - send: 'head /\r\n'
+      - reply
+      - eof: 5000
+  - id: http-connect
+    description: CONNECT
+    steps:
+      - reply
+      - send: 'CONNECT ftp.example.com:443 HTTP/1.1\r\n'
+      - reply
+      - eof: 5000
+  - id: http-post-after-login
+    description: The HTTP filter also applies after login
+    steps:
+      - reply
+      - login: upload upload2024
+      - send: 'POST /upload HTTP/1.1\r\n'
+      - reply
+      - eof: 5000
+  - id: http-options-bare
+    description: OPTIONS with no argument
+    steps:
+      - reply
+      - send: 'OPTIONS\r\n'
+      - reply
+      - eof: 5000
+  - id: line-limit-crlf
+    description: A 4096-byte line (CRLF included) is accepted; 4097 bytes ends the session
+    steps:
+      - reply
+      - send: 'USER {rep:4089:a}\r\n'
+      - reply
+      - cmd: NOOP
+      - send: 'USER {rep:4090:a}\r\n'
+      - reply
+      - eof: 5000
+  - id: line-limit-lf
+    description: The same limit with bare LF
+    steps:
+      - reply
+      - send: 'USER {rep:4090:b}\n'
+      - reply
+      - send: 'USER {rep:4091:b}\n'
+      - reply
+      - eof: 5000
+  - id: line-limit-after-login
+    description: The limit after login
+    steps:
+      - reply
+      - login: upload upload2024
+      - send: 'NOOP {rep:4100:c}\r\n'
+      - reply
+      - eof: 5000
+  - id: control-bytes
+    description: NUL, Telnet IAC, CR inside a line, repeated CR, tab, after login
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - send: 'NO\0OP\r\n'
+      - reply
+      - send: '\xff\xf4\xff\xf2NOOP\r\n'
+      - reply
+      - send: 'NOOP\xff\xf2\r\n'
+      - reply
+      - send: 'N\rOOP\r\n'
+      - reply
+      - send: 'NOOP\r\r\n'
+      - reply
+      - send: 'NOOP\n'
+      - reply
+      - send: 'NOOP\t\r\n'
+      - reply
+      - send: 'CWD reports\r\r\n'
+      - reply
+      - cmd: PWD
+      - send: 'CWD /home/jsmith\t\r\n'
+      - reply
+      - cmd: PWD
+      - send: 'TYPE\tI\r\n'
+      - reply
+      - send: 'SIZE stock-2026-02.csv\r\r\n'
+      - reply
+      - quit
+  # ---------------------------------------------------------------------------------------------
+  # After login: control-channel commands
+  # ---------------------------------------------------------------------------------------------
+  - id: post-login-commands
+    description: Informational and parameter commands after login
+    steps:
+      - reply
+      - login: upload upload2024
+      - cmd: SYST
+      - cmd: FEAT
+      - cmd: HELP
+      - cmd: HELP USER
+      - cmd: NOOP
+      - cmd: NOOP extra words
+      - cmd: noop
+      - cmd: ALLO
+      - cmd: ALLO 100
+      - cmd: REIN
+      - cmd: SMNT
+      - cmd: ACCT x
+      - cmd: MLSD
+      - cmd: MLST
+      - cmd: CCC
+      - cmd: AUTH TLS
+      - cmd: PBSZ 0
+      - cmd: PROT P
+      - cmd: HOST x
+      - cmd: CLNT x
+      - cmd: LANG
+      - cmd: FOOBAR
+      - cmd: ABOR
+      - cmd: OPTS UTF8 ON
+      - cmd: OPTS utf8 on
+      - cmd: OPTS UTF8
+      - cmd: OPTS UTF-8 ON
+      - cmd: OPTS UTF8  ON
+      - cmd: OPTS MLST type;
+      - cmd: OPTS
+      - quit
+  - id: blank-and-spaces
+    description: Empty line, spaces, leading and trailing spaces, mixed case
+    steps:
+      - reply
+      - login: upload upload2024
+      - send: '\r\n'
+      - quiet: 1500
+      - cmd: "   "
+      - cmd: " NOOP"
+      - cmd: "NOOP "
+      - cmd: NoOp
+      - cmd: "CWD incoming "
+      - cmd: "CWD  incoming"
+      - cmd: PWD
+      - quit
+  - id: type-mode-stru
+    description: TYPE, MODE and STRU arguments
+    steps:
+      - reply
+      - login: upload upload2024
+      - cmd: TYPE
+      - cmd: TYPE A
+      - cmd: TYPE A N
+      - cmd: TYPE A T
+      - cmd: TYPE AN
+      - cmd: TYPE I
+      - cmd: TYPE i
+      - cmd: TYPE L 8
+      - cmd: TYPE L8
+      - cmd: TYPE E
+      - cmd: TYPE X
+      - cmd: MODE S
+      - cmd: MODE s
+      - cmd: MODE B
+      - cmd: MODE
+      - cmd: STRU F
+      - cmd: STRU R
+      - cmd: STRU
+      - quit
+  - id: site
+    description: SITE sub-commands and the session umask
+    steps:
+      - reply
+      - login: upload upload2024
+      - cmd: SITE
+      - cmd: SITE HELP
+      - cmd: SITE help me
+      - cmd: SITE CHMOD 644 README.txt
+      - cmd: SITE CHMOD
+      - cmd: SITE FOO
+      - cmd: SITE  UMASK
+      - cmd: SITE UMASK
+      - cmd: SITE UMASK 22
+      - cmd: SITE umask
+      - cmd: SITE UMASK abc
+      - cmd: SITE UMASK
+      - cmd: SITE UMASK 0777
+      - cmd: SITE UMASK 12345
+      - cmd: SITE UMASK 18
+      - cmd: SITE UMASK
+      - cmd: SITE UMASK 8
+      - cmd: "SITE UMASK  "
+      - cmd: SITE UMASK
+      - quit
+  - id: rest-parse
+    description: REST argument parsing
+    steps:
+      - reply
+      - login: upload upload2024
+      - cmd: REST 10
+      - cmd: REST 0
+      - cmd: REST 12abc
+      - cmd: REST  7
+      - cmd: REST +5
+      - cmd: REST -5
+      - cmd: REST 0x10
+      - cmd: REST
+      - cmd: REST 999999999999999
+      - cmd: REST 1000000000000000
+      - cmd: REST 99999999999999999999
+      - quit
+  - id: cwd-paths
+    description: CWD, CDUP and PWD through the real directory tree
+    steps:
+      - reply
+      - login: upload upload2024
+      - cmd: CWD incoming
+      - cmd: PWD
+      - cmd: CDUP
+      - cmd: PWD
+      - cmd: CWD ..
+      - cmd: PWD
+      - cmd: CWD ../..
+      - cmd: PWD
+      - cmd: CWD ..
+      - cmd: PWD
+      - cmd: CWD /home/jsmith
+      - cmd: CWD /root
+      - cmd: CWD nope
+      - cmd: CWD /home/upload/README.txt
+      - cmd: CWD
+      - cmd: CWD /home/upload/
+      - cmd: PWD
+      - cmd: CWD //home//upload
+      - cmd: PWD
+      - cmd: CWD /home/./upload/../upload
+      - cmd: PWD
+      - cmd: CWD /etc
+      - cmd: PWD
+      - cmd: CWD ~
+      - cmd: PWD
+      - cmd: CWD ~/incoming
+      - cmd: PWD
+      - cmd: CWD ~upload
+      - cmd: CWD \\home
+      - cmd: XCWD /home/upload
+      - cmd: XCUP
+      - cmd: XPWD
+      - cmd: CDUP
+      - cmd: CDUP
+      - cmd: PWD
+      - quit
+  - id: size-mdtm
+    description: SIZE and MDTM on files, directories, missing and protected paths
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: SIZE reports/stock-2026-02.csv
+      - cmd: SIZE /home/jsmith/reports/stock-2026-02.csv
+      - cmd: SIZE ./reports/../reports/stock-2026-02.csv
+      - cmd: SIZE reports
+      - cmd: SIZE nope
+      - cmd: SIZE
+      - cmd: SIZE /home/upload/README.txt
+      - cmd: SIZE /etc/passwd
+      - cmd: SIZE /etc/shadow
+      - cmd: SIZE .bashrc
+      - cmd: MDTM reports/stock-2026-02.csv
+      - cmd: MDTM reports
+      - cmd: MDTM nope
+      - cmd: MDTM
+      - cmd: MDTM /home/upload/README.txt
+      - cmd: TYPE A
+      - cmd: SIZE reports/stock-2026-02.csv
+      - quit
+  - id: write-refused
+    description: Every write command for the upload account (write_enable is off)
+    steps:
+      - reply
+      - login: upload upload2024
+      - cmd: STOR x.txt
+      - cmd: STOR
+      - cmd: APPE x.txt
+      - cmd: STOU
+      - cmd: MKD newdir
+      - cmd: MKD
+      - cmd: XMKD x
+      - cmd: RMD incoming
+      - cmd: XRMD x
+      - cmd: DELE README.txt
+      - cmd: DELE
+      - cmd: RNFR README.txt
+      - cmd: RNTO y.txt
+      - cmd: PASV
+      - cmd: STOR x.txt
+      - cmd: APPE README.txt
+      - cmd: STOU
+      - xfer: LIST
+      - quit
+  # ---------------------------------------------------------------------------------------------
+  # Listings over passive data connections
+  # ---------------------------------------------------------------------------------------------
+  - id: list-jsmith
+    description: LIST options, paths and patterns in jsmith's home
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - xfer: LIST
+      - xfer: LIST -a
+      - xfer: LIST -l
+      - xfer: LIST -la
+      - xfer: LIST -al
+      - xfer: LIST -a reports
+      - xfer: LIST reports
+      - xfer: LIST reports/
+      - xfer: LIST reports/stock-2026-02.csv
+      - xfer: LIST /home/jsmith/reports/stock-2026-02.csv
+      - xfer: LIST reports/*.csv
+      - xfer: LIST reports/stock*
+      - xfer: LIST reports/st?ck-2026-02.csv
+      - xfer: LIST *
+      - xfer: LIST -a *
+      - xfer: LIST *.csv
+      - xfer: LIST nonexist
+      - xfer: LIST -l -a
+      - xfer: LIST -ar
+      - xfer: LIST -r
+      - xfer: LIST -t
+      - xfer: LIST -d reports
+      - xfer: LIST -R
+      - xfer: LIST ..
+      - xfer: LIST /home
+      - xfer: LIST /home/upload
+      - xfer: LIST /root
+      - xfer: LIST /etc/shadow
+      - quit
+  - id: nlst-jsmith
+    description: NLST name prefixes, options and patterns
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - xfer: NLST
+      - xfer: NLST -a
+      - xfer: NLST -l
+      - xfer: NLST reports
+      - xfer: NLST reports/
+      - xfer: NLST /home/jsmith/reports
+      - xfer: NLST reports/stock-2026-02.csv
+      - xfer: NLST reports/*
+      - xfer: NLST *
+      - xfer: NLST ..
+      - xfer: NLST ../..
+      - xfer: NLST ../../
+      - xfer: NLST /
+      - xfer: NLST nonexist
+      - xfer: NLST /home/upload
+      - quit
+  - id: stat-paths
+    description: STAT with a path (listing on the control connection)
+    normalise:
+      - ["\\w{3} \\d\\d \\d\\d:\\d\\d \\.\\.", "{boot} .."]
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: STAT .
+      - cmd: STAT reports
+      - cmd: STAT -a
+      - cmd: STAT -l reports
+      - cmd: STAT -d reports
+      - cmd: STAT reports/stock-2026-02.csv
+      - cmd: STAT /home/jsmith/reports/stock-2026-02.csv
+      - cmd: STAT nonexist
+      - cmd: STAT /home/upload
+      - cmd: STAT /home
+      - cmd: STAT reports/*
+      - quit
+  - id: list-upload
+    description: The upload account, another user's private home, patterns
+    steps:
+      - reply
+      - login: upload upload2024
+      - xfer: LIST
+      - xfer: LIST -a
+      - xfer: NLST
+      - xfer: LIST incoming
+      - xfer: LIST -a incoming
+      - xfer: NLST incoming/
+      - xfer: LIST /home/jsmith
+      - xfer: LIST /home/jsmith/reports
+      - xfer: NLST /home/jsmith
+      - xfer: NLST reports/
+      - xfer: LIST R?ADME.txt
+      - xfer: LIST {README,incoming}*
+      - xfer: LIST [R]EADME.txt
+      - xfer_epsv: LIST
+      - quit
+  - id: list-root
+    description: The root directory and /etc (volatile container fields masked)
+    normalise:
+      - ["dr-xr-xr-x +\\d+ 0        0               0 \\w{3} \\d\\d \\d\\d:\\d\\d proc", "dr-xr-xr-x {n} 0        0               0 {boot} proc"]
+      - ["dr-xr-xr-x +\\d+ 0        0               0 \\w{3} \\d\\d \\d\\d:\\d\\d sys", "dr-xr-xr-x {n} 0        0               0 {boot} sys"]
+      - ["\\w{3} \\d\\d \\d\\d:\\d\\d (dev|etc|run)", "{boot} $1"]
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - xfer: LIST /
+      - xfer: NLST /
+      - xfer: LIST /tmp
+      - xfer: LIST /home/
+      - xfer: LIST /etc/passwd
+      - quit
+  # ---------------------------------------------------------------------------------------------
+  # Transfers
+  # ---------------------------------------------------------------------------------------------
+  - id: retr
+    description: Downloads in TYPE A and I, absolute paths, REST, failures and the data setup
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - xfer: RETR reports/stock-2026-02.csv
+      - cmd: TYPE I
+      - xfer: RETR /home/jsmith/reports/stock-2026-02.csv
+      - cmd: REST 10
+      - xfer: RETR reports/stock-2026-02.csv
+      - cmd: REST 100
+      - xfer: RETR reports/stock-2026-02.csv
+      - cmd: REST 5
+      - xfer: LIST
+      - xfer: RETR reports/stock-2026-02.csv
+      - cmd: PASV
+      - cmd: RETR nonexist
+      - cmd: RETR reports
+      - cmd: RETR
+      - cmd: RETR /etc/shadow
+      - cmd: RETR /home/upload/README.txt
+      - data_connect
+      - cmd: RETR /etc/hostname
+      - data_read
+      - reply
+      - cmd: RETR reports/stock-2026-02.csv
+      - quit
+  - id: retr-etc
+    description: Files an attacker reads first on a non-chrooted server
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - xfer: RETR /etc/passwd
+      - xfer: RETR /etc/group
+      - xfer: RETR /etc/vsftpd.conf
+      - xfer: RETR /etc/ftpusers
+      - xfer: RETR /etc/os-release
+      - xfer: RETR .bashrc
+      - quit
+  - id: order-preliminary
+    description: The 150 reply waits for the data connection
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: PASV
+      - send: 'LIST\r\n'
+      - quiet: 1500
+      - data_connect
+      - reply
+      - data_read
+      - reply
+      - cmd: EPSV
+      - send: 'RETR reports/stock-2026-02.csv\r\n'
+      - quiet: 1500
+      - data_connect
+      - reply
+      - data_read
+      - reply
+      - quit
+  - id: no-data-setup
+    description: Transfers without PASV/PORT, and the setup consumed by a transfer
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: LIST
+      - cmd: NLST
+      - cmd: RETR reports/stock-2026-02.csv
+      - cmd: RETR nonexist
+      - xfer: NLST
+      - cmd: LIST
+      - cmd: PASV
+      - cmd: PASV
+      - data_connect
+      - cmd: NLST
+      - data_read
+      - reply
+      - quit
+  - id: passive-extended
+    description: EPSV arguments and EPSV ALL
+    steps:
+      - reply
+      - login: upload upload2024
+      - cmd: EPSV 1
+      - cmd: EPSV 2
+      - cmd: EPSV 3
+      - cmd: EPSV x
+      - cmd: EPSV ALL
+      - cmd: PASV
+      - cmd: PORT {own_ip_commas},4,1
+      - cmd: EPRT |1|{own_ip}|1025|
+      - xfer_epsv: NLST
+      - quit
+  - id: active-mode
+    description: PORT and EPRT arguments; the client listens nowhere, so the data connection fails
+    steps:
+      - reply
+      - login: upload upload2024
+      - cmd: PORT {own_ip_commas},4,1
+      - cmd: PORT 192,0,2,1,4,1
+      - cmd: PORT {own_ip_commas},0,21
+      - cmd: PORT {own_ip_commas},0,0
+      - cmd: PORT {own_ip_commas},255,255
+      - cmd: PORT {own_ip_commas},256,1
+      - cmd: PORT 1,2,3
+      - cmd: PORT {own_ip_commas},4
+      - cmd: PORT {own_ip_commas},4,1,5
+      - cmd: PORT a,b,c,d,e,f
+      - cmd: PORT
+      - cmd: EPRT |1|{own_ip}|1025|
+      - cmd: EPRT |1|{own_ip}|1025
+      - cmd: EPRT |01|{own_ip}|1025|
+      - cmd: EPRT |1|192.0.2.1|1025|
+      - cmd: EPRT |1|{own_ip}|80|
+      - cmd: EPRT |1|{own_ip}|0|
+      - cmd: EPRT |1|{own_ip}|70000|
+      - cmd: EPRT |1|bad|1025|
+      - cmd: EPRT |2|::1|1025|
+      - cmd: EPRT |3|x|1|
+      - cmd: EPRT ||{own_ip}|1025|
+      - cmd: EPRT !1!{own_ip}!1025!
+      - cmd: EPRT |1|{own_ip}|1025|x
+      - cmd: EPRT junk
+      - cmd: EPRT
+      - cmd: PORT {own_ip_commas},4,1
+      - send: 'LIST\r\n'
+      - reply_within: 70000
+      - cmd: NOOP
+      - quit
+  - id: abor-during-transfer
+    description: ABOR while a large download is in flight, then the data connection is closed
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: PASV
+      - data_connect
+      - cmd: RETR /usr/lib/aarch64-linux-gnu/libcrypto.so.3
+      - data_read_bytes: 65536
+      - send: 'ABOR\r\n'
+      - quiet: 1000
+      - data_close
+      - reply
+      - reply
+      - cmd: NOOP
+      - quit
+  # ---------------------------------------------------------------------------------------------
+  # TLS
+  # ---------------------------------------------------------------------------------------------
+  - id: tls-session
+    description: AUTH TLS, PBSZ/PROT, protected and clear data connections
+    steps:
+      - reply
+      - cmd: AUTH TLS
+      - start_tls
+      - cmd: FEAT
+      - cmd: PBSZ 0
+      - cmd: PROT P
+      - login: jsmith Northwind2026!
+      - cmd: STAT
+      - cmd: PASV
+      - data_connect
+      - send: 'LIST\r\n'
+      - reply
+      - data_tls
+      - data_read
+      - reply
+      - cmd: TYPE I
+      - cmd: PASV
+      - data_connect
+      - send: 'RETR reports/stock-2026-02.csv\r\n'
+      - reply
+      - data_tls
+      - data_read
+      - reply
+      - cmd: PROT C
+      - cmd: STAT
+      - xfer: NLST
+      - cmd: PROT P
+      - cmd: AUTH TLS
+      - cmd: CCC
+      - quit
+  - id: tls-prot-variants
+    description: PROT before PBSZ, PBSZ values, PROT levels, AUTH and CCC under TLS
+    steps:
+      - reply
+      - cmd: PBSZ 0
+      - cmd: PROT P
+      - cmd: AUTH TLS
+      - start_tls
+      - cmd: PROT P
+      - cmd: PBSZ 1
+      - cmd: PBSZ 0
+      - cmd: PBSZ
+      - cmd: PROT
+      - cmd: PROT X
+      - cmd: PROT S
+      - cmd: PROT E
+      - cmd: PROT C
+      - cmd: AUTH TLS
+      - cmd: AUTH SSL
+      - cmd: CCC
+      - cmd: SYST
+      - quit
+  - id: tls-data-no-resume
+    description: A protected data connection that does not resume the control session
+    steps:
+      - reply
+      - cmd: AUTH TLS
+      - start_tls
+      - cmd: PBSZ 0
+      - cmd: PROT P
+      - login: jsmith Northwind2026!
+      - cmd: PASV
+      - data_connect
+      - send: 'LIST\r\n'
+      - reply
+      - data_tls_fresh
+      - data_read
+      - reply_within: 5000
+      - eof: 5000
+  - id: tls-data-plain-client
+    description: PROT P, then the client speaks clear text on the data connection
+    steps:
+      - reply
+      - cmd: AUTH TLS
+      - start_tls
+      - cmd: PBSZ 0
+      - cmd: PROT P
+      - login: jsmith Northwind2026!
+      - cmd: PASV
+      - data_connect
+      - send: 'NLST\r\n'
+      - reply
+      - data_send: 'not a TLS client hello\r\n'
+      - data_close
+      - reply_within: 5000
+      - eof: 5000
+  - id: tls-anonymous
+    description: The anonymous names are refused at USER on an encrypted control connection
+    steps:
+      - reply
+      - cmd: AUTH TLS
+      - start_tls
+      - cmd: USER anonymous
+      - cmd: PASS x
+      - cmd: USER ftp
+      - cmd: USER FTP
+      - cmd: USER Anonymous
+      - cmd: USER anonymousx
+      - cmd: USER jsmith
+      - send: 'PASS wrong\r\n'
+      - reply_within: 8000
+      - login: jsmith Northwind2026!
+      - cmd: PWD
+      - quit
+  - id: auth-ssl
+    description: AUTH SSL and the data protection it implies
+    steps:
+      - reply
+      - cmd: AUTH SSL
+      - start_tls
+      - login: jsmith Northwind2026!
+      - cmd: STAT
+      - quit
+  - id: auth-variants
+    description: AUTH argument spellings
+    steps:
+      - reply
+      - cmd: AUTH TLSX
+      - cmd: AUTH  TLS
+      - cmd: 'AUTH TLS '
+      - cmd: AUTH tls-c
+      - start_tls
+      - quit
+  - id: auth-tls-p
+    description: AUTH TLS-P and the data protection it leaves
+    steps:
+      - reply
+      - cmd: AUTH TLS-P
+      - start_tls
+      - login: jsmith Northwind2026!
+      - cmd: STAT
+      - quit
+  - id: list-flags
+    description: ls-style flags and argument spacing
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - xfer: LIST -at
+      - xfer: LIST -art
+      - xfer: LIST -aF
+      - xfer: NLST -F
+      - xfer: NLST -aF
+      - xfer: LIST -A
+      - xfer: NLST -A
+      - xfer: LIST  reports
+      - xfer: NLST -a reports
+      - xfer: NLST -l reports
+      - xfer: NLST -la reports
+      - xfer: LIST -a reports/
+      - xfer: NLST /etc/shadow
+      - xfer: NLST -F /
+      - xfer: NLST -F /home/jsmith/.bashrc
+      - quit
+  - id: data-setup-reset
+    description: Which commands discard a pending PASV or PORT
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: PASV
+      - cmd: EPRT junk
+      - cmd: LIST
+      - cmd: PASV
+      - cmd: PORT 1,2,3
+      - cmd: LIST
+      - cmd: PORT {own_ip_commas},4,1
+      - cmd: PORT 1,2,3
+      - cmd: LIST
+      - cmd: PORT {own_ip_commas},4,1
+      - cmd: EPSV ALL
+      - cmd: LIST
+      - quit
+  - id: data-setup-kept
+    description: A rejected EPSV argument and an idle ABOR keep a pending PASV
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: PASV
+      - data_connect
+      - cmd: EPSV 2
+      - cmd: ABOR
+      - send: 'LIST\r\n'
+      - reply
+      - data_read
+      - reply
+      - quit
+  - id: login-repeat
+    description: USER and PASS again after login, USER without an argument after login
+    steps:
+      - reply
+      - login: upload upload2024
+      - cmd: USER upload
+      - cmd: PASS upload2024
+      - cmd: USER Upload
+      - cmd: USER
+      - cmd: PWD
+      - quit
+  - id: pass-empty
+    description: PASS without an argument
+    steps:
+      - reply
+      - cmd: USER jsmith
+      - send: 'PASS\r\n'
+      - reply_within: 8000
+      - cmd: 'PASS '
+      - quit
+  - id: list-dot-filter
+    description: Filters starting with a dot, and -F on links
+    normalise:
+      - ["dr-xr-xr-x +\\d+ 0        0               0 \\w{3} \\d\\d \\d\\d:\\d\\d (proc|sys)", "dr-xr-xr-x {n} 0        0               0 {boot} $1"]
+      - ["\\w{3} \\d\\d \\d\\d:\\d\\d (dev|etc|run)", "{boot} $1"]
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - xfer: LIST .bash*
+      - xfer: NLST .p*
+      - xfer: LIST .
+      - xfer: NLST ..
+      - xfer: LIST -F /
+      - xfer: NLST -lF /home
+      - xfer: LIST /home/jsmith/.profile
+      - quit
+  # ---------------------------------------------------------------------------------------------
+  # Timeouts (minutes in real time)
+  # ---------------------------------------------------------------------------------------------
+  - id: accept-timeout
+    description: PASV, a transfer command, and no data connection
+    slow: true
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: PASV
+      - send: 'LIST\r\n'
+      - reply_within: 90000
+      - cmd: NOOP
+      - quit
+  - id: idle-timeout-logged-in
+    description: Silence after login
+    slow: true
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - reply_within: 330000
+      - eof: 5000

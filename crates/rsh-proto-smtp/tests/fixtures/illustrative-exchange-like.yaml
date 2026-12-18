@@ -1,0 +1,360 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative persona shaped like a Microsoft Exchange 2019 front-end receive connector,
+# written from memory to exercise the engine (dated banner, enhanced status codes, NTLM and
+# GSSAPI through a token exchange, CHUNKING/BINARYMIME, error limit counted on flagged replies).
+# Do not deploy: real profiles are compiled from Golden Lab captures.
+
+identity:
+  hostname: mail.corp.example
+
+date_format:
+  format: "[weekday repr:short], [day padding:none] [month repr:short] [year] [hour]:[minute]:[second] [offset_hour sign:mandatory][offset_minute]"
+  utc_offset_minutes: 0
+
+greeting:
+  reply:
+    code: 220
+    text: "{hostname} Microsoft ESMTP MAIL Service ready at {date}"
+  early_talker:
+    action: tolerate
+
+helo:
+  reply:
+    code: 250
+    text: "{hostname} Hello [{client_ip}]"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Invalid domain name"
+
+ehlo:
+  first_line: "{hostname} Hello [{client_ip}]"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Invalid domain name"
+  keywords:
+    plain:
+      - "SIZE {max_size}"
+      - "PIPELINING"
+      - "DSN"
+      - "ENHANCEDSTATUSCODES"
+      - "STARTTLS"
+      - "X-ANONYMOUSTLS"
+      - "AUTH NTLM"
+      - "X-EXPS GSSAPI NTLM"
+      - "8BITMIME"
+      - "BINARYMIME"
+      - "CHUNKING"
+      - "SMTPUTF8"
+    tls:
+      - "SIZE {max_size}"
+      - "PIPELINING"
+      - "DSN"
+      - "ENHANCEDSTATUSCODES"
+      - "AUTH GSSAPI NTLM LOGIN"
+      - "X-EXPS GSSAPI NTLM"
+      - "8BITMIME"
+      - "BINARYMIME"
+      - "CHUNKING"
+      - "SMTPUTF8"
+    tls_authenticated:
+      - "SIZE {max_size}"
+      - "PIPELINING"
+      - "DSN"
+      - "ENHANCEDSTATUSCODES"
+      - "8BITMIME"
+      - "BINARYMIME"
+      - "CHUNKING"
+      - "SMTPUTF8"
+
+syntax:
+  verbs_case_insensitive: true
+  allow_leading_whitespace: false
+  allow_trailing_whitespace: true
+  allow_space_after_colon: true
+  allow_missing_brackets: false
+  line_ending: crlf_only
+  require_helo: true
+  params_require_ehlo: true
+  require_smtputf8_for_non_ascii: true
+
+limits:
+  command_line_max: 512
+  auth_line_max: 12288
+  over_long_line:
+    action: reply
+    reply:
+      code: 500
+      enhanced: "5.3.3"
+      text: "Unrecognized command"
+      error: true
+  max_message_size: 37748736
+  check_declared_size_at_mail: true
+  max_recipients: 200
+  max_messages: 20
+  max_session_input_bytes: 67108864
+  max_session_secs: 3600
+  write_timeout_secs: 60
+  max_auth_legs: 4
+
+timeouts:
+  command_secs: 300
+  data_secs: 300
+  auth_secs: 120
+  tls_handshake_secs: 60
+
+errors:
+  limit: 3
+  count: flagged
+  enforce: immediately
+  reply:
+    code: 421
+    enhanced: "4.7.0"
+    text: "Too many errors on this connection, closing transmission channel"
+    close: true
+
+pipelining:
+  violation:
+    action: tolerate
+  flush: each_reply
+
+starttls:
+  ready:
+    code: 220
+    enhanced: "2.0.0"
+    text: "SMTP server ready"
+  unavailable:
+    code: 454
+    enhanced: "4.7.0"
+    text: "TLS not available due to local problem"
+  already_active:
+    code: 503
+    enhanced: "5.5.2"
+    text: "Already in TLS mode"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Invalid arguments"
+  pipelined_input:
+    action: discard
+
+auth:
+  mechanisms:
+    LOGIN: { kind: login }
+    NTLM: { kind: token_exchange, mechanism: ntlm }
+    GSSAPI: { kind: token_exchange, mechanism: spnego }
+  accept_unadvertised: false
+  allow_initial_response: true
+  required_for_mail: false
+  plain_prompt:
+    code: 334
+    text: ""
+  login_username_prompt:
+    code: 334
+    text: "VXNlcm5hbWU6"
+  login_password_prompt:
+    code: 334
+    text: "UGFzc3dvcmQ6"
+  challenge_prompt:
+    code: 334
+    text: "{challenge}"
+  token_initial_prompt:
+    code: 334
+    text: "NTLM supported"
+  final_token: omit
+  success:
+    code: 235
+    enhanced: "2.7.0"
+    text: "Authentication successful"
+  failed:
+    code: 535
+    enhanced: "5.7.3"
+    text: "Authentication unsuccessful"
+  unsupported:
+    code: 504
+    enhanced: "5.7.4"
+    text: "Unrecognized authentication type"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Invalid arguments"
+  already_authenticated:
+    code: 503
+    enhanced: "5.5.2"
+    text: "Already authenticated"
+  in_transaction:
+    code: 503
+    enhanced: "5.5.2"
+    text: "Sender already specified"
+  cancelled:
+    code: 501
+    enhanced: "5.7.0"
+    text: "Authentication aborted"
+  bad_base64:
+    code: 501
+    enhanced: "5.5.2"
+    text: "Cannot Base64-decode Client responses"
+
+mail:
+  ok:
+    code: 250
+    enhanced: "2.1.0"
+    text: "Sender OK"
+  syntax:
+    code: 501
+    enhanced: "5.1.7"
+    text: "Invalid address"
+    error: true
+  nested:
+    code: 503
+    enhanced: "5.5.2"
+    text: "Sender already specified"
+  auth_required:
+    code: 530
+    enhanced: "5.7.57"
+    text: "Client not authenticated to send mail"
+  param_not_implemented:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Unrecognized parameter"
+  param_syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Invalid arguments"
+  size_exceeded:
+    code: 552
+    enhanced: "5.3.4"
+    text: "Message size exceeds fixed maximum message size"
+
+rcpt:
+  ok:
+    code: 250
+    enhanced: "2.1.5"
+    text: "Recipient OK"
+  syntax:
+    code: 501
+    enhanced: "5.1.3"
+    text: "Invalid address"
+    error: true
+  need_mail:
+    code: 503
+    enhanced: "5.5.2"
+    text: "Need mail command"
+  unknown_user:
+    code: 550
+    enhanced: "5.1.10"
+    text: "RESOLVER.ADR.RecipientNotFound; Recipient not found by SMTP address lookup"
+  relay_denied:
+    code: 550
+    enhanced: "5.7.54"
+    text: "SMTP; Unable to relay recipient in non-accepted domain"
+  too_many:
+    code: 452
+    enhanced: "4.5.3"
+    text: "Too many recipients"
+  reject_unknown: true
+
+data:
+  start:
+    code: 354
+    text: "Start mail input; end with <CRLF>.<CRLF>"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Invalid arguments"
+  need_rcpt:
+    code: 503
+    enhanced: "5.5.2"
+    text: "Need rcpt command"
+  accepted:
+    code: 250
+    enhanced: "2.6.0"
+    text: "{queue_id} Queued mail for delivery"
+  failed:
+    code: 451
+    enhanced: "4.7.0"
+    text: "Temporary server error. Please try again later"
+  too_large:
+    code: 552
+    enhanced: "5.3.4"
+    text: "Message size exceeds fixed maximum message size"
+  queue_id: "<{uuid}@{hostname}> [InternalId={rand_digits:13}, Hostname={hostname}]"
+  end_of_data: crlf_only
+  bare_lf:
+    action: accept
+  oversize: read_and_reject
+  bdat_ok:
+    code: 250
+    enhanced: "2.0.0"
+    text: "CHUNK received OK, {chunk_size} octets"
+  bdat_syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Invalid arguments"
+    close: true
+
+recipients:
+  domains: [corp.example]
+  users: [administrator, jdoe, postmaster]
+  relay_for_authenticated: true
+
+vrfy:
+  mode: static
+  reply:
+    code: 252
+    enhanced: "2.1.5"
+    text: "Cannot VRFY user"
+
+expn:
+  mode: static
+  reply:
+    code: 502
+    enhanced: "5.3.3"
+    text: "Command not implemented"
+
+replies:
+  unknown_command:
+    code: 500
+    enhanced: "5.3.3"
+    text: "Unrecognized command '{command}'"
+    error: true
+  syntax_error:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Invalid arguments"
+    error: true
+  bad_sequence:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Bad sequence of commands"
+  need_helo:
+    code: 503
+    enhanced: "5.5.2"
+    text: "Send hello first"
+  noop:
+    code: 250
+    enhanced: "2.0.0"
+    text: "OK"
+  rset:
+    code: 250
+    enhanced: "2.0.0"
+    text: "Resetting"
+  help:
+    code: 214
+    text:
+      - "This server supports the following commands:"
+      - "HELO EHLO STARTTLS RCPT DATA RSET MAIL QUIT HELP AUTH BDAT"
+  quit:
+    code: 221
+    enhanced: "2.0.0"
+    text: "Service closing transmission channel"
+  timeout:
+    code: 451
+    enhanced: "4.7.0"
+    text: "Timeout waiting for client input"
+  shutdown:
+    code: 421
+    enhanced: "4.3.2"
+    text: "Service not available, closing transmission channel"

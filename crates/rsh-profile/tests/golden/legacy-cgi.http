@@ -1,0 +1,8 @@
+HTTP/1.0 200 OK
+Content-Type: text/plain
+
+status=ok
+uptime=18720000
+serial=174487
+key=banner-key-for-dcy-illustrative
+seen-ua=&lt;script&gt;alert(1)&lt;/script&gt;

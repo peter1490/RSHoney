@@ -1,0 +1,193 @@
+//! Recognition of the few statements whose effect on session state clients observe:
+//! `USE`, `SET` (driver preambles), and transaction control. Everything else is left to the
+//! responder.
+
+use super::lexer::{Kind, Token, split_semicolons};
+
+/// What a whole batch is, when it is one of the built-in forms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Builtin {
+    /// `USE <database>`.
+    Use(String),
+    /// Only `SET` options: `(name, value)` pairs in order.
+    SetOptions(Vec<(String, String)>),
+    /// `BEGIN TRAN[SACTION] [name]`.
+    BeginTransaction,
+    /// `COMMIT [TRAN[SACTION] | WORK] [name]`.
+    Commit,
+    /// `ROLLBACK [TRAN[SACTION] | WORK] [name]`.
+    Rollback,
+}
+
+fn name_of(t: &Token) -> Option<String> {
+    match t.kind {
+        Kind::Word | Kind::Delimited => Some(match t.kind {
+            // Keep the client's spelling for database names.
+            Kind::Delimited => {
+                let inner = t.raw.get(1..).unwrap_or("");
+                let inner = inner
+                    .strip_suffix(']')
+                    .or_else(|| inner.strip_suffix('"'))
+                    .unwrap_or(inner);
+                inner.replace("]]", "]").replace("\"\"", "\"")
+            }
+            _ => t.raw.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn set_statement(toks: &[Token]) -> Option<Vec<(String, String)>> {
+    let first = toks.first()?;
+    if first.kind != Kind::Word {
+        return None;
+    }
+    if first.value == "TRANSACTION" {
+        let level = toks.iter().position(|t| t.is_word("LEVEL"))?;
+        let value: Vec<&str> = toks
+            .get(level + 1..)?
+            .iter()
+            .map(|t| t.value.as_str())
+            .collect();
+        if value.is_empty() {
+            return None;
+        }
+        return Some(vec![(
+            "TRANSACTION ISOLATION LEVEL".into(),
+            value.join(" "),
+        )]);
+    }
+    let last = toks.last()?;
+    if toks.len() >= 2 && (last.is_word("ON") || last.is_word("OFF")) {
+        let mut names = Vec::new();
+        for t in &toks[..toks.len() - 1] {
+            match t.kind {
+                Kind::Word => names.push(t.value.clone()),
+                Kind::Punct if t.is_punct(',') => {}
+                _ => return None,
+            }
+        }
+        if names.is_empty() {
+            return None;
+        }
+        return Some(names.into_iter().map(|n| (n, last.value.clone())).collect());
+    }
+    if toks.len() == 2
+        && matches!(
+            toks[1].kind,
+            Kind::Word | Kind::Number | Kind::String | Kind::Delimited
+        )
+    {
+        let v = match toks[1].kind {
+            Kind::String => toks[1].value.clone(),
+            Kind::Number => toks[1].raw.clone(),
+            _ => name_of(&toks[1])?,
+        };
+        return Some(vec![(first.value.clone(), v)]);
+    }
+    None
+}
+
+fn set_batch(tokens: &[Token]) -> Option<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for stmt in split_semicolons(tokens) {
+        // Several SET statements may follow each other without a separator.
+        let mut starts: Vec<usize> = stmt
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.is_word("SET"))
+            .map(|(i, _)| i)
+            .collect();
+        if starts.first() != Some(&0) {
+            return None;
+        }
+        starts.push(stmt.len());
+        for w in starts.windows(2) {
+            out.extend(set_statement(stmt.get(w[0] + 1..w[1])?)?);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn tran_tail_ok(rest: &[Token]) -> bool {
+    match rest {
+        [] => true,
+        [t] => t.is_word("TRAN") || t.is_word("TRANSACTION") || t.is_word("WORK"),
+        [t, n] => {
+            (t.is_word("TRAN") || t.is_word("TRANSACTION"))
+                && (n.is_name() || n.kind == Kind::Variable)
+        }
+        _ => false,
+    }
+}
+
+/// Recognises a whole batch as one of the built-in forms.
+pub fn builtin(tokens: &[Token]) -> Option<Builtin> {
+    let stmts = split_semicolons(tokens);
+    if stmts.len() == 1 {
+        let s = stmts[0];
+        match s {
+            [u, db] if u.is_word("USE") => return name_of(db).map(Builtin::Use),
+            [b, t, rest @ ..]
+                if b.is_word("BEGIN") && (t.is_word("TRAN") || t.is_word("TRANSACTION")) =>
+            {
+                if rest.len() <= 1 {
+                    return Some(Builtin::BeginTransaction);
+                }
+                return None;
+            }
+            [c, rest @ ..] if c.is_word("COMMIT") && tran_tail_ok(rest) => {
+                return Some(Builtin::Commit);
+            }
+            [r, rest @ ..] if r.is_word("ROLLBACK") && tran_tail_ok(rest) => {
+                return Some(Builtin::Rollback);
+            }
+            _ => {}
+        }
+    }
+    set_batch(tokens).map(Builtin::SetOptions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::lexer::lex;
+
+    fn b(s: &str) -> Option<Builtin> {
+        builtin(&lex(s, 1000).tokens)
+    }
+
+    #[test]
+    fn recognises_builtins() {
+        assert_eq!(b("use [AppDb];"), Some(Builtin::Use("AppDb".into())));
+        assert_eq!(b("USE master"), Some(Builtin::Use("master".into())));
+        assert_eq!(
+            b(
+                "set textsize 2147483647 SET ANSI_NULLS, ANSI_WARNINGS ON; set transaction isolation level read committed"
+            ),
+            Some(Builtin::SetOptions(vec![
+                ("TEXTSIZE".into(), "2147483647".into()),
+                ("ANSI_NULLS".into(), "ON".into()),
+                ("ANSI_WARNINGS".into(), "ON".into()),
+                (
+                    "TRANSACTION ISOLATION LEVEL".into(),
+                    "READ COMMITTED".into()
+                ),
+            ]))
+        );
+        assert_eq!(
+            b("SET LANGUAGE us_english"),
+            Some(Builtin::SetOptions(vec![(
+                "LANGUAGE".into(),
+                "us_english".into()
+            )]))
+        );
+        assert_eq!(b("begin tran"), Some(Builtin::BeginTransaction));
+        assert_eq!(b("COMMIT TRANSACTION"), Some(Builtin::Commit));
+        assert_eq!(b("rollback"), Some(Builtin::Rollback));
+        assert_eq!(b("SET @x = 1"), None);
+        assert_eq!(b("SELECT 1; SET NOCOUNT ON"), None);
+        assert_eq!(b("USE a; SELECT 1"), None);
+        assert_eq!(b(""), None);
+    }
+}

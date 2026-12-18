@@ -1,0 +1,1537 @@
+//! POP3 server engine (RFC 1939, 2449, 2595, 5034).
+//!
+//! [`serve_connection`] runs one connection: greeting (with the APOP timestamp when the
+//! persona offers APOP), AUTHORIZATION (USER/PASS, APOP, AUTH, STLS, CAPA), and TRANSACTION
+//! over the principal's INBOX in the [`crate::MailStore`]. Deletions are applied at QUIT.
+//! Every byte sent comes from the [`Pop3Persona`].
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use rsh_base::{AuthDecision, BoxFuture, CapturedCredential, CapturedSecret, ConnInfo, Env, Io};
+use tokio::time::Instant;
+
+use crate::events::{
+    AnomalyKind, ClientProfile, EndReason, FlagOp, LineEndingSeen, MailboxEvent, MailboxEventKind,
+    Protocol, StartTlsOutcome, uid_ranges,
+};
+use crate::handler::MailboxHandler;
+use crate::persona::{
+    FlushPolicy, MechanismKind, Pop3Persona, Pop3Reply, StartTlsPipelined, ViolationAction,
+};
+use crate::sasl::{self, SaslHost, SaslOutcome, SaslParams, Step};
+use crate::store::MessageMeta;
+use crate::stream::{EXCERPT, Line, Stream, StreamError};
+use crate::template::{RenderContext, Values};
+use crate::{MailboxSummary, Pop3Error, Pop3Summary};
+
+/// Service name handed to the authentication policy.
+const SERVICE: &str = "pop3";
+/// The folder POP3 serves.
+const MAILDROP: &str = "INBOX";
+const PROFILE_CAP: usize = 32;
+const ANOMALY_CAP: u32 = 256;
+/// Bytes of a message dot-stuffed per write.
+const RETR_CHUNK: usize = 32 * 1024;
+
+/// Serves one POP3 connection until it ends.
+///
+/// The persona is validated first. The connection's TLS state is taken from `conn.tls`
+/// (set it for implicit-TLS port 995).
+pub async fn serve_connection(
+    io: impl Io,
+    conn: ConnInfo,
+    persona: Arc<Pop3Persona>,
+    handler: Arc<dyn MailboxHandler>,
+    env: Arc<dyn Env>,
+) -> Result<Pop3Summary, Pop3Error> {
+    persona.validate()?;
+    let session = Session::new(Box::new(io), conn, persona, handler, env);
+    Ok(session.run().await)
+}
+
+struct End(EndReason);
+type R<T = ()> = Result<T, End>;
+
+/// The maildrop as fixed at login: message numbers do not change during the session.
+struct Maildrop {
+    msgs: Vec<MessageMeta>,
+    deleted: Vec<bool>,
+    uid_validity: u32,
+}
+
+impl Maildrop {
+    fn live(&self) -> impl Iterator<Item = (usize, &MessageMeta)> {
+        self.msgs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.deleted.get(*i).copied().unwrap_or(false))
+            .map(|(i, m)| (i + 1, m))
+    }
+
+    fn totals(&self) -> (u64, u64) {
+        self.live().fold((0u64, 0u64), |(c, s), (_, m)| {
+            (c.saturating_add(1), s.saturating_add(m.size))
+        })
+    }
+}
+
+enum State {
+    Authorization { user: Option<String> },
+    Transaction(Maildrop),
+}
+
+#[derive(Default)]
+struct Stats {
+    commands: u32,
+    errors: u32,
+    credentials: u32,
+    messages_read: u32,
+    content_bytes: u64,
+}
+
+#[derive(Default)]
+struct CurCmd {
+    verb: String,
+    status: Option<String>,
+}
+
+struct Session {
+    p: Arc<Pop3Persona>,
+    handler: Arc<dyn MailboxHandler>,
+    env: Arc<dyn Env>,
+    conn: ConnInfo,
+    stream: Stream,
+    started: Instant,
+    deadline: Instant,
+    seq: u64,
+    state: State,
+    principal: Option<String>,
+    apop_timestamp: Option<String>,
+    errs: u32,
+    failures: u32,
+    anomalies: u32,
+    pipelining_seen: bool,
+    profile: ClientProfile,
+    stats: Stats,
+    cur: CurCmd,
+    pending_end: Option<EndReason>,
+    /// Identity of this session as a maildrop lock holder.
+    lock_holder: u64,
+    /// The maildrop lock is held for `principal`.
+    locked: bool,
+}
+
+/// Lock-holder identities, unique within the process.
+static NEXT_LOCK_HOLDER: AtomicU64 = AtomicU64::new(1);
+
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn capped(b: &[u8]) -> Vec<u8> {
+    b.get(..b.len().min(EXCERPT)).unwrap_or(&[]).to_vec()
+}
+
+/// Appends `data` dot-stuffed (RFC 1939 §3) to `out`; `at_line_start` tracks line starts
+/// across chunks.
+fn dot_stuff(data: &[u8], at_line_start: &mut bool, out: &mut Vec<u8>) {
+    for &b in data {
+        if *at_line_start && b == b'.' {
+            out.push(b'.');
+        }
+        out.push(b);
+        *at_line_start = b == b'\n';
+    }
+}
+
+/// The header block and the first `lines` body lines of a message.
+fn top_bytes(raw: &[u8], lines: u64) -> &[u8] {
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|p| p + 2))
+        .unwrap_or(raw.len());
+    let mut end = header_end;
+    let mut left = lines;
+    while left > 0 && end < raw.len() {
+        match raw
+            .get(end..)
+            .and_then(|r| r.iter().position(|&b| b == b'\n'))
+        {
+            Some(p) => end = end.saturating_add(p + 1),
+            None => end = raw.len(),
+        }
+        left -= 1;
+    }
+    raw.get(..end).unwrap_or(raw)
+}
+
+impl Session {
+    fn new(
+        io: rsh_base::BoxedIo,
+        conn: ConnInfo,
+        p: Arc<Pop3Persona>,
+        handler: Arc<dyn MailboxHandler>,
+        env: Arc<dyn Env>,
+    ) -> Self {
+        let l = &p.limits.session;
+        let stream = Stream::new(
+            io,
+            Arc::clone(&handler),
+            l.max_input_bytes,
+            Duration::from_secs(l.write_timeout_secs),
+        );
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(l.max_secs);
+        Self {
+            p,
+            handler,
+            env,
+            conn,
+            stream,
+            started,
+            deadline,
+            seq: 0,
+            state: State::Authorization { user: None },
+            principal: None,
+            apop_timestamp: None,
+            errs: 0,
+            failures: 0,
+            anomalies: 0,
+            pipelining_seen: false,
+            profile: ClientProfile::default(),
+            stats: Stats::default(),
+            cur: CurCmd::default(),
+            pending_end: None,
+            lock_holder: NEXT_LOCK_HOLDER.fetch_add(1, Ordering::Relaxed),
+            locked: false,
+        }
+    }
+
+    async fn run(mut self) -> MailboxSummary {
+        self.event(MailboxEventKind::SessionStart {
+            tls: self.conn.tls.is_some(),
+        });
+        let reason = match self.serve().await {
+            Ok(()) => EndReason::ClientClosed,
+            Err(End(r)) => r,
+        };
+        self.stream.close().await;
+        if self.locked
+            && let Some(principal) = &self.principal
+        {
+            let handler = Arc::clone(&self.handler);
+            handler
+                .mail_store()
+                .unlock_maildrop(principal, self.lock_holder)
+                .await;
+            self.locked = false;
+        }
+        let profile = std::mem::take(&mut self.profile);
+        self.event(MailboxEventKind::ClientProfile(profile));
+        self.event(MailboxEventKind::SessionEnd(reason.clone()));
+        MailboxSummary {
+            protocol: Protocol::Pop3,
+            end_reason: reason,
+            tls: self.conn.tls.clone(),
+            authenticated_as: self.principal.clone(),
+            commands: self.stats.commands,
+            errors: self.stats.errors,
+            credentials: self.stats.credentials,
+            messages_read: self.stats.messages_read,
+            content_bytes: self.stats.content_bytes,
+            appended: 0,
+            bytes_in: self.stream.bytes_in,
+            bytes_out: self.stream.bytes_out,
+            peak_buffered: self.stream.peak,
+            duration_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Context, events, responses
+    // -----------------------------------------------------------------------------------
+
+    fn ctx<'a>(&'a self, values: Values<'a>) -> RenderContext<'a> {
+        RenderContext {
+            env: &*self.env,
+            conn: &self.conn,
+            hostname: &self.p.identity.hostname,
+            date_format: self.p.date_format.as_ref(),
+            values,
+        }
+    }
+
+    fn tls(&self) -> bool {
+        self.conn.tls.is_some()
+    }
+
+    fn authenticated(&self) -> bool {
+        matches!(self.state, State::Transaction(_))
+    }
+
+    fn state_name(&self) -> &'static str {
+        if self.authenticated() {
+            "transaction"
+        } else {
+            "authorization"
+        }
+    }
+
+    /// First words of the CAPA lines of the current state.
+    fn capa_has(&self, word: &str) -> bool {
+        self.p
+            .capabilities
+            .for_state(self.tls(), self.authenticated())
+            .iter()
+            .any(|l| {
+                l.source()
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|w| w.eq_ignore_ascii_case(word))
+            })
+    }
+
+    /// Mechanisms of the `SASL` CAPA line of the current state.
+    fn sasl_advertised(&self) -> Vec<String> {
+        self.p
+            .capabilities
+            .for_state(self.tls(), self.authenticated())
+            .iter()
+            .find_map(|l| {
+                let mut w = l.source().split_whitespace();
+                w.next()
+                    .filter(|f| f.eq_ignore_ascii_case("SASL"))
+                    .map(|_| w.map(str::to_ascii_uppercase).collect())
+            })
+            .unwrap_or_default()
+    }
+
+    fn event(&mut self, kind: MailboxEventKind) {
+        self.seq = self.seq.saturating_add(1);
+        let ev = MailboxEvent {
+            seq: self.seq,
+            elapsed_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            protocol: Protocol::Pop3,
+            kind,
+        };
+        self.handler.on_event(&self.conn, &ev);
+    }
+
+    fn anomaly(&mut self, kind: AnomalyKind, detail: impl Into<String>, raw: Option<&[u8]>) {
+        if self.anomalies >= ANOMALY_CAP {
+            return;
+        }
+        self.anomalies += 1;
+        self.event(MailboxEventKind::Anomaly {
+            kind,
+            detail: detail.into(),
+            raw: raw.map(capped),
+        });
+    }
+
+    fn write_end(e: StreamError) -> End {
+        End(match e {
+            StreamError::WriteTimeout => EndReason::Io {
+                error: "write timeout".into(),
+            },
+            StreamError::Io(error) => EndReason::Io { error },
+            StreamError::Eof { .. } => EndReason::ClientClosed,
+            StreamError::InputLimit => EndReason::InputLimit,
+            StreamError::Shutdown => EndReason::Shutdown,
+            StreamError::Timeout => EndReason::Io {
+                error: "timeout".into(),
+            },
+        })
+    }
+
+    async fn queue(&mut self, b: &[u8]) -> R {
+        self.stream.queue(b).await.map_err(Self::write_end)
+    }
+
+    async fn flush(&mut self) -> R {
+        self.stream.flush().await.map_err(Self::write_end)
+    }
+
+    /// Sends a status line. `-ERR` lines count towards the error limit when `count` is set.
+    async fn reply(&mut self, r: &Pop3Reply, v: Values<'_>, count: bool) -> R {
+        let bytes = {
+            let v = Values {
+                command: v.command.or(Some(self.cur.verb.as_str())),
+                apop_timestamp: v.apop_timestamp.or(self.apop_timestamp.as_deref()),
+                ..v
+            };
+            r.render(&self.ctx(v))
+        };
+        self.cur.status = Some(if r.ok { "+OK" } else { "-ERR" }.to_owned());
+        if !r.ok {
+            self.stats.errors = self.stats.errors.saturating_add(1);
+        }
+        if r.delay_ms > 0 {
+            self.flush().await?;
+            tokio::time::sleep(Duration::from_millis(r.delay_ms)).await;
+        }
+        self.queue(&bytes).await?;
+        if r.close {
+            self.flush().await?;
+            return Err(End(EndReason::PolicyClose));
+        }
+        if !r.ok && count {
+            self.errs = self.errs.saturating_add(1);
+            let p = Arc::clone(&self.p);
+            if let Some(limit) = p.errors.bad_limit
+                && self.errs >= limit
+            {
+                self.event(MailboxEventKind::ErrorLimitReached { errors: self.errs });
+                let b = p
+                    .errors
+                    .bad_limit_reply
+                    .render(&self.ctx(Values::default()));
+                self.queue(&b).await?;
+                self.flush().await?;
+                return Err(End(EndReason::ErrorLimit));
+            }
+        }
+        Ok(())
+    }
+
+    async fn err(&mut self, r: &Pop3Reply, v: Values<'_>) -> R {
+        self.reply(r, v, true).await
+    }
+
+    async fn ok(&mut self, r: &Pop3Reply, v: Values<'_>) -> R {
+        self.reply(r, v, false).await
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Reading
+    // -----------------------------------------------------------------------------------
+
+    fn read_timeout(&self, secs: u64) -> (Duration, bool) {
+        let state = Duration::from_secs(secs);
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left <= state {
+            (left, true)
+        } else {
+            (state, false)
+        }
+    }
+
+    async fn read_err(&mut self, e: StreamError, state: &str, deadline: bool) -> End {
+        let p = Arc::clone(&self.p);
+        match e {
+            StreamError::Timeout => {
+                if let Some(r) = &p.timeouts.reply {
+                    let b = r.render(&self.ctx(Values::default()));
+                    let _ = self.stream.queue(&b).await;
+                }
+                let _ = self.stream.flush().await;
+                End(if deadline {
+                    EndReason::SessionLimit
+                } else {
+                    EndReason::Timeout {
+                        state: state.to_owned(),
+                    }
+                })
+            }
+            StreamError::Shutdown => {
+                let b = p.errors.shutdown.render(&self.ctx(Values::default()));
+                let _ = self.stream.queue(&b).await;
+                let _ = self.stream.flush().await;
+                End(EndReason::Shutdown)
+            }
+            StreamError::Eof { partial } => {
+                if !partial.is_empty() {
+                    self.anomaly(
+                        AnomalyKind::UnterminatedLine,
+                        "connection closed inside a line",
+                        Some(&partial),
+                    );
+                }
+                End(EndReason::ClientClosed)
+            }
+            other => Self::write_end(other),
+        }
+    }
+
+    async fn read_line_timed(&mut self, max: usize, secs: u64, state: &str) -> R<Line> {
+        let (t, dl) = self.read_timeout(secs);
+        let mode = self.p.syntax.line_ending;
+        match self.stream.read_line(max, t, mode).await {
+            Ok(l) => Ok(l),
+            Err(e) => Err(self.read_err(e, state, dl).await),
+        }
+    }
+
+    fn note_line(&mut self, line: &Line) {
+        if line.ending == LineEndingSeen::Lf && !self.profile.bare_lf {
+            self.profile.bare_lf = true;
+            self.anomaly(
+                AnomalyKind::BareLfLineEnding,
+                "line ended with a bare LF",
+                Some(&line.content),
+            );
+        }
+        if line.content.contains(&0) {
+            self.anomaly(
+                AnomalyKind::NulByte,
+                "NUL byte in a command line",
+                Some(&line.content),
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Main loop
+    // -----------------------------------------------------------------------------------
+
+    async fn serve(&mut self) -> R {
+        self.greet().await?;
+        loop {
+            let p = Arc::clone(&self.p);
+            if p.pipelining.flush == FlushPolicy::EachReply {
+                self.flush().await?;
+            }
+            let secs = if self.authenticated() {
+                p.timeouts.transaction_secs
+            } else {
+                p.timeouts.authorization_secs
+            };
+            let state = self.state_name();
+            let line = self.read_line_timed(p.limits.line_max, secs, state).await?;
+            self.note_line(&line);
+            if self.stream.buffered() > 0 && !self.pipelining_seen && !self.capa_has("PIPELINING") {
+                self.pipelining_seen = true;
+                self.anomaly(
+                    AnomalyKind::Pipelining,
+                    "commands pipelined without PIPELINING",
+                    None,
+                );
+            }
+            self.stats.commands = self.stats.commands.saturating_add(1);
+            self.cur = CurCmd::default();
+            if line.too_long {
+                self.anomaly(
+                    AnomalyKind::OverLongLine,
+                    format!("line of {} bytes", line.length),
+                    Some(&line.content),
+                );
+                self.err(&p.limits.over_long_line, Values::default())
+                    .await?;
+                self.emit_command(&line.content, false);
+                continue;
+            }
+            let res = self.execute(&line.content).await;
+            let redact = matches!(self.cur.verb.as_str(), "PASS" | "AUTH" | "APOP");
+            self.emit_command(&line.content, redact);
+            res?;
+        }
+    }
+
+    fn emit_command(&mut self, line: &[u8], redact: bool) {
+        let cur = std::mem::take(&mut self.cur);
+        let raw = if redact {
+            // Keep the verb (and the mechanism / user name of AUTH and APOP).
+            let keep_words = match cur.verb.as_str() {
+                "PASS" => 1,
+                _ => 2,
+            };
+            let mut cut = line.len();
+            let mut words = 0;
+            for (i, &b) in line.iter().enumerate() {
+                if b == b' ' {
+                    words += 1;
+                    if words == keep_words {
+                        cut = i;
+                        break;
+                    }
+                }
+            }
+            let mut v = line.get(..cut).unwrap_or(&[]).to_vec();
+            if cut < line.len() {
+                v.extend_from_slice(b" ***");
+            }
+            capped(&v)
+        } else {
+            capped(line)
+        };
+        self.event(MailboxEventKind::Command {
+            tag: None,
+            verb: cur.verb,
+            raw,
+            length: line.len() as u64,
+            redacted: redact,
+            literals: 0,
+            status: cur.status,
+            code: None,
+        });
+    }
+
+    async fn greet(&mut self) -> R {
+        let p = Arc::clone(&self.p);
+        if p.greeting.delay_ms > 0 {
+            let until = Instant::now() + Duration::from_millis(p.greeting.delay_ms);
+            let mut early = false;
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                if self.stream.buffered() > p.limits.line_max {
+                    tokio::time::sleep(left).await;
+                    break;
+                }
+                match self.stream.fill(left).await {
+                    Ok(()) => {
+                        if !early {
+                            early = true;
+                            let ex = self.stream.excerpt();
+                            self.anomaly(
+                                AnomalyKind::EarlyTalker,
+                                "client sent data before the greeting",
+                                Some(&ex),
+                            );
+                        }
+                        match &p.greeting.early_talker {
+                            ViolationAction::Tolerate => {}
+                            ViolationAction::DiscardInput => {
+                                self.stream.discard_buffer();
+                            }
+                            ViolationAction::Reject { reply } => {
+                                self.err(reply, Values::default()).await?;
+                                self.stream.discard_buffer();
+                            }
+                        }
+                    }
+                    Err(StreamError::Timeout) => break,
+                    Err(e) => return Err(self.read_err(e, "greeting", false).await),
+                }
+            }
+        }
+        if let Some(t) = &p.greeting.apop_timestamp {
+            let ts = t.render(&self.ctx(Values::default()));
+            self.apop_timestamp = Some(crate::template::sanitised(&ts));
+        }
+        self.ok(&p.greeting.reply, Values::default()).await?;
+        if !p.greeting.reply.ok {
+            self.flush().await?;
+            return Err(End(EndReason::PolicyClose));
+        }
+        self.flush().await
+    }
+
+    fn record_profile(&mut self, verb: &str, lowercase: bool) {
+        let list = if self.authenticated() {
+            &mut self.profile.post_auth_verbs
+        } else {
+            &mut self.profile.pre_auth_verbs
+        };
+        if list.len() < PROFILE_CAP {
+            list.push(verb.chars().take(32).collect());
+        }
+        if lowercase {
+            self.profile.lowercase_verbs = true;
+        }
+    }
+
+    async fn execute(&mut self, line: &[u8]) -> R {
+        let p = Arc::clone(&self.p);
+        if line.is_empty() {
+            let r = p
+                .errors
+                .empty_line
+                .as_ref()
+                .unwrap_or(&p.errors.unknown_command);
+            return self.err(r, Values::default()).await;
+        }
+        let (verb_raw, rest) = match line.iter().position(|&b| b == b' ') {
+            Some(i) => (
+                line.get(..i).unwrap_or(&[]),
+                line.get(i + 1..).unwrap_or(&[]),
+            ),
+            None => (line, &[][..]),
+        };
+        let verb_s = lossy(verb_raw);
+        let verb = if p.syntax.verbs_case_insensitive {
+            verb_s.to_ascii_uppercase()
+        } else {
+            verb_s.clone()
+        };
+        self.cur.verb = verb.chars().take(32).collect();
+        self.record_profile(&verb, verb_s.bytes().any(|b| b.is_ascii_lowercase()));
+        let c = &p.commands;
+        let in_auth = c.authorization.contains(&verb);
+        let in_trans = c.transaction.contains(&verb);
+        if !in_auth && !in_trans {
+            return self
+                .err(
+                    &p.errors.unknown_command,
+                    Values {
+                        arg: Some(&verb_s),
+                        ..Values::default()
+                    },
+                )
+                .await;
+        }
+        match (&self.state, in_auth, in_trans) {
+            (State::Authorization { .. }, false, _) => {
+                return self.err(&p.errors.needs_auth, Values::default()).await;
+            }
+            (State::Transaction(_), _, false) => {
+                return self
+                    .err(&p.errors.already_authenticated, Values::default())
+                    .await;
+            }
+            _ => {}
+        }
+        let args: Vec<&[u8]> = rest
+            .split(|&b| b == b' ')
+            .filter(|a| !a.is_empty())
+            .collect();
+        match verb.as_str() {
+            "CAPA" => self.cmd_capa().await,
+            "QUIT" => self.cmd_quit().await,
+            "NOOP" => self.ok(&p.replies.noop_ok, Values::default()).await,
+            "STLS" => self.cmd_stls().await,
+            "USER" => self.cmd_user(&args).await,
+            "PASS" => self.cmd_pass(rest).await,
+            "APOP" => self.cmd_apop(&args).await,
+            "AUTH" => self.cmd_auth(&args).await,
+            "STAT" => {
+                let (count, size) = match &self.state {
+                    State::Transaction(m) => m.totals(),
+                    State::Authorization { .. } => (0, 0),
+                };
+                self.ok(
+                    &p.maildrop.stat_ok,
+                    Values {
+                        count: Some(count),
+                        size: Some(size),
+                        ..Values::default()
+                    },
+                )
+                .await
+            }
+            "LIST" | "UIDL" => self.cmd_list(verb == "UIDL", &args).await,
+            "RETR" => self.cmd_retr(&args, None).await,
+            "TOP" => {
+                let Some(n) = args.get(1) else {
+                    return self.err(&p.errors.syntax_error, Values::default()).await;
+                };
+                match lossy(n).parse::<u64>() {
+                    Ok(k) => self.cmd_retr(&args, Some(k)).await,
+                    Err(_) => {
+                        let a = lossy(n);
+                        self.err(
+                            &p.errors.invalid_number,
+                            Values {
+                                arg: Some(&a),
+                                ..Values::default()
+                            },
+                        )
+                        .await
+                    }
+                }
+            }
+            "DELE" => self.cmd_dele(&args).await,
+            "RSET" => {
+                let (count, size) = match &mut self.state {
+                    State::Transaction(m) => {
+                        m.deleted.iter_mut().for_each(|d| *d = false);
+                        m.totals()
+                    }
+                    State::Authorization { .. } => (0, 0),
+                };
+                self.ok(
+                    &p.replies.rset_ok,
+                    Values {
+                        count: Some(count),
+                        size: Some(size),
+                        ..Values::default()
+                    },
+                )
+                .await
+            }
+            _ => self.err(&p.errors.unknown_command, Values::default()).await,
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // AUTHORIZATION
+    // -----------------------------------------------------------------------------------
+
+    async fn cmd_capa(&mut self) -> R {
+        let p = Arc::clone(&self.p);
+        self.ok(&p.replies.capa_ok, Values::default()).await?;
+        let mut out = Vec::new();
+        {
+            let ctx = self.ctx(Values::default());
+            for l in p.capabilities.for_state(self.tls(), self.authenticated()) {
+                let mut at_start = true;
+                dot_stuff(l.render(&ctx).as_bytes(), &mut at_start, &mut out);
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        out.extend_from_slice(b".\r\n");
+        self.queue(&out).await
+    }
+
+    async fn cmd_quit(&mut self) -> R {
+        let p = Arc::clone(&self.p);
+        let deleted: Vec<u32> = match &self.state {
+            State::Transaction(m) => m
+                .msgs
+                .iter()
+                .zip(&m.deleted)
+                .filter(|(_, d)| **d)
+                .map(|(m, _)| m.uid)
+                .collect(),
+            State::Authorization { .. } => {
+                self.ok(&p.replies.quit_ok, Values::default()).await?;
+                self.flush().await?;
+                return Err(End(EndReason::Logout));
+            }
+        };
+        if !deleted.is_empty() {
+            let handler = Arc::clone(&self.handler);
+            let store = handler.mail_store();
+            let principal = self.principal.clone().unwrap_or_default();
+            let flagged = store
+                .set_flags(
+                    &principal,
+                    MAILDROP,
+                    &deleted,
+                    FlagOp::Add,
+                    &["\\Deleted".to_owned()],
+                    true,
+                )
+                .await;
+            let gone = match flagged {
+                Ok(_) => store
+                    .expunge(&principal, MAILDROP, Some(&deleted))
+                    .await
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            if gone.is_empty() {
+                self.ok(&p.errors.server_failure, Values::default()).await?;
+                self.flush().await?;
+                return Err(End(EndReason::Logout));
+            }
+            self.event(MailboxEventKind::Expunged {
+                folder: MAILDROP.into(),
+                uids: uid_ranges(&gone, 64),
+            });
+        }
+        let (count, size) = match &self.state {
+            State::Transaction(m) => m.totals(),
+            State::Authorization { .. } => (0, 0),
+        };
+        self.ok(
+            &p.replies.quit_update_ok,
+            Values {
+                count: Some(count),
+                size: Some(size),
+                ..Values::default()
+            },
+        )
+        .await?;
+        self.flush().await?;
+        Err(End(EndReason::Logout))
+    }
+
+    async fn cmd_stls(&mut self) -> R {
+        let p = Arc::clone(&self.p);
+        if self.tls() {
+            return self.err(&p.stls.already_active, Values::default()).await;
+        }
+        let handler = Arc::clone(&self.handler);
+        let Some(upgrader) = handler.tls_upgrader().filter(|_| self.capa_has("STLS")) else {
+            self.event(MailboxEventKind::StartTls(StartTlsOutcome::Refused));
+            return self.err(&p.stls.unavailable, Values::default()).await;
+        };
+        let pending = self.stream.buffered();
+        let mut discarded = 0u64;
+        let mut carried = 0u64;
+        if pending > 0 {
+            let ex = self.stream.excerpt();
+            self.anomaly(
+                AnomalyKind::StartTlsInjection,
+                format!("{pending} bytes pipelined after STLS"),
+                Some(&ex),
+            );
+            match &p.stls.pipelined_input {
+                StartTlsPipelined::Discard => discarded = self.stream.discard_buffer() as u64,
+                StartTlsPipelined::Process => carried = pending as u64,
+                StartTlsPipelined::Reject { reply } => {
+                    self.event(MailboxEventKind::StartTls(StartTlsOutcome::Refused));
+                    return self.err(reply, Values::default()).await;
+                }
+            }
+        }
+        self.ok(&p.stls.ok, Values::default()).await?;
+        self.flush().await?;
+        let Some(io) = self.stream.take_io() else {
+            return Err(End(EndReason::Io {
+                error: "stream unavailable".into(),
+            }));
+        };
+        let timeout = Duration::from_secs(p.timeouts.tls_handshake_secs);
+        match tokio::time::timeout(timeout, upgrader.upgrade(io, &self.conn)).await {
+            Ok(Ok((io, tls))) => {
+                self.stream.set_io(io);
+                self.conn.tls = Some(tls.clone());
+                // RFC 2595: the client must discard an earlier USER.
+                self.state = State::Authorization { user: None };
+                self.event(MailboxEventKind::StartTls(StartTlsOutcome::Upgraded {
+                    tls,
+                    discarded_bytes: discarded,
+                    carried_bytes: carried,
+                }));
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                self.event(MailboxEventKind::StartTls(StartTlsOutcome::Failed {
+                    error: e.0.clone(),
+                }));
+                Err(End(EndReason::TlsFailed { error: e.0 }))
+            }
+            Err(_) => {
+                let error = "handshake timeout".to_owned();
+                self.event(MailboxEventKind::StartTls(StartTlsOutcome::Failed {
+                    error: error.clone(),
+                }));
+                Err(End(EndReason::TlsFailed { error }))
+            }
+        }
+    }
+
+    async fn cmd_user(&mut self, args: &[&[u8]]) -> R {
+        let p = Arc::clone(&self.p);
+        let Some(name) = args.first() else {
+            return self.err(&p.errors.syntax_error, Values::default()).await;
+        };
+        let user = lossy(name);
+        if !self.capa_has("USER") {
+            return self
+                .err(
+                    &p.auth.plaintext_disabled,
+                    Values {
+                        user: Some(&user),
+                        ..Values::default()
+                    },
+                )
+                .await;
+        }
+        self.state = State::Authorization {
+            user: Some(user.clone()),
+        };
+        self.ok(
+            &p.auth.user_ok,
+            Values {
+                user: Some(&user),
+                ..Values::default()
+            },
+        )
+        .await
+    }
+
+    fn record_credential(
+        &mut self,
+        credential: CapturedCredential,
+        authzid: Option<String>,
+        decision: AuthDecision,
+    ) {
+        self.stats.credentials = self.stats.credentials.saturating_add(1);
+        self.event(MailboxEventKind::Credential {
+            credential,
+            authzid,
+            decision,
+        });
+    }
+
+    async fn auth_failed(&mut self) -> R {
+        let p = Arc::clone(&self.p);
+        self.failures = self.failures.saturating_add(1);
+        if let Some(max) = p.auth.max_failures
+            && self.failures >= max
+        {
+            if let Some(r) = &p.auth.too_many_failures {
+                let b = r.render(&self.ctx(Values::default()));
+                self.queue(&b).await?;
+            }
+            self.flush().await?;
+            return Err(End(EndReason::AuthFailureLimit));
+        }
+        Ok(())
+    }
+
+    /// Applies a decision: opens the maildrop or sends the failure.
+    async fn finish_auth(&mut self, decision: AuthDecision, user: &str, sasl: bool) -> R {
+        let p = Arc::clone(&self.p);
+        let v = Values {
+            user: Some(user),
+            ..Values::default()
+        };
+        match decision {
+            AuthDecision::Accept { principal } => {
+                let handler = Arc::clone(&self.handler);
+                let store = handler.mail_store();
+                if let Some(locked) = &p.maildrop.locked {
+                    if !store.lock_maildrop(&principal, self.lock_holder).await {
+                        self.anomaly(
+                            AnomalyKind::MaildropLocked,
+                            format!("maildrop of {principal:?} is held by another session"),
+                            None,
+                        );
+                        self.state = State::Authorization { user: None };
+                        return self.err(locked, v).await;
+                    }
+                    self.locked = true;
+                }
+                let snap = match store.open(&principal, MAILDROP, true).await {
+                    Ok(s) => s,
+                    Err(_) => {
+                        if self.locked {
+                            store.unlock_maildrop(&principal, self.lock_holder).await;
+                            self.locked = false;
+                        }
+                        return self.err(&p.errors.server_failure, v).await;
+                    }
+                };
+                let mut msgs = snap.messages;
+                msgs.sort_by_key(|m| m.uid);
+                let deleted = vec![false; msgs.len()];
+                let drop = Maildrop {
+                    msgs,
+                    deleted,
+                    uid_validity: snap.status.uid_validity,
+                };
+                let (count, size) = drop.totals();
+                self.principal = Some(principal);
+                self.state = State::Transaction(drop);
+                self.ok(
+                    &p.auth.ok,
+                    Values {
+                        user: Some(user),
+                        count: Some(count),
+                        size: Some(size),
+                        ..Values::default()
+                    },
+                )
+                .await
+            }
+            AuthDecision::Reject => {
+                self.state = State::Authorization { user: None };
+                let r = if sasl {
+                    &p.auth.auth_failed
+                } else {
+                    &p.auth.failed
+                };
+                self.reply(r, v, false).await?;
+                self.auth_failed().await
+            }
+        }
+    }
+
+    async fn cmd_pass(&mut self, rest: &[u8]) -> R {
+        let p = Arc::clone(&self.p);
+        let user = match &self.state {
+            State::Authorization { user } => user.clone(),
+            State::Transaction(_) => None,
+        };
+        if !self.capa_has("USER") {
+            return self
+                .err(&p.auth.plaintext_disabled, Values::default())
+                .await;
+        }
+        let Some(user) = user else {
+            return self.err(&p.auth.pass_without_user, Values::default()).await;
+        };
+        let credential = CapturedCredential {
+            mechanism: "pop3-user".into(),
+            username: Some(user.clone()),
+            domain: None,
+            workstation: None,
+            secret: sasl::secret_from_bytes(rest.to_vec()),
+        };
+        let handler = Arc::clone(&self.handler);
+        let decision = handler
+            .auth_policy()
+            .check(&self.conn, SERVICE, &credential)
+            .await;
+        self.record_credential(credential, None, decision.clone());
+        self.finish_auth(decision, &user, false).await
+    }
+
+    async fn cmd_apop(&mut self, args: &[&[u8]]) -> R {
+        let p = Arc::clone(&self.p);
+        let Some(ts) = self.apop_timestamp.clone() else {
+            return self.err(&p.auth.apop_unsupported, Values::default()).await;
+        };
+        let (Some(name), Some(digest)) = (args.first(), args.get(1)) else {
+            return self.err(&p.errors.syntax_error, Values::default()).await;
+        };
+        let user = lossy(name);
+        let digest = lossy(digest).to_ascii_lowercase();
+        let credential = CapturedCredential {
+            mechanism: "apop".into(),
+            username: Some(user.clone()),
+            domain: None,
+            workstation: None,
+            secret: CapturedSecret::ChallengeResponse {
+                scheme: "apop".into(),
+                challenge: ts.clone().into_bytes(),
+                response: digest.clone().into_bytes(),
+                // hashcat mode 20, md5($salt.$pass).
+                crackable: Some(format!("{digest}:{ts}")),
+            },
+        };
+        let handler = Arc::clone(&self.handler);
+        let policy = handler.auth_policy();
+        let mut decision = policy.check(&self.conn, SERVICE, &credential).await;
+        if matches!(decision, AuthDecision::Accept { .. }) {
+            let verified = policy
+                .known_password(SERVICE, &user, None)
+                .is_some_and(|pw| sasl::apop_digest(ts.as_bytes(), pw.as_bytes()) == digest);
+            if !verified {
+                decision = AuthDecision::Reject;
+            }
+        }
+        self.record_credential(credential, None, decision.clone());
+        self.finish_auth(decision, &user, false).await
+    }
+
+    async fn cmd_auth(&mut self, args: &[&[u8]]) -> R {
+        let p = Arc::clone(&self.p);
+        let advertised = self.sasl_advertised();
+        let Some(mech) = args.first().map(|m| lossy(m).to_ascii_uppercase()) else {
+            let Some(r) = &p.auth.list_mechanisms else {
+                return self.err(&p.errors.syntax_error, Values::default()).await;
+            };
+            self.ok(r, Values::default()).await?;
+            let mut out = Vec::new();
+            let names: Vec<String> = if advertised.is_empty() {
+                p.auth.mechanisms.keys().cloned().collect()
+            } else {
+                advertised
+                    .iter()
+                    .filter(|a| p.auth.mechanisms.contains_key(*a))
+                    .cloned()
+                    .collect()
+            };
+            for n in names {
+                out.extend_from_slice(n.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(b".\r\n");
+            return self.queue(&out).await;
+        };
+        let mv = Values {
+            mechanism: Some(&mech),
+            ..Values::default()
+        };
+        let Some(kind) = p
+            .auth
+            .mechanisms
+            .get(&mech)
+            .filter(|_| advertised.contains(&mech) || p.auth.accept_unadvertised)
+        else {
+            return self.err(&p.auth.unsupported, mv).await;
+        };
+        let initial = match args.get(1) {
+            None => None,
+            Some(ir) => {
+                self.profile.sasl_ir = true;
+                match sasl::decode_b64(ir) {
+                    Ok(d) => Some(d),
+                    Err(()) => {
+                        self.anomaly(
+                            AnomalyKind::MalformedSasl,
+                            "initial response is not base64",
+                            None,
+                        );
+                        return self.err(&p.auth.bad_base64, mv).await;
+                    }
+                }
+            }
+        };
+        let (cram, up, pw, oauth) = {
+            let ctx = self.ctx(Values {
+                mechanism: Some(&mech),
+                ..Values::default()
+            });
+            (
+                p.auth
+                    .cram_md5_challenge
+                    .as_ref()
+                    .map(|t| t.render(&ctx).into_bytes()),
+                p.auth.login_username_prompt.render(&ctx).into_bytes(),
+                p.auth.login_password_prompt.render(&ctx).into_bytes(),
+                p.auth
+                    .oauth_failure
+                    .as_ref()
+                    .map(|t| t.render(&ctx).into_bytes()),
+            )
+        };
+        let params = SaslParams {
+            kind,
+            name: &mech,
+            initial,
+            cram_challenge: cram,
+            login_username_prompt: up,
+            login_password_prompt: pw,
+            oauth_failure: oauth,
+            final_token: p.auth.final_token,
+            max_legs: p.limits.auth_legs_max,
+            service: SERVICE,
+            scram_random: if matches!(kind, MechanismKind::Scram { .. }) {
+                let mut r = vec![0u8; sasl::SCRAM_RANDOM];
+                self.env.fill_random(&mut r);
+                r
+            } else {
+                Vec::new()
+            },
+        };
+        let handler = Arc::clone(&self.handler);
+        let conn = self.conn.clone();
+        match sasl::run(self, handler, &conn, params).await {
+            SaslOutcome::Done {
+                credential,
+                authzid,
+                decision,
+            } => {
+                let user = credential.username.clone().unwrap_or_default();
+                self.record_credential(credential, authzid, decision.clone());
+                self.finish_auth(decision, &user, true).await
+            }
+            SaslOutcome::Cancelled { username } => {
+                self.event(MailboxEventKind::AuthAborted {
+                    mechanism: mech.clone(),
+                    username,
+                });
+                self.err(&p.auth.cancelled, mv).await
+            }
+            SaslOutcome::BadBase64 => {
+                self.anomaly(AnomalyKind::MalformedSasl, "response is not base64", None);
+                self.err(&p.auth.bad_base64, mv).await
+            }
+            SaslOutcome::Failed => {
+                self.reply(&p.auth.auth_failed, mv, false).await?;
+                self.auth_failed().await
+            }
+            SaslOutcome::Unsupported => self.err(&p.auth.unsupported, mv).await,
+            SaslOutcome::Stopped => Err(End(self
+                .pending_end
+                .take()
+                .unwrap_or(EndReason::ClientClosed))),
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // TRANSACTION
+    // -----------------------------------------------------------------------------------
+
+    /// Resolves a message-number argument to an index; sends the error otherwise.
+    async fn message_arg(&mut self, arg: Option<&&[u8]>) -> R<Option<usize>> {
+        let p = Arc::clone(&self.p);
+        let Some(a) = arg else {
+            self.err(&p.errors.syntax_error, Values::default()).await?;
+            return Ok(None);
+        };
+        let text = lossy(a);
+        let Ok(n) = text.parse::<u64>() else {
+            self.err(
+                &p.errors.invalid_number,
+                Values {
+                    arg: Some(&text),
+                    ..Values::default()
+                },
+            )
+            .await?;
+            return Ok(None);
+        };
+        let (exists, deleted) = match &self.state {
+            State::Transaction(m) => {
+                let idx = usize::try_from(n).ok().and_then(|n| n.checked_sub(1));
+                match idx.and_then(|i| m.deleted.get(i).map(|d| (i, *d))) {
+                    Some((i, d)) => (Some(i), d),
+                    None => (None, false),
+                }
+            }
+            State::Authorization { .. } => (None, false),
+        };
+        let v = Values {
+            msg: Some(n),
+            arg: Some(&text),
+            ..Values::default()
+        };
+        match exists {
+            None => {
+                self.err(&p.errors.no_such_message, v).await?;
+                Ok(None)
+            }
+            Some(_) if deleted => {
+                self.err(&p.errors.message_deleted, v).await?;
+                Ok(None)
+            }
+            Some(i) => Ok(Some(i)),
+        }
+    }
+
+    fn uidl_of(&self, m: &MessageMeta, uid_validity: u32) -> String {
+        let s = self.p.maildrop.uidl_format.render(&self.ctx(Values {
+            uid: Some(m.uid),
+            uid_validity: Some(uid_validity),
+            guid: Some(&m.guid),
+            ..Values::default()
+        }));
+        // RFC 1939: 1 to 70 characters in 0x21..0x7E.
+        s.chars()
+            .filter(|c| ('\u{21}'..='\u{7e}').contains(c))
+            .take(70)
+            .collect()
+    }
+
+    async fn cmd_list(&mut self, uidl: bool, args: &[&[u8]]) -> R {
+        let p = Arc::clone(&self.p);
+        if args.is_empty() {
+            let (count, size, lines) = match &self.state {
+                State::Transaction(m) => {
+                    let (c, s) = m.totals();
+                    let mut out = Vec::new();
+                    for (n, meta) in m.live() {
+                        let v = if uidl {
+                            self.uidl_of(meta, m.uid_validity)
+                        } else {
+                            meta.size.to_string()
+                        };
+                        out.extend_from_slice(format!("{n} {v}\r\n").as_bytes());
+                    }
+                    out.extend_from_slice(b".\r\n");
+                    (c, s, out)
+                }
+                State::Authorization { .. } => (0, 0, b".\r\n".to_vec()),
+            };
+            let r = if uidl {
+                &p.maildrop.uidl_all_ok
+            } else {
+                &p.maildrop.list_all_ok
+            };
+            self.ok(
+                r,
+                Values {
+                    count: Some(count),
+                    size: Some(size),
+                    ..Values::default()
+                },
+            )
+            .await?;
+            return self.queue(&lines).await;
+        }
+        let Some(i) = self.message_arg(args.first()).await? else {
+            return Ok(());
+        };
+        let (size, uid_s) = match &self.state {
+            State::Transaction(m) => match m.msgs.get(i) {
+                Some(meta) => (meta.size, self.uidl_of(meta, m.uid_validity)),
+                None => return self.err(&p.errors.server_failure, Values::default()).await,
+            },
+            State::Authorization { .. } => return Ok(()),
+        };
+        let v = Values {
+            msg: Some(i as u64 + 1),
+            octets: Some(size),
+            uidl: Some(&uid_s),
+            ..Values::default()
+        };
+        let r = if uidl {
+            &p.maildrop.uidl_one_ok
+        } else {
+            &p.maildrop.list_one_ok
+        };
+        self.ok(r, v).await
+    }
+
+    async fn cmd_dele(&mut self, args: &[&[u8]]) -> R {
+        let p = Arc::clone(&self.p);
+        let Some(i) = self.message_arg(args.first()).await? else {
+            return Ok(());
+        };
+        if let State::Transaction(m) = &mut self.state
+            && let Some(d) = m.deleted.get_mut(i)
+        {
+            *d = true;
+        }
+        self.ok(
+            &p.maildrop.dele_ok,
+            Values {
+                msg: Some(i as u64 + 1),
+                ..Values::default()
+            },
+        )
+        .await
+    }
+
+    async fn cmd_retr(&mut self, args: &[&[u8]], top: Option<u64>) -> R {
+        let p = Arc::clone(&self.p);
+        let Some(i) = self.message_arg(args.first()).await? else {
+            return Ok(());
+        };
+        let meta = match &self.state {
+            State::Transaction(m) => m.msgs.get(i).cloned(),
+            State::Authorization { .. } => None,
+        };
+        let Some(meta) = meta else {
+            return self.err(&p.errors.server_failure, Values::default()).await;
+        };
+        let handler = Arc::clone(&self.handler);
+        let store = handler.mail_store();
+        let principal = self.principal.clone().unwrap_or_default();
+        let raw = match store
+            .read(&principal, MAILDROP, meta.uid, 0..meta.size)
+            .await
+        {
+            Ok(b) => b,
+            Err(_) => return self.err(&p.errors.server_failure, Values::default()).await,
+        };
+        let v = Values {
+            msg: Some(i as u64 + 1),
+            octets: Some(meta.size),
+            ..Values::default()
+        };
+        let r = if top.is_some() {
+            &p.maildrop.top_ok
+        } else {
+            &p.maildrop.retr_ok
+        };
+        self.ok(r, v).await?;
+        let data: &[u8] = match top {
+            Some(k) => top_bytes(&raw, k),
+            None => &raw,
+        };
+        let mut at_start = true;
+        let mut out = Vec::with_capacity(RETR_CHUNK + RETR_CHUNK / 8);
+        for chunk in data.chunks(RETR_CHUNK) {
+            out.clear();
+            dot_stuff(chunk, &mut at_start, &mut out);
+            self.queue(&out).await?;
+        }
+        if !data.is_empty() && !data.ends_with(b"\n") {
+            self.queue(b"\r\n").await?;
+        }
+        self.queue(b".\r\n").await?;
+        if p.maildrop.retr_marks_seen && !meta.has_flag("\\Seen") {
+            let _ = store
+                .set_flags(
+                    &principal,
+                    MAILDROP,
+                    &[meta.uid],
+                    FlagOp::Add,
+                    &["\\Seen".to_owned()],
+                    true,
+                )
+                .await;
+        }
+        let sent = data.len() as u64;
+        self.stats.messages_read = self.stats.messages_read.saturating_add(1);
+        self.stats.content_bytes = self.stats.content_bytes.saturating_add(sent);
+        self.event(MailboxEventKind::MessagesRead {
+            folder: MAILDROP.into(),
+            uids: uid_ranges(&[meta.uid], 1),
+            messages: 1,
+            items: vec![match top {
+                Some(k) => format!("TOP {k}"),
+                None => "RETR".into(),
+            }],
+            content_bytes: sent,
+            full_messages: u32::from(top.is_none()),
+        });
+        Ok(())
+    }
+}
+
+impl SaslHost for Session {
+    fn exchange<'a>(&'a mut self, data: Option<&'a [u8]>) -> BoxFuture<'a, Step> {
+        Box::pin(async move {
+            let p = Arc::clone(&self.p);
+            let text = match data {
+                Some(d) => sasl::encode_b64(d),
+                None => p
+                    .auth
+                    .empty_continuation
+                    .render(&self.ctx(Values::default())),
+            };
+            let mut line = Vec::with_capacity(text.len() + 4);
+            line.extend_from_slice(b"+ ");
+            line.extend_from_slice(text.as_bytes());
+            line.extend_from_slice(b"\r\n");
+            if let Err(End(r)) = self.queue(&line).await {
+                self.pending_end = Some(r);
+                return Step::Stop;
+            }
+            match self
+                .read_line_timed(p.limits.auth_line_max, p.timeouts.auth_secs, "auth")
+                .await
+            {
+                Err(End(r)) => {
+                    self.pending_end = Some(r);
+                    Step::Stop
+                }
+                Ok(l) => {
+                    self.note_line(&l);
+                    if l.too_long {
+                        self.anomaly(
+                            AnomalyKind::OverLongLine,
+                            format!("SASL response of {} bytes", l.length),
+                            None,
+                        );
+                        return Step::BadBase64;
+                    }
+                    let c = sasl::trim_ws(&l.content);
+                    if c == b"*" {
+                        return Step::Cancel;
+                    }
+                    match sasl::decode_b64(c) {
+                        Ok(d) => Step::Data(d),
+                        Err(()) => Step::BadBase64,
+                    }
+                }
+            }
+        })
+    }
+
+    fn sasl_anomaly(&mut self, kind: AnomalyKind, detail: String) {
+        self.anomaly(kind, detail, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stuffing() {
+        let mut out = Vec::new();
+        let mut s = true;
+        dot_stuff(b".a\r\nb\r\n..c\r\n", &mut s, &mut out);
+        assert_eq!(out, b"..a\r\nb\r\n...c\r\n");
+        let mut out = Vec::new();
+        let mut s = true;
+        dot_stuff(b"x\r", &mut s, &mut out);
+        dot_stuff(b"\n.y", &mut s, &mut out);
+        assert_eq!(out, b"x\r\n..y");
+    }
+
+    #[test]
+    fn top_lines() {
+        let m = b"A: 1\r\nB: 2\r\n\r\nl1\r\nl2\r\nl3\r\n";
+        assert_eq!(top_bytes(m, 0), b"A: 1\r\nB: 2\r\n\r\n");
+        assert_eq!(top_bytes(m, 2), b"A: 1\r\nB: 2\r\n\r\nl1\r\nl2\r\n");
+        assert_eq!(top_bytes(m, 99), m);
+        assert_eq!(top_bytes(b"no header end", 1), b"no header end");
+    }
+}

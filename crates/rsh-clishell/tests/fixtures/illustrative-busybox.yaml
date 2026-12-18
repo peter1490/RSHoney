@@ -1,0 +1,365 @@
+# UNVERIFIED — not captured from a reference system
+#
+# A fictional embedded-Linux shell in the general style of a busybox `ash` login, written to
+# exercise the shell engine. Every text, status and layout below is illustrative and must
+# not be deployed: a real dialect is compiled from lab captures.
+name: illustrative-busybox
+provenance:
+  source: "UNVERIFIED — not captured from a reference system"
+  verified: false
+terminal:
+  newline: "\r\n"
+  submit_echo: "\r\n"
+  swallow_after_cr: [10, 0]
+  keymap:
+    "\r": submit
+    "\n": submit
+    "\x7f": erase
+    "\b": erase
+    "\x15": kill_line
+    "\x17": kill_word
+    "\x0b": kill_to_end
+    "\x01": home
+    "\x05": end
+    "\e[D": left
+    "\e[C": right
+    "\e[A": history_prev
+    "\e[B": history_next
+    "\e[H": home
+    "\e[F": end
+    "\e[3~": delete_forward
+    "\t": complete
+    "\x03": interrupt
+    "\x04": eof
+    "\x1a": ignore
+    "\x0c": redraw
+  texts:
+    erase: "\b \e[K"
+    left: "\b"
+    bell: "\a"
+    interrupt: "^C\r\n"
+    eof: "\r\n"
+    redraw: "\e[H\e[J"
+  default_size: {cols: 80, rows: 24}
+prompt: "{{ user }}@{{ hostname }}:{{ cwd_tilde }}{{ '#' if uid == 0 else '$' }} "
+banner: "\n\nBusyBox v1.00-illustrative built-in shell (ash)\n\n"
+shell_name: sh
+grammar:
+  posix: true
+  ansi_c_quotes: true
+  bash_parameter_ops: true
+  background_jobs: true
+bin_dirs: [/bin, /sbin, /usr/bin, /usr/sbin]
+env:
+  PATH: /usr/sbin:/usr/bin:/sbin:/bin
+  HOME: "{{ home }}"
+  SHELL: /bin/sh
+  USER: "{{ user }}"
+  LOGNAME: "{{ user }}"
+  TERM: vt102
+  PWD: "{{ cwd }}"
+commands:
+  cd: {kind: builtin}
+  pwd: {kind: builtin}
+  echo: {kind: builtin}
+  printf: {kind: builtin}
+  export: {kind: builtin}
+  unset: {kind: builtin}
+  env: {kind: builtin}
+  "true": {kind: builtin}
+  "false": {kind: builtin}
+  exit: {kind: builtin}
+  history: {kind: builtin}
+  which: {kind: builtin}
+  type: {kind: builtin}
+  command: {kind: builtin}
+  sleep: {kind: builtin}
+  ls: {kind: builtin}
+  cat: {kind: builtin}
+  head: {kind: builtin}
+  tail: {kind: builtin}
+  wc: {kind: builtin}
+  grep: {kind: builtin}
+  sort: {kind: builtin}
+  uniq: {kind: builtin}
+  cut: {kind: builtin}
+  tr: {kind: builtin}
+  awk: {kind: builtin}
+  base64: {kind: builtin}
+  touch: {kind: builtin}
+  mkdir: {kind: builtin}
+  rm: {kind: builtin}
+  rmdir: {kind: builtin}
+  cp: {kind: builtin}
+  mv: {kind: builtin}
+  chmod: {kind: builtin}
+  ln: {kind: builtin}
+  wget: {kind: builtin}
+  curl: {kind: builtin}
+  tftp: {kind: builtin}
+  ftpget: {kind: builtin}
+  sh: {kind: builtin}
+  ash: {kind: builtin, impl: sh}
+  source: {kind: builtin}
+  .: {kind: builtin, impl: source}
+  busybox: {kind: builtin}
+  nohup: {kind: builtin}
+  test: {kind: builtin}
+  "[": {kind: builtin, impl: test}
+  ":": {kind: builtin, impl: "true"}
+  read: {kind: builtin}
+  local: {kind: builtin}
+  return: {kind: builtin}
+  shift: {kind: builtin}
+  set: {kind: builtin}
+  break: {kind: builtin}
+  continue: {kind: builtin}
+  eval: {kind: builtin}
+  let: {kind: builtin}
+  jobs: {kind: builtin}
+  wait: {kind: builtin}
+  seq: {kind: builtin}
+  expr: {kind: builtin}
+  ll: {kind: alias, to: [ls, -l]}
+  whoami:
+    kind: template
+    variants: [{args: [], template: whoami}]
+  id:
+    kind: template
+    variants: [{args: [], template: id}]
+  hostname:
+    kind: template
+    variants: [{args: [], template: hostname}]
+  uname:
+    kind: template
+    variants:
+      - {args: [], template: uname_s}
+      - {args: [-s], template: uname_s}
+      - {args: [-a], template: uname_a}
+      - {args: [-m], template: uname_m}
+      - {args: [-r], template: uname_r}
+  ps:
+    kind: template
+    variants: [{args_regex: "(|w|aux|-ef)", template: ps}]
+  netstat:
+    kind: template
+    variants: [{args_regex: "-[antulp]+", template: netstat}]
+  uptime:
+    kind: template
+    variants: [{args: [], template: uptime}]
+  reboot: {kind: miss}
+  iptables: {kind: miss}
+templates:
+  ls_long: |
+    {% if is_dir %}
+    total {{ total }}
+    {% endif %}
+    {% for e in entries %}
+    {{ e.mode }} {{ e.nlink|rjust(widths.nlink) }} {{ e.owner|ljust(widths.owner) }} {{ e.group|ljust(widths.group) }} {{ (e.size_h if flags.h else e.size)|rjust(widths.size_h if flags.h else widths.size) }} {{ e.date }} {{ e.display }}{{ ' -> ' ~ e.target if e.target else '' }}
+    {% endfor %}
+  whoami: "{{ user }}\n"
+  hostname: "{{ hostname }}\n"
+  id: "uid={{ uid }}({{ user }}) gid={{ gid }}({{ (user_groups|first).name if user_groups else gid }}){% if user_groups|length > 1 %} groups={% for g in user_groups %}{{ g.gid }}({{ g.name }}){{ ',' if not loop.last else '' }}{% endfor %}{% endif %}{{ '' }}\n"
+  uname_s: "Linux\n"
+  uname_m: "{{ facts.machine }}\n"
+  uname_r: "{{ facts.kernel }}\n"
+  uname_a: "Linux {{ hostname }} {{ facts.kernel }} {{ facts.kernel_build }} {{ facts.machine }} GNU/Linux\n"
+  uptime: " {{ now|strftime('%H:%M:%S', facts.tz_offset, facts.tz_name) }} up {{ ((now - facts.boot_time) // 86400) }} days, load average: {{ facts.load }}\n"
+  ps: |
+    {{ 'PID'|rjust(5) }} USER       VSZ STAT COMMAND
+    {% for p in facts.processes %}
+    {{ (p.pid|string)|rjust(5) }} {{ p.user|ljust(8) }} {{ (p.vsz|string)|rjust(5) }} {{ p.stat|ljust(4) }} {{ p.cmd }}
+    {% endfor %}
+  netstat: |
+    Active Internet connections (servers and established)
+    Proto Recv-Q Send-Q Local Address           Foreign Address         State
+    {% for c in facts.sockets %}
+    {{ c.proto|ljust(5) }} {{ '0'|rjust(6) }} {{ '0'|rjust(6) }} {{ c.local|ljust(23) }} {{ c.remote|ljust(23) }} {{ c.state }}
+    {% endfor %}
+texts:
+  command_not_found: "-sh: {{ name }}: not found\n"
+  syntax_error: "-sh: syntax error: unexpected \"{{ token }}\"\n"
+  unterminated: "-sh: syntax error: unterminated {{ what }}\n"
+  ambiguous_redirect: "-sh: {{ path }}: ambiguous redirect\n"
+  exec_not_found: "-sh: {{ path }}: not found\n"
+  exec_is_directory: "-sh: {{ path }}: Permission denied\n"
+  exec_permission_denied: "-sh: {{ path }}: Permission denied\n"
+  cannot_execute_binary: "{{ cmd }}: {{ path }}: cannot execute binary file\n"
+  exec_script: ""
+  exec_script_other: "-sh: {{ path }}: not found\n"
+  exec_elf: "Segmentation fault\n"
+  exec_elf_foreign: "-sh: {{ path }}: not found\n"
+  exec_other: "-sh: {{ path }}: Exec format error\n"
+  redirect.no_such_file: "-sh: can't create {{ path }}: nonexistent directory\n"
+  redirect.not_a_directory: "-sh: can't create {{ path }}: nonexistent directory\n"
+  redirect.permission_denied: "-sh: can't create {{ path }}: Permission denied\n"
+  redirect.is_a_directory: "-sh: can't create {{ path }}: Is a directory\n"
+  no_such_file: "{{ cmd }}: {{ path }}: No such file or directory\n"
+  not_a_directory: "{{ cmd }}: {{ path }}: Not a directory\n"
+  is_a_directory: "{{ cmd }}: {{ path }}: Is a directory\n"
+  permission_denied: "{{ cmd }}: {{ path }}: Permission denied\n"
+  file_exists: "{{ cmd }}: {{ path }}: File exists\n"
+  directory_not_empty: "{{ cmd }}: {{ path }}: Directory not empty\n"
+  no_space: "{{ cmd }}: {{ path }}: No space left on device\n"
+  symlink_loop: "{{ cmd }}: {{ path }}: Too many levels of symbolic links\n"
+  file_too_large: "{{ cmd }}: {{ path }}: File too large\n"
+  invalid_argument: "{{ cmd }}: {{ path }}: Invalid argument\n"
+  read_only: "{{ cmd }}: {{ path }}: Read-only file system\n"
+  invalid_option: "{{ cmd }}: invalid option -- '{{ option|replace('-', '') }}'\nBusyBox v1.00-illustrative multi-call binary.\n"
+  missing_operand: "BusyBox v1.00-illustrative multi-call binary.\n\nUsage: {{ cmd }} ...\n"
+  usage: "BusyBox v1.00-illustrative multi-call binary.\n\nUsage: {{ cmd }} ...\n"
+  cd.no_such_file: "-sh: cd: can't cd to {{ path }}: No such file or directory\n"
+  cd.not_a_directory: "-sh: cd: can't cd to {{ path }}: Not a directory\n"
+  cd.permission_denied: "-sh: cd: can't cd to {{ path }}: Permission denied\n"
+  cd.oldpwd_not_set: "-sh: cd: OLDPWD not set\n"
+  ls.no_such_file: "ls: {{ path }}: No such file or directory\n"
+  ls.cannot_open_dir: "ls: can't open '{{ path }}': Permission denied\n"
+  export.list: "{% for k, v in env|items %}export {{ k }}='{{ v }}'\n{% endfor %}"
+  export.invalid_identifier: "-sh: export: {{ name }}: bad variable name\n"
+  exit.numeric_required: "-sh: exit: Illegal number: {{ arg }}\n"
+  history.line: "{{ (n|string)|rjust(4) }} {{ line }}\n"
+  which.not_found: ""
+  type.builtin: "{{ name }} is a shell builtin\n"
+  type.file: "{{ name }} is {{ path }}\n"
+  type.not_found: "{{ name }}: not found\n"
+  sleep.invalid_number: "sleep: invalid number '{{ arg }}'\n"
+  head.file_header: "{{ '' if first else '\n' }}==> {{ path }} <==\n"
+  head.stdin_name: "standard input"
+  grep.stdin_name: "(standard input)"
+  head.invalid_number: "head: invalid number '{{ arg }}'\n"
+  tail.invalid_number: "tail: invalid number '{{ arg }}'\n"
+  wc.line: "{% if flags.l %}{{ (counts.lines|string)|rjust(9) }}{% endif %}{% if flags.w %}{{ (counts.words|string)|rjust(10) }}{% endif %}{% if flags.c %}{{ (counts.bytes|string)|rjust(10) }}{% endif %}{% if total %} total{% elif path %} {{ path }}{% endif %}{{ '' }}\n"
+  grep.bad_regex: "grep: bad regex '{{ pattern }}'\n"
+  cut.invalid_list: "cut: invalid list '{{ list }}'\n"
+  base64.invalid_input: "base64: invalid input\n"
+  rm.preserve_root: "rm: can't remove '{{ path }}'\n"
+  rm.is_a_directory: "rm: '{{ path }}' is a directory\n"
+  cp.omitting_directory: "cp: omitting directory '{{ path }}'\n"
+  chmod.invalid_mode: "chmod: invalid mode '{{ mode }}'\n"
+  chmod.not_permitted: "chmod: {{ path }}: Operation not permitted\n"
+  mkdir.file_exists: "mkdir: can't create directory '{{ path }}': File exists\n"
+  wget.missing_url: "BusyBox v1.00-illustrative multi-call binary.\n\nUsage: wget [-c|--continue] [-q|--quiet] [-O|--output-document FILE] URL...\n"
+  wget.bad_url: "wget: not an http or ftp url: {{ url }}\n"
+  wget.default_name: "index.html"
+  wget.fetched: "Connecting to {{ host }}{{ ':' ~ port if port else '' }}\n{{ file|ljust(20) }} 100% |*******************************| {{ size }}  0:00:00 ETA\n"
+  wget.http_error: "Connecting to {{ host }}\nwget: server returned error: HTTP/1.1 {{ status }} {{ reason }}\n"
+  wget.resolve_failed: "wget: bad address '{{ host }}'\n"
+  wget.connection_refused: "Connecting to {{ host }}\nwget: can't connect to remote host: Connection refused\n"
+  wget.timed_out: "Connecting to {{ host }}\nwget: download timed out\n"
+  wget.unsupported: "wget: not an http or ftp url: {{ url }}\n"
+  curl.missing_url: "curl: try 'curl --help' for more information\n"
+  curl.bad_url: "curl: (3) URL using bad/illegal format or missing URL\n"
+  curl.progress: "  % Total    % Received\n100  {{ size }}  100  {{ size }}\n"
+  curl.http_error: "curl: (22) The requested URL returned error: {{ status }}\n"
+  curl.no_remote_name: "curl: Remote file name has no length!\n"
+  curl.resolve_failed: "curl: (6) Could not resolve host: {{ host }}\n"
+  curl.connection_refused: "curl: (7) Failed to connect to {{ host }} port {{ port or 80 }}: Connection refused\n"
+  curl.timed_out: "curl: (28) Connection timed out\n"
+  curl.unsupported: "curl: (1) Protocol \"{{ scheme }}\" not supported\n"
+  tftp.fetched: ""
+  tftp.resolve_failed: "tftp: bad address '{{ host }}'\n"
+  tftp.connection_refused: "tftp: read error: Connection refused\n"
+  tftp.timed_out: "tftp: timeout\n"
+  tftp.http_error: "tftp: server error: (1) File not found\n"
+  tftp.unsupported: "tftp: unsupported\n"
+  tftp.put_fetched: ""
+  tftp.put_connection_refused: "tftp: read error: Connection refused\n"
+  tftp.put_resolve_failed: "tftp: bad address '{{ host }}'\n"
+  tftp.put_timed_out: "tftp: timeout\n"
+  tftp.put_http_error: "tftp: server error\n"
+  tftp.put_unsupported: "tftp: unsupported\n"
+  ftpget.fetched: ""
+  ftpget.resolve_failed: "ftpget: bad address '{{ host }}'\n"
+  ftpget.connection_refused: "ftpget: can't connect to remote host: Connection refused\n"
+  ftpget.timed_out: "ftpget: timeout\n"
+  ftpget.http_error: "ftpget: unexpected server response\n"
+  ftpget.unsupported: "ftpget: unsupported\n"
+  sh.c_requires_arg: "sh: -c requires an argument\n"
+  sh.exec_not_found: "sh: can't open '{{ path }}': No such file or directory\n"
+  busybox.usage: "BusyBox v1.00-illustrative multi-call binary.\nUsage: busybox [function [arguments]...]\n"
+  busybox.applet_not_found: "{{ applet }}: applet not found\n"
+  nohup.notice: "nohup: appending output to nohup.out\n"
+  not_captured: ""
+  syntax_error_eof: "-sh: syntax error: unexpected end of file (expecting \"{{ expecting }}\")\n"
+  arith_syntax_error: "-sh: arithmetic syntax error\n"
+  arith_division_by_zero: "-sh: divide by zero\n"
+  arith_recursion_limit: "-sh: expression recursion loop detected\n"
+  parameter_null: "-sh: {{ name }}: {{ message or ('parameter not set' if unset else 'parameter null') }}\n"
+  parameter_unset: "-sh: {{ name }}: parameter not set\n"
+  parameter_assign: "-sh: {{ name }}: bad variable name\n"
+  bad_substitution: "-sh: syntax error: bad substitution\n"
+  substring_negative: "-sh: syntax error: bad substitution\n"
+  nesting_limit: "-sh: nesting too deep\n"
+  xtrace_prefix: "+ "
+  job_started: "[{{ n }}] {{ pid }}\n"
+  job_done: "[{{ n }}]{{ mark }}  Done{{ '' if status == 0 else '(' ~ status ~ ')' }}                    {{ command }}\n"
+  jobs.line: "[{{ n }}]{{ mark }}  {{ 'Running' if running else 'Done' }}                 {{ command }}\n"
+  wait.no_such_job: "-sh: wait: pid {{ job }} is not a child of this shell\n"
+  test.missing_bracket: "-sh: [: missing ]\n"
+  test.integer_expected: "-sh: {{ cmd }}: {{ arg }}: bad number\n"
+  test.unary_expected: "-sh: {{ cmd }}: {{ op }}: unexpected operator\n"
+  test.binary_expected: "-sh: {{ cmd }}: {{ op }}: unexpected operator\n"
+  test.too_many_arguments: "-sh: {{ cmd }}: syntax error\n"
+  return.not_in_function: ""
+  return.numeric_required: "-sh: return: Illegal number: {{ arg }}\n"
+  break.not_in_loop: ""
+  continue.not_in_loop: ""
+  break.loop_count: "-sh: break: Illegal number: {{ arg }}\n"
+  continue.loop_count: "-sh: continue: Illegal number: {{ arg }}\n"
+  local.not_in_function: "-sh: local: not in a function\n"
+  invalid_identifier: "-sh: {{ cmd }}: {{ name }}: bad variable name\n"
+  shift.out_of_range: "-sh: shift: can't shift that many\n"
+  shift.numeric_required: "-sh: shift: Illegal number: {{ arg }}\n"
+  set.line: "{{ name }}='{{ value }}'\n"
+  set.option_line: "{{ option|ljust(16) }}{{ 'on' if on else 'off' }}\n"
+  set.invalid_option_name: "-sh: set: Illegal option -o {{ option }}\n"
+  set.invalid_option: "-sh: set: Illegal option {{ option }}\n"
+  let.usage: "-sh: let: expression expected\n"
+  seq.invalid_number: "seq: invalid number '{{ arg }}'\n"
+  seq.zero_increment: "seq: invalid increment\n"
+  expr.division_by_zero: "expr: division by zero\n"
+  expr.non_integer: "expr: non-numeric argument\n"
+statuses:
+  command_not_found: 127
+  syntax_error: 2
+  syntax_error_eof: 2
+  interrupted: 130
+  unterminated: 2
+  exec_not_found: 127
+  exec_script_other: 127
+  exec_elf: 139
+  exec_elf_foreign: 127
+  exec_other: 126
+  invalid_option: 1
+  ls.no_such_file: 1
+  ls.cannot_open_dir: 1
+  wget.fetched: 0
+  wget.http_error: 1
+  curl.resolve_failed: 6
+  curl.connection_refused: 7
+  curl.timed_out: 28
+  busybox.applet_not_found: 127
+options:
+  type.builtins: [cd, echo, export, unset, exit, history, type, command, true, false, pwd, printf, ., source, test, "[", ":", read, local, return, shift, set, break, continue, eval, let, jobs, wait]
+  base64.wrap: 76
+  nohup.file: nohup.out
+  uniq.count_format: "%7d "
+  wget.existing: error
+  wget.delay_ms: 400
+  wget.jitter_ms: 200
+  busybox.applets: [ls, cat, echo, wget, tftp, ftpget, sh, ash, cp, mv, rm, mkdir, chmod, ps, uname, id, hostname, sleep, grep, head, tail, wc, sort, uniq, cut, tr, awk, base64, touch, ln, rmdir, pwd, env, true, false, netstat, uptime, nohup, whoami]
+ls:
+  long_template: ls_long
+  date_recent: "%b %e %H:%M"
+  date_old: "%b %e  %Y"
+  recent_secs: 15552000
+  sort: bytewise
+  column_gap: 2
+  dir_header: "{{ path }}:\n"
+exec:
+  script: interpret
+  shells: [sh, ash, bash, busybox]
+echo:
+  escapes_by_default: false
+  options: true
+  hex_escapes: true

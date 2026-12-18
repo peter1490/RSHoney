@@ -1,0 +1,17 @@
+[package]
+name = "rsh-example-session-counter"
+description = "Example RSHoney handler: a per-session counter that changes its answer after a threshold"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rsh-handler-sdk = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,54 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative persona of an invented directory server for the farm's svc-directory tests.
+# Names are under the reserved `.example` domain; the passwords are test bait for invented
+# honey accounts, not secrets of any system. Nothing here was observed.
+persona: dc-01
+host:
+  hostname: dc01
+  fqdn: dc01.corp.example
+  netbios_name: DC01
+  dns_domain: corp.example
+  netbios_domain: CORP
+  forest: corp.example
+os:
+  family: illustrative
+  name: Illustrative Directory Server
+  version: "1.0"
+timezone: UTC
+install_date: 2025-11-02T10:00:00Z
+last_boot: 2026-02-27T08:00:00Z
+certificates:
+  - id: ldap
+    template: illustrative-chain-rsa
+    subject_cn: dc01.corp.example
+    subject_alt_names: [dc01.corp.example, corp.example]
+    not_before: 2026-01-01T00:00:00Z
+    not_after: 2030-01-01T00:00:00Z
+accounts:
+  - username: alice
+    domain: CORP
+    password: Winter-Alpha-2026!
+    role: user
+    honey: true
+    services: [ldap, kerberos]
+  - username: svc-backup
+    domain: CORP
+    password: Roast-Backup-2026
+    role: service
+    honey: true
+    services: [ldap, kerberos]
+  - username: legacy.scanner
+    domain: CORP
+    password: Roast-Legacy-2026
+    role: service
+    honey: true
+    services: [kerberos]
+  - username: bob
+    domain: CORP
+    password: bob-Password-1
+    role: user
+    honey: false
+    services: [ldap]
+facts:
+  directory:
+    site: Default-Site-Example
