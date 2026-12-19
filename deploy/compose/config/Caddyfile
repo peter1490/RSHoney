@@ -1,0 +1,72 @@
+# Gateway of the single-host deployment (deploy/compose).
+#
+# rsh-api and the `seed`/`cli` jobs share this container's network namespace,
+# so 127.0.0.1:8081 below is the API. This container is on the `ui` and
+# `platform` networks, never on the farm's. Two sites:
+#
+#   :{$RSH_UI_PORT}  people: console, API and Dex on one origin, plain HTTP.
+#                    Published on the host's 127.0.0.1 only (SSH tunnel from
+#                    elsewhere). The OIDC issuer is http://127.0.0.1:PORT/dex,
+#                    which the API also reaches here, on its own loopback.
+#   :8444            the node routes of the API only, for node-gateway (which
+#                    terminates the farm's TLS, node-gateway.Caddyfile) on the
+#                    platform network. Not published on the host.
+{
+	admin off
+	auto_https off
+	persist_config off
+	log {
+		output stdout
+		format json
+		level WARN
+	}
+	servers {
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
+	}
+}
+
+:{$RSH_UI_PORT} {
+	request_body {
+		max_size 16MB
+	}
+	handle /dex/* {
+		# The console signs in through a pop-up that goes console -> Dex -> console
+		# callback, and talks to it through window.opener. The console's pages are
+		# cross-origin isolated (COOP same-origin + COEP require-corp): a Dex page
+		# without the same two headers would move the pop-up to another browsing
+		# context group and cut it off from the console ("The sign-in window was
+		# closed"). Dex is on the console's origin here, so it can match them.
+		reverse_proxy oidc:5556 {
+			header_down Cross-Origin-Opener-Policy "same-origin"
+			header_down Cross-Origin-Embedder-Policy "require-corp"
+			header_down Cross-Origin-Resource-Policy "same-origin"
+		}
+	}
+	handle /api/* {
+		# Server-sent events (live sessions) must not be buffered.
+		reverse_proxy 127.0.0.1:8081 {
+			flush_interval -1
+		}
+	}
+	handle /taxii2/* {
+		reverse_proxy 127.0.0.1:8081
+	}
+	handle {
+		reverse_proxy console:8080
+	}
+}
+
+:8444 {
+	request_body {
+		max_size 1MB
+	}
+	handle /api/v1/nodes/* {
+		reverse_proxy 127.0.0.1:8081
+	}
+	handle {
+		respond 404
+	}
+}

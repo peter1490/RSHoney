@@ -1,0 +1,18 @@
+# Alert engine of the single-host deployment (deploy/compose): rsh-alert's EngineConfig
+# (reference: crates/rsh-alert/README.md). Omitted keys keep the engine's defaults.
+#
+# The local demo's file (deploy/dev/demo/workers/illustrative-alert-engine.yaml) has tiny
+# limits so that tests reach them (300 open alerts). These are sized for an internet-facing
+# host whose workers have 1 GB of memory (compose.yaml). Not tuned on real traffic.
+
+# An alert with no new activity for this long closes by itself (default 24h).
+auto_close: 24h
+# Reminders while an alert keeps firing; the last interval repeats (default).
+renotify: [15m, 1h, 4h, 1d]
+limits:
+  # Open alerts kept; past it the least recently updated one closes as `evicted`.
+  max_open_alerts: 20000
+  # Alerts remembered after closing (for reopening and lookups).
+  max_closed_index: 20000
+  # Groups per rule (deduplication and threshold keys, first-seen values).
+  max_groups_per_rule: 20000

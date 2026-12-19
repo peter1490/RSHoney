@@ -1,0 +1,38 @@
+# Node gateway of the single-host deployment (deploy/compose).
+#
+# The farm's only way to the control plane: TLS with the init job's local CA
+# (certificate for DNS:node-gateway), the API's node routes only, forwarded to
+# the gateway's node site (gateway:8444, platform network). This container is on
+# the `farm` and `platform` networks; the gateway that serves the console, the
+# API and sign-in is not on the farm's network at all.
+{
+	admin off
+	auto_https off
+	persist_config off
+	log {
+		output stdout
+		format json
+		level WARN
+	}
+	servers {
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
+	}
+}
+
+:8443 {
+	tls /etc/rsh/tls/node-gateway.pem /etc/rsh/tls/node-gateway.key {
+		protocols tls1.2 tls1.3
+	}
+	request_body {
+		max_size 1MB
+	}
+	handle /api/v1/nodes/* {
+		reverse_proxy gateway:8444
+	}
+	handle {
+		respond 404
+	}
+}

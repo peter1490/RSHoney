@@ -1,0 +1,82 @@
+# Dex: sign-in for the single-host deployment (deploy/compose).
+#
+# The image's entrypoint renders this file with gomplate before Dex reads it:
+# the getenv calls take their values from compose.yaml, itself fed by .env
+# (setup.sh generates the two password hashes, bcrypt).
+#
+# Two local accounts with the Admin role: the API's two-person rule (releasing
+# a kill switch, for example) needs a second person. Add people below with a
+# `groups` list from docs/05 §4 (rsh-viewer, rsh-analyst, rsh-intel,
+# rsh-detection, rsh-deception, rsh-admin, rsh-auditor), or replace the
+# password database with a connector to your organisation's identity provider
+# (https://dexidp.io/docs/connectors/). Dex has no MFA here.
+
+issuer: {{ getenv "RSH_OIDC_ISSUER" }}
+
+storage:
+  # Sessions and refresh tokens are lost on restart; people sign in again.
+  type: memory
+
+web:
+  http: 0.0.0.0:5556
+  headers:
+    X-Frame-Options: DENY
+    X-Content-Type-Options: nosniff
+    Referrer-Policy: no-referrer
+
+telemetry:
+  http: 0.0.0.0:5558
+
+logger:
+  level: info
+  format: json
+
+oauth2:
+  skipApprovalScreen: true
+  responseTypes: [code]
+  pkce:
+    enforce: true
+    codeChallengeMethodsSupported: [S256]
+
+expiry:
+  idTokens: 1h
+  signingKeys: 24h
+  refreshTokens:
+    validIfNotUsedFor: 12h
+    absoluteLifetime: 24h
+
+enablePasswordDB: true
+
+staticClients:
+  # Console (single-page app on the gateway's origin): public client,
+  # authorization code + PKCE. Without redirectURIs Dex accepts loopback
+  # redirects only (http://127.0.0.1:*/...), which is where the console is.
+  - id: rsh-console
+    name: RSHoney console
+    public: true
+
+  # rsh CLI: public client, device authorization grant.
+  - id: rsh-cli
+    name: RSHoney CLI
+    public: true
+
+  # API audience: console and CLI request `audience:server:client_id:rsh-api`.
+  - id: rsh-api
+    name: RSHoney API
+    secret: {{ getenv "RSH_OIDC_API_CLIENT_SECRET" }}
+    trustedPeers: [rsh-console, rsh-cli]
+
+staticPasswords:
+  - email: {{ getenv "RSH_ADMIN_EMAIL" }}
+    username: admin
+    name: Administrator
+    userID: 6f1d2a4e-6a3b-4c55-9a51-000000000001
+    hash: "{{ getenv "RSH_ADMIN_PASSWORD_HASH" }}"
+    groups: [rsh-admin]
+
+  - email: {{ getenv "RSH_APPROVER_EMAIL" }}
+    username: approver
+    name: Second administrator (two-person rule)
+    userID: 6f1d2a4e-6a3b-4c55-9a51-000000000002
+    hash: "{{ getenv "RSH_APPROVER_PASSWORD_HASH" }}"
+    groups: [rsh-admin]

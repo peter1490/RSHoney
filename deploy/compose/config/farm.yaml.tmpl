@@ -1,0 +1,88 @@
+# UNVERIFIED — not captured from a reference system
+#
+# rsh-farm configuration of the single-host deployment (deploy/compose).
+# Rendered by the `init` job (bootstrap/init.sh) into the farm-config volume:
+# `${NAME}` comes from the job's environment; a missing one stops the job.
+#
+# The catalogue is the local demo's (deploy/dev/demo) and the engines'
+# illustrative fixtures, mounted read-only by compose.yaml: personas and
+# descriptors written from memory, not captured from real products.
+#
+# The decoys' addresses (config/fleet.yaml.tmpl): RSH_DECOY_ADDRESS for files-01,
+# documentation addresses for the others. The farm binds all of them on every
+# interface of its container; compose.yaml publishes the ports on RSH_DECOY_BIND.
+#
+# What the farm holds: the NATS farm user (publish-only, rsh.farm.> only), its
+# own object-store key (write recordings only; bootstrap/storage.sh) and its
+# node token. The desired state comes through node-gateway, the only route to
+# the control plane. Decoy egress stays deny_all (the API's default), and the
+# farm's network has no route out of the host (compose.yaml, networks.farm).
+node:
+  name: ${RSH_FARM_NODE}
+  state_dir: /var/lib/rsh-farm/state
+desired_state:
+  # node-gateway: TLS from the init job's local CA, the API's node routes only.
+  url: https://node-gateway:8443/api/v1/nodes/desired-state
+  ca_file: /run/rsh/farm/ca.pem
+  token_file: /run/rsh/farm/node-token
+  poll_interval_ms: 2000
+  timeout_ms: 5000
+  trusted_keys:
+    "${SIGNING_KEY_ID}": "${SIGNING_PUBLIC_KEY}"
+catalog:
+  personas_dir: /etc/rsh/demo/catalog/personas
+  bundles:
+    "illustrative-gateway@4.2.1": /etc/rsh/fixtures/profile/illustrative-gateway
+  require_bundle_signature: false
+  tls_personas:
+    illustrative-modern: /etc/rsh/fixtures/tls/illustrative-modern.yaml
+  certificates:
+    illustrative-chain-rsa: /etc/rsh/fixtures/tls/illustrative-chain-rsa.yaml
+  descriptors_dir: /etc/rsh/demo/catalog/descriptors
+  descriptors:
+    ssh-persona:
+      illustrative-modern: /etc/rsh/fixtures/ssh/illustrative-modern.yaml
+    shell-dialect:
+      illustrative-busybox: /etc/rsh/fixtures/clishell/illustrative-busybox.yaml
+    ftp-persona:
+      illustrative-kestrel: /etc/rsh/fixtures/ftp/illustrative-kestrel.yaml
+    smtp-persona:
+      illustrative-postfix-like: /etc/rsh/fixtures/smtp/illustrative-postfix-like.yaml
+    mailbox-seed:
+      illustrative-mailbox: /etc/rsh/fixtures/mailbox/illustrative-mailbox.yaml
+    redis-seed:
+      illustrative-seed: /etc/rsh/fixtures/redis/illustrative-seed.yaml
+frontend:
+  kind: socket
+  bind_map:
+    198.51.100.10: 0.0.0.0
+    198.51.100.11: 0.0.0.0
+    # files-01: the host's address, not the container's.
+    ${RSH_DECOY_ADDRESS}: 0.0.0.0
+    198.51.100.13: 0.0.0.0
+    198.51.100.14: 0.0.0.0
+  data_listeners:
+    # FTP passive data ports: published 1:1 on the host (PASV announces them).
+    port_min: ${RSH_FTP_DATA_MIN}
+    port_max: ${RSH_FTP_DATA_MAX}
+limits:
+  max_session_ms: 300000
+  drain_deadline_ms: 3000
+bus:
+  kind: nats
+  subject_prefix: rsh.farm
+recorder:
+  sink:
+    kind: s3
+    endpoint: http://s3:9000
+    region: ${RSH_S3_REGION}
+    bucket: rsh-captures
+    # The farm's own user (init.sh creates the key, storage.sh the user and its policy).
+    access_key_id_file: /run/rsh/farm/s3-access-key-id
+    secret_access_key_file: /run/rsh/farm/s3-secret-access-key
+    spool:
+      dir: /var/lib/rsh-farm/object-spool
+safety:
+  decoy_kill_dir: /var/lib/rsh-farm/kill
+ops:
+  listen: 127.0.0.1:9101
