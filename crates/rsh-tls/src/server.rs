@@ -89,8 +89,8 @@ pub struct HandshakeInfo {
     pub sni_matched: bool,
     /// Whether the extended master secret (RFC 7627) was used (TLS ≤ 1.2).
     pub extended_master_secret: bool,
-    /// Whether a cached TLS ≤ 1.2 session was resumed (abbreviated handshake, by session ID
-    /// or ticket).
+    /// Whether a cached session was resumed: an abbreviated TLS ≤ 1.2 handshake (by session
+    /// ID or ticket), or TLS 1.3 with one of our tickets as PSK.
     pub resumed: bool,
     /// Whether RFC 5746 secure renegotiation was negotiated (TLS ≤ 1.2).
     pub secure_renegotiation: bool,
@@ -104,8 +104,8 @@ pub struct HandshakeInfo {
 #[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct AcceptOptions {
-    /// Shared store of TLS ≤ 1.2 sessions. Without it every handshake is a full one, whatever
-    /// the persona's resumption rules.
+    /// Shared store of resumable sessions (TLS ≤ 1.2 sessions, TLS 1.3 tickets). Without it
+    /// every handshake is a full one, whatever the persona's resumption rules.
     pub session_cache: Option<Arc<SessionCache>>,
     /// Receives post-handshake events of the connection (renegotiation attempts).
     pub observer: Option<Arc<dyn TlsObserver>>,
@@ -129,7 +129,7 @@ impl AcceptOptions {
         Self::default()
     }
 
-    /// Resumes TLS ≤ 1.2 sessions from (and stores them in) `cache`.
+    /// Resumes sessions from (and stores them in) `cache`, as the persona allows.
     pub fn with_session_cache(mut self, cache: Arc<SessionCache>) -> Self {
         self.session_cache = Some(cache);
         self
@@ -264,24 +264,26 @@ async fn accept_inner<S: rsh_base::Io>(
                 hello_retry = info.hello_retry,
                 "TLS handshake completed"
             );
+            let rules = &persona.post_handshake;
             let reneg = (est.version < 0x0304
-                && persona.post_handshake.client_renegotiation != RenegotiationPolicy::Refuse)
-                .then(|| {
-                    let (p, i, e) = owned.unwrap_or_else(|| {
-                        let derived: Arc<dyn Env> = Arc::new(DerivedEnv::from_env(env));
-                        (
-                            Arc::new(persona.clone()),
-                            Arc::new(identity.clone()),
-                            derived,
-                        )
-                    });
-                    RenegCtx {
-                        persona: p,
-                        identity: i,
-                        env: e,
-                        cache: options.session_cache.clone(),
-                    }
+                && (rules.client_renegotiation != RenegotiationPolicy::Refuse
+                    || rules.hello_request.is_some()))
+            .then(|| {
+                let (p, i, e) = owned.unwrap_or_else(|| {
+                    let derived: Arc<dyn Env> = Arc::new(DerivedEnv::from_env(env));
+                    (
+                        Arc::new(persona.clone()),
+                        Arc::new(identity.clone()),
+                        derived,
+                    )
                 });
+                RenegCtx {
+                    persona: p,
+                    identity: i,
+                    env: e,
+                    cache: options.session_cache.clone(),
+                }
+            });
             let observer = match (&options.observer, &options.conn) {
                 (Some(o), Some(c)) => Some((o.clone(), c.clone())),
                 _ => None,
@@ -380,7 +382,7 @@ async fn run<S: rsh_base::Io>(
         ));
     }
     if version >= 0x0304 {
-        tls13::handshake(conn, identity, ch).await
+        tls13::handshake(conn, identity, ch, cache).await
     } else {
         tls12::handshake(conn, identity, &ch, version, cache).await
     }

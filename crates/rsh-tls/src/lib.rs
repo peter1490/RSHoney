@@ -58,11 +58,16 @@ mod kx;
 mod negotiate;
 pub mod persona;
 pub mod probe;
+mod psk;
 mod record;
+#[cfg(test)]
+mod scenario_tests;
 mod server;
 pub mod session;
 pub mod stream;
 mod suites;
+#[cfg(test)]
+mod testclient;
 mod tls12;
 mod tls13;
 mod upgrader;

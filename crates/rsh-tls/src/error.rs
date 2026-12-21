@@ -70,6 +70,10 @@ pub enum TlsErrorKind {
     BadKeyExchange,
     /// The client's Finished did not verify.
     BadFinished,
+    /// A `pre_shared_key` extension that is malformed or not last.
+    BadPreSharedKey,
+    /// The binder of one of our tickets did not verify.
+    BadPskBinder,
     /// A renegotiation ClientHello with a missing or wrong RFC 5746 binding.
     RenegotiationInfoMismatch,
     /// Resumption of an extended-master-secret session without the extension (RFC 7627).

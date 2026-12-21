@@ -57,6 +57,9 @@ pub struct TlsPersona {
     /// TLS 1.3 `EncryptedExtensions`, in wire order.
     #[serde(default)]
     pub encrypted_extensions: Vec<ExtensionRule>,
+    /// `EncryptedExtensions` of a resumed (PSK) handshake, when it differs.
+    #[serde(default)]
+    pub encrypted_extensions_resumption: Option<Vec<ExtensionRule>>,
     /// TLS 1.3 `HelloRetryRequest` behaviour.
     #[serde(default)]
     pub hello_retry: HelloRetryRules,
@@ -223,7 +226,10 @@ pub enum When {
 /// * any other type: body is `data` (default empty).
 ///
 /// Types whose behaviour the engine does not implement (`encrypt_then_mac`, `early_data`,
-/// `pre_shared_key`, `next_protocol_negotiation`) are rejected by [`TlsPersona::validate`].
+/// `next_protocol_negotiation`) are rejected by [`TlsPersona::validate`]. `pre_shared_key`
+/// is accepted only in `server_hello.tls13_extensions`, where
+/// `sessions.tls13_psk_resumption` requires it: it places the selected identity of a
+/// resumed handshake.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionRule {
@@ -456,6 +462,17 @@ pub enum SniAck {
     Any,
 }
 
+/// How often a TLS 1.3 ticket is honoured.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketUse {
+    /// Until it expires or leaves the cache.
+    #[default]
+    Reusable,
+    /// Once: a second offer of the same ticket gets a full handshake.
+    SingleUse,
+}
+
 /// Session identifiers and tickets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -497,6 +514,36 @@ pub struct SessionRules {
     /// (RFC 7627 §5.3). `continue`: perform a full handshake instead.
     #[serde(default = "continue_")]
     pub ems_mismatch: Reaction,
+    /// Resume TLS 1.3 sessions (`psk_dhe_ke`) from the tickets this server issued. Needs a
+    /// session cache and `pre_shared_key` in `server_hello.tls13_extensions`. Off: offered
+    /// PSKs are ignored.
+    #[serde(default)]
+    pub tls13_psk_resumption: bool,
+    /// Whether a TLS 1.3 ticket may be used more than once.
+    #[serde(default)]
+    pub tls13_ticket_use: TicketUse,
+    /// Do not resume when the ticket age the client reports is further than this from the
+    /// server's. Unset: the reported age is not compared (the lifetime still applies).
+    #[serde(default)]
+    pub tls13_ticket_age_tolerance_ms: Option<u32>,
+    /// `NewSessionTicket` messages after a resumed handshake (unset: `tls13_ticket_count`).
+    #[serde(default)]
+    pub tls13_ticket_count_on_resumption: Option<u8>,
+    /// Seconds after the full handshake until which its tickets, and those issued on resuming
+    /// with them, are honoured. Unset: `tls13_ticket_lifetime`, as the TLS 1.2 path counts
+    /// from the full handshake. 0: no such limit, each ticket lives its own lifetime from its
+    /// issue, as OpenSSL 3.0.13's server does.
+    #[serde(default)]
+    pub tls13_session_lifetime: Option<u32>,
+    /// TLS ≤ 1.2: resume a session the client offers under another server name than it was
+    /// made for, or without one. RFC 6066 §3 forbids it; OpenSSL 3.0.13's `s_server` does it.
+    #[serde(default)]
+    pub tls12_resume_under_other_name: bool,
+    /// TLS 1.3: resume a ticket offered under another server name than it was issued for, or
+    /// without one. OpenSSL 3.0.13's `s_server` does it. `server_name` is then acknowledged
+    /// as `sni.ack` says for the name of the new connection.
+    #[serde(default)]
+    pub tls13_resume_under_other_name: bool,
 }
 
 impl Default for SessionRules {
@@ -513,6 +560,13 @@ impl Default for SessionRules {
             tls12_renew_ticket_on_resumption: false,
             tls12_session_lifetime: 0,
             ems_mismatch: Reaction::Continue,
+            tls13_psk_resumption: false,
+            tls13_ticket_use: TicketUse::Reusable,
+            tls13_ticket_age_tolerance_ms: None,
+            tls13_ticket_count_on_resumption: None,
+            tls13_session_lifetime: None,
+            tls12_resume_under_other_name: false,
+            tls13_resume_under_other_name: false,
         }
     }
 }
@@ -629,6 +683,18 @@ impl Default for DowngradeRules {
     }
 }
 
+/// Server-initiated renegotiation (RFC 5246 §7.4.1.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelloRequestRule {
+    /// The `HelloRequest` goes out the first time the server waits for more input after
+    /// this many bytes of application data have arrived from the client (0: as soon as it
+    /// first waits, which RFC 5246 advises against). What the application wrote in answer
+    /// to those bytes is therefore ahead of it.
+    #[serde(default)]
+    pub after_client_bytes: u64,
+}
+
 /// Behaviour after the handshake.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -646,6 +712,12 @@ pub struct PostHandshakeRules {
     /// Answer the client's `close_notify` with our own.
     #[serde(default = "yes")]
     pub reply_close_notify: bool,
+    /// Ask the client, once per connection, to renegotiate (TLS ≤ 1.2). Sent only if the
+    /// handshake bound the connection (RFC 5746) or `client_renegotiation` is `any`, and
+    /// within `limits.max_renegotiations`; the renegotiation it causes is performed whatever
+    /// `client_renegotiation` says about unprompted ones.
+    #[serde(default)]
+    pub hello_request: Option<HelloRequestRule>,
 }
 
 impl Default for PostHandshakeRules {
@@ -655,6 +727,7 @@ impl Default for PostHandshakeRules {
             client_renegotiation: RenegotiationPolicy::default(),
             heartbeat: HeartbeatRule::default(),
             reply_close_notify: true,
+            hello_request: None,
         }
     }
 }
@@ -790,6 +863,13 @@ pub struct Reactions {
     /// A client `Finished` that does not verify.
     #[serde(default = "r_decrypt_error")]
     pub bad_finished: Reaction,
+    /// With TLS 1.3 resumption: a `pre_shared_key` extension that is malformed or not the
+    /// last one.
+    #[serde(default = "r_illegal_parameter")]
+    pub bad_psk: Reaction,
+    /// The binder of one of our tickets does not verify.
+    #[serde(default = "r_decrypt_error")]
+    pub bad_psk_binder: Reaction,
     /// The negotiation selected something the engine does not implement (should not happen
     /// with a validated persona).
     #[serde(default = "r_internal_error")]
@@ -822,6 +902,8 @@ impl Default for Reactions {
             bad_record_mac: r_bad_record_mac(),
             bad_key_exchange: r_illegal_parameter(),
             bad_finished: r_decrypt_error(),
+            bad_psk: r_illegal_parameter(),
+            bad_psk_binder: r_decrypt_error(),
             unimplemented: r_internal_error(),
             timeout: r_close(),
             renegotiation_info_mismatch: r_handshake_failure(),
@@ -901,6 +983,11 @@ pub struct Limits {
     /// (`post_handshake.renegotiation`).
     #[serde(default = "d_max_renegotiations")]
     pub max_renegotiations: u32,
+    /// Bytes of post-handshake replies (renegotiation flights, `KeyUpdate`, heartbeat,
+    /// alerts) that may wait for the transport. Above it the connection is not read until the
+    /// peer has taken them.
+    #[serde(default = "d_queued")]
+    pub max_queued_output: u32,
 }
 
 impl Default for Limits {
@@ -916,6 +1003,7 @@ impl Default for Limits {
             max_early_data: d_early(),
             max_hang_ms: d_max_hang(),
             max_renegotiations: d_max_renegotiations(),
+            max_queued_output: d_queued(),
         }
     }
 }
@@ -946,6 +1034,9 @@ fn d_max_hang() -> u64 {
 }
 fn d_max_renegotiations() -> u32 {
     16
+}
+fn d_queued() -> u32 {
+    65_536
 }
 
 /// A persona that cannot be served as written.
@@ -1059,7 +1150,7 @@ impl TlsPersona {
             .tls12_resumption_extensions
             .as_deref()
             .unwrap_or(&[]);
-        let lists: [(&str, &[ExtensionRule]); 5] = [
+        let lists: [(&str, &[ExtensionRule]); 6] = [
             (
                 "server_hello.tls12_extensions",
                 &self.server_hello.tls12_extensions,
@@ -1071,6 +1162,12 @@ impl TlsPersona {
             ),
             ("hello_retry.extensions", &self.hello_retry.extensions),
             ("encrypted_extensions", &self.encrypted_extensions),
+            (
+                "encrypted_extensions_resumption",
+                self.encrypted_extensions_resumption
+                    .as_deref()
+                    .unwrap_or(&[]),
+            ),
         ];
         for (name, list) in lists {
             let mut seen = Vec::new();
@@ -1079,7 +1176,11 @@ impl TlsPersona {
                     problems.push(format!("{name}: duplicate extension {}", rule.ext_type));
                 }
                 seen.push(rule.ext_type.0);
-                if UNIMPLEMENTED_EXTENSIONS.contains(&rule.ext_type.0) {
+                // Written by the engine when it accepts a PSK; the list gives its place.
+                let selected_psk = rule.ext_type.0 == ext::PRE_SHARED_KEY
+                    && name == "server_hello.tls13_extensions"
+                    && self.sessions.tls13_psk_resumption;
+                if UNIMPLEMENTED_EXTENSIONS.contains(&rule.ext_type.0) && !selected_psk {
                     problems.push(format!(
                         "{name}: extension {} is not implemented by this engine",
                         rule.ext_type
@@ -1162,6 +1263,39 @@ impl TlsPersona {
         {
             problems.push("server_hello.session_id_with_ticket length must be 1..=32".to_owned());
         }
+        if tls13 && self.sessions.tls13_psk_resumption {
+            let listed = self
+                .server_hello
+                .tls13_extensions
+                .iter()
+                .any(|r| r.ext_type.0 == ext::PRE_SHARED_KEY);
+            if !listed {
+                problems.push(
+                    "sessions.tls13_psk_resumption needs pre_shared_key in \
+                     server_hello.tls13_extensions"
+                        .to_owned(),
+                );
+            }
+            // The nonce is all that sets the PSKs of one connection's tickets apart.
+            let most = self
+                .sessions
+                .tls13_ticket_count_on_resumption
+                .unwrap_or(0)
+                .max(self.sessions.tls13_ticket_count);
+            if self.sessions.tls13_ticket_nonce_len == 0 && most > 1 {
+                problems.push(
+                    "sessions.tls13_ticket_nonce_len must be positive when a handshake issues \
+                     more than one resumable ticket"
+                        .to_owned(),
+                );
+            }
+            // The ticket is the name of a stored session: it must not be guessable.
+            if self.sessions.ticket_len < 16 {
+                problems.push(
+                    "sessions.ticket_len must be at least 16 for TLS 1.3 resumption".to_owned(),
+                );
+            }
+        }
         if self.sessions.ticket_len == 0
             && (self.sessions.tls12_tickets || self.sessions.tls13_ticket_count > 0)
         {
@@ -1201,6 +1335,7 @@ impl TlsPersona {
             dhe: None,
             server_hello: ServerHelloRules::default(),
             encrypted_extensions: Vec::new(),
+            encrypted_extensions_resumption: None,
             hello_retry: HelloRetryRules::default(),
             alpn: AlpnRules::default(),
             sni: SniRules::default(),

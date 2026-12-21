@@ -95,6 +95,8 @@ struct Hello {
     session_id: Vec<u8>,
     /// The session ID is ours (random rule) and may be cached.
     cacheable_id: bool,
+    /// When the resumed session was made (`None` for a full handshake).
+    created: Option<u64>,
     ems: bool,
     /// The opaque ticket issued in this handshake, if any.
     ticket: Option<Vec<u8>>,
@@ -284,8 +286,9 @@ fn find_session(
         cache.remove(key);
         return Ok(None);
     }
-    // RFC 6066 §3: a session is only resumed for the name it was created for.
-    if sess.sni != ch.sni {
+    // RFC 6066 §3: a session is only resumed for the name it was created for, unless the
+    // persona says its server does not hold to that.
+    if sess.sni != ch.sni && !rules.tls12_resume_under_other_name {
         return Ok(None);
     }
     let client_ems = ch.has_extension(ext::EXTENDED_MASTER_SECRET);
@@ -702,6 +705,7 @@ impl Server12 {
             server_random: random,
             session_id,
             cacheable_id,
+            created: None,
             ems,
             ticket: None,
             issue_ticket,
@@ -815,6 +819,7 @@ impl Server12 {
             server_random: random,
             session_id,
             cacheable_id: kind == ResumeKind::Id,
+            created: Some(sess.created),
             ems: sess.ems,
             ticket,
             issue_ticket: false,
@@ -1080,7 +1085,11 @@ impl Server12 {
             suite: hello.suite.code,
             master: master.to_vec(),
             ems: hello.ems,
-            created: rsh_base::unix_seconds(ctx.env),
+            ticket13: None,
+            // A renewed ticket keeps the age of its session.
+            created: hello
+                .created
+                .unwrap_or_else(|| rsh_base::unix_seconds(ctx.env)),
             sni: hello.sni.clone(),
         };
         if rules.tls12_session_id_resumption

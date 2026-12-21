@@ -12,7 +12,10 @@ use rsh_base::Env;
 
 use crate::codes::content;
 use crate::crypto::{HashAlg, derive_secret, hkdf_expand_label, hkdf_extract, prf};
+use crate::hello::ClientHelloInfo;
 use crate::kx::Ephemeral;
+use crate::psk::{binder, parse_offered, resumption_master_secret, ticket_psk};
+use crate::record::{BlockKey, Cipher, DirState};
 use crate::suites::Bulk;
 use crate::tls13::{app_secrets, finished_verify_data, handshake_secrets, traffic_state};
 
@@ -121,7 +124,7 @@ fn rfc8448_early_and_derived_secrets() {
 
 #[test]
 fn rfc8448_handshake_and_application_secrets() {
-    let hs = handshake_secrets(HashAlg::Sha256, &h(SHARED), &h(TH_SERVER_HELLO));
+    let hs = handshake_secrets(HashAlg::Sha256, None, &h(SHARED), &h(TH_SERVER_HELLO));
     assert_eq!(hs.handshake_secret, h(HANDSHAKE_SECRET));
     assert_eq!(hs.client, h(C_HS));
     assert_eq!(hs.server, h(S_HS));
@@ -277,6 +280,134 @@ fn rfc8448_tampered_record_is_rejected() {
         )
         .is_err()
     );
+}
+
+// ----- RFC 8448 §3 (NewSessionTicket) and §4 (resumption) -----
+
+const RES_MASTER_HASH: &str = "20 91 45 a9 6e e8 e2 a1 22 ff 81 00 47 cc 95 26
+         84 65 8d 60 49 e8 64 29 42 6d b8 7c 54 ad 14 3d";
+const RES_MASTER: &str = "7d f2 35 f2 03 1d 2a 05 12 87 d0 2b 02 41
+         b0 bf da f8 6c c8 56 23 1f 2d 5a ba 46 c4 34 ec 19 6c";
+const RESUMPTION_PSK: &str = "4e cd 0e b6 ec 3b 4d 87 f5 d6 02 8f 92 2c
+         a4 c5 85 1a 27 7f d4 13 11 c9 e6 2d 2c 94 92 e1 c4 f3";
+/// The 512-byte ClientHello of §4, binders included.
+const RESUMED_HELLO: &[&str] = &[
+    "010001fc03031bc3ceb6bbe39cff938355b5a50adb6db21b7a6af649d7b4bc41",
+    "9d7876487d95000006130113031302010001cd0000000b000900000673657276",
+    "6572ff01000100000a00140012001d0017001800190100010101020103010400",
+    "3300260024001d0020e4ffb68ac05f8d96c99da26698346c6be16482badddafe",
+    "051a66b4f18d668f0b002a0000002b0003020304000d0020001e040305030603",
+    "020308040805080604010501060102010402050206020202002d00020101001c",
+    "0002400100150057000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "2900dd00b800b22c035d829359ee5ff7af4ec900000000262a6494dc486d2c8a",
+    "34cb33fa90bf1b0070ad3c498883c9367c09a2be785abc55cd226097a3a98211",
+    "7283f82a03a143efd3ff5dd36d64e861be7fd61d2827db279cce145077d454a3",
+    "664d4e6da4d29ee03725a6a4dafcd0fc67d2aea70529513e3da2677fa5906c5b",
+    "3f7d8f92f228bda40dda721470f9fbf297b5aea617646fac5c03272e970727c6",
+    "21a79141ef5f7de6505e5bfbc388e93343694093934ae4d357fad6aacb002120",
+    "3add4fb2d8fdf822a0ca3cf7678ef5e88dae990141c5924d57bb6fa31b9e5f9d",
+];
+
+#[test]
+fn rfc8448_resumption_secret_and_ticket_psk() {
+    let master =
+        resumption_master_secret(HashAlg::Sha256, &h(HANDSHAKE_SECRET), &h(RES_MASTER_HASH));
+    assert_eq!(master, h(RES_MASTER));
+    let psk = ticket_psk(HashAlg::Sha256, &master, &[0, 0]);
+    assert_eq!(psk, h(RESUMPTION_PSK));
+}
+
+#[test]
+fn rfc8448_psk_binder() {
+    let message = h(&RESUMED_HELLO.concat());
+    assert_eq!(message.len(), 512);
+    let hello = ClientHelloInfo::parse(&message[4..], 0x0301).expect("parses");
+    let extension = hello.extension(41).expect("pre_shared_key");
+    let offered = parse_offered(extension).expect("well formed");
+    assert_eq!(offered.identities.len(), 1);
+    assert_eq!(offered.identities[0].identity.len(), 0xb2);
+    let truncated = &message[..message.len() - offered.binders_len];
+    assert_eq!(truncated.len(), 477);
+    let ours = binder(
+        HashAlg::Sha256,
+        &h(RESUMPTION_PSK),
+        &HashAlg::Sha256.hash(truncated),
+    );
+    assert_eq!(ours, offered.binders[0]);
+}
+
+// ----- 3DES-CBC records -----
+//
+// No TLS client available to the tests offers 3DES, so these records were computed with
+// independent implementations: HMAC-SHA1 from Python's hashlib over the RFC 5246 §6.2.3.1
+// input, CBC padding, then `openssl enc -des-ede3-cbc -nopad` (OpenSSL 3.0.13).
+
+const TDES_PLAIN: &[u8] = b"RSHoney 3DES known answer";
+
+fn tdes_state(chained_iv: Option<Vec<u8>>) -> DirState {
+    let key: Vec<u8> = (0x10..0x10 + 24).collect();
+    DirState {
+        cipher: Cipher::Cbc {
+            key: BlockKey::new(Bulk::TripleDesCbc, &key).expect("key"),
+            mac: HashAlg::Sha1,
+            mac_key: (0x40..0x40 + 20).collect(),
+            chained_iv,
+        },
+        seq: 0,
+    }
+}
+
+fn tdes_iv(buf: &mut [u8]) {
+    for (b, v) in buf.iter_mut().zip(0xa0u8..) {
+        *b = v;
+    }
+}
+
+#[test]
+fn tdes_tls12_record_matches_openssl() {
+    let body = h(
+        "a0a1a2a3a4a5a6a72bd28f6dc9944aa3114215aaba95674c4943e1d981ee58c6\
+                  e9cb6522a88f60c06ea90a9165110e7338754d20d879cf77",
+    );
+    let record = tdes_state(None)
+        .seal_record(23, 0x0303, TDES_PLAIN, &mut tdes_iv)
+        .expect("seal");
+    assert_eq!(record[..3], [23, 3, 3]);
+    assert_eq!(record[5..], body);
+    let (ctype, plain) = tdes_state(None)
+        .open_record(23, 0x0303, &body)
+        .expect("open");
+    assert_eq!((ctype, plain.as_slice()), (23, TDES_PLAIN));
+}
+
+#[test]
+fn tdes_tls10_chained_records_match_openssl() {
+    let iv: Vec<u8> = (0xa0..0xa8).collect();
+    let records = [
+        (
+            TDES_PLAIN,
+            "2bd28f6dc9944aa3114215aaba95674c4943e1d981ee58c6\
+             b16d2e2c013324557630826f418c9755971574d84eea0135",
+        ),
+        (
+            b"second record".as_slice(),
+            "1dbc42373af37823a8b67e9281b0769d8c972a2937ab6d8b\
+             05f9be26626dadc3bb3578ff1cc655f5",
+        ),
+    ];
+    let mut write = tdes_state(Some(iv.clone()));
+    let mut read = tdes_state(Some(iv));
+    for (plain, expected) in records {
+        let body = h(expected);
+        let record = write
+            .seal_record(23, 0x0301, plain, &mut no_rng)
+            .expect("seal");
+        assert_eq!(record[5..], body);
+        let (_, opened) = read.open_record(23, 0x0301, &body).expect("open");
+        assert_eq!(opened, plain);
+    }
 }
 
 // ----- TLS 1.0–1.2 PRF (answers from OpenSSL's TLS1-PRF) -----

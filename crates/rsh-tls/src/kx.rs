@@ -490,6 +490,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_public_value_is_padded_or_minimal() {
+        assert_eq!(dh_public_encoding(&[0, 0, 1, 0], true), [0, 0, 1, 0]);
+        assert_eq!(dh_public_encoding(&[0, 0, 1, 0], false), [1, 0]);
+        assert_eq!(dh_public_encoding(&[0, 0], false), [0]);
+    }
+
+    #[test]
     fn every_group_agrees_with_itself() {
         let env = rsh_base::TestEnv::default();
         for g in EC_GROUPS {

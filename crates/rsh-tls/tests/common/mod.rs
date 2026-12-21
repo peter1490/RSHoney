@@ -1,16 +1,23 @@
 //! Shared helpers for the integration tests: fixtures, test PKI and a one-shot TLS server.
 #![allow(dead_code)]
 
+pub mod peers;
+
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rsh_base::TestEnv;
+use rsh_base::{Env, TestEnv};
 use rsh_tls::cert::{self, ChainTemplate, GeneratedChain};
-use rsh_tls::{HandshakeInfo, ServerIdentity, TlsError, TlsPersona};
+use rsh_tls::{
+    AcceptOptions, HandshakeInfo, RenegotiationEvent, ServerIdentity, SessionCache, TlsError,
+    TlsPersona,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 pub fn fixture_path(name: &str) -> PathBuf {
@@ -32,6 +39,16 @@ pub fn persona(name: &str) -> TlsPersona {
         Ok(p) => p,
         Err(e) => panic!("persona {name}: {e}"),
     }
+}
+
+/// `p` with TLS 1.3 PSK resumption switched on.
+pub fn with_psk_resumption(mut p: TlsPersona) -> TlsPersona {
+    p.sessions.tls13_psk_resumption = true;
+    match serde_yaml_ng::from_str("{ type: pre_shared_key }") {
+        Ok(rule) => p.server_hello.tls13_extensions.push(rule),
+        Err(e) => panic!("extension rule: {e}"),
+    }
+    p
 }
 
 pub fn chain_template(name: &str) -> ChainTemplate {
@@ -84,16 +101,24 @@ impl Pki {
             .unwrap_or_default();
         Arc::new(ServerIdentity::multi(ck))
     }
-    /// Writes both roots as one PEM bundle and returns its path.
-    pub fn write_roots_pem(&self, dir: &std::path::Path) -> PathBuf {
-        let mut pem = cert::to_pem("CERTIFICATE", &self.rsa_root());
-        pem.push_str(&cert::to_pem("CERTIFICATE", &self.ecdsa_root()));
-        let path = dir.join("roots.pem");
+}
+
+/// Path of one PEM bundle holding both roots, for the external clients.
+///
+/// Written once per test process. Tests run in parallel and each client reads this file when
+/// it starts, so it must never be rewritten while a test runs: a reader that meets the
+/// truncated file exits before it connects, and its server waits for it in vain.
+pub fn roots_pem() -> &'static Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let mut pem = cert::to_pem("CERTIFICATE", &pki().rsa_root());
+        pem.push_str(&cert::to_pem("CERTIFICATE", &pki().ecdsa_root()));
+        let path = scratch_dir("roots").join("roots.pem");
         if let Err(e) = std::fs::write(&path, pem) {
             panic!("write roots: {e}");
         }
         path
-    }
+    })
 }
 
 /// Generates the test PKI once per test binary.
@@ -121,12 +146,14 @@ pub fn pki() -> &'static Pki {
     })
 }
 
-/// What the one-shot server observed.
+/// What the server observed on one connection.
 #[derive(Debug)]
 pub struct Outcome {
     pub result: Result<HandshakeInfo, TlsError>,
     /// Application data received (and echoed back, or answered, depending on the mode).
     pub received: Vec<u8>,
+    /// Renegotiation attempts the stream recorded.
+    pub renegotiations: Vec<RenegotiationEvent>,
 }
 
 /// What the server does after the handshake.
@@ -152,14 +179,8 @@ pub async fn serve_once(
     seed: u64,
     after: After,
 ) -> (SocketAddr, JoinHandle<Outcome>) {
-    let listener = match TcpListener::bind("127.0.0.1:0").await {
-        Ok(l) => l,
-        Err(e) => panic!("bind: {e}"),
-    };
-    let addr = match listener.local_addr() {
-        Ok(a) => a,
-        Err(e) => panic!("local_addr: {e}"),
-    };
+    let listener = bind().await;
+    let addr = local_addr(&listener);
     let handle = tokio::spawn(async move {
         let (tcp, _) = match listener.accept().await {
             Ok(x) => x,
@@ -170,6 +191,20 @@ pub async fn serve_once(
     (addr, handle)
 }
 
+async fn bind() -> TcpListener {
+    match TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => l,
+        Err(e) => panic!("bind: {e}"),
+    }
+}
+
+fn local_addr(listener: &TcpListener) -> SocketAddr {
+    match listener.local_addr() {
+        Ok(a) => a,
+        Err(e) => panic!("local_addr: {e}"),
+    }
+}
+
 pub async fn serve_stream(
     tcp: TcpStream,
     persona: TlsPersona,
@@ -178,10 +213,23 @@ pub async fn serve_stream(
     after: After,
 ) -> Outcome {
     let env = now_env(seed);
-    match rsh_tls::accept(tcp, &persona, &identity, &env).await {
+    serve_io(tcp, &persona, &identity, &env, &AcceptOptions::new(), after).await
+}
+
+/// Handshake on `io`, then behave as `after` says.
+pub async fn serve_io<S: rsh_base::Io>(
+    io: S,
+    persona: &TlsPersona,
+    identity: &ServerIdentity,
+    env: &dyn Env,
+    options: &AcceptOptions,
+    after: After,
+) -> Outcome {
+    match rsh_tls::accept_with(io, persona, identity, env, options).await {
         Err(e) => Outcome {
             result: Err(e),
             received: Vec::new(),
+            renegotiations: Vec::new(),
         },
         Ok((mut tls, info)) => {
             let mut received = Vec::new();
@@ -236,17 +284,94 @@ pub async fn serve_stream(
             Outcome {
                 result: Ok(info),
                 received,
+                renegotiations: tls.renegotiations().to_vec(),
             }
         }
     }
 }
 
+/// A server accepting connections until dropped. All of them share one session cache and one
+/// environment, whose clock a test can move forward.
+pub struct Server {
+    pub addr: SocketAddr,
+    pub env: Arc<TestEnv>,
+    pub cache: Arc<SessionCache>,
+    outcomes: mpsc::UnboundedReceiver<Outcome>,
+    task: JoinHandle<()>,
+}
+
+impl Server {
+    pub async fn start(persona: TlsPersona, identity: Arc<ServerIdentity>, after: After) -> Self {
+        let listener = bind().await;
+        let addr = local_addr(&listener);
+        let env = Arc::new(now_env(21));
+        let cache = Arc::new(SessionCache::new(64));
+        let options = AcceptOptions::new().with_session_cache(cache.clone());
+        let (tx, outcomes) = mpsc::unbounded_channel();
+        let persona = Arc::new(persona);
+        let shared_env = env.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let (persona, identity) = (persona.clone(), identity.clone());
+                let (env, options, tx) = (shared_env.clone(), options.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let o = serve_io(tcp, &persona, &identity, env.as_ref(), &options, after).await;
+                    let _ = tx.send(o);
+                });
+            }
+        });
+        Self {
+            addr,
+            env,
+            cache,
+            outcomes,
+            task,
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    /// The next connection to finish. `context` (what the client saw) explains a failure.
+    pub async fn next(&mut self, context: &str) -> Outcome {
+        match tokio::time::timeout(Duration::from_secs(30), self.outcomes.recv()).await {
+            Ok(Some(o)) => o,
+            Ok(None) => panic!("server stopped\n{context}"),
+            Err(_) => panic!("no connection finished within 30 s\n{context}"),
+        }
+    }
+
+    /// The handshake of the next connection, which must have succeeded.
+    pub async fn info(&mut self, context: &str) -> HandshakeInfo {
+        match self.next(context).await.result {
+            Ok(i) => i,
+            Err(e) => panic!("server: {:?}\n{context}", e.kind),
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Waits for the server task with a timeout.
 pub async fn outcome(handle: JoinHandle<Outcome>) -> Outcome {
+    outcome_with(handle, "").await
+}
+
+/// [`outcome`], adding `context` (what the client saw) to the failure message. A client that
+/// gave up before connecting leaves the server waiting, and only the client knows why.
+pub async fn outcome_with(handle: JoinHandle<Outcome>, context: &str) -> Outcome {
     match tokio::time::timeout(Duration::from_secs(30), handle).await {
         Ok(Ok(o)) => o,
-        Ok(Err(e)) => panic!("server task failed: {e}"),
-        Err(_) => panic!("server task timed out"),
+        Ok(Err(e)) => panic!("server task failed: {e}\n{context}"),
+        Err(_) => panic!("server task timed out\n{context}"),
     }
 }
 
@@ -270,9 +395,20 @@ pub fn find_tool(candidates: &[&str]) -> Option<PathBuf> {
     None
 }
 
-/// A fresh scratch directory under the target directory.
+/// A scratch directory under the target directory, private to this test process and `tag`.
+/// Tests of one binary run in parallel: give every file that is written more than once a
+/// name of its own (see [`unique`]).
 pub fn scratch_dir(tag: &str) -> PathBuf {
-    let base = std::env::temp_dir().join(format!("rsh-tls-test-{}-{tag}", std::process::id()));
-    let _ = std::fs::create_dir_all(&base);
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("rsh-tls-test-{}-{tag}", std::process::id()));
+    if let Err(e) = std::fs::create_dir_all(&base) {
+        panic!("create {}: {e}", base.display());
+    }
     base
+}
+
+/// A number no other caller in this test process gets.
+pub fn unique() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }

@@ -6,12 +6,12 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{After, outcome, persona, pki, serve_once};
+use common::{After, Server, outcome, persona, pki, serve_once, with_psk_resumption};
 use rsh_tls::codes::{CipherSuite, NamedGroup, ProtocolVersion};
 use rsh_tls::{ServerIdentity, TlsPersona};
 use rustls::crypto::{CryptoProvider, ring};
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore, SupportedCipherSuite};
+use rustls::{ClientConfig, HandshakeKind, RootCertStore, SupportedCipherSuite};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -440,4 +440,113 @@ async fn tls13_key_update_from_client() {
     let o = outcome(server).await;
     assert!(o.result.is_ok());
     assert_eq!(o.received.len(), 9000);
+}
+
+/// One connection with `cfg`, which keeps rustls' session store: an echo, then close.
+/// Returns how rustls saw the handshake and what the server saw.
+async fn connect_again(
+    cfg: &Arc<ClientConfig>,
+    server: &mut Server,
+) -> (Option<HandshakeKind>, rsh_tls::HandshakeInfo) {
+    let tcp = match TcpStream::connect(server.addr).await {
+        Ok(t) => t,
+        Err(e) => panic!("connect: {e}"),
+    };
+    let name = match ServerName::try_from("localhost") {
+        Ok(n) => n,
+        Err(e) => panic!("{e}"),
+    };
+    let mut tls = match TlsConnector::from(cfg.clone()).connect(name, tcp).await {
+        Ok(t) => t,
+        Err(e) => panic!("handshake: {e}"),
+    };
+    let kind = tls.get_ref().1.handshake_kind();
+    tls_write(&mut tls, b"again").await;
+    let mut back = [0u8; 5];
+    if let Err(e) = tls.read_exact(&mut back).await {
+        panic!("read: {e}");
+    }
+    assert_eq!(&back, b"again");
+    let _ = tls.shutdown().await;
+    drop(tls);
+    (kind, server.info("rustls").await)
+}
+
+#[tokio::test]
+async fn tls12_resumption_by_ticket_and_by_session_id() {
+    for tickets in [true, false] {
+        let mut p = persona("illustrative-interop.yaml");
+        p.sessions.tls12_tickets = tickets;
+        p.sessions.tls12_ticket_resumption = tickets;
+        p.sessions.tls12_session_id_resumption = !tickets;
+        p.sessions.tls12_session_lifetime = 300;
+        let mut server = Server::start(p, pki().identity.clone(), After::Echo).await;
+        let cfg = Arc::new(Client::new(vec![TLS12]).config().0);
+        let (kind, info) = connect_again(&cfg, &mut server).await;
+        assert_eq!(kind, Some(HandshakeKind::Full), "tickets={tickets}");
+        assert!(!info.resumed);
+        for _ in 0..2 {
+            let (kind, info) = connect_again(&cfg, &mut server).await;
+            assert_eq!(kind, Some(HandshakeKind::Resumed), "tickets={tickets}");
+            assert!(info.resumed);
+        }
+    }
+}
+
+#[tokio::test]
+async fn tls13_resumption_by_psk() {
+    for (suite, group) in [
+        ("TLS13_AES_128_GCM_SHA256", 29),
+        ("TLS13_AES_256_GCM_SHA384", 29),
+        // rustls sends an X25519 share first, so the first connection retries. It then
+        // remembers the group; resumption after a retry is tested with s_client.
+        ("TLS13_CHACHA20_POLY1305_SHA256", 24),
+    ] {
+        let mut p = with_psk_resumption(persona("illustrative-interop.yaml"));
+        p.groups = vec![NamedGroup(group)];
+        // rustls offers each ticket once, so single use costs it nothing.
+        p.sessions.tls13_ticket_use = rsh_tls::persona::TicketUse::SingleUse;
+        p.sessions.tls13_ticket_age_tolerance_ms = Some(30_000);
+        let mut server = Server::start(p, pki().identity.clone(), After::Echo).await;
+        let cfg = Arc::new(Client::new(vec![TLS13]).suite(suite).config().0);
+        let (kind, info) = connect_again(&cfg, &mut server).await;
+        assert_ne!(kind, Some(HandshakeKind::Resumed), "{suite}");
+        assert!(!info.resumed);
+        assert_eq!(info.hello_retry, group == 24, "{suite}");
+        for round in 0..3 {
+            let (kind, info) = connect_again(&cfg, &mut server).await;
+            assert_eq!(kind, Some(HandshakeKind::Resumed), "{suite} {round}");
+            assert!(info.resumed, "{suite} {round}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_hello_request_is_declined_and_the_connection_goes_on() {
+    let mut p = persona("illustrative-interop.yaml");
+    p.post_handshake.hello_request = Some(rsh_tls::persona::HelloRequestRule {
+        after_client_bytes: 5,
+    });
+    let mut server = Server::start(p, pki().identity.clone(), After::Echo).await;
+    let cfg = Arc::new(Client::new(vec![TLS12]).config().0);
+    let tcp = TcpStream::connect(server.addr).await.expect("connect");
+    let name = ServerName::try_from("localhost").expect("name");
+    let mut tls = TlsConnector::from(cfg)
+        .connect(name, tcp)
+        .await
+        .expect("handshake");
+    // Each echo after the first is read past the HelloRequest and after our alert.
+    for message in [b"ping1", b"ping2", b"ping3"] {
+        tls_write(&mut tls, message).await;
+        let mut back = [0u8; 5];
+        tls.read_exact(&mut back).await.expect("echo");
+        assert_eq!(&back, message);
+    }
+    tls.shutdown().await.expect("shutdown");
+    drop(tls);
+    let o = server.next("rustls").await;
+    assert!(o.result.is_ok());
+    assert_eq!(o.received, b"ping1ping2ping3");
+    // no_renegotiation is a warning; nothing was renegotiated.
+    assert!(o.renegotiations.is_empty(), "{:?}", o.renegotiations);
 }

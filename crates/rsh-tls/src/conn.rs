@@ -224,6 +224,14 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             if self.client_record_version.is_none() {
                 self.client_record_version = Some(version);
             }
+            // Rejected 0-RTT data that arrives before the second ClientHello of a
+            // HelloRetryRequest is recognised by its content type (RFC 8446 §4.2.10).
+            if ctype == content::APPLICATION_DATA
+                && !self.read.is_protected()
+                && self.skip_early_data(body.len())
+            {
+                continue;
+            }
             // TLS 1.3 allows an unprotected ChangeCipherSpec at any point of the handshake.
             let unprotected_ccs = ctype == content::CHANGE_CIPHER_SPEC && self.read.is_tls13();
             let (inner, data) = if unprotected_ccs {
@@ -231,12 +239,8 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             } else {
                 match self.read.open_record(ctype, version, &body) {
                     Ok(v) => v,
-                    Err(RecordError::BadMac) if self.early_data_budget > 0 => {
-                        let cost = u32::try_from(body.len()).unwrap_or(u32::MAX);
-                        self.early_data_budget = self.early_data_budget.saturating_sub(cost);
-                        // Skipped rejected 0-RTT data; it does not consume a sequence number.
-                        continue;
-                    }
+                    // Skipped rejected 0-RTT data does not consume a sequence number.
+                    Err(RecordError::BadMac) if self.skip_early_data(body.len()) => continue,
                     Err(RecordError::BadMac) => {
                         return Err(Fail::react(
                             TlsErrorKind::BadRecordMac,
@@ -266,6 +270,19 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
         }
     }
 
+    /// Charges a record of rejected early data to the budget. False when it does not fit.
+    fn skip_early_data(&mut self, body_len: usize) -> bool {
+        // Tag and inner content type are not early data.
+        let cost = u32::try_from(body_len.saturating_sub(17).max(1)).unwrap_or(u32::MAX);
+        match self.early_data_budget.checked_sub(cost) {
+            Some(rest) => {
+                self.early_data_budget = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Returns the next complete handshake message or a ChangeCipherSpec.
     pub(crate) async fn next_message(&mut self) -> Result<Msg, Fail> {
         let max = usize::try_from(self.persona.limits.max_handshake_message).unwrap_or(usize::MAX);
@@ -288,6 +305,13 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
                 }
             }
             let rec = self.read_record().await?;
+            // RFC 8446 §5.1: no other record type between the fragments of a message.
+            if self.version == Some(0x0304)
+                && !self.hs_buf.is_empty()
+                && rec.ctype != content::HANDSHAKE
+            {
+                return Err(self.unexpected(rec.ctype, None));
+            }
             match rec.ctype {
                 content::HANDSHAKE => {
                     if self.hs_buf.len().saturating_add(rec.data.len()) > max.saturating_add(4) {

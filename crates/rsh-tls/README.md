@@ -19,17 +19,18 @@ Spike **S1** (docs/08-roadmap.md §3) uses this crate. See "S1 assessment" below
 // Server handshake on any rsh_base::Io. The crate never binds or listens.
 pub async fn accept<S: rsh_base::Io>(io: S, persona: &TlsPersona, identity: &ServerIdentity,
     env: &dyn Env) -> Result<(TlsStream<S>, HandshakeInfo), TlsError>;
-// Same, with a TLS 1.2 session cache and a post-handshake observer.
+// Same, with a session cache and a post-handshake observer.
 pub async fn accept_with<S>(io, &TlsPersona, &ServerIdentity, &dyn Env, &AcceptOptions) -> …;
 // Same on shared values (a later renegotiation reuses them instead of copies).
 pub async fn accept_shared<S>(io, Arc<TlsPersona>, Arc<ServerIdentity>, Arc<dyn Env>,
     &AcceptOptions) -> …;
 AcceptOptions::new().with_session_cache(Arc<SessionCache>).with_observer(Arc<dyn TlsObserver>, ConnInfo);
-SessionCache::new(capacity);   // shared, FIFO-evicted store of TLS ≤ 1.2 sessions (ID and ticket)
+SessionCache::new(capacity);   // shared, FIFO-evicted: TLS ≤ 1.2 sessions and TLS 1.3 tickets
+    .with_max_bytes(bytes)     // default SessionCache::DEFAULT_MAX_BYTES, 1 MiB; .bytes()
 
 // TlsStream<S>: AsyncRead + AsyncWrite. Also summary(), get_ref(), get_mut(),
-//   renegotiations() -> &[RenegotiationEvent] (raw and parsed ClientHello, outcome),
-//   renegotiation_count().
+//   renegotiations() -> &[RenegotiationEvent] (raw and parsed ClientHello, outcome, and
+//   `server_requested`: it answers our HelloRequest), renegotiation_count().
 // HandshakeInfo (Serialize): client_hello_raw, client_hello: ClientHelloInfo (every field in
 //   wire order: versions, suites, extensions, groups, sig algs, SNI, ALPN, key shares,
 //   anomalies), initial_client_hello_raw (after HRR), server_hello_raw, hello_retry, version,
@@ -44,7 +45,7 @@ pub struct PersonaUpgrader; // impl rsh_base::TlsUpgrader
 PersonaUpgrader::new(Arc<TlsPersona>, Arc<ServerIdentity>, Arc<dyn Env>)
     .with_observer(Arc<dyn TlsObserver>)    // handshake_completed / handshake_failed /
                                             // renegotiation (default no-op)
-    .with_session_cache(Arc<SessionCache>); // TLS 1.2 resumption across connections
+    .with_session_cache(Arc<SessionCache>); // resumption across connections (TLS 1.2 and 1.3)
 
 // Identity: chains and keys selected by SNI (exact or *.wildcard), then by suite.
 ServerIdentity::single(chain, key) / ServerIdentity::multi(vec![rsa_key, ecdsa_key]);
@@ -101,12 +102,13 @@ fixtures in `tests/fixtures/` are worked examples.
 | `hello_retry` | `enabled`, `prefer_server_group`, `cookie_len`, HRR extension order |
 | `alpn` | `protocols`, `preference`, `on_no_overlap` (reaction or `continue`) |
 | `sni` | `on_unknown` (reaction or `continue`), `ack: matched\|any` |
-| `sessions` | TLS 1.2 tickets and lifetime hint; TLS 1.3 ticket count, lifetime, nonce length; ticket length. TLS 1.2 resumption (needs a `SessionCache` from the caller): `tls12_session_id_resumption`, `tls12_ticket_resumption`, `tls12_renew_ticket_on_resumption`, `tls12_session_lifetime` (s, 0 = until evicted), `ems_mismatch` (RFC 7627 §5.3: `continue` = full handshake, or a reaction). Resumption also requires the same version, an offered suite and SNI (RFC 6066 §3) |
+| `sessions` | TLS 1.2 tickets and lifetime hint; TLS 1.3 ticket count, lifetime, nonce length; ticket length. Resumption needs a `SessionCache` from the caller. TLS 1.2: `tls12_session_id_resumption`, `tls12_ticket_resumption`, `tls12_renew_ticket_on_resumption`, `tls12_session_lifetime` (s, 0 = until evicted), `ems_mismatch` (RFC 7627 §5.3: `continue` = full handshake, or a reaction), `tls12_resume_under_other_name` (off); needs the same version and an offered suite. TLS 1.3 (see below): `tls13_psk_resumption` (off), `tls13_ticket_use: reusable\|single_use`, `tls13_ticket_age_tolerance_ms` (unset: the client's reported age is not compared), `tls13_ticket_count_on_resumption` (unset: `tls13_ticket_count`), `tls13_session_lifetime` (s from the full handshake; unset: the ticket lifetime; 0: no total), `tls13_resume_under_other_name` (off) |
+| `encrypted_extensions_resumption` | EncryptedExtensions of a resumed TLS 1.3 handshake (unset: `encrypted_extensions`) |
 | `records` | `max_fragment`, `handshake_fragment`, `coalesce_handshake`, `single_write_flight`, `initial_record_version`, `gcm_explicit_nonce: sequence\|random`, `tls13_compat_ccs: never\|always\|if_client_session_id` |
 | `downgrade` | `sentinel` (RFC 8446 DOWNGRD), `honor_fallback_scsv` |
-| `post_handshake` | `client_renegotiation: refuse\|secure\|any` (TLS ≤ 1.2; `secure` needs the RFC 5746 binding of the previous handshake), `renegotiation` (reaction when refused; default warning `no_renegotiation`), `heartbeat: ignore\|respond`, `reply_close_notify` |
-| `reactions.*` | For each abnormal condition (`not_tls`, `sslv2_hello`, `malformed_hello`, `unsupported_version`, `no_common_cipher`, `no_common_group`, `no_common_signature`, `no_null_compression`, `inappropriate_fallback`, `missing_extension`, `renegotiation_info_mismatch` (RFC 5746 binding wrong or SCSV in a renegotiation; default `handshake_failure`), `unexpected_message`, `bad_record`, `record_overflow`, `bad_record_mac`, `bad_key_exchange`, `bad_finished`, `unimplemented`, `timeout`): `{action: alert, level, description, linger_ms}`, `{action: close}`, `{action: hang, max_ms}` or `{action: continue}` |
-| `limits.*` | Handshake timeout, record and message sizes, record counts, empty and warning-alert floods, captured bytes, early-data skip budget, hang cap, `max_renegotiations` (16) |
+| `post_handshake` | `client_renegotiation: refuse\|secure\|any` (TLS ≤ 1.2; `secure` needs the RFC 5746 binding of the previous handshake), `renegotiation` (reaction when refused; default warning `no_renegotiation`), `hello_request: {after_client_bytes}` (server-initiated renegotiation, see below), `heartbeat: ignore\|respond`, `reply_close_notify` |
+| `reactions.*` | For each abnormal condition (`not_tls`, `sslv2_hello`, `malformed_hello`, `unsupported_version`, `no_common_cipher`, `no_common_group`, `no_common_signature`, `no_null_compression`, `inappropriate_fallback`, `missing_extension`, `renegotiation_info_mismatch` (RFC 5746 binding wrong or SCSV in a renegotiation; default `handshake_failure`), `unexpected_message`, `bad_record`, `record_overflow`, `bad_record_mac`, `bad_key_exchange`, `bad_finished`, `bad_psk` (default `illegal_parameter`), `bad_psk_binder` (default `decrypt_error`), `unimplemented`, `timeout`): `{action: alert, level, description, linger_ms}`, `{action: close}`, `{action: hang, max_ms}` or `{action: continue}` |
+| `limits.*` | Handshake timeout, record and message sizes, record counts, empty and warning-alert floods, captured bytes, early-data skip budget, hang cap, `max_renegotiations` (16), `max_queued_output` (64 KiB of unsent replies; then the peer is not read until it takes them) |
 
 The defaults are RFC-generic. They describe no product. Extension body generation:
 `server_name`, `ec_point_formats`, `renegotiation_info`, `extended_master_secret`,
@@ -118,8 +120,73 @@ sends the rule's `data`, else the certificate's `sct_list`; in TLS 1.3 an
 `encrypted_extensions` rule for it (or for `status_request`) puts it in the leaf
 CertificateEntry, in rule order. Any other type is sent with the rule's `data`.
 `validate()` refuses types whose behaviour the engine would only pretend to have
-(`encrypt_then_mac`, `early_data`, `pre_shared_key`, NPN). It warns about versions,
-suites, groups and schemes it will skip.
+(`encrypt_then_mac`, `early_data`, NPN, and `pre_shared_key` anywhere but where TLS 1.3
+resumption needs it). It warns about versions, suites, groups and schemes it will skip.
+
+### TLS 1.3 resumption
+
+Off unless `sessions.tls13_psk_resumption` is set, and then `server_hello.tls13_extensions`
+must list `pre_shared_key` (its position is the persona's), tickets need at least 16 bytes,
+and the caller must pass a `SessionCache`. Only `psk_dhe_ke` is accepted. The first identity
+that is one of our unexpired tickets, for the same persona, server name and suite hash, is
+taken, and its binder is verified; a wrong one gets `reactions.bad_psk_binder`. A ticket
+lasts `tls13_ticket_lifetime`, at most 7 days (RFC 8446 §4.6.1); 0 means never. A ticket
+issued on resumption does not extend the chain: `tls13_session_lifetime` bounds it from the
+full handshake (RFC 8446 §4.6.1 recommends a limit). Handing out more than one ticket per
+handshake needs `tls13_ticket_nonce_len` above 0, or they would share one PSK. A resumed
+handshake sends no Certificate or CertificateVerify. 0-RTT is never accepted: no ticket
+advertises it, and early data a client sends anyway is skipped within
+`limits.max_early_data`. Unknown or unusable identities get a full handshake.
+
+### Where OpenSSL differs from the defaults
+
+Observed with OpenSSL 3.0.13 on this machine; each is a persona setting, off by default.
+
+- **Server name.** `s_server` resumed a session offered under another name than it was made
+  for, with a name when made without one, and the reverse: TLS 1.2 by ticket and by session
+  ID, and TLS 1.3. Our default is a full handshake (RFC 6066 §3), so a client can tell the
+  two apart: set `tls12_resume_under_other_name` and `tls13_resume_under_other_name` for an
+  OpenSSL-like product. Its abbreviated TLS 1.2 handshake never acknowledged `server_name`,
+  not even for the same name (leave it out of `tls12_resumption_extensions`). Its TLS 1.3
+  resumption acknowledged as for any handshake, by the current name, as `sni.ack` does.
+- **Ticket lifetime.** A server with a 4 s session timeout resumed, after 6 s, a TLS 1.3
+  ticket that had been issued on a resumption 3 s before: each ticket's lifetime starts at
+  its issue (`tls13_session_lifetime: 0`). In TLS 1.2 the same server counted from the full
+  handshake, as we do.
+
+The session cache holds at most `capacity` sessions and 1 MiB of keys, secrets and names.
+A session whose server name is over 255 bytes is not kept, so it never resumes. The limits are
+shared by all clients: one that makes enough handshakes pushes out everyone's sessions, and an
+older ticket then gets a full handshake. A server that keeps the session inside the ticket
+would still resume it, so a client can tell the two apart.
+
+### Record boundaries, and alerts about the client's flight
+
+A ClientHello, either of the two, and the client's Finished must end their records, and no
+other record type may come between the fragments of a TLS 1.3 handshake message (RFC 8446
+§5.1): `unexpected_message`, and for the first hello before any HelloRetryRequest. After the
+server's Finished, TLS 1.3 alerts are sent under the application keys (§7.3). OpenSSL
+3.0.13 was seen to do the same: alert 10 for bytes after either hello (no HelloRetryRequest
+for the first) and for application data or an alert inside a fragmented KeyUpdate, and
+application keys for alerts 10 and 51 about the Finished. It differs during the handshake: a
+ChangeCipherSpec or a warning alert between the two halves of a Finished did not stop it, where
+we send alert 10.
+
+### Server-initiated renegotiation
+
+With `post_handshake.hello_request` the server sends one `HelloRequest` per TLS ≤ 1.2
+connection, the first time it waits for input after `after_client_bytes` bytes of application
+data have arrived, so that what the application answered is ahead of it. It is sent only if
+the handshake bound the connection (RFC 5746) or `client_renegotiation` is `any`. A client
+may answer, decline with `no_renegotiation`, or ignore it. Observed with OpenSSL 3.0.13's
+`s_client`: application data sent between the request and the server's next ServerHello
+leaves the client stuck. Data the application writes on its own in that window is not held
+back. `after_client_bytes: 0` asks right after the handshake, which RFC 5246 §7.4.1.1 says a
+server should not.
+
+A renegotiation the client starts and never finishes (end of stream, transport error, alert,
+`close_notify`, the server closing or dropping the stream) is reported as `Failed`, with the
+bytes of its ClientHello, even a partial one. A dropped stream reaches only the observer.
 
 ### Certificate templates (`cert::ChainTemplate`)
 
@@ -137,28 +204,40 @@ SCT has the reference's shape and random signature bytes), and raw DER for anyth
 
 ## Implemented, refused, and verified
 
+"OpenSSL" is the `s_client` of OpenSSL 3.0.13 (an earlier round also ran the basic suites
+against 3.6.3, and curl with SecureTransport). "Node" is Node 24.21 with its bundled OpenSSL
+3.5.8. "rustls" is 0.23.49. "Scripted" is the crate's own test client (`src/testclient.rs`):
+it shows that the server does what we read the RFC to say, not that a real client agrees.
+
 | Area | Status | Verified against |
 |---|---|---|
-| TLS 1.3: AES-128/256-GCM, ChaCha20-Poly1305; x25519, P-256, P-384; HRR (with cookie), compat CCS, NewSessionTicket, KeyUpdate | Implemented | rustls 0.23.49, OpenSSL 3.6.3 `s_client`, RFC 8448 vectors |
-| TLS 1.2 ECDHE-RSA/ECDSA with AES-GCM, ChaCha20, AES-CBC SHA/SHA256/SHA384; EMS; tickets | Implemented | rustls, OpenSSL, curl (SecureTransport) |
+| TLS 1.3: AES-128/256-GCM, ChaCha20-Poly1305; x25519, P-256, P-384; HRR (with cookie), compat CCS, NewSessionTicket, KeyUpdate | Implemented | rustls, OpenSSL, RFC 8448 vectors |
+| TLS 1.2 ECDHE-RSA/ECDSA with AES-GCM, ChaCha20, AES-CBC SHA/SHA256/SHA384; EMS; tickets | Implemented | rustls, OpenSSL, curl |
 | TLS 1.2 static-RSA (AES-GCM, AES-CBC) | Implemented, with a Bleichenbacher-safe premaster fallback | OpenSSL |
 | TLS 1.0/1.1 CBC (chained IV in 1.0, explicit IV in 1.1), MD5+SHA-1 PRF and signatures | Implemented | OpenSSL (`@SECLEVEL=0`) |
-| 3DES suites (`000a`, `c008`, `c012`, `0016`) | Implemented | **Round trip only.** The OpenSSL build here has no 3DES. |
-| TLS 1.2/1.0 DHE-RSA (`009e`, `009f`, `ccaa`, `0033`, `0039`, `0067`, `006b`, `0016`) with named FFDHE or explicit groups; TLS 1.3 FFDHE groups | Implemented (persona `dhe`) | **Not run against a client yet** (compile-checked only this round). FFDHE primes checked byte for byte against OpenSSL 3.6.3's |
-| TLS 1.3 X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024 | Implemented | **Not run against a client yet.** Share layouts taken from rustls 0.23.49 |
-| TLS 1.2 abbreviated handshake by session ID and by ticket (shared `SessionCache`), EMS rules | Implemented (persona `sessions`) | **Not run against a client yet** |
-| RFC 5746 secure renegotiation, client-initiated, as `refuse`/`secure`/`any` | Implemented (persona `post_handshake`) | **Not run against a client yet** |
-| SCT lists in the certificate extension and the TLS extension (1.2 ServerHello, 1.3 CertificateEntry) | Implemented | **Not run against a client yet** |
-| Key schedule, record protection | Known-answer tests | RFC 8448 §3 values; TLS PRF values from `openssl kdf TLS1-PRF` |
+| 3DES suites (`000a`, `c008`, `c012`, `0016`) | Implemented | Record protection: known answers computed with Python `hmac` and `openssl enc -des-ede3-cbc`. Negotiation on TLS 1.0–1.2: scripted only. **No independent TLS client here offers 3DES.** |
+| TLS 1.0–1.2 DHE-RSA with named FFDHE or explicit groups, padded or unpadded Ys | Implemented (persona `dhe`) | OpenSSL (`009e`, `009f`, `ccaa`, `0067`, `006b`, `0033`, `0039`; TLS 1.0/1.1); FFDHE primes checked byte for byte against OpenSSL 3.6.3's |
+| RFC 7919 group negotiation in TLS 1.2 (`negotiate_ffdhe`, `on_no_common_ffdhe`) | Implemented | Scripted only (OpenSSL 3.0 offers no FFDHE group in TLS 1.2; its fallback to the persona group is covered) |
+| TLS 1.3 FFDHE groups 2048–8192, also after HRR | Implemented | OpenSSL |
+| X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, also after HRR | Implemented | Node |
+| TLS 1.2 resumption by session ID and by ticket | Implemented (persona `sessions`) | OpenSSL (`-sess_out`/`-sess_in`, `-reconnect`; also TLS 1.0/1.1), rustls, Node (tickets). Tampered, truncated, expired and out-of-context sessions: scripted |
+| TLS 1.3 resumption (`psk_dhe_ke`) | Implemented (persona `sessions`) | OpenSSL, rustls, Node (also with a hybrid group); RFC 8448 resumption secret, ticket PSK and binder. Binder, age, single use, altered hellos, early data: scripted |
+| Client-initiated renegotiation, `refuse`/`secure`/`any` | Implemented (persona `post_handshake`) | OpenSSL (`R`), Node. RFC 5746 binding failures: scripted |
+| `HelloRequest` | Implemented (persona `post_handshake.hello_request`) | OpenSSL and Node renegotiate; rustls declines and the connection goes on |
+| SCT lists in the certificate extension and the TLS extension (1.2 ServerHello, 1.3 CertificateEntry) | Implemented | OpenSSL (`-ct`: parsed; the SCTs are made up and from unknown logs) |
+| Malformed key shares (all groups), truncation at every length of a TLS 1.2, TLS 1.3 and renegotiation exchange, replies to a peer that does not read | Handled | Scripted |
+| Key schedule, record protection | Known-answer tests | RFC 8448 §3 and §4; TLS PRF values from `openssl kdf TLS1-PRF` |
 | Certificates | Generated chains | rustls/webpki and `openssl verify`, byte-level checks of field order and encodings |
-| DHE-DSS, SSLv3, CCM, x448, Ed25519/RSA-PSS certificates, TLS 1.3 PSK resumption and 0-RTT, server-initiated renegotiation, client certificates, encrypt-then-MAC, SSLv2-hello negotiation | **Refused.** Skipped at selection with a validation warning (suites, groups, schemes), rejected by validation (extensions), or answered with the persona's reaction (renegotiation, SSLv2 hello). Never accepted by accident. | — |
+| DHE-DSS, SSLv3, CCM, x448, Ed25519/RSA-PSS certificates, `psk_ke` and external PSKs, 0-RTT, client certificates, encrypt-then-MAC, SSLv2-hello negotiation | **Refused.** Skipped at selection with a validation warning (suites, groups, schemes), rejected by validation (extensions), ignored in favour of a full handshake (PSKs), or answered with the persona's reaction (SSLv2 hello). Never accepted by accident. | — |
 
-Tests: `cargo test` runs unit tests (codec, codes, hello parser, CBC/AEAD round trips,
-DER), 13 known-answer tests, rustls interop (11), OpenSSL/curl interop (9, skipped when
-the tools are absent), JARM-style determinism and persona reflection (8), certificate
-factory (8), and hostile input (17, including proptest over arbitrary and mutated
-hellos and records, flood and size limits, timeout and hang caps). Fixtures in
-`tests/fixtures/illustrative-*` are made up and say so on their first line.
+Tests (`cargo test`, 175 in all): unit, known-answer and scripted scenario tests (93, of
+which 17 known-answer), rustls interop (14), OpenSSL/curl interop (9 basic, 21 features), Node
+interop (5),
+JARM-style determinism and persona reflection (8), certificate factory (8), and hostile
+input (17, including proptest over arbitrary and mutated hellos and records, flood and size
+limits, timeout and hang caps). The OpenSSL, curl and Node tests print why and pass when the
+tool, or a new enough version, is missing: Node's hybrid groups need a bundled OpenSSL 3.5.
+Fixtures in `tests/fixtures/illustrative-*` are made up and say so on their first line.
 
 ## S1 assessment (how close this gets to a real stack's fingerprint)
 
@@ -182,10 +261,8 @@ What limits equality today:
    reference, compile a persona, compare JARM/JA3S/JA4S and byte-level flights.
    `describe` and `probe` provide the comparison tooling.
 2. **Missing features that real stacks have.** Certificate-request flights, CCM,
-   encrypt-then-MAC, DHE-DSS, TLS 1.3 PSK resumption and server-initiated renegotiation.
-   A product that uses one of these on a probe path cannot be matched until it is
-   implemented. DHE/FFDHE, ML-KEM hybrids, TLS 1.2 resumption and client renegotiation are
-   implemented but not yet interop-tested.
+   encrypt-then-MAC, DHE-DSS and 0-RTT. A product that uses one of these on a probe path
+   cannot be matched until it is implemented.
 3. **Properties outside this layer.** TCP/IP behaviour (window, options, segmentation
    beyond write grouping) belongs to rsh-netstack. Timing of the server's answer is not
    modelled.
@@ -195,27 +272,19 @@ What limits equality today:
    the reference implementation.
 
 Verdict: equality for both S1 targets is plausible for the ServerHello-level
-fingerprints and alert behaviour, given lab captures. DHE, ML-KEM hybrids, TLS 1.2
-resumption and renegotiation now exist as persona options. They still have to be
-validated against real clients and reference captures before a persona that relies on them
-is trusted.
+fingerprints and alert behaviour, given lab captures. DHE, ML-KEM hybrids, resumption and
+renegotiation exist as persona options and work with real clients. They still have to be
+compared with reference captures before a persona that relies on them is trusted.
 
 ## Known gaps and follow-ups
 
-- DHE, FFDHE groups, the ML-KEM hybrids, TLS 1.2 resumption, renegotiation and SCT lists
-  were written in a round that allowed no new tests. They compile, but none has been
-  exercised against rustls or OpenSSL. Interop tests are the first follow-up: OpenSSL
-  `s_client -sess_out/-sess_in`, `-reconnect`, `R` for renegotiation, `-groups
-  X25519MLKEM768`, `-cipher DHE-RSA-…`, `-ct`.
-- The session cache is in memory and per process: TTL by `tls12_session_lifetime`, FIFO
-  eviction at capacity. There is no TLS 1.3 PSK resumption and no server-initiated
-  renegotiation (HelloRequest).
+- The session cache is in memory and per process: lifetimes from the persona, FIFO eviction
+  at capacity or at the byte limit. Connections without a cache never resume.
 - With the borrowing `accept`, a renegotiation draws randomness from a DRBG seeded from the
   handshake's `Env`, and time from that `Env`'s clock advanced by tokio's monotonic clock.
   Use `accept_shared` (as `PersonaUpgrader` does) to keep the caller's `Env`.
-- Renegotiation is handled in the stream's read path. A renegotiation that the client
-  starts while application data is pending interleaves with it, as RFC 5246 allows. The
-  server never starts one itself.
+- Renegotiation is handled in the stream's read path. Application data pending when it starts
+  interleaves with it, as RFC 5246 allows.
 - A lab harness that runs the real JARM, JA4S and ja3 tools against reference and decoy.
 - 3DES has no independent interop test on this machine.
 - CBC decryption checks padding and MAC with uniform errors but is not Lucky13

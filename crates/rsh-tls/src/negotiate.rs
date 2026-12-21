@@ -120,6 +120,16 @@ pub(crate) fn select_alpn<S: rsh_base::Io>(
     Ok(pick)
 }
 
+/// Whether a renegotiating hello still reaches `version`, read as [`select_version`] reads the
+/// first one: only a persona with TLS 1.3 looks at `supported_versions`.
+pub(crate) fn offers_version(persona: &TlsPersona, ch: &ClientHelloInfo, version: u16) -> bool {
+    if persona.accepts_version(0x0304) && ch.supports_versions_ext() {
+        ch.supported_versions.iter().any(|v| v.0 == version)
+    } else {
+        ch.legacy_version.0 >= version
+    }
+}
+
 /// Chooses the ALPN protocol, applying `alpn.on_no_overlap`. Returns the protocol and a
 /// warning alert to send before the server's flight.
 pub(crate) fn pick_alpn(

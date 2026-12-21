@@ -10,7 +10,10 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use common::{After, GREETING, find_tool, outcome, persona, pki, scratch_dir, serve_once};
+use common::{
+    After, GREETING, find_tool, outcome_with, persona, pki, roots_pem, scratch_dir, serve_once,
+    unique,
+};
 use rsh_tls::codes::{CipherSuite, NamedGroup, ProtocolVersion};
 use rsh_tls::{ServerIdentity, TlsPersona};
 
@@ -40,8 +43,7 @@ struct ClientRun {
 /// Runs `s_client`: waits for the server greeting, sends `ping`, waits for the server to
 /// close. Returns what the client saw.
 fn s_client(tool: &Path, port: u16, dir: &Path, args: &[&str]) -> ClientRun {
-    let roots = pki().write_roots_pem(dir);
-    let keylog = dir.join(format!("keylog-{port}.txt"));
+    let keylog = dir.join(format!("keylog-{}.txt", unique()));
     let _ = std::fs::remove_file(&keylog);
     let mut cmd = Command::new(tool);
     cmd.arg("s_client")
@@ -56,7 +58,7 @@ fn s_client(tool: &Path, port: u16, dir: &Path, args: &[&str]) -> ClientRun {
             "-quiet",
         ])
         .arg("-CAfile")
-        .arg(&roots)
+        .arg(roots_pem())
         .arg("-keylogfile")
         .arg(&keylog)
         .args(args)
@@ -156,7 +158,7 @@ async fn exchange(
         Ok(c) => c,
         Err(e) => panic!("client thread: {e}"),
     };
-    let o = outcome(server).await;
+    let o = outcome_with(server, &format!("client stderr:\n{}", client.stderr)).await;
     let info = match o.result {
         Ok(i) => i,
         Err(e) => panic!(
@@ -362,8 +364,6 @@ async fn curl_https_get() {
         vec!["--tlsv1.2", "--tls-max", "1.2"],
         vec!["--tlsv1.3"],
     ] {
-        let dir = scratch_dir("curl");
-        let roots = pki().write_roots_pem(&dir);
         let (addr, server) = serve_once(interop(), pki().identity.clone(), 13, After::Http).await;
         let port = addr.port();
         let curl = curl.clone();
@@ -371,7 +371,7 @@ async fn curl_https_get() {
         let out = tokio::task::spawn_blocking(move || {
             Command::new(&curl)
                 .args(["-sS", "--http1.1", "--max-time", "15", "--cacert"])
-                .arg(&roots)
+                .arg(roots_pem())
                 .arg("--resolve")
                 .arg(format!("localhost:{port}:127.0.0.1"))
                 .args(&extra2)
@@ -383,8 +383,8 @@ async fn curl_https_get() {
             Ok(Ok(o)) => o,
             other => panic!("curl: {other:?}"),
         };
-        let o = outcome(server).await;
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let o = outcome_with(server, &format!("curl stderr:\n{stderr}")).await;
         // Some curl builds (macOS SecureTransport) lack TLS 1.3 options: exit code 4.
         if !out.status.success()
             && (out.status.code() == Some(4) || stderr.contains("not supported"))
