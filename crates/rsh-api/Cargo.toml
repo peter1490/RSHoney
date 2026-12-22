@@ -93,6 +93,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # The end-to-end proof (tests/it/pipeline.rs) runs the workers pipeline in-process.
 # One direction only: rsh-api dev-depends on rsh-workers, never the reverse.
 rsh-workers = { path = "../rsh-workers" }
+# The lab worker against the real routes (tests/it/lab_worker.rs). Same direction.
+rsh-lab = { path = "../rsh-lab" }
 
 [lints]
 workspace = true

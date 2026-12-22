@@ -69,6 +69,8 @@ mod store {
     mod fleet;
     #[path = "../fleet_kill.rs"]
     mod fleet_kill;
+    #[path = "../lab_worker.rs"]
+    mod lab_worker;
     #[path = "../limits.rs"]
     mod limits;
     #[path = "../matrix.rs"]
