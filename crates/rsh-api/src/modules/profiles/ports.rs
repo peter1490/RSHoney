@@ -10,6 +10,7 @@ use rsh_core::{ProfileRef, Timestamp};
 
 use super::model::{BundleRecord, DiffReport, LabJob, Scorecard};
 use crate::error::ApiError;
+use crate::ids::LabReplayId;
 
 /// The profile registry: bundles as loaded and verified by `rsh-profile` (digest, signature,
 /// gate status, packs).
@@ -66,8 +67,17 @@ pub trait FidelityLab: Send + Sync + 'static {
         profile: &'a ProfileRef,
     ) -> BoxFuture<'a, Result<Option<DiffReport>, ApiError>>;
     /// Queues a replay of a miss against the reference (the lab has no egress and reverts the
-    /// reference afterwards).
+    /// reference afterwards). It is held back: the caller writes it on its miss, then calls
+    /// [`Self::release_replay`], so that no miss waits for a job that is not queued.
     fn enqueue_replay(&self, job: LabJob) -> BoxFuture<'_, Result<LabJob, ApiError>>;
+    /// Offers a queued replay to the lab. A lab that does not hold jobs back has nothing to do.
+    fn release_replay(&self, _job: LabReplayId) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Takes back a queued replay that could not be written on its miss.
+    fn drop_replay(&self, _job: LabReplayId) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async { Ok(()) })
+    }
     /// Whether a queued job would be taken by anything. `false` refuses the request before
     /// anything is written.
     fn available(&self) -> BoxFuture<'_, Result<bool, ApiError>> {
@@ -132,6 +142,12 @@ impl FidelityLab for MemoryLab {
             }
             q.push(job.clone());
             Ok(job)
+        })
+    }
+    fn drop_replay(&self, job: LabReplayId) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async move {
+            self.replays.lock().retain(|j| j.id != job);
+            Ok(())
         })
     }
 }

@@ -16,17 +16,20 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::Method;
+use rsh_api::backend::StoreBackend;
 use rsh_api::config::ApiConfig;
-use rsh_api::ids::MissId;
+use rsh_api::error::ApiError;
+use rsh_api::ids::{LabReplayId, MissId};
 use rsh_api::list::{ListQuery, PageOut};
 use rsh_api::modules::profiles::lab::model::LabSessionRecord;
-use rsh_api::modules::profiles::model::{Miss, Scorecard};
+use rsh_api::modules::profiles::model::{DiffReport, LabJob, Miss, Scorecard};
+use rsh_api::modules::profiles::ports::FidelityLab;
 use rsh_api::modules::sessions::model::record_from_events;
 use rsh_api::store::{Keyed, MemoryRepository, Repository, StoreError, Versioned};
 use rsh_base::{BoxFuture, ConnInfo, SystemEnv, TestEnv};
 use rsh_core::event::{Dataset, Event};
 use rsh_core::ports::ObjectStore;
-use rsh_core::{SessionId, Sha256Digest, Timestamp, TransactionId};
+use rsh_core::{ProfileRef, SessionId, Sha256Digest, Timestamp, TransactionId};
 use rsh_lab::runner::client::Token;
 use rsh_lab::runner::{Done, Options, Worker};
 use serde::Serialize;
@@ -940,23 +943,34 @@ async fn a_drift_report_is_held_to_its_job_and_raises_an_alert() {
     }
 }
 
-/// A store whose next write never ends.
-struct Stalling<V> {
-    inner: MemoryRepository<V>,
+/// A store whose next write can be made to fail, or never to end.
+struct Faulty<V> {
+    inner: Arc<dyn Repository<V>>,
     stall: AtomicBool,
+    fail: AtomicBool,
 }
 
-impl<V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static> Stalling<V> {
-    async fn wait(&self) {
+impl<V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static> Faulty<V> {
+    fn new(inner: Arc<dyn Repository<V>>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            stall: AtomicBool::new(false),
+            fail: AtomicBool::new(false),
+        })
+    }
+
+    async fn fault(&self) -> Result<(), StoreError> {
         if self.stall.swap(false, Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
+        if self.fail.swap(false, Ordering::SeqCst) {
+            return Err(StoreError::Unavailable("injected".into()));
+        }
+        Ok(())
     }
 }
 
-impl<V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static> Repository<V>
-    for Stalling<V>
-{
+impl<V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static> Repository<V> for Faulty<V> {
     fn get<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Versioned<V>>, StoreError>> {
         self.inner.get(id)
     }
@@ -972,7 +986,7 @@ impl<V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static> Repository
         value: V,
     ) -> BoxFuture<'a, Result<Versioned<V>, StoreError>> {
         Box::pin(async move {
-            self.wait().await;
+            self.fault().await?;
             self.inner.insert(id, value).await
         })
     }
@@ -983,7 +997,7 @@ impl<V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static> Repository
         value: V,
     ) -> BoxFuture<'a, Result<Versioned<V>, StoreError>> {
         Box::pin(async move {
-            self.wait().await;
+            self.fault().await?;
             self.inner.update(id, expected, value).await
         })
     }
@@ -995,14 +1009,276 @@ impl<V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static> Repository
     }
 }
 
-/// The request is cut while the result is being written: the job stays with its worker, the same
-/// report is taken again, and nothing says `done` before the result is there.
-#[tokio::test]
-async fn a_report_cut_short_is_taken_again() {
-    let scores = Arc::new(Stalling {
-        inner: MemoryRepository::<Scorecard>::new(100),
-        stall: AtomicBool::new(false),
+/// The lab, whose next release of a queued replay never ends.
+struct CutLab {
+    inner: Arc<dyn FidelityLab>,
+    stall_release: AtomicBool,
+}
+
+impl FidelityLab for CutLab {
+    fn scorecard<'a>(
+        &'a self,
+        profile: &'a ProfileRef,
+    ) -> BoxFuture<'a, Result<Option<Scorecard>, ApiError>> {
+        self.inner.scorecard(profile)
+    }
+    fn diff<'a>(
+        &'a self,
+        profile: &'a ProfileRef,
+    ) -> BoxFuture<'a, Result<Option<DiffReport>, ApiError>> {
+        self.inner.diff(profile)
+    }
+    fn enqueue_replay(&self, job: LabJob) -> BoxFuture<'_, Result<LabJob, ApiError>> {
+        self.inner.enqueue_replay(job)
+    }
+    fn release_replay(&self, job: LabReplayId) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async move {
+            if self.stall_release.swap(false, Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.inner.release_replay(job).await
+        })
+    }
+    fn drop_replay(&self, job: LabReplayId) -> BoxFuture<'_, Result<(), ApiError>> {
+        self.inner.drop_replay(job)
+    }
+    fn available(&self) -> BoxFuture<'_, Result<bool, ApiError>> {
+        self.inner.available()
+    }
+    fn worker_last_seen(&self) -> BoxFuture<'_, Result<Option<Timestamp>, ApiError>> {
+        self.inner.worker_last_seen()
+    }
+}
+
+/// An application whose misses and lab can be made to fail, over one state store, with requests
+/// cut after half a second.
+struct Cut {
+    fx: Fx,
+    misses: Arc<Faulty<Miss>>,
+    lab: Arc<CutLab>,
+}
+
+async fn cut_setup() -> Cut {
+    let backend = Arc::new(StoreBackend::memory(Arc::new(TestEnv::new(
+        common::START,
+        11,
+    ))));
+    let config = ApiConfig {
+        request_timeout: Duration::from_millis(500),
+        ..common::relaxed()
+    };
+    let plain = Harness::build_on(backend.clone(), config.clone(), |b| b).await;
+    let misses = Faulty::new(plain.app.port::<dyn Repository<Miss>>().unwrap());
+    let lab = Arc::new(CutLab {
+        inner: plain.app.port::<dyn FidelityLab>().unwrap(),
+        stall_release: AtomicBool::new(false),
     });
+    let (misses_port, lab_port) = (misses.clone(), lab.clone());
+    let h = Harness::build_on(backend, config, |b| {
+        b.with_port::<dyn Repository<Miss>>(misses_port)
+            .with_port::<dyn FidelityLab>(lab_port)
+    })
+    .await;
+    let adm = h.token("adm", &["admin"]);
+    let r = h
+        .post("/api/v1/lab/workers", &adm, json!({"name": "lab-1"}))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let token = r.json["token"].as_str().unwrap().to_owned();
+    let dee = h.token("dee", &["deception"]);
+    let fx = Fx {
+        h,
+        server: String::new(),
+        token,
+        dee,
+    };
+    Cut { fx, misses, lab }
+}
+
+impl Fx {
+    async fn replay(&self, miss: &str) -> Resp {
+        let path = format!("/api/v1/misses/{miss}/replay");
+        self.h.post(&path, &self.dee, json!({})).await
+    }
+
+    /// The id of the newest job, and its state.
+    async fn newest_job(&self) -> (String, String) {
+        let job = self.jobs(&self.dee).await[0].clone();
+        (
+            job["id"].as_str().unwrap().to_owned(),
+            job["state"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    /// The miss's status and the state of its last replay.
+    async fn shown(&self, miss: &str) -> (String, String) {
+        let m = self.miss(miss).await;
+        let last = m["replays"].as_array().unwrap().last().cloned();
+        (
+            m["status"].as_str().unwrap().to_owned(),
+            last.map_or_else(String::new, |j| j["state"].as_str().unwrap().to_owned()),
+        )
+    }
+}
+
+fn pair(a: &str, b: &str) -> (String, String) {
+    (a.to_owned(), b.to_owned())
+}
+
+/// A cancel cut, or failed, between the job and the miss: the sweep or a second cancel writes
+/// the miss, and it can be replayed again.
+#[tokio::test]
+async fn a_cancel_cut_short_is_finished_by_the_sweep_or_a_second_cancel() {
+    let Cut { fx, misses, .. } = cut_setup().await;
+    let miss = record_miss(&fx.h, b"GET / HTTP/1.1\r\n\r\n").await;
+    for round in 0..3 {
+        // Each job is queued later than the last, so that the list starts with it.
+        fx.h.env.advance(Duration::from_secs(1));
+        assert_eq!(fx.replay(&miss).await.status, 202, "round {round}");
+        let (job, _) = fx.newest_job().await;
+        if round == 2 {
+            misses.fail.store(true, Ordering::SeqCst);
+            // The job is cancelled: that is what was asked for.
+            assert_eq!(fx.cancel(&fx.dee, &job).await.status, 204);
+        } else {
+            misses.stall.store(true, Ordering::SeqCst);
+            let r = fx.cancel(&fx.dee, &job).await;
+            assert!(r.status.is_server_error(), "{}", r.text());
+        }
+        assert_eq!(fx.newest_job().await.1, "failed");
+        assert_eq!(fx.shown(&miss).await, pair("replaying", "queued"));
+        if round == 1 {
+            let r = fx.cancel(&fx.dee, &job).await;
+            assert_eq!(r.code(), "conflict", "{}", r.text());
+        } else {
+            fx.sweep().await;
+        }
+        assert_eq!(
+            fx.shown(&miss).await,
+            pair("open", "failed"),
+            "round {round}"
+        );
+    }
+    // The two the sweep wrote late are on the record.
+    assert_eq!(fx.audited("lab.job.settle"), 2);
+    fx.sweep().await;
+    assert_eq!(fx.audited("lab.job.settle"), 2, "once each");
+}
+
+/// A sweep cut between the job and the miss is redone by the next.
+#[tokio::test]
+async fn a_sweep_cut_short_is_redone() {
+    let Cut { fx, misses, .. } = cut_setup().await;
+    let miss = record_miss(&fx.h, b"GET / HTTP/1.1\r\n\r\n").await;
+    assert_eq!(fx.replay(&miss).await.status, 202);
+    fx.h.env.advance(Duration::from_secs(7 * 86_400));
+    misses.stall.store(true, Ordering::SeqCst);
+    let swept = tokio::time::timeout(
+        Duration::from_millis(300),
+        rsh_api::modules::profiles::lab::sweep(fx.h.app.state()),
+    )
+    .await;
+    assert!(swept.is_err(), "the sweep was cut");
+    let dee = fx.h.token("dee", &["deception"]);
+    let fx = Fx { dee, ..fx };
+    assert_eq!(fx.newest_job().await.1, "failed");
+    assert_eq!(fx.shown(&miss).await, pair("replaying", "queued"));
+    fx.sweep().await;
+    assert_eq!(fx.shown(&miss).await, pair("open", "failed"));
+    assert_eq!(fx.audited("lab.job.settle"), 1);
+    assert_eq!(fx.replay(&miss).await.status, 202);
+}
+
+/// A claim that gives a job up and is cut, or fails, before the miss is written: the sweep
+/// writes it.
+#[tokio::test]
+async fn a_give_up_at_claim_cut_short_is_finished_by_the_sweep() {
+    let Cut { fx, misses, .. } = cut_setup().await;
+    let key = fx.token.clone();
+    let miss = record_miss(&fx.h, b"GET / HTTP/1.1\r\n\r\n").await;
+    for failing in [false, true] {
+        fx.h.env.advance(Duration::from_secs(1));
+        assert_eq!(fx.replay(&miss).await.status, 202);
+        for _ in 0..3 {
+            fx.take(&key).await;
+            fx.h.env.advance(Duration::from_secs(61));
+        }
+        assert_eq!(fx.shown(&miss).await, pair("replaying", "running"));
+        let fault = if failing { &misses.fail } else { &misses.stall };
+        fault.store(true, Ordering::SeqCst);
+        let r = fx.worker(&key, "claim", json!({})).await;
+        if failing {
+            // The worker is answered: the record waits for the sweep.
+            assert_eq!(r.json, json!({}), "{}", r.text());
+        } else {
+            assert!(r.status.is_server_error(), "{}", r.text());
+        }
+        assert_eq!(fx.newest_job().await.1, "failed");
+        assert_eq!(fx.shown(&miss).await, pair("replaying", "running"));
+        fx.sweep().await;
+        assert_eq!(fx.shown(&miss).await, pair("open", "failed"), "{failing}");
+    }
+}
+
+/// A replay request cut before the miss names its job: the job is never offered, and is dropped.
+#[tokio::test]
+async fn a_replay_cut_before_the_miss_is_written_leaves_nothing_waiting() {
+    let Cut { fx, misses, .. } = cut_setup().await;
+    let key = fx.token.clone();
+    let miss = record_miss(&fx.h, b"GET / HTTP/1.1\r\n\r\n").await;
+
+    // A store that says no: the job is taken back at once.
+    misses.fail.store(true, Ordering::SeqCst);
+    let r = fx.replay(&miss).await;
+    assert_eq!(r.code(), "unavailable", "{}", r.text());
+    assert_eq!(fx.newest_job().await.1, "failed");
+
+    fx.h.env.advance(Duration::from_secs(1));
+    misses.stall.store(true, Ordering::SeqCst);
+    let r = fx.replay(&miss).await;
+    assert!(r.status.is_server_error(), "{}", r.text());
+    let (job, state) = fx.newest_job().await;
+    assert_eq!(state, "queued");
+    assert_eq!(fx.shown(&miss).await, pair("open", ""));
+    // Held back: no worker takes it, and there is nothing to cancel yet.
+    assert_eq!(fx.waiting(&key).await, json!([]));
+    let r = fx.worker(&key, "claim", json!({})).await;
+    assert_eq!(r.json, json!({}), "{}", r.text());
+    let r = fx.cancel(&fx.dee, &job).await;
+    assert_eq!(r.code(), "conflict", "{}", r.text());
+    // A request that may still be running is left alone.
+    fx.sweep().await;
+    assert_eq!(fx.newest_job().await.1, "queued");
+    fx.h.env.advance(Duration::from_secs(60));
+    fx.sweep().await;
+    assert_eq!(fx.newest_job().await.1, "failed");
+    assert_eq!(fx.replay(&miss).await.status, 202);
+    assert_eq!(fx.miss(&miss).await["replays"].as_array().unwrap().len(), 1);
+}
+
+/// A replay request cut after the miss names its job: the sweep offers it.
+#[tokio::test]
+async fn a_replay_cut_before_its_release_is_released_by_the_sweep() {
+    let Cut { fx, lab, .. } = cut_setup().await;
+    let key = fx.token.clone();
+    let miss = record_miss(&fx.h, b"GET / HTTP/1.1\r\n\r\n").await;
+    lab.stall_release.store(true, Ordering::SeqCst);
+    let r = fx.replay(&miss).await;
+    assert!(r.status.is_server_error(), "{}", r.text());
+    assert_eq!(fx.shown(&miss).await, pair("replaying", "queued"));
+    let r = fx.worker(&key, "claim", json!({})).await;
+    assert_eq!(r.json, json!({}), "{}", r.text());
+    fx.h.env.advance(Duration::from_secs(60));
+    fx.sweep().await;
+    let (job, _) = fx.take(&key).await;
+    assert_eq!(job, fx.newest_job().await.0);
+    assert_eq!(fx.shown(&miss).await, pair("replaying", "running"));
+}
+
+/// An application whose scorecard writes can be made to hang, with requests cut after half a
+/// second.
+async fn scoring_setup() -> (Fx, Arc<Faulty<Scorecard>>) {
+    let scores = Faulty::new(Arc::new(MemoryRepository::<Scorecard>::new(100)) as _);
     let port = scores.clone();
     let config = ApiConfig {
         request_timeout: Duration::from_millis(500),
@@ -1018,9 +1294,18 @@ async fn a_report_cut_short_is_taken_again() {
     let fx = Fx {
         h,
         server: String::new(),
-        token: key.clone(),
+        token: key,
         dee,
     };
+    (fx, scores)
+}
+
+/// The request is cut while the result is being written: the job stays with its worker, the same
+/// report is taken again, and nothing says `done` before the result is there.
+#[tokio::test]
+async fn a_report_cut_short_is_taken_again() {
+    let (fx, scores) = scoring_setup().await;
+    let key = fx.token.clone();
     fx.register_version().await;
     assert_eq!(fx.measure("score", None).await.status, 202);
     let (job, lease) = fx.take(&key).await;
@@ -1037,6 +1322,65 @@ async fn a_report_cut_short_is_taken_again() {
     assert_eq!(fx.jobs(&fx.dee).await[0]["state"], "done");
     let written = scores.inner.get("nginx@1.30.9").await.unwrap();
     assert!(written.is_some(), "the scorecard is there");
+}
+
+/// A cancel and a report cannot both win: the one that comes first does, and the other is
+/// told so.
+#[tokio::test]
+async fn a_cancel_and_a_report_cannot_both_win() {
+    let (fx, scores) = scoring_setup().await;
+    let key = fx.token.clone();
+    fx.register_version().await;
+    let report = measured("score", "nginx-1.30.9", 10, 0, ALL_PASSED);
+
+    // The cancel first: the report is refused and nothing of it is written.
+    assert_eq!(fx.measure("score", None).await.status, 202);
+    let (job, lease) = fx.take(&key).await;
+    assert_eq!(fx.cancel(&fx.dee, &job).await.status, 204);
+    let r = fx.report(&key, &job, &lease, report.clone()).await;
+    assert_eq!(r.code(), "conflict", "{}", r.text());
+    assert!(r.text().contains("cancelled by"), "{}", r.text());
+    assert!(scores.inner.get("nginx@1.30.9").await.unwrap().is_none());
+
+    // The report first: the cancel is refused while it is written, and after a cut.
+    fx.h.env.advance(Duration::from_secs(1));
+    assert_eq!(fx.measure("score", None).await.status, 202);
+    let (job, lease) = fx.take(&key).await;
+    scores.stall.store(true, Ordering::SeqCst);
+    let (reported, cancelled) =
+        tokio::join!(fx.report(&key, &job, &lease, report.clone()), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            fx.cancel(&fx.dee, &job).await
+        });
+    assert!(reported.status.is_server_error(), "{}", reported.text());
+    assert_eq!(cancelled.code(), "conflict", "{}", cancelled.text());
+    assert!(
+        cancelled.text().contains("being recorded"),
+        "{}",
+        cancelled.text()
+    );
+    let r = fx.cancel(&fx.dee, &job).await;
+    assert!(r.text().contains("being recorded"), "{}", r.text());
+    assert_eq!(
+        fx.audited("lab.job.cancel"),
+        1,
+        "a refused cancel cancels nothing"
+    );
+    let r = fx.report(&key, &job, &lease, report).await;
+    assert_eq!(r.json["state"], "done", "{}", r.text());
+
+    // A worker that goes silent after its report gives the job back: it can be cancelled.
+    fx.h.env.advance(Duration::from_secs(1));
+    assert_eq!(fx.measure("score", None).await.status, 202);
+    let (job, lease) = fx.take(&key).await;
+    scores.stall.store(true, Ordering::SeqCst);
+    let cut = measured("score", "nginx-1.30.9", 10, 0, ALL_PASSED);
+    let r = fx.report(&key, &job, &lease, cut).await;
+    assert!(r.status.is_server_error(), "{}", r.text());
+    fx.h.env.advance(Duration::from_secs(61));
+    fx.sweep().await;
+    assert_eq!(fx.newest_job().await.1, "queued");
+    assert_eq!(fx.cancel(&fx.dee, &job).await.status, 204);
 }
 
 /// With no worker to take it, a job is shown as waiting, can be cancelled and ends by itself.
@@ -1111,7 +1455,7 @@ async fn a_job_no_worker_takes_is_waiting_then_given_up() {
     assert_eq!(m["replays"][1]["state"], "failed", "{m}");
     let r = fx.cancel(&fx.dee, &job).await;
     assert_eq!(r.code(), "conflict", "{}", r.text());
-    let unknown = rsh_api::ids::LabReplayId::generate(&TestEnv::new(1, 1)).to_string();
+    let unknown = LabReplayId::generate(&TestEnv::new(1, 1)).to_string();
     let r = fx.cancel(&fx.dee, &unknown).await;
     assert_eq!(r.status, 404, "{}", r.text());
     assert_eq!(fx.waiting(&key).await, json!([]));
@@ -1224,7 +1568,7 @@ async fn probe_sets_are_published_under_a_job_and_kept() {
         assert_eq!(r.status, 200, "{}", r.text());
         r.json["items"].as_array().unwrap().clone()
     };
-    let nobody = rsh_api::ids::LabReplayId::generate(&TestEnv::new(1, 1)).to_string();
+    let nobody = LabReplayId::generate(&TestEnv::new(1, 1)).to_string();
     let r = fx.worker(&key, "corpora", set(&nobody, "x", 1, 40)).await;
     assert_eq!(r.status, 404, "{}", r.text());
     fx.queued_miss(b"GET / HTTP/1.1\r\n\r\n").await;

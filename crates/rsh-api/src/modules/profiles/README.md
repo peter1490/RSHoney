@@ -20,7 +20,7 @@ vuln packs of a decoy. Status: `complete`.
 
 | `listLabWorkers`, `createLabWorker`, `revokeLabWorker` | `/api/v1/lab/workers[/{id}]` | `admin.manage` (create: a person) | A worker key (`rshl_…`, stored hashed) opens the worker routes and nothing else. |
 | `listLabJobs` | `GET /api/v1/lab/jobs` | `data.read` | Open and finished jobs: kind, state, tries, holder, `not_before`, provenance, and `lab.worker_last_seen` (null: never). |
-| `cancelLabJob` | `DELETE /api/v1/lab/jobs/{id}` | who may ask for that kind | A job still waiting or held fails as cancelled. A session replay: `deception.manage` or `cases.write`. 204. |
+| `cancelLabJob` | `DELETE /api/v1/lab/jobs/{id}` | who may ask for that kind | A job still waiting or held fails as cancelled. A session replay: `deception.manage` or `cases.write`. 204. `conflict` once the worker has reported (the report decides how the job ends), and while a miss replay is still being queued. |
 | `createProfileLabJob` | `POST /api/v1/profiles/{name}/lab-jobs` | `deception.manage` | Body `{version, kind: score|drift, reference?}`. `reference` is required for `drift` and refused for `score`. 202 with the job and `lab`. `conflict` while the same measurement is pending; `not_configured` without a worker key. |
 | `waitingLabJobs` | `GET /api/v1/lab/worker/waiting` | lab worker key | The kinds a claim would find work for. Changes nothing. |
 | `claimLabJob`, `renewLabJob`, `readLabJobInput`, `uploadLabJobArtifact`, `reportLabJob`, `publishLabCorpora` | `POST /api/v1/lab/worker/{claim, jobs/{id}/{heartbeat,inputs,artifacts,result}, corpora}` | lab worker key | What `rsh-lab serve` calls. |
@@ -43,8 +43,27 @@ Every write is audited before it is committed (`profiles.miss.replay`, `profiles
   queued has failed. A sweep in the server (every 30 s) does both while no worker calls, and
   writes it on the miss or the session.
 - A lapsed job is shown as waiting. It can be cancelled.
+- A cancel and a report cannot both win. From the moment a report is taken, a cancel answers
+  `conflict` (the report is being recorded). A cancel that came first makes the report answer
+  `conflict` (`this job has ended: cancelled by …`), and nothing of it is written. A worker
+  that goes silent after its report loses the job with its lease: the job is then tried again,
+  or can be cancelled. Records that report had already written stay until a later result
+  replaces them.
 - The 202 of a replay or a measurement and the job list say when a worker was last seen, so a
   dead worker shows. Who may ask for a replay may read this.
+
+**Requests cut short**
+
+The queue is the journal (`lab/queue.rs`): a job is queued before any record names it, and
+stays open until every record its end changes is written.
+
+- A cancel, or a give-up by a claim or the sweep, ends the job, writes the miss or session,
+  then moves the job to the finished ones. Cut or failed in between, the next sweep (or a second
+  cancel) writes them.
+- A miss replay is queued held back, written on the miss, then released. 60 s later the sweep
+  releases a held job its miss lists, and gives up one its miss does not.
+- The sweep audits what it gives up (`lab.job.expire`) and what it writes late
+  (`lab.job.settle`).
 
 **What a worker sends**
 
@@ -79,8 +98,8 @@ Every write is audited before it is committed (`profiles.miss.replay`, `profiles
 
 **Audit**
 
-- Every claim and lease renewal (`lab.job.claim`, `lab.job.renew`), result, cancel, expiry and
-  requeue. A worker polls `waiting` and claims only when it names one of its kinds, so an idle
+- Every claim and lease renewal (`lab.job.claim`, `lab.job.renew`), result, cancel, expiry,
+  requeue and late record. A worker polls `waiting` and claims only when it names one of its kinds, so an idle
   worker leaves no record. Use of a revoked key is recorded once an hour per key
   (`lab.worker.revoked_use`).
 - At most 500 jobs wait or run; 2000 finished ones are kept, without their request lists.

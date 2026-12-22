@@ -693,31 +693,29 @@ async fn replay_miss(
             .detail(json!({"job": job.id.to_string(), "profile": m.profile.to_string()})),
     )
     .await?;
-    let repo = misses(&ctx)?;
-    let v = repo
-        .update(&key, cur.revision, next)
-        .await
-        .map_err(|e| match e {
-            StoreError::Conflict { .. } => {
-                ApiError::new(ErrorCode::Conflict).detail("the miss changed; retry")
-            }
-            e => e.into(),
-        })?;
-    let job = match lab.enqueue_replay(job).await {
-        Ok(j) => j,
+    // Queued first, held back, then written on the miss, then offered to the lab: no miss
+    // waits for a job that is not queued, and the lab's sweep finishes a request cut short
+    // (see `lab::queue`).
+    let job = lab.enqueue_replay(job).await?;
+    let v = match misses(&ctx)?.update(&key, cur.revision, next).await {
+        Ok(v) => v,
         Err(e) => {
-            // The job never reached the lab: record it as failed so the miss can be replayed again.
-            let mut failed = v.value.clone();
-            if let Some(j) = failed.replays.last_mut() {
-                j.state = LabJobState::Failed;
+            if let Err(err) = lab.drop_replay(job.id).await {
+                tracing::warn!(error = %err.code.as_str(), job = %job.id,
+                               "held replay not dropped: the sweep does it");
             }
-            failed.status = MissStatus::Open;
-            if let Err(err) = repo.update(&key, v.revision, failed).await {
-                tracing::warn!(error = %err, miss = %key, "could not record a failed replay");
-            }
-            return Err(e);
+            return Err(match e {
+                StoreError::Conflict { .. } => {
+                    ApiError::new(ErrorCode::Conflict).detail("the miss changed; retry")
+                }
+                e => e.into(),
+            });
         }
     };
+    if let Err(e) = lab.release_replay(job.id).await {
+        tracing::warn!(error = %e.code.as_str(), job = %job.id,
+                       "replay not released yet: the sweep does it");
+    }
     let out = ReplayAccepted {
         job,
         miss: miss_view(&key, v),

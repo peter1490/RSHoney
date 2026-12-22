@@ -359,9 +359,9 @@ async fn session_record(
             replays: Vec::new(),
             references: Vec::new(),
         });
-        // A result already written is not replaced by a failure said later.
-        let done = |x: &LabReplayResult| x.status == LabReplayStatus::Completed;
-        if !done(&result) && r.replays.iter().any(|x| x.id == job.id && done(x)) {
+        // What is written is not replaced by a failure said later, or said again.
+        if result.status != LabReplayStatus::Completed && r.replays.iter().any(|x| x.id == job.id)
+        {
             return None;
         }
         r.replays.retain(|x| x.id != job.id);
@@ -395,9 +395,15 @@ fn session_result(job: &LabQueueJob, now: Timestamp) -> LabReplayResult {
 // ---------------------------------------------------------------------------------------------
 // The job's life
 
-/// A worker took the job.
+/// A worker took the job. Only a waiting entry starts: this may be written late, after the
+/// job was cancelled.
 pub(super) async fn started(to: &Targets, job: &LabQueueJob) -> Result<(), ApiError> {
-    miss_job(to, job, |j, _| j.state = LabJobState::Running).await
+    miss_job(to, job, |j, _| {
+        if j.state == LabJobState::Queued {
+            j.state = LabJobState::Running;
+        }
+    })
+    .await
 }
 
 /// The job failed for good: said wherever its requester looks. A result already written stays.
@@ -418,10 +424,11 @@ pub(super) async fn failed(
     session_record(to, job, result, Vec::new()).await
 }
 
-/// The job goes back to the queue.
+/// The job goes back to the queue. Only a running entry goes back to waiting: this may be
+/// written late, after the job ended.
 pub(super) async fn requeued(to: &Targets, job: &LabQueueJob) -> Result<(), ApiError> {
     miss_job(to, job, |j, _| {
-        if j.state != LabJobState::Done {
+        if j.state == LabJobState::Running {
             j.state = LabJobState::Queued;
         }
     })
@@ -465,6 +472,10 @@ async fn miss_done(ctx: &Ctx, job: &LabQueueJob, r: &ReplayReport) -> Result<(),
         LabJobState::Failed
     };
     miss_job(&to, job, |j, miss_proposed| {
+        // A later try that answered nothing does not undo an answer.
+        if j.state == LabJobState::Done && state != LabJobState::Done {
+            return;
+        }
         j.state = state;
         j.response.clone_from(&response);
         j.provenance = Some(r.provenance.clone());

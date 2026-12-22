@@ -31,6 +31,9 @@ pub const MAX_WAIT_SECONDS: u64 = 7 * 86_400;
 pub const RETRY_WAIT_SECONDS: [u64; 2] = [300, 1800];
 /// How long a claim in progress keeps another claim of the same worker out.
 pub const CLAIM_SECONDS: u64 = 30;
+/// Longer than any request lives (`ApiConfig::request_timeout`, 30 s): what a request has not
+/// written this long after it started, it never will.
+pub const REQUEST_GRACE_SECONDS: u64 = 60;
 /// Most jobs waiting or running at once.
 pub const MAX_PENDING_JOBS: usize = 500;
 /// Jobs kept, finished ones included; the oldest finished ones are dropped beyond it.
@@ -263,6 +266,14 @@ pub struct LabQueueJob {
     /// Answers uploaded for this job: a result may only name these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<Sha256Digest>,
+    /// Queued, and not offered to a worker yet: the request that asked for it has still to
+    /// write it where it is shown (a miss replay).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held_back: bool,
+    /// When the worker's report was last taken for writing: from then on the report decides
+    /// how the job ends, and it cannot be cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_at: Option<Timestamp>,
 }
 
 impl LabQueueJob {

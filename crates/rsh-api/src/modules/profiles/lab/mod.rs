@@ -37,7 +37,8 @@ pub use apply::DRIFT_RULE;
 use self::model::{
     ArtifactAnswer, ArtifactUpload, ClaimAnswer, ClaimRequest, CorporaPublished, CorpusPublication,
     CreatedLabWorker, DriftSummary, InputRequest, LabBytes, LabCorpus, LabJobKind, LabJobSpec,
-    LabJobView, LabPresence, LabQueueJob, LabReport, LabSessionRecord, LabWorkerKey, LabWorkerView,
+    LabJobView, LabPresence, LabQueueJob, LabQueueState, LabReport, LabSessionRecord,
+    LabWorkerKey, LabWorkerView,
     LeaseAnswer, LeaseRequest, MAX_ARTIFACT_BYTES, MAX_INPUT_BYTES, MeasureKind,
     MeasurementAccepted, NewLabWorker, NewMeasurement, ResultAnswer, ResultRequest, WaitingAnswer,
 };
@@ -301,8 +302,40 @@ async fn presence(ctx: &Ctx) -> Result<LabPresence, ApiError> {
     })
 }
 
+/// Writes what the end of `job` changes, then settles it (see [`queue`], "the queue is the
+/// journal"). A failure leaves it among the open jobs, and the next sweep does this again.
+async fn settle(q: &LabQueue, to: &apply::Targets, job: &LabQueueJob) -> Result<(), ApiError> {
+    if job.state == LabQueueState::Failed {
+        apply::failed(to, job, job.detail.as_deref().unwrap_or("given up")).await?;
+    }
+    q.settle(job.id).await?;
+    Ok(())
+}
+
+/// Records something a sweep did to `job`.
+async fn swept_record(state: &AppState, now: Timestamp, action: &str, job: &LabQueueJob) {
+    let mut entry = system_entry(
+        state,
+        now,
+        action,
+        "lab queue",
+        "lab_job",
+        job.id.to_string(),
+    );
+    entry.detail = Some(json!({"kind": job.spec.kind().as_str(), "why": job.detail}));
+    if let Err(e) = state.audit_log().append(entry).await {
+        tracing::error!(error = %e, job = %job.id, "audit write of a sweep failed");
+    }
+}
+
+fn not_recorded(job: &LabQueueJob, e: &ApiError) {
+    tracing::warn!(error = %e.code.as_str(), job = %job.id,
+                   "lab job not recorded yet: the sweep does it");
+}
+
 /// What no worker call does while none calls: gives up jobs that waited too long, puts lapsed
-/// ones back, and says so where their requesters look. Run on a timer (see [`run_sweep`]).
+/// ones back, says so where their requesters look, and finishes what a request left undone.
+/// Run on a timer (see [`run_sweep`]).
 pub async fn sweep(state: &AppState) -> Result<(), ApiError> {
     let (Some(jobs), Some(done), Some(slots), Some(misses), Some(sessions)) = (
         state.port::<dyn Repository<LabQueueJob>>(),
@@ -314,32 +347,55 @@ pub async fn sweep(state: &AppState) -> Result<(), ApiError> {
         return Ok(());
     };
     let now = state.now();
-    let Swept { failed, requeued } = LabQueue::new(jobs, done, slots).sweep(now).await?;
-    let to = apply::Targets::new(misses, sessions, now);
-    let changed = failed
-        .iter()
-        .map(|j| (j, "lab.job.expire"))
-        .chain(requeued.iter().map(|j| (j, "lab.job.requeue")));
-    for (job, action) in changed {
-        let mut entry = system_entry(
-            state,
-            now,
-            action,
-            "lab queue",
-            "lab_job",
-            job.id.to_string(),
-        );
-        entry.detail = Some(json!({"kind": job.spec.kind().as_str(), "why": job.detail}));
-        if let Err(e) = state.audit_log().append(entry).await {
-            tracing::error!(error = %e, job = %job.id, "audit write of a sweep failed");
-        }
-        let written = if job.pending() {
-            apply::requeued(&to, job).await
-        } else {
-            apply::failed(&to, job, job.detail.as_deref().unwrap_or("given up")).await
+    let q = LabQueue::new(jobs, done, slots);
+    let Swept {
+        mut failed,
+        requeued,
+        unsettled,
+        held_back,
+    } = q.sweep(now).await?;
+    // Their request is over: released if the miss shows them, given up if it does not.
+    for job in held_back {
+        let LabJobSpec::MissReplay { miss, .. } = &job.spec else {
+            continue;
         };
-        if let Err(e) = written {
-            tracing::warn!(error = %e.code.as_str(), job = %job.id, "swept job not recorded");
+        let shown = match misses.get(&miss.to_string()).await {
+            Ok(m) => m.is_some_and(|m| m.value.replays.iter().any(|r| r.id == job.id)),
+            Err(e) => {
+                tracing::warn!(error = %e, job = %job.id, "miss of a held job not read");
+                continue;
+            }
+        };
+        let done = if shown {
+            q.release(job.id).await
+        } else {
+            let why = "its request was cut short before the miss was written";
+            q.give_up(job.id, why, now).await.map(|j| failed.push(j))
+        };
+        if let Err(e) = done {
+            not_recorded(&job, &e);
+        }
+    }
+    let to = apply::Targets::new(misses, sessions, now);
+    for job in &requeued {
+        swept_record(state, now, "lab.job.requeue", job).await;
+        if let Err(e) = apply::requeued(&to, job).await {
+            not_recorded(job, &e);
+        }
+    }
+    for job in &failed {
+        swept_record(state, now, "lab.job.expire", job).await;
+        if let Err(e) = settle(&q, &to, job).await {
+            not_recorded(job, &e);
+        }
+    }
+    for job in &unsettled {
+        match settle(&q, &to, job).await {
+            Ok(()) if job.state == LabQueueState::Failed => {
+                swept_record(state, now, "lab.job.settle", job).await;
+            }
+            Ok(()) => {}
+            Err(e) => not_recorded(job, &e),
         }
     }
     Ok(())
@@ -699,8 +755,21 @@ async fn cancel_job(
     } else {
         ctx.require(Permission::DeceptionManage).await?;
     }
+    let refused = |detail| Err(ApiError::new(ErrorCode::Conflict).detail(detail));
     if !job.pending() {
-        return Err(ApiError::new(ErrorCode::Conflict).detail("the job is already finished"));
+        // What its end changes may not be written: do it now rather than at the next sweep.
+        if let Some(job) = q.unsettled(id).await?
+            && let Err(e) = settle(&q, &apply::Targets::of(&ctx)?, &job).await
+        {
+            not_recorded(&job, &e);
+        }
+        return refused("the job is already finished");
+    }
+    if job.held_back {
+        return refused("the job is still being queued; try again");
+    }
+    if queue::reported(&job, ctx.now()) {
+        return refused(queue::RECORDING);
     }
     ctx.audit(
         AuditEvent::object("lab_job", id)
@@ -710,7 +779,10 @@ async fn cancel_job(
     .await?;
     let reason = format!("cancelled by {}", ctx.principal().id);
     let cancelled = q.give_up(id, &reason, ctx.now()).await?;
-    apply::failed(&apply::Targets::of(&ctx)?, &cancelled, &reason).await?;
+    // The job is cancelled. What that changes is written now, or by the sweep if this fails.
+    if let Err(e) = settle(&q, &apply::Targets::of(&ctx)?, &cancelled).await {
+        not_recorded(&cancelled, &e);
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -851,13 +923,18 @@ async fn claim(
     };
     ctx.audit(object.action("lab.job.claim").detail(detail))
         .await?;
+    // The job is taken: what cannot be written now does not take it back from the worker.
     let to = apply::Targets::of(&ctx)?;
+    let q = queue(&ctx)?;
     for gone in &claim.given_up {
-        let reason = gone.detail.clone().unwrap_or_default();
-        apply::failed(&to, gone, &reason).await?;
+        if let Err(e) = settle(&q, &to, gone).await {
+            not_recorded(gone, &e);
+        }
     }
-    if let Some(job) = &claim.record {
-        apply::started(&to, job).await?;
+    if let Some(job) = &claim.record
+        && let Err(e) = apply::started(&to, job).await
+    {
+        not_recorded(job, &e);
     }
     Ok(Json(ClaimAnswer { job: claim.job }))
 }
@@ -1020,6 +1097,8 @@ async fn result(
             })),
     )
     .await?;
+    // From here the report decides how the job ends: a cancellation is refused.
+    q.reserve(id, scope.0, &body.lease, ctx.now()).await?;
     // The result is written first and the job ended after: cut short in between, the job stays
     // leased and the same report is taken again.
     let job = &held.value;

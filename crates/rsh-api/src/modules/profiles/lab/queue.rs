@@ -6,6 +6,25 @@
 //! Open jobs are in one repository and finished ones in another, so that a poll reads only what
 //! can still be done. Everything is changed by compare-and-swap, so that a restarted server or
 //! a second instance sees the same queue.
+//!
+//! # The queue is the journal
+//!
+//! A job, the miss or session record it is about and the results are in different
+//! repositories, and no write covers two of them. A request can be cut between two writes (the
+//! request timeout, a server that stops, a store that fails). One rule keeps that repairable:
+//! **a job is in the queue before any record names it, and stays among the open jobs until
+//! every record its end changes is written.** The sweep finishes what a request left.
+//!
+//! - A cancel, a give-up at claim and a give-up by the sweep end the job, write the records,
+//!   then [`LabQueue::settle`] it. A finished job still among the open ones is written again by
+//!   the next sweep, and by a second cancel. Writing a record twice changes nothing.
+//! - A miss replay is queued held back, so that no claim takes it, then written on its miss,
+//!   then released. Once the request is over ([`REQUEST_GRACE_SECONDS`]) the sweep releases a
+//!   job still held back whose miss lists it, and gives up one whose miss does not.
+//! - A report is taken by [`LabQueue::reserve`], its records are written, then the job is
+//!   ended. Cut in between, the job keeps its lease and the worker sends the report again. A
+//!   cancel is refused from the reservation on: the report decides how the job ends, unless the
+//!   lease lapses and the job is tried again.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,7 +37,8 @@ use serde::{Deserialize, Serialize};
 use super::model::{
     CLAIM_SECONDS, ClaimedJob, DEFAULT_LEASE_SECONDS, LabJobKind, LabJobSpec, LabLease,
     LabQueueJob, LabQueueState, MAX_ATTEMPTS, MAX_JOBS_KEPT, MAX_LEASE_SECONDS, MAX_PENDING_JOBS,
-    MAX_RUN_SECONDS, MAX_WAIT_SECONDS, MIN_LEASE_SECONDS, RETRY_WAIT_SECONDS,
+    MAX_RUN_SECONDS, MAX_WAIT_SECONDS, MIN_LEASE_SECONDS, REQUEST_GRACE_SECONDS,
+    RETRY_WAIT_SECONDS,
 };
 use crate::auth::secret::{digest_eq, hash_secret, new_secret};
 use crate::error::{ApiError, ErrorCode};
@@ -27,6 +47,8 @@ use crate::store::{Keyed, Repository, StoreError, Versioned};
 
 /// How often a write that lost a race is tried again.
 const RETRIES: usize = 8;
+/// Most records read of the open jobs: what their repository holds.
+const OPEN_SCAN: usize = 10_000;
 
 /// A finished job. Its own record type, as the repositories are told apart by type.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,13 +84,17 @@ pub struct Claim {
     pub given_up: Vec<LabQueueJob>,
 }
 
-/// What a sweep changed: the caller records it where the requesters look.
+/// What a sweep found: the caller records it where the requesters look.
 #[derive(Default)]
 pub struct Swept {
-    /// Given up: waited too long, or the lease lapsed on the last try.
+    /// Given up: waited too long, or the lease lapsed on the last try. To be settled.
     pub failed: Vec<LabQueueJob>,
     /// Back in the queue: the lease lapsed.
     pub requeued: Vec<LabQueueJob>,
+    /// Ended before this sweep and not settled: their records may be missing.
+    pub unsettled: Vec<LabQueueJob>,
+    /// Still held back by a request that is over: to be released or given up.
+    pub held_back: Vec<LabQueueJob>,
 }
 
 fn add(t: Timestamp, seconds: u64) -> Result<Timestamp, ApiError> {
@@ -83,6 +109,27 @@ fn lost(detail: &'static str) -> ApiError {
 
 const HOLDS_ONE: &str = "this worker already holds a job: report it or let its lease lapse";
 const CLAIMING: &str = "another claim of this worker is under way";
+/// Why a cancellation is refused once the worker has reported.
+pub const RECORDING: &str = "the lab's result is being recorded: the job ends with it";
+
+/// Whether less than a request's life has passed since `t`.
+fn recent(t: Timestamp, now: Timestamp) -> bool {
+    now.duration_since(t)
+        .is_none_or(|d| d < Duration::from_secs(REQUEST_GRACE_SECONDS))
+}
+
+/// A request may still be writing the report of this job.
+fn writing(job: &LabQueueJob, now: Timestamp) -> bool {
+    job.state == LabQueueState::Leased && job.reported_at.is_some_and(|t| recent(t, now))
+}
+
+/// The report decides how this job ends: it is being written, or its worker still holds the
+/// job and sends it again.
+pub fn reported(job: &LabQueueJob, now: Timestamp) -> bool {
+    job.state == LabQueueState::Leased
+        && job.reported_at.is_some()
+        && (job.held(now) || writing(job, now))
+}
 
 fn holds(job: &LabQueueJob, worker: LabWorkerId) -> bool {
     job.lease.as_ref().is_some_and(|l| l.worker == worker)
@@ -101,7 +148,11 @@ fn expired(job: &LabQueueJob, now: Timestamp) -> bool {
 
 /// Free, past its retry wait and not expired: a claim may take it.
 fn ready(job: &LabQueueJob, now: Timestamp) -> bool {
-    free(job, now) && job.not_before.is_none_or(|t| now >= t) && !expired(job, now)
+    free(job, now)
+        && !job.held_back
+        && !writing(job, now)
+        && job.not_before.is_none_or(|t| now >= t)
+        && !expired(job, now)
 }
 
 /// Whether `worker` took the job and still has its lease, lapsed or not.
@@ -145,7 +196,7 @@ impl LabQueue {
 
     /// The jobs still to be done.
     pub async fn open(&self) -> Result<Vec<Keyed<LabQueueJob>>, StoreError> {
-        let mut jobs = self.jobs.scan(MAX_PENDING_JOBS.saturating_mul(4)).await?;
+        let mut jobs = self.jobs.scan(OPEN_SCAN).await?;
         jobs.retain(|(_, j)| j.value.pending());
         Ok(jobs)
     }
@@ -193,13 +244,20 @@ impl LabQueue {
         }
     }
 
-    /// [`Self::archive`] of a job whose end is already recorded: a failure here is not the
-    /// caller's, the next sweep moves it.
-    async fn put_away(&self, job: Versioned<LabQueueJob>) {
-        let key = job.value.id.to_string();
-        if let Err(e) = self.archive(&key, job).await {
-            tracing::warn!(job = key, error = %e, "finished lab job not moved yet");
+    /// Moves a finished job to the finished ones, once every record its end changes is
+    /// written. Nothing to do for a job that is not finished, or already moved.
+    pub async fn settle(&self, id: LabReplayId) -> Result<(), StoreError> {
+        let key = id.to_string();
+        match self.jobs.get(&key).await? {
+            Some(job) if !job.value.pending() => self.archive(&key, job).await,
+            _ => Ok(()),
         }
+    }
+
+    /// A finished job that is not settled.
+    pub async fn unsettled(&self, id: LabReplayId) -> Result<Option<LabQueueJob>, StoreError> {
+        let job = self.jobs.get(&id.to_string()).await?;
+        Ok(job.map(|v| v.value).filter(|j| !j.pending()))
     }
 
     /// Queues `spec`. Refuses when too many jobs wait; drops the oldest finished ones when the
@@ -210,6 +268,47 @@ impl LabQueue {
         spec: LabJobSpec,
         requested_by: String,
         now: Timestamp,
+    ) -> Result<LabQueueJob, ApiError> {
+        self.add(id, spec, requested_by, now, false).await
+    }
+
+    /// [`Self::enqueue`], offered to no worker before [`Self::release`].
+    pub async fn enqueue_held_back(
+        &self,
+        id: LabReplayId,
+        spec: LabJobSpec,
+        requested_by: String,
+        now: Timestamp,
+    ) -> Result<LabQueueJob, ApiError> {
+        self.add(id, spec, requested_by, now, true).await
+    }
+
+    /// Offers a job that was held back to the workers.
+    pub async fn release(&self, id: LabReplayId) -> Result<(), ApiError> {
+        let key = id.to_string();
+        for _ in 0..RETRIES {
+            let job = self.jobs.get(&key).await?;
+            let Some(job) = job.filter(|j| j.value.held_back && j.value.pending()) else {
+                return Ok(());
+            };
+            let mut next = job.value;
+            next.held_back = false;
+            match self.jobs.update(&key, job.revision, next).await {
+                Ok(_) => return Ok(()),
+                Err(StoreError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(lost("the job kept changing; try again"))
+    }
+
+    async fn add(
+        &self,
+        id: LabReplayId,
+        spec: LabJobSpec,
+        requested_by: String,
+        now: Timestamp,
+        held_back: bool,
     ) -> Result<LabQueueJob, ApiError> {
         if self.open().await?.len() >= MAX_PENDING_JOBS {
             return Err(ApiError::unavailable().detail("the lab queue is full"));
@@ -239,6 +338,8 @@ impl LabQueue {
             not_before: None,
             provenance: None,
             artifacts: Vec::new(),
+            held_back,
+            reported_at: None,
         };
         Ok(self.jobs.insert(&id.to_string(), job).await?.value)
     }
@@ -322,14 +423,13 @@ impl LabQueue {
         let mut given_up = Vec::new();
         let mut open: Vec<Keyed<LabQueueJob>> = Vec::new();
         for (key, job) in all {
-            let lapsed = job.value.state == LabQueueState::Leased && !job.value.held(now);
+            let lapsed = job.value.state == LabQueueState::Leased
+                && !job.value.held(now)
+                && !writing(&job.value, now);
             if lapsed && job.value.attempts >= MAX_ATTEMPTS {
                 let next = give_up_record(&job.value, lapsed_reason(), now);
                 match self.jobs.update(&key, job.revision, next).await {
-                    Ok(v) => {
-                        given_up.push(v.value.clone());
-                        self.put_away(v).await;
-                    }
+                    Ok(v) => given_up.push(v.value),
                     Err(StoreError::Conflict { .. } | StoreError::NotFound) => {}
                     Err(e) => return Err(e.into()),
                 }
@@ -352,8 +452,9 @@ impl LabQueue {
             next.attempts = next.attempts.saturating_add(1);
             next.started_at = next.started_at.or(Some(now));
             next.not_before = None;
-            // The answers of an earlier try are not this one's.
+            // The answers and the report of an earlier try are not this one's.
             next.artifacts.clear();
+            next.reported_at = None;
             next.lease = Some(LabLease {
                 worker,
                 token_sha256: hash_secret(&token),
@@ -420,6 +521,12 @@ impl LabQueue {
         let Some(job) = job.filter(|j| owned(&j.value, worker, token)) else {
             // A job that is gone from the open ones is finished, or never was.
             return Err(match self.get(id).await? {
+                // Cancelled or given up: the worker is told which.
+                Some(j) if j.state == LabQueueState::Failed => ApiError::new(ErrorCode::Conflict)
+                    .detail(format!(
+                        "this job has ended: {}",
+                        j.detail.unwrap_or_else(|| "failed".to_owned())
+                    )),
                 Some(_) => lost("this worker does not hold this job"),
                 None => ApiError::not_found("lab job"),
             });
@@ -428,6 +535,28 @@ impl LabQueue {
             return Err(lost("the lease lapsed"));
         }
         Ok(job)
+    }
+
+    /// Takes `worker`'s report for writing: a cancellation is refused from here on (see
+    /// [`reported`]).
+    pub async fn reserve(
+        &self,
+        id: LabReplayId,
+        worker: LabWorkerId,
+        token: &str,
+        now: Timestamp,
+    ) -> Result<(), ApiError> {
+        for _ in 0..RETRIES {
+            let job = self.held(id, worker, token, now).await?;
+            let mut next = job.value;
+            next.reported_at = Some(now);
+            match self.jobs.update(&id.to_string(), job.revision, next).await {
+                Ok(_) => return Ok(()),
+                Err(StoreError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(lost("the job kept changing; report again"))
     }
 
     /// Renews a lease, not past its deadline.
@@ -500,6 +629,7 @@ impl LabQueue {
                             .unwrap_or_default();
                         next.state = LabQueueState::Queued;
                         next.not_before = Some(add(now, wait)?);
+                        next.reported_at = None;
                     } else {
                         next.state = LabQueueState::Failed;
                         next.finished_at = Some(now);
@@ -509,8 +639,11 @@ impl LabQueue {
             match self.jobs.update(&id.to_string(), job.revision, next).await {
                 Ok(v) => {
                     let record = v.value.clone();
-                    if !record.pending() {
-                        self.put_away(v).await;
+                    // Its records are written: settled here, or by the next sweep.
+                    if !record.pending()
+                        && let Err(e) = self.archive(&id.to_string(), v).await
+                    {
+                        tracing::warn!(job = %id, error = %e, "finished lab job not moved yet");
                     }
                     return Ok(record);
                 }
@@ -522,7 +655,8 @@ impl LabQueue {
         Err(lost("the job kept changing; report again"))
     }
 
-    /// Gives up a job that is not finished (a cancellation).
+    /// Gives up a job that is not finished and has no report being recorded (a cancellation).
+    /// The caller writes the records, then [`Self::settle`]s it.
     pub async fn give_up(
         &self,
         id: LabReplayId,
@@ -537,13 +671,12 @@ impl LabQueue {
                     None => ApiError::not_found("lab job"),
                 });
             };
+            if reported(&job.value, now) {
+                return Err(lost(RECORDING));
+            }
             let next = give_up_record(&job.value, reason.to_owned(), now);
             match self.jobs.update(&id.to_string(), job.revision, next).await {
-                Ok(v) => {
-                    let record = v.value.clone();
-                    self.put_away(v).await;
-                    return Ok(record);
-                }
+                Ok(v) => return Ok(v.value),
                 Err(StoreError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -552,17 +685,22 @@ impl LabQueue {
     }
 
     /// What no worker's call would do while none calls: gives up jobs that waited too long, puts
-    /// lapsed ones back in the queue, and moves finished records that were left among the open
-    /// ones.
+    /// lapsed ones back in the queue, and lists what a request left undone.
     pub async fn sweep(&self, now: Timestamp) -> Result<Swept, ApiError> {
         let mut swept = Swept::default();
-        let jobs = self.jobs.scan(MAX_PENDING_JOBS.saturating_mul(4)).await?;
+        let jobs = self.jobs.scan(OPEN_SCAN).await?;
         for (key, job) in jobs {
             if !job.value.pending() {
-                self.archive(&key, job).await?;
+                swept.unsettled.push(job.value);
                 continue;
             }
-            if job.value.held(now) {
+            if job.value.held_back {
+                if !recent(job.value.queued_at, now) {
+                    swept.held_back.push(job.value);
+                }
+                continue;
+            }
+            if job.value.held(now) || writing(&job.value, now) {
                 continue;
             }
             let lapsed = job.value.state == LabQueueState::Leased;
@@ -579,16 +717,14 @@ impl LabQueue {
                 let mut next = job.value.clone();
                 next.state = LabQueueState::Queued;
                 next.lease = None;
+                next.reported_at = None;
                 next
             } else {
                 continue;
             };
             match self.jobs.update(&key, job.revision, next).await {
                 Ok(v) if v.value.pending() => swept.requeued.push(v.value),
-                Ok(v) => {
-                    swept.failed.push(v.value.clone());
-                    self.put_away(v).await;
-                }
+                Ok(v) => swept.failed.push(v.value),
                 Err(StoreError::Conflict { .. } | StoreError::NotFound) => {}
                 Err(e) => return Err(e.into()),
             }

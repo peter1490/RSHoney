@@ -9,6 +9,7 @@ use rsh_core::ports::ObjectStore;
 use rsh_core::{ProfileRef, SessionId, Timestamp};
 
 use crate::error::ApiError;
+use crate::ids::LabReplayId;
 use crate::modules::profiles::lab::model::{
     LabJobSpec, LabQueueJob, LabSessionRecord, LabWorkerKey,
 };
@@ -112,9 +113,25 @@ impl FidelityLab for StoreLab {
                 request_sha256: job.request_sha256,
             };
             self.queue()
-                .enqueue(job.id, spec, job.queued_by.clone(), job.queued_at)
+                .enqueue_held_back(job.id, spec, job.queued_by.clone(), job.queued_at)
                 .await?;
             Ok(job)
+        })
+    }
+
+    fn release_replay(&self, job: LabReplayId) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async move { self.queue().release(job).await })
+    }
+
+    fn drop_replay(&self, job: LabReplayId) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async move {
+            let queue = self.queue();
+            queue
+                .give_up(job, "it was not written on its miss", self.now())
+                .await?;
+            // No record names it: nothing to write before it is settled.
+            queue.settle(job).await?;
+            Ok(())
         })
     }
 
