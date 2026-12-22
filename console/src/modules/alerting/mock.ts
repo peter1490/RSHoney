@@ -21,6 +21,7 @@ import {
   problem,
   typedId,
   type ListSpec,
+  type MockAlertSessions,
   type MockContext,
 } from '@/api/mock/kit';
 import type * as S from '@/api/schemas';
@@ -180,6 +181,35 @@ function seedAlerts(ctx: MockContext, suppressionId: string): Map<string, S.Aler
   return alerts;
 }
 
+/**
+ * Two alerts list only some of their sessions (`sessions_cut`). The first is grouped by source
+ * address, so a case keeps them all; the second by something else, so it keeps the listed ones.
+ */
+function cutAlerts(
+  ctx: MockContext,
+  alerts: Map<string, S.AlertView>,
+): Map<string, MockAlertSessions> {
+  const out = new Map<string, MockAlertSessions>();
+  const free = [...alerts.values()].filter(
+    (a) => !a.case_id && a.status === 'open' && (a.sessions?.length ?? 0) > 0,
+  );
+  const listed = ctx.world.sessions.slice(0, 32).map((s) => s.summary.id);
+  free.slice(0, 2).forEach((a, i) => {
+    const total = i === 0 ? 57 : 210;
+    const sessions = [...new Set([...(a.sessions ?? []), ...listed])].slice(0, 32);
+    alerts.set(a.id, { ...a, sessions, sessions_total: total, sessions_cut: true });
+    out.set(a.id, {
+      total,
+      coverage: {
+        sessions_total: total,
+        sessions_kept: i === 0 ? total : sessions.length,
+        complete: i === 0,
+      },
+    });
+  });
+  return out;
+}
+
 // --- Rules --------------------------------------------------------------------------------
 
 const LOGIC_KEYS = ['when', 'threshold', 'sequence', 'absence', 'first_seen', 'dedup'] as const;
@@ -275,6 +305,9 @@ export default defineMock((ctx) => {
   );
 
   const alerts = seedAlerts(ctx, scanning.id);
+  /** The alerts whose list of sessions was cut, and what a case keeps of them. */
+  const cut = cutAlerts(ctx, alerts);
+  ctx.alertSessions = (id) => cut.get(id) ?? null;
 
   const rules = new Map<string, SpecView<S.AlertRule>>();
   const ruleRevision = (id: string, revision: number) => etagFor(`rule:${id}`, revision);
@@ -1085,7 +1118,20 @@ export default defineMock((ctx) => {
       },
       linkAlertToCase: (req) => {
         if (!CASE_ID.test(req.body.case_id)) invalid('case_id', 'no such case');
-        return changeAlert(req, () => ({ case_id: req.body.case_id }));
+        // One person cannot move an alert out of a case that keeps its evidence.
+        const from = alertOf(req.path.id).case_id;
+        const why = from && from !== req.body.case_id ? (ctx.caseHolds?.kept(from) ?? null) : null;
+        if (why)
+          problem(
+            'conflict',
+            `the alert is evidence of a case ${why} and stays linked to it; attach it to the ` +
+              'other case as an item',
+          );
+        const answer = changeAlert(req, () => ({ case_id: req.body.case_id }));
+        const found = cut.get(req.path.id);
+        return found
+          ? { ...answer, body: { ...answer.body, evidence_sessions: found.coverage } }
+          : answer;
       },
       closeAlert: (req) => {
         if (req.body.comment && [...req.body.comment].length > 2000)

@@ -4,7 +4,16 @@ import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import type { ReportKind, ReportView, ScheduleView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useOperationAccess } from '@/auth';
-import { Button, ButtonGroup, Page, PageHeader, TabPanel, Tabs, type TabItem } from '@/components';
+import {
+  Button,
+  ButtonGroup,
+  Page,
+  PageHeader,
+  TabPanel,
+  Tabs,
+  type TabItem,
+  NotConfiguredNotice,
+} from '@/components';
 import { ListView, type SortState, useTableUrlState } from '@/investigation';
 import { formatSortParam } from '@/investigation/DataTable/useTableUrlState';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
@@ -161,6 +170,7 @@ function SchedulesList() {
 
   return (
     <>
+      <NotConfiguredNotice operation="createReportSchedule" />
       <div className={styles.toolbar}>
         <span className={styles.muted}>
           Each schedule shows its next run. Open one to change, pause or delete it.

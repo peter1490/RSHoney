@@ -109,9 +109,28 @@ describe('routing: notification routes', () => {
 });
 
 describe('routing: what the server cannot apply', () => {
+  it('does not offer a save the server says it cannot apply', async () => {
+    const runtime = testRuntime({ roles: ['detection'], unconfigured: ['live_alert_config'] });
+    const routes = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
+    const chat = routes.find((r) => r.spec.name === 'chat-soc');
+    if (!chat) throw new Error('no route');
+    renderApp({ path: `${paths.alertRouting('routes')}&edit=${chat.id}`, runtime });
+    const dialog = await screen.findByRole('dialog', { name: 'Route chat-soc' });
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled(),
+    );
+    expect(dialog).toHaveTextContent('nothing was stored');
+    // Deleting a route is not refused: only the writes the engine would have to apply.
+    expect(within(dialog).getByRole('button', { name: 'Delete' })).toBeEnabled();
+  });
+
   it('does not offer the refused save again when the dialog is opened again', async () => {
     const user = userEvent.setup();
-    const runtime = testRuntime({ roles: ['detection'], unconfigured: ['live_alert_config'] });
+    const runtime = testRuntime({
+      roles: ['detection'],
+      unconfigured: ['live_alert_config'],
+      noCapabilityList: true,
+    });
     const routes = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
     const chat = routes.find((r) => r.spec.name === 'chat-soc');
     if (!chat) throw new Error('no route');

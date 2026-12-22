@@ -100,6 +100,7 @@ export function BackupsPage() {
       <AdminNav />
       <Gate operation="listBackups">
         <div className={styles.stack}>
+          <NotConfiguredNotice operation="startBackup" />
           <div className={styles.toolbar}>
             <Field label="State">
               <Select

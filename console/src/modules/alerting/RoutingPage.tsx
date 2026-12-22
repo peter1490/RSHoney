@@ -46,6 +46,7 @@ import {
   Textarea,
   TextInput,
   useToast,
+  NotConfiguredNotice,
 } from '@/components';
 import { SEVERITIES, SEVERITY_LABEL, SEVERITY_RANK, isOneOf } from '@/domain/vocab';
 import {
@@ -367,6 +368,7 @@ function TabList<Row extends { id: string }>({
     <div className={styles.stack}>
       {/* The engines load no webhook. */}
       <RefusedBanner refused={tab === 'webhooks' ? null : (refusedIn(list.rows) ?? config)} />
+      <NotConfiguredNotice operation={createOperation} />
       <div className={styles.row} style={{ justifyContent: 'space-between' }}>
         <div style={{ flex: 1, minWidth: 280 }}>
           <ListQuery

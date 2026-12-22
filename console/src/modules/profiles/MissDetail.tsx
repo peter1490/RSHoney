@@ -18,6 +18,7 @@ import {
   TextInput,
   describeError,
   failureTitle,
+  NotConfiguredNotice,
 } from '@/components';
 import { labPresenceText } from '@/domain/lab';
 import { EntityLink } from '@/investigation';
@@ -271,6 +272,7 @@ export function MissDetail({ id, onClose }: { id: string; onClose: () => void })
       actions={closeButton}
     >
       <div className={styles.panel}>
+        <NotConfiguredNotice operation="replayMiss" />
         <div className={styles.grid2}>
           <dl className={styles.facts}>
             <dt>Profile version</dt>

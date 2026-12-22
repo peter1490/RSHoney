@@ -67,6 +67,7 @@ const KIND_PERMISSION: Readonly<Record<string, S.Permission>> = {
   'admin.sso_change': 'admin.manage',
   'admin.retention_below_floor': 'admin.manage',
   'admin.audit_forwarding_off': 'admin.manage',
+  'admin.legal_hold_release': 'admin.manage',
 };
 
 export function approvalPermission(kind: S.ApprovalKind | string): S.Permission {
@@ -527,6 +528,8 @@ export function approvalsMock(ctx: MockContext, audit?: AuditTrail): ApprovalsMo
         });
       if (status !== 'approved')
         problem('approval_not_approved', 'the request is not approved yet', { approvalId: r.id });
+      // The adapter may be gone since the request was approved.
+      ctx.requireFor('executeApproval', r.kind);
       const claimed = { ...r, executed_by: me, executed_at: iso(ctx.now) };
       // A release is bound to the switch being engaged, not to its revision: the rest of the
       // record is bookkeeping.

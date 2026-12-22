@@ -1,4 +1,5 @@
 import { QueryClient } from '@tanstack/react-query';
+import { ApiError } from '@/api/errors';
 import { render, type RenderResult } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { createMemoryRouter, RouterProvider, type RouteObject } from 'react-router';
@@ -81,6 +82,8 @@ export interface RuntimeOptions {
   unconfigured?: readonly MockCapability[];
   /** What goes wrong inside the mocked server. */
   faults?: readonly MockFault[];
+  /** The capability list cannot be read: the console learns each refusal from its first `501`. */
+  noCapabilityList?: boolean;
 }
 
 /** A mock runtime as the development build makes it, with a signed-in test user. */
@@ -93,6 +96,7 @@ export function testRuntime({
   world = testWorld(),
   unconfigured,
   faults,
+  noCapabilityList = false,
 }: RuntimeOptions = {}): TestRuntime {
   const session = createSessionSignal();
   const dev = createDevAdapter(storage);
@@ -115,6 +119,21 @@ export function testRuntime({
     ...(unconfigured ? { unconfigured } : {}),
     ...(faults ? { faults } : {}),
   });
+  if (noCapabilityList) {
+    const real = transport.call.bind(transport) as (...a: unknown[]) => Promise<unknown>;
+    transport.call = ((...a: unknown[]) =>
+      a[0] === 'listCapabilities'
+        ? Promise.reject(
+            new ApiError({
+              status: 503,
+              code: 'unavailable',
+              title: 'Service unavailable',
+              operationId: 'listCapabilities',
+              module: 'capabilities',
+            }),
+          )
+        : real(...a)) as unknown as typeof transport.call;
+  }
   return {
     transport,
     auth,

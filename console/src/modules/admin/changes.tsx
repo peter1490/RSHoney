@@ -28,6 +28,7 @@ export const CHANGE_KIND_LABEL: Record<AdminChange['kind'], string> = {
   sso_settings: 'Single sign-on settings',
   retention: 'Retention settings',
   audit_forwarding: 'Audit forwarding',
+  legal_hold_release: 'Lift a legal hold',
 };
 
 export const FORWARDING_LABEL: Record<ForwardingOperation, string> = {

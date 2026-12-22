@@ -76,9 +76,26 @@ describe('deliveries', () => {
     expect(screen.queryByRole('alert', { name: 'Not queued again' })).toBeNull();
   });
 
+  it('does not offer a send the server says it cannot make', async () => {
+    const runtime = admin(['webhooks']);
+    const [first] = await deadLetters(runtime);
+    if (!first) throw new Error('a dead letter is seeded');
+    const call = vi.spyOn(runtime.transport, 'call');
+    renderApp({ path: paths.deliveries, runtime });
+    const send = await screen.findByRole('button', { name: `Send ${first.id} again` });
+    await waitFor(() => expect(send).toBeDisabled());
+    expect(screen.getByText('Not configured on this server.')).toBeInTheDocument();
+    expect(screen.getByText(/nothing would be sent/)).toBeInTheDocument();
+    expect(call.mock.calls.filter(([id]) => id === 'retryDelivery')).toHaveLength(0);
+  });
+
   it('never reports a send the server cannot make', async () => {
     const user = userEvent.setup();
-    const runtime = admin(['webhooks']);
+    const runtime = testRuntime({
+      roles: ['admin'],
+      unconfigured: ['webhooks'],
+      noCapabilityList: true,
+    });
     const [first] = await deadLetters(runtime);
     if (!first) throw new Error('a dead letter is seeded');
     renderApp({ path: paths.deliveries, runtime });

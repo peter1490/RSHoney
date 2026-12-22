@@ -67,6 +67,7 @@ export { TransportProvider, useTransport } from './TransportProvider';
 export {
   useForgetNotConfigured,
   useNotConfigured,
+  useNotConfiguredStore,
   notConfiguredKey,
   type NotConfigured,
 } from './notConfigured';

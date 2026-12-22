@@ -33,6 +33,7 @@ import type {
 import type { Operations } from '../generated/operations';
 import type { StreamOperationId } from '../stream';
 import type {
+  AlertSessionCoverage,
   ApprovalKind,
   ErrorCode,
   FieldCatalog,
@@ -97,7 +98,13 @@ export type MockHandlers = { [I in OperationId]?: MockHandler<I> };
  * set to take development releases.
  */
 export type MockFault =
-  'publication' | 'publication_queue' | 'alert_config' | 'lists_unreadable' | 'node_trouble';
+  | 'publication'
+  | 'publication_queue'
+  | 'alert_config'
+  | 'lists_unreadable'
+  | 'node_trouble'
+  /** The stored audit log no longer continues at one record. */
+  | 'audit_log_broken';
 
 /**
  * What executing an approved request does to the objects it is about, registered by the module
@@ -115,6 +122,24 @@ export type MockExecutor = (
  * `publication_error` when no node was told.
  */
 export type MockSessionEnder = (session: string, reason: string, by: string) => KillSwitch;
+
+/** The legal holds of the mocked cases. */
+export interface MockCaseHolds {
+  /** The hold's revision, the millisecond it was set; null when the case has no hold. */
+  revision(caseId: string): number | null;
+  /** Lifts the hold; the caller has had it approved. */
+  lift(caseId: string, by: string): void;
+  /** Why the case keeps its evidence whatever one person says, when it does. */
+  kept(caseId: string): 'on legal hold' | 'closed and inside its legal period' | null;
+}
+
+/** What the mocked alerts say of an alert whose list of sessions was cut. */
+export interface MockAlertSessions {
+  /** The alert's `sessions_total`. */
+  total: number;
+  /** What a case that refers to the alert keeps of them. */
+  coverage: AlertSessionCoverage;
+}
 
 export interface MockContext {
   /** The mock's fixed "now", epoch milliseconds. Never read the clock. */
@@ -136,12 +161,23 @@ export interface MockContext {
    * of it (`enforced`). The calls that need a missing one are refused before their handler.
    */
   hasCapability(name: MockCapability): boolean;
+  /**
+   * Refuses, as the server does, a call that needs a missing capability for a part only the
+   * handler reads: the kind of the approval or administrative change being executed.
+   */
+  requireFor(id: OperationId, variant: string): void;
   /** Whether the server being mocked suffers this fault (a test says so). */
   hasFault(fault: MockFault): boolean;
   /** Executors of two-person requests (`MockExecutor`). */
   executors: Map<ApprovalKind, MockExecutor>;
   /** Set by the module that holds the kill switches: ending a session engages one. */
   endSession?: MockSessionEnder;
+  /** Set by the module that holds the cases: their legal holds, for the two-person release. */
+  caseHolds?: MockCaseHolds;
+  /** Set by the module that holds the retention settings: `case_legal_days` in force. */
+  caseLegalDays?: () => number;
+  /** Set by the module that holds the alerts: null for one that lists all its sessions. */
+  alertSessions?: (alertId: string) => MockAlertSessions | null;
 }
 
 /**

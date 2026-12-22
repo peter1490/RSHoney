@@ -82,8 +82,11 @@ function ApprovalBody({ id }: { id: string }) {
   const now = useNowTicking();
   const q = useApproval(id);
   const actions = useApprovalDecisions(id);
-  const unavailable = useNotConfigured('executeApproval', id);
+  const refused = useNotConfigured('executeApproval', id);
   const a = q.data;
+  // What the server's capability list says it cannot execute, by the kind of request.
+  const listed = useNotConfigured('executeApproval', a?.kind);
+  const unavailable = refused ?? listed;
   const permission = usePermission(a ? APPROVAL_KIND_PERMISSION[a.kind] : 'policy.change');
   const audit = usePermission('audit.read');
   const invalidate = useInvalidateModules();

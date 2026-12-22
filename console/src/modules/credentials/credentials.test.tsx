@@ -161,6 +161,35 @@ describe('Validity checks (D7)', () => {
     expect(list.body.items.some((c) => c.effective_status === 'pending')).toBe(false);
   });
 
+  it('does not offer a check, or its approval, when the server has no checker', async () => {
+    const runtime = testRuntime({
+      ...GRANTED,
+      modules: withValidity('checking'),
+      unconfigured: ['credential_validity'],
+    });
+    const a = await firstAttempt(runtime, 'secret_kind:plaintext');
+    const call = vi.spyOn(runtime.transport, 'call');
+    const { router } = renderApp({ path: `/credentials/attempts/${a.id}`, runtime });
+    const ask = await screen.findByRole('button', { name: 'Request a validity check…' });
+    await waitFor(() => expect(ask).toBeDisabled());
+    expect(ask).toHaveAttribute(
+      'title',
+      'no credential validity checker is configured on this server; nothing was checked',
+    );
+    expect(screen.getByText('Not configured on this server.')).toBeInTheDocument();
+
+    const c = await pendingCheck(runtime);
+    await router.navigate(`/credentials/validity/${c.id}`);
+    const approve = await screen.findByRole('button', { name: 'Approve and check…' });
+    expect(approve).toBeDisabled();
+    expect(approve.getAttribute('title')).toMatch(/no credential validity checker/);
+    // Rejecting a request needs no checker.
+    expect(screen.getByRole('button', { name: 'Reject…' })).toBeEnabled();
+    const made = call.mock.calls.map(([id]) => id);
+    expect(made).not.toContain('checkCredentialValidity');
+    expect(made).not.toContain('approveValidityCheck');
+  });
+
   it('files a request when checks are on, and the requester cannot approve it', async () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ ...GRANTED, modules: withValidity('checking') });

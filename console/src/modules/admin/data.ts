@@ -81,7 +81,8 @@ export function useApprovalDecisions(id: string) {
   const approve = useApiMutation('approveApproval');
   const reject = useApiMutation('rejectApproval');
   const cancel = useApiMutation('cancelApproval');
-  const execute = useApiMutation('executeApproval');
+  // A lifted legal hold changes a case, which belongs to another module's reads.
+  const execute = useApiMutation('executeApproval', { invalidates: ['approvals', 'cases'] });
   return {
     pending: approve.isPending || reject.isPending || cancel.isPending || execute.isPending,
     approve: (comment?: string) =>
@@ -102,6 +103,11 @@ export function useAdminChanges(args: ListArgs, enabled = true) {
   );
 }
 
+/** The case a legal hold release is about. */
+export function useCaseOfChange(id: string) {
+  return useApiQuery('getCase', id ? { path: { id } } : null);
+}
+
 export function useAdminChange(id: string) {
   return useApiQuery('getAdminChange', id ? { path: { id } } : null);
 }
@@ -119,7 +125,8 @@ export function useAdminChangeDecisions(id: string) {
   const approve = useApiMutation('approveAdminChange');
   const reject = useApiMutation('rejectAdminChange');
   const cancel = useApiMutation('cancelAdminChange');
-  const execute = useApiMutation('executeAdminChange');
+  // A release changes a case, which belongs to another module's reads.
+  const execute = useApiMutation('executeAdminChange', { invalidates: ['admin', 'cases'] });
   return {
     pending: approve.isPending || reject.isPending || cancel.isPending || execute.isPending,
     approve: (comment?: string) =>

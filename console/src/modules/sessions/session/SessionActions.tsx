@@ -23,7 +23,16 @@ import type {
   SessionDetail,
 } from '@/api/schemas';
 import { useAuth, type Decision } from '@/auth';
-import { Button, Dialog, Field, Textarea, TextInput, describeError, useToast } from '@/components';
+import {
+  Button,
+  Dialog,
+  Field,
+  Textarea,
+  TextInput,
+  describeError,
+  useToast,
+  NotConfiguredNotice,
+} from '@/components';
 import { useSessionAction } from '../data';
 
 /**
@@ -177,6 +186,25 @@ function resultText(r: SessionActionResult): string {
         ? 'Queued: it waits for a lab worker'
         : 'Queued: it completes in the background';
   return made.length ? `${status} (${made.join(', ')}).` : `${status}.`;
+}
+
+/** The actions this server refuses for want of an adapter. */
+const REFUSABLE: readonly SessionAction[] = ['watch', 'hand_over_to_twin', 'replay_in_lab'];
+
+/** Why those of them it has not configured are off, in its words, on the session's page. */
+export function SessionActionNotices() {
+  return (
+    <>
+      {REFUSABLE.map((a) => (
+        <NotConfiguredNotice
+          key={a}
+          operation="runSessionAction"
+          variant={a}
+          consequence={`“${ACTION_LABEL[a]}” is not available.`}
+        />
+      ))}
+    </>
+  );
 }
 
 /**

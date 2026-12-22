@@ -21,6 +21,7 @@ import {
   Tabs,
   useToast,
   failureTitle,
+  NotConfiguredNotice,
 } from '@/components';
 import { formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
@@ -250,6 +251,7 @@ export function CasePage() {
           </>
         }
       />
+      <NotConfiguredNotice operation="syncCase" consequence="This case is not synchronised." />
       {attach && <AttachBanner c={c} target={attach} />}
       <div className={styles.split}>
         <div>

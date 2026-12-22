@@ -11,7 +11,7 @@ import type * as S from '@/api/schemas';
 import { paths } from '@/app/paths';
 import { useNowTicking } from '@/app/time';
 import { useOperationAccess } from '@/auth';
-import { Button, ChangeError, Field, TextInput } from '@/components';
+import { Button, ChangeError, Field, TextInput, NotConfiguredNotice } from '@/components';
 import { labPresenceText } from '@/domain/lab';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useCreateMeasurement } from './data';
@@ -85,6 +85,7 @@ export function MeasureRequest({ name, version }: { name: string; version: strin
         The lab compares bytes only: it measures no timing and no fingerprints, so its verdict is
         never a pass, and it moves no channel. The promotion gate is the registry’s.
       </p>
+      <NotConfiguredNotice operation="createProfileLabJob" />
       <div className={styles.row}>
         <Button
           icon={<FlaskConical size={14} aria-hidden="true" />}
