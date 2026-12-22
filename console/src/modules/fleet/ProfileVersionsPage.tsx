@@ -33,6 +33,7 @@ import {
   useRegisterProfileVersion,
   useReplaceProfileVersion,
 } from './data';
+import { BundleUploadCard, RunningNodesCard } from './BundleCards';
 import { FidelityGate } from './FidelityGate';
 import { FleetListView, useFleetListState } from './FleetList';
 import { ChannelBadge, FleetNav, LifecycleBadge, styles } from './ui';
@@ -372,6 +373,8 @@ export function ProfileVersionPage() {
         <Card title="Fidelity gate">
           <FidelityGate profile={v.profile} />
         </Card>
+        <BundleUploadCard key={v.profile} version={v} />
+        <RunningNodesCard version={v} />
         <Card title="Decoys running it">
           {users.length === 0 ? (
             <p className={styles.muted}>No decoy runs this version.</p>

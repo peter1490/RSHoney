@@ -1,0 +1,111 @@
+/**
+ * The release of a version: uploading its bundle, the server's refusals, and what farm nodes say
+ * they run.
+ */
+
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it } from 'vitest';
+import { paths } from '@/app/paths';
+import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
+import { bundlePath, overLimit, sha256Hex } from './bundleFiles';
+
+const MANIFEST = 'name: illustrative\n';
+
+async function register(runtime: TestRuntime, manifest = MANIFEST) {
+  const sha = await sha256Hex(new Blob([manifest]));
+  const res = await runtime.transport.call('registerProfileVersion', {
+    body: {
+      profile: 'illustrative-svc@1.0',
+      bundle_sha256: sha,
+      channel: 'development',
+      signed_by: null,
+    },
+  });
+  return res.body;
+}
+
+const file = (name: string, content: string) => new File([content], name);
+
+async function openVersion(runtime: TestRuntime) {
+  const user = userEvent.setup();
+  renderApp({ path: paths.profileVersion('illustrative-svc@1.0'), runtime });
+  const card = await screen.findByRole('region', { name: 'Release bundle' });
+  const input = within(card).getByLabelText('Bundle folder');
+  return { user, card, input };
+}
+
+describe('Bundle paths and limits', () => {
+  it('drops the folder a directory upload names first', () => {
+    expect(bundlePath({ name: 'a', webkitRelativePath: 'svc/blobs/a' })).toBe('blobs/a');
+    expect(bundlePath({ name: 'manifest.yaml', webkitRelativePath: '' })).toBe('manifest.yaml');
+  });
+
+  it('says why the server would refuse a large bundle', () => {
+    const big = { path: 'blobs/x', file: { size: 17 * 1024 * 1024 } as File };
+    expect(overLimit([big])).toBe('blobs/x is over 16 MiB');
+    expect(overLimit([])).toBeNull();
+  });
+});
+
+describe('Uploading a release bundle', () => {
+  it('stores the registered manifest and says nothing was published', async () => {
+    const runtime = testRuntime({ roles: ['deception'] });
+    await register(runtime);
+    const { user, card, input } = await openVersion(runtime);
+    await user.upload(input, [file('manifest.yaml', MANIFEST), file('profile.yaml', 'x')]);
+    const chosen = await within(card).findByText(/^[0-9a-f]{64}$/, { selector: 'span.mono' });
+    expect(chosen).toBeInTheDocument();
+    expect(within(card).queryByRole('alert')).toBeNull();
+    await user.click(within(card).getByRole('button', { name: 'Upload bundle' }));
+    const result = await within(card).findByRole('status', { name: 'Upload result' });
+    expect(result).toHaveTextContent('No signature.yaml in the upload.');
+    expect(result).toHaveTextContent('nothing was published');
+  });
+
+  it('shows the server refusal of another manifest, after warning', async () => {
+    const runtime = testRuntime({ roles: ['deception'] });
+    await register(runtime);
+    const { user, card, input } = await openVersion(runtime);
+    await user.upload(input, file('manifest.yaml', 'name: another\n'));
+    expect(
+      await within(card).findByRole('alert', { name: 'Not the registered manifest' }),
+    ).toBeInTheDocument();
+    await user.click(within(card).getByRole('button', { name: 'Upload bundle' }));
+    expect(await within(card).findByRole('alert', { name: 'Upload refused' })).toHaveTextContent(
+      'the SHA-256 of manifest.yaml is not the registered bundle_sha256',
+    );
+  });
+
+  it('cannot upload to a withdrawn version', async () => {
+    const runtime = testRuntime({ roles: ['deception'] });
+    const v = await register(runtime);
+    await runtime.transport.call('replaceProfileVersion', {
+      path: { id: v.id },
+      body: { ...v.spec, channel: 'withdrawn' },
+      ifMatch: v.meta.etag,
+    });
+    const { card } = await openVersion(runtime);
+    await waitFor(() =>
+      expect(within(card).getByRole('button', { name: 'Upload bundle' })).toHaveAttribute(
+        'title',
+        'This version is withdrawn',
+      ),
+    );
+  });
+});
+
+describe('Farm nodes running a version', () => {
+  it('lists the nodes that report it, with whether the bundle is the registered one', async () => {
+    const runtime = testRuntime({ roles: ['deception'] });
+    const health = await runtime.transport.call('getFleetHealth');
+    const node = health.body.nodes.find((n) => (n.content?.report.releases ?? []).length > 0);
+    const release = node?.content?.report.releases?.[0];
+    if (!node || !release) throw new Error('no node runs a release');
+    renderApp({ path: paths.profileVersion(release.profile), runtime });
+    const table = await screen.findByRole('table', { name: 'Farm nodes running the version' });
+    expect(table).toHaveTextContent(node.name);
+    expect(table).toHaveTextContent('The registered one');
+    expect(table).toHaveTextContent('From the control plane');
+  });
+});

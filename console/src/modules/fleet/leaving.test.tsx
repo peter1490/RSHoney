@@ -81,6 +81,7 @@ describe('Node reports on the fleet pages', () => {
     expect(card).toHaveTextContent('Changes with no record of their own');
     expect(card).toHaveTextContent('2 since then');
     expect(card).toHaveTextContent('From the control plane');
+    expect(within(card).getByRole('columnheader', { name: 'Channel now' })).toBeInTheDocument();
   });
 
   it('says a node with its own files takes no content from the control plane', async () => {

@@ -9,6 +9,7 @@ import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
 import { Banner, CopyButton, KeyValues } from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
+import { useProfileVersionLookup } from './data';
 import {
   ageWords,
   contentFailureWords,
@@ -17,7 +18,7 @@ import {
   itemKindWords,
   sourceWords,
 } from './nodeReport';
-import { styles } from './ui';
+import { ChannelBadge, styles } from './ui';
 
 /** A content report's desired-state refusals, content problems and unbuilt decoys. */
 function Troubles({ node }: { node: NodeHealth }) {
@@ -72,8 +73,15 @@ function Troubles({ node }: { node: NodeHealth }) {
 /** A farm node's content report: age, generations, releases in use and what went wrong. */
 export function NodeContentDetail({ node }: { node: NodeHealth }) {
   const location = useLocation();
+  const versions = useProfileVersionLookup();
   const content = node.content;
   if (!content) return <p className={styles.muted}>No content report from this node.</p>;
+  const channelOf = (profile: string) => {
+    const v = versions.data?.items.find((x) => x.spec.profile === profile);
+    if (v) return <ChannelBadge channel={v.spec.channel} />;
+    // Only a whole list says a version is not registered.
+    return versions.data && !versions.data.next_cursor ? 'Not registered' : '—';
+  };
   const report = content.report;
   const releases = report.releases ?? [];
   const age = node.content_age_seconds;
@@ -129,6 +137,7 @@ export function NodeContentDetail({ node }: { node: NodeHealth }) {
           <thead>
             <tr>
               <th scope="col">Profile</th>
+              <th scope="col">Channel now</th>
               <th scope="col">Source</th>
               <th scope="col">Decoys</th>
               <th scope="col">Manifest SHA-256</th>
@@ -140,6 +149,7 @@ export function NodeContentDetail({ node }: { node: NodeHealth }) {
                 <th scope="row" className="mono">
                   {r.profile}
                 </th>
+                <td>{channelOf(r.profile)}</td>
                 <td>{sourceWords(r.source)}</td>
                 <td>
                   {r.decoys.map((d, j) => (

@@ -1536,6 +1536,65 @@ export default defineMock((ctx) => {
       // Profile versions
       listProfileVersions: (req) => listPage(req, store.versions.values(), VERSION_SPEC),
       getProfileVersion: (req) => ok(found(store.versions, req.path.id, 'profile version')),
+      uploadProfileBundle: async (req) => {
+        const v = found(store.versions, req.path.id, 'profile version').spec;
+        if (v.channel === 'withdrawn') problem('policy_violation', 'this version is withdrawn');
+        const files = new Map(
+          Object.entries(req.body.files).map(([path, encoded]) => {
+            let binary = '';
+            try {
+              binary = atob(encoded);
+            } catch {
+              invalid('files', `\`${path}\` is not base64`);
+            }
+            return [path, Uint8Array.from(binary, (c) => c.charCodeAt(0))] as const;
+          }),
+        );
+        const manifest = files.get('manifest.yaml');
+        if (!manifest) invalid('files', 'manifest.yaml is required');
+        const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', manifest));
+        const sha = [...digest].map((b) => b.toString(16).padStart(2, '0')).join('');
+        if (sha !== v.bundle_sha256)
+          invalid('files', 'the SHA-256 of manifest.yaml is not the registered bundle_sha256');
+        const signature = files.get('signature.yaml');
+        const keyId = signature
+          ? (/^key_id:\s*(\S+)/m.exec(new TextDecoder().decode(signature))?.[1] ??
+            'illustrative-key')
+          : null;
+        if (v.signed_by && keyId && v.signed_by !== keyId)
+          invalid(
+            'files',
+            `signature.yaml is by key \`${keyId}\`, the record says \`${v.signed_by}\``,
+          );
+        const used = store.decoys
+          .specs()
+          .some(
+            (d) => isDeployedState(d.lifecycle) && d.profiles.some((b) => b.profile === v.profile),
+          );
+        const published = used ? republish(who(req.principal)) : {};
+        const delivered =
+          v.channel === 'canary' ||
+          v.channel === 'fleet' ||
+          store.farmNodes.specs().some((n) => n.labels?.['rsh.development-releases']);
+        const notDelivered =
+          used && !published.publication_error && !delivered
+            ? {
+                publication_error: `the version is in \`${v.channel}\`: no farm node gets it until it is promoted, or labelled \`rsh.development-releases\``,
+              }
+            : {};
+        return {
+          status: 200,
+          body: {
+            profile: v.profile,
+            bundle_sha256: v.bundle_sha256,
+            files: files.size,
+            bytes: [...files.values()].reduce((n, f) => n + f.length, 0),
+            signature_key_id: keyId,
+            ...published,
+            ...notDelivered,
+          },
+        };
+      },
       registerProfileVersion: (req) => {
         if ((req.body.notes ?? '').length > 2000) invalid('notes', 'at most 2000 characters');
         if (req.body.channel !== 'development')

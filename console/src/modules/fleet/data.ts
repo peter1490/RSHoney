@@ -339,6 +339,9 @@ export function useReplaceProfileVersion() {
 export function useDeleteProfileVersion() {
   return useApiMutation('deleteProfileVersion');
 }
+export function useUploadProfileBundle() {
+  return useApiMutation('uploadProfileBundle');
+}
 
 // The fidelity scorecard (`getFidelityScorecard`) is read by `FidelityGate` in the
 // investigation layer, shared with the approval page.
