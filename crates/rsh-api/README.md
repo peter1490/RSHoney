@@ -264,10 +264,19 @@ because it deletes data; turn it on in one deployment only.
   set of references the delete was sent with is no longer whole when it runs, it takes nothing:
   the pass stops it, says so among its problems, and the next pass writes the set again.
 - **What a pass deleted** is in its record and in the audit log however it ends: finished,
-  stopped by a change of the settings, taken over by another process, or failed. Where a delete
-  cannot be counted afterwards, what it was sent for is recorded and the problems say so. One
-  case is not covered: the process ending in the middle of a pass leaves no summary of it
-  (captures and credential rows are audited one by one as they go, events are not).
+  stopped by a change of the settings, taken over by another process, failed, or stopped with
+  the server. Where a delete cannot be counted afterwards, what it was sent for is recorded and
+  the problems say so.
+- **When the server stops** (SIGTERM, Ctrl-C) a pass gets the signal itself. It sends nothing
+  more, stops the delete under way, counts, records and audits what had gone, within 8 seconds
+  of the signal; the process waits for it (9 seconds at most once the last request is over).
+  That fits the grace period of compose (10 s by default) and of Kubernetes (30 s): **do not
+  set a shorter one**. A delete that cannot be confirmed stopped in half of that time is said
+  so among the problems.
+- **A process that dies in a pass** (crash, `SIGKILL`, a grace period that is too short) leaves
+  no count. Before each delete the pass writes where it is; the next pass that finds this says
+  in its record and in the audit log (`retention.unfinished`) when the pass began, which class
+  and day it was at, and that the number is not known.
 - **Protection before the answer.** Attaching an item, opening a case from a session, linking an
   alert, reopening (by hand or by the case tool) and holding take the rules lock, remove any rule
   that deletes by itself, wait for or stop every delete of events under way whoever sent it (a

@@ -30,7 +30,7 @@
 //!   state store: the policy names no period for them. The audit log is never deleted.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -46,10 +46,10 @@ use rsh_store::jobs::{
 use rsh_store::objects::{ObjectKind, ObjectStoreExt};
 use rsh_store::retention::{RetentionPolicy, Transition};
 use rsh_store::state::model::{Case as CaseRow, CaseItem as ItemRow, TokenTrip as TripRow, kind};
-use rsh_store::state::{StateStore, StateStoreExt};
+use rsh_store::state::{AuditInput, StateStore, StateStoreExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard, oneshot};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -80,6 +80,9 @@ const RULES_LEASE: &str = "retention_rules";
 /// Name of the lease by which a protection that waits for the rules lock asks the step under
 /// way to give way, whichever replica runs it.
 const WANTED_LEASE: &str = "retention_wanted";
+/// Key of what a pass writes before it sends a delete, and removes once its record is written:
+/// found by a later pass, it is that of a process that died.
+const UNDER_WAY: &str = "under_way";
 /// How long such a request stands when nobody takes it back.
 const WANTED_TTL: Duration = Duration::from_secs(30);
 
@@ -98,6 +101,9 @@ pub struct RetentionLimits {
     pub lease: Duration,
     /// How long start-up waits for the merges of removed rules.
     pub prepare: Duration,
+    /// How long a pass may take to stop its delete, record and audit once the server stops.
+    /// Below the grace period of the deployment (compose 10 s, Kubernetes 30 s by default).
+    pub shutdown: Duration,
 }
 
 impl Default for RetentionLimits {
@@ -109,6 +115,7 @@ impl Default for RetentionLimits {
             yield_after: Duration::from_secs(2),
             lease: Duration::from_secs(60),
             prepare: Duration::from_secs(120),
+            shutdown: Duration::from_secs(8),
         }
     }
 }
@@ -326,6 +333,12 @@ pub struct StoreRetention {
     every: Duration,
     rebuild_days: u32,
     wake: Notify,
+    /// Set once the server stops, to the moment the pass has to be over.
+    stopping: watch::Sender<Option<Instant>>,
+    /// Whether the pass under way may have deleted: until then it can simply be dropped.
+    deleting: AtomicBool,
+    /// The revision of what this process wrote under [`UNDER_WAY`].
+    marked: SyncMutex<Option<u64>>,
 }
 
 /// The rules lock, held until dropped and renewed while it is.
@@ -395,6 +408,8 @@ enum PassEnd {
     Changed,
     /// The pass lease is gone.
     Lost,
+    /// The server is stopping.
+    Stopped,
 }
 
 /// How the delete of a step ended.
@@ -406,6 +421,8 @@ enum Waited {
     GaveWay,
     /// Stopped because it would never run: the references it was sent with are not whole.
     Refused(String),
+    /// Stopped because the server is stopping.
+    Shutdown,
 }
 
 /// What a pass has deleted so far. It is kept apart from the steps, so that it is recorded and
@@ -428,6 +445,9 @@ impl StepGate for Gate<'_> {
     fn before_delete(&self, _: Duration) -> BoxFuture<'_, Result<bool, rsh_store::StoreError>> {
         Box::pin(async move {
             let limits = self.retention.limits();
+            if self.retention.halting() {
+                return Ok(false);
+            }
             if self.since.elapsed() >= limits.yield_after && self.retention.is_wanted().await {
                 return Ok(false);
             }
@@ -490,6 +510,9 @@ impl StoreRetention {
             every,
             rebuild_days,
             wake: Notify::new(),
+            stopping: watch::Sender::new(None),
+            deleting: AtomicBool::new(false),
+            marked: SyncMutex::new(None),
         }
     }
 
@@ -500,6 +523,105 @@ impl StoreRetention {
 
     fn limits(&self) -> RetentionLimits {
         *self.limits.lock()
+    }
+
+    /// The server is stopping: what deletes has [`RetentionLimits::shutdown`] from now to stop.
+    fn halt(&self) {
+        let deadline = Instant::now() + self.limits().shutdown;
+        self.stopping.send_replace(Some(deadline));
+    }
+
+    fn halting(&self) -> bool {
+        self.stopping.borrow().is_some()
+    }
+
+    /// Returns once the server is stopping.
+    async fn halted(&self) {
+        let mut told = self.stopping.subscribe();
+        // The sender lives as long as `self`.
+        let _ = told.wait_for(Option::is_some).await;
+    }
+
+    /// Returns once the server is stopping and only `quarters` of the time to stop are left.
+    async fn overdue(&self, quarters: u32) {
+        self.halted().await;
+        let left = self.limits().shutdown / 4 * quarters;
+        let deadline = *self.stopping.borrow();
+        if let Some(deadline) = deadline {
+            tokio::time::sleep_until(deadline.checked_sub(left).unwrap_or(deadline)).await;
+        }
+    }
+
+    /// `step`, or `None` when the server stops first. Only for what may be left half done.
+    async fn unless_halted<T>(&self, step: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.halted() => None,
+            done = step => Some(done),
+        }
+    }
+
+    /// Writes where the pass begun at `began` is, before it sends: a process that dies leaves
+    /// this, and the next pass says so.
+    async fn mark(&self, began: Timestamp, at: &str) -> Result<(), String> {
+        let record = PassRecord {
+            settings: String::new(),
+            finished_at: began,
+            problems: vec![reason(format!(
+                "a pass begun at {began} was deleting {at} (sent at {}) and did not record its \
+                 end: how much it deleted there is not known",
+                self.now()
+            ))],
+            events_deleted: 0,
+            records_deleted: 0,
+            captures_deleted: 0,
+            held: false,
+            more: true,
+            counted_at: None,
+            would_delete: None,
+            periods: None,
+        };
+        let written = async {
+            match self.passes.get(UNDER_WAY).await? {
+                None => self.passes.insert(UNDER_WAY, record).await,
+                Some(v) => self.passes.update(UNDER_WAY, v.revision, record).await,
+            }
+        };
+        let written = written
+            .await
+            .map_err(|e| format!("where the pass is could not be written: {e}"))?;
+        *self.marked.lock() = Some(written.revision);
+        Ok(())
+    }
+
+    /// Removes what this process wrote under [`UNDER_WAY`], unless another has written since.
+    async fn unmark(&self) {
+        let marked = self.marked.lock().take();
+        if let Some(revision) = marked
+            && let Err(e) = self.passes.delete(UNDER_WAY, revision).await
+        {
+            tracing::warn!(error = %e, "where the pass was is still written");
+        }
+    }
+
+    /// What an earlier pass, which never recorded its end, left: said in the audit log, once.
+    async fn unfinished(&self) -> Result<Option<String>, String> {
+        let Some(left) = self.passes.get(UNDER_WAY).await.map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let what = left.value.problems.first().cloned().unwrap_or_default();
+        self.state
+            .append_audit(
+                ACTOR,
+                AuditInput::new("retention.unfinished", "EventStore", "events")
+                    .with_details(serde_json::json!({ "what": what })),
+            )
+            .await
+            .map_err(|e| format!("not written to the audit log: {e}"))?;
+        if let Err(e) = self.passes.delete(UNDER_WAY, left.revision).await {
+            tracing::warn!(error = %e, "an unfinished pass will be reported again");
+        }
+        Ok(Some(what))
     }
 
     fn jobs<'a>(&'a self, policy: &'a RetentionPolicy) -> Jobs<'a> {
@@ -876,8 +998,10 @@ impl StoreRetention {
         if !self.keep(lease).await? {
             return Ok(None);
         }
+        self.deleting.store(false, Ordering::SeqCst);
         // Without the evidence rows nothing may be deleted.
         self.token_trip_rows(None).await?;
+        let unfinished = self.unfinished().await?;
         let seen = self.passes.get(LAST).await.map_err(|e| e.to_string())?;
         let seen = seen.map(|v| v.revision);
         let previous = self.previous().await?;
@@ -906,10 +1030,10 @@ impl StoreRetention {
             policy.validate()?;
             // A rule that deletes, set by hand or left over, goes before anything else.
             let deadline = Instant::now() + self.limits().prepare;
-            problems = match self.remove_rules(&policy, deadline).await {
-                Ok(()) => Vec::new(),
-                Err(e) => vec![e],
-            };
+            problems = unfinished.into_iter().collect::<Vec<_>>();
+            if let Err(e) = self.remove_rules(&policy, deadline).await {
+                problems.push(e);
+            }
             problems.extend(self.reconcile(&policy).await);
         }
         let last = previous.as_ref().and_then(|p| p.periods);
@@ -944,6 +1068,7 @@ impl StoreRetention {
             record.counted_at = counted_at;
             record.would_delete = Some(counts(preview));
         } else {
+            self.deleting.store(true, Ordering::SeqCst);
             match self
                 .delete(settings, lease, &policy, &mut record, &mut problems)
                 .await
@@ -957,6 +1082,10 @@ impl StoreRetention {
                     record.more = true;
                     lost = true;
                     problems.push("another process took the pass over".to_owned());
+                }
+                Ok(PassEnd::Stopped) => {
+                    record.more = true;
+                    problems.push("stopped: the server is shutting down".to_owned());
                 }
                 Err(e) => {
                     record.more = true;
@@ -974,9 +1103,11 @@ impl StoreRetention {
                     .await
                     .map_err(|e| e.to_string())?;
             }
+            self.unmark().await;
             return Ok(None);
         }
         self.remember(&record).await.map_err(|e| e.to_string())?;
+        self.unmark().await;
         match failed {
             Some(e) => Err(e),
             None => Ok(Some(record)),
@@ -1060,16 +1191,29 @@ impl StoreRetention {
         tally: &mut Tally,
     ) -> Result<PassEnd, String> {
         // Roll-ups hold aggregates: no case refers to a row of one, so no step is needed.
-        match jobs.rebuild_settled_rollups(self.rebuild_days).await {
-            Ok(range) => tally.events.rebuilt = range,
-            Err(e) => problems.push(format!("roll-ups not rebuilt: {e}")),
+        match self
+            .unless_halted(jobs.rebuild_settled_rollups(self.rebuild_days))
+            .await
+        {
+            None => return Ok(PassEnd::Stopped),
+            Some(Ok(range)) => tally.events.rebuilt = range,
+            Some(Err(e)) => problems.push(format!("roll-ups not rebuilt: {e}")),
         }
         for class in EventClass::ALL {
             if !self.keep(lease).await? {
                 return Ok(PassEnd::Lost);
             }
+            if self.halting() {
+                return Ok(PassEnd::Stopped);
+            }
             let days = {
-                let Some((_lock, policy)) = self.step(settings, &record.settings).await? else {
+                let Some(step) = self
+                    .unless_halted(self.step(settings, &record.settings))
+                    .await
+                else {
+                    return Ok(PassEnd::Stopped);
+                };
+                let Some((_lock, policy)) = step? else {
                     return Ok(PassEnd::Changed);
                 };
                 match self.jobs(&policy).expired_days(class).await {
@@ -1110,14 +1254,29 @@ impl StoreRetention {
                 }
             }
         }
+        if self.halting() {
+            return Ok(PassEnd::Stopped);
+        }
         if let Err(e) = jobs.prune_credential_rollup().await {
             problems.push(format!("credential roll-up not pruned: {e}"));
         }
+        // Where the pass is, for a process that dies (`finished_at` is still its beginning).
+        let began = record.finished_at;
+        self.mark(began, "credential rows past their period").await?;
         while !tally.rows.done() {
             if !self.keep(lease).await? {
                 return Ok(PassEnd::Lost);
             }
-            let Some((lock, policy)) = self.step(settings, &record.settings).await? else {
+            if self.halting() {
+                return Ok(PassEnd::Stopped);
+            }
+            let Some(step) = self
+                .unless_halted(self.step(settings, &record.settings))
+                .await
+            else {
+                return Ok(PassEnd::Stopped);
+            };
+            let Some((lock, policy)) = step? else {
                 return Ok(PassEnd::Changed);
             };
             lock.renew().await?;
@@ -1130,11 +1289,21 @@ impl StoreRetention {
                 break;
             }
         }
+        self.mark(began, "captures past their period").await?;
         while !tally.captures.done() {
             if !self.keep(lease).await? {
                 return Ok(PassEnd::Lost);
             }
-            let Some((lock, policy)) = self.step(settings, &record.settings).await? else {
+            if self.halting() {
+                return Ok(PassEnd::Stopped);
+            }
+            let Some(step) = self
+                .unless_halted(self.step(settings, &record.settings))
+                .await
+            else {
+                return Ok(PassEnd::Stopped);
+            };
+            let Some((lock, policy)) = step? else {
                 return Ok(PassEnd::Changed);
             };
             let gate = Gate {
@@ -1150,6 +1319,9 @@ impl StoreRetention {
                 problems.push(format!("expired captures not deleted: {e}"));
                 break;
             }
+        }
+        if self.halting() {
+            return Ok(PassEnd::Stopped);
         }
         match jobs.prune_rollups().await {
             Ok(pruned) => tally.events.rollups_pruned = pruned,
@@ -1173,27 +1345,70 @@ impl StoreRetention {
             if !self.keep(lease).await? {
                 return Ok(PassEnd::Lost);
             }
-            let Some((lock, policy)) = self.step(settings, &record.settings).await? else {
+            if self.halting() {
+                return Ok(PassEnd::Stopped);
+            }
+            let Some(step) = self
+                .unless_halted(self.step(settings, &record.settings))
+                .await
+            else {
+                return Ok(PassEnd::Stopped);
+            };
+            let Some((lock, policy)) = step? else {
                 return Ok(PassEnd::Changed);
             };
             // What an earlier holder of the lock left under way.
-            self.settle_deletes(Instant::now() + self.limits().step)
-                .await?;
+            let settled =
+                self.unless_halted(self.settle_deletes(Instant::now() + self.limits().step));
+            let Some(settled) = settled.await else {
+                return Ok(PassEnd::Stopped);
+            };
+            settled?;
             let jobs = self.jobs(&policy);
-            let planned = jobs
-                .plan_expired_day(class, day)
-                .await
-                .map_err(|e| e.to_string())?;
-            let Some(planned) = planned else {
+            let Some(planned) = self.unless_halted(jobs.plan_expired_day(class, day)).await else {
+                return Ok(PassEnd::Stopped);
+            };
+            let Some(planned) = planned.map_err(|e| e.to_string())? else {
                 return Ok(PassEnd::Done);
             };
+            self.mark(
+                record.finished_at,
+                &format!("{}, day {day}", class.name()),
+            )
+            .await?;
             // Sent only with more of the lease left than the client waits for the answer.
             lock.renew().await?;
-            let sent = jobs.send_day_delete(&planned).await;
+            if self.halting() {
+                return Ok(PassEnd::Stopped);
+            }
+            // A server that stops waits a quarter of its time for the answer, no longer.
+            let sent = tokio::select! {
+                sent = jobs.send_day_delete(&planned) => sent,
+                () = self.overdue(3) => {
+                    record.more = true;
+                    problems.push(format!(
+                        "a delete of {} got no answer before the server stopped: it may still run",
+                        class.name()
+                    ));
+                    Ok(())
+                }
+            };
             // Whatever the client was told, the store may be deleting.
-            let waited = self.wait_delete().await;
+            let (waited, stopped) = self.wait_delete().await;
+            if !stopped {
+                record.more = true;
+                problems.push(format!(
+                    "a delete of {} could not be confirmed stopped: what it still deletes is \
+                     not counted",
+                    class.name()
+                ));
+            }
             // Without a count, what the delete was sent for is what may have gone.
-            let gone = jobs.gone_of(&planned).await.unwrap_or_else(|e| {
+            let counted = tokio::select! {
+                counted = jobs.gone_of(&planned) => counted.map_err(|e| e.to_string()),
+                () = self.overdue(1) => Err("no answer before the server stops".to_owned()),
+            };
+            let gone = counted.unwrap_or_else(|e| {
                 problems.push(format!(
                     "up to {} of {} went and could not be counted: {e}",
                     planned.taken,
@@ -1205,6 +1420,10 @@ impl StoreRetention {
             drop(lock);
             match waited {
                 Waited::GaveWay => {}
+                Waited::Shutdown => {
+                    record.more = true;
+                    return Ok(PassEnd::Stopped);
+                }
                 Waited::Refused(why) => {
                     record.more = true;
                     problems.push(format!(
@@ -1233,9 +1452,21 @@ impl StoreRetention {
         }
     }
 
-    /// Waits for the delete a step sent. At the step's time limit, or soon after a protection
-    /// asks, stops it, and returns once it is confirmed gone.
-    async fn wait_delete(&self) -> Waited {
+    /// Waits for the delete a step sent. At the step's time limit, soon after a protection
+    /// asks, or when the server stops, stops it. The second value is `false` when it could not
+    /// be confirmed gone.
+    async fn wait_delete(&self) -> (Waited, bool) {
+        let why = self.unless_halted(self.watch_delete()).await;
+        let why = why.unwrap_or(Waited::Shutdown);
+        let gone = match why {
+            Waited::Done => true,
+            _ => self.stop_deletes().await,
+        };
+        (why, gone)
+    }
+
+    /// Returns when no delete is left, or says why the one under way is to be stopped.
+    async fn watch_delete(&self) -> Waited {
         let limits = self.limits();
         let started = Instant::now();
         let mut asked: Option<Instant> = None;
@@ -1247,26 +1478,31 @@ impl StoreRetention {
             if asked.is_none() && self.is_wanted().await {
                 asked = Some(Instant::now());
             }
-            let why = if let Ok(Some(refused)) = self.events.delete_refusal().await {
-                Waited::Refused(refused)
-            } else if asked.is_some_and(|a| a.elapsed() >= limits.yield_after) {
-                Waited::GaveWay
-            } else if started.elapsed() >= limits.step {
-                Waited::TooLong
-            } else {
-                tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(Duration::from_millis(500));
-                continue;
-            };
-            self.stop_deletes().await;
-            return why;
+            if let Ok(Some(refused)) = self.events.delete_refusal().await {
+                return Waited::Refused(refused);
+            }
+            if asked.is_some_and(|a| a.elapsed() >= limits.yield_after) {
+                return Waited::GaveWay;
+            }
+            if started.elapsed() >= limits.step {
+                return Waited::TooLong;
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(500));
         }
     }
 
-    /// Stops every delete of events and confirms that none is left. A store that answers
-    /// nothing for as long as the lease is given up on: whatever protects looks for the delete
-    /// itself.
-    async fn stop_deletes(&self) {
+    /// Stops every delete of events and confirms that none is left. `false` when that cannot be
+    /// confirmed: the store answers nothing for as long as the lease, or the server stops and
+    /// half of its time to stop is over. Whatever protects looks for the delete itself.
+    async fn stop_deletes(&self) -> bool {
+        tokio::select! {
+            gone = self.kill_deletes() => gone,
+            () = self.overdue(2) => false,
+        }
+    }
+
+    async fn kill_deletes(&self) -> bool {
         let give_up = self.limits().lease;
         let mut silent_since: Option<Instant> = None;
         let mut pause = Duration::from_millis(50);
@@ -1275,17 +1511,18 @@ impl StoreRetention {
                 tracing::warn!(error = %e, "a delete of events is not stopped yet");
             }
             match self.events.pending_deletes().await {
-                Ok(0) => return,
+                Ok(0) => return true,
                 Ok(_) => silent_since = None,
                 Err(e) => {
                     if silent_since.get_or_insert_with(Instant::now).elapsed() >= give_up {
                         tracing::error!(error = %e, "a delete could not be confirmed gone");
-                        return;
+                        return false;
                     }
                 }
             }
             tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(Duration::from_secs(5));
+            let most = if self.halting() { 200 } else { 5_000 };
+            pause = (pause * 2).min(Duration::from_millis(most));
         }
     }
 
@@ -1334,6 +1571,10 @@ impl StoreRetention {
 
     /// Runs passes every `interval`, and at once after settings are applied, until `stop`
     /// resolves. No pass runs before the stores hold no rule that deletes.
+    ///
+    /// A pass that may have deleted is not dropped then: it stops its delete, records and audits
+    /// what went, and only then does this return, within [`RetentionLimits::shutdown`] or a
+    /// little more. Give it the shutdown signal itself, and wait for it.
     pub async fn run(
         self: Arc<Self>,
         state: AppState,
@@ -1348,13 +1589,31 @@ impl StoreRetention {
         };
         drop(self.settings.set(settings.clone()));
         let lease = Lease::new(leases, LEASE, self.env.as_ref());
+        self.stopping.send_replace(None);
         let work = async {
-            while let Err(e) = self.prepare(true).await {
-                tracing::error!(error = %e, "retention does not start");
-                tokio::time::sleep(self.every.min(Duration::from_secs(60))).await;
-            }
             loop {
-                match self.pass(settings.as_ref(), &lease).await {
+                let Some(prepared) = self.unless_halted(self.prepare(true)).await else {
+                    return;
+                };
+                let Err(e) = prepared else { break };
+                tracing::error!(error = %e, "retention does not start");
+                let again = tokio::time::sleep(self.every.min(Duration::from_secs(60)));
+                if self.unless_halted(again).await.is_none() {
+                    return;
+                }
+            }
+            while !self.halting() {
+                let pass = tokio::select! {
+                    pass = self.pass(settings.as_ref(), &lease) => pass,
+                    // Before it deletes anything, a pass is simply dropped.
+                    () = async {
+                        self.halted().await;
+                        if self.deleting.load(Ordering::SeqCst) {
+                            std::future::pending::<()>().await;
+                        }
+                    } => return,
+                };
+                match pass {
                     Ok(Some(r)) if r.would_delete.is_some() => {
                         let n = r.would_delete.unwrap_or_default();
                         tracing::warn!(
@@ -1383,14 +1642,28 @@ impl StoreRetention {
                 tokio::select! {
                     () = tokio::time::sleep(self.every) => {}
                     () = self.wake.notified() => {}
+                    () = self.halted() => {}
                 }
             }
         };
+        tokio::pin!(work);
         tokio::select! {
-            () = stop => {}
-            () = work => {}
+            () = &mut work => {}
+            () = stop => {
+                self.halt();
+                work.await;
+            }
         }
-        lease.release().await;
+        // The rules lock is given up by a task of its own, which the process must not outrun.
+        let left = async {
+            drop(self.one_at_a_time.clone().lock_owned().await);
+            lease.release().await;
+        };
+        let deadline = *self.stopping.borrow();
+        match deadline {
+            Some(deadline) => drop(tokio::time::timeout_at(deadline, left).await),
+            None => left.await,
+        }
     }
 }
 

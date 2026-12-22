@@ -2870,3 +2870,117 @@ async fn a_cut_alert_grouped_by_something_else_says_what_it_could_not_keep() {
         added.text()
     );
 }
+
+impl World {
+    /// Runs retention in a task, as the server does, until the sender is used.
+    fn spawn_run(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (stop, told) = tokio::sync::oneshot::channel::<()>();
+        let run = self
+            .retention
+            .clone()
+            .run(self.h.app.state().clone(), async move {
+                let _ = told.await;
+            });
+        (stop, tokio::spawn(run))
+    }
+
+    async fn unfinished_audits(&self) -> Vec<String> {
+        let state = self.backend.shared().state().clone();
+        state
+            .audit_records(0, 1000)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|a| a.action == "retention.unfinished")
+            .map(|a| {
+                let details: Value = serde_json::from_str(&a.details).unwrap();
+                details["what"].as_str().unwrap_or_default().to_owned()
+            })
+            .collect()
+    }
+}
+
+/// The server stops while a pass deletes: the delete is stopped, and what had already gone is
+/// recorded and audited before `run` returns.
+#[tokio::test]
+async fn a_server_that_stops_during_a_pass_records_and_audits_what_went() {
+    let w = world().await;
+    w.retention.set_limits(quick());
+    w.event(398, "one").await;
+    w.event(397, "two").await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    lease.release().await;
+    w.stall(true);
+    let (stop, run) = w.spawn_run();
+    w.until_pending().await;
+    // The delete of the first day finishes; that of the second stays under way.
+    let (held, go) = w.doubles().events.hold_next_count();
+    w.stall(false);
+    held.await.unwrap();
+    w.stall(true);
+    go.send(()).unwrap();
+    w.until_pending().await;
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .expect("retention did not stop")
+        .unwrap();
+    assert_eq!(w.pending().await, 0);
+    assert_eq!(w.events().await, 1);
+    let record = w.last_pass().await;
+    assert_eq!(record.events_deleted, 1, "{record:?}");
+    assert!(record.more, "{record:?}");
+    assert!(
+        record.problems.iter().any(|p| p.contains("shutting down")),
+        "{record:?}"
+    );
+    assert_eq!(w.audited_events().await, [1]);
+    // Its end is recorded, so the next pass has nothing to say of it.
+    let passes = w.h.app.port::<dyn Repository<PassRecord>>().unwrap();
+    assert!(passes.get("under_way").await.unwrap().is_none());
+}
+
+/// A pass that dies leaves where it was; the next one says so, in its record and in the audit,
+/// once.
+#[tokio::test]
+async fn a_pass_that_never_ended_is_said_by_the_next() {
+    let w = world().await;
+    w.retention.set_limits(quick());
+    w.event(398, "one").await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.stall(true);
+    let pass = w.spawn_pass();
+    w.until_pending().await;
+    pass.abort();
+    assert!(pass.await.is_err());
+    // Its lease runs out.
+    w.env.advance(Duration::from_secs(901));
+    w.stall(false);
+    let other = w.lease();
+    let record = w.pass(&other).await.unwrap();
+    let said = record
+        .problems
+        .iter()
+        .find(|p| p.contains("did not record its end"))
+        .unwrap_or_else(|| panic!("{record:?}"));
+    assert!(
+        said.contains("past the total period, day 2024"),
+        "{said}"
+    );
+    assert!(said.contains("not known"), "{said}");
+    assert_eq!(w.unfinished_audits().await, [said.clone()]);
+    w.env.advance(EVERY);
+    let record = w.pass(&other).await.unwrap();
+    assert!(
+        record.problems.iter().all(|p| !p.contains("did not record")),
+        "{record:?}"
+    );
+    assert_eq!(w.unfinished_audits().await.len(), 1);
+}
