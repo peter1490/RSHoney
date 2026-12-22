@@ -32,6 +32,17 @@ const SOURCE_CLASSES = [
   'targeted',
 ];
 
+export const FEED_KEY_CATALOG: FieldCatalog = {
+  operation_id: 'listFeedKeys',
+  default_sort: '-created_at',
+  time_field: 'created_at',
+  fields: [
+    f('id', 'keyword', 'Identifier.'),
+    f('name', 'text', 'Which consumer holds it.'),
+    f('created_at', 'date', 'Creation time.', { sortable: true }),
+  ],
+};
+
 export const FEED_CATALOG: FieldCatalog = {
   operation_id: 'listFeeds',
   default_sort: '-created_at',

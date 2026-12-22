@@ -7,6 +7,7 @@ import { withGlobalParams } from '@/app/navigation';
 import { useTimeRange } from '@/app/time';
 import {
   Badge,
+  Banner,
   Button,
   Card,
   Checkbox,
@@ -149,6 +150,14 @@ function ruleColumns(): ColumnDef<AlertRuleView>[] {
       sortable: false,
     },
     {
+      id: 'enforced',
+      header: 'Engine',
+      value: (r) => (r.enforced ? 'runs it' : 'revision not running'),
+      cell: (r) => <EnforcedBadge enforced={r.enforced} />,
+      width: 130,
+      sortable: false,
+    },
+    {
       id: 'tag',
       header: 'Tags',
       value: (r) => r.spec.tags ?? [],
@@ -173,6 +182,18 @@ function ruleColumns(): ColumnDef<AlertRuleView>[] {
       defaultHidden: true,
     },
   ];
+}
+
+/**
+ * Whether the alert engine has reported that it runs this revision (`enforced`). Not running says
+ * nothing about an earlier revision, which it may still run.
+ */
+function EnforcedBadge({ enforced }: { enforced: boolean }) {
+  return enforced ? (
+    <Badge tone="success">Runs it</Badge>
+  ) : (
+    <Badge tone="warning">Revision not running</Badge>
+  );
 }
 
 function RuleLink({ id }: { id: string }) {
@@ -544,6 +565,7 @@ export function RulePage() {
             ) : (
               <Badge tone="success">Enabled</Badge>
             )}
+            <EnforcedBadge enforced={view.enforced} />
           </span>
         }
         actions={
@@ -568,6 +590,16 @@ export function RulePage() {
       />
       <AlertingNav />
       <div className={styles.stack}>
+        {!view.enforced && (
+          <Banner tone="warning" label="Revision not running">
+            <span>
+              <strong>This revision is not running.</strong> The alert engine has not reported that
+              it runs revision {formatInt(view.meta.revision)}: nothing is raised from it. An engine
+              that has not picked the change up yet may still run the previous revision, and raise
+              alerts from that one.
+            </span>
+          </Banner>
+        )}
         <div className={styles.grid}>
           <Card title="Rule">
             <dl className={styles.facts}>

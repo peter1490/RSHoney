@@ -31,6 +31,7 @@ import {
 } from '@/api/mock/kit';
 import { HOSTILE } from '@/api/mock/hostile';
 import { illustrativeDocument } from '@/api/mock/objects';
+import { MOCK_CAPABILITIES } from '@/api/mock/capabilities';
 import {
   ARTIFACT_COUNT,
   HOSTILE_ARTIFACT_INDEX,
@@ -180,6 +181,7 @@ interface Stored {
 export function createArtifactsBackend(ctx: MockContext, options: ArtifactsMockOptions = {}) {
   const w = ctx.world;
   const cti: CtiMode = options.cti ?? 'disabled';
+  const connectorConfigured = cti === 'enabled' && ctx.hasCapability('cti_sharing');
 
   const stored = new Map<string, Stored>();
   const order: string[] = [];
@@ -578,8 +580,10 @@ export function createArtifactsBackend(ctx: MockContext, options: ArtifactsMockO
       if (!a.artifact.sample_held)
         problem('conflict', 'the platform does not hold the bytes of this artifact');
     }
-    if (cti === 'disabled')
-      problem('policy_violation', 'no CTI platform is configured; nothing was sent');
+    if (!connectorConfigured)
+      problem('not_configured', MOCK_CAPABILITIES.cti_sharing.detail, {
+        capability: 'cti_sharing',
+      });
     const n = shares.get(a.artifact.sha256)?.length ?? 0;
     const id = typedId(ctx.rng(`ash:${a.artifact.sha256}:${n}`), 'ash');
     const record: S.ShareRecord = {
@@ -606,6 +610,7 @@ export function createArtifactsBackend(ctx: MockContext, options: ArtifactsMockO
     page,
     archive,
     share,
+    connectorConfigured,
   };
 }
 
@@ -650,6 +655,19 @@ export function artifactsMock(options: ArtifactsMockOptions = {}): ModuleMockFac
         getArtifact: (req) => b().page(req.path.sha256),
         createArtifactArchive: (req) => b().archive(req),
         shareArtifact: (req) => b().share(req),
+        listShareDestinations: () => ({
+          status: 200,
+          body: {
+            connector_configured: b().connectorConfigured,
+            destinations: PARTNERS.map((p, i) => ({
+              ...p,
+              kind: i === 0 ? 'misp' : 'taxii',
+              approved_by: 'dev-soc.lead',
+              approved_at: iso(ctx.now - (90 + i) * DAY),
+              reference: `ILLUSTRATIVE-AGREEMENT-${i + 1}`,
+            })),
+          },
+        }),
       },
     };
   });

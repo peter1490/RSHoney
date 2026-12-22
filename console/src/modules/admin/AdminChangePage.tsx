@@ -13,6 +13,7 @@ import {
 } from './data';
 import { TwoPersonPanel } from './TwoPersonPanel';
 import { AdminNav, ApprovalStatusBadge, Mono, SettingsDiff, styles } from './ui';
+import { useNotConfigured } from '@/api';
 import { paths } from '@/app/paths';
 import { Gate } from '@/components/access';
 
@@ -61,6 +62,7 @@ function ChangeBody({ id }: { id: string }) {
   const { now } = useTimeRange();
   const q = useAdminChange(id);
   const actions = useAdminChangeDecisions(id);
+  const unavailable = useNotConfigured('executeAdminChange', id);
   const permission = useOperationAccess('approveAdminChange');
   const c = q.data;
   const current = useCurrent(c?.change);
@@ -108,6 +110,7 @@ function ChangeBody({ id }: { id: string }) {
             permission={permission}
             rule="any"
             actions={actions}
+            unavailable={unavailable}
             what={title.toLowerCase()}
             onChanged={() => void q.refetch()}
           />

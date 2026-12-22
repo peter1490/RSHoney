@@ -23,6 +23,8 @@ import {
   SkeletonText,
   useToast,
   When,
+  failureTitle,
+  ChangeError,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
 import { useTimeRange } from '@/app/time';
@@ -179,11 +181,7 @@ function CreateIntegrationDialog({
           onSubmit={(s) => void submit(s)}
           onCancel={onClose}
         />
-        {create.error && errors.length === 0 && (
-          <p className={styles.errors} role="alert">
-            {create.error.detail ?? create.error.message}
-          </p>
-        )}
+        {errors.length === 0 && <ChangeError error={create.error} />}
         <FieldErrors errors={errors} />
       </div>
     </Dialog>
@@ -271,7 +269,11 @@ function IntegrationBody({ id }: { id: string }) {
       if (isApiError(err) && err.code === 'approval_required')
         setRefused({ error: err, operation: 'delete' });
       else
-        toast.show({ title: 'Deletion failed', description: describeError(err), tone: 'danger' });
+        toast.show({
+          title: failureTitle(err, 'Deletion failed', 'Deletion: outcome unknown'),
+          description: describeError(err),
+          tone: 'danger',
+        });
     }
   };
 

@@ -1,7 +1,7 @@
 import { CheckCheck } from 'lucide-react';
 import { useMemo } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
-import { useApiQuery } from '@/api';
+import { outcomeUnknown, useApiQuery } from '@/api';
 import type { AlertView, ExposureClass, Severity } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
@@ -205,20 +205,32 @@ export function AlertsPage() {
 
   const acknowledgeMany = async (rows: AlertView[]) => {
     const open = rows.filter((a) => a.status === 'open');
-    let failed = 0;
+    const errors: unknown[] = [];
     for (const a of open) {
       try {
         await actions.acknowledge(a);
-      } catch {
-        failed += 1;
+      } catch (err) {
+        errors.push(err);
       }
     }
+    if (errors.length) void list.refetch();
+    const unknown = errors.filter(outcomeUnknown).length;
+    const refused = errors.length - unknown;
+    const of = (n: number) => `${formatInt(n)} of ${formatInt(open.length)} alerts`;
     toast.show({
-      title: failed
-        ? `${formatInt(failed)} of ${formatInt(open.length)} alerts could not be acknowledged`
-        : `${formatInt(open.length)} alert${open.length === 1 ? '' : 's'} acknowledged`,
-      description: failed ? 'They changed meanwhile; the queue was reloaded.' : undefined,
-      tone: failed ? 'warning' : 'success',
+      title: unknown
+        ? `${of(unknown)}: outcome unknown`
+        : refused
+          ? `${of(refused)} could not be acknowledged`
+          : `${formatInt(open.length)} alert${open.length === 1 ? '' : 's'} acknowledged`,
+      description: unknown
+        ? `No answer says whether they were acknowledged: read the queue again before trying again.${
+            refused ? ` ${formatInt(refused)} more could not be acknowledged.` : ''
+          }`
+        : refused
+          ? 'They changed meanwhile; the queue was reloaded.'
+          : undefined,
+      tone: errors.length ? 'warning' : 'success',
     });
   };
 

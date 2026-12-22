@@ -514,6 +514,16 @@ export default defineMock((ctx) => {
             return { status: 202, body: { ...base, status: 'done', pin: typedId(actions, 'pin') } };
           case 'replay_in_lab':
             return { status: 202, body: { ...base, lab_replay: typedId(actions, 'lrp') } };
+          case 'end_session': {
+            if (!ctx.endSession) problem('not_configured', 'no kill switches on this server');
+            const k = ctx.endSession(row.summary.id, reason, req.principal?.id ?? 'unknown');
+            if (k.publication_error)
+              problem(
+                'unavailable',
+                `kill switch ${k.id} is recorded, but the kill list could not be published: ${k.publication_error}`,
+              );
+            return { status: 202, body: { ...base, command: k.id } };
+          }
           default:
             return { status: 202, body: { ...base, command: `cmd-${actions.id(12)}` } };
         }

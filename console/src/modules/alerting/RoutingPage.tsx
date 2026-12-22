@@ -1,7 +1,7 @@
 import { KeyRound, Plus, Send, Trash2 } from 'lucide-react';
 import { useMemo, useState, type ReactNode } from 'react';
 import { useLocation } from 'react-router';
-import { isApiError } from '@/api';
+import { isApiError, useNotConfigured } from '@/api';
 import type { OperationId } from '@/api/contract';
 import type {
   Delivery,
@@ -156,9 +156,12 @@ function SpecDialog({
   onDelete,
   onClose,
   notice,
+  saveOperation,
   children,
 }: {
   title: string;
+  /** What Save calls: the server's refusal of it is remembered for the page. */
+  saveOperation: OperationId;
   description?: ReactNode;
   notice?: string | null;
   editing: boolean;
@@ -178,6 +181,10 @@ function SpecDialog({
   const [confirm, setConfirm] = useState(false);
   const general =
     isApiError(error) && error.isPreconditionFailed ? null : otherErrors(error, shown);
+  // Nothing on the server applies it: saving again would be refused again. What it said is kept
+  // for the life of the page, so a dialog opened again does not offer the same save.
+  const known = useNotConfigured(saveOperation);
+  const refused = known !== null || (isApiError(error) && error.isNotConfigured);
   if (confirm && onDelete)
     return (
       <ConfirmDialog
@@ -212,7 +219,12 @@ function SpecDialog({
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button variant="primary" loading={saving} disabled={!canSave} onClick={onSave}>
+          <Button
+            variant="primary"
+            loading={saving}
+            disabled={!canSave || refused}
+            onClick={onSave}
+          >
             {editing ? 'Save' : 'Create'}
           </Button>
         </>
@@ -234,6 +246,11 @@ function SpecDialog({
         {general && (
           <p role="alert" className={styles.errors}>
             {general}
+          </p>
+        )}
+        {known && !general && (
+          <p role="alert" className={styles.errors}>
+            Not configured on this server: {known.detail}
           </p>
         )}
       </form>
@@ -496,6 +513,7 @@ function RouteDialog({
       shown={['name', 'integration', 'rate_limit', 'digest']}
       canSave={name.trim() !== '' && rateLimit !== undefined && digestSpec !== undefined}
       onSave={save}
+      saveOperation={current ? 'replaceNotificationRoute' : 'createNotificationRoute'}
       deleteOperation="deleteNotificationRoute"
       deleting={m.remove.isPending}
       deleteError={m.remove.error}
@@ -763,6 +781,7 @@ function WebhookDialog({
   const [enabled, setEnabled] = useState(v?.enabled !== false);
   const [confirm, setConfirm] = useState<'rotate' | 'test' | null>(null);
   const [delivery, setDelivery] = useState<Delivery | null>(null);
+  const testRefused = useNotConfigured('testWebhook');
   const err = current ? m.replace.error : secrets.create.error;
   const spec = (): WebhookSpec => ({
     name: name.trim(),
@@ -831,7 +850,8 @@ function WebhookDialog({
         confirmLabel="Send test"
         tone="primary"
         busy={m.test.isPending}
-        error={otherErrors(m.test.error, [])}
+        error={testRefused ? null : otherErrors(m.test.error, [])}
+        disabledReason={testRefused?.detail}
         onConfirm={() => void test()}
         onClose={() => setConfirm(null)}
       />
@@ -847,6 +867,7 @@ function WebhookDialog({
       shown={['name', 'url', 'events']}
       canSave={name.trim() !== '' && events.length > 0}
       onSave={() => void save()}
+      saveOperation={current ? 'replaceWebhook' : 'createWebhook'}
       deleteOperation="deleteWebhook"
       deleting={m.remove.isPending}
       deleteError={m.remove.error}
@@ -1076,6 +1097,7 @@ function SuppressionDialog({
       shown={['name', 'filter', 'reason', 'expires_at']}
       canSave={daysOk && name.trim() !== '' && filter.trim() !== '' && reason.trim() !== ''}
       onSave={save}
+      saveOperation={current ? 'replaceSuppression' : 'createSuppression'}
       deleteOperation="deleteSuppression"
       deleting={m.remove.isPending}
       deleteError={m.remove.error}
@@ -1261,6 +1283,7 @@ function ScannerDialog({
       shown={['name', 'networks', 'reason', 'url', 'reference', 'expires_at']}
       canSave={name.trim() !== '' && splitList(networks).length > 0 && reason.trim() !== ''}
       onSave={save}
+      saveOperation={current ? 'replaceKnownScanner' : 'addKnownScanner'}
       deleteOperation="deleteKnownScanner"
       deleting={m.remove.isPending}
       deleteError={m.remove.error}
@@ -1465,6 +1488,7 @@ function WindowDialog({
       ]}
       canSave={!!s && !!e && reason.trim() !== '' && cal !== undefined}
       onSave={save}
+      saveOperation={current ? 'replaceMaintenanceWindow' : 'createMaintenanceWindow'}
       deleteOperation="deleteMaintenanceWindow"
       deleting={m.remove.isPending}
       deleteError={m.remove.error}

@@ -1,4 +1,4 @@
-import { Bookmark, CircleHelp, Search, Trash2, X } from 'lucide-react';
+import { Bookmark, CircleHelp, Pencil, Search, Trash2, X } from 'lucide-react';
 import {
   useEffect,
   useId,
@@ -44,6 +44,8 @@ export interface QueryBarProps {
   savedSearches?: readonly SavedQuery[];
   onSaveSearch?: (name: string, query: string) => unknown;
   onDeleteSavedSearch?: (id: string) => unknown;
+  /** Opens the editor of one saved search; the list offers it beside deleting. */
+  onEditSavedSearch?: (id: string) => void;
   label?: string;
   placeholder?: string;
   busy?: boolean;
@@ -62,6 +64,7 @@ export function QueryBar({
   savedSearches,
   onSaveSearch,
   onDeleteSavedSearch,
+  onEditSavedSearch,
   label = 'Search query',
   placeholder = 'e.g. rshoney.severity:high source.ip:203.0.113.0/24 -tags:research-scanner',
   busy,
@@ -358,6 +361,17 @@ export function QueryBar({
                 {s.name}
                 <span className={styles.savedQuery}>{s.query}</span>
               </span>
+              {onEditSavedSearch && (
+                <IconButton
+                  label={`Edit saved search ${s.name}`}
+                  icon={<Pencil size={14} />}
+                  size="sm"
+                  onClick={() => {
+                    setManageOpen(false);
+                    onEditSavedSearch(s.id);
+                  }}
+                />
+              )}
               <IconButton
                 label={`Delete saved search ${s.name}`}
                 icon={<Trash2 size={14} />}

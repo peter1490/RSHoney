@@ -1,6 +1,15 @@
 import { useState } from 'react';
+import { useNotConfigured } from '@/api';
 import type { IntegrationKind, IntegrationSpec, IntegrationView } from '@/api/schemas';
-import { Button, Checkbox, Field, Select, TextInput, Textarea } from '@/components';
+import {
+  Button,
+  Checkbox,
+  Field,
+  NotConfiguredNotice,
+  Select,
+  TextInput,
+  Textarea,
+} from '@/components';
 import { formatTimestamp } from '@/lib/format';
 import { INTEGRATION_KINDS } from './catalog';
 import { styles } from './ui';
@@ -76,7 +85,11 @@ export function IntegrationForm({
   const [newName, setNewName] = useState('');
   const [newValue, setNewValue] = useState('');
   const { settings, bad } = parseSettings(settingsText);
-  const ok = name.trim() !== '' && bad.length === 0;
+  // A server without an audit forwarder takes the integration, but not the forwarding.
+  const operation = initial ? 'replaceIntegration' : 'createIntegration';
+  const variant = forward ? 'forward_audit' : undefined;
+  const refused = useNotConfigured(operation, variant);
+  const ok = name.trim() !== '' && bad.length === 0 && !refused;
 
   const submit = () => {
     if (!ok || busy) return;
@@ -203,6 +216,11 @@ export function IntegrationForm({
           </Field>
         </div>
       </fieldset>
+      <NotConfiguredNotice
+        operation={operation}
+        {...(variant ? { variant } : {})}
+        consequence="Nothing was saved. Untick the forwarding to save the rest."
+      />
       <div className={styles.row}>
         <Button type="submit" variant="primary" disabled={!ok} loading={busy}>
           {submitLabel}

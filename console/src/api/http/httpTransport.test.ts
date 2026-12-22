@@ -174,6 +174,18 @@ describe('HTTP transport', () => {
     });
   });
 
+  it('proposes to send a read again, never a change whose answer was lost', async () => {
+    const h = harness(() => {
+      throw new TypeError('Failed to fetch');
+    });
+    await expect(h.transport.call('getOverview', {})).rejects.toMatchObject({
+      detail: 'Check the connection and retry.',
+    });
+    await expect(
+      h.transport.call('engageKillSwitch', { body: { scope: 'global', reason: 'r' } }),
+    ).rejects.toMatchObject({ code: 'network', detail: 'Check the connection.' });
+  });
+
   it('accepts only a same-origin base path', () => {
     expect(normaliseBase('')).toBe('');
     expect(normaliseBase('/rsh/')).toBe('/rsh');
@@ -202,5 +214,57 @@ describe('HTTP transport', () => {
     ).rejects.toThrow('not a list operation');
     await h.transport.fetchFile('searchSessions', { query: { q: 'a' } }, 'text/csv');
     expect(h.seen.at(-1)?.url).toBe('/rsh/api/v1/sessions?q=a&format=csv');
+  });
+});
+
+describe('a read that does not answer', () => {
+  const hanging = () => {
+    const signals: AbortSignal[] = [];
+    const transport = createHttpTransport({
+      base: '',
+      readTimeoutMs: 20,
+      fetch: ((_: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.signal) signals.push(init.signal);
+        return new Promise<Response>(() => undefined);
+      }) as typeof fetch,
+    });
+    return { transport, signals };
+  };
+
+  it('fails with a timeout and drops the request', async () => {
+    const h = hanging();
+    await expect(
+      h.transport.call('getKillSwitch', { path: { id: 'ksw_x' } }),
+    ).rejects.toMatchObject({ code: 'timeout', status: 0 });
+    expect(h.signals[0]?.aborted).toBe(true);
+  });
+
+  it('fails in time even when the answer starts and its body never ends', async () => {
+    const transport = createHttpTransport({
+      base: '',
+      readTimeoutMs: 20,
+      fetch: (() =>
+        Promise.resolve(
+          new Response(new ReadableStream(), {
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )) as typeof fetch,
+    });
+    await expect(transport.call('getKillSwitch', { path: { id: 'ksw_x' } })).rejects.toMatchObject({
+      code: 'timeout',
+    });
+  });
+
+  it('leaves a write waiting: how it would end is not known', async () => {
+    const h = hanging();
+    let settled = false;
+    void h.transport
+      .call('engageKillSwitch', { body: { scope: 'global', reason: 'r' } })
+      .finally(() => {
+        settled = true;
+      });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(settled).toBe(false);
+    expect(h.signals[0]?.aborted ?? false).toBe(false);
   });
 });

@@ -177,13 +177,42 @@ describe('Campaign templates', () => {
       ),
     );
     expect(within(form).getByRole('status', { name: 'Preview' })).toHaveTextContent(
-      /Creates 2 decoys/,
+      'Creates 2 decoys named internal-files-001 to internal-files-002',
     );
     await user.type(within(form).getByRole('textbox', { name: /Reason/ }), 'File share lure');
     await user.click(within(form).getByRole('button', { name: 'Apply the template' }));
     const result = await screen.findByRole('status', { name: 'Campaign result' });
     expect(within(result).getAllByRole('link')).toHaveLength(2);
     expect(within(result).getAllByText('Draft')).toHaveLength(2);
+    expect(result).toHaveTextContent('internal-files-001');
+  });
+
+  it('cuts the default prefix of a long template name, as the server does', async () => {
+    const user = userEvent.setup();
+    const runtime = deception();
+    const base = await runtime.transport.call('getCampaignTemplate', {
+      path: { id: 'internal-files' },
+    });
+    const name = `long-${'n'.repeat(55)}`;
+    await runtime.transport.call('createCampaignTemplate', { body: { ...base.body, name } });
+    renderApp({ path: paths.campaignTemplate(name), runtime });
+    const form = await screen.findByRole('form', { name: 'Apply the template' });
+    await waitFor(() =>
+      expect(within(form).getByRole('combobox', { name: 'Persona of decoy 2' })).not.toHaveValue(
+        '',
+      ),
+    );
+    expect(within(form).getByRole('textbox', { name: /name prefix/ })).toHaveValue(
+      name.slice(0, 48),
+    );
+    expect(within(form).getByRole('status', { name: 'Preview' })).toHaveTextContent(
+      `named ${name.slice(0, 48)}-001 to ${name.slice(0, 48)}-002`,
+    );
+    await user.type(within(form).getByRole('textbox', { name: /Reason/ }), 'Long name');
+    await user.click(within(form).getByRole('button', { name: 'Apply the template' }));
+    expect(await screen.findByRole('status', { name: 'Campaign result' })).toHaveTextContent(
+      `${name.slice(0, 48)}-001`,
+    );
   });
 
   it('applies an internet-facing template as lab drafts and files the exposure requests', async () => {

@@ -1,10 +1,11 @@
 import { DatabaseBackup } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
-import { isAccepted } from '@/api';
+import { isAccepted, useNotConfigured } from '@/api';
 import type { BackupScope, BackupView } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import {
+  NotConfiguredNotice,
   Button,
   Card,
   describeError,
@@ -21,6 +22,7 @@ import {
   TextInput,
   useToast,
   When,
+  failureTitle,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
 import { useTimeRange } from '@/app/time';
@@ -159,6 +161,7 @@ function StartBackupDialog({
   onStarted: (id: string) => void;
 }) {
   const start = useStartBackup();
+  const missing = useNotConfigured('startBackup');
   const toast = useToast();
   const [scope, setScope] = useState<BackupScope>('full');
   const [note, setNote] = useState('');
@@ -172,7 +175,11 @@ function StartBackupDialog({
       });
       onStarted(r.body.id);
     } catch (err) {
-      toast.show({ title: 'Backup not started', description: describeError(err), tone: 'danger' });
+      toast.show({
+        title: failureTitle(err, 'Backup not started', 'Backup: outcome unknown'),
+        description: describeError(err),
+        tone: 'danger',
+      });
     }
   };
   return (
@@ -186,7 +193,13 @@ function StartBackupDialog({
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button variant="primary" loading={start.isPending} onClick={() => void submit()}>
+          <Button
+            variant="primary"
+            disabled={!!missing}
+            title={missing?.detail}
+            loading={start.isPending}
+            onClick={() => void submit()}
+          >
             Start
           </Button>
         </>
@@ -209,6 +222,7 @@ function StartBackupDialog({
         <Field label="Note">
           <TextInput value={note} onChange={(e) => setNote(e.target.value)} maxLength={1000} />
         </Field>
+        <NotConfiguredNotice operation="startBackup" />
       </form>
     </Dialog>
   );

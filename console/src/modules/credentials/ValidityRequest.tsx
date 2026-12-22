@@ -81,6 +81,7 @@ export function ValidityRequest({ attempt }: { attempt: CredentialAttempt }) {
           maxReason={1000}
           busy={op.busy}
           error={op.error}
+          disabledReason={op.notConfigured}
           fieldErrors={op.fieldErrors}
           onClose={() => setOpen(false)}
           onConfirm={(reason) =>

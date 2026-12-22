@@ -1,8 +1,8 @@
-import { ListPlus } from 'lucide-react';
+import { ListPlus, Pencil, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { isApiError } from '@/api';
-import type { FeedDetail, PublicationState, TwoPersonVerdict } from '@/api/schemas';
+import type { FeedDetail, PublicationState, PublishedEntry, TwoPersonVerdict } from '@/api/schemas';
 import { useTimeRange } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
@@ -29,8 +29,18 @@ import {
   useFeedEntriesExport,
   useSharingFields,
 } from './data';
+import { EntryDialog } from './EntryDialog';
+import { FeedKeys } from './FeedKeys';
+import { DeleteFeedDialog, EditFeedDialog } from './FeedSettings';
 import { TwoPersonPanel, type RequestState } from './TwoPersonPanel';
-import { AUDIENCE_LABEL, FORMAT_LABEL, KIND_LABEL, PURPOSE_LABEL, PublicationBadge } from './ui';
+import {
+  AUDIENCE_LABEL,
+  FORMAT_LABEL,
+  KIND_LABEL,
+  PURPOSE_LABEL,
+  PublicationBadge,
+  TLP_LABEL,
+} from './ui';
 import styles from './sharing.module.css';
 import { paths, parsePushed, parseSessions } from '@/app/paths';
 
@@ -43,17 +53,29 @@ const REQUEST_STATE: Record<PublicationState, RequestState> = {
   expired: 'expired',
 };
 
+const PIPELINE = 'The pipeline writes this feed: it is read-only here';
+
 /** Why entries cannot be added now, or null. */
 export function addBlocked(
   feed: FeedDetail,
   access: { allowed: boolean; reason: string },
 ): string | null {
   if (!access.allowed) return access.reason;
+  if (feed.origin === 'pipeline') return PIPELINE;
   if (feed.effective_publication === 'rejected')
     return 'Publication of this feed was rejected; it takes no more entries';
   if (feed.effective_publication === 'expired')
     return 'The approval request expired; this feed takes no more entries';
   return null;
+}
+
+/** Why the feed itself cannot be changed, or null. */
+function changeBlocked(
+  feed: FeedDetail,
+  access: { allowed: boolean; reason: string },
+): string | null {
+  if (!access.allowed) return access.reason;
+  return feed.origin === 'pipeline' ? PIPELINE : null;
 }
 
 /**
@@ -73,6 +95,10 @@ export function FeedPage() {
   const q = useFeed(id);
   const canAdd = useOperationAccess('addFeedEntries');
   const canDecide = useOperationAccess('decideFeedPublication');
+  const canEdit = useOperationAccess('updateFeed');
+  const canDelete = useOperationAccess('deleteFeed');
+  const [settings, setSettings] = useState<'edit' | 'delete' | null>(null);
+  const [entry, setEntry] = useState<PublishedEntry | null>(null);
   const canExport = useOperationAccess('listFeedEntries');
   const { decide } = useDecideFeed();
   const [adding, setAdding] = useState(false);
@@ -153,16 +179,37 @@ export function FeedPage() {
           feed.description ? <span className={styles.note}>{feed.description}</span> : undefined
         }
         actions={
-          <Button
-            size="sm"
-            variant="primary"
-            icon={<ListPlus size={14} aria-hidden="true" />}
-            disabled={blocked !== null}
-            title={blocked ?? undefined}
-            onClick={() => setAdding(true)}
-          >
-            Add entries
-          </Button>
+          <span className={styles.actions}>
+            <Button
+              size="sm"
+              icon={<Pencil size={14} aria-hidden="true" />}
+              disabled={!!changeBlocked(feed, canEdit)}
+              title={changeBlocked(feed, canEdit) ?? undefined}
+              onClick={() => setSettings('edit')}
+            >
+              Edit
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              icon={<Trash2 size={14} aria-hidden="true" />}
+              disabled={!!changeBlocked(feed, canDelete)}
+              title={changeBlocked(feed, canDelete) ?? undefined}
+              onClick={() => setSettings('delete')}
+            >
+              Delete
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              icon={<ListPlus size={14} aria-hidden="true" />}
+              disabled={blocked !== null}
+              title={blocked ?? undefined}
+              onClick={() => setAdding(true)}
+            >
+              Add entries
+            </Button>
+          </span>
         }
       />
       {pushed.length > 0 && blocked !== null && (
@@ -191,6 +238,7 @@ export function FeedPage() {
             columns={ENTRY_COLUMNS}
             defaultSort={DEFAULT_SORT}
             rowKey={(e) => e.key}
+            onRowActivate={setEntry}
             emptyTitle="No entry matches"
             emptyDescription={query ? 'Change the query.' : 'This feed carries no entry yet.'}
             exportAccess={canExport}
@@ -221,7 +269,13 @@ export function FeedPage() {
                 </>
               )}
               <dt>Marking (TLP)</dt>
-              <dd className={styles.muted}>Not recorded by the API</dd>
+              <dd>
+                {feed.tlp ? TLP_LABEL[feed.tlp] : <span className={styles.muted}>Not set</span>}
+              </dd>
+              <dt>Written by</dt>
+              <dd>
+                {feed.origin === 'pipeline' ? 'The pipeline (read-only here)' : 'Publications'}
+              </dd>
               <dt>Created</dt>
               <dd>
                 {formatTimestamp(feed.created_at)} by {feed.created_by}
@@ -238,6 +292,7 @@ export function FeedPage() {
               <dd className={styles.note}>{feed.delivery.detail}</dd>
             </dl>
           </Card>
+          <FeedKeys feed={feed} />
           {feed.approval && (
             <TwoPersonPanel
               approval={feed.approval}
@@ -251,6 +306,17 @@ export function FeedPage() {
           )}
         </div>
       </div>
+      {settings === 'edit' && <EditFeedDialog feed={feed} onClose={() => setSettings(null)} />}
+      {settings === 'delete' && (
+        <DeleteFeedDialog
+          feed={feed}
+          onClose={() => setSettings(null)}
+          onDeleted={() => void navigate(paths.sharing)}
+        />
+      )}
+      {entry && (
+        <EntryDialog key={entry.key} feed={feed} row={entry} onClose={() => setEntry(null)} />
+      )}
       {showAdd && (
         <AddEntriesDialog
           feed={feed}
