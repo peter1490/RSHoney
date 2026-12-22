@@ -25,7 +25,6 @@ use rsh_core::fleet::catalogue::{ContentFailure, ContentSource};
 use rsh_core::ids::{DecoyId, PersonaId};
 use rsh_core::persona::{CertificateSpec, Persona, PersonaError};
 use rsh_http2::H2Persona;
-use rsh_profile::spec::ManifestSpec;
 use rsh_profile::{Bundle, GateStatus, LoadOptions, SignatureStatus, SignatureVerifier};
 use rsh_proto_ntlm::NtlmPersona;
 use rsh_tls::cert::{
@@ -146,17 +145,6 @@ impl Drop for ReadScope {
     fn drop(&mut self) {
         self.close();
     }
-}
-
-fn verified(bundle: &Bundle) -> bool {
-    matches!(bundle.signature(), SignatureStatus::Verified { .. })
-}
-
-/// Whether the bundle of `manifest` has handler modules. A manifest that does not parse
-/// is refused by the load itself.
-fn carries_handlers(manifest: &[u8]) -> bool {
-    serde_yaml_ng::from_slice::<ManifestSpec>(manifest)
-        .is_ok_and(|m| m.files.iter().any(|f| f.path.starts_with("handlers/")))
 }
 
 /// The releases a build took: digest of the manifest and where it came from.
@@ -580,10 +568,8 @@ impl Catalog {
         }
     }
 
-    /// Whether a loaded bundle is the release `r` and meets the node's policy. `handlers`:
-    /// it carries WebAssembly, which runs only under a verified signature, whatever the
-    /// node requires of other releases.
-    fn check_bundle(&self, r: &ProfileRef, bundle: &Bundle, handlers: bool) -> Result<(), String> {
+    /// Whether a loaded bundle is the release `r` and meets the node's policy.
+    fn check_bundle(&self, r: &ProfileRef, bundle: &Bundle) -> Result<(), String> {
         if bundle.id() != r.name() {
             return Err(format!(
                 "it is `{}`, the desired state asks for `{}`",
@@ -598,11 +584,10 @@ impl Catalog {
                 product.version, product.build
             ));
         }
-        if self.cfg.require_bundle_signature && !verified(bundle) {
+        if self.cfg.require_bundle_signature
+            && !matches!(bundle.signature(), SignatureStatus::Verified { .. })
+        {
             return Err("signature not verified".into());
-        }
-        if handlers && !verified(bundle) {
-            return Err("it carries handler modules and has no verified signature".into());
         }
         if self.cfg.require_gate_pass && bundle.gate_status() != GateStatus::Passed {
             return Err("fidelity gate not passed".into());
@@ -628,9 +613,8 @@ impl Catalog {
             tracing::warn!(release = %r, "delivered release does not match the pinned digest");
             return Err(ContentFailure::Mismatch);
         }
-        let handlers = carries_handlers(manifest);
         let unsigned = !files.contains_key("signature.yaml");
-        if unsigned && (self.cfg.require_bundle_signature || handlers) {
+        if unsigned && self.cfg.require_bundle_signature {
             tracing::warn!(release = %r, "delivered release is not signed");
             return Err(ContentFailure::Unsigned);
         }
@@ -645,13 +629,9 @@ impl Catalog {
                 ContentFailure::Invalid
             }
         })?;
-        self.check_bundle(r, &bundle, handlers).map_err(|why| {
+        self.check_bundle(r, &bundle).map_err(|why| {
             tracing::warn!(release = %r, %why, "delivered release refused");
-            if handlers && !verified(&bundle) {
-                ContentFailure::Unsigned
-            } else {
-                ContentFailure::Invalid
-            }
+            ContentFailure::Invalid
         })?;
         Ok(Arc::new(bundle))
     }
@@ -681,7 +661,7 @@ impl Catalog {
                 "bundle {r}: manifest changed while loading"
             )));
         }
-        self.check_bundle(r, &bundle, carries_handlers(&manifest_bytes))
+        self.check_bundle(r, &bundle)
             .map_err(|why| FarmError::Config(format!("bundle {r} at {}: {why}", path.display())))?;
         let bundle = Arc::new(bundle);
         let mut cache = self.bundles.lock();

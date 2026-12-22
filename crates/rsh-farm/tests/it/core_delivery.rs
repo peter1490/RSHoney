@@ -27,7 +27,7 @@ use rsh_farm::catalog::Catalog;
 use rsh_farm::catalog::delivery::{
     CatalogueSource, Delivery, DiskStorage, FetchError, Storage, Wanted,
 };
-use rsh_farm::config::{BundleLocation, NodeConfig};
+use rsh_farm::config::NodeConfig;
 use rsh_farm::desired::StateSource;
 use rsh_farm::frontend::Endpoint;
 use rsh_farm::node::{Node, NodeHandle, NodeOptions};
@@ -48,6 +48,8 @@ struct ControlPlane {
     down: bool,
     /// Object requests still to be answered "too many requests".
     busy: u32,
+    /// Object requests answered before the control plane stops answering.
+    quota: Option<u32>,
     /// Worlds of the next catalogue: id and the bytes the object store answers for it.
     worlds: Vec<(String, WorldEntry, Vec<u8>)>,
     reports: Vec<NodeReport>,
@@ -98,6 +100,12 @@ impl CatalogueSource for Cp {
             let mut cp = self.0.lock();
             if cp.down {
                 return Err(FetchError::Unreachable("down".into()));
+            }
+            if let Some(left) = cp.quota {
+                let Some(left) = left.checked_sub(1) else {
+                    return Err(FetchError::Unreachable("quota".into()));
+                };
+                cp.quota = Some(left);
             }
             cp.asked.push(sha256);
             if cp.busy > 0 {
@@ -194,6 +202,8 @@ struct Test {
     fleet: Fleet,
     signer: ed25519_dalek::SigningKey,
     dir: tempfile::TempDir,
+    /// Where every node of the test publishes its events.
+    events: Arc<TestPublisher>,
 }
 
 impl Test {
@@ -203,6 +213,7 @@ impl Test {
             fleet: Fleet::new(),
             signer: ed25519_dalek::SigningKey::from_bytes(&[42; 32]),
             dir: tempfile::tempdir().expect("tempdir"),
+            events: Arc::new(TestPublisher::default()),
         }
     }
 
@@ -278,7 +289,7 @@ impl Test {
     async fn start(&self, config: NodeConfig) -> NodeHandle {
         let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
         let mut options = NodeOptions::new(env);
-        options.publisher = Some(Arc::new(TestPublisher::default()));
+        options.publisher = Some(self.events.clone());
         options.object_sink = Some(Arc::new(MemorySink::new()));
         options.sources = Some(vec![Arc::new(self.cp.clone())]);
         options.catalogue_source = Some(Arc::new(self.cp.clone()));
@@ -480,6 +491,36 @@ async fn a_version_that_cannot_be_built_is_not_built_again_until_something_chang
         "{report:?}"
     );
     assert_eq!(test.report().failed, vec![]);
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_larger_than_one_round_can_fetch_is_completed_over_several() {
+    let test = Test::new();
+    let v1 = release("1", &test.signer);
+    test.publish(
+        1,
+        vec![test.decoy()],
+        &[(test.fleet.persona, persona(test.fleet.persona, "a"))],
+        std::slice::from_ref(&v1),
+    );
+    assert!(v1.files.len() > 4, "the release fits in one round");
+    test.cp.0.lock().quota = Some(3);
+    let node = test.start(test.config()).await;
+    assert_eq!(favicon(&node, DECOY_IP).await, None);
+    for _ in 0..v1.files.len() {
+        test.cp.0.lock().quota = Some(3);
+        let _ = node.poll_now().await.expect("poll");
+        if favicon(&node, DECOY_IP).await.is_some() {
+            break;
+        }
+    }
+    assert_eq!(favicon(&node, DECOY_IP).await, Some(golden("favicon.http")));
+    let mut asked = test.cp.0.lock().asked.clone();
+    let all = asked.len();
+    asked.sort_unstable();
+    asked.dedup();
+    assert_eq!(asked.len(), all, "an object was fetched twice");
     node.shutdown().await;
 }
 
@@ -755,81 +796,62 @@ async fn an_older_or_forged_catalogue_changes_nothing() {
     node.shutdown().await;
 }
 
-/// `release`, with a handler module in it.
-fn with_handler(release: &Release, key: &ed25519_dalek::SigningKey) -> Release {
-    let mut files = release.files.clone();
-    files.remove("manifest.yaml");
-    files.remove("signature.yaml");
-    // The smallest module there is.
-    files.insert(
-        "handlers/probe.wasm".into(),
-        Bytes::from_static(b"\0asm\x01\0\0\0"),
+/// Asks for the route the profile's handler module serves, and says why the decoy had no
+/// answer: the module of the illustrative bundle is a stand-in the host cannot load, so
+/// `handler_failed` means it was given to the host and `handler_unavailable` that there was
+/// no host for it.
+async fn handler_miss(test: &Test, node: &NodeHandle) -> &'static str {
+    let addr = node
+        .bound(&Endpoint::tcp(decoy_addr(DECOY_IP, 80)))
+        .expect("served");
+    let request = format!(
+        "POST /api/diagnostics HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 1\r\n\r\nx"
     );
-    seal(files, key)
+    let seen = test.events.messages().len();
+    let _ = http_once(addr, request.as_bytes()).await;
+    for _ in 0..200 {
+        for message in test.events.messages().iter().skip(seen) {
+            let text = String::from_utf8_lossy(&message.payload);
+            for reason in ["handler_failed", "handler_unavailable"] {
+                if text.contains(reason) {
+                    return reason;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    "no miss"
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn handler_modules_run_only_from_a_release_with_a_verified_signature() {
     let test = Test::new();
     let personas = [(test.fleet.persona, persona(test.fleet.persona, "a"))];
-    let signed = with_handler(&release("1", &test.signer), &test.signer);
+    let signed = release("1", &test.signer);
+    assert!(signed.files.keys().any(|f| f.starts_with("handlers/")));
     let mut unsigned = signed.clone();
     unsigned.files.remove("signature.yaml");
-    let unpinned = with_handler(
-        &release("1", &test.signer),
-        &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
-    );
     // A node that takes unsigned releases.
     let mut config = test.config();
     config.catalog.require_bundle_signature = false;
-    test.publish(
-        1,
-        vec![test.decoy()],
-        &personas,
-        std::slice::from_ref(&unsigned),
-    );
-    let node = test.start(config.clone()).await;
-    assert_eq!(favicon(&node, DECOY_IP).await, None);
-    assert_eq!(
-        problem(&test.report(), CatalogueItemKind::Release),
-        Some(ContentFailure::Unsigned),
-    );
-
-    // A signature by a key the node does not know is no signature here.
-    test.cp.0.lock().objects.clear();
-    let mut unknown = unpinned;
-    unknown.files.insert(
-        "signature.yaml".into(),
-        String::from_utf8(unknown.files["signature.yaml"].to_vec())
-            .expect("utf8")
-            .replace(RELEASE_KEY, "unknown-key")
-            .into_bytes()
-            .into(),
-    );
-    test.publish(2, vec![test.decoy()], &personas, &[unknown]);
-    node.poll_now().await.expect("poll");
-    assert_eq!(favicon(&node, DECOY_IP).await, None);
-
-    test.publish(3, vec![test.decoy()], &personas, &[signed]);
-    node.poll_now().await.expect("poll");
+    test.publish(1, vec![test.decoy()], &personas, &[unsigned]);
+    let node = test.start(config).await;
+    // The release is served, its WebAssembly has no host.
     assert_eq!(favicon(&node, DECOY_IP).await, Some(golden("favicon.http")));
+    assert_eq!(handler_miss(&test, &node).await, "handler_unavailable");
+
+    // The same release with a signature the node verifies: the decoy is rebuilt.
+    test.publish(2, vec![test.decoy()], &personas, &[signed]);
+    node.poll_now().await.expect("poll");
+    assert_eq!(handler_miss(&test, &node).await, "handler_failed");
     node.shutdown().await;
 
     // The node's own unsigned files are held to the same rule.
-    let local = tempfile::tempdir().expect("tempdir");
-    for (path, bytes) in &unsigned.files {
-        let to = local.path().join(path);
-        std::fs::create_dir_all(to.parent().expect("parent")).expect("dir");
-        std::fs::write(to, bytes).expect("file");
-    }
-    let mut own = base_config(test.dir.path(), &test.fleet).catalog;
-    own.bundles.insert(
-        PROFILE.into(),
-        BundleLocation::Path(local.path().to_path_buf()),
-    );
-    let catalog = Catalog::new(own, None, Arc::new(SystemEnv::new())).expect("catalogue");
-    let refused = catalog.bundle(&profile()).expect_err("refused");
-    assert!(refused.to_string().contains("handler modules"), "{refused}");
+    let own = tempfile::tempdir().expect("tempdir");
+    test.cp.0.lock().catalogue = None;
+    let node = test.start(base_config(own.path(), &test.fleet)).await;
+    assert_eq!(handler_miss(&test, &node).await, "handler_unavailable");
+    node.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

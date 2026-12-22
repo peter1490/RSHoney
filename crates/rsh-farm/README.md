@@ -325,13 +325,17 @@ Which wins:
 - The node's own policy applies to delivered releases too: `bundle_keys`,
   `require_bundle_signature` (default true: an unsigned upload is refused), `require_gate_pass`,
   and a digest pinned in `catalog.bundles`.
-- A release with handler modules (`handlers/*.wasm`), delivered or local, is refused unless
-  its signature verifies under `bundle_keys`, also when `require_bundle_signature` is off.
+- Handler modules (`handlers/*.wasm`) run only from releases whose signature verified under
+  `bundle_keys`. A decoy with any other release, delivered or local, is served without the
+  WebAssembly host (possible only with `require_bundle_signature` off).
 - TLS, HTTP/2 and NTLM personas, certificates and service descriptors stay local files.
 
 Content is stored by hash under `state_dir/delivery`, readable by the node only, written to a
-temporary file and renamed. A release is checked as a whole before anything is written. A new
-version that cannot be taken (unreachable, missing, wrong hash, unsigned or wrongly signed,
+temporary file and renamed. Each object of a release is stored once its hash matches, so that
+a release of more objects than the control plane answers in one round is completed over the
+next ones; those of a release refused for good are removed. A release is used only once it is
+whole and passes the node's policy, and one that could not fit in `max_store_bytes` is not
+fetched. A new version that cannot be taken (unreachable, missing, wrong hash, unsigned or wrongly signed,
 over a limit, a full disk, an older or forged catalogue) changes nothing: the version held
 keeps being served, across restarts too, where it is verified again. A changed persona or
 release rebuilds the decoys that use it and no other.

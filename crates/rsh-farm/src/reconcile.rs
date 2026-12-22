@@ -16,6 +16,7 @@ use rsh_core::fleet::catalogue::{
 };
 use rsh_core::fleet::{Decoy, DesiredState, FleetIssue, FleetIssueCode, NodeState};
 use rsh_core::ids::DecoyId;
+use rsh_profile::SignatureStatus;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
@@ -171,6 +172,8 @@ struct Outcome {
     releases: ReleasesRead,
     /// Why the published version is not the one running.
     failure: Option<DecoyFailureCode>,
+    /// The running version was built without the handler host ([`unverified`]).
+    unverified: bool,
     /// The version that was refused, so that it is not built again for nothing.
     refused: Option<Arc<Refused>>,
 }
@@ -193,7 +196,18 @@ struct Built {
     decoy: Result<BuiltDecoy, FarmError>,
     releases: ReleasesRead,
     documents: Vec<DocRef>,
+    unverified: bool,
     failure: Option<DecoyFailureCode>,
+}
+
+/// Whether `decoy` uses a release whose signature this node did not verify. Its handler
+/// modules are WebAssembly: such a decoy gets no handler host, so none of it runs.
+fn unverified(catalog: &Catalog, decoy: &Decoy) -> bool {
+    decoy.profiles.iter().any(|b| {
+        catalog.bundle(&b.profile).is_ok_and(|bundle| {
+            !matches!(bundle.signature(), SignatureStatus::Verified { .. })
+        })
+    })
 }
 
 /// Owns the running decoy versions and the routing table.
@@ -287,15 +301,18 @@ impl Reconciler {
         for decoy in wanted {
             let id = decoy.id.to_string();
             let old = running.get(&id).cloned();
+            let built_unverified = previous.get(&id).is_some_and(|o| o.unverified);
+            // A signature added or taken away leaves the release's digest as it was.
             let same = old.as_ref().is_some_and(|o| {
                 input_fingerprint(decoy, &self.catalog, &o.documents)
                     .is_ok_and(|fp| o.fingerprint == fp)
-            });
+            }) && built_unverified == unverified(&self.catalog, decoy);
             let kept = previous.get(&id).map(|o| o.releases.clone());
             let mut outcome = Outcome {
                 decoy: decoy.id,
                 releases: kept.unwrap_or_default(),
                 failure: None,
+                unverified: built_unverified,
                 refused: None,
             };
             if same {
@@ -325,6 +342,7 @@ impl Reconciler {
             match built.decoy {
                 Ok(mut built_decoy) => {
                     outcome.releases = built.releases;
+                    outcome.unverified = built.unverified;
                     if let Some(o) = &old {
                         built_decoy.succeed(o);
                     }
@@ -436,9 +454,13 @@ impl Reconciler {
         let id = decoy.id.to_string();
         let catalog = self.catalog.clone();
         let registry = self.registry.clone();
-        let shared = self.shared.clone();
+        let mut shared = self.shared.clone();
         let parent = self.parent.clone();
         tokio::task::spawn_blocking(move || {
+            let unverified = unverified(&catalog, &decoy);
+            if unverified {
+                shared.handlers = None;
+            }
             let reads = ReadScope::begin();
             let (built, releases) = releases_read(|| {
                 build(
@@ -468,6 +490,7 @@ impl Reconciler {
                 decoy: built,
                 releases,
                 documents,
+                unverified,
                 failure,
             }
         })
@@ -476,6 +499,7 @@ impl Reconciler {
             decoy: Err(FarmError::build(&id, format!("build did not finish: {e}"))),
             releases: ReleasesRead::new(),
             documents: Vec::new(),
+            unverified: true,
             failure: Some(DecoyFailureCode::BuildFailed),
         })
     }
@@ -550,7 +574,10 @@ impl Reconciler {
             .iter()
             .filter(|(id, d)| {
                 let changed = !input_fingerprint(&d.decoy, &self.catalog, &d.documents)
-                    .is_ok_and(|fp| fp == d.fingerprint);
+                    .is_ok_and(|fp| fp == d.fingerprint)
+                    || outcomes
+                        .get(*id)
+                        .is_some_and(|o| o.unverified != unverified(&self.catalog, &d.decoy));
                 changed
                     && !outcomes
                         .get(*id)

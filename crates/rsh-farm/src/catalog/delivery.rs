@@ -38,7 +38,7 @@ use rsh_core::fleet::catalogue::{
 use rsh_core::fleet::signing::{SignedDocument, TrustedKeys};
 use rsh_core::ids::PersonaId;
 use rsh_core::persona::Persona;
-use rsh_profile::Bundle;
+use rsh_profile::{Bundle, SignatureStatus};
 use rsh_profile::spec::ManifestSpec;
 use rsh_world::{FrozenWorld, World};
 
@@ -286,8 +286,12 @@ impl Delivered {
         fn persona(r: &Result<LoadedPersona, ContentFailure>) -> Result<&str, ContentFailure> {
             r.as_ref().map(|p| p.digest.as_str()).map_err(|c| *c)
         }
-        fn release(r: &Result<Arc<Bundle>, ContentFailure>) -> Result<&str, ContentFailure> {
-            r.as_ref().map(|b| b.digest()).map_err(|c| *c)
+        fn release(
+            r: &Result<Arc<Bundle>, ContentFailure>,
+        ) -> Result<(&str, &SignatureStatus), ContentFailure> {
+            r.as_ref()
+                .map(|b| (b.digest(), b.signature()))
+                .map_err(|c| *c)
         }
         self.personas.len() == other.personas.len()
             && self.releases.len() == other.releases.len()
@@ -331,6 +335,9 @@ struct Held {
     release_failures: BTreeMap<ProfileRef, ContentFailure>,
     world_failures: BTreeMap<String, ContentFailure>,
     catalogue_failure: Option<ContentFailure>,
+    /// Releases the control plane stopped answering for: their objects, so that what is
+    /// stored of them stays for the next round.
+    unfinished: BTreeMap<ProfileRef, Vec<Sha256Digest>>,
 }
 
 /// One synchronisation (or the reading of the store at start).
@@ -339,6 +346,8 @@ struct Session {
     /// The control plane is not asked: only what is stored is used.
     offline: bool,
     waited: Duration,
+    /// Bytes in the object store, once counted.
+    stored: Option<u64>,
 }
 
 /// Fetches, checks and keeps what the node catalogue names.
@@ -564,6 +573,55 @@ impl Delivery {
         }
     }
 
+    /// Whether `objects` not yet stored fit in the store beside what it holds.
+    fn fits<'a>(
+        &self,
+        session: &mut Session,
+        objects: impl Iterator<Item = &'a ObjectRef>,
+    ) -> Result<(), ContentFailure> {
+        if self.read_only {
+            return Ok(());
+        }
+        let stored = *session.stored.get_or_insert_with(|| self.store_size());
+        let total = objects
+            .filter(|r| {
+                std::fs::symlink_metadata(self.object_path(r.sha256))
+                    .map_or(true, |m| m.len() != r.size)
+            })
+            .fold(stored, |t, r| t.saturating_add(r.size));
+        if total > self.limits.max_store_bytes {
+            tracing::warn!(
+                limit = self.limits.max_store_bytes,
+                "delivered content would not fit in catalog.delivery.max_store_bytes"
+            );
+            return Err(ContentFailure::Storage);
+        }
+        Ok(())
+    }
+
+    /// The object `r` of a release, stored as soon as its hash is checked: a release of more
+    /// objects than one round can fetch is completed over several.
+    async fn part(&self, session: &mut Session, r: ObjectRef) -> Result<Bytes, ContentFailure> {
+        if r.size > self.limits.max_file_bytes {
+            return Err(ContentFailure::TooLarge);
+        }
+        if let Some(bytes) = self.stored(r) {
+            return Ok(bytes.into());
+        }
+        let bytes = self.object(session, r).await?;
+        if !self.read_only {
+            self.fits(session, std::iter::once(&r))?;
+            self.storage
+                .write(&self.object_path(r.sha256), &bytes)
+                .map_err(|e| {
+                    tracing::warn!(error = %e.kind(), "delivered content could not be stored");
+                    ContentFailure::Storage
+                })?;
+            session.stored = session.stored.map(|t| t.saturating_add(r.size));
+        }
+        Ok(bytes.into())
+    }
+
     async fn persona(
         &self,
         session: &mut Session,
@@ -687,41 +745,43 @@ impl Delivery {
         Ok(files)
     }
 
+    /// The release of `entry`. `parts` receives the objects it is made of, once they are
+    /// known.
     async fn release(
         &self,
         session: &mut Session,
         entry: &ReleaseEntry,
+        parts: &mut Vec<Sha256Digest>,
     ) -> Result<Release, ContentFailure> {
-        let manifest = Bytes::from(self.object(session, entry.manifest).await?);
+        let manifest = self.part(session, entry.manifest).await?;
+        parts.push(entry.manifest.sha256);
         let signature = match entry.signature {
-            Some(r) => Some((r, Bytes::from(self.object(session, r).await?))),
+            Some(r) => {
+                parts.push(r.sha256);
+                Some(self.part(session, r).await?)
+            }
             None => None,
         };
-        let listed = self.listed(&manifest, signature.as_ref().map_or(0, |(_, s)| s.len()))?;
+        let listed = self.listed(&manifest, signature.as_ref().map_or(0, Bytes::len))?;
+        parts.extend(listed.iter().map(|(_, r)| r.sha256));
+        // Refused before anything more is fetched when it could not be kept whole.
+        self.fits(session, listed.iter().map(|(_, r)| r))?;
         let mut files = BTreeMap::new();
-        let mut objects = Vec::with_capacity(listed.len().saturating_add(2));
         for (path, r) in listed {
-            let bytes = Bytes::from(self.object(session, r).await?);
-            objects.push((r, bytes.clone()));
-            files.insert(path, bytes);
+            files.insert(path, self.part(session, r).await?);
         }
-        files.insert("manifest.yaml".to_owned(), manifest.clone());
-        if let Some((r, bytes)) = signature {
-            files.insert("signature.yaml".to_owned(), bytes.clone());
-            objects.push((r, bytes));
+        files.insert("manifest.yaml".to_owned(), manifest);
+        if let Some(bytes) = signature {
+            files.insert("signature.yaml".to_owned(), bytes);
         }
-        objects.push((entry.manifest, manifest));
         let catalog = self.catalog.clone();
         let profile = entry.profile.clone();
         let bundle = tokio::task::spawn_blocking(move || catalog.delivered_bundle(&profile, files))
             .await
             .map_err(|_| ContentFailure::Invalid)??;
-        let parts: Vec<(ObjectRef, &[u8])> =
-            objects.iter().map(|(r, b)| (*r, b.as_ref())).collect();
-        self.keep(&parts)?;
         Ok(Release {
             bundle,
-            objects: objects.iter().map(|(r, _)| r.sha256).collect(),
+            objects: parts.clone(),
         })
     }
 
@@ -825,7 +885,7 @@ impl Delivery {
                 let Some(entry) = catalogue.release(&wanted.profile) else {
                     continue;
                 };
-                if let Ok(value) = self.release(&mut session, entry).await {
+                if let Ok(value) = self.release(&mut session, entry, &mut Vec::new()).await {
                     let kept = Kept {
                         entry: entry.clone(),
                         value,
@@ -909,7 +969,18 @@ impl Delivery {
                     held.release_failures.remove(&entry.profile);
                     continue;
                 }
-                match self.release(&mut session, entry).await {
+                let mut parts = Vec::new();
+                let taken = self.release(&mut session, entry, &mut parts).await;
+                // Kept only while the control plane is the reason it is not complete.
+                if matches!(
+                    taken,
+                    Err(ContentFailure::Unreachable | ContentFailure::Missing)
+                ) {
+                    held.unfinished.insert(entry.profile.clone(), parts);
+                } else {
+                    held.unfinished.remove(&entry.profile);
+                }
+                match taken {
                     Ok(value) => {
                         held.release_failures.remove(&entry.profile);
                         let kept = Kept {
@@ -937,6 +1008,9 @@ impl Delivery {
             held.release_failures.retain(|profile, _| {
                 wanted.releases.contains(profile) && catalogue.release(profile).is_some()
             });
+            held.unfinished.retain(|profile, _| {
+                wanted.releases.contains(profile) && catalogue.release(profile).is_some()
+            });
             self.prune(&held);
         }
         self.install(&held)
@@ -957,6 +1031,7 @@ impl Delivery {
             catalogues.insert(kept.from);
             objects.extend(kept.value.objects.iter().map(Sha256Digest::to_hex));
         }
+        objects.extend(held.unfinished.values().flatten().map(Sha256Digest::to_hex));
         for kept in held.worlds.values() {
             catalogues.insert(kept.from);
             objects.insert(kept.entry.sha256.to_hex());
