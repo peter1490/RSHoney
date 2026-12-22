@@ -47,7 +47,9 @@ route again keeps the old record until it ages out.
 only: `getReport` refuses others, `listReports` leaves it out (the count and the pages too), the
 notification carries neither title nor file, and the rendered file is recorded as restricted
 (`report_restricted_object`) before the report is ready, so `downloadObject` asks for the
-permission as well as `evidence.download`. The audit record of the report names who reads it
+permission as well as `evidence.download`. A file rendered before that record existed has
+none: a download of an unrecorded object looks through the reports that keep internals and
+records the one that produced it. The audit record of the report names who reads it
 (`readers`).
 
 ## Content

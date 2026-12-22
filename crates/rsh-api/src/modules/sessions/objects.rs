@@ -36,9 +36,8 @@ use crate::error::{ApiError, ErrorCode};
 use crate::list::ListQuery;
 use crate::macros::api_enum;
 use crate::modules::artifacts::model::ArtifactCatalog;
-use crate::modules::reports::access::RestrictedObject;
+use crate::modules::reports::access::keeps_internals;
 use crate::modules::sharing::opsec::INTERNALS_PERMISSION;
-use crate::store::Repository;
 
 /// Content-Security-Policy the handler sets on every download: nothing loads, nothing runs, and
 /// the document is sandboxed (the edge layer keeps a policy a handler set).
@@ -216,12 +215,7 @@ pub(super) async fn download(
         return Err(ApiError::not_found("object"));
     }
     // A report that kept internals is read by who may have them.
-    let restricted = ctx
-        .port::<dyn Repository<RestrictedObject>>()?
-        .get(&sha.to_hex())
-        .await
-        .map_err(|_| ApiError::unavailable())?;
-    if restricted.is_some() {
+    if keeps_internals(&ctx, &sha.to_hex()).await? {
         ctx.require(INTERNALS_PERMISSION).await?;
     }
     let kind = ctx

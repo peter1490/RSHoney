@@ -97,9 +97,12 @@ impl ScheduleView {
     }
 }
 
+/// Most reports kept.
+pub(crate) const MAX_REPORTS: usize = 100_000;
+
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
-    r.repository::<Report>("report", 100_000);
+    r.repository::<Report>("report", MAX_REPORTS);
     r.repository::<ReportSchedule>("report_schedule", 1_000);
     r.repository::<ReportRun>("report_run", 10_000);
     r.repository::<access::AuthorStanding>(access::AUTHORS, 10_000);

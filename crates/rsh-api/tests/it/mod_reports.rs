@@ -1056,3 +1056,44 @@ async fn the_file_of_a_report_with_internals_is_downloaded_by_those_who_may_read
     let dee = h.token("dee", &["deception"]);
     assert_eq!(h.get(&path, &dee).await.status, StatusCode::OK);
 }
+
+/// A file rendered before files that keep internals were recorded as such. The in-memory
+/// renderer records nothing, so putting its output in the object store is that situation.
+#[tokio::test]
+async fn an_unrecorded_report_with_internals_is_still_restricted() {
+    let w = world(MemoryReportRenderer::default()).await;
+    let h = &w.h;
+    let ada = h.token("ada", &["admin"]);
+    let ann = h.token("ann", &["analyst"]);
+    let dee = h.token("dee", &["deception"]);
+    let objects = h.app.port::<dyn rsh_core::ports::ObjectStore>().unwrap();
+    let mut files = Vec::new();
+    for internals in [false, true] {
+        let r = h
+            .post(
+                "/api/v1/reports",
+                &ada,
+                json!({"kind": "weekly_soc_digest", "format": "markdown",
+                       "title": format!("digest of {DECOY}"), "include_internals": internals}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        let bytes = w.renderer.output(r.json["job"].as_str().unwrap()).unwrap();
+        let stored = objects.put(bytes.into()).await.unwrap();
+        files.push(format!("/api/v1/objects/{}", stored.sha256.to_hex()));
+    }
+    let [scrubbed, with_internals] = [&files[0], &files[1]];
+    let r = h.get(scrubbed, &ann).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = h.get(with_internals, &ann).await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+    let r = h.get(with_internals, &dee).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // It is now recorded like a new one.
+    let sha = with_internals.rsplit('/').next().unwrap();
+    let records = h
+        .app
+        .port::<dyn Repository<rsh_api::modules::reports::access::RestrictedObject>>()
+        .unwrap();
+    assert!(records.get(sha).await.unwrap().is_some());
+}

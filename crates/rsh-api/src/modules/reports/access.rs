@@ -16,11 +16,15 @@ use std::time::Duration;
 use rsh_core::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use super::model::{Report, report_fields};
+use super::render::ReportRenderer;
 use crate::app::{AppState, Ctx};
 use crate::auth::PrincipalKind;
 use crate::auth::apikey::ApiKeyRecord;
 use crate::authz::{Mode, best_mode};
+use crate::error::ApiError;
 use crate::ids::ReportId;
+use crate::list::ListQuery;
 use crate::modules::sharing::opsec::INTERNALS_PERMISSION;
 use crate::store::{Repository, StoreError};
 
@@ -133,4 +137,47 @@ pub async fn refuse_internals(
         }
         Ok(Some(_)) => None,
     }
+}
+
+/// Whether the object `sha256` (hex) is a report that keeps internals. A file is recorded as
+/// one when it is rendered. One rendered before that record existed has none, so the reports
+/// that keep internals are looked through, and the record is written for the one found.
+pub async fn keeps_internals(ctx: &Ctx, sha256: &str) -> Result<bool, ApiError> {
+    let records = ctx.port::<dyn Repository<RestrictedObject>>()?;
+    if records.get(sha256).await?.is_some() {
+        return Ok(true);
+    }
+    // Without reports or a renderer, this deployment has rendered nothing.
+    let (Ok(reports), Ok(renderer)) = (
+        ctx.port::<dyn Repository<Report>>(),
+        ctx.port::<dyn ReportRenderer>(),
+    ) else {
+        return Ok(false);
+    };
+    let all = ListQuery::all(report_fields(), super::MAX_REPORTS);
+    for (_, report) in reports.list(&all).await?.items {
+        let report = report.value;
+        if !report.include_internals {
+            continue;
+        }
+        let status = renderer.status(&report.job).await.map_err(|e| {
+            tracing::warn!(error = %e, "who may read a report cannot be told");
+            ApiError::unavailable()
+        })?;
+        if status
+            .and_then(|s| s.output)
+            .is_some_and(|o| o.sha256 == sha256)
+        {
+            let record = RestrictedObject {
+                report_id: report.id,
+            };
+            match records.insert(sha256, record).await {
+                Ok(_) | Err(StoreError::AlreadyExists) => {}
+                // Looked for again the next time.
+                Err(e) => tracing::warn!(error = %e, "report output not restricted"),
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
