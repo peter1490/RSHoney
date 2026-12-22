@@ -541,7 +541,7 @@ settings:
 limits:
   small_message_max: 10000     # limit probes: Sync of length 10000 waits, 10001 closes
   large_message_max: 1073741822   # limit probes: Query of length 0x3ffffffe waits, 0x3fffffff closes
-  large_types: QPBFd           # PostgreSQL's large-message types after login
+  large_types: QPBFd           # msg-len-10001-*: Q P B F d wait for 10 001 bytes, D E H S C c f X close
   auth_message_max: 1024       # limit probes: SASLResponse of length 1024 waits, 1025 is refused
   auth_oversized: { action: error, error: auth_failed }   # ... with password authentication failed
   oversized: { action: close }

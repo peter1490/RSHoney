@@ -18,7 +18,7 @@ still assumed.
 
 ## Captures
 
-All on 2026-12-16 (UTC). Each install is a fresh `lab/down.sh postgres-18.7; lab/up.sh
+Installs 0 to 4 on 2026-12-16, install 5 on 2026-12-22 (UTC). Each install is a fresh `lab/down.sh postgres-18.7; lab/up.sh
 postgres-18.7`: a new data directory, so new SCRAM salts.
 
 | Install | Up | Captured |
@@ -28,6 +28,7 @@ postgres-18.7`: a new data directory, so new SCRAM salts.
 | 2 | 10:33 | corpus, 3 repetitions (180 runs, condition `persona-variant`); the first 88 scenarios of `scenarios.yaml`, 3 repetitions; the boundary probes (`startup-len-*`, `sync-len-*`, `p-len-*`, `q-len-*`, `repl-*`), 1 repetition; the too-many-connections probe |
 | 3 | 10:57 | `postgres-transactions`, `nmap-*-startup`, `startup-proto-*-bad-layout`, 3 repetitions |
 | 4 | 11:17 | real-client parity (`lab-tools.yaml`) and the live test: all 148 scenarios captured again, identical to `reference-transcripts.json` |
+| 5 | 09:00 | message-type limit probes `msg-len-10001-*` (a message declaring 10 001 bytes after login, for each of the 13 frontend types), 1 repetition |
 
 Raw captures stay under `lab/out/rsh-proto-postgres/` (not committed). The checked-in
 `reference-transcripts.json` holds the normalised transcripts only.

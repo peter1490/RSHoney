@@ -1301,7 +1301,7 @@ scenarios:
     steps:
       - send_hex: "0000000d000200007573657200"
       - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
-  # Boundary probes: one repetition each on install 2 (PROVENANCE.md, "Boundary probes").
+  # Boundary probes: one repetition each on install 2 (PROVENANCE.md, "Captures").
   - id: startup-len-10004
     steps:
       - send_hex: "0000271400030000"
@@ -1568,3 +1568,82 @@ scenarios:
       - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
       - send_hex: "0000c000"
       - recv: { until: close, timeout_ms: 1500, raw: true }
+  # Message-type limit probes: one repetition each on install 5 (PROVENANCE.md, "Captures").
+  - id: msg-len-10001-query
+    description: "Q message declaring 10001 bytes after login: small types close, large types wait"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "5100002711"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: msg-len-10001-parse
+    description: "P message declaring 10001 bytes after login: small types close, large types wait"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "5000002711"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: msg-len-10001-bind
+    description: "B message declaring 10001 bytes after login: small types close, large types wait"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "4200002711"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: msg-len-10001-function
+    description: "F message declaring 10001 bytes after login: small types close, large types wait"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "4600002711"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: msg-len-10001-copydata
+    description: "d message declaring 10001 bytes after login: small types close, large types wait"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "6400002711"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: msg-len-10001-describe
+    description: "D message declaring 10001 bytes after login: small types close, large types wait"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "4400002711"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: msg-len-10001-execute
+    description: "E message declaring 10001 bytes after login: small types close, large types wait"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "4500002711"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: msg-len-10001-flush
+    description: "H message declaring 10001 bytes after login: small types close, large types wait"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "4800002711"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: msg-len-10001-sync
+    description: "S message declaring 10001 bytes after login: small types close, large types wait"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "5300002711"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: msg-len-10001-close
+    description: "C message declaring 10001 bytes after login: small types close, large types wait"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "4300002711"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: msg-len-10001-copydone
+    description: "c message declaring 10001 bytes after login: small types close, large types wait"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "6300002711"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: msg-len-10001-copyfail
+    description: "f message declaring 10001 bytes after login: small types close, large types wait"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "6600002711"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: msg-len-10001-terminate
+    description: "X message declaring 10001 bytes after login: small types close, large types wait"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "5800002711"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }

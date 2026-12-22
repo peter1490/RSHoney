@@ -163,21 +163,43 @@ value comes from. Verified:
     type OIDs, row descriptions, text and binary results, `Execute` with a row limit and
     PortalSuspended, duplicate and missing statements and portals, wrong parameter count,
     several statements in one Parse, error recovery up to Sync;
-  - limits: small messages 10 000 bytes, Query / Parse / Bind / FunctionCall / CopyData
-    0x3ffffffe, SASL messages 1 024, unknown message types, 60 s authentication timeout.
-- **Golden Lab corpus gate** (`lab/corpus/postgres`, 60 probes, 5 repetitions):
-  `rsh-lab diff` / `rsh-lab score` against the engine served by `examples/lab_candidate.rs`
-  behind a gateway like the reference's (see the latest report in `lab/out/rsh-proto-postgres/`).
+  - limits: startup packet 10 004 bytes, small messages 10 000 bytes, a message declaring
+    10 001 bytes after login for each of the 13 frontend types (Q P B F d wait for the body,
+    D E H S C c f X close without a message), Query 0x3ffffffe waits and 0x3fffffff closes
+    (the other large types only at 10 001), SASL messages 1 024, unknown message types.
+- **Golden Lab corpus gate** (`lab/corpus/postgres`, 60 probes, 5 + 3 repetitions on two
+  installs). Candidate: `examples/lab_candidate.rs` built for `aarch64-unknown-linux-musl`, run
+  in a container on an internal network behind the lab's socat gateway image, so both sides
+  cross the same hops. `rsh-lab score` with byte and tool parity thresholds of 100 %: **FAIL,
+  94.0**.
+  - bytes 58/60: the two failing probes (`sasl-first`, `sasl-wrong-proof`) differ only in the
+    random SCRAM server nonce and salt. The differ splits that base64 into segments by
+    alignment, so a `/` or `+` the reference sample lacked counts as a difference. The engine's
+    values have the reference's shape (18 random bytes after the client nonce, 16-byte salt).
+    The lab is asked to treat them as whole tokens.
+  - timing 9/15 route classes pass the KS test. In five that fail (`login`, `version`,
+    `query-before-auth`, `ssl-then-startup`, `gssenc-request`, medians 2.9–4.2 ms against
+    1.1–2.3 ms), PostgreSQL is slower when it answers the first message after the corpus's
+    idle second. In the sixth (`nmap-kerberos`, inside the back-to-back nmap burst) the engine
+    is slower: 1.6 ms against 1.1 ms (`PROVENANCE.md`, "Timing"). The engine has no model for
+    idle-dependent latency.
+  - the 60 s silent close of a connection idle before or during the startup packet
+    (`idle-no-startup`, `idle-after-startup`) is byte-identical; it is the persona's
+    `timeouts.authentication`.
+  - tools 3/3.
 - **Real clients** (`lab-tools.yaml`, `rsh-lab tools`): psql 18.7 from the reference image as
   each role, running the statements above, and nmap `-sV`. Reference and engine give the same
-  output (3/3).
+  output (3/3, run again by the live test on install 5).
 
 Reproduce: `cargo test` (no Docker). With the reference up (`lab/up.sh postgres-18.7`) and the
 lab binary built: `RSH_PG_LIVE=1 cargo test --test captured_postgres_18_7 live` captures the
-scenarios again and runs the tools against the engine on a local port. Corpus gate:
-`cargo run --release --example lab_candidate -- --listen 127.0.0.1:18167 --persona … --exchanges …
---accounts …/lab-accounts.yaml --peer 10.231.11.2:40000`, a socat gateway to it, then `rsh-lab diff
---candidate <target.yaml> --corpus lab/corpus/postgres` and `rsh-lab score`.
+scenarios again and runs the tools against the engine on a local port. Corpus gate: serve the
+engine with `lab_candidate -- --listen 0.0.0.0:5432 --persona … --exchanges …
+--accounts …/lab-accounts.yaml --peer 10.231.11.2:40000` behind a gateway like the reference's,
+then `rsh-lab diff --candidate <target.yaml> --corpus lab/corpus/postgres` and `rsh-lab score`.
+The example does not cross-compile to musl from macOS (the `ring` dev-dependency needs Linux C
+headers): build `src/main.rs` = `examples/lab_candidate.rs` in a package that only has the
+crate and `rsh-base` as dependencies.
 
 **How statements are answered** with this persona:
 
