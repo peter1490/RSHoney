@@ -26,6 +26,7 @@ mod kill_switches;
 mod proptests;
 mod reconcile;
 mod safety;
+mod secrets_table;
 mod twin;
 
 // Service groups: each module starts with `#![cfg(feature = "svc-<group>")]`; its helpers are

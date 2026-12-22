@@ -86,12 +86,14 @@ const REPLAYED: &[&str] = &[
     "list-dot-filter",
 ];
 
-/// Scenarios where the server closes with the rest of an over-long line unread. vsftpd then
+/// Scenarios where the server closes with the rest of an over-long line unread (before the
+/// login, or after it in `line-limit-after-login`). vsftpd then
 /// sends FIN and, about 0.3 ms later, a reset (`PROVENANCE.md`, T-close), and so does the farm.
 /// The transcripts were recorded through a gateway that turns that reset into a plain close,
 /// and whether a client reads the end of the stream or the reset first is a race: an end of
 /// stream there may be an error here.
-const GATEWAY_HIDES_RESET: [&str; 2] = ["line-limit-crlf", "line-limit-lf"];
+const GATEWAY_HIDES_RESET: [&str; 3] =
+    ["line-limit-crlf", "line-limit-lf", "line-limit-after-login"];
 
 /// `rsh-proto-ftp/tests/fixtures/captured-vsftpd-3.0.5`, read in place.
 fn captured() -> PathBuf {

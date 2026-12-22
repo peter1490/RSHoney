@@ -552,6 +552,16 @@ async fn an_attackers_password_is_in_its_credential_event_only() {
             "{p}"
         );
     }
+    let credentials = of_dataset(&v, "rshoney.credential");
+    for password in ["81", "82", "83", "84"].map(|n| format!("Attacker-pw-{n}")) {
+        assert!(
+            credentials
+                .iter()
+                .any(|e| e.to_string().contains(&password)),
+            "{password}: {}",
+            dump(&credentials)
+        );
+    }
     farm.stop().await;
 }
 

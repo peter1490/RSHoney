@@ -887,6 +887,18 @@ fn outside_credentials(farm: &Farm) -> Vec<String> {
         .collect()
 }
 
+/// Each of `passwords` is in a credential event of `v`.
+fn assert_reported(v: &[Value], passwords: &[String]) {
+    let credentials = of_dataset(v, "rshoney.credential");
+    for password in passwords {
+        assert!(
+            credentials.iter().any(|e| e.to_string().contains(password)),
+            "{password}: {}",
+            dump(&credentials)
+        );
+    }
+}
+
 /// A password the attacker writes in a statement is in its credential event only: not in the
 /// file event of the captured statement (its targets and name are connection strings), and not
 /// in the command event of the statement whose answer ends the session.
@@ -916,6 +928,10 @@ async fn an_attackers_password_is_in_its_credential_event_only() {
     for p in outside_credentials(&farm) {
         assert!(!p.contains("Attacker-pw-7"), "{p}");
     }
+    assert_reported(
+        &v,
+        &["71", "72", "73", "74"].map(|n| format!("Attacker-pw-{n}")),
+    );
     farm.stop().await;
 
     // The statement that passes the budget over the extended protocol, on `Execute`.
@@ -947,6 +963,7 @@ async fn an_attackers_password_is_in_its_credential_event_only() {
     for p in outside_credentials(&farm) {
         assert!(!p.contains("Attacker-pw-7"), "{p}");
     }
+    assert_reported(&v, &["Attacker-pw-75".to_owned()]);
     farm.stop().await;
 }
 
