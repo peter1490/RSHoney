@@ -15,7 +15,9 @@ use super::{
     min_timestamp, text,
 };
 use crate::error::{StoreError, StoreResult};
-use crate::events::{DeleteRequest, EventStore, Filter, RefScope, Rollup, Spare, TimeRange};
+use crate::events::{
+    DeleteRequest, EventStore, Filter, RefScope, References, Rollup, Spare, TimeRange,
+};
 use crate::objects::ObjectKind;
 use crate::state::model::ObjectRecord;
 use crate::state::value::SqlField;
@@ -220,11 +222,19 @@ impl Jobs<'_> {
         &self,
         case: rsh_core::ids::Id<rsh_core::ids::kind::Case>,
     ) -> StoreResult<()> {
-        let held = self.refs(Scope::One(case)).await?;
-        if held.references.is_empty() {
+        let held = self.case_protection(case).await?;
+        if held.is_empty() {
             return Ok(());
         }
-        self.events.add_protected(&held.references).await
+        self.events.add_protected(&held).await
+    }
+
+    /// What [`Jobs::protect_case`] protects, for a caller that says which half of it failed.
+    pub async fn case_protection(
+        &self,
+        case: rsh_core::ids::Id<rsh_core::ids::kind::Case>,
+    ) -> StoreResult<References> {
+        Ok(self.refs(Scope::One(case)).await?.references)
     }
 
     /// The days that hold events of `class` to delete, oldest first. Reads the cases; deletes

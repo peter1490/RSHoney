@@ -23,7 +23,7 @@ use rsh_api::ids::CaseItemId;
 use rsh_api::inventory::StandInPolicy;
 use rsh_api::modules::admin::settings::{
     AlertSessionCoverage, CURRENT, RetentionApplier, RetentionCounts, RetentionGuard,
-    RetentionPassView, RetentionRecord, RetentionSettings, Shield,
+    RetentionPassView, RetentionRecord, RetentionSettings, Shield, Uncovered,
 };
 use rsh_api::modules::cases::model::{
     Case as ApiCase, CaseItem as ApiItem, CaseItemKind as ApiItemKind,
@@ -940,7 +940,7 @@ impl RetentionGuard for Stuck {
         })
     }
 
-    fn cover(&self, case: CaseId) -> rsh_base::BoxFuture<'_, Result<(), String>> {
+    fn cover(&self, case: CaseId) -> rsh_base::BoxFuture<'_, Result<(), Uncovered>> {
         self.inner.cover(case)
     }
 
@@ -1812,6 +1812,13 @@ impl World {
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     }
 
+    async fn attach_status(&self, case: &str, alert: &str) -> common::Resp {
+        let ana = self.h.token("ana", &["analyst"]);
+        let path = format!("/api/v1/cases/{case}/items");
+        let item = json!({"kind": "alert", "ref_id": alert});
+        self.h.post(&path, &ana, item).await
+    }
+
     /// Attaches `session` to `case`.
     async fn attach(&self, case: &str, session: SessionId) {
         let ana = self.h.token("ana", &["analyst"]);
@@ -1855,7 +1862,7 @@ impl RetentionGuard for Raced {
         self.inner.shield()
     }
 
-    fn cover(&self, case: CaseId) -> rsh_base::BoxFuture<'_, Result<(), String>> {
+    fn cover(&self, case: CaseId) -> rsh_base::BoxFuture<'_, Result<(), Uncovered>> {
         self.inner.cover(case)
     }
 
@@ -2287,6 +2294,21 @@ async fn a_delete_whose_references_are_gone_is_stopped_and_reported() {
     let record = w.pass(&lease).await.unwrap();
     assert!(record.problems.is_empty(), "{record:?}");
     assert_eq!((record.events_deleted, w.events().await), (1, 1));
+}
+
+/// What could not be told is named: the change is stored, the store that failed is not the
+/// one of the stored files.
+#[tokio::test]
+async fn a_store_that_fails_to_protect_is_named() {
+    let w = world().await;
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(1, "evidence", session).await;
+    let case = case_with(&w, &[]).await;
+    let alert = w.alert(session).await;
+    w.doubles().events.refuse_protected(true);
+    let r = w.attach_status(&case, &alert).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert!(r.text().contains("events store"), "{}", r.text());
 }
 
 /// Finding 10: the lease of a process that died holding the rules blocks for about a minute.

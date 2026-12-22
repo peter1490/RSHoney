@@ -417,6 +417,16 @@ impl Shield {
     }
 }
 
+/// Which store [`RetentionGuard::cover`] could not use, and what it said.
+#[derive(Debug, thiserror::Error)]
+#[error("{store}: {error}")]
+pub struct Uncovered {
+    /// The store, as the answer to the caller names it.
+    pub store: &'static str,
+    /// The store's own words, for the log.
+    pub error: String,
+}
+
 /// What the stores can do whether or not retention is applied: keep what cases refer to, and
 /// count what settings would delete. Installed whenever there are stores that could delete.
 pub trait RetentionGuard: Send + Sync + 'static {
@@ -430,7 +440,7 @@ pub trait RetentionGuard: Send + Sync + 'static {
 
     /// Call once such a change of `case` is stored: what it refers to is spared by every delete
     /// from then on, and its stored objects carry the case's hold.
-    fn cover(&self, case: rsh_core::CaseId) -> BoxFuture<'_, Result<(), String>>;
+    fn cover(&self, case: rsh_core::CaseId) -> BoxFuture<'_, Result<(), Uncovered>>;
 
     /// Call before a lifted hold of `case` is stored: takes off the object holds that this case
     /// alone put. The case still reads as held, so nothing is deleted by it.
@@ -465,7 +475,7 @@ impl RetentionGuard for MemoryRetentionGuard {
         Box::pin(async { Ok(Shield::new(())) })
     }
 
-    fn cover(&self, _: rsh_core::CaseId) -> BoxFuture<'_, Result<(), String>> {
+    fn cover(&self, _: rsh_core::CaseId) -> BoxFuture<'_, Result<(), Uncovered>> {
         Box::pin(async { Ok(()) })
     }
 

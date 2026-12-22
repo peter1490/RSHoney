@@ -830,11 +830,12 @@ pub(crate) async fn cover(shielded: Shielded, case: CaseId) -> Result<(), ApiErr
         return Ok(());
     };
     guard.cover(case).await.map_err(|e| {
-        tracing::error!(error = %e, %case, "stored files of a case are not marked");
-        ApiError::unavailable().detail(
-            "the change is recorded and the evidence is kept, but its stored files could not be \
-             marked; `holdCase` does that again for a case on hold",
-        )
+        tracing::error!(error = %e, %case, "a change of a case is stored but not fully protected");
+        ApiError::unavailable().detail(format!(
+            "the change is recorded and the passes keep the evidence, but the {} failed while \
+             protecting it; `holdCase` does that again for a case on hold",
+            e.store
+        ))
     })
 }
 

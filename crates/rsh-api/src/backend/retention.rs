@@ -59,7 +59,7 @@ use crate::app::AppState;
 use crate::ids::TokenTripId;
 use crate::modules::admin::settings::{
     AlertSessionCoverage, CURRENT, ObjectTransition, RetentionApplier, RetentionCounts,
-    RetentionGuard, RetentionPassView, RetentionRecord, RetentionSettings, Shield,
+    RetentionGuard, RetentionPassView, RetentionRecord, RetentionSettings, Shield, Uncovered,
 };
 use crate::modules::cases::model::{Case, CaseItemKind};
 use crate::store::{Repository, StoreError};
@@ -1480,17 +1480,43 @@ impl RetentionGuard for StoreRetention {
         Box::pin(async move { Ok(Shield::new(self.protect().await?)) })
     }
 
-    fn cover(&self, case: CaseId) -> BoxFuture<'_, Result<(), String>> {
+    fn cover(&self, case: CaseId) -> BoxFuture<'_, Result<(), Uncovered>> {
         Box::pin(async move {
-            let text = |e: rsh_store::StoreError| e.to_string();
-            self.token_trip_rows(Some(case)).await?;
+            let of = |store: &'static str| {
+                move |e: rsh_store::StoreError| Uncovered {
+                    store,
+                    error: e.to_string(),
+                }
+            };
+            self.token_trip_rows(Some(case))
+                .await
+                .map_err(|error| Uncovered {
+                    store: "state store",
+                    error,
+                })?;
             let jobs = self.jobs_for_objects(&self.baseline);
             // From here on every delete of events spares what the case refers to, one that was
             // sent and has not run included.
-            jobs.protect_case(case).await.map_err(text)?;
-            let row = self.state.get::<CaseRow>(case).await.map_err(text)?;
+            let held = jobs
+                .case_protection(case)
+                .await
+                .map_err(of("state or events store"))?;
+            if !held.is_empty() {
+                self.events
+                    .add_protected(&held)
+                    .await
+                    .map_err(of("events store"))?;
+            }
+            let row = self
+                .state
+                .get::<CaseRow>(case)
+                .await
+                .map_err(of("state store"))?;
             if row.is_some_and(|r| r.record.legal_hold) {
-                let report = jobs.set_case_legal_hold(case, true).await.map_err(text)?;
+                let report = jobs
+                    .set_case_legal_hold(case, true)
+                    .await
+                    .map_err(of("store of stored files"))?;
                 if !report.storage_errors.is_empty() {
                     // A bucket without object lock: the jobs still skip the objects.
                     tracing::warn!(

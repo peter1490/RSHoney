@@ -180,7 +180,8 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   under way), one per erasure request, and `protected`: what `add_protected` wrote, which every
   delete whose mark is older spares. Sets go in request bodies, so their size is not limited by
   URL or form fields. A new set is written before the old one is removed. Entries of
-  `protected` are removed after 24 hours.
+  `protected` are removed after 24 hours. The table is created before every use, so one that
+  was dropped is back at once, empty; a delete sent before the drop then takes nothing.
 - **A delete takes nothing unless its set is whole.** A set ends with a seal, a row with its
   size. The condition of a delete names the set written last when it was sent, and each of its
   looks at the table fails the statement (`throwIf`) unless that look finds all of the set. So

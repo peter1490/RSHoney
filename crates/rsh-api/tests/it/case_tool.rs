@@ -18,7 +18,7 @@ use rsh_api::connectors::case_tool::CaseTemplate;
 use rsh_api::deploy::DeployConfig;
 use rsh_api::modules::admin::settings::{
     AlertSessionCoverage, RetentionCounts, RetentionGuard, RetentionPassView, RetentionSettings,
-    Shield,
+    Shield, Uncovered,
 };
 use rsh_api::modules::cases::model::{Case, CaseItem, CaseStatus};
 use rsh_api::modules::cases::ports::{CaseToolSync, MemoryCaseTool, RemoteCase};
@@ -534,7 +534,7 @@ impl RetentionGuard for Guard {
         })
     }
 
-    fn cover(&self, _: CaseId) -> rsh_base::BoxFuture<'_, Result<(), String>> {
+    fn cover(&self, _: CaseId) -> rsh_base::BoxFuture<'_, Result<(), Uncovered>> {
         Box::pin(async move {
             self.calls.lock().unwrap().push("cover");
             Ok(())

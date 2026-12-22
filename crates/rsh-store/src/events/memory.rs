@@ -67,6 +67,8 @@ struct Refs {
     protected: Vec<(u64, References)>,
     /// The last place given.
     order: u64,
+    /// While set, nothing can be added to what is protected.
+    refusing: bool,
 }
 
 /// Deletes that were sent and have not run.
@@ -141,6 +143,11 @@ impl MemoryEventStore {
                 self.sent.lock().waiting.push((req, spare, day));
             }
         }
+    }
+
+    /// While `on`, [`EventStore::add_protected`] fails, as with its table gone for good.
+    pub fn refuse_protected(&self, on: bool) {
+        self.references.write().refusing = on;
     }
 
     /// Loses every set of references, as a truncated table would.
@@ -730,6 +737,9 @@ impl EventStore for MemoryEventStore {
     fn add_protected<'a>(&'a self, references: &'a References) -> BoxFuture<'a, StoreResult<()>> {
         Box::pin(async move {
             let mut refs = self.references.write();
+            if refs.refusing {
+                return Err(StoreError::Unavailable("the references are refused".into()));
+            }
             refs.order = refs.order.saturating_add(1);
             let order = refs.order;
             refs.protected.push((order, references.clone()));

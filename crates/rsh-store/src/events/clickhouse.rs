@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -59,8 +58,6 @@ pub struct ClickHouseEventStore {
     merges_since: tokio::sync::Mutex<Option<tokio::time::Instant>>,
     /// The sets of references this process wrote last, by scope.
     written: tokio::sync::Mutex<HashMap<String, Written>>,
-    /// The references table was created (or found) by this process.
-    references_ready: AtomicBool,
 }
 
 /// The set a delete was sent with: when it was written, and how many rows it has with its seal.
@@ -154,7 +151,6 @@ impl ClickHouseEventStore {
             rule_change: tokio::sync::Mutex::new(()),
             merges_since: tokio::sync::Mutex::new(None),
             written: tokio::sync::Mutex::new(HashMap::new()),
-            references_ready: AtomicBool::new(false),
         })
     }
 
@@ -601,15 +597,11 @@ impl ClickHouseEventStore {
         )
     }
 
-    /// Creates the references table if a migration has not.
+    /// Creates the references table if it is not there: a migration has not yet, or somebody
+    /// dropped it. Asked before every use, so that nothing stays broken until a restart.
     async fn ensure_references(&self) -> StoreResult<()> {
-        if self.references_ready.load(Ordering::Acquire) {
-            return Ok(());
-        }
         let st = schema::references_table(self.table());
-        self.alter_rules(&st, Vec::new()).await?;
-        self.references_ready.store(true, Ordering::Release);
-        Ok(())
+        self.alter_rules(&st, Vec::new()).await
     }
 
     /// The server's clock, in microseconds: the order of the references.

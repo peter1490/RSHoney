@@ -1222,6 +1222,12 @@ async fn retention_delete_steps(c: &Container) -> R<()> {
             return Err(format!("{damage}: refusal {refused:?}, {left} rows left"));
         }
     }
+    // The table is dropped: the next use makes it again, with no restart.
+    client(c, &format!("DROP TABLE {refs} SYNC"))?;
+    store
+        .add_protected(&late)
+        .await
+        .map_err(err("protect after a drop"))?;
     // Sent with no set at all: it is not sent.
     client(c, &format!("TRUNCATE TABLE {refs}"))?;
     let spare = Spare {
