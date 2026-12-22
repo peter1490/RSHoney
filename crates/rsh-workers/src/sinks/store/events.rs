@@ -13,6 +13,9 @@
 //!   a redelivered or reprocessed message is recognised whatever the event's other contents.
 //! * Memory: at most `max_pending` events wait for their receipts; past that, `write` waits
 //!   for the outstanding receipts before queueing more.
+//! * Recordings: the last event of a session names the manifest of its recording
+//!   (`rshoney.capture.manifest_sha256`). Its `recordings` row is written before the event is
+//!   queued, and a failure fails the write, so no checkpoint passes an unregistered one.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -20,11 +23,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use rsh_store::events::{Ingester, Receipt};
+use rsh_store::jobs::{NewRecording, register_recording};
+use rsh_store::state::StateStore;
 use serde_json::json;
 use tokio::sync::Mutex;
 
 use super::docs::{DocKind, DocMode, DocStore};
 use crate::sinks::{EventStore, SinkError, SinkPolicy, StoredEvent};
+use crate::stages::sessionise::summary::capture_manifest_sha256;
+
+/// The actor recorded on the rows of recordings.
+const ACTOR: &str = "system:rsh-workers";
 
 /// Counters of the event sink.
 #[derive(Debug, Default)]
@@ -55,6 +64,7 @@ pub struct StoreEventSink {
     ingester: Ingester,
     docs: DocStore,
     max_pending: usize,
+    recordings: Option<Arc<dyn StateStore>>,
     inflight: Mutex<Inflight>,
     stats: Arc<EventSinkStats>,
 }
@@ -65,6 +75,19 @@ impl std::fmt::Debug for StoreEventSink {
             .field("name", &self.name)
             .finish_non_exhaustive()
     }
+}
+
+/// The recording an event is the last of, if it names one.
+fn recording_of(ev: &rsh_core::Event) -> Option<NewRecording> {
+    let manifest_sha256 = capture_manifest_sha256(ev)?;
+    let session_id = ev.rshoney.session.as_ref()?.id.clone()?;
+    Some(NewRecording {
+        session_id,
+        aggregate: ev.event.action.as_deref() == Some("datagram-summary"),
+        manifest_sha256,
+        last_event: ev.timestamp,
+        source_ip: ev.source.as_ref().and_then(|s| s.ip),
+    })
 }
 
 /// The event as written: with an identifier (the pipeline key when it had none).
@@ -85,9 +108,30 @@ impl StoreEventSink {
             ingester,
             docs,
             max_pending: max_pending.max(1),
+            recordings: None,
             inflight: Mutex::new(Inflight::default()),
             stats: Arc::new(EventSinkStats::default()),
         }
+    }
+
+    /// Registers the recordings the events name in `state`, so that retention, legal holds
+    /// and erasures know which stored objects are whose.
+    pub fn registering_in(mut self, state: Arc<dyn StateStore>) -> Self {
+        self.recordings = Some(state);
+        self
+    }
+
+    async fn register(&self, e: &StoredEvent) -> Result<(), SinkError> {
+        let Some(state) = &self.recordings else {
+            return Ok(());
+        };
+        let Some(new) = recording_of(&e.event) else {
+            return Ok(());
+        };
+        register_recording(state.as_ref(), ACTOR, &new)
+            .await
+            .map(drop)
+            .map_err(|err| SinkError(format!("recording registry: {err}")))
     }
 
     /// Counters.
@@ -190,6 +234,8 @@ impl EventStore for StoreEventSink {
                     .map_err(|err| SinkError(format!("event store: {err}")))?;
                 self.settle(&mut infl).await?;
             }
+            // Before it is queued: a retry of this batch then does both or neither.
+            self.register(e).await?;
             self.submit(&mut infl, e.clone()).await?;
         }
         Ok(())

@@ -271,12 +271,15 @@ impl StoreSinks {
             settings.retention.clone(),
         );
         let ingester = Ingester::spawn(backends.events.clone(), env, settings.ingest, None);
-        let events = Arc::new(StoreEventSink::new(
-            ingester,
-            docs.clone(),
-            settings.max_pending_events,
-            settings.events_policy,
-        ));
+        let events = Arc::new(
+            StoreEventSink::new(
+                ingester,
+                docs.clone(),
+                settings.max_pending_events,
+                settings.events_policy,
+            )
+            .registering_in(backends.state.clone()),
+        );
         let derived = Arc::new(StoreDerivedSink::new(
             docs.clone(),
             backends.state.clone(),
