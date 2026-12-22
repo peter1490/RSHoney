@@ -69,6 +69,7 @@ async fn connect(addr: SocketAddr) -> TcpStream {
     s
 }
 
+#[cfg(any(feature = "svc-shell", feature = "svc-ftp", feature = "svc-mail"))]
 /// Reads until `needle` has been seen.
 async fn read_until<S: AsyncRead + Unpin>(s: &mut S, needle: &str) {
     let mut seen = Vec::new();
