@@ -134,6 +134,8 @@ pub struct Translator {
     method: Option<String>,
     sasl: Map<String, Value>,
     sequence: u64,
+    /// The engine said that what follows is not served.
+    unanswered: bool,
 }
 
 fn db(command: &str) -> DatabaseDetail {
@@ -159,7 +161,7 @@ fn params_json(guard: &SecretGuard, params: &[ParamValue]) -> Value {
 
 fn basis_of(outcome: &StatementOutcome) -> (Basis, Option<String>) {
     match outcome {
-        StatementOutcome::Miss => (Basis::Degraded, None),
+        StatementOutcome::Miss | StatementOutcome::NotRun => (Basis::Degraded, None),
         StatementOutcome::Answered { source, .. } => {
             let basis = if source.starts_with(SOURCE_CAPTURED) || source == SOURCE_LIMIT {
                 Basis::Class
@@ -183,6 +185,7 @@ impl Translator {
             method: None,
             sasl: Map::new(),
             sequence: 0,
+            unanswered: false,
         }
     }
 
@@ -351,11 +354,17 @@ impl Translator {
                 if let Some(v) = verified {
                     extra.insert("verified".into(), json!(v));
                 }
+                // A login that was not served was not judged either.
+                let decision = (!self.unanswered).then_some(&decision);
+                if self.unanswered {
+                    extra.insert("answered".into(), json!(false));
+                }
                 let ev = self
                     .guard
-                    .event_with(&self.ctx, &credential, Some(&decision), extra);
+                    .event_with(&self.ctx, &credential, decision, extra);
                 self.ctx.emitter.emit(ev).await;
             }
+            PgEventKind::Unanswered { .. } => self.unanswered = true,
             PgEventKind::Statement {
                 path,
                 raw,
@@ -365,6 +374,7 @@ impl Translator {
             } => {
                 count_request(&self.ctx);
                 let (basis, route) = basis_of(&outcome);
+                let basis = (!matches!(outcome, StatementOutcome::NotRun)).then_some(basis);
                 let raw = lossy(&raw);
                 let raw = self.scrub(raw);
                 let normalized = self.scrub(normalized);
@@ -403,12 +413,16 @@ impl Translator {
                         extra.insert("outcome".into(), json!("answered"));
                         extra.insert("error".into(), json!(error));
                     }
+                    StatementOutcome::NotRun => {
+                        extra.insert("outcome".into(), json!("not_run"));
+                        extra.insert("answered".into(), json!(false));
+                    }
                 }
                 let ev = command_event(
                     &self.ctx,
                     self.sequence,
                     raw,
-                    Some(basis),
+                    basis,
                     route.as_deref(),
                     extra,
                 );
@@ -425,6 +439,9 @@ impl Translator {
                     return;
                 }
                 let mut d = db("Bind");
+                if self.unanswered {
+                    d.extra.insert("answered".into(), json!(false));
+                }
                 d.extra.insert("portal".into(), json!(cap(&portal, 256)));
                 d.extra
                     .insert("prepared".into(), json!(cap(&statement, 256)));
@@ -452,20 +469,20 @@ impl Translator {
                 extra.insert("path".into(), json!("function_call"));
                 extra.insert("oid".into(), json!(oid));
                 extra.insert("args".into(), params_json(&self.guard, &args));
-                extra.insert(
-                    "outcome".into(),
-                    json!(if answered { "answered" } else { "miss" }),
-                );
-                let basis = if answered {
-                    Basis::Exact
+                let (outcome, basis) = if self.unanswered {
+                    extra.insert("answered".into(), json!(false));
+                    ("not_run", None)
+                } else if answered {
+                    ("answered", Some(Basis::Exact))
                 } else {
-                    Basis::Degraded
+                    ("miss", Some(Basis::Degraded))
                 };
+                extra.insert("outcome".into(), json!(outcome));
                 let ev = command_event(
                     &self.ctx,
                     self.sequence,
                     format!("FunctionCall {oid}"),
-                    Some(basis),
+                    basis,
                     None,
                     extra,
                 );
