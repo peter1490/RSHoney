@@ -40,6 +40,7 @@ mod svc_ftp;
 mod svc_ftp_captured;
 #[cfg(feature = "svc-ftp")]
 mod svc_ftp_support;
+mod svc_http;
 mod svc_ldap_captured;
 mod svc_mail;
 #[cfg(feature = "svc-mail")]

@@ -160,13 +160,26 @@ for a URL, none for a file), dark_after_ms 86400000 (1000..=86400000, in force w
 max_age_ms), max_clock_skew_ms 3600000}; a URL uses `desired_state.ca_file` and `token_file`), `ops` (listen, default 127.0.0.1:9101; non-loopback refused unless
 allow_non_loopback), `http` (default_conn_policy, store_bodies_from, handlers,
 ntlm_verdict_mechanisms (profile extractor mechanisms that take the NTLM exchange's verdict;
-empty: off), `handler_state` {enabled (true), max_vars 64, max_key_bytes 128,
+empty: off; below), `handler_state` {enabled (true), max_vars 64, max_key_bytes 128,
 max_value_bytes 4096, session_ttl_secs 86400, actor_ttl_secs 2592000}: WASM handler state
 kept in the state store), `honeytokens` (values, key_file, derived_hex_digits; keyring_file
 and kinds_file (the platform's rsh-honeytoken keyring and kind descriptors, the pipeline's
 files: tokens whose kind maps to a descriptor are minted, not derived), kinds (declared kind
 → descriptor), tokens (`<pack>/<token>` → descriptor), min_tag_bits 20, max_placements
 65536; placements kept in `state_dir/honeytoken-placements.json`).
+
+**NTLM verdicts.** For a profile without `token_exchange` extractors, the farm runs the
+NTLM/Negotiate exchange of `ntlm_by_profile` itself and hands the profile runtime the
+request's verdict (`rsh_profile::RequestExtras`) under each mechanism of
+`http.ntlm_verdict_mechanisms`, for example `[ntlm]` with an extractor
+`{ id: ntlm, mechanism: ntlm, scheme: { external: {} } }`. Routes then match
+`auth: { state: …, extractor: ntlm }`: `accepted` or `rejected` when the exchange completes,
+`challenged` while it goes on (`${auth.challenge}` is the server's token), `failed` for a token
+that does not decode (`malformed`) and for any other `Authorization` header, HTTP/2 or a
+profile without an NTLM persona (`unsupported`). Without an `Authorization` header there is no
+verdict. The honey accounts are never asked for such a mechanism, and only the exchange's own
+credential is reported. An external extractor whose mechanism is not named extracts nothing
+(warned at build).
 
 **Desired state and twins.** `twin_pools` size the twin kinds (`kind_by_pool`, else the pool
 name): at start, from the last good desired state, warm twins `min(min_warm, max_twins)`,
@@ -537,12 +550,10 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   registry (`state_dir/honeytoken-registry.jsonl`) holds the planted values; two tokens whose
   placement numbers collide share one placement (and value); a registry write that fails
   while serving is logged and the value is kept for the life of the process only.
-- NTLM verdicts reach profile extractors only for the mechanisms listed in
-  `http.ntlm_verdict_mechanisms`, and only on the exchange that completed the handshake
-  (the runtime's `RequestExtras` verdict input is not used yet). A profile with
-  `token_exchange` extractors runs NTLM/Negotiate in the runtime; the farm's own stepping is
-  kept for the others. Digest credentials the engine captures have no verifier (the auth
-  policy rejects them). WASM handler state lives in the node's state store (not shared
+- A verdict covers one request: a request after the handshake, on the same connection and
+  without `Authorization`, has none (the profile keeps the login with its own session or flow
+  state). Digest credentials the engine captures have no verifier (the auth policy rejects
+  them). WASM handler state lives in the node's state store (not shared
   between nodes unless `state.kind: bus_kv`); `state.kind: bus_kv` with NATS needs the bus
   reachable at start; `handler_state.session_ttl_secs` and `actor_ttl_secs` are ignored; the
   state changes of a handler that returns no response are dropped.
@@ -568,9 +579,9 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   start, closed at `CLOSE` / transfer end and at every teardown); SMB handles are matched to
   engine opens by path because `rsh-proto-smb` exposes no open identity, and FTP downloads
   stay path-based (see the service READMEs).
-- SMB alternate data streams (`shares.*.alternate_streams`, default false) reach the share's
-  world only: `rsh-proto-smb` refuses named streams and answers stream queries from its
-  persona, with no filesystem hook to ask `Vfs::list_streams`.
+- Redis persistence does not keep sorted sets and streams (`rsh-proto-redis` gives no public
+  way to export or restore them): a session that changed some reports `keyspace_not_saved`.
+- SSH `exec` takes no standard input (`rsh-clishell` has no entry point for it).
 - Windows `cmd` (`command_line.engine: cmd`, SSH and Telnet): runs only with a
   `cmd-dialect/<name>` the catalogue maps; no dialect ships with the farm.
 - Recorder: with a durable sink the chain checkpoint is required (`recorder.checkpoint_file`,

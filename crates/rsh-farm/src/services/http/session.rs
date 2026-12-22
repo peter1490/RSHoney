@@ -40,10 +40,11 @@ use rsh_core::event::{
     TwinState, Url, UserAgent,
 };
 use rsh_fingerprint::{FingerprintKind, Material, Registry};
-use rsh_profile::spec::{OutcomeKindSpec, StageSpec};
+use rsh_profile::spec::{AuthFailureSpec, OutcomeKindSpec, StageSpec};
 use rsh_profile::{
-    Annotations, CredentialAttempt, HeadCheck, HeadOutcome, HttpRequestView, Miss, Outcome,
-    PlannedHeader, PlannedMessage, RequestContext, ResponsePlan, ResponseSource,
+    Annotations, AuthVerdict, CredentialAttempt, HeadCheck, HeadOutcome, HttpRequestView, Miss,
+    Outcome, PlannedHeader, PlannedMessage, RequestContext, RequestExtras, ResponsePlan,
+    ResponseSource,
 };
 use rsh_recorder::{BodyMeta, BodyRole};
 use rsh_twin::{ExploitStage, SessionFacts};
@@ -156,6 +157,8 @@ struct NtlmStep {
     reply: Option<(String, String)>,
     credential: Option<(CapturedCredential, AuthDecision)>,
     failure: Option<String>,
+    /// The server's next token, while the exchange goes on.
+    challenge: Option<Vec<u8>>,
 }
 
 /// A request body read as it streamed ([`HttpSession::stream_body`]).
@@ -662,6 +665,7 @@ impl HttpSession {
                     scheme.clone(),
                     rsh_proto_ntlm::www_authenticate(&scheme, &token),
                 ));
+                out.challenge = Some(token);
             }
             TokenStep::Complete {
                 output,
@@ -690,6 +694,33 @@ impl HttpSession {
             }
         }
         Some(out)
+    }
+
+    /// What the profile runtime is told of this request's authentication (see
+    /// [`super::verdict`]); `step` is the NTLM/Negotiate step it made, if any.
+    fn auth_extras(&self, view: &HttpRequestView, step: Option<&NtlmStep>) -> RequestExtras {
+        let verdict = match step {
+            Some(NtlmStep {
+                credential: Some((credential, decision)),
+                ..
+            }) => Some(AuthVerdict::Decided {
+                credential: credential.clone(),
+                decision: decision.clone(),
+            }),
+            Some(NtlmStep {
+                challenge: Some(token),
+                ..
+            }) => Some(AuthVerdict::Challenged {
+                challenge: token.clone(),
+            }),
+            Some(_) => Some(AuthVerdict::Failed {
+                failure: AuthFailureSpec::Malformed,
+            }),
+            None => header(&view.headers, "authorization").map(|_| AuthVerdict::Failed {
+                failure: AuthFailureSpec::Unsupported,
+            }),
+        };
+        self.inst.verdicts.extras(verdict)
     }
 
     fn note_credentials<'a>(
@@ -767,14 +798,11 @@ impl HttpSession {
         engine: Vec<CapturedCredential>,
         ntlm: Option<(CapturedCredential, AuthDecision)>,
     ) {
-        // A profile extractor of an NTLM mechanism only carries the farm exchange's verdict:
-        // the exchange's own credential (below) is the one reported. When the runtime runs
-        // the exchange, its attempt is the exchange's credential.
+        // An extractor that took the farm exchange's verdict records the exchange's own
+        // credential, which is reported once (below).
         let mut all: Vec<(CapturedCredential, AuthDecision)> = profile
             .iter()
-            .filter(|a| {
-                self.inst.runtime_exchange || !self.inst.verdicts.applies(&a.credential.mechanism)
-            })
+            .filter(|a| !ntlm.as_ref().is_some_and(|(c, _)| *c == a.credential))
             .map(|a| (a.credential.clone(), a.decision.clone()))
             .collect();
         for c in engine {
@@ -912,7 +940,13 @@ impl HttpSession {
             conn: &conn,
             actor: self.ctx.actor.as_deref(),
         };
-        let early = match self.inst.runtime.check_head(ex.view, &rctx).await {
+        let extras = self.auth_extras(ex.view, None);
+        let early = match self
+            .inst
+            .runtime
+            .check_head_with_extras(ex.view, &rctx, &extras)
+            .await
+        {
             HeadOutcome::Continue(check) => {
                 let interim = check.interim().to_vec();
                 self.stash_head(ex.key, check);
@@ -1021,6 +1055,7 @@ impl HttpSession {
         } else {
             self.ntlm_step(&mut st, ex.view)
         };
+        let extras = self.auth_extras(ex.view, ntlm.as_ref());
         let (ntlm_reply, ntlm_cred) = match ntlm {
             Some(step) => {
                 if let Some(f) = step.failure {
@@ -1037,20 +1072,20 @@ impl HttpSession {
             conn: &conn,
             actor: self.ctx.actor.as_deref(),
         };
-        // The exchange this request completed decides the profile's NTLM extractors.
-        if let Some((_, decision)) = &ntlm_cred {
-            self.inst.verdicts.set(&conn.session_id, decision.clone());
-        }
         let outcome = match head_check {
             Some(check) => {
                 self.inst
                     .runtime
-                    .respond_after_head(ex.view, &rctx, check)
+                    .respond_after_head_with_extras(ex.view, &rctx, check, &extras)
                     .await
             }
-            None => self.inst.runtime.respond(ex.view, &rctx).await,
+            None => {
+                self.inst
+                    .runtime
+                    .respond_with_extras(ex.view, &rctx, &extras)
+                    .await
+            }
         };
-        self.inst.verdicts.clear(&conn.session_id);
         let reply = match outcome {
             Outcome::Answer(mut plan) => {
                 self.note_stage(&mut st, &plan.annotations);
@@ -1166,7 +1201,13 @@ impl HttpSession {
             conn: &conn,
             actor: self.ctx.actor.as_deref(),
         };
-        let outcome = self.inst.runtime.respond(ex.view, &rctx).await;
+        // A pushed request is the server's own: no exchange is run for it.
+        let extras = self.auth_extras(ex.view, None);
+        let outcome = self
+            .inst
+            .runtime
+            .respond_with_extras(ex.view, &rctx, &extras)
+            .await;
         let (reply, plan_note) = match outcome {
             Outcome::Answer(plan) => {
                 let status = info_from_plan(&plan).and_then(|i| i.status);

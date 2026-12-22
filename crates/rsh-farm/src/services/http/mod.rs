@@ -96,8 +96,8 @@ pub struct HttpInstance {
     pub(crate) http: HttpSection,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) honeytokens: Arc<crate::shared::honeytokens::NodeHoneytokens>,
-    /// NTLM/Negotiate verdicts the runtime's auth policy reads.
-    pub(crate) verdicts: Arc<verdict::NtlmVerdicts>,
+    /// Profile mechanisms that take the session's NTLM/Negotiate verdict.
+    pub(crate) verdicts: verdict::VerdictMechanisms,
     /// Warnings found while building (reported by `--check`).
     pub warnings: Vec<String>,
 }
@@ -168,10 +168,6 @@ impl HttpInstance {
         let mut warnings = Vec::new();
         let bundle = ctx.catalog.bundle(profile).map_err(|e| e.to_string())?;
         let auth = Arc::new(ctx.auth.clone());
-        let verdicts = Arc::new(verdict::NtlmVerdicts::new(
-            &shared.http.ntlm_verdict_mechanisms,
-        ));
-        let profile_auth = verdict::ProfileAuth::new(auth.clone(), verdicts.clone());
         let ntlm = {
             let by = &ctx.catalog.config().ntlm_by_profile;
             match by
@@ -203,8 +199,41 @@ impl HttpInstance {
                  (ntlm_by_profile): they extract nothing"
             ));
         }
+        // The runtime runs the exchange itself for `token_exchange` extractors: no verdict
+        // is then handed to it, which would take the place of its own.
+        let verdicts = if runtime_exchange {
+            verdict::VerdictMechanisms::default()
+        } else {
+            verdict::VerdictMechanisms::new(&shared.http.ntlm_verdict_mechanisms)
+        };
+        let configured = shared.http.ntlm_verdict_mechanisms.len();
+        if runtime_exchange && configured > 0 {
+            warnings.push(format!(
+                "profile {profile} declares token_exchange extractors: \
+                 http.ntlm_verdict_mechanisms is ignored for it"
+            ));
+        } else if configured > rsh_profile::MAX_EXTERNAL_VERDICTS {
+            warnings.push(format!(
+                "http.ntlm_verdict_mechanisms names more than {} mechanisms: the rest get no \
+                 verdict",
+                rsh_profile::MAX_EXTERNAL_VERDICTS
+            ));
+        }
+        for c in &bundle.spec().credentials {
+            if let Some(rsh_profile::spec::AuthSchemeSpec::External(e)) = &c.scheme {
+                let m = e.mechanism.as_deref().unwrap_or(&c.mechanism);
+                if ntlm.is_none() || !verdicts.contains(m) {
+                    warnings.push(format!(
+                        "profile {profile}: extractor {} waits for a {m} verdict, which needs \
+                         an NTLM persona (ntlm_by_profile) and the mechanism in \
+                         http.ntlm_verdict_mechanisms: it extracts nothing",
+                        c.id
+                    ));
+                }
+            }
+        }
         let mut deps = RuntimeDeps::new(shared.env.clone(), shared.state.clone())
-            .with_auth(Arc::new(profile_auth) as Arc<dyn rsh_base::AuthPolicy>)
+            .with_auth(auth.clone() as Arc<dyn rsh_base::AuthPolicy>)
             .with_honeytokens(shared.honeytokens.clone());
         if let Some(f) = &ntlm {
             deps = deps.with_token_exchange(f.clone());
