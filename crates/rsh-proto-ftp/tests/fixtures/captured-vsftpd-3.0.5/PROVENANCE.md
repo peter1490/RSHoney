@@ -51,6 +51,8 @@ Other evidence (raw files under `lab/out/rsh-proto-ftp/`, not committed):
   was left unread (the rest of a 5000- or 8000-byte line, the blank line after `GET`), a RST
   follows the FIN: polled every 0.16 ms, 20 closes saw it after 1–3 polls (about 0.16–0.5 ms,
   median 0.3 ms). Without unread input there is no RST until the client sends more.
+  The engine differs after `GET`: it has read the blank line already (it reads in chunks), so
+  it sends the FIN only (`README.md`, known gaps).
 - **K**: curl 8.7.1 (macOS, LibreSSL 3.3.6), 24 cases (`curl-ref/`).
 - **P**: Python 3.14.6 `ftplib`, 10 cases (`ftplib-ref.json`).
 
