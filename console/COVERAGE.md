@@ -220,7 +220,7 @@ A call inside a shared hook counts for every page that uses the hook.
 | `getFarmNode`              | `GET /api/v1/farm-nodes/{id}`                 | `/fleet/farm-nodes/:id`                                                                             |
 | `getFleetHealth`           | `GET /api/v1/fleet/health`                    | `/fleet`, `/fleet/decoys/:id`, `/fleet/farm-nodes/:id`, `/fleet/health` and 2 more                  |
 | `getInternalRanges`        | `GET /api/v1/fleet/internal-ranges`           | `/fleet/decoys/:id`, `/fleet/internal-ranges`                                                       |
-| `getKillSwitch`            | `GET /api/v1/kill-switches/{id}`              | `/fleet/kill-switches`, `/fleet/kill-switches/:id`                                                  |
+| `getKillSwitch`            | `GET /api/v1/kill-switches/{id}`              | `/admin/approvals/:id`, `/fleet/kill-switches`, `/fleet/kill-switches/:id`                          |
 | `getPersona`               | `GET /api/v1/personas/{id}`                   | `/fleet/decoys/:id`, `/fleet/personas/:id`                                                          |
 | `getProfileVersion`        | `GET /api/v1/profile-versions/{id}`           | `/fleet/decoys/:id`, `/fleet/profile-versions/:id`, `/fleet/templates/:id`, `/profiles/:name`       |
 | `getPublishedDesiredState` | `GET /api/v1/desired-state`                   | `/fleet/desired-state`                                                                              |

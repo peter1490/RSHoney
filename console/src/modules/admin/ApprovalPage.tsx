@@ -1,5 +1,5 @@
 import { Link, useParams } from 'react-router';
-import { useApiQuery } from '@/api';
+import { useApiQuery, useInvalidateModules } from '@/api';
 import type { ApprovalView } from '@/api/schemas';
 import { useAuth, usePermission } from '@/auth';
 import { Card, ErrorState, KeyValues, Page, PageHeader, SkeletonText, When } from '@/components';
@@ -7,6 +7,7 @@ import { FidelityGate, JsonTree } from '@/investigation';
 import { useTimeRange } from '@/app/time';
 import { quoteValue } from '@/lib/query';
 import { useApproval, useApprovalDecisions } from './data';
+import { ReleaseOutcome } from './ReleaseOutcome';
 import { TwoPersonPanel } from './TwoPersonPanel';
 import { AdminNav, ApprovalStatusBadge, Mono, styles } from './ui';
 import { useNotConfigured } from '@/api';
@@ -85,6 +86,8 @@ function ApprovalBody({ id }: { id: string }) {
   const a = q.data;
   const permission = usePermission(a ? APPROVAL_KIND_PERMISSION[a.kind] : 'policy.change');
   const audit = usePermission('audit.read');
+  const invalidate = useInvalidateModules();
+  const release = a?.kind === 'killswitch.release';
 
   if (q.isError) return <ErrorState error={q.error} onRetry={() => void q.refetch()} />;
   if (!a)
@@ -109,6 +112,7 @@ function ApprovalBody({ id }: { id: string }) {
       <AdminNav />
       {((a.kind === 'decoy.exposure' && a.object_id !== 'internal_ranges') ||
         a.kind === 'profile.gate_override') && <GateCard a={a} />}
+      {release && <ReleaseOutcome a={a} />}
       <Card title="Decision">
         <TwoPersonPanel
           request={{
@@ -122,7 +126,17 @@ function ApprovalBody({ id }: { id: string }) {
           actions={actions}
           unavailable={unavailable}
           what={a.summary}
-          onChanged={() => void q.refetch()}
+          {...(release
+            ? {
+                executedNote: 'Whether the nodes apply the release is shown on this page.',
+                conflictMayFollow: true,
+              }
+            : {})}
+          onChanged={() => {
+            void q.refetch();
+            // Whatever the answer, a release may have changed the switch and the fleet.
+            if (release) void invalidate(['fleet']);
+          }}
         />
       </Card>
       <Card title="Request">

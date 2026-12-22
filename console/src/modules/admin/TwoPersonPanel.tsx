@@ -1,6 +1,6 @@
 import { Check, Play, Undo2, X } from 'lucide-react';
 import { useState } from 'react';
-import { isApiError, type NotConfigured as Missing } from '@/api';
+import { isApiError, mayHaveBeenDone, type NotConfigured as Missing } from '@/api';
 import type { ApprovalStatus } from '@/api/schemas';
 import type { Decision } from '@/auth';
 import {
@@ -89,6 +89,8 @@ export function TwoPersonPanel({
   what,
   onChanged,
   unavailable,
+  executedNote,
+  conflictMayFollow = false,
 }: {
   request: TwoPersonRequest;
   me: string | null;
@@ -101,6 +103,10 @@ export function TwoPersonPanel({
   onChanged?: () => void;
   /** What the server said it lacks to execute this request, once it has refused. */
   unavailable?: Missing | null;
+  /** Where to read what an execution did, when "executed" does not say it. */
+  executedNote?: string;
+  /** An execution can answer 409 after it changed something. */
+  conflictMayFollow?: boolean;
 }) {
   const toast = useToast();
   const [open, setOpen] = useState<Pending>(null);
@@ -109,16 +115,26 @@ export function TwoPersonPanel({
 
   const run = async (label: string, done: string, call: () => Promise<unknown>) => {
     setOpen(null);
+    const executing = label === 'Execution';
     try {
       await call();
-      toast.show({ title: done, tone: 'success' });
+      toast.show({
+        title: done,
+        tone: 'success',
+        ...(executing && executedNote ? { description: executedNote } : {}),
+      });
     } catch (err) {
       const stale = isApiError(err) && err.code === 'approval_stale';
+      const unknown =
+        mayHaveBeenDone(err) ||
+        (executing && conflictMayFollow && isApiError(err) && err.code === 'conflict');
       toast.show({
-        title: `${label} failed`,
+        title: unknown ? `${label}: outcome unknown` : `${label} failed`,
         description: stale
           ? 'The object changed since the request, so it was not applied. File a new request.'
-          : describeError(err),
+          : unknown
+            ? `${describeError(err)} It may have been done: read the state on this page before trying again.`
+            : describeError(err),
         tone: 'danger',
       });
     } finally {
