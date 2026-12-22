@@ -1481,8 +1481,13 @@ fn delivery_routes(r: &mut Registrar) {
         .summary("Upload the bundle of a registered profile version")
         .describe(
             "The files of the bundle, base64, by their path inside it. `manifest.yaml` must be \
-             the registered `bundle_sha256`. The farm nodes pull it through the catalogue and \
-             check the signature and their own gate before they use it.",
+             the registered `bundle_sha256`. Farm nodes get it through the catalogue once the \
+             version is on `canary` or `fleet`; a `development` one goes only to a farm node \
+             whose `rsh.development-releases` label gives the reason, a `withdrawn` one to none. \
+             A node refuses a bundle without a signature by a key it pins unless \
+             `require_bundle_signature` is off, checks the gate result only with \
+             `require_gate_pass`, and runs handler modules only from a bundle whose signature \
+             verified.",
         )
         .path_param::<String>("id", "`name@version`.")
         .body::<delivery::BundleUpload>()

@@ -16,7 +16,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::retire;
+use super::{exposure, retire, state};
 use crate::app::Ctx;
 use crate::authz::Permission;
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
@@ -163,6 +163,10 @@ impl Resource for Sensor {
     }
 }
 
+/// Label of a farm node that takes releases still in `development`; its value says why.
+/// Without it a node gets only `canary` and `fleet` versions through its catalogue.
+pub const DEVELOPMENT_RELEASES_LABEL: &str = "rsh.development-releases";
+
 impl Resource for FarmNode {
     const KIND: &'static str = "farm_node";
     fn key(&self) -> String {
@@ -190,7 +194,23 @@ impl Resource for FarmNode {
         &SET
     }
     fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
+        if let Some(reason) = self.labels.get(DEVELOPMENT_RELEASES_LABEL)
+            && (reason.trim().is_empty() || reason.chars().count() > 500)
+        {
+            return Err(ApiError::invalid_field(
+                "labels",
+                format!("`{DEVELOPMENT_RELEASES_LABEL}` gives the reason, in 1 to 500 characters"),
+            ));
+        }
         name_ok(&self.name)
+    }
+    fn after_replace<'a>(ctx: &'a Ctx, old: &'a Self, new: &'a Self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let choice = |n: &Self| n.labels.contains_key(DEVELOPMENT_RELEASES_LABEL);
+            if choice(old) != choice(new) {
+                state::publish_later(ctx, "a farm node's development releases changed").await;
+            }
+        })
     }
     // A node that is deleted or retired loses its credentials: its token opens nothing, and
     // does not come back to life with a new node of the same name.
@@ -355,10 +375,42 @@ pub struct ProfileVersion {
     pub notes: Option<String>,
 }
 
+/// Carries a change of a version's channel to the nodes, when a deployed decoy uses it.
+pub(crate) async fn publish_channel_change(ctx: &Ctx, version: &ProfileVersion) {
+    let used = async {
+        Ok::<_, ApiError>(
+            repo_of::<Decoy>(ctx)?
+                .scan(100_000)
+                .await?
+                .iter()
+                .any(|(_, d)| {
+                    exposure::deployed(d.value.spec.lifecycle)
+                        && d.value
+                            .spec
+                            .profiles
+                            .iter()
+                            .any(|b| b.profile == version.profile)
+                }),
+        )
+    };
+    // Not knowing, publish: that changes nothing where no decoy uses the version.
+    if used.await.unwrap_or(true) {
+        state::publish_later(ctx, "a profile version changed channel").await;
+    }
+}
+
 impl Resource for ProfileVersion {
+    fn after_replace<'a>(ctx: &'a Ctx, old: &'a Self, new: &'a Self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if old.channel != new.channel {
+                publish_channel_change(ctx, new).await;
+            }
+        })
+    }
     const WRITE_NOTE: &'static str = "A record of the version. Farm nodes get the bundle once \
-        it is uploaded (`uploadProfileBundle`) and a deployed decoy uses the version; without an \
-        upload they read their own files.";
+        it is uploaded (`uploadProfileBundle`), a deployed decoy uses the version and it is on \
+        `canary` or `fleet` (a `development` one only where a farm node is labelled for it); \
+        otherwise they read their own files.";
     const KIND: &'static str = "profile_version";
     fn key(&self) -> String {
         self.profile.to_string()

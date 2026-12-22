@@ -55,6 +55,11 @@ publishes too.
   `403`. A node still running then keeps what it holds, gets no later kill switch, and stops
   everything once its last list is `dark_after_ms` old (a day): set it `down` and let it stop
   before removing it.
+- A catalogue names releases of `canary` and `fleet` versions: an upload alone reaches no
+  node. A `development` version goes only to a farm node whose label
+  `rsh.development-releases` gives the reason (1 to 500 characters, audited with the node,
+  shown in its health row); a `withdrawn` one to none. The upload says in `publication_error`
+  when no node gets it. A change of channel or of that label goes out at a node's next pull.
 - A publication never reads the object store, and a catalogue that cannot be built never
   keeps the desired state back: the node's previous catalogue stays (logged). A pause or a
   withdrawal does not wait on content.

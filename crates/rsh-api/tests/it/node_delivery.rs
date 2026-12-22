@@ -167,6 +167,15 @@ async fn setup_with(worlds: bool) -> Fx {
 
 /// [`setup_with`], with ports replaced by `replace`.
 async fn setup_on(worlds: bool, replace: impl FnOnce(ApiBuilder) -> ApiBuilder) -> Fx {
+    setup_in("fleet", worlds, replace).await
+}
+
+/// [`setup_on`], with the profile version on `channel`.
+async fn setup_in(
+    channel: &str,
+    worlds: bool,
+    replace: impl FnOnce(ApiBuilder) -> ApiBuilder,
+) -> Fx {
     let signer = Arc::new(LocalSigner::generate(&TestEnv::new(common::START, 99)));
     let mut trusted = TrustedKeys::new();
     trusted.insert(signer.key_id(), signer.verifying_key());
@@ -203,7 +212,7 @@ async fn setup_on(worlds: bool, replace: impl FnOnce(ApiBuilder) -> ApiBuilder) 
     let files = nginx_files();
     let r = created(&h, "/api/v1/personas", &dee, persona_body(PASSWORD)).await;
     let persona = r.json["id"].as_str().expect("persona id").to_owned();
-    common::seed_profile_version(&h, &dee, PROFILE, &manifest_sha(&files), "fleet").await;
+    common::seed_profile_version(&h, &dee, PROFILE, &manifest_sha(&files), channel).await;
     let ids = TestEnv::new(common::START, 777);
     let sensor = rsh_core::SensorId::generate(&ids).to_string();
     created(
@@ -1374,4 +1383,101 @@ async fn a_frozen_world_with_error_findings_is_not_delivered() {
         .await
         .expect("write");
     assert!(publish().await.is_empty());
+}
+
+const WHY: &str = "rsh.development-releases";
+
+fn farm_1(labels: Value) -> Value {
+    json!({"name": "farm-1", "max_sessions": 8, "state": "active", "labels": labels})
+}
+
+/// How many releases the node's catalogue names after its next pull.
+async fn releases_after_a_pull(fx: &Fx) -> usize {
+    node_pulls_desired(fx).await;
+    catalogue(fx).await.releases.len()
+}
+
+#[tokio::test]
+async fn a_version_in_development_reaches_only_a_farm_node_set_to_take_it() {
+    let fx = setup_in("development", false, |b| b).await;
+    deploy(&fx).await;
+    let r = upload(&fx, &fx.files).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let said = r.json["publication_error"].as_str().expect("said");
+    assert!(said.contains(WHY), "{said}");
+    assert_eq!(releases_after_a_pull(&fx).await, 0);
+    let manifest = Sha256Digest::of(&fx.files["manifest.yaml"]);
+    let r = object(&fx, &fx.node, &manifest).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // The choice needs its reason.
+    let r = set_farm_node(&fx, Method::PUT, Some(farm_1(json!({WHY: " "})))).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    let reason = "CHG-7: rehearsal on a lab node";
+    let r = set_farm_node(&fx, Method::PUT, Some(farm_1(json!({WHY: reason})))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(releases_after_a_pull(&fx).await, 1);
+    let r = object(&fx, &fx.node, &manifest).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = fx.h.get("/api/v1/fleet/health", &fx.dee).await;
+    assert!(r.text().contains(reason), "{}", r.text());
+    let r = upload(&fx, &fx.files).await;
+    assert!(r.json.get("publication_error").is_none(), "{}", r.text());
+
+    let r = set_farm_node(&fx, Method::PUT, Some(farm_1(json!({})))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(releases_after_a_pull(&fx).await, 0);
+}
+
+#[tokio::test]
+async fn a_promoted_or_withdrawn_version_reaches_the_nodes_at_their_next_pull() {
+    let fx = setup_in("development", false, |b| b).await;
+    deploy(&fx).await;
+    assert_eq!(upload(&fx, &fx.files).await.status, StatusCode::OK);
+    assert_eq!(releases_after_a_pull(&fx).await, 0);
+
+    let version = format!("/api/v1/profile-versions/{PROFILE}");
+    let promote = format!("{version}/promote");
+    let dan = fx.h.token("dan", &["deception"]);
+    let tag = fx.h.get(&version, &fx.dee).await.etag();
+    let body = json!({"channel": "canary", "override": {"reason": "CHG-8: not gated yet"}});
+    let r =
+        fx.h.call_with(
+            Method::POST,
+            &promote,
+            Some(&fx.dee),
+            Some(body),
+            &[("if-match", &tag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let request = r.json["gate_override"]["id"].clone();
+    let tag = fx.h.get(&version, &fx.dee).await.etag();
+    let body = json!({"channel": "canary", "override": {"request": request}});
+    let r =
+        fx.h.call_with(
+            Method::POST,
+            &promote,
+            Some(&dan),
+            Some(body),
+            &[("if-match", &tag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(releases_after_a_pull(&fx).await, 1);
+
+    let found = fx.h.get(&version, &fx.dee).await;
+    let mut next = found.json["spec"].clone();
+    next["channel"] = json!("withdrawn");
+    let r =
+        fx.h.call_with(
+            Method::PUT,
+            &version,
+            Some(&fx.dee),
+            Some(next),
+            &[("if-match", &found.etag())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(releases_after_a_pull(&fx).await, 0);
 }

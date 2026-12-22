@@ -40,7 +40,7 @@ use crate::list::eval::select;
 use crate::list::export::ListSource;
 use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
 use crate::modules::fleet::exposure::{self, DecoyChange};
-use crate::modules::fleet::model::{ProfileVersion, ReleaseChannel};
+use crate::modules::fleet::model::{ProfileVersion, ReleaseChannel, publish_channel_change};
 use crate::modules::shared::{Resource, Stored, View, load, repo_of, repo_source};
 use crate::store::{Repository, StoreError, Versioned};
 use model::{
@@ -968,6 +968,7 @@ async fn promote_record(
             return Err(e.into());
         }
     };
+    publish_channel_change(ctx, &v.value.spec).await;
     let version = View::of(ProfileVersion::KIND, key, &v);
     let out = PromotionOutcome {
         status: PromotionStatus::Promoted,

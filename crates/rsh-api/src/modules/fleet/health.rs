@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::delivery::{self, NodeContent};
-use super::model::Published;
+use super::model::{DEVELOPMENT_RELEASES_LABEL, Published};
 use super::state;
 use crate::app::Ctx;
 use crate::error::ApiError;
@@ -512,7 +512,14 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
         let t = snap.nodes.get(&n.name);
         let (status, reasons) = node_status(n.state, t, published, &policy, now);
         let content = reported.remove(&n.name);
-        let (status, reasons) = with_content(status, reasons, content.as_ref());
+        let (status, mut reasons) = with_content(status, reasons, content.as_ref());
+        // An operator's choice that lifts a protection stays in view.
+        if let Some(why) = n.labels.get(DEVELOPMENT_RELEASES_LABEL) {
+            reasons.push(format!(
+                "takes development releases: {}",
+                crate::error::clip(why, 200)
+            ));
+        }
         nodes.push(NodeHealth {
             kind: NodeKind::FarmNode,
             id: n.name.clone(),

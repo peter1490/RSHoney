@@ -137,6 +137,10 @@ pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static
     fn before_replace<'a>(_ctx: &'a Ctx, _next: &'a Self) -> BoxFuture<'a, Result<(), ApiError>> {
         Box::pin(async { Ok(()) })
     }
+    /// What follows a stored replacement; it cannot undo it.
+    fn after_replace<'a>(_ctx: &'a Ctx, _old: &'a Self, _new: &'a Self) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// The repository port of `R`.
@@ -322,9 +326,11 @@ pub async fn replace_stored<R: Resource>(
             .after(&next),
     )
     .await?;
-    Ok(repo_of::<R>(ctx)?
+    let v = repo_of::<R>(ctx)?
         .update(key, current.revision, next)
-        .await?)
+        .await?;
+    R::after_replace(ctx, &current.value.spec, &v.value.spec).await;
+    Ok(v)
 }
 
 /// `DELETE` one (with `If-Match`).

@@ -80275,7 +80275,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "A record of the version. Farm nodes get the bundle once it is uploaded (`uploadProfileBundle`) and a deployed decoy uses the version; without an upload they read their own files.\n\nRequires `deception.manage` (deception, admin).",
+        "description": "A record of the version. Farm nodes get the bundle once it is uploaded (`uploadProfileBundle`), a deployed decoy uses the version and it is on `canary` or `fleet` (a `development` one only where a farm node is labelled for it); otherwise they read their own files.\n\nRequires `deception.manage` (deception, admin).",
         "operationId": "registerProfileVersion",
         "requestBody": {
           "content": {
@@ -80861,7 +80861,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "A record of the version. Farm nodes get the bundle once it is uploaded (`uploadProfileBundle`) and a deployed decoy uses the version; without an upload they read their own files.\n\nRequires `deception.manage` (deception, admin).",
+        "description": "A record of the version. Farm nodes get the bundle once it is uploaded (`uploadProfileBundle`), a deployed decoy uses the version and it is on `canary` or `fleet` (a `development` one only where a farm node is labelled for it); otherwise they read their own files.\n\nRequires `deception.manage` (deception, admin).",
         "operationId": "replaceProfileVersion",
         "parameters": [
           {
@@ -81125,7 +81125,7 @@
     },
     "/api/v1/profile-versions/{id}/bundle": {
       "put": {
-        "description": "The files of the bundle, base64, by their path inside it. `manifest.yaml` must be the registered `bundle_sha256`. The farm nodes pull it through the catalogue and check the signature and their own gate before they use it.\n\nRequires `deception.manage` (deception, admin).",
+        "description": "The files of the bundle, base64, by their path inside it. `manifest.yaml` must be the registered `bundle_sha256`. Farm nodes get it through the catalogue once the version is on `canary` or `fleet`; a `development` one goes only to a farm node whose `rsh.development-releases` label gives the reason, a `withdrawn` one to none. A node refuses a bundle without a signature by a key it pins unless `require_bundle_signature` is off, checks the gate result only with `require_gate_pass`, and runs handler modules only from a bundle whose signature verified.\n\nRequires `deception.manage` (deception, admin).",
         "operationId": "uploadProfileBundle",
         "parameters": [
           {

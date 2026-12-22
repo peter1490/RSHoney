@@ -384,7 +384,7 @@ async fn sign_for_farm_node(
     let view = for_farm_node(state, node);
     let desired = sign(ctx, DESIRED_STATE_KIND, &view).await?;
     let content = async {
-        let built = delivery::catalogue(ctx, &view).await?;
+        let built = delivery::catalogue(ctx, &view, node).await?;
         Ok(FarmContent {
             catalogue: sign(ctx, CATALOGUE_KIND, &built.catalogue).await?,
             personas: built.personas,
@@ -597,6 +597,17 @@ pub async fn flag_pending(
         }
     }
     tracing::error!("pending publication not recorded: the record kept changing");
+}
+
+/// Flags a change the caller made, to be published at a node's next pull.
+pub async fn publish_later(ctx: &Ctx, reason: &str) {
+    match ctx.port::<dyn Repository<PendingPublication>>() {
+        Ok(repo) => {
+            let by = ctx.principal().id.clone();
+            flag_pending(&*repo, &by, reason, ctx.now(), None).await;
+        }
+        Err(e) => tracing::error!(error = %e, "pending publication not recorded"),
+    }
 }
 
 /// Publishes what an earlier publication could not, when a node asks for its documents.

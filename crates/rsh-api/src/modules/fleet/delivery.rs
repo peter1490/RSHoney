@@ -29,7 +29,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::model::{ProfileVersion, ReleaseChannel};
+use super::model::{DEVELOPMENT_RELEASES_LABEL, ProfileVersion, ReleaseChannel};
 use super::state::{self, PublicationSummary};
 use super::{doc_response, exposure};
 use crate::app::{ApiJson, ApiPath, AppState, Ctx, parse_json};
@@ -158,6 +158,14 @@ async fn worlds(ctx: &Ctx, slugs: &BTreeSet<String>) -> Result<Vec<WorldEntry>, 
     Ok(out)
 }
 
+/// Whether farm node `node` was set to take releases still in `development`.
+async fn takes_development(ctx: &Ctx, node: &str) -> Result<bool, ApiError> {
+    Ok(repo_of::<FarmNode>(ctx)?
+        .get(node)
+        .await?
+        .is_some_and(|n| n.value.spec.labels.contains_key(DEVELOPMENT_RELEASES_LABEL)))
+}
+
 /// A node catalogue and what the publication keeps so that what it names can be fetched
 /// for as long as it stands.
 #[derive(Debug)]
@@ -174,7 +182,11 @@ pub struct BuiltCatalogue {
 /// JSON, releases whose bundle was uploaded and still matches the registered version, and the
 /// generated worlds those personas take content from. What is not named is left to the node's
 /// own files.
-pub async fn catalogue(ctx: &Ctx, state: &DesiredState) -> Result<BuiltCatalogue, ApiError> {
+pub async fn catalogue(
+    ctx: &Ctx,
+    state: &DesiredState,
+    node: &str,
+) -> Result<BuiltCatalogue, ApiError> {
     let mut documents = BTreeMap::new();
     let mut release_files = BTreeMap::new();
     let mut out = NodeCatalogue::empty(state.generation, state.issued_at);
@@ -213,6 +225,7 @@ pub async fn catalogue(ctx: &Ctx, state: &DesiredState) -> Result<BuiltCatalogue
         .collect();
     let releases = ctx.port::<dyn Repository<BundleRelease>>()?;
     let versions = repo_of::<ProfileVersion>(ctx)?;
+    let takes_development = takes_development(ctx, node).await?;
     for profile in refs.into_iter().take(MAX_ENTRIES) {
         let key = profile.to_string();
         let (Some(release), Some(version)) =
@@ -220,6 +233,12 @@ pub async fn catalogue(ctx: &Ctx, state: &DesiredState) -> Result<BuiltCatalogue
         else {
             continue;
         };
+        // Promotion decides what runs: an upload alone brings nothing to a node.
+        match version.value.spec.channel {
+            ReleaseChannel::Canary | ReleaseChannel::Fleet => {}
+            ReleaseChannel::Development if takes_development => {}
+            ReleaseChannel::Development | ReleaseChannel::Withdrawn => continue,
+        }
         if version.value.spec.bundle_sha256 != release.value.manifest.sha256 {
             tracing::warn!(%profile, "uploaded bundle is not the registered one; not delivered");
             continue;
@@ -525,6 +544,21 @@ fn check_bundle(
     Ok(bundle.signature().clone())
 }
 
+/// Whether any farm node gets a release of a version in `channel`.
+async fn delivered_somewhere(ctx: &Ctx, channel: ReleaseChannel) -> Result<bool, ApiError> {
+    if matches!(channel, ReleaseChannel::Canary | ReleaseChannel::Fleet) {
+        return Ok(true);
+    }
+    Ok(repo_of::<FarmNode>(ctx)?
+        .scan(SCAN)
+        .await?
+        .iter()
+        .any(|(_, n)| {
+            n.value.spec.state != NodeState::Retired
+                && n.value.spec.labels.contains_key(DEVELOPMENT_RELEASES_LABEL)
+        }))
+}
+
 /// `PUT /api/v1/profile-versions/{id}/bundle`.
 pub async fn upload_bundle(
     ctx: Ctx,
@@ -612,11 +646,18 @@ pub async fn upload_bundle(
         .decoys
         .iter()
         .any(|d| d.profiles.iter().any(|b| b.profile == version.profile));
-    let (publication, publication_error) = if used {
+    let (publication, mut publication_error) = if used {
         exposure::publish(&ctx).await
     } else {
         (None, None)
     };
+    if used && publication_error.is_none() && !delivered_somewhere(&ctx, version.channel).await? {
+        publication_error = Some(format!(
+            "the version is in `{}`: no farm node gets it until it is promoted, or labelled \
+             `{DEVELOPMENT_RELEASES_LABEL}`",
+            version.channel.as_str()
+        ));
+    }
     Ok(axum::Json(BundleUploaded {
         profile: version.profile,
         bundle_sha256: version.bundle_sha256,
