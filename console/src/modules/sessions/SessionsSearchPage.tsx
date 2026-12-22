@@ -1,7 +1,7 @@
 import { Download } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router';
-import { isApiError } from '@/api';
+import { isApiError, outcomeUnknown } from '@/api';
 import type { SessionSummary } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
@@ -9,8 +9,10 @@ import { useTimeRange } from '@/app/time';
 import { usePermission } from '@/auth';
 import {
   Button,
+  describeError,
   EmptyState,
   ErrorState,
+  failureTitle,
   MenuButton,
   Page,
   PageHeader,
@@ -106,14 +108,21 @@ export function SessionsSearchPage() {
     try {
       await deleteSaved(view);
     } catch (err) {
-      if (isApiError(err) && err.isPreconditionFailed) {
-        void saved.refetch();
-        toast.show({
-          title: 'That saved search changed',
-          description: 'Someone edited it after it was loaded. The list was reloaded.',
-          tone: 'warning',
-        });
-      } else throw err;
+      const stale = isApiError(err) && err.isPreconditionFailed;
+      if (stale || outcomeUnknown(err)) void saved.refetch();
+      toast.show(
+        stale
+          ? {
+              title: 'That saved search changed',
+              description: 'Someone edited it after it was loaded. The list was reloaded.',
+              tone: 'warning',
+            }
+          : {
+              title: failureTitle(err, 'Saved search not deleted', 'Deletion: outcome unknown'),
+              description: describeError(err),
+              tone: 'danger',
+            },
+      );
     }
   };
 

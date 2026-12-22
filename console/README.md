@@ -240,6 +240,6 @@ captured from a reference system`). Documentation address ranges only, `.example
 - Only reads are timed out. A change that never answers leaves its control busy until the
   browser gives up. Engaging a kill switch and the two-person decisions say after 35 s that no
   answer came; session actions and other forms stay busy without saying it.
-- After a lost answer, only the kill switch, approval, alert and pin views read again by
-  themselves. Elsewhere, reload the page to see what was done.
+- After a lost answer, only the kill switch, approval, alert and pin views and the saved
+  searches read again by themselves. Elsewhere, reload the page to see what was done.
 - No end-to-end browser tests.
