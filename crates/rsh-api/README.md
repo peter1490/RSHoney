@@ -736,7 +736,9 @@ cluster descriptor (fixtures written from memory) in the proof.
   report) or its sessions in progress. Tested on the in-memory doubles of the stores, not on
   ClickHouse.
 - Retention: the bucket rules, the delete statements, the references table and the removal of
-  old TTL rules are tested in `rsh-store` against RustFS 1.0.7 and ClickHouse 26.8. The API's
+  old TTL rules are tested in `rsh-store` against RustFS 1.0.7 and ClickHouse 26.8.
+  `captures_days` deletes nothing in a deployment yet: no component writes an `objects` row
+  for a recording (see `rsh-store`). The API's
   adapter is tested on the in-memory doubles, and two tests on ClickHouse 26.8
   (`RSH_API_DOCKER_CLICKHOUSE=1`): an upgrade with rules and a delete under way lose nothing
   held, a paused server makes a hold answer 503, and a shorter period is counted first. Not

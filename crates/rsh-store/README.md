@@ -328,6 +328,10 @@ These are the interpretations, and they are assumptions:
   held case (state flag and object lock).
   A capture that cannot be deleted is counted and named in the report (`failed`, `failures`)
   and the walk goes on; five deletes in a row that do not answer end it.
+- **Recordings do not expire yet.** The job deletes what an `objects` row of kind `capture`
+  names, and nothing in the product writes such a row: the recordings the farm uploads are kept
+  until someone removes them. The bucket rule of older versions, which expired uploads tagged
+  `expirable` (not the farm's default), is removed.
 - A delete of events that another caller stops (`cancel_deletes`) fails for whoever waits for
   it: ClickHouse answers a killed synchronous mutation with HTTP 500 (tried on 26.8), so an
   erasure interrupted that way is not completed: its request is left `failed`, with the reason
