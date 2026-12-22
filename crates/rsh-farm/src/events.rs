@@ -551,6 +551,14 @@ impl Emitter {
     }
 
     async fn publish_inner(&self, event: Box<Event>) {
+        // What the event reports is read before `scrub`, which takes a decoy's password out
+        // of it: a refused event of such a login is said too.
+        let reported = reported_by(&event).cloned();
+        let redacted = event
+            .rshoney
+            .credential
+            .as_ref()
+            .is_some_and(|c| matches!(c.secret, Some(SecretField::Redacted)));
         let Some(event) = self.scrub(event) else {
             return;
         };
@@ -568,7 +576,7 @@ impl Emitter {
         self.emitted.fetch_add(1, Ordering::Relaxed);
         if self.sink.publish(&event).await.is_ok() {
             self.say_refused_credentials().await;
-        } else if self.withdraw(&event) {
+        } else if reported.map_or(redacted, |secret| self.reported.withdraw(&secret)) {
             // Events built while it was queued may already have the password cut.
             let mut d = self.drops.lock();
             d.refused_credentials = d.refused_credentials.saturating_add(1);
@@ -592,7 +600,7 @@ impl Emitter {
             protocol: Some("farm".into()),
             code: Some("credentials_refused".into()),
             detail: Some(format!(
-                "{count} credential events refused by the event sink: their passwords may be \
+                "the event sink refused the credential events of {count} passwords: they may be \
                  cut from other events of the session, and are then only in its recording"
             )),
             ..AnomalyDetail::default()
@@ -775,6 +783,34 @@ accounts:
         em.emit(second).await;
         em.flush_dropped().await;
         assert_eq!(codes(&sink), vec![(None, None)]);
+
+        // A decoy's own password, which the event does not show: said all the same.
+        let sink = Arc::new(Refusing {
+            refusals: AtomicU64::new(1),
+            kept: Mutex::new(Vec::new()),
+        });
+        let mut em = emitter().with_redactor(honey());
+        em.sink = sink.clone();
+        let captured = CapturedCredential {
+            mechanism: "password".into(),
+            username: Some("admin".into()),
+            domain: None,
+            workstation: None,
+            secret: CapturedSecret::Plaintext {
+                password: "Emit-Canary-31".into(),
+            },
+        };
+        let attempt = CredentialAttempt::from_captured("redis", &captured, None);
+        em.emit(em.event(Payload::Credential(attempt))).await;
+        em.emit(ordinary(&em)).await;
+        em.flush_dropped().await;
+        assert_eq!(
+            codes(&sink),
+            vec![
+                (None, None),
+                (Some("credentials_refused".to_owned()), Some(Value::from(1)))
+            ]
+        );
     }
 
     #[tokio::test]

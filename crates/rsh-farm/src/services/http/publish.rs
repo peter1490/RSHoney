@@ -340,7 +340,7 @@ impl Worker {
         };
         let cut = cut || object.truncated || kept.len() < raw.len();
         // HTTP/2 has no such bytes on the wire: this is its HTTP/1.1 form.
-        let form = if h2 { "rebuilt" } else { "wire" };
+        let form = if h2 { "rebuilt" } else { "exact" };
         out.insert("request_sha256".into(), object.object.to_hex().into());
         out.insert("request_bytes".into(), raw.len().into());
         out.insert("request_truncated".into(), cut.into());

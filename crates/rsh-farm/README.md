@@ -340,8 +340,9 @@ Honeytokens planted by a route produce `rshoney.honeytoken` (`emitted`, keyed va
 **Raw requests.** Each HTTP request is kept as one object of the recording, head and body as
 received (media type `application/http`, label `http-request`), so that it can be replayed.
 The event names it: `rshoney.capture.request_sha256`, `request_bytes` (how long the request
-held was), `request_truncated`, and `request_form`: `wire`, or `rebuilt` for HTTP/2, which
-has no such bytes on the wire (this is its HTTP/1.1 form). It is cut at
+held was), `request_truncated`, and `request_form`: `exact`, or `rebuilt` for HTTP/2, which
+has no such bytes on the wire (this is its HTTP/1.1 form, not the client's bytes, and it has
+no trailers: a replay must not take it for the original). It is cut at
 `limits.stored_request_bytes` of the connection policy (64 KiB, what the lab replays at
 most), and `limits.stored_requests` (1,024) bounds how many different ones a connection keeps;
 the same bytes again are not stored again. An object that is not kept is named as missing,

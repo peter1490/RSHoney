@@ -88,7 +88,7 @@ async fn requests_are_kept_byte_for_byte_and_marked_when_they_hold_a_credential(
         );
         assert_eq!(
             capture(event, "request_form").and_then(Value::as_str),
-            Some("wire")
+            Some("exact")
         );
         assert_eq!(
             capture(event, "request_access").and_then(Value::as_str),
