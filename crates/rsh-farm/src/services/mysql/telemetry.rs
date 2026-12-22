@@ -144,7 +144,7 @@ fn command_name(engine: &str) -> String {
 
 fn basis_of(outcome: &StatementOutcome) -> (Basis, Option<String>) {
     match outcome {
-        StatementOutcome::Miss => (Basis::Degraded, None),
+        StatementOutcome::Miss | StatementOutcome::NotRun => (Basis::Degraded, None),
         StatementOutcome::Refused { error } => (Basis::Class, Some(cap(error, 256))),
         StatementOutcome::Answered { source, .. } => {
             let basis = if source.starts_with(SOURCE_CAPTURED) || source == SOURCE_LIMIT {
@@ -164,6 +164,8 @@ pub struct Translator {
     slots: Arc<UploadSlots>,
     auth: Map<String, Value>,
     sequence: u64,
+    /// The engine said that what follows is not served.
+    unanswered: bool,
 }
 
 impl Translator {
@@ -175,6 +177,7 @@ impl Translator {
             slots,
             auth: Map::new(),
             sequence: 0,
+            unanswered: false,
         }
     }
 
@@ -234,8 +237,15 @@ impl Translator {
         self.ctx.emitter.emit(e).await;
     }
 
+    fn mark_unanswered(&self, extra: &mut Map<String, Value>) {
+        if self.unanswered {
+            extra.insert("answered".into(), json!(false));
+        }
+    }
+
     async fn handle(&mut self, e: MyEvent) {
         match e.kind {
+            MyEventKind::Unanswered { .. } => self.unanswered = true,
             MyEventKind::SslRequest {
                 capabilities,
                 max_packet,
@@ -351,15 +361,21 @@ impl Translator {
                 if let Some(p) = path {
                     extra.insert("password_path".into(), bounded_json(&p, MAX_PATH_JSON));
                 }
+                // A login that was not served was not judged either.
+                let decision = (!self.unanswered).then_some(&decision);
+                if self.unanswered {
+                    extra.insert("answered".into(), json!(false));
+                }
                 let ev = self
                     .guard
-                    .event_with(&self.ctx, &credential, Some(&decision), extra);
+                    .event_with(&self.ctx, &credential, decision, extra);
                 self.ctx.emitter.emit(ev).await;
             }
             MyEventKind::Command { command, raw } => {
                 let mut d = db(&command_name(&command));
                 let text = self.guard.text(&lossy(&raw));
                 d.statement = Some(cap(&text, 1024));
+                self.mark_unanswered(&mut d.extra);
                 self.emit_db(d).await;
             }
             MyEventKind::ChangeUser {
@@ -377,6 +393,7 @@ impl Translator {
                 }
                 d.extra
                     .insert("attributes".into(), self.attributes_json(&attributes));
+                self.mark_unanswered(&mut d.extra);
                 self.emit_db(d).await;
             }
             MyEventKind::Statement {
@@ -389,6 +406,7 @@ impl Translator {
             } => {
                 count_request(&self.ctx);
                 let (basis, route) = basis_of(&outcome);
+                let basis = (!matches!(outcome, StatementOutcome::NotRun)).then_some(basis);
                 let raw = self.scrub(lossy(&raw));
                 let normalized = self.scrub(normalized);
                 let mut extra = Map::new();
@@ -432,6 +450,10 @@ impl Translator {
                     StatementOutcome::Answered { error, .. } => {
                         extra.insert("outcome".into(), json!("answered"));
                         extra.insert("error".into(), json!(error));
+                    }
+                    StatementOutcome::NotRun => {
+                        extra.insert("outcome".into(), json!("not_run"));
+                        extra.insert("answered".into(), json!(false));
                     }
                 }
                 let ev = command_event(

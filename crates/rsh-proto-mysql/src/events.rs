@@ -219,6 +219,9 @@ pub enum StatementOutcome {
         /// Persona error key.
         error: String,
     },
+    /// Received and not run: the client was gone, or an earlier statement of the same query
+    /// stopped it.
+    NotRun,
 }
 
 /// Kind of a file request.
@@ -252,6 +255,12 @@ pub enum PasswordPath {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MyEventKind {
+    /// What follows was received and is not served: a reply could not be written, or the
+    /// session is over. Nothing behind this is answered or run.
+    Unanswered {
+        /// Why.
+        reason: EndReason,
+    },
     /// The engine took the connection.
     SessionStart {
         /// The connection was already TLS.

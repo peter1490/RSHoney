@@ -109,6 +109,18 @@ enum Wait {
     Command,
 }
 
+/// The client takes no more replies: what it had sent is still read and recorded.
+struct Gone {
+    /// What it was lost to.
+    end: EndReason,
+    /// Nothing is read after this.
+    until: Instant,
+    /// Bytes still read at most.
+    left: u64,
+    /// The `Unanswered` event was sent.
+    announced: bool,
+}
+
 enum ReadOutcome {
     Read(std::io::Result<usize>),
     Timeout,
@@ -172,6 +184,9 @@ pub(crate) struct Session {
     diag: u16,
     /// A fatal error was sent in the command phase: end after flushing.
     pending_end: Option<String>,
+    gone: Option<Gone>,
+    /// A login request was read: what follows can be read as commands.
+    responded: bool,
     /// The statement being answered names tables (with autocommit off it opens a
     /// transaction).
     touches_tables: bool,
@@ -368,6 +383,8 @@ impl Session {
             track: Track::default(),
             diag: 0,
             pending_end: None,
+            gone: None,
+            responded: false,
             touches_tables: true,
             ext_caps: 0,
             last_prepared: None,
@@ -395,6 +412,24 @@ impl Session {
     }
 
     fn emit(&mut self, kind: MyEventKind) {
+        // The first record of something sent by a client that is gone says so first.
+        let sent = matches!(
+            kind,
+            MyEventKind::Command { .. }
+                | MyEventKind::Statement { .. }
+                | MyEventKind::Credential { .. }
+                | MyEventKind::ChangeUser { .. }
+                | MyEventKind::Prepared { .. }
+                | MyEventKind::UploadStart { .. }
+        );
+        if sent
+            && let Some(g) = &mut self.gone
+            && !std::mem::replace(&mut g.announced, true)
+        {
+            let reason = g.end.clone();
+            let ev = self.event(MyEventKind::Unanswered { reason });
+            self.handler.on_event(&self.conn, &ev);
+        }
         let ev = self.event(kind);
         self.handler.on_event(&self.conn, &ev);
     }
@@ -482,7 +517,13 @@ impl Session {
         out
     }
 
+    /// Writes what is queued. A failed write does not end the session here: the client is then
+    /// gone, and what it had sent is still recorded.
     async fn flush(&mut self) -> Flow {
+        if self.gone.is_some() {
+            self.out.clear();
+            return Ok(());
+        }
         if self.out.is_empty() {
             return Ok(());
         }
@@ -504,15 +545,31 @@ impl Session {
         match res {
             Ok(Ok(())) => {
                 self.stats.bytes_out = self.stats.bytes_out.saturating_add(data.len() as u64);
-                Ok(())
             }
-            Ok(Err(e)) => Err(EndReason::Io {
+            Ok(Err(e)) => self.lose(EndReason::Io {
                 error: e.to_string(),
             }),
-            Err(_) => Err(EndReason::Timeout {
+            Err(_) => self.lose(EndReason::Timeout {
                 state: "session".into(),
             }),
         }
+        Ok(())
+    }
+
+    /// The client is gone for `end`: from now on nothing is written or run, and reading stops
+    /// after the grace of the persona.
+    fn lose(&mut self, end: EndReason) {
+        if self.gone.is_some() {
+            return;
+        }
+        let l = &self.persona.limits;
+        self.gone = Some(Gone {
+            end,
+            until: Instant::now() + Duration::from_millis(l.close_grace_ms),
+            left: l.close_grace_bytes,
+            announced: false,
+        });
+        self.out.clear();
     }
 
     async fn sleep_ms(ms: u64) {
@@ -576,7 +633,15 @@ impl Session {
 
     /// Reads once into the transport buffer (`plain == false`) or the packet buffer.
     async fn read_some(&mut self, wait: Wait, plain: bool) -> Flow {
-        let (deadline, state) = self.deadline(wait);
+        let (deadline, state) = match &self.gone {
+            Some(g) => {
+                if g.left == 0 || Instant::now() >= g.until {
+                    return Err(EndReason::ClientClosed);
+                }
+                (g.until, "gone")
+            }
+            None => self.deadline(wait),
+        };
         let handler = self.handler.clone();
         let shutdown = handler.shutdown_signal();
         let Some(io) = self.io.as_mut() else {
@@ -594,6 +659,7 @@ impl Session {
             _ = shutdown => ReadOutcome::Shutdown,
         };
         match res {
+            ReadOutcome::Timeout if state == "gone" => Err(EndReason::ClientClosed),
             ReadOutcome::Timeout => Err(self.on_timeout(state).await),
             ReadOutcome::Shutdown => {
                 if self.persona.errors.contains_key("shutdown") {
@@ -609,6 +675,9 @@ impl Session {
             ReadOutcome::Read(Ok(0)) => Err(EndReason::ClientClosed),
             ReadOutcome::Read(Ok(k)) => {
                 self.stats.bytes_in = self.stats.bytes_in.saturating_add(k as u64);
+                if let Some(g) = &mut self.gone {
+                    g.left = g.left.saturating_sub(k as u64);
+                }
                 self.stats.peak_buffered = self
                     .stats
                     .peak_buffered
@@ -1048,6 +1117,9 @@ impl Session {
             Err(r) => r,
         };
         let _ = self.flush().await;
+        self.record_rest(&reason).await;
+        // What the client was lost to, not how reading it ended.
+        let reason = self.gone.as_ref().map_or(reason, |g| g.end.clone());
         self.finish_all_long_data().await;
         if let Some(io) = self.io.as_mut() {
             let _ = tokio::time::timeout(Duration::from_millis(100), io.shutdown()).await;
@@ -1301,6 +1373,7 @@ impl Session {
     }
 
     async fn login(&mut self, h: HandshakeResponse, raw: &[u8]) -> Flow {
+        self.responded = true;
         let persona = self.persona.clone();
         self.client_caps = h.caps;
         self.hello_seen = true;
@@ -1507,6 +1580,14 @@ impl Session {
         if self.auth_rounds > self.persona.limits.max_auth_rounds {
             self.anomaly(AnomalyKind::TooManyAuthRounds);
             return Err(self.fail("access_denied", &[]).await);
+        }
+        if self.gone.is_some() {
+            // No reply to this round can come: a packet that starts a new exchange is a
+            // command sent behind the login, not the answer.
+            self.fill_plain(4, Wait::Auth).await?;
+            if self.plain.get(3) == Some(&0) {
+                return Err(EndReason::ClientClosed);
+            }
         }
         self.read_packet(Wait::Auth).await
     }
@@ -2190,7 +2271,9 @@ impl Session {
                 });
                 self.put_error(key, &[("command", name)]);
                 self.flush().await?;
-                if let Some(k) = self.pending_end.take() {
+                if let Some(k) = self.pending_end.take()
+                    && self.gone.is_none()
+                {
                     return Ok(EndReason::FatalError { error: k });
                 }
                 continue;
@@ -2209,7 +2292,7 @@ impl Session {
                     };
                     let fatal = self.put_error(key, &[("command", code.to_string())]);
                     self.flush().await?;
-                    if fatal {
+                    if fatal && self.gone.is_none() {
                         return Ok(EndReason::FatalError { error: key.into() });
                     }
                     continue;
@@ -2228,14 +2311,109 @@ impl Session {
                 self.diag = 0;
             }
             let body = p.get(1..).unwrap_or_default();
+            if self.gone.is_some() {
+                self.record_unserved(cmd, body).await?;
+                continue;
+            }
             if let Some(r) = self.dispatch(cmd, body).await? {
                 return Ok(r);
             }
             self.flush().await?;
-            if let Some(k) = self.pending_end.take() {
+            if let Some(k) = self.pending_end.take()
+                && self.gone.is_none()
+            {
                 return Ok(EndReason::FatalError { error: k });
             }
         }
+    }
+
+    /// The session is over. What the client had sent behind its login and the server does not
+    /// serve is recorded: the packets already received, and, when the client is gone, those
+    /// that arrive within the grace.
+    async fn record_rest(&mut self, reason: &EndReason) {
+        if !self.responded {
+            return;
+        }
+        match reason {
+            // The framing is broken: the rest cannot be told apart.
+            EndReason::Oversized | EndReason::InputLimit | EndReason::TlsFailed { .. } => return,
+            EndReason::FatalError { error } if error == "packets_out_of_order" => return,
+            EndReason::ClientClosed | EndReason::Io { .. } => self.lose(reason.clone()),
+            // The server ends the session: nothing more is read, so that the close is the
+            // same.
+            _ => {
+                if self.gone.is_none() {
+                    self.gone = Some(Gone {
+                        end: reason.clone(),
+                        until: Instant::now(),
+                        left: 0,
+                        announced: false,
+                    });
+                }
+            }
+        }
+        self.pending_end = None;
+        let _ = self.command_loop().await;
+        self.record_partial().await;
+    }
+
+    /// The message a client that is gone did not finish.
+    async fn record_partial(&mut self) {
+        let rest = std::mem::take(&mut self.plain);
+        let Some(payload) = rest.get(4..).filter(|p| !p.is_empty()) else {
+            return;
+        };
+        self.anomaly(AnomalyKind::Malformed {
+            phase: "command".into(),
+            error: CodecError::InsufficientData,
+        });
+        let max = self.persona.limits.max_params;
+        if let Ok(Command::Query { text, .. }) = parse_command(payload, self.caps, max)
+            && !text.is_empty()
+        {
+            self.report_secrets(&text);
+            let (st, _) = self.statement(&text);
+            let c = self.classify(&st);
+            self.record_statement(QueryPath::Query, &st, c, &[], StatementOutcome::NotRun);
+        }
+    }
+
+    /// A command of a client that is gone: recorded as it would have been, and not run.
+    async fn record_unserved(&mut self, cmd: Command, body: &[u8]) -> Flow {
+        match cmd {
+            // A new login cannot be completed: what was sent for it is the credential.
+            Command::ChangeUser(c) => {
+                let user = cut(&c.user, MAX_IDENTIFIER);
+                let database = (!c.database.is_empty()).then(|| cut(&c.database, MAX_IDENTIFIER));
+                self.emit(MyEventKind::ChangeUser {
+                    user: user.clone(),
+                    database: database.clone(),
+                    plugin: c.plugin.as_deref().map(lossy),
+                    attributes: Self::attributes(&c.attrs),
+                });
+                if !c.auth.is_empty() {
+                    let previous = std::mem::replace(&mut self.state.user, user);
+                    let plugin = c.plugin.as_deref().map(lossy);
+                    self.capture_initial(plugin.as_deref(), &c.auth);
+                    self.state.user = previous;
+                }
+            }
+            // An execution of a statement the server never prepared has no text to record.
+            Command::StmtExecute { stmt, .. }
+                if !self.prepared.contains_key(&self.resolve_stmt(stmt)) =>
+            {
+                self.emit(MyEventKind::Command {
+                    command: "stmt_execute".into(),
+                    raw: self.truncate(body),
+                });
+            }
+            // The rest runs as usual: whatever would be asked of the responder or written is
+            // left out where it happens.
+            cmd => {
+                let _ = self.dispatch(cmd, body).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Reports a replication command (anomaly, and the registration password as a
@@ -2865,7 +3043,7 @@ impl Session {
 
     async fn pace(&mut self) {
         let (lo, hi) = self.persona.pacing.query_ms;
-        if hi == 0 {
+        if hi == 0 || self.gone.is_some() {
             return;
         }
         let ms = self.random_in(lo, hi);
@@ -2893,7 +3071,7 @@ impl Session {
             self.anomaly(AnomalyKind::TooManyStatements { count });
             pieces.truncate(persona.limits.max_statements);
         }
-        if pieces.len() > 1 {
+        if pieces.len() > 1 && self.gone.is_none() {
             let (whole, _) = self.statement(text);
             if let Answer::Results(rs) = self.ask(path, &whole, true, Some(&attrs)).await {
                 let c = self.classify(&whole);
@@ -2911,7 +3089,10 @@ impl Session {
             }
         }
         let n = pieces.len();
-        for (i, range) in pieces.into_iter().enumerate() {
+        let mut pieces = pieces.into_iter().enumerate();
+        // Set once a statement stops the query: those behind it are recorded, not run.
+        let mut stopped = false;
+        for (i, range) in pieces.by_ref() {
             let last = i + 1 == n;
             let (st, partial) = self.statement(text.get(range).unwrap_or_default());
             if partial {
@@ -2919,6 +3100,10 @@ impl Session {
             }
             let c = self.classify(&st);
             self.embedded_uploads(&st).await;
+            if stopped || self.gone.is_some() {
+                self.record_statement(path, &st, c, &attrs, StatementOutcome::NotRun);
+                continue;
+            }
             if let Some(file) = local_infile(&st) {
                 self.emit(MyEventKind::FileRequest {
                     kind: FileRequestKind::LocalInfile,
@@ -2934,7 +3119,8 @@ impl Session {
                     &attrs,
                     StatementOutcome::Refused { error: key.into() },
                 );
-                return Ok(());
+                stopped = true;
+                continue;
             }
             self.pace().await;
             match self.ask(path, &st, false, Some(&attrs)).await {
@@ -2942,7 +3128,7 @@ impl Session {
                     self.record_miss(path, &st, &attrs);
                     self.record_statement(path, &st, c, &attrs, StatementOutcome::Miss);
                     self.miss_error(&st);
-                    return Ok(());
+                    stopped = true;
                 }
                 Answer::Results(rs) => {
                     let source = rs.first().map(|r| r.source.clone()).unwrap_or_default();
@@ -2955,9 +3141,8 @@ impl Session {
                         StatementOutcome::Answered { source, error },
                     );
                     if error {
-                        return Ok(());
-                    }
-                    if !last {
+                        stopped = true;
+                    } else if !last {
                         self.flush().await?;
                     }
                 }
@@ -3361,6 +3546,10 @@ impl Session {
         let (st, _) = self.statement(text.as_bytes());
         let c = self.classify(&st);
         let path = QueryPath::FieldList;
+        if self.gone.is_some() {
+            self.record_statement(path, &st, c, &[], StatementOutcome::NotRun);
+            return Ok(());
+        }
         match self.ask(path, &st, false, None).await {
             Answer::Miss => {
                 self.record_miss(path, &st, &[]);
@@ -3443,6 +3632,10 @@ impl Session {
         }
         let c = self.classify(&st);
         self.embedded_uploads(&st).await;
+        if self.gone.is_some() {
+            self.record_statement(path, &st, c, &[], StatementOutcome::NotRun);
+            return Ok(());
+        }
         let params = st.param_count();
         if params > persona.limits.max_params {
             self.put_error(
@@ -3796,6 +3989,10 @@ impl Session {
         if cursor {
             self.anomaly(AnomalyKind::CursorRequested { flags: ex.flags });
         }
+        if self.gone.is_some() {
+            self.record_statement(path, &st, c, &params, StatementOutcome::NotRun);
+            return Ok(());
+        }
         self.pace().await;
         match self.ask(path, &st, false, Some(&params)).await {
             Answer::Miss => {
@@ -3915,6 +4112,8 @@ impl Session {
         let (mut affected, mut warnings) = (0u64, 0u16);
         let mut insert_id = 0u64;
         let mut info = String::new();
+        // Set once a row fails: those behind it are recorded, not run.
+        let mut stopped = false;
         for mut params in bulk.rows {
             self.truncate_params(&mut params);
             self.report_bound_secrets(&st, &params);
@@ -3932,19 +4131,25 @@ impl Session {
                     .await;
                 }
             }
+            if stopped || self.gone.is_some() {
+                self.record_statement(path, &st, c.clone(), &params, StatementOutcome::NotRun);
+                continue;
+            }
             self.pace().await;
             let rs = match self.ask(path, &st, false, Some(&params)).await {
                 Answer::Miss => {
                     self.record_miss(path, &st, &params);
-                    self.record_statement(path, &st, c, &params, StatementOutcome::Miss);
+                    self.record_statement(path, &st, c.clone(), &params, StatementOutcome::Miss);
                     self.miss_error(&st);
-                    return Ok(());
+                    stopped = true;
+                    continue;
                 }
                 Answer::Results(rs) => rs,
             };
             let Some(r) = rs.into_iter().next() else {
                 self.miss_error(&st);
-                return Ok(());
+                stopped = true;
+                continue;
             };
             let source = r.source.clone();
             let refusal = if let Some(e) = &r.error {
@@ -3962,14 +4167,15 @@ impl Session {
                 self.record_statement(
                     path,
                     &st,
-                    c,
+                    c.clone(),
                     &params,
                     StatementOutcome::Answered {
                         source,
                         error: true,
                     },
                 );
-                return Ok(());
+                stopped = true;
+                continue;
             }
             self.apply_effects(&r.effects);
             affected = affected.saturating_add(r.ok.affected_rows);
@@ -3989,6 +4195,9 @@ impl Session {
                     error: false,
                 },
             );
+        }
+        if stopped || self.gone.is_some() {
+            return Ok(());
         }
         match cfg.unit_results.as_ref().filter(|_| unit) {
             Some(cols) => {

@@ -408,7 +408,7 @@ impl Translator {
                     &self.ctx,
                     self.sequence,
                     raw,
-                    basis,
+                    Some(basis),
                     route.as_deref(),
                     extra,
                 );
@@ -465,7 +465,7 @@ impl Translator {
                     &self.ctx,
                     self.sequence,
                     format!("FunctionCall {oid}"),
-                    basis,
+                    Some(basis),
                     None,
                     extra,
                 );

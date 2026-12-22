@@ -68,7 +68,7 @@ pub fn command_event(
     ctx: &SessionCtx,
     sequence: u64,
     command_line: String,
-    basis: Basis,
+    basis: Option<Basis>,
     route: Option<&str>,
     extra: Map<String, Value>,
 ) -> Event {
@@ -84,7 +84,7 @@ pub fn command_event(
     let mut detail = CommandDetail {
         interface: Some("sql".into()),
         sequence: Some(sequence),
-        synthetic: Some(matches!(basis, Basis::Synthetic)),
+        synthetic: Some(matches!(basis, Some(Basis::Synthetic))),
         ..CommandDetail::default()
     };
     detail.extra.extend(extra);
@@ -94,7 +94,10 @@ pub fn command_event(
             process,
             detail: Some(detail),
         }));
-    annotate_response(&mut event, basis, route);
+    // Nothing was sent for a command that was not run.
+    if let Some(basis) = basis {
+        annotate_response(&mut event, basis, route);
+    }
     event
 }
 

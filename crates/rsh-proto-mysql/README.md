@@ -82,7 +82,27 @@ password path `tls`/`plain`/`rsa{padding}`), `login_complete`, `command` (name +
 `miss` (raw, normalised, literal-normalised, parameters, full session state), `file_request`
 (LOCAL INFILE path, recorded and refused), `prepared`, `variable_changed`,
 `database_changed`, `upload_start`/`upload` (origin, SHA-256, size, stored, truncated),
-`anomaly`, `timeout`, `session_end`.
+`anomaly`, `timeout`, `unanswered`, `session_end`.
+
+A statement's outcome is `not_run` when it was received and not run: an earlier statement of
+the same query (or row of the same bulk execution) failed, or the client was gone.
+
+### A client that leaves
+
+A client may send its login and every command at once and close, or reset. A reply that cannot
+be written does not end the session: `unanswered` is emitted before the first record of what
+follows, and what had been sent is read and recorded, within `limits.close_grace_ms` (default
+2000) and `limits.close_grace_bytes` (default 256 KiB). Nothing is written, asked of the
+responder or applied:
+
+- statements are `not_run`, commands get their `command` event, passwords in statements and
+  replication registration are reported as credentials, and uploads are kept;
+- `COM_CHANGE_USER` records its authentication data as a credential and logs nobody in;
+- an unfinished query is recorded with an `anomaly` (`malformed`, insufficient data);
+- an authentication round that would need an answer from the client ends the exchange.
+
+When the server ends the session itself, what it had already received behind the login is
+recorded the same way, without reading more.
 
 Modules shared verbatim with `rsh-proto-postgres`: `sqltok`, `template`, `upload`,
 `classify`, `matcher` (see cross-crate notes below).
@@ -97,7 +117,7 @@ Modules shared verbatim with `rsh-proto-postgres`: `sqltok`, `template`, `upload
 | `auth` | Plugin named in the greeting; rules (first match on connection type, users and `account: any/known/unknown` → `mysql_native_password`, `caching_sha2_password`, `sha256_password`, `mysql_clear_password`, `client_ed25519` (alias `ed25519`; never the greeting's plugin), `parsec` (needs `auth.parsec`: `iteration_factor` ≤ 6, `salt_seed_hex`), `reject`, with an error key and an optional per-rule switch scramble); switch scramble `same`/`new`; caching_sha2 fast path `never`/`when_verified`/`cached` (the handler's cache); error for a client without `PLUGIN_AUTH`; a caching_sha2 token of the wrong length: full authentication or failure; `COM_CHANGE_USER` always switches with a new scramble or only when needed; the decoy's RSA key pair (public PEM sent verbatim); `factors` (multi-factor authentication, at most two, asked at login and on `COM_CHANGE_USER`: `users`, `plugin`, `data_hex` sent in the `AuthNextFactor` packet, `answer` `password` (checked by the policy) / `token` (accepted) / `refuse`, `error`) |
 | `compression` | zlib on/off, zstd on/off (zlib wins when a client asks for both), minimum length to compress, zlib level |
 | `session` | Databases and per-user `database_access`; variables (templated value, read-only, tracked, stored value per written value, `invalid_error` for a literal outside `values`, `global_error` for `SET GLOBAL` of a session-only variable, per-variable error for SET and for `= DEFAULT` with exempt users, warnings per SET); autocommit; `implicit_transaction_words`; session-tracking switches (schema, state change, system variables, schema in the login OK); `COM_SET_OPTION` reply (EOF, OK or end packet); `COM_STATISTICS` text (`{uptime}`); parameter column definition sent after a prepare; behaviour of a prepare that misses (`error` / `accept`); `diagnostics.carry` (warning count of non-statement commands); `cursors` (server-side cursors: `max_open`, `max_bytes`, beyond which the rows are sent at once; `clear_column_flags`, `original_name_from_alias`: how columns change once materialised); `optional_metadata` (`variable`, the `none` values that leave column definitions out, `eof_without_metadata`, `unsupported_error` for a client without the capability) |
-| `limits` | Payload size and oversized action, attributes kept, statements per query, tokens, prepared statements, parameters, upload cap, total input, event text size, auth rounds |
+| `limits` | Payload size and oversized action, attributes kept, statements per query, tokens, prepared statements, parameters, upload cap, total input, event text size, auth rounds, `close_grace_ms` and `close_grace_bytes` (what is still read from a client that left) |
 | `timeouts` | Connect, wait, interactive (each with optional error and an optional session variable that overrides it), session |
 | `protocol` | Sequence number of the out-of-order error; refusal of pre-4.1 responses; command byte → error key; error for an empty packet and for a command byte without a body; `COM_INIT_DB` name cut at NUL; capability flags used for the response after TLS (`response` / `ssl_request`); `replication` (`register`, `dump`: `unknown` / `ok` / `eof` / `{error: key}`, for replication commands not in `command_errors`) |
 | `charsets` | Collation table (id, character set, name) and character sets (default collation, bytes per character); character sets a client may not name (error key, `{value}`, sent instead of authentication); variables a client collation (handshake byte, `COM_CHANGE_USER`) sets to its character set and to its collation; the results variable whose character set converts string-column metadata (number → results collation, length → characters × bytes per character); linked variables (`character_set_connection` → `collation_connection`). Empty: no change (the earlier behaviour) |
@@ -346,6 +366,8 @@ gave, held in memory within `session.cursors` limits); a cursor on a `CALL` with
 results is not opened (the rows go at once). `SELECT @x` evaluates no expression: a variable
 set from one is a string. With optional metadata `NONE`, the prepare response leaves out the
 definitions by the same rule as results (captured for results, not for a prepare).
+Input that the network had not delivered when a connection was reset is lost. Statements past
+`limits.max_statements` in one query are only counted.
 
 ## Tests
 
