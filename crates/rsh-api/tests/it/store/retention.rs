@@ -48,6 +48,9 @@ use serde_json::{Value, json};
 
 const RET: &str = "/api/v1/admin/retention";
 
+#[path = "retention_recordings.rs"]
+mod recordings;
+
 struct World {
     env: Arc<TestEnv>,
     backend: Arc<StoreBackend>,

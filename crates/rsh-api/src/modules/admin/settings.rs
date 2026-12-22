@@ -360,6 +360,34 @@ pub struct RetentionPassView {
     pub held: bool,
     /// What it could not do.
     pub problems: Vec<String>,
+    /// What the passes know of the session recordings in the captures bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recordings: Option<RecordingsView>,
+}
+
+/// What no period removes in the captures bucket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecordingsView {
+    /// Recordings whose manifest cannot be read: what they name is kept.
+    pub unreadable: u64,
+    /// Stored objects that no recording or record names, at the last whole count (counted at
+    /// most daily): recordings from before they were registered or whose last event was lost,
+    /// and files the platform built. They are never deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unnamed: Option<UnnamedObjects>,
+}
+
+/// A count of the objects that nothing names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnnamedObjects {
+    /// Objects.
+    pub objects: u64,
+    /// Their size in bytes.
+    pub bytes: u64,
+    /// When the count ended.
+    pub counted_at: Timestamp,
 }
 
 /// What settings would delete.
