@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
+use crate::modules::cases::{cover, shield};
 use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::SuppressionId;
@@ -353,11 +354,15 @@ pub(super) async fn link_case(
     {
         return Err(ApiError::invalid_field("case_id", "no such case"));
     }
-    change(&ctx, id, &if_match, "detection.alert.link_case", |a| {
+    // The alert's sessions become the case's evidence: before the link is stored.
+    let shielded = shield(&ctx).await?;
+    let linked = change(&ctx, id, &if_match, "detection.alert.link_case", |a| {
         a.case_id = Some(body.case_id);
         Ok(())
     })
-    .await
+    .await?;
+    cover(shielded, body.case_id).await?;
+    Ok(linked)
 }
 
 api_enum! {

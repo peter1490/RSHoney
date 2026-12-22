@@ -601,6 +601,7 @@ fn request(
             r.settings.clone(),
             &r.retention_etag,
         ),
+        ("previewRetention", _) => get(ADA, "/api/v1/admin/retention/preview"),
         ("holdCase", _) => post(
             ADA,
             format!("/api/v1/cases/{}/legal-hold", local().case),

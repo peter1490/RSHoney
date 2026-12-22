@@ -15,8 +15,10 @@ use rsh_api::ApiConfig;
 use rsh_api::backend::StoreBackend;
 use rsh_api::backend::lease::{Lease, LeaseRecord};
 use rsh_api::backend::retention::StoreRetention;
+use rsh_api::inventory::StandInPolicy;
 use rsh_api::modules::admin::settings::{
-    CURRENT, RetentionApplier, RetentionRecord, RetentionSettings,
+    CURRENT, RetentionApplier, RetentionCounts, RetentionGuard, RetentionPassView, RetentionRecord,
+    RetentionSettings, Shield,
 };
 use rsh_api::modules::detection::alerts::Alert;
 use rsh_api::store::Repository;
@@ -25,9 +27,7 @@ use rsh_core::event::{Dataset, Event, SessionBlock};
 use rsh_core::ids::Id;
 use rsh_core::{AlertId, CaseId, SessionId, Severity, Timestamp};
 use rsh_store::RetentionPolicy;
-use rsh_store::events::{
-    AggregateQuery, AggregateResult, Aggregation, EventBatch, Filter, TimeRange,
-};
+use rsh_store::events::{DeleteRequest, EventBatch, Filter, TimeRange};
 use rsh_store::state::StateStoreExt;
 use rsh_store::state::model::{
     Case, CaseItem, CaseItemKind, CaseStatus, Honeytoken, TokenState, TokenTrip as TripRow,
@@ -51,12 +51,27 @@ async fn world() -> World {
 async fn world_with<A: RetentionApplier>(
     port: impl FnOnce(Arc<StoreRetention>) -> Arc<A>,
 ) -> World {
+    world_of(|r| (Some(port(r.clone()) as Arc<dyn RetentionApplier>), r)).await
+}
+
+/// How often a pass runs in these worlds.
+const EVERY: Duration = Duration::from_secs(3600);
+
+/// The ports of a world: the applier (`None`: `[retention] apply = false`) and the guard.
+type Ports = (Option<Arc<dyn RetentionApplier>>, Arc<dyn RetentionGuard>);
+
+async fn world_of(ports: impl FnOnce(Arc<StoreRetention>) -> Ports) -> World {
     let env = Arc::new(TestEnv::new(common::START, 9));
     let backend = Arc::new(StoreBackend::memory(env.clone()));
-    let retention = backend.retention(RetentionPolicy::default(), Duration::from_secs(3600), 0);
-    let port = port(retention.clone());
+    let retention = backend.retention(RetentionPolicy::default(), EVERY, 0);
+    let (applier, guard) = ports(retention.clone());
     let h = Harness::build_on(backend.clone(), ApiConfig::default(), move |b| {
-        b.with_port::<dyn RetentionApplier>(port)
+        let b = b.with_port::<dyn RetentionGuard>(guard);
+        match applier {
+            Some(a) => b.with_port::<dyn RetentionApplier>(a),
+            // As the binary: the in-memory stand-in does not answer.
+            None => b.with_stand_ins(StandInPolicy::Development),
+        }
     })
     .await;
     World {
@@ -82,21 +97,20 @@ impl World {
         self.backend.events().insert(&batch).await.unwrap();
     }
 
+    /// Every event in the store, however old.
     async fn events(&self) -> u64 {
-        match self
-            .backend
-            .events()
-            .aggregate(&AggregateQuery {
-                range: TimeRange::new(self.ago(399), self.ago(0)),
-                filter: Filter::All,
-                aggregation: Aggregation::Count,
-            })
-            .await
-            .unwrap()
-        {
-            AggregateResult::Count(n) => n,
-            other => panic!("{other:?}"),
-        }
+        let all = DeleteRequest {
+            range: TimeRange::new(self.ago(3650), self.ago(0)),
+            filter: Filter::All,
+        };
+        self.backend.events().count_matching(&all).await.unwrap()
+    }
+
+    /// The first pass, which only counts, and the interval after it: the next one deletes.
+    async fn counted(&self, lease: &Lease) {
+        let record = self.pass(lease).await.unwrap();
+        assert!(record.would_delete.is_some(), "{record:?}");
+        self.env.advance(EVERY);
     }
 
     /// What the applier says is not enforced for the settings in a view.
@@ -133,13 +147,38 @@ async fn enforced_only_after_the_stores_hold_the_settings_and_a_pass_ran() {
 
     w.event(398, "expired").await;
     w.event(10, "kept").await;
+    // A rule that deletes, left by an earlier run.
+    let left = RetentionPolicy::default();
+    let store = w.backend.events();
+    store.apply_retention(&left, true).await.unwrap();
     let lease = w.lease();
+    // The first pass only counts: nothing goes, and no rule that deletes is on the store.
     let record = w.pass(&lease).await.unwrap();
+    let would = record.would_delete.unwrap();
+    assert_eq!((would.events, record.events_deleted), (1, 0), "{record:?}");
+    assert_eq!(w.events().await, 2);
+    assert!(holds_no_delete_rule(&w).await);
+    let r = w.h.get(RET, &admin).await;
+    contract.check("getRetention", &r);
+    assert_eq!(r.json["enforced"], false, "{}", r.text());
+    assert_eq!(r.json["last_pass"]["counted_only"], true, "{}", r.text());
+    assert_eq!(r.json["last_pass"]["counts"]["events"], 1, "{}", r.text());
+    // Asked again within the interval (a change woke it): it counts again.
+    w.env.advance(EVERY / 2);
+    let record = w.pass(&lease).await.unwrap();
+    assert!(record.would_delete.is_some(), "{record:?}");
+    assert_eq!(w.events().await, 2);
+
+    w.env.advance(EVERY / 2);
+    let record = w.pass(&lease).await.unwrap();
+    assert!(record.would_delete.is_none(), "{record:?}");
     assert_eq!(record.events_deleted, 1, "{record:?}");
     assert!(record.problems.is_empty(), "{record:?}");
     assert_eq!(w.events().await, 1);
     let r = w.h.get(RET, &admin).await;
+    contract.check("getRetention", &r);
     assert_eq!(r.json["enforced"], true, "{}", r.text());
+    assert_eq!(r.json["last_pass"]["counted_only"], false, "{}", r.text());
     assert!(w.why(&r.json).await.is_empty());
 
     // Another process leaves the pass to the holder of the lease.
@@ -214,6 +253,7 @@ async fn evidence_of_cases_on_hold_is_not_deleted() {
     state.create("test", &item).await.unwrap();
 
     let lease = w.lease();
+    w.counted(&lease).await;
     let record = w.pass(&lease).await.unwrap();
     assert!(record.held, "{record:?}");
     assert_eq!(record.events_deleted, 1, "{record:?}");
@@ -287,9 +327,9 @@ impl RetentionApplier for Half {
     fn apply<'a>(
         &'a self,
         s: &'a RetentionSettings,
-    ) -> rsh_base::BoxFuture<'a, Result<(), String>> {
+    ) -> rsh_base::BoxFuture<'a, Result<Shield, String>> {
         Box::pin(async move {
-            self.0.apply(s).await?;
+            drop(self.0.apply(s).await?);
             Err("captures bucket: unreachable".to_owned())
         })
     }
@@ -302,12 +342,23 @@ impl RetentionApplier for Half {
     }
 
     fn baseline(&self) -> Option<RetentionSettings> {
-        self.0.baseline()
+        RetentionApplier::baseline(self.0.as_ref())
     }
 
     fn changed(&self) {
         self.0.changed();
     }
+}
+
+/// Whether the events store keeps the default rules with no rule that deletes events: the
+/// drift of a store that must not delete them is empty.
+async fn holds_no_delete_rule(w: &World) -> bool {
+    w.backend
+        .events()
+        .retention_drift(&RetentionPolicy::default(), false)
+        .await
+        .unwrap()
+        .is_empty()
 }
 
 /// Whether the events store holds the rules of `policy`.
@@ -326,6 +377,10 @@ async fn a_change_reported_as_failed_changes_nothing() {
     let ada = w.h.token("ada", &["admin"]);
     let bob = w.h.token("bob", &["admin"]);
     w.event(40, "forty-days").await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.pass(&lease).await.unwrap();
+    assert!(holds_rules(&w, &RetentionPolicy::default()).await);
 
     // One person, longer retention.
     let r = put(&w, &ada, |s| s["events_total_days"] = json!(500)).await;
@@ -366,9 +421,22 @@ async fn a_change_reported_as_failed_changes_nothing() {
     let r = w.h.get(RET, &ada).await;
     assert_eq!(r.json["revision"], 0, "{}", r.text());
     assert_eq!(r.json["settings"]["events_total_days"], 395);
-    // Neither the rules nor the rows took the refused periods.
+    // The store was only ever asked for the longer of the two periods, so no rule that
+    // deletes sooner reached it; the next pass puts the stored ones back.
+    assert!(
+        !holds_rules(
+            &w,
+            &RetentionPolicy {
+                events_total_days: 30,
+                events_hot_days: 30,
+                credentials_days: 30,
+                ..RetentionPolicy::default()
+            }
+        )
+        .await
+    );
+    let record = w.pass(&lease).await.unwrap();
     assert!(holds_rules(&w, &RetentionPolicy::default()).await);
-    let record = w.pass(&w.lease()).await.unwrap();
     assert_eq!(record.events_deleted, 0, "{record:?}");
     assert_eq!(w.events().await, 1);
 }
@@ -386,14 +454,14 @@ impl RetentionApplier for Overtaken {
     fn apply<'a>(
         &'a self,
         s: &'a RetentionSettings,
-    ) -> rsh_base::BoxFuture<'a, Result<(), String>> {
+    ) -> rsh_base::BoxFuture<'a, Result<Shield, String>> {
         Box::pin(async move {
-            self.inner.apply(s).await?;
+            let applied = self.inner.apply(s).await?;
             let rival = self.rival.lock().unwrap().take();
             if let Some((repo, record)) = rival {
                 repo.update(CURRENT, 1, record).await.unwrap();
             }
-            Ok(())
+            Ok(applied)
         })
     }
 
@@ -419,6 +487,9 @@ async fn a_change_overtaken_by_another_leaves_the_stored_rules() {
     .await;
     let port = slot.unwrap();
     let ada = w.h.token("ada", &["admin"]);
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.pass(&lease).await.unwrap();
     let r = put(&w, &ada, |s| s["events_total_days"] = json!(400)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let theirs = RetentionSettings {
@@ -440,6 +511,7 @@ async fn a_change_overtaken_by_another_leaves_the_stored_rules() {
         events_total_days: 700,
         ..RetentionPolicy::default()
     };
+    w.pass(&lease).await.unwrap();
     assert!(holds_rules(&w, &stored).await);
 }
 
@@ -585,11 +657,17 @@ async fn an_open_case_keeps_the_events_of_its_alerts_and_trips_and_a_closed_one_
     let case = case_with(&w, &[("alert", &alert), ("token_trip", &trip)]).await;
 
     let lease = w.lease();
+    w.counted(&lease).await;
     let record = w.pass(&lease).await.unwrap();
     assert!(record.held, "{record:?}");
     assert_eq!(record.events_deleted, 1, "{record:?}");
 
+    // Closed: kept for the legal period, then released.
     close(&w, &case).await;
+    let record = w.pass(&lease).await.unwrap();
+    assert!(record.held, "{record:?}");
+    assert_eq!(w.events().await, 2, "{record:?}");
+    w.env.advance(Duration::from_secs(396 * 86_400));
     let record = w.pass(&lease).await.unwrap();
     assert!(!record.held, "{record:?}");
     assert_eq!(w.events().await, 0, "{record:?}");
@@ -624,12 +702,18 @@ async fn a_legal_hold_is_set_by_one_administrator_and_lifted_by_two() {
     );
 
     let lease = w.lease();
+    w.counted(&lease).await;
     let record = w.pass(&lease).await.unwrap();
     assert!(record.held, "{record:?}");
     assert_eq!(w.events().await, 1, "{record:?}");
+    // The legal period of the closed case ends; the hold still keeps the evidence.
+    w.env.advance(Duration::from_secs(396 * 86_400));
+    w.pass(&lease).await.unwrap();
+    assert_eq!(w.events().await, 1);
 
     let r = release(&w, &case).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let ana = w.h.token("ana", &["analyst"]);
     let r = w.h.get(&format!("/api/v1/cases/{case}"), &ana).await;
     assert!(r.json.get("legal_hold").is_none(), "{}", r.text());
     w.pass(&lease).await.unwrap();
@@ -700,40 +784,79 @@ async fn an_approval_route_records_the_permission_of_the_change_not_the_first_on
     }
 }
 
-/// Cannot release the stored objects of a case.
-struct Stuck(Arc<StoreRetention>);
+/// The guard of a store that fails some of its work.
+struct Stuck {
+    inner: Arc<StoreRetention>,
+    /// What fails: `"shield"`, `"unmark"`, or nothing.
+    failing: std::sync::Mutex<&'static str>,
+}
 
-impl RetentionApplier for Stuck {
-    fn apply<'a>(
-        &'a self,
-        s: &'a RetentionSettings,
-    ) -> rsh_base::BoxFuture<'a, Result<(), String>> {
-        self.0.apply(s)
+impl Stuck {
+    fn new(inner: Arc<StoreRetention>, failing: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            failing: std::sync::Mutex::new(failing),
+        })
     }
 
-    fn drift<'a>(
-        &'a self,
-        s: &'a RetentionSettings,
-    ) -> rsh_base::BoxFuture<'a, Result<Vec<String>, String>> {
-        self.0.drift(s)
-    }
-
-    fn case_hold<'a>(
-        &'a self,
-        case: CaseId,
-        held: bool,
-    ) -> rsh_base::BoxFuture<'a, Result<(), String>> {
-        if held {
-            self.0.case_hold(case, true)
-        } else {
-            Box::pin(async { Err("object store: unreachable".to_owned()) })
+    fn check(&self, what: &str) -> Result<(), String> {
+        if *self.failing.lock().unwrap() == what {
+            return Err("the events store is unreachable".to_owned());
         }
+        Ok(())
     }
+}
+
+impl RetentionGuard for Stuck {
+    fn baseline(&self) -> RetentionSettings {
+        RetentionGuard::baseline(self.inner.as_ref())
+    }
+
+    fn shield(&self) -> rsh_base::BoxFuture<'_, Result<Shield, String>> {
+        Box::pin(async move {
+            self.check("shield")?;
+            self.inner.shield().await
+        })
+    }
+
+    fn cover(&self, case: CaseId) -> rsh_base::BoxFuture<'_, Result<(), String>> {
+        self.inner.cover(case)
+    }
+
+    fn unmark(&self, case: CaseId) -> rsh_base::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.check("unmark")?;
+            self.inner.unmark(case).await
+        })
+    }
+
+    fn preview<'a>(
+        &'a self,
+        s: &'a RetentionSettings,
+    ) -> rsh_base::BoxFuture<'a, Result<RetentionCounts, String>> {
+        self.inner.preview(s)
+    }
+
+    fn last_pass(&self) -> rsh_base::BoxFuture<'_, Result<Option<RetentionPassView>, String>> {
+        self.inner.last_pass()
+    }
+}
+
+/// A world whose guard fails `failing`.
+async fn stuck(failing: &'static str) -> (World, Arc<Stuck>) {
+    let mut slot = None;
+    let w = world_of(|r| {
+        let guard = Stuck::new(r.clone(), failing);
+        slot = Some(guard.clone());
+        (Some(r), guard)
+    })
+    .await;
+    (w, slot.unwrap())
 }
 
 #[tokio::test]
 async fn a_release_that_fails_leaves_the_case_held() {
-    let w = world_with(|r| Arc::new(Stuck(r))).await;
+    let (w, _guard) = stuck("unmark").await;
     let session: SessionId = Id::generate(w.env.as_ref());
     w.session_event(398, "evidence", session).await;
     let alert = w.alert(session).await;
@@ -753,6 +876,435 @@ async fn a_release_that_fails_leaves_the_case_held() {
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
     let r = w.h.get(&format!("/api/v1/cases/{case}"), &ada).await;
     assert!(r.json.get("legal_hold").is_some(), "{}", r.text());
-    w.pass(&w.lease()).await.unwrap();
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.env.advance(Duration::from_secs(396 * 86_400));
+    w.pass(&lease).await.unwrap();
     assert_eq!(w.events().await, 1);
+}
+
+/// Passes everything on, and notes what was asked beside what was stored then.
+struct Watched {
+    inner: Arc<StoreRetention>,
+    stored: std::sync::OnceLock<Arc<dyn Repository<RetentionRecord>>>,
+    asked: std::sync::Mutex<Vec<(RetentionSettings, RetentionSettings)>>,
+    woken: std::sync::atomic::AtomicUsize,
+}
+
+impl Watched {
+    fn woken(&self) -> usize {
+        self.woken.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl RetentionApplier for Watched {
+    fn apply<'a>(
+        &'a self,
+        s: &'a RetentionSettings,
+    ) -> rsh_base::BoxFuture<'a, Result<Shield, String>> {
+        Box::pin(async move {
+            if let Some(repo) = self.stored.get() {
+                let stored = repo.get(CURRENT).await.unwrap();
+                let stored = stored.map_or_else(RetentionSettings::default, |v| v.value.settings);
+                self.asked.lock().unwrap().push((s.clone(), stored));
+            }
+            self.inner.apply(s).await
+        })
+    }
+
+    fn drift<'a>(
+        &'a self,
+        s: &'a RetentionSettings,
+    ) -> rsh_base::BoxFuture<'a, Result<Vec<String>, String>> {
+        self.inner.drift(s)
+    }
+
+    fn changed(&self) {
+        self.woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.changed();
+    }
+}
+
+async fn watched() -> (World, Arc<Watched>) {
+    let mut slot = None;
+    let w = world_with(|r| {
+        let port = Arc::new(Watched {
+            inner: r,
+            stored: std::sync::OnceLock::new(),
+            asked: std::sync::Mutex::new(Vec::new()),
+            woken: std::sync::atomic::AtomicUsize::new(0),
+        });
+        slot = Some(port.clone());
+        port
+    })
+    .await;
+    let port = slot.unwrap();
+    let repo = w.h.app.port::<dyn Repository<RetentionRecord>>().unwrap();
+    assert!(port.stored.set(repo).is_ok());
+    (w, port)
+}
+
+/// The defaults with events and credentials kept `days`.
+fn kept(days: u32) -> RetentionPolicy {
+    let p = RetentionPolicy::default();
+    RetentionPolicy {
+        events_hot_days: p.events_hot_days.min(days),
+        events_total_days: days,
+        credentials_days: p.credentials_days.min(days),
+        ..p
+    }
+}
+
+#[tokio::test]
+async fn a_shorter_period_reaches_the_stores_only_once_it_is_stored() {
+    let (w, port) = watched().await;
+    let ada = w.h.token("ada", &["admin"]);
+    let bob = w.h.token("bob", &["admin"]);
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.pass(&lease).await.unwrap();
+    let r = put(&w, &ada, |s| s["events_total_days"] = json!(500)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let mut s = w.h.get(RET, &ada).await.json["settings"].clone();
+    for field in ["events_hot_days", "events_total_days", "credentials_days"] {
+        s[field] = json!(30);
+    }
+    let r =
+        w.h.post(
+            "/api/v1/admin/changes",
+            &ada,
+            json!({"change": {"kind": "retention", "settings": s}, "reason": "shorter"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let change = format!("/api/v1/admin/changes/{}", r.json["id"].as_str().unwrap());
+    let r =
+        w.h.call_with(
+            Method::POST,
+            &format!("{change}/approve"),
+            Some(&bob),
+            Some(json!({})),
+            &[("if-match", &r.etag())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let woken = port.woken();
+    let r =
+        w.h.post(&format!("{change}/execute"), &ada, json!({}))
+            .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let asked = port.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    for (asked, stored) in &asked {
+        assert!(
+            asked.events_total_days >= stored.events_total_days
+                && asked.credentials_days >= stored.credentials_days,
+            "asked {asked:?} while {stored:?} was stored"
+        );
+    }
+    // The shorter periods wait for the pass the change asked for.
+    assert_eq!(port.woken(), woken + 1);
+    // (The hot period only moves rows: it is the new one.)
+    let longest = RetentionPolicy {
+        events_hot_days: 30,
+        ..kept(500)
+    };
+    assert!(holds_rules(&w, &longest).await);
+    w.pass(&lease).await.unwrap();
+    assert!(holds_rules(&w, &kept(30)).await);
+}
+
+#[tokio::test]
+async fn a_pass_goes_by_the_settings_stored_while_it_waited_its_turn() {
+    let w = world().await;
+    w.event(40, "forty-days").await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    let repo = w.h.app.port::<dyn Repository<RetentionRecord>>().unwrap();
+    let record = |policy: &RetentionPolicy| RetentionRecord {
+        settings: rsh_api::backend::retention::settings_of(policy),
+        updated_at: w.ago(0),
+        updated_by: "bob".to_owned(),
+        approval: None,
+    };
+    repo.insert(CURRENT, record(&kept(30))).await.unwrap();
+
+    // The pass starts while a change is being made, and waits for it.
+    let shield = w.retention.shield().await.unwrap();
+    let pass = tokio::spawn({
+        let (retention, repo) = (w.retention.clone(), repo.clone());
+        async move { retention.pass(repo.as_ref(), &lease).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let longer = record(&RetentionPolicy::default());
+    repo.update(CURRENT, 1, longer).await.unwrap();
+    drop(shield);
+
+    let record = pass.await.unwrap().unwrap().unwrap();
+    assert_eq!(record.events_deleted, 0, "{record:?}");
+    assert_eq!(w.events().await, 1);
+    assert!(holds_rules(&w, &RetentionPolicy::default()).await);
+}
+
+#[tokio::test]
+async fn closing_a_case_dates_its_evidence_and_releases_nothing() {
+    let (w, port) = watched().await;
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(398, "evidence", session).await;
+    let alert = w.alert(session).await;
+    let case = case_with(&w, &[("alert", &alert)]).await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.pass(&lease).await.unwrap();
+    let woken = port.woken();
+
+    close(&w, &case).await;
+    // Nothing asked the passes to look now.
+    assert_eq!(port.woken(), woken);
+    let ana = w.h.token("ana", &["analyst"]);
+    let path = format!("/api/v1/cases/{case}");
+    let r = w.h.get(&path, &ana).await;
+    let at = |name: &str| -> Timestamp { serde_json::from_value(r.json[name].clone()).unwrap() };
+    assert_eq!(
+        at("retain_until"),
+        at("closed_at")
+            .checked_add(Duration::from_secs(395 * 86_400))
+            .unwrap(),
+        "{}",
+        r.text()
+    );
+    w.pass(&lease).await.unwrap();
+    assert_eq!(w.events().await, 1);
+
+    let r =
+        w.h.call_with(
+            Method::PATCH,
+            &path,
+            Some(&ana),
+            Some(json!({"status": "investigating"})),
+            &[("if-match", &r.etag())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.json.get("retain_until").is_none(), "{}", r.text());
+}
+
+/// Leaves a delete rule on the events store, as a pass with nothing to keep does.
+async fn arm(w: &World) {
+    let policy = RetentionPolicy::default();
+    w.backend
+        .events()
+        .apply_retention(&policy, true)
+        .await
+        .unwrap();
+    assert!(holds_rules(w, &policy).await);
+}
+
+/// What makes data evidence, one call each, as `(name, method, path, body, etag of)`.
+async fn take_evidence(w: &World, session: SessionId) -> Vec<(&'static str, common::Resp)> {
+    let ada = w.h.token("ada", &["admin"]);
+    let ana = w.h.token("ana", &["analyst"]);
+    let alert = w.alert(session).await;
+    let other = case_with(w, &[]).await;
+    let closed = case_with(w, &[]).await;
+    close(w, &closed).await;
+    let mut out = Vec::new();
+
+    arm(w).await;
+    let r =
+        w.h.post(
+            &format!("/api/v1/sessions/{session}/actions/open_case"),
+            &ana,
+            json!({"title": "from a session"}),
+        )
+        .await;
+    out.push(("openCase", r));
+    out.push(("after openCase", rules(w).await));
+
+    arm(w).await;
+    let r =
+        w.h.post(
+            &format!("/api/v1/cases/{other}/items"),
+            &ana,
+            json!({"kind": "session", "ref_id": session}),
+        )
+        .await;
+    out.push(("addCaseItem", r));
+    out.push(("after addCaseItem", rules(w).await));
+
+    arm(w).await;
+    let path = format!("/api/v1/alerts/{alert}");
+    let etag = w.h.get(&path, &ana).await.etag();
+    let r =
+        w.h.call_with(
+            Method::POST,
+            &format!("{path}/case"),
+            Some(&ana),
+            Some(json!({"case_id": other})),
+            &[("if-match", &etag)],
+        )
+        .await;
+    out.push(("linkAlertToCase", r));
+    out.push(("after linkAlertToCase", rules(w).await));
+
+    arm(w).await;
+    let r =
+        w.h.post(
+            &format!("/api/v1/cases/{other}/legal-hold"),
+            &ada,
+            json!({"reason": "complaint"}),
+        )
+        .await;
+    out.push(("holdCase", r));
+    out.push(("after holdCase", rules(w).await));
+
+    arm(w).await;
+    let path = format!("/api/v1/cases/{closed}");
+    let etag = w.h.get(&path, &ana).await.etag();
+    let r =
+        w.h.call_with(
+            Method::PATCH,
+            &path,
+            Some(&ana),
+            Some(json!({"status": "investigating"})),
+            &[("if-match", &etag)],
+        )
+        .await;
+    out.push(("reopen", r));
+    out.push(("after reopen", rules(w).await));
+    out
+}
+
+/// Whether a delete rule is left, as a status: 200 none, 418 one is.
+async fn rules(w: &World) -> common::Resp {
+    let gone = holds_no_delete_rule(w).await;
+    common::Resp {
+        status: if gone {
+            StatusCode::OK
+        } else {
+            StatusCode::IM_A_TEAPOT
+        },
+        headers: http::HeaderMap::new(),
+        json: Value::Null,
+        bytes: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn no_delete_rule_outlives_the_call_that_takes_evidence() {
+    let w = world().await;
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(0, "recent", session).await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    for (what, r) in take_evidence(&w, session).await {
+        assert!(r.status.is_success(), "{what}: {} {}", r.status, r.text());
+    }
+}
+
+#[tokio::test]
+async fn evidence_is_not_taken_when_the_stores_cannot_be_told_to_keep_it() {
+    let (w, _guard) = stuck("shield").await;
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(0, "recent", session).await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    let ana = w.h.token("ana", &["analyst"]);
+    let before = w.h.get("/api/v1/cases", &ana).await.json["items"]
+        .as_array()
+        .unwrap()
+        .len();
+    for (what, r) in take_evidence(&w, session).await {
+        if what.starts_with("after") {
+            // Nothing was changed, the rule included.
+            assert_eq!(r.status, StatusCode::IM_A_TEAPOT, "{what}");
+        } else {
+            assert_eq!(
+                r.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{what}: {}",
+                r.text()
+            );
+        }
+    }
+    let cases = w.h.get("/api/v1/cases", &ana).await;
+    let cases = cases.json["items"].as_array().unwrap().clone();
+    // The two the test itself made, and none from the session.
+    assert_eq!(cases.len(), before + 2, "{cases:?}");
+    for case in cases {
+        let path = format!("/api/v1/cases/{}", case["id"].as_str().unwrap());
+        let r = w.h.get(&path, &ana).await;
+        assert!(r.json.get("legal_hold").is_none(), "{}", r.text());
+        assert_eq!(r.json["items"].as_array().map_or(0, Vec::len), 0);
+    }
+    let r = w.h.get("/api/v1/alerts", &ana).await;
+    assert!(r.json["items"][0].get("case_id").is_none(), "{}", r.text());
+}
+
+#[tokio::test]
+async fn holds_are_recorded_and_enforced_when_retention_is_not_applied() {
+    let w = world_of(|r| (None, r)).await;
+    let admin = w.h.token("ada", &["admin"]);
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(398, "evidence", session).await;
+    let alert = w.alert(session).await;
+    let case = case_with(&w, &[("alert", &alert)]).await;
+
+    // A server started without `apply` takes off what an earlier one left.
+    arm(&w).await;
+    w.retention.prepare(false).await.unwrap();
+    assert!(holds_no_delete_rule(&w).await);
+
+    let r = put(&w, &admin, |s| s["events_total_days"] = json!(500)).await;
+    assert_eq!(r.code(), "not_configured", "{}", r.text());
+    let r = w.h.get(RET, &admin).await;
+    assert_eq!(r.json["enforced"], false, "{}", r.text());
+    assert!(r.json.get("last_pass").is_none(), "{}", r.text());
+
+    let r =
+        w.h.post(
+            &format!("/api/v1/cases/{case}/legal-hold"),
+            &admin,
+            json!({"reason": "police complaint"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json["legal_hold"]["reason"], "police complaint");
+    let r = release(&w, &case).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(w.events().await, 1);
+}
+
+#[tokio::test]
+async fn what_shorter_periods_would_delete_is_counted_before_they_are_stored() {
+    let w = world().await;
+    let admin = w.h.token("ada", &["admin"]);
+    w.event(40, "forty-days").await;
+    w.event(398, "old").await;
+    let contract = w.h.contract();
+    let preview = format!("{RET}/preview");
+    let r = w.h.get(&preview, &admin).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    contract.check("previewRetention", &r);
+    assert_eq!(r.json["would_delete"]["events"], 1, "{}", r.text());
+    let r =
+        w.h.get(&format!("{preview}?events_total_days=30"), &admin)
+            .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    contract.check("previewRetention", &r);
+    assert_eq!(r.json["would_delete"]["events"], 2, "{}", r.text());
+    assert_eq!(r.json["settings"]["events_total_days"], 30);
+    assert_eq!(r.json["settings"]["events_hot_days"], 30);
+    // Counted only.
+    assert_eq!(w.events().await, 2);
+    assert_eq!(w.h.get(RET, &admin).await.json["revision"], 0);
+    let r =
+        w.h.get(&format!("{preview}?events_total_days=0"), &admin)
+            .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    let viewer = w.h.token("vic", &["viewer"]);
+    let r = w.h.get(&preview, &viewer).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 }

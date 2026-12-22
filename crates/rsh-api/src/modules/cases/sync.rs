@@ -22,9 +22,10 @@ use serde_json::json;
 
 use super::model::{Case, CaseItem, CaseStatus, ExternalLink};
 use super::ports::{CaseToolSync, RemoteCase};
-use super::{changed, check_assignee, head, load, port_down, repo};
+use super::{changed, check_assignee, cover, head, kept_until, load, port_down, repo, shield};
 use crate::app::{AppState, Ctx};
 use crate::audit::AuditEvent;
+use crate::modules::admin::settings::settings_in_force;
 use crate::authz::Permission;
 use crate::backend::lease::{Lease, LeaseRecord};
 use crate::error::{ApiError, clip};
@@ -98,6 +99,7 @@ fn merged(old: &Case, taken: &Case, mut fresh: Case, at: Timestamp, tool_actor: 
     if taken.status != old.status && fresh.status == old.status {
         fresh.status = taken.status;
         fresh.closed_at = taken.closed_at;
+        fresh.retain_until = taken.retain_until;
         fresh.resolution = taken.resolution.clone();
         fresh.record(
             at,
@@ -167,6 +169,7 @@ pub(crate) async fn synchronise(
         }
     }
 
+    let legal_days = settings_in_force(ctx).await?.case_legal_days;
     let mut next = cur.value.clone();
     let mut applied = Vec::new();
     if let Some(remote) = &before {
@@ -183,11 +186,13 @@ pub(crate) async fn synchronise(
         {
             if s == CaseStatus::Closed {
                 next.closed_at = Some(now);
+                next.retain_until = kept_until(now, legal_days);
                 if next.resolution.is_none() {
                     next.resolution = Some(format!("Closed in {system}."));
                 }
             } else {
                 next.closed_at = None;
+                next.retain_until = None;
                 next.resolution = None;
             }
             next.status = s;
@@ -271,21 +276,35 @@ pub(crate) async fn synchronise(
     write.record(now, &by, "synced", Some(done.clone()));
     let mut revision = cur.revision;
     let mut tries = 0usize;
-    let written = loop {
-        match repo(ctx)?.update(&key, revision, write).await {
-            Err(StoreError::Conflict { .. }) if tries < WRITE_TRIES => {
-                tries = tries.saturating_add(1);
-                let fresh = load(ctx, id).await?;
-                revision = fresh.revision;
-                write = merged(&cur.value, &next, fresh.value, now, &tool_actor);
-                // What went to the tool is the case as it was: the next pass sends the rest.
-                write.external = Some(ExternalLink {
-                    synced_at: cur.value.updated_at,
-                    ..link.clone()
-                });
-                write.record(now, &by, "synced", Some(done.clone()));
-            }
-            other => break other,
+    // A case the tool reopens is evidence again: before it is stored.
+    let reopens = cur.value.status == CaseStatus::Closed && next.status != CaseStatus::Closed;
+    let may_write = if reopens {
+        shield(ctx).await
+    } else {
+        Ok(None)
+    };
+    let (shielded, written) = match may_write {
+        Err(e) => (None, Err(e)),
+        Ok(shielded) => {
+            let written = loop {
+                match repo(ctx)?.update(&key, revision, write).await {
+                    Err(StoreError::Conflict { .. }) if tries < WRITE_TRIES => {
+                        tries = tries.saturating_add(1);
+                        let fresh = load(ctx, id).await?;
+                        revision = fresh.revision;
+                        write = merged(&cur.value, &next, fresh.value, now, &tool_actor);
+                        // What went to the tool is the case as it was: the next pass sends
+                        // the rest.
+                        write.external = Some(ExternalLink {
+                            synced_at: cur.value.updated_at,
+                            ..link.clone()
+                        });
+                        write.record(now, &by, "synced", Some(done.clone()));
+                    }
+                    other => break other,
+                }
+            };
+            (shielded, written.map_err(changed))
         }
     };
     let version = match written {
@@ -300,10 +319,11 @@ pub(crate) async fn synchronise(
                 };
                 remember(states.as_ref(), &key, stored.as_ref(), kept).await?;
             }
-            return Err(changed(e));
+            return Err(e);
         }
     };
     remember(states.as_ref(), &key, stored.as_ref(), agreed).await?;
+    cover(shielded, id).await?;
     if let Some(e) = comments_failed {
         tracing::error!(case = %id, error = %e, "comments not added to the case tool");
         return Err(ApiError::unavailable()

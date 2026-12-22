@@ -17,7 +17,7 @@ use crate::modules::actors::store::ClusterPort;
 use crate::modules::admin::backups::BackupRunner;
 use crate::modules::admin::integrations::AuditForwarder;
 use crate::modules::admin::pipeline::PipelineMaintenance;
-use crate::modules::admin::settings::{RetentionApplier, SsoApplier};
+use crate::modules::admin::settings::{RetentionApplier, RetentionGuard, SsoApplier};
 use crate::modules::artifacts::model::{
     ArchiveBuilder, ArtifactCatalog, CtiSink, SampleVault, ShareSettings,
 };
@@ -228,6 +228,9 @@ capabilities! {
         "no fidelity lab is configured on this server; nothing was queued or scored";
     RETENTION = "retention":
         "this server cannot apply retention settings to the stores; nothing was changed";
+    EVIDENCE_HOLDS = "evidence_holds":
+        "this server has no store in which evidence could be held or counted; nothing was \
+         changed";
     SINGLE_SIGN_ON = "single_sign_on":
         "single sign-on is set in the server's own configuration file and cannot be changed \
          here; nothing was changed";
@@ -315,7 +318,13 @@ pub const REFUSALS: &[(Capability, &[Refusal])] = &[
             only("executeAdminChange", "change.kind", "retention"),
             only("createApproval", "kind", "admin.retention_below_floor"),
             only("executeApproval", "kind", "admin.retention_below_floor"),
+        ],
+    ),
+    (
+        EVIDENCE_HOLDS,
+        &[
             all("holdCase"),
+            all("previewRetention"),
             only("requestAdminChange", "change.kind", "legal_hold_release"),
             only("executeAdminChange", "change.kind", "legal_hold_release"),
             only("createApproval", "kind", "admin.legal_hold_release"),
@@ -522,6 +531,7 @@ pub fn classify(id: TypeId) -> Option<PortClass> {
         Missing(LAB_REPLAY) => [dyn LabReplayQueue],
         Missing(FIDELITY_LAB) => [dyn FidelityLab],
         Missing(RETENTION) => [dyn RetentionApplier],
+        Missing(EVIDENCE_HOLDS) => [dyn RetentionGuard],
         Missing(SINGLE_SIGN_ON) => [dyn SsoApplier],
         Missing(AUDIT_FORWARDING) => [dyn AuditForwarder],
         Missing(LIVE_ALERT_CONFIG) => [dyn LiveAlertConfig],

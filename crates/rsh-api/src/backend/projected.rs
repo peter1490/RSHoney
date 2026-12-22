@@ -3,7 +3,7 @@
 //!
 //! | API record | Table | Notes |
 //! |---|---|---|
-//! | `Case` | `cases`, `case_items` | items follow the record (added and removed); a token-trip item is the `session` item of the trip, else the `event` item that recorded it, else not projected; an artifact item is an `object` item by digest; an unset severity is `informational`; `legal_hold` follows the record, `retain_until` is kept as other components set it |
+//! | `Case` | `cases`, `case_items` | items follow the record (added and removed); a token-trip item is the `session` item of the trip, else the `event` item that recorded it, else not projected; an artifact item is an `object` item by digest; an unset severity is `informational`; `legal_hold` and `retain_until` follow the record |
 //! | `Stored<SavedSearch>` | `saved_searches` | owner = creator; `query` = `{operation_id, q, sort}` |
 //! | `Stored<Suppression>` | `suppression_rules` | `matcher` = `{filter}` |
 //! | `IntegrationRecord` | `integrations` | `config` = endpoint, audit forwarding, plain settings and the names of the secrets (never the sealed values) |
@@ -273,9 +273,6 @@ impl Projection<Case> for CaseProjection {
             };
             let id = id_of(uuid)?;
             let existing = current(p, CaseRow::TABLE, uuid).await?;
-            let kept = existing
-                .as_ref()
-                .and_then(|r| CaseRow::from_row(id, r.values.clone()).ok());
             let mut ops = Vec::new();
             let assignee = match v.assignee.as_deref() {
                 Some(a) => user_of(p, a, &mut ops).await?,
@@ -290,7 +287,7 @@ impl Projection<Case> for CaseProjection {
                 assignee,
                 legal_hold: v.legal_hold.is_some(),
                 closed_at: v.closed_at,
-                retain_until: kept.and_then(|k| k.retain_until),
+                retain_until: v.retain_until,
             };
             ops.extend(write(CaseRow::TABLE, existing.as_ref(), uuid, row.to_row()));
             let have = case_items(

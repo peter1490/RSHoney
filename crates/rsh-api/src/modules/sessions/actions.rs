@@ -44,6 +44,7 @@ use crate::authz::Permission;
 use crate::error::{ApiError, ErrorCode};
 use crate::ids::{FeedEntryId, LabReplayId, PinId, RuleDraftId};
 use crate::macros::api_enum;
+use crate::modules::cases::{cover, shield};
 use crate::modules::detection::drafts::{DraftFormat, DraftSource, DraftSpec, create_draft};
 use crate::modules::detection::routing::{Cidr, KnownScanner, cidr_contains, parse_cidr};
 use crate::modules::fleet::model::{KillSwitch, KillSwitchScope, KillSwitchState};
@@ -1012,6 +1013,8 @@ async fn open_case(
         at: ctx.now(),
         reason,
     };
+    // The case is opened on this session: its events are evidence before it is stored.
+    let shielded = shield(ctx).await?;
     // Staged: committed with the case on a transactional store.
     ctx.audit_write(audit_for(action, id, json!({ "case": case })))
         .await?;
@@ -1020,6 +1023,7 @@ async fn open_case(
         .open(req, case)
         .await
         .map_err(port_down)?;
+    cover(shielded, case).await?;
     let mut out = SessionActionResult::new(action, id, ActionStatus::Done);
     out.case_id = Some(case);
     Ok(out)

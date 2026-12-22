@@ -159,6 +159,10 @@ pub struct Case {
     /// Closing time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<Timestamp>,
+    /// Evidence of a closed case is kept until this: the closure plus the legal period of the
+    /// retention settings (`case_legal_days`) at the time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_until: Option<Timestamp>,
     /// Legal hold, when one is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legal_hold: Option<LegalHold>,

@@ -258,6 +258,7 @@ fn settings_routes(r: &mut Registrar) {
     );
     r.repository::<s::SsoRecord>("sso_record", 1);
     r.port(|| Arc::new(s::MemoryRetentionApplier::default()) as Arc<dyn s::RetentionApplier>);
+    r.port(|| Arc::new(s::MemoryRetentionGuard) as Arc<dyn s::RetentionGuard>);
     r.port(|| Arc::new(s::MemorySsoApplier::default()) as Arc<dyn s::SsoApplier>);
     r.add(
         Op::get("/api/v1/admin/retention", "getRetention", MANAGE)
@@ -282,6 +283,23 @@ fn settings_routes(r: &mut Registrar) {
             .error(ErrorCode::ApprovalRequired)
         .error(crate::error::ErrorCode::NotConfigured),
         s::replace_retention,
+    );
+    r.add(
+        Op::get(
+            "/api/v1/admin/retention/preview",
+            "previewRetention",
+            MANAGE,
+        )
+        .summary("Count what retention settings would delete now")
+        .describe(
+            "Nothing is changed or deleted. Periods left out are those in force. To be read \
+             before a period is shortened: the next expiry pass after the change deletes that \
+             much.",
+        )
+        .query::<s::RetentionPreviewParams>()
+        .ok::<s::RetentionPreview>(200, "The counts.")
+        .error(ErrorCode::NotConfigured),
+        s::preview_retention,
     );
     r.add(
         Op::get("/api/v1/admin/sso", "getSsoSettings", MANAGE)

@@ -36,7 +36,7 @@ use crate::etag::{IfMatch, etag};
 use crate::ids::{CaseItemId, EvidenceExportId, NoteId, TokenTripId};
 use crate::list::eval::select;
 use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
-use crate::modules::admin::settings::RetentionApplier;
+use crate::modules::admin::settings::{RetentionGuard, Shield, settings_in_force};
 use crate::modules::detection::alerts::Alert;
 use crate::modules::sessions::model::SessionStore;
 use crate::modules::shared::repo_source;
@@ -156,6 +156,7 @@ impl CaseDirectory for RepoCaseDirectory {
                 external: None,
                 resolution: None,
                 closed_at: None,
+                retain_until: None,
                 legal_hold: None,
                 created_by: case.by.clone(),
                 created_at: case.at,
@@ -573,6 +574,7 @@ async fn create_case(ctx: Ctx, ApiJson(body): ApiJson<NewCase>) -> Result<Respon
         external: None,
         resolution: None,
         closed_at: None,
+        retain_until: None,
         legal_hold: None,
         created_by: by.clone(),
         created_at: now,
@@ -592,12 +594,20 @@ async fn get_case(ctx: Ctx, ApiPath(id): ApiPath<CaseId>) -> Result<Response, Ap
     Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
 }
 
-/// Applies `body` to `case`, recording each change; whether anything changed.
+/// Until when the evidence of a case closed at `closed` is kept.
+fn kept_until(closed: Timestamp, legal_days: u32) -> Option<Timestamp> {
+    let period = std::time::Duration::from_secs(u64::from(legal_days).saturating_mul(86_400));
+    closed.checked_add(period)
+}
+
+/// Applies `body` to `case`, recording each change; whether anything changed. A case closed
+/// here records that its evidence is kept `legal_days` more.
 fn apply_update(
     case: &mut Case,
     body: UpdateCase,
     now: Timestamp,
     by: &str,
+    legal_days: u32,
 ) -> Result<bool, ApiError> {
     let before = case.clone();
     if let Some(t) = body.title {
@@ -646,10 +656,12 @@ fn apply_update(
             };
             case.resolution = Some(r.trim().to_owned());
             case.closed_at = Some(now);
+            case.retain_until = kept_until(now, legal_days);
         }
         (_, s) => {
             case.resolution = None;
             case.closed_at = None;
+            case.retain_until = None;
             case.status = s;
         }
     }
@@ -693,9 +705,19 @@ async fn update_case(
     let key = id.to_string();
     if_match.check(&etag("case", &key, cur.revision))?;
     let mut next = cur.value.clone();
-    if !apply_update(&mut next, body, ctx.now(), &ctx.principal().id)? {
+    let legal_days = settings_in_force(&ctx).await?.case_legal_days;
+    if !apply_update(
+        &mut next,
+        body,
+        ctx.now(),
+        &ctx.principal().id,
+        legal_days,
+    )? {
         return Err(ApiError::invalid_field("body", "nothing to change"));
     }
+    // A case reopened is evidence again. A case closed releases nothing now.
+    let reopened = cur.value.status == CaseStatus::Closed && next.status != CaseStatus::Closed;
+    let shielded = if reopened { shield(&ctx).await? } else { None };
     ctx.audit_write(
         AuditEvent::object("case", &key)
             .before(&head(&cur.value))
@@ -703,17 +725,42 @@ async fn update_case(
     )
     .await?;
     let v = CaseView::of(repo(&ctx)?.update(&key, cur.revision, next).await?);
-    // A case reopened is evidence again.
-    evidence_changed(&ctx);
+    cover(shielded, id).await?;
     Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
 }
 
-/// Tells retention to look again: what a case refers to is evidence, and a rule of the events
-/// store could delete it before the next pass.
-fn evidence_changed(ctx: &Ctx) {
-    if let Some(retention) = ctx.state.port::<dyn RetentionApplier>() {
-        retention.changed();
+/// What keeps the stores from deleting while evidence is being recorded.
+pub(crate) type Shielded = Option<(Arc<dyn RetentionGuard>, Shield)>;
+
+/// Before a change that makes data a case's evidence is stored: from here on no rule of a
+/// store deletes it. `None` where nothing can delete (no store behind this server). On an
+/// error nothing is to be stored.
+pub(crate) async fn shield(ctx: &Ctx) -> Result<Shielded, ApiError> {
+    let Some(guard) = ctx.state.port::<dyn RetentionGuard>() else {
+        return Ok(None);
+    };
+    match guard.shield().await {
+        Ok(shield) => Ok(Some((guard, shield))),
+        Err(e) => {
+            tracing::error!(error = %e, "the stores cannot be told to keep evidence");
+            Err(ApiError::unavailable()
+                .detail("the stores could not be told to keep this evidence: nothing changed"))
+        }
     }
+}
+
+/// Once the change of `case` is stored: the holds and tags of its stored files.
+pub(crate) async fn cover(shielded: Shielded, case: CaseId) -> Result<(), ApiError> {
+    let Some((guard, _shield)) = shielded else {
+        return Ok(());
+    };
+    guard.cover(case).await.map_err(|e| {
+        tracing::error!(error = %e, %case, "stored files of a case are not marked");
+        ApiError::unavailable().detail(
+            "the change is recorded and the evidence is kept, but its stored files could not be \
+             marked; `holdCase` does that again for a case on hold",
+        )
+    })
 }
 
 async fn hold_case(
@@ -723,7 +770,7 @@ async fn hold_case(
 ) -> Result<Response, ApiError> {
     check_text("reason", &body.reason, 1, 1000)?;
     // Before the record says so: nothing would carry it to the stores.
-    let retention = ctx.port::<dyn RetentionApplier>()?;
+    ctx.port::<dyn RetentionGuard>()?;
     let cur = load(&ctx, id).await?;
     let key = id.to_string();
     // Said again on a held case: the hold stays as it is, its objects are marked again.
@@ -744,6 +791,7 @@ async fn hold_case(
             Some(body.reason.trim().to_owned()),
         );
     }
+    let shielded = shield(&ctx).await?;
     ctx.audit_write(
         AuditEvent::object("case", &key)
             .action("cases.hold.set")
@@ -759,13 +807,7 @@ async fn hold_case(
             .await
             .map_err(changed)?
     };
-    retention.case_hold(id, true).await.map_err(|e| {
-        tracing::error!(error = %e, "stored objects of a held case are not marked");
-        ApiError::unavailable().detail(
-            "the hold is recorded and retention keeps the evidence, but the stored objects \
-             could not be marked: repeat the request",
-        )
-    })?;
+    cover(shielded, id).await?;
     let v = CaseView::of(v);
     Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
 }
@@ -780,16 +822,17 @@ pub(crate) async fn hold_revision(ctx: &Ctx, id: CaseId) -> Result<Option<u64>, 
 }
 
 /// Lifts the hold of revision `hold` on case `id`; the caller has had it approved and audited.
-/// The stored objects are released first: a release that fails leaves the case held.
+/// The stored objects are released first, while the case still reads as held: a release that
+/// fails leaves the case held. What the lifted hold kept goes with a later pass.
 pub(crate) async fn release_hold(ctx: &Ctx, id: CaseId, hold: u64) -> Result<(), ApiError> {
-    let retention = ctx.port::<dyn RetentionApplier>()?;
+    let guard = ctx.port::<dyn RetentionGuard>()?;
     let cur = load(ctx, id).await?;
     if hold_revision(ctx, id).await? != Some(hold) {
         return Err(ApiError::new(ErrorCode::PreconditionFailed));
     }
-    if let Err(e) = retention.case_hold(id, false).await {
+    if let Err(e) = guard.unmark(id).await {
         tracing::error!(error = %e, "stored objects of a case could not be released");
-        hold_again(retention.as_ref(), id).await;
+        hold_again(guard.as_ref(), id).await;
         return Err(ApiError::unavailable()
             .detail("the stored objects could not be released: the hold stays"));
     }
@@ -799,16 +842,15 @@ pub(crate) async fn release_hold(ctx: &Ctx, id: CaseId, hold: u64) -> Result<(),
     next.legal_hold = None;
     next.record(now, &by, "legal_hold_lifted", None);
     if let Err(e) = repo(ctx)?.update(&id.to_string(), cur.revision, next).await {
-        hold_again(retention.as_ref(), id).await;
+        hold_again(guard.as_ref(), id).await;
         return Err(changed(e));
     }
-    retention.changed();
     Ok(())
 }
 
 /// Puts the hold back on the stored objects after a release that was not recorded.
-async fn hold_again(retention: &dyn RetentionApplier, id: CaseId) {
-    if let Err(e) = retention.case_hold(id, true).await {
+async fn hold_again(guard: &dyn RetentionGuard, id: CaseId) {
+    if let Err(e) = guard.cover(id).await {
         tracing::error!(error = %e, "stored objects of a held case are not marked");
     }
 }
@@ -918,6 +960,10 @@ async fn add_item(
     };
     next.record(now, &by, "item_added", Some(detail));
     let key = id.to_string();
+    let shielded = match item.kind {
+        CaseItemKind::Note => None,
+        _ => shield(&ctx).await?,
+    };
     ctx.audit_write(
         AuditEvent::object("case", &key)
             .after(&item)
@@ -928,7 +974,7 @@ async fn add_item(
         .update(&key, cur.revision, next)
         .await
         .map_err(changed)?;
-    evidence_changed(&ctx);
+    cover(shielded, id).await?;
     let out = CaseItemAdded {
         case_id: id,
         item,
@@ -1161,6 +1207,7 @@ mod tests {
             external: None,
             resolution: None,
             closed_at: None,
+            retain_until: None,
             legal_hold: None,
             created_by: "user:a".into(),
             created_at: t,
@@ -1177,22 +1224,25 @@ mod tests {
             status: Some(CaseStatus::Closed),
             ..UpdateCase::default()
         };
-        assert!(apply_update(&mut c, close, now, "user:b").is_err());
+        assert!(apply_update(&mut c, close, now, "user:b", 395).is_err());
         let close = UpdateCase {
             status: Some(CaseStatus::Closed),
             resolution: Some("done".into()),
             ..UpdateCase::default()
         };
-        assert_eq!(apply_update(&mut c, close, now, "user:b").ok(), Some(true));
+        assert_eq!(apply_update(&mut c, close, now, "user:b", 395).ok(), Some(true));
         assert_eq!(c.status, CaseStatus::Closed);
         assert_eq!(c.closed_at, Some(now));
+        assert_eq!(c.retain_until, kept_until(now, 395));
+        assert!(c.retain_until > c.closed_at);
         let reopen = UpdateCase {
             status: Some(CaseStatus::Investigating),
             ..UpdateCase::default()
         };
-        assert_eq!(apply_update(&mut c, reopen, now, "user:b").ok(), Some(true));
+        assert_eq!(apply_update(&mut c, reopen, now, "user:b", 395).ok(), Some(true));
         assert_eq!(c.resolution, None);
         assert_eq!(c.closed_at, None);
+        assert_eq!(c.retain_until, None);
         assert_eq!(
             c.timeline
                 .iter()
@@ -1204,12 +1254,12 @@ mod tests {
             status: Some(CaseStatus::Investigating),
             ..UpdateCase::default()
         };
-        assert_eq!(apply_update(&mut c, same, now, "user:b").ok(), Some(false));
+        assert_eq!(apply_update(&mut c, same, now, "user:b", 395).ok(), Some(false));
         let stray = UpdateCase {
             resolution: Some("x".into()),
             ..UpdateCase::default()
         };
-        assert!(apply_update(&mut c, stray, now, "user:b").is_err());
+        assert!(apply_update(&mut c, stray, now, "user:b", 395).is_err());
     }
 
     #[test]

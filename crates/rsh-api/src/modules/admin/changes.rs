@@ -24,7 +24,8 @@ use serde_json::json;
 use super::integrations::{ForwardingOperation, apply_forwarding, forwarding_state};
 use crate::modules::cases::{hold_revision, release_hold};
 use super::settings::{
-    CURRENT, RETENTION_KIND, RetentionApplier, RetentionSettings, SSO_KIND, SsoApplier,
+    CURRENT, RETENTION_KIND, RetentionApplier, RetentionGuard, RetentionSettings, SSO_KIND,
+    SsoApplier,
     SsoSettings, current_retention, current_sso, validate_retention, validate_sso, write_retention,
     write_sso,
 };
@@ -282,7 +283,7 @@ async fn check_change(ctx: &Ctx, change: &AdminChange) -> Result<u64, ApiError> 
             Ok(rev)
         }
         AdminChange::LegalHoldRelease { case_id } => {
-            ctx.port::<dyn RetentionApplier>()?;
+            ctx.port::<dyn RetentionGuard>()?;
             hold_revision(ctx, *case_id).await?.ok_or_else(|| {
                 ApiError::invalid_field("change.case_id", "no case with a legal hold")
             })
@@ -403,8 +404,11 @@ impl ApprovalExecutor for AdminChangeExecutor {
                 AdminChange::SsoSettings { .. } => {
                     ctx.port::<dyn SsoApplier>()?;
                 }
-                AdminChange::Retention { .. } | AdminChange::LegalHoldRelease { .. } => {
+                AdminChange::Retention { .. } => {
                     ctx.port::<dyn RetentionApplier>()?;
+                }
+                AdminChange::LegalHoldRelease { .. } => {
+                    ctx.port::<dyn RetentionGuard>()?;
                 }
                 AdminChange::AuditForwarding { .. } => {}
             }

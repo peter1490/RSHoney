@@ -518,31 +518,32 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             std::sync::Arc::new(repository),
         );
     }
-    let retention = cfg.retention.apply.then(|| {
-        let baseline = cfg
-            .stores
+    // What cases refer to is kept whether or not retention is applied.
+    let retention = backend.retention(
+        cfg.stores
             .as_ref()
             .map(|s| s.retention.clone())
-            .unwrap_or_default();
-        backend.retention(
-            baseline,
-            Duration::from_secs(cfg.retention.interval_secs),
-            cfg.retention.rebuild_days,
-        )
-    });
-    match &retention {
-        Some(r) => {
-            tracing::info!(
-                every_secs = cfg.retention.interval_secs,
-                "retention settings are applied to the stores and expired data is deleted"
-            );
-            builder = builder
-                .with_port::<dyn rsh_api::modules::admin::settings::RetentionApplier>(r.clone());
-        }
-        None => tracing::warn!(
-            "[retention] apply = false: retention settings cannot be changed here, and nothing \
-             deletes expired rows and captures from this process"
-        ),
+            .unwrap_or_default(),
+        Duration::from_secs(cfg.retention.interval_secs),
+        cfg.retention.rebuild_days,
+    );
+    builder = builder
+        .with_port::<dyn rsh_api::modules::admin::settings::RetentionGuard>(retention.clone());
+    if cfg.retention.apply {
+        tracing::info!(
+            every_secs = cfg.retention.interval_secs,
+            "retention is applied: the first pass only counts, later ones delete what is past \
+             its period and no case refers to"
+        );
+        builder = builder.with_port::<dyn rsh_api::modules::admin::settings::RetentionApplier>(
+            retention.clone(),
+        );
+    } else {
+        tracing::warn!(
+            "[retention] apply = false: nothing is deleted by age (delete rules left on the \
+             stores are removed at start), retention settings cannot be changed here; legal \
+             holds are recorded and enforced"
+        );
     }
     let scheduler = std::sync::Arc::new(rsh_api::modules::reports::schedule::ReportScheduler);
     builder = builder.with_port::<dyn rsh_api::modules::reports::ScheduleRunner>(scheduler.clone());
@@ -642,9 +643,13 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             std::future::pending(),
         ))
     });
-    // Expiry passes (stopped when the server returns; one process at a time runs them).
-    let retaining =
-        retention.map(|r| tokio::spawn(r.run(app.state().clone(), std::future::pending())));
+    // Expiry passes (stopped when the server returns; one process at a time runs them), or,
+    // without retention, the start-up that takes every delete rule off the stores.
+    let retaining = if cfg.retention.apply {
+        tokio::spawn(retention.run(app.state().clone(), std::future::pending()))
+    } else {
+        tokio::spawn(retention.keep_everything())
+    };
     // Report schedules; several processes may run them (stopped when the server returns).
     let reporting = tokio::spawn(scheduler.run(
         app.state().clone(),
@@ -675,9 +680,7 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
     }
     reporting.abort();
     backtesting.abort();
-    if let Some(t) = retaining {
-        t.abort();
-    }
+    retaining.abort();
     if let Some(t) = forwarding {
         t.abort();
     }

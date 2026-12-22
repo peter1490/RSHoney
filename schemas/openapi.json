@@ -6829,6 +6829,17 @@
               "null"
             ]
           },
+          "retain_until": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Evidence of a closed case is kept until this: the closure plus the legal period of the\nretention settings (`case_legal_days`) at the time."
+          },
           "revision": {
             "description": "Revision.",
             "format": "uint64",
@@ -24179,9 +24190,44 @@
         ],
         "type": "object"
       },
+      "RetentionCounts": {
+        "additionalProperties": false,
+        "description": "What expiry deletes, or would delete.",
+        "properties": {
+          "captures": {
+            "description": "Packet captures.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "credential_records": {
+            "description": "Attempted-credential rows.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "events": {
+            "description": "Events.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "more": {
+            "default": false,
+            "description": "A per-run limit stopped before all of them.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "events",
+          "credential_records",
+          "captures"
+        ],
+        "type": "object"
+      },
       "RetentionFloors": {
         "additionalProperties": false,
-        "description": "Floors below which a retention change takes two people.\n\nFrom docs/06 §8: events 90 days hot and 13 months in all, events of internal decoys \"as\nevents\" (13 months), attempted credentials 90 days, packet captures 30 days. The plan gives\nno period for the per-source roll-ups, the aggregates and the staging objects: their floor is\nthe default in force when nothing is set.",
+        "description": "Floors below which a retention change takes two people.\n\nFrom docs/06 §8: events 90 days hot and 13 months in all, events of internal decoys \"as\nevents\" (13 months), attempted credentials 90 days, packet captures 30 days. The plan gives\nno period for the per-source roll-ups, the aggregates, the staging objects and the legal\nperiod of closed cases: their floor is the default in force when nothing is set.",
         "properties": {
           "aggregates_days": {
             "description": "Aggregates, days.",
@@ -24191,6 +24237,12 @@
           },
           "captures_days": {
             "description": "Packet captures, days.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "case_legal_days": {
+            "description": "The legal period of closed cases, days.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -24240,7 +24292,64 @@
           "internal_events_days",
           "source_rollup_days",
           "aggregates_days",
-          "staging_days"
+          "staging_days",
+          "case_legal_days"
+        ],
+        "type": "object"
+      },
+      "RetentionPassView": {
+        "additionalProperties": false,
+        "description": "One expiry pass.",
+        "properties": {
+          "counted_only": {
+            "description": "Nothing was deleted: the counts are what would be. The first pass of a deployment only\ncounts, and deletion starts at the next scheduled one.",
+            "type": "boolean"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/RetentionCounts",
+            "description": "What it deleted, or counted."
+          },
+          "finished_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When it finished."
+          },
+          "held": {
+            "description": "Whether events that cases refer to were spared.",
+            "type": "boolean"
+          },
+          "problems": {
+            "description": "What it could not do.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "finished_at",
+          "counted_only",
+          "counts",
+          "held",
+          "problems"
+        ],
+        "type": "object"
+      },
+      "RetentionPreview": {
+        "additionalProperties": false,
+        "description": "What settings would delete.",
+        "properties": {
+          "settings": {
+            "$ref": "#/components/schemas/RetentionSettings",
+            "description": "The settings counted: those in force, with the periods of the request."
+          },
+          "would_delete": {
+            "$ref": "#/components/schemas/RetentionCounts",
+            "description": "What a pass under them would delete now."
+          }
+        },
+        "required": [
+          "settings",
+          "would_delete"
         ],
         "type": "object"
       },
@@ -24265,6 +24374,13 @@
           },
           "captures_days": {
             "description": "Packet captures of unflagged sessions, days.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "case_legal_days": {
+            "default": 395,
+            "description": "The legal period: evidence of a closed case is kept this long after the closure, days.\nA case records its date when it is closed.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -24370,6 +24486,17 @@
           "floors": {
             "$ref": "#/components/schemas/RetentionFloors",
             "description": "Floors below which a change takes two people."
+          },
+          "last_pass": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RetentionPassView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last expiry pass of the stores, when one ran."
           },
           "revision": {
             "description": "Revision (0 until first changed).",
@@ -41504,6 +41631,240 @@
           "rate_limited",
           "internal",
           "audit_missing",
+          "not_configured",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/admin/retention/preview": {
+      "get": {
+        "description": "Nothing is changed or deleted. Periods left out are those in force. To be read before a period is shortened: the next expiry pass after the change deletes that much.\n\nRequires `admin.manage` (admin).",
+        "operationId": "previewRetention",
+        "parameters": [
+          {
+            "description": "Packet captures, days.",
+            "in": "query",
+            "name": "captures_days",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "The legal period of closed cases, days.",
+            "in": "query",
+            "name": "case_legal_days",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Attempted credentials, days.",
+            "in": "query",
+            "name": "credentials_days",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Events kept in all, days.",
+            "in": "query",
+            "name": "events_total_days",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Events of internal decoys, days.",
+            "in": "query",
+            "name": "internal_events_days",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionPreview"
+                }
+              }
+            },
+            "description": "The counts."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not implemented: `not_configured`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Count what retention settings would delete now",
+        "tags": [
+          "admin"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
           "not_configured",
           "unavailable",
           "audit_unavailable",

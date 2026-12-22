@@ -7,6 +7,7 @@ use super::json_server::{self, JsonServer, Request};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,10 +16,14 @@ use http::{Method, StatusCode};
 use rsh_api::backend::lease::{Lease, LeaseRecord};
 use rsh_api::connectors::case_tool::CaseTemplate;
 use rsh_api::deploy::DeployConfig;
+use rsh_api::modules::admin::settings::{
+    RetentionCounts, RetentionGuard, RetentionPassView, RetentionSettings, Shield,
+};
 use rsh_api::modules::cases::model::{Case, CaseItem, CaseStatus};
 use rsh_api::modules::cases::ports::{CaseToolSync, MemoryCaseTool, RemoteCase};
 use rsh_api::modules::cases::sync::{PollReport, poll, poll_under};
 use rsh_api::store::Repository;
+use rsh_core::{CaseId, Timestamp};
 use serde_json::{Value, json};
 
 const TEMPLATE: &str = r#"
@@ -499,4 +504,101 @@ async fn a_poll_keeps_its_lease_while_it_works_and_stops_without_it() {
     let report = poll_under(h.app.state(), &ours).await.unwrap();
     assert_eq!(*taken.lock().unwrap(), [true]);
     assert_eq!(report.polled, 1, "{report:?}");
+}
+
+/// A guard that notes what it was asked, and cannot reach the stores while `down`.
+#[derive(Default)]
+struct Guard {
+    calls: Mutex<Vec<&'static str>>,
+    down: AtomicBool,
+}
+
+impl RetentionGuard for Guard {
+    fn baseline(&self) -> RetentionSettings {
+        RetentionSettings::default()
+    }
+
+    fn shield(&self) -> rsh_base::BoxFuture<'_, Result<Shield, String>> {
+        Box::pin(async move {
+            if self.down.load(Ordering::SeqCst) {
+                return Err("events store unreachable".to_owned());
+            }
+            self.calls.lock().unwrap().push("shield");
+            Ok(Shield::new(()))
+        })
+    }
+
+    fn cover(&self, _: CaseId) -> rsh_base::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push("cover");
+            Ok(())
+        })
+    }
+
+    fn unmark(&self, _: CaseId) -> rsh_base::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn preview<'a>(
+        &'a self,
+        _: &'a RetentionSettings,
+    ) -> rsh_base::BoxFuture<'a, Result<RetentionCounts, String>> {
+        Box::pin(async { Err("not counted here".to_owned()) })
+    }
+
+    fn last_pass(&self) -> rsh_base::BoxFuture<'_, Result<Option<RetentionPassView>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+#[tokio::test]
+async fn a_closure_from_the_tool_is_dated_and_a_reopening_protects_the_evidence_first() {
+    let tool = Arc::new(MemoryCaseTool::default());
+    let guard = Arc::new(Guard::default());
+    let ports: (Arc<dyn CaseToolSync>, Arc<dyn RetentionGuard>) = (tool.clone(), guard.clone());
+    let h = Harness::build(relaxed(), move |b| {
+        b.with_port::<dyn CaseToolSync>(ports.0)
+            .with_port::<dyn RetentionGuard>(ports.1)
+    })
+    .await;
+    let (id, key) = linked(&h, "x").await;
+    let ann = h.token("ann", &["analyst"]);
+    let case = format!("/api/v1/cases/{id}");
+    let theirs = |status| {
+        h.env.advance(Duration::from_secs(60));
+        let now = common::env_now(h.env.as_ref());
+        tool.edit_remote(&key, Some(status), None, now);
+        h.env.advance(Duration::from_secs(60));
+    };
+
+    theirs(CaseStatus::Closed);
+    assert_eq!(poll(h.app.state()).await.unwrap().failed, 0);
+    let r = h.get(&case, &ann).await;
+    let at = |name: &str| -> Timestamp { serde_json::from_value(r.json[name].clone()).unwrap() };
+    let legal = Duration::from_secs(395 * 86_400);
+    assert_eq!(
+        at("retain_until"),
+        at("closed_at").checked_add(legal).unwrap(),
+        "{}",
+        r.text()
+    );
+    assert!(
+        guard.calls.lock().unwrap().is_empty(),
+        "nothing is released"
+    );
+
+    // Reopened there while the stores cannot be told to keep the evidence: it stays closed.
+    theirs(CaseStatus::Investigating);
+    guard.down.store(true, Ordering::SeqCst);
+    assert_eq!(poll(h.app.state()).await.unwrap().failed, 1);
+    let r = h.get(&case, &ann).await;
+    assert_eq!(r.json["status"], "closed", "{}", r.text());
+
+    guard.down.store(false, Ordering::SeqCst);
+    h.env.advance(Duration::from_secs(60));
+    assert_eq!(poll(h.app.state()).await.unwrap().failed, 0);
+    let r = h.get(&case, &ann).await;
+    assert_eq!(r.json["status"], "investigating", "{}", r.text());
+    assert!(r.json.get("retain_until").is_none(), "{}", r.text());
+    assert_eq!(*guard.calls.lock().unwrap(), ["shield", "cover"]);
 }

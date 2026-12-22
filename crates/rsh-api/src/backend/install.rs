@@ -267,6 +267,15 @@ impl StoreBackend {
                 super::retention::PASSES,
                 4,
             )),
+            Arc::new(
+                super::docs::DocRepository::new(self.shared.clone(), "case", 100_000)
+                    .with_projection(Arc::new(super::projected::CaseProjection)),
+            ),
+            Arc::new(super::docs::DocRepository::new(
+                self.shared.clone(),
+                super::lease::LEASES,
+                64,
+            )),
             self.env.clone(),
             every,
             rebuild_days,
