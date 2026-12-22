@@ -8,7 +8,10 @@
 # The sensor cloud-init documents are rendered first, with the pinned OpenTofu
 # (cloudinit/main.tf: local modules only, so without network).
 #
-# Binaries: see ../bins.sh. Images: the Ansible tools image (built when absent)
+# Binaries: see ../bins.sh. They run in a Linux container and, for two key
+# commands, on this machine. Where this machine cannot run Linux binaries
+# (macOS), name its own build of rsh-edge and rsh-api in RSH_HOST_BIN_DIR.
+# Images: the Ansible tools image (built when absent)
 # and OpenTofu (pulled by digest when absent).
 # Exit 0: all pass. 77: cannot run here (Docker, cargo or the image missing).
 set -euo pipefail
@@ -39,13 +42,14 @@ done
 
 # shellcheck source=../bins.sh
 . "$HERE/../bins.sh"
+HOST_BIN=${RSH_HOST_BIN_DIR:-$BIN}
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT # it holds throw-away private keys
-"$BIN/rsh-edge" genkey "$work/farm.key" >/dev/null
-farm_public_key=$("$BIN/rsh-edge" pubkey "$work/farm.key")
+"$HOST_BIN/rsh-edge" genkey "$work/farm.key" >/dev/null
+farm_public_key=$("$HOST_BIN/rsh-edge" pubkey "$work/farm.key")
 control_public_key=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"$work/signing.key" &&
-  RSH_API_SIGNING_KEY_FILE="$work/signing.key" "$BIN/rsh-api" --print-signing-key |
+  RSH_API_SIGNING_KEY_FILE="$work/signing.key" "$HOST_BIN/rsh-api" --print-signing-key |
   python3 -I -c 'import json,sys; print(json.load(sys.stdin)["public_key"])')
 docker run --rm --name "rsh-deploy-config-tofu-$$" --network none --memory 1g --entrypoint sh \
   -e TF_IN_AUTOMATION=1 -e TF_VAR_farm_public_key="$farm_public_key" \
