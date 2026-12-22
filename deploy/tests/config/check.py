@@ -606,11 +606,11 @@ def check_compose() -> None:
 
     # The seed job writes the node token once the API has issued it.
     write(Path("/run/rsh/farm/node-token"), "rshn_config_check\n", 0o600, 65532, 65532)
-    rendered = yaml.safe_load(Path("/run/rsh/farm/farm.yaml").read_text())
+    rendered = yaml.safe_load(Path("/run/rsh/conf/farm.yaml").read_text())
     seed = Path("/run/rsh/control/fleet-signing.key").read_text().strip()
     key_id = next(iter(rendered["desired_state"]["trusted_keys"]))
     write(Path("/var/lib/rsh-farm/state") / LAST_GOOD, signed_empty_state(seed, key_id), 0o600, 65532, 65532)
-    problems = farm_check(Path("/run/rsh/farm/farm.yaml"), service_env(services["farm"]), 65532)
+    problems = farm_check(Path("/run/rsh/conf/farm.yaml"), service_env(services["farm"]), 65532)
     buckets = [
         b["bucket"]
         for b in yaml.safe_load(Path("/etc/rsh/workers.yaml").read_text())["bus"]["topology"].get("kv_buckets", [])

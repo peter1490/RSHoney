@@ -14,9 +14,15 @@
 #   /var/lib/rsh-farm    farm-state     farm (uid 65532)
 #   /home/rsh-cli        cli-home       the `cli` service (uid 65532)
 #   /var/lib/rsh-api/rules  rule-export  the API writes exported detection rules (uid 65532)
+#   /run/rsh/signing     bundle-key     the profile bundle signing key; also the `sign` service
+#   /run/rsh/bundles     signed-bundles the shipped bundles, signed; farm (read-only there)
+#   /run/rsh/conf        farm-conf      the farm's configuration; read by farm-guard
 set -eu
 
 APP=65532
+SIGNING=/run/rsh/signing
+BUNDLES=/run/rsh/bundles
+CONF=/run/rsh/conf
 CONTROL=/run/rsh/control
 BOOT=/run/rsh/bootstrap
 TLS=/run/rsh/tls
@@ -35,7 +41,7 @@ esac
 
 umask 077
 CLI=/home/rsh-cli
-mkdir -p "$CONTROL" "$BOOT" "$TLS" "$FARM" "$STATE/state" "$STATE/object-spool" "$STATE/kill" "$CLI" "$RULES"
+mkdir -p "$CONTROL" "$BOOT" "$TLS" "$FARM" "$STATE/state" "$STATE/object-spool" "$STATE/kill" "$CLI" "$RULES" "$SIGNING" "$BUNDLES" "$CONF"
 
 # --- control-plane keys ---------------------------------------------------------------------
 if [ ! -s "$CONTROL/fleet-signing.key" ]; then
@@ -101,18 +107,47 @@ recorder="$(RSH_API_SIGNING_KEY_FILE="$FARM/recorder.key" rsh-api --print-signin
 printf -- '- { key_id: farm-compose, public_key: "%s" }\n' "$(printf '%s' "$recorder" | jq -er .public_key)" \
   >"$CONTROL/recorder-keys.yaml"
 
-# --- farm configuration: pins the fleet signing key -----------------------------------------
+# --- profile bundles: signed here, and the farm refuses any other ----------------------------
+# The private key stays in its own volume, mounted by this job and by the `sign` service
+# only: neither the API, the workers nor the farm can sign. The farm gets the public half.
+BUNDLE_KEY_ID=compose-bundles
+BUNDLE_KEY="$SIGNING/bundle-signing.pem"
+if [ ! -s "$BUNDLE_KEY" ]; then
+  openssl genpkey -algorithm ed25519 -out "$BUNDLE_KEY"
+  say "bundle signing key created"
+fi
+# The raw public key: the last 32 bytes of its DER form.
+BUNDLE_PUBLIC_KEY="$(openssl pkey -in "$BUNDLE_KEY" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')"
+[ "${#BUNDLE_PUBLIC_KEY}" -eq 64 ] || { echo "init: error: cannot read the bundle public key" >&2; exit 1; }
+export BUNDLE_KEY_ID BUNDLE_PUBLIC_KEY
+# The bundles the stack ships: a signed copy of each, rewritten at every start so that it
+# follows the tree.
+rm -rf "${BUNDLES:?}"/*
+for src in /etc/rsh/ship/*@*; do
+  dest="$BUNDLES/${src##*/}"
+  cp -R "$src" "$dest"
+  rm -f "$dest/signature.yaml"
+  /bin/sh /opt/rsh/bootstrap/sign-bundle.sh "$BUNDLE_KEY" "$BUNDLE_KEY_ID" "$dest/manifest.yaml" >"$dest/signature.yaml"
+  say "bundle ${src##*/} signed (key $BUNDLE_KEY_ID)"
+done
+
+# --- farm configuration: pins the fleet signing key and the bundle key ----------------------
 keyinfo="$(RSH_API_SIGNING_KEY_FILE="$CONTROL/fleet-signing.key" rsh-api --print-signing-key)"
 SIGNING_KEY_ID="$(printf '%s' "$keyinfo" | jq -er .key_id)"
 SIGNING_PUBLIC_KEY="$(printf '%s' "$keyinfo" | jq -er .public_key)"
 export SIGNING_KEY_ID SIGNING_PUBLIC_KEY
-python3 -I /opt/rsh/render.py /opt/rsh/config/farm.yaml.tmpl "$FARM/farm.yaml"
+# No secret in it: keys and tokens are files of farm-config that it names. The farm gets it
+# from farm-guard, once the egress rule is in place (bootstrap/guard.sh).
+python3 -I /opt/rsh/render.py /opt/rsh/config/farm.yaml.tmpl "$CONF/farm.yaml"
+rm -f "$FARM/farm.yaml"
 say "farm configuration rendered (node $RSH_FARM_NODE, decoys on $RSH_DECOY_ADDRESS, signing key $SIGNING_KEY_ID)"
 
 # --- ownership ------------------------------------------------------------------------------
-chown -R "$APP:$APP" "$CONTROL" "$BOOT" "$FARM" "$STATE" "$CLI" "$RULES"
-chmod 0700 "$CONTROL" "$BOOT" "$FARM" "$STATE" "$CLI" "$STATE/state" "$STATE/object-spool" "$STATE/kill"
-chmod 0600 "$CONTROL"/* "$FARM"/*
+chown -R "$APP:$APP" "$CONTROL" "$BOOT" "$FARM" "$STATE" "$CLI" "$RULES" "$SIGNING" "$BUNDLES" "$CONF"
+chmod 0700 "$CONTROL" "$BOOT" "$FARM" "$STATE" "$CLI" "$STATE/state" "$STATE/object-spool" "$STATE/kill" "$SIGNING"
+chmod 0600 "$CONTROL"/* "$FARM"/* "$SIGNING"/*
+# Signed bundles are read by the farm, its configuration by farm-guard: nothing secret.
+chmod -R u=rwX,go=rX "$BUNDLES" "$CONF"
 chown -R root:root "$TLS"
 chmod 0700 "$TLS"
 chmod 0600 "$TLS"/*

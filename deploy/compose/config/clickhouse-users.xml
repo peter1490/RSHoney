@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<!--
+  The ClickHouse account of the API, the migration job and the workers (deploy/compose),
+  with the grants of crates/rsh-api/README.md ("Grants of the ClickHouse user") and no
+  other: no access management, nothing outside the rsh database but two system tables.
+
+  The password comes from the container's environment (.env). The image's `default` user
+  stays, without a password, reachable from inside this container only (the image's
+  entrypoint restricts it to localhost); it creates the database at the first start.
+-->
+<clickhouse>
+    <users>
+        <rsh>
+            <password from_env="RSH_CLICKHOUSE_USER_PASSWORD"/>
+            <networks><ip>::/0</ip></networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <grants>
+                <query>GRANT SELECT, INSERT, ALTER, CREATE TABLE, CREATE VIEW ON rsh.*</query>
+                <query>GRANT SELECT ON system.mutations</query>
+                <query>GRANT SELECT ON system.merges</query>
+            </grants>
+        </rsh>
+    </users>
+</clickhouse>

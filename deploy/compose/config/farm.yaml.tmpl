@@ -31,9 +31,14 @@ desired_state:
     "${SIGNING_KEY_ID}": "${SIGNING_PUBLIC_KEY}"
 catalog:
   personas_dir: /etc/rsh/demo/catalog/personas
+  # Signed copies, written by the init job. A bundle without a signature of the key below
+  # is refused, whether it comes from here or from the control plane: an uploaded release
+  # must be signed with the `sign` service (README, Signed profiles).
   bundles:
-    "illustrative-gateway@4.2.1": /etc/rsh/fixtures/profile/illustrative-gateway
-  require_bundle_signature: false
+    "illustrative-gateway@4.2.1": /run/rsh/bundles/illustrative-gateway@4.2.1
+  bundle_keys:
+    "${BUNDLE_KEY_ID}": "${BUNDLE_PUBLIC_KEY}"
+  require_bundle_signature: true
   tls_personas:
     illustrative-modern: /etc/rsh/fixtures/tls/illustrative-modern.yaml
   certificates:

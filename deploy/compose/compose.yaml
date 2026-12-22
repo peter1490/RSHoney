@@ -26,6 +26,9 @@ x-hardening: &hardening
   # (A service with `ulimits` of its own repeats this.)
   ulimits:
     core: 1
+  # Explicit: a daemon whose default is short kills the stores and the servers before they
+  # have flushed and closed.
+  stop_grace_period: 30s
   logging:
     driver: json-file
     options:
@@ -95,6 +98,11 @@ services:
       - ./bootstrap:/opt/rsh/bootstrap:ro
       - ../dev/demo/lib/render.py:/opt/rsh/render.py:ro
       - ./config/farm.yaml.tmpl:/opt/rsh/config/farm.yaml.tmpl:ro
+      # The bundles the stack ships, signed into signed-bundles (bootstrap/init.sh).
+      - ../../crates/rsh-profile/tests/fixtures/illustrative-gateway:/etc/rsh/ship/illustrative-gateway@4.2.1:ro
+      - bundle-key:/run/rsh/signing
+      - signed-bundles:/run/rsh/bundles
+      - farm-conf:/run/rsh/conf
       - control-keys:/run/rsh/control
       - bootstrap-key:/run/rsh/bootstrap
       - gateway-tls:/run/rsh/tls
@@ -227,12 +235,12 @@ services:
     image: clickhouse/clickhouse-server:26.8.65.19-alpine@sha256:50ed04185e5da1dde9199083a0056475842a552b92e877752330858bc7b92600
     environment:
       CLICKHOUSE_DB: rsh
-      CLICKHOUSE_USER: rsh
-      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?run setup.sh}
-      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+      # The account the platform uses is config/clickhouse-users.xml's, with its grants only.
+      RSH_CLICKHOUSE_USER_PASSWORD: ${CLICKHOUSE_PASSWORD:?run setup.sh}
     networks: [platform]
     volumes:
       - clickhouse-data:/var/lib/clickhouse
+      - ./config/clickhouse-users.xml:/etc/clickhouse-server/users.d/rsh.xml:ro
       - ../dev/clickhouse/config.d/rsh-dev.xml:/etc/clickhouse-server/config.d/rsh-dev.xml:ro
       - ../dev/init/clickhouse:/docker-entrypoint-initdb.d:ro
     ulimits:
@@ -501,11 +509,16 @@ services:
     entrypoint: ["/bin/sh", "/opt/rsh/bootstrap/guard.sh"]
     environment:
       RSH_FARM_BRIDGE: ${RSH_FARM_BRIDGE:-rsh-farm}
+    depends_on:
+      init: { condition: service_completed_successfully }
     volumes:
       - ./bootstrap/guard.sh:/opt/rsh/bootstrap/guard.sh:ro
+      # The farm's configuration, handed over once the rule is in place.
+      - farm-conf:/run/rsh/conf:ro
+      - farm-run:/run/rsh/guard
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "nft list tables | grep -q rshoney_guard_"]
+      test: ["CMD", "/bin/sh", "/opt/rsh/bootstrap/guard.sh", "check"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -520,7 +533,9 @@ services:
     <<: *rsh
     pull_policy: never
     entrypoint: ["/usr/local/bin/rsh-farm"]
-    command: ["--config", "/run/rsh/farm/farm.yaml"]
+    # farm-run is in memory and filled by farm-guard only, once its rule is in place: a farm
+    # started first (Docker ignores depends_on after a reboot) finds no configuration.
+    command: ["--config", "/run/rsh/guard/farm.yaml"]
     depends_on:
       seed: { condition: service_completed_successfully }
       storage: { condition: service_completed_successfully }
@@ -560,11 +575,12 @@ services:
       - "${RSH_DECOY_BIND:-127.0.0.1}:${RSH_DECOY_MYSQL_PORT:-23306}:23306"
     volumes:
       - farm-config:/run/rsh/farm:ro
+      - farm-run:/run/rsh/guard:ro
       - farm-state:/var/lib/rsh-farm
       # Catalogue (UNVERIFIED — illustrative, written from memory): the local demo's
       # personas and descriptors, and the engines' fixtures they name.
       - ../dev/demo/catalog:/etc/rsh/demo/catalog:ro
-      - ../../crates/rsh-profile/tests/fixtures/illustrative-gateway:/etc/rsh/fixtures/profile/illustrative-gateway:ro
+      - signed-bundles:/run/rsh/bundles:ro
       - ../../crates/rsh-tls/tests/fixtures/illustrative-modern.yaml:/etc/rsh/fixtures/tls/illustrative-modern.yaml:ro
       - ../../crates/rsh-tls/tests/fixtures/illustrative-chain-rsa.yaml:/etc/rsh/fixtures/tls/illustrative-chain-rsa.yaml:ro
       - ../../crates/rsh-proto-ssh/tests/fixtures/illustrative-modern.yaml:/etc/rsh/fixtures/ssh/illustrative-modern.yaml:ro
@@ -619,6 +635,23 @@ services:
 
   # === Operator tools (profile `tools`) =======================================================
 
+  # Signs a profile release with the deployment's bundle key, the only one the farm accepts
+  # (bootstrap/sign-bundle.sh): manifest.yaml on standard input, signature.yaml on output.
+  #   docker compose -f deploy/compose/compose.yaml run --rm -T sign < b/manifest.yaml > b/signature.yaml
+  sign:
+    <<: *rsh-tools
+    pull_policy: never
+    profiles: [tools]
+    user: "65532:65532"
+    cap_drop: [ALL]
+    network_mode: none
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - cat >/tmp/manifest.yaml && /bin/sh /opt/rsh/bootstrap/sign-bundle.sh /run/rsh/signing/bundle-signing.pem compose-bundles /tmp/manifest.yaml
+    volumes:
+      - ./bootstrap:/opt/rsh/bootstrap:ro
+      - bundle-key:/run/rsh/signing:ro
+
   # The rsh CLI against the API, signed in through Dex (device flow):
   #   docker compose -f deploy/compose/compose.yaml run --rm cli login
   #   docker compose -f deploy/compose/compose.yaml run --rm cli sessions search
@@ -661,6 +694,16 @@ volumes:
   gateway-tls:
   farm-config:
   farm-state:
+  farm-conf:
+  # In memory: emptied whenever nothing uses it, so after every reboot.
+  farm-run:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1m,mode=0755
   cli-home:
   prometheus-data:
   rule-export:
+  bundle-key:
+  signed-bundles:
