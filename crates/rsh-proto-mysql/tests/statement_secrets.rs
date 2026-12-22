@@ -167,3 +167,48 @@ async fn prepared_statements_and_bound_values() {
     );
     assert_only_in_credentials(&events, &["Pw-lit-7", "Pw-bound-8"]);
 }
+
+#[tokio::test]
+async fn only_the_password_is_replaced_and_only_when_it_is_reported() {
+    let caps = cap::BASE | cap::DEPRECATE_EOF;
+    let h = start(Opts::new(alpha()));
+    let Harness {
+        client, task, log, ..
+    } = h;
+    let mut raw = Raw::new(client);
+    let (_, last) = login(&mut raw, caps, "admin", "s3cret", Some("app")).await;
+    assert_eq!(last[0], 0);
+    raw.query1(
+        caps,
+        "CREATE TABLE t (i int) CONNECTION='mysql://fed:Pw-fed-8@10.1.1.1:3306/d/t'",
+    )
+    .await;
+    // Forty passwords in one statement: the first thirty-two are reported.
+    let many: Vec<String> = (0..40)
+        .map(|i| format!("u{i} IDENTIFIED BY 'Pw-many-{i:02}'"))
+        .collect();
+    raw.query1(caps, &format!("CREATE USER {}", many.join(", ")))
+        .await;
+    let (_, events) = finish_parts(raw.s, task, log).await;
+    let got = captured(&events);
+    assert!(got.contains(&("fed".into(), "Pw-fed-8".into())));
+    assert_eq!(got.len(), 33);
+    let shown = |text: &str| {
+        events
+            .iter()
+            .filter(|e| !matches!(e.kind, MyEventKind::Credential { .. }))
+            .any(|e| {
+                let mut found = Vec::new();
+                texts(&serde_json::to_value(&e.kind).unwrap(), &mut found);
+                found
+                    .iter()
+                    .any(|t| t.windows(text.len()).any(|w| w == text.as_bytes()))
+            })
+    };
+    assert!(shown("mysql://fed:<redacted>@10.1.1.1:3306/d/t"));
+    for i in 0..40 {
+        let password = format!("Pw-many-{i:02}");
+        let reported = got.iter().any(|(_, p)| *p == password);
+        assert_eq!(reported, !shown(&password), "{password}");
+    }
+}
