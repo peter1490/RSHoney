@@ -10,6 +10,7 @@ import { AllowEntryDialog } from './AllowEntryDialog';
 import { ALLOW_COLUMNS } from './columns';
 import { useAllowEntries, useSharingFields } from './data';
 import styles from './sharing.module.css';
+import { ListsRefusedBanner } from './ui';
 
 const DEFAULT_SORT: SortState = { id: 'created_at', desc: true };
 
@@ -33,6 +34,7 @@ export function AllowListTab() {
 
   return (
     <>
+      <ListsRefusedBanner refused={result.rows.find((r) => r.refused)?.refused} />
       <div className={styles.toolbar}>
         <span className={styles.muted}>
           Values on this list are never published: the API refuses them in every feed.

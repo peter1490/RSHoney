@@ -81,10 +81,13 @@ import {
 import {
   AlertingNav,
   ListQuery,
+  RefusedBanner,
+  StateBadge,
   fieldError,
   fromLocalInput,
   listFailed,
   otherErrors,
+  refusedIn,
   splitList,
   toLocalInput,
 } from './ui';
@@ -359,6 +362,7 @@ function TabList<Row extends { id: string }>({
 }) {
   return (
     <div className={styles.stack}>
+      <RefusedBanner refused={refusedIn(list.rows)} />
       <div className={styles.row} style={{ justifyContent: 'space-between' }}>
         <div style={{ flex: 1, minWidth: 280 }}>
           <ListQuery
@@ -426,12 +430,11 @@ const createdColumn = <R extends { meta: { created_at: string } }>(): ColumnDef<
   sortDescFirst: true,
 });
 
-function enabledBadge(enabled: boolean | null | undefined) {
-  return enabled === false ? (
-    <Badge tone="neutral">Disabled</Badge>
-  ) : (
-    <Badge tone="success">Enabled</Badge>
-  );
+function enabledBadge(
+  enabled: boolean | null | undefined,
+  { refused, expired }: { refused?: string | null | undefined; expired?: boolean } = {},
+) {
+  return <StateBadge enabled={enabled !== false} refused={!!refused} expired={expired ?? false} />;
 }
 
 /** Saves through `save`, closing on success; a 412 reloads the object. */
@@ -443,8 +446,12 @@ async function attempt(
   title: string,
 ) {
   try {
-    await save();
+    const answer = (await save()) as { body?: { warning?: string | null } } | undefined;
     toast.show({ title, tone: 'success' });
+    // Accepted, and worth telling its author about: it stays until it is read.
+    const warning = answer?.body?.warning;
+    if (warning)
+      toast.show({ title: 'Warning', description: warning, tone: 'warning', durationMs: 0 });
     done();
   } catch (err) {
     if (isApiError(err) && err.isPreconditionFailed) void reload?.();
@@ -566,16 +573,28 @@ function RouteDialog({
       <Field label="Never these rules" hint="Comma-separated rule ids">
         <TextInput mono value={exclude} onChange={(e) => setExclude(e.target.value)} />
       </Field>
-      <Field
-        label="Integration (optional)"
-        hint="int_… from Administration"
-        error={fieldError(err, 'integration')}
-      >
-        <TextInput mono value={integration} onChange={(e) => setIntegration(e.target.value)} />
-      </Field>
+      {spec?.integration && (
+        <Field
+          label="Integration"
+          hint="Not used: the server refuses a route that sets it. Clear it to save."
+          error={fieldError(err, 'integration')}
+        >
+          <TextInput mono value={integration} onChange={(e) => setIntegration(e.target.value)} />
+        </Field>
+      )}
       <RateLimitFields value={rate} onChange={setRate} error={(f) => fieldError(err, f)} />
       <DigestFields value={digest} onChange={setDigest} error={(f) => fieldError(err, f)} />
       <Checkbox label="Enabled" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+      {channel === 'email' && (
+        <p className={styles.muted}>
+          No component sends alerts by e-mail: the server refuses this.
+        </p>
+      )}
+      {!enabled && (
+        <p className={styles.muted}>
+          Disabled: its destination gets nothing at all while the route is stored disabled.
+        </p>
+      )}
     </SpecDialog>
   );
 }
@@ -637,7 +656,7 @@ function RoutesTab() {
         id: 'enabled',
         header: 'State',
         value: (r) => (r.spec.enabled === false ? 'disabled' : 'enabled'),
-        cell: (r) => enabledBadge(r.spec.enabled),
+        cell: (r) => enabledBadge(r.spec.enabled, { refused: r.refused }),
         width: 100,
         sortable: false,
       },
@@ -1190,7 +1209,11 @@ function SuppressionsTab() {
         id: 'enabled',
         header: 'State',
         value: (s) => (s.spec.enabled === false ? 'disabled' : 'enabled'),
-        cell: (s) => enabledBadge(s.spec.enabled),
+        cell: (s) =>
+          enabledBadge(s.spec.enabled, {
+            refused: s.refused,
+            expired: Date.parse(s.spec.expires_at) <= now,
+          }),
         width: 100,
         sortable: false,
       },

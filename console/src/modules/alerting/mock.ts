@@ -347,8 +347,13 @@ export default defineMock((ctx) => {
   // Revisions the mock's alert engine reports running: the seeded ones. A rule written through
   // the mock is served as not enforced, as long as no engine has reported it.
   const loadedRevisions = new Map([...rules.values()].map((r) => [r.id, r.meta.revision]));
+  // Why the running engines refuse what the console holds (`refused`), on every record.
+  const refused = ctx.hasFault('alert_config')
+    ? { refused: 'suppression weekend-scans: filter: unknown field `nope`' }
+    : {};
+  const served = <T>(v: SpecView<T>) => ({ ...v, ...refused });
   const ruleView = (r: SpecView<S.AlertRule>): S.AlertRuleView => ({
-    ...r,
+    ...served(r),
     enforced:
       ctx.hasCapability('live_alert_config') && loadedRevisions.get(r.id) === r.meta.revision,
   });
@@ -906,6 +911,28 @@ export default defineMock((ctx) => {
 
   const validateRoute = (r: S.NotificationRoute) => {
     if (!ROUTE_NAME.test(r.name)) invalid('name', '1–64 characters of `a-z 0-9 _ -`');
+    if (r.integration)
+      invalid(
+        'integration',
+        'not used: the workers deliver through their own destination of this name',
+      );
+    if (r.channel === 'email') invalid('channel', 'no component sends alerts by e-mail');
+  };
+  /** The workers' alert destinations are the seeded ones: all silenced is worth a warning. */
+  const destinations = routes.all().map((r) => r.spec.name);
+  const silencedWarning = () => {
+    const disabled = new Set(
+      routes
+        .all()
+        .filter((r) => r.spec.enabled === false)
+        .map((r) => r.spec.name),
+    );
+    return destinations.every((n) => disabled.has(n))
+      ? {
+          warning:
+            'no destination receives alerts: every alert destination of the running workers has a disabled route. Enable or delete one.',
+        }
+      : {};
   };
 
   const spec = <T>(
@@ -1132,17 +1159,17 @@ export default defineMock((ctx) => {
       },
 
       // Notification routes
-      listNotificationRoutes: (req) => listPage(req, routes.all(), routeSpec),
+      listNotificationRoutes: (req) => listPage(req, routes.all().map(served), routeSpec),
       getNotificationRoute: (req) => {
         const v = routes.get(req.path.id, 'route');
-        return { status: 200, body: v, etag: v.meta.etag };
+        return { status: 200, body: served(v), etag: v.meta.etag };
       },
       createNotificationRoute: (req) => {
         validateRoute(req.body);
         if (routes.all().some((r) => r.spec.name === req.body.name))
           problem('already_exists', 'a route with this name exists');
         const v = routes.put(req.body, who(req.principal), now);
-        return { status: 201, body: v, etag: v.meta.etag };
+        return { status: 201, body: { ...served(v), ...silencedWarning() }, etag: v.meta.etag };
       },
       replaceNotificationRoute: (req) => {
         const cur = routes.get(req.path.id, 'route');
@@ -1151,7 +1178,7 @@ export default defineMock((ctx) => {
         if (routes.all().some((r) => r.id !== cur.id && r.spec.name === req.body.name))
           problem('already_exists', 'a route with this name exists');
         const v = routes.put({ ...req.body, id: cur.id }, who(req.principal), now, cur);
-        return { status: 200, body: v, etag: v.meta.etag };
+        return { status: 200, body: { ...served(v), ...silencedWarning() }, etag: v.meta.etag };
       },
       deleteNotificationRoute: (req) => {
         const cur = routes.get(req.path.id, 'route');
@@ -1250,10 +1277,10 @@ export default defineMock((ctx) => {
       },
 
       // Suppressions
-      listSuppressions: (req) => listPage(req, suppressions.all(), suppressionSpec),
+      listSuppressions: (req) => listPage(req, suppressions.all().map(served), suppressionSpec),
       getSuppression: (req) => {
         const v = suppressions.get(req.path.id, 'suppression');
-        return { status: 200, body: v, etag: v.meta.etag };
+        return { status: 200, body: served(v), etag: v.meta.etag };
       },
       createSuppression: (req) => {
         validateSuppression(req.body);
@@ -1275,10 +1302,10 @@ export default defineMock((ctx) => {
       },
 
       // Known scanners
-      listKnownScanners: (req) => listPage(req, scanners.all(), scannerSpec),
+      listKnownScanners: (req) => listPage(req, scanners.all().map(served), scannerSpec),
       getKnownScanner: (req) => {
         const v = scanners.get(req.path.id, 'known scanner');
-        return { status: 200, body: v, etag: v.meta.etag };
+        return { status: 200, body: served(v), etag: v.meta.etag };
       },
       addKnownScanner: (req) => {
         validateScanner(req.body);
@@ -1300,10 +1327,10 @@ export default defineMock((ctx) => {
       },
 
       // Maintenance windows
-      listMaintenanceWindows: (req) => listPage(req, windows.all(), windowSpec),
+      listMaintenanceWindows: (req) => listPage(req, windows.all().map(served), windowSpec),
       getMaintenanceWindow: (req) => {
         const v = windows.get(req.path.id, 'maintenance window');
-        return { status: 200, body: v, etag: v.meta.etag };
+        return { status: 200, body: served(v), etag: v.meta.etag };
       },
       createMaintenanceWindow: (req) => {
         validateWindow(req.body);

@@ -90,9 +90,11 @@ export type MockHandlers = { [I in OperationId]?: MockHandler<I> };
 /**
  * Something that goes wrong inside a mocked server that has the capability: `publication`, the
  * signer of kill lists and desired states cannot be reached, so writes are recorded and not
- * published; `publication_queue`, too many publications wait, so a change is published later.
+ * published; `publication_queue`, too many publications wait, so a change is published later;
+ * `alert_config`, the alert engines refuse the console's configuration; `lists_unreadable`, the
+ * workers cannot read part of the known-scanner and allow lists.
  */
-export type MockFault = 'publication' | 'publication_queue';
+export type MockFault = 'publication' | 'publication_queue' | 'alert_config' | 'lists_unreadable';
 
 /**
  * What executing an approved request does to the objects it is about, registered by the module

@@ -1,0 +1,93 @@
+/**
+ * What the engines refuse or do not run: one banner for the page, and no record shown as one
+ * that acts. A route the server accepted with a warning shows it.
+ */
+
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it } from 'vitest';
+import { isApiError } from '@/api';
+import { paths } from '@/app/paths';
+import { renderApp, testRuntime } from '@/test/utils';
+
+const refusedRuntime = () => testRuntime({ roles: ['detection'], faults: ['alert_config'] });
+
+describe('A refused configuration', () => {
+  it('is one banner on the rules page, and no rule looks active', async () => {
+    renderApp({ path: paths.alertRules, runtime: refusedRuntime() });
+    const grid = await screen.findByRole('grid', { name: 'Alert rules' });
+    await waitFor(() => expect(within(grid).getAllByRole('row').length).toBeGreaterThan(3));
+    const banners = screen.getAllByRole('alert', { name: 'Configuration refused' });
+    expect(banners).toHaveLength(1);
+    expect(banners[0]).toHaveTextContent('suppression weekend-scans');
+    expect(banners[0]).toHaveTextContent('a record shown as enabled may not be applied');
+    expect(within(grid).queryByText('Enabled')).toBeNull();
+    expect(within(grid).getAllByText('Enabled (stored)').length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['routes', 'Notification routes'],
+    ['suppressions', 'Suppressions'],
+  ] as const)('is one banner on the %s tab', async (tab, label) => {
+    renderApp({ path: paths.alertRouting(tab), runtime: refusedRuntime() });
+    const grid = await screen.findByRole('grid', { name: label });
+    await waitFor(() => expect(within(grid).getAllByRole('row').length).toBeGreaterThan(1));
+    expect(screen.getAllByRole('alert', { name: 'Configuration refused' })).toHaveLength(1);
+    expect(within(grid).queryByText('Enabled')).toBeNull();
+  });
+
+  it('is shown on the scanner and window tabs', async () => {
+    for (const tab of ['scanners', 'windows'] as const) {
+      const view = renderApp({ path: paths.alertRouting(tab), runtime: refusedRuntime() });
+      expect(
+        await screen.findByRole('alert', { name: 'Configuration refused' }),
+      ).toBeInTheDocument();
+      view.unmount();
+    }
+  });
+
+  it('is not there when the engines take the configuration', async () => {
+    renderApp({ path: paths.alertRouting('routes'), roles: ['detection'] });
+    const grid = await screen.findByRole('grid', { name: 'Notification routes' });
+    await waitFor(() => expect(within(grid).getAllByText('Enabled').length).toBeGreaterThan(0));
+    expect(screen.queryByRole('alert', { name: 'Configuration refused' })).toBeNull();
+  });
+});
+
+describe('A route the server has something to say about', () => {
+  it('shows the warning of an accepted write until it is closed', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime({ roles: ['detection'] });
+    const routes = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
+    const last = routes.at(-1);
+    if (!last) throw new Error('no route');
+    for (const r of routes.slice(0, -1))
+      await runtime.transport.call('replaceNotificationRoute', {
+        path: { id: r.id },
+        body: { ...r.spec, enabled: false },
+        ifMatch: r.meta.etag,
+      });
+    renderApp({ path: `${paths.alertRouting('routes')}&edit=${last.id}`, runtime });
+    const dialog = await screen.findByRole('dialog', { name: `Route ${last.spec.name}` });
+    await user.click(within(dialog).getByRole('checkbox', { name: 'Enabled' }));
+    expect(dialog).toHaveTextContent('its destination gets nothing at all');
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText(/no destination receives alerts/)).toBeInTheDocument();
+  });
+
+  it('is refused when it names an integration or e-mail, as the server refuses it', async () => {
+    const runtime = testRuntime({ roles: ['detection'] });
+    const routes = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
+    const [first] = routes;
+    if (!first) throw new Error('no route');
+    const call = (spec: typeof first.spec) =>
+      runtime.transport.call('replaceNotificationRoute', {
+        path: { id: first.id },
+        body: spec,
+        ifMatch: first.meta.etag,
+      });
+    await expect(call({ ...first.spec, channel: 'email' })).rejects.toSatisfy(
+      (e) => isApiError(e) && e.fieldErrors.some((f) => f.field === 'channel'),
+    );
+  });
+});

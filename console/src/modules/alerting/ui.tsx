@@ -10,7 +10,7 @@ import { NavLink, useLocation } from 'react-router';
 import { isApiError } from '@/api';
 import type * as S from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { Badge, ErrorState, describeError, type BadgeTone } from '@/components';
+import { Badge, Banner, ErrorState, describeError, type BadgeTone } from '@/components';
 import { EntityLink, QueryBar } from '@/investigation';
 import type { FieldDescriptor } from '@/lib/query';
 import { formatInt, formatTimestamp } from '@/lib/format';
@@ -296,4 +296,60 @@ export function splitList(text: string): string[] {
     .split(/[\n,]/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+/** The server's refusal of the whole configuration, which every record it serves carries. */
+export function refusedIn(rows: readonly object[]): string | null {
+  for (const row of rows) {
+    const refused = (row as { refused?: unknown }).refused;
+    if (typeof refused === 'string' && refused) return refused;
+  }
+  return null;
+}
+
+/**
+ * One banner for the page: the engines refuse what the console holds. The record it names is at
+ * fault, not necessarily the one on screen.
+ */
+export function RefusedBanner({ refused }: { refused: string | null | undefined }) {
+  if (!refused) return null;
+  return (
+    <Banner tone="danger" label="Configuration refused">
+      <span>
+        <strong>The alert engines refuse the configuration.</strong> Until the record they name is
+        fixed or deleted, nothing written since the last configuration they took is in force, so a
+        record shown as enabled may not be applied.
+      </span>
+      <span className="mono">{refused}</span>
+    </Banner>
+  );
+}
+
+/**
+ * Whether a record is meant to act, and what stands in its way. Only a record that nothing is
+ * known against is shown in the colour of one that acts.
+ */
+export function StateBadge({
+  enabled,
+  refused,
+  running,
+  expired,
+}: {
+  enabled: boolean;
+  /** The engines refuse the configuration: it may not be in force. */
+  refused?: boolean;
+  /** `false` when the engine does not run this revision (alert rules). */
+  running?: boolean;
+  expired?: boolean;
+}) {
+  if (!enabled) return <Badge tone="neutral">Disabled</Badge>;
+  if (expired) return <Badge tone="neutral">Enabled, expired</Badge>;
+  if (running === false) return <Badge tone="warning">Enabled, not running</Badge>;
+  if (refused)
+    return (
+      <Badge tone="neutral" title="The engines refuse the configuration: it may not be applied">
+        Enabled (stored)
+      </Badge>
+    );
+  return <Badge tone="success">Enabled</Badge>;
 }

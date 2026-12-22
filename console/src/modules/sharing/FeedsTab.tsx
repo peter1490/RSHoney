@@ -12,7 +12,7 @@ import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchPa
 import { FEED_COLUMNS } from './columns';
 import { useFeeds, useSharingFields } from './data';
 import { NewFeedDialog } from './NewFeedDialog';
-import { KIND_LABEL } from './ui';
+import { KIND_LABEL, ListsRefusedBanner } from './ui';
 import styles from './sharing.module.css';
 import { paths, parsePushed, parseSessions } from '@/app/paths';
 
@@ -52,6 +52,7 @@ export function FeedsTab() {
 
   return (
     <>
+      <ListsRefusedBanner refused={result.rows.find((f) => f.refused)?.refused} />
       {pushed.length > 0 && (
         <Banner label="Indicators to publish">
           <span>

@@ -40,6 +40,7 @@ import {
   PURPOSE_LABEL,
   PublicationBadge,
   TLP_LABEL,
+  ListsRefusedBanner,
 } from './ui';
 import styles from './sharing.module.css';
 import { paths, parsePushed, parseSessions } from '@/app/paths';
@@ -212,6 +213,7 @@ export function FeedPage() {
           </span>
         }
       />
+      <ListsRefusedBanner refused={feed.refused} />
       {pushed.length > 0 && blocked !== null && (
         <Banner tone="warning" label="Indicators not added">
           {formatInt(pushed.length)} indicators came with the link, but they cannot be added here:{' '}

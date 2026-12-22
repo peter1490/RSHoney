@@ -43,10 +43,13 @@ import {
   AlertingNav,
   JobStatus,
   ListQuery,
+  RefusedBanner,
+  StateBadge,
   fieldError,
   fromLocalInput,
   listFailed,
   otherErrors,
+  refusedIn,
   splitList,
   toLocalInput,
 } from './ui';
@@ -140,13 +143,10 @@ function ruleColumns(): ColumnDef<AlertRuleView>[] {
       id: 'enabled',
       header: 'State',
       value: (r) => (r.spec.enabled === false ? 'disabled' : 'enabled'),
-      cell: (r) =>
-        r.spec.enabled === false ? (
-          <Badge tone="neutral">Disabled</Badge>
-        ) : (
-          <Badge tone="success">Enabled</Badge>
-        ),
-      width: 100,
+      cell: (r) => (
+        <StateBadge enabled={r.spec.enabled !== false} running={r.enforced} refused={!!r.refused} />
+      ),
+      width: 170,
       sortable: false,
     },
     {
@@ -400,6 +400,7 @@ export function RulesPage() {
       />
       <AlertingNav />
       <div className={styles.stack}>
+        <RefusedBanner refused={refusedIn(list.rows)} />
         <ListQuery
           label="Rule query"
           value={query}
@@ -560,11 +561,11 @@ export function RulePage() {
             <span className="mono">{r.id}</span>
             <Badge tone="neutral">v{formatInt(r.version)}</Badge>
             <SeverityBadge severity={r.severity} />
-            {r.enabled === false ? (
-              <Badge tone="neutral">Disabled</Badge>
-            ) : (
-              <Badge tone="success">Enabled</Badge>
-            )}
+            <StateBadge
+              enabled={r.enabled !== false}
+              running={view.enforced}
+              refused={!!view.refused}
+            />
             <EnforcedBadge enforced={view.enforced} />
           </span>
         }
@@ -590,6 +591,7 @@ export function RulePage() {
       />
       <AlertingNav />
       <div className={styles.stack}>
+        <RefusedBanner refused={view.refused} />
         {!view.enforced && (
           <Banner tone="warning" label="Revision not running">
             <span>
