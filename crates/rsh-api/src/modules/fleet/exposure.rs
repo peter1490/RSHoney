@@ -8,8 +8,8 @@ use std::net::IpAddr;
 
 use axum::response::Response;
 use http::StatusCode;
-use rsh_core::PersonaId;
 use ipnet::IpNet;
+use rsh_core::PersonaId;
 use rsh_core::fleet::{Decoy, DesiredState, LifecycleState};
 use rsh_core::persona::Persona;
 use rsh_core::vocab::ExposureClass;
@@ -41,8 +41,8 @@ pub struct DecoyChange {
     /// nor after the change in the desired state: `draft` and `retired` decoys are not).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<PublicationSummary>,
-    /// Why the publication failed after the change was recorded (`publishDesiredState`
-    /// retries it).
+    /// Why the publication failed after the change was recorded. It is tried again at a
+    /// node's next pull, and `publishDesiredState` does it at once.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication_error: Option<String>,
 }
@@ -58,8 +58,8 @@ pub struct DecoyWritten {
     /// nor after it in the desired state).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<PublicationSummary>,
-    /// Why the publication failed: nodes do not have the change yet. A kill switch reaches
-    /// them without it.
+    /// Why the publication failed: nodes do not have the change yet. It is tried again at a
+    /// node's next pull; a kill switch reaches them without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication_error: Option<String>,
 }
@@ -143,7 +143,8 @@ pub async fn ensure_publishable(ctx: &Ctx, decoys: &[Decoy]) -> Result<(), ApiEr
     let issues: Vec<_> = wrong(&s)
         .into_iter()
         .filter(|(o, f)| {
-            o.as_ref().is_some_and(|o| changed.contains(o)) || !before.contains(&(o.clone(), f.code))
+            o.as_ref().is_some_and(|o| changed.contains(o))
+                || !before.contains(&(o.clone(), f.code))
         })
         .map(|(_, f)| f)
         .collect();
@@ -469,7 +470,10 @@ mod tests {
         let e = "external_unattributed";
         assert!(!with(e, "eu", &one, binding(&[], &[443])), "unchanged");
         assert!(with(e, "eu", &two, binding(&[], &[443])), "address");
-        assert!(with(e, "eu", &["198.51.100.11"], binding(&[], &[443])), "moved");
+        assert!(
+            with(e, "eu", &["198.51.100.11"], binding(&[], &[443])),
+            "moved"
+        );
         assert!(with(e, "us", &one, binding(&[], &[443])), "group");
         assert!(with(e, "eu", &one, binding(&[], &[443, 8443])), "surface");
         assert!(with(e, "eu", &one, binding(&["a"], &[443])), "pack");
@@ -482,7 +486,10 @@ mod tests {
             ),
             "profile"
         );
-        assert!(with("external_branded", "eu", &one, binding(&[], &[443])), "class");
+        assert!(
+            with("external_branded", "eu", &one, binding(&[], &[443])),
+            "class"
+        );
         // Leaving the internet, and taking things away, is one person's.
         assert!(!with("internal", "us", &two, wide()), "leaves the internet");
         let broad = decoy(e, "eu", &two, wide());
@@ -499,8 +506,14 @@ mod tests {
         );
         // A public address is internet-facing whatever the class says.
         let public = decoy("internal", "eu", &["8.8.8.8"], binding(&[], &[443]));
-        assert!(needs_exposure_approval(&inside, &public, &[]), "public address");
+        assert!(
+            needs_exposure_approval(&inside, &public, &[]),
+            "public address"
+        );
         let ours = ["8.8.8.0/24".parse().unwrap()];
-        assert!(!needs_exposure_approval(&inside, &public, &ours), "our own range");
+        assert!(
+            !needs_exposure_approval(&inside, &public, &ours),
+            "our own range"
+        );
     }
 }

@@ -177,6 +177,13 @@ export const SCOPE_EFFECT: Record<KillSwitchScope, string> = {
     'Every decoy is paused, every farm node marked down and the authorisation of every sensor withdrawn.',
 };
 
+/**
+ * How long a removed farm node stays listed (`fleet/leaving.rs`): the server also drops one it
+ * can no longer tell anything and has not heard for a day.
+ */
+export const LEAVING_UNTIL =
+  'Fleet health lists it as leaving until it says it stopped, or until a day after it was last heard once its credential is revoked or expired. A row that went is not a machine that stopped.';
+
 /** Scopes whose switch names a target. */
 export function scopeNeedsTarget(s: KillSwitchScope): boolean {
   return s !== 'twin_farm' && s !== 'global';

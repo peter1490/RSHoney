@@ -14,6 +14,7 @@ pub mod auth;
 pub mod authz;
 pub mod backend;
 pub mod config;
+pub mod connectors;
 pub mod contract;
 pub mod deploy;
 pub mod dev;

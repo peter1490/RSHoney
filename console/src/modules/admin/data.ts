@@ -9,9 +9,11 @@ import {
   useApiMutation,
   useApiQuery,
   useExport,
+  mayHaveBeenDone,
   useInvalidateModules,
   useSecretMutation,
 } from '@/api';
+import { quoteValue } from '@/lib/query';
 import type {
   AdminChange,
   IntegrationSpec,
@@ -81,7 +83,8 @@ export function useApprovalDecisions(id: string) {
   const approve = useApiMutation('approveApproval');
   const reject = useApiMutation('rejectApproval');
   const cancel = useApiMutation('cancelApproval');
-  const execute = useApiMutation('executeApproval');
+  // A lifted legal hold changes a case, which belongs to another module's reads.
+  const execute = useApiMutation('executeApproval', { invalidates: ['approvals', 'cases'] });
   return {
     pending: approve.isPending || reject.isPending || cancel.isPending || execute.isPending,
     approve: (comment?: string) =>
@@ -102,6 +105,11 @@ export function useAdminChanges(args: ListArgs, enabled = true) {
   );
 }
 
+/** The case a legal hold release is about. */
+export function useCaseOfChange(id: string) {
+  return useApiQuery('getCase', id ? { path: { id } } : null);
+}
+
 export function useAdminChange(id: string) {
   return useApiQuery('getAdminChange', id ? { path: { id } } : null);
 }
@@ -119,7 +127,8 @@ export function useAdminChangeDecisions(id: string) {
   const approve = useApiMutation('approveAdminChange');
   const reject = useApiMutation('rejectAdminChange');
   const cancel = useApiMutation('cancelAdminChange');
-  const execute = useApiMutation('executeAdminChange');
+  // A release changes a case, which belongs to another module's reads.
+  const execute = useApiMutation('executeAdminChange', { invalidates: ['admin', 'cases'] });
   return {
     pending: approve.isPending || reject.isPending || cancel.isPending || execute.isPending,
     approve: (comment?: string) =>
@@ -250,10 +259,60 @@ export function useDeleteIntegration() {
   };
 }
 
+/** Sends the audit log to one destination again from its first record. */
+export function useResetAuditForwarding() {
+  const invalidate = useInvalidateModules();
+  const m = useApiMutation('resetAuditForwarding', {
+    // The reset may have been made although the answer was a failure: read the status again.
+    onError: (error) => {
+      if (mayHaveBeenDone(error)) void invalidate(['admin']);
+    },
+  });
+  return {
+    ...m,
+    run: (id: string, reason: string, acceptBreakAt: number | null) =>
+      m.mutateAsync({ path: { id }, body: { reason, accept_break_at: acceptBreakAt } }),
+  };
+}
+
+/** The audit records of the resets of one destination: who accepted a break, when and why. */
+export function useBreakRecords(id: string, enabled: boolean) {
+  return useApiQuery(
+    'listAuditRecords',
+    {
+      query: {
+        q: `action:"integrations.audit_forwarding.reset" AND object_id:${quoteValue(id)}`,
+        limit: 200,
+      },
+    },
+    { enabled },
+  );
+}
+
 // --- Retention and single sign-on ----------------------------------------------------------
 
 export function useRetention(enabled = true) {
   return useApiQuery('getRetention', undefined, { enabled });
+}
+
+/** What a pass under `settings` would delete now; `null` asks nothing. Never from a cache. */
+export function useRetentionPreview(settings: RetentionSettings | null) {
+  return useApiQuery(
+    'previewRetention',
+    settings
+      ? {
+          query: {
+            events_total_days: settings.events_total_days,
+            // Absent keeps the one in force: the server cannot count "not set".
+            internal_events_days: settings.internal_events_days ?? undefined,
+            credentials_days: settings.credentials_days,
+            captures_days: settings.captures_days,
+            case_legal_days: settings.case_legal_days,
+          },
+        }
+      : null,
+    { staleTime: 0, gcTime: 0 },
+  );
 }
 
 export function useReplaceRetention() {

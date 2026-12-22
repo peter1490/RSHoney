@@ -3,10 +3,11 @@
 //! audit check), the request context handlers receive, and the validating extractors.
 
 use std::any::{Any, TypeId};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Request, State};
@@ -177,6 +178,68 @@ struct Inner {
     address_limiter: RateLimiter,
     inflight: Arc<Semaphore>,
     metrics: Arc<crate::metrics::ApiMetrics>,
+    refusals: Refusals,
+}
+
+/// How long the refusals of one caller are counted rather than recorded.
+const REFUSAL_RECORD_EVERY: Duration = Duration::from_secs(60);
+
+/// What was last recorded of each caller an operation counts the refusals of.
+#[derive(Default)]
+struct Refusals(Mutex<BTreeMap<String, Refused>>);
+
+struct Refused {
+    recorded_at: Timestamp,
+    unrecorded: u64,
+}
+
+impl Refused {
+    fn counting(&self, now: Timestamp) -> bool {
+        now.duration_since(self.recorded_at)
+            .is_some_and(|d| d < REFUSAL_RECORD_EVERY)
+    }
+
+    fn record(&mut self, now: Timestamp) -> u64 {
+        self.recorded_at = now;
+        std::mem::take(&mut self.unrecorded)
+    }
+}
+
+impl Refusals {
+    fn callers(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Refused>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether this refusal gets a record, and if so how many before it did not. At most
+    /// `bound` callers are remembered; one more is recorded every time.
+    fn take(&self, caller: &str, now: Timestamp, bound: usize) -> Option<u64> {
+        let mut callers = self.callers();
+        if let Some(r) = callers.get_mut(caller) {
+            if r.counting(now) {
+                r.unrecorded = r.unrecorded.saturating_add(1);
+                return None;
+            }
+            return Some(r.record(now));
+        }
+        if callers.len() >= bound {
+            callers.retain(|_, r| r.unrecorded > 0 || r.counting(now));
+        }
+        if callers.len() < bound {
+            let r = Refused {
+                recorded_at: now,
+                unrecorded: 0,
+            };
+            callers.insert(caller.to_owned(), r);
+        }
+        Some(0)
+    }
+
+    /// The refusals of `caller` counted and not recorded, once their time is over.
+    fn overdue(&self, caller: &str, now: Timestamp) -> Option<u64> {
+        let mut callers = self.callers();
+        let r = callers.get_mut(caller)?;
+        (r.unrecorded > 0 && !r.counting(now)).then(|| r.record(now))
+    }
 }
 
 impl AppState {
@@ -592,6 +655,7 @@ impl ApiBuilder {
             ),
             inflight: Arc::new(Semaphore::new(config.max_concurrent_requests.max(1))),
             metrics: Arc::new(crate::metrics::ApiMetrics::default()),
+            refusals: Refusals::default(),
             config: config.clone(),
             authn,
             authz,
@@ -699,6 +763,9 @@ pub struct RequestCtx {
     /// Client address.
     pub source: Option<IpAddr>,
     audited: AtomicBool,
+    /// The decision audit records name instead of the route's, on a route that lets any of
+    /// several permissions in and then checks one of them ([`Ctx::record_under`]).
+    checked: OnceLock<Decision>,
 }
 
 /// What handlers receive: state plus the request context.
@@ -745,6 +812,7 @@ impl Ctx {
                 op,
                 source: None,
                 audited: AtomicBool::new(false),
+                checked: OnceLock::new(),
             }),
         })
     }
@@ -816,8 +884,18 @@ impl Ctx {
             )
     }
 
+    /// Names `decision` in the audit records of this request, when the route's own decision
+    /// only says which of several permissions the caller happened to hold first. The first
+    /// call wins.
+    pub(crate) fn record_under(&self, decision: &Decision) {
+        if matches!(self.req.op.access, Access::AnyOf(_)) {
+            let _ = self.req.checked.set(decision.clone());
+        }
+    }
+
     fn entry(&self, ev: AuditEvent, outcome: AuditOutcome) -> AuditEntry {
         let op = &self.req.op;
+        let decision = self.req.checked.get().unwrap_or(&self.req.decision);
         AuditEntry {
             id: AuditRecordId::generate(self.env()),
             at: self.now(),
@@ -826,9 +904,9 @@ impl Ctx {
             source: self.req.source.map(|s| s.to_string()),
             action: ev.action.unwrap_or_else(|| op.id.to_owned()),
             route: format!("{} {}", op.method, op.path),
-            permission: self.req.decision.permission(),
-            mode: self.req.decision.mode(),
-            grant: self.req.decision.grant().map(|g| g.id),
+            permission: decision.permission(),
+            mode: decision.mode(),
+            grant: decision.grant().map(|g| g.id),
             approval: ev.approval,
             object: ev.object,
             outcome,
@@ -853,6 +931,16 @@ impl Ctx {
                 tracing::error!(error = %e, "audit write failed; action refused");
                 Err(ApiError::new(ErrorCode::AuditUnavailable).retry_after(5))
             }
+        }
+    }
+
+    /// Says that this call of an audited operation changed nothing a record is for (a node
+    /// repeating its report). What does change is recorded with [`Ctx::audit_write`]. Only an
+    /// operation declared [`crate::contract::Op::may_record_nothing`] may: any other answers
+    /// `audit_missing` as before.
+    pub(crate) fn nothing_to_audit(&self) {
+        if self.req.op.may_record_nothing {
+            self.req.audited.store(true, Ordering::SeqCst);
         }
     }
 
@@ -891,6 +979,45 @@ impl Ctx {
             })
     }
 
+    /// Who refusals are counted for: the node, however many credentials it uses.
+    fn caller(&self) -> String {
+        let p = self.principal();
+        p.node.as_ref().map_or_else(|| p.id.clone(), |n| n.label())
+    }
+
+    /// The record of a refused call, after `unrecorded` others that have none.
+    async fn audit_refusal(
+        &self,
+        outcome: AuditOutcome,
+        err: &ApiError,
+        status: StatusCode,
+        unrecorded: u64,
+    ) {
+        let mut entry = self.entry(AuditEvent::new(), outcome);
+        entry.status = Some(status.as_u16());
+        entry.error = Some(err.code.as_str().to_owned());
+        if unrecorded > 0 {
+            entry.detail = Some(json!({"unrecorded_refusals": unrecorded}));
+        }
+        if let Err(e) = self.state.audit_log().append(entry).await {
+            tracing::error!(error = %e, "audit write of a refusal failed");
+        }
+    }
+
+    /// Writes how often this caller was refused without a record, once the time it was
+    /// counted over has passed. `ev` names the operation that counted.
+    pub(crate) async fn record_counted_refusals(&self, ev: AuditEvent) {
+        let now = self.now();
+        let Some(n) = self.state.0.refusals.overdue(&self.caller(), now) else {
+            return;
+        };
+        let ev = ev.detail(json!({"unrecorded_refusals": n}));
+        let entry = self.entry(ev, AuditOutcome::Failed);
+        if let Err(e) = self.state.audit_log().append(entry).await {
+            tracing::error!(error = %e, "audit write of counted refusals failed");
+        }
+    }
+
     pub(crate) async fn audit_outcome(
         &self,
         outcome: AuditOutcome,
@@ -899,8 +1026,11 @@ impl Ctx {
         status: Option<StatusCode>,
     ) {
         let mut entry = self.entry(AuditEvent::new(), outcome);
-        if permission.is_some() {
+        if permission.is_some() && permission != entry.permission {
+            // The mode and the grant belong to the decision's own permission.
             entry.permission = permission;
+            entry.mode = None;
+            entry.grant = None;
         }
         entry.status = Some(status.unwrap_or_else(|| err.status()).as_u16());
         entry.error = Some(err.code.as_str().to_owned());
@@ -1149,6 +1279,21 @@ async fn operation_inner(
                     req.extensions_mut().insert(scope);
                     principal
                 })
+        } else if matches!(spec.access, Access::Lab) {
+            // The lab worker's routes take its key and nothing else.
+            let route = format!("{} {}", spec.method, spec.path);
+            crate::modules::profiles::lab::authenticate(
+                &state,
+                req.headers(),
+                now,
+                from.as_deref(),
+                &route,
+            )
+            .await
+            .map(|(principal, scope)| {
+                req.extensions_mut().insert(scope);
+                principal
+            })
         } else {
             state
                 .authn()
@@ -1167,14 +1312,20 @@ async fn operation_inner(
             }
         }
     };
-    if principal.is_authenticated()
-        && let Err(wait) = state.0.principal_limiter.take(&principal.id, env.as_ref())
-    {
-        return header_problem(rate_limited(wait));
+    if principal.is_authenticated() {
+        let own = spec
+            .own_rate_limit
+            .then(|| format!("{}#{}", principal.id, spec.id));
+        let key = own.as_deref().unwrap_or(&principal.id);
+        if let Err(wait) = state.0.principal_limiter.take(key, env.as_ref()) {
+            return header_problem(rate_limited(wait));
+        }
     }
     let request_id = current_request_id().unwrap_or_default();
     let decision = if matches!(spec.access, Access::FeedKey) {
         Ok(Decision::FeedKey)
+    } else if matches!(spec.access, Access::Lab) {
+        Ok(Decision::Lab)
     } else {
         state.authz().decide(&principal, spec.access, now).await
     };
@@ -1189,6 +1340,7 @@ async fn operation_inner(
         op: spec.clone(),
         source,
         audited: AtomicBool::new(false),
+        checked: OnceLock::new(),
     });
     let ctx = Ctx {
         state: state.clone(),
@@ -1266,7 +1418,15 @@ async fn operation_inner(
             } else {
                 AuditOutcome::Failed
             };
-            ctx.audit_outcome(outcome, None, &e, Some(status)).await;
+            let unrecorded = if spec.counts_refusals {
+                let bound = state.config().rate_max_keys;
+                state.0.refusals.take(&ctx.caller(), state.now(), bound)
+            } else {
+                Some(0)
+            };
+            if let Some(n) = unrecorded {
+                ctx.audit_refusal(outcome, &e, status, n).await;
+            }
         }
     }
     resp.extensions_mut().insert(info);

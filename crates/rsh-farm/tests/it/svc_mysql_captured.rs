@@ -139,9 +139,19 @@ async fn the_farm_answers_the_mysql_reference_scenarios_packet_for_packet() {
             .iter()
             .find(|r| r.id == sc.id)
             .unwrap_or_else(|| panic!("{}: no expected recording", sc.id));
-        let got = scenario::run(&connector, sc, Duration::from_secs(5)).await;
         let (masks, replace) = scenario::compile_masks(&file, sc);
-        let got = scenario::normalize(&got, &masks, &replace, &mut observed);
+        let mut attempt = 0;
+        let got = loop {
+            let got = scenario::run(&connector, sc, Duration::from_secs(5)).await;
+            let got = scenario::normalize(&got, &masks, &replace, &mut observed);
+            // A client that writes to a server that has just closed reads the end or a reset,
+            // whichever packet its kernel sees first. A server that resets does so every time.
+            let reset = got.steps.iter().any(|s| s.end.contains("reset by peer"));
+            attempt += 1;
+            if !reset || attempt == 4 {
+                break got;
+            }
+        };
         // Scenarios that set the server's state up, and the ones the engine documents as not
         // reproduced, are run (they change the state) but not compared.
         if sc.setup || sc.known_difference.is_some() {

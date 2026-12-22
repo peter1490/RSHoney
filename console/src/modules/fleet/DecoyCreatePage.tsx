@@ -1,4 +1,4 @@
-import { useContext, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useLocation } from 'react-router';
 import type {
   ApprovalView,
@@ -9,7 +9,7 @@ import type {
   DecoyView,
 } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { ClockContext } from '@/app/time';
+import { useClock } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Badge,
@@ -113,7 +113,7 @@ const EMPTY: Draft = {
  */
 export function DecoyCreatePage() {
   const location = useLocation();
-  const now = useContext(ClockContext);
+  const clock = useClock();
   const access = useOperationAccess('createDecoy');
   const versions = useProfileVersionLookup();
   const personas = usePersonaLookup();
@@ -175,7 +175,7 @@ export function DecoyCreatePage() {
   const submit = async () => {
     if (!valid.every(Boolean) || !chosenVersion) return;
     const body: Decoy = {
-      id: newTypedId('dcy', now()),
+      id: newTypedId('dcy', clock()),
       name: draft.name.trim() || null,
       lifecycle: 'draft',
       persona: draft.persona,

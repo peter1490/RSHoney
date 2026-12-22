@@ -69,6 +69,7 @@ k.fetch_failed(&error);                                   // changes nothing but
 k.save_due(monotonic)?;                                   // every few seconds: a failed write, the list's age
 k.withheld(&change.identity, monotonic) -> Withheld { dark, addresses };
 k.status(monotonic);  k.overdue(monotonic);  k.problems(&withheld, state_unsaved, monotonic);
+k.reported(monotonic) -> (generation, KillStatus);        // what the next pull says
 core.withhold(withheld) -> bool;  core.capturing() -> Vec<IpNet>;  core.set_problems(..);
 trait SensorIo { fn send_datagram(&mut self, node, endpoint, d, df: Option<DfMode>) -> Result<(), IoFailure>;
                  fn inject(&mut self, packet, &PacketInfo) -> Result<(), IoFailure>;
@@ -211,7 +212,9 @@ default 15, at most 30), so that a kill arrives when the desired state cannot be
 pull is given up after `timeout_secs`, and after 25 s at the latest. The document is signed like the desired state, kind `rshoney.kill-switches.v1`, payload
 `{generation, issued_at, engaged: [{id, scope, target?}]}`. The request carries
 `rsh-kill-generation` (the list applied, 0: none) and `rsh-kill-status` (`missing`,
-`applied`, `stale`, `refused`, `unreachable`).
+`applied`, `stale`, `refused`, `unreachable`, `unsaved`). While the applied list is not in the
+state file, the generation is that of the list which is, and the status is never `applied`:
+the control plane takes a sensor's credential away on that word.
 
 | Switch | What the sensor does |
 |---|---|

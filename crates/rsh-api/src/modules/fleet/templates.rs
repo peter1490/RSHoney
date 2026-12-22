@@ -309,10 +309,7 @@ pub async fn get(ctx: Ctx, ApiPath(name): ApiPath<String>) -> Result<Response, A
 }
 
 /// `POST /api/v1/fleet/templates`.
-pub async fn create(
-    ctx: Ctx,
-    ApiJson(t): ApiJson<CampaignTemplate>,
-) -> Result<Response, ApiError> {
+pub async fn create(ctx: Ctx, ApiJson(t): ApiJson<CampaignTemplate>) -> Result<Response, ApiError> {
     check_template(&ctx, &t).await?;
     let repo = templates(&ctx)?;
     if repo.get(&t.name).await?.is_some() {

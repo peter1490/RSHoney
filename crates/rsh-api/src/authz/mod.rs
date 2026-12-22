@@ -188,6 +188,9 @@ pub enum Access {
     /// The key of one feed, and nothing else: only that feed's list. The middleware
     /// authenticates it; no other credential is accepted, and it is accepted nowhere else.
     FeedKey,
+    /// The key of a lab worker, and nothing else: only the worker's routes. The middleware
+    /// authenticates it; no other credential is accepted, and it is accepted nowhere else.
+    Lab,
     /// A permission of the matrix.
     Permission(Permission),
     /// Any of these permissions; the handler refines (approval decisions depend on the kind).
@@ -211,6 +214,7 @@ impl Access {
             Access::Authenticated => "authenticated",
             Access::Node => "node",
             Access::FeedKey => "feed_key",
+            Access::Lab => "lab_worker",
             Access::Permission(_) => "permission",
             Access::AnyOf(_) => "any_of",
         }
@@ -228,6 +232,8 @@ pub enum Decision {
     Node,
     /// The list of a feed, read with that feed's key.
     FeedKey,
+    /// A lab worker's route, taken with its key.
+    Lab,
     /// Allowed directly.
     Direct(Permission),
     /// Allowed through a named grant (audited with the grant).
@@ -293,6 +299,8 @@ impl Authorizer {
             // Never granted to a principal of the ordinary authenticator.
             Access::FeedKey => Err(ApiError::new(ErrorCode::Forbidden)
                 .detail("this route accepts the key of its feed only")),
+            Access::Lab => Err(ApiError::new(ErrorCode::Forbidden)
+                .detail("this route accepts the key of a lab worker only")),
             Access::Authenticated => match principal.kind {
                 PrincipalKind::User | PrincipalKind::ApiKey => Ok(Decision::Authenticated),
                 _ => Err(ApiError::new(ErrorCode::Forbidden)

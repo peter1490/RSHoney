@@ -20,9 +20,8 @@ not generate it twice; a dead process's run is taken over with the same report i
 runs are not backfilled. When the report is rendered the recipients are told through the
 notification receiver and `report.ready` subscriptions (at least once, same delivery id);
 after 5 failed attempts the run is given up and logged. A schedule with recipients is refused
-(`not_configured`, `report_delivery`) without a notification receiver. `include_internals` is
-checked against the caller when the schedule is written, not at each run; titles of reports that
-keep internals are left out of the notification.
+(`not_configured`, `report_delivery`) without a notification receiver. Titles and files of reports
+that keep internals are left out of the notification.
 
 Validation: the period defaults to 7, 30 or 90 days before now by kind and spans at most 400
 days; `subject` is required for `vulnerability` (`[A-Za-z0-9._-]{1,64}`) and `actor` (`act_…`)
@@ -34,6 +33,24 @@ reports and refused for the others; schedules need `weekday` for weekly and `day
 `deception.manage`, the title and subject are scrubbed of decoy addresses, sensor identities and
 internal host names (`redactions` counts them) and the renderer receives the opsec snapshot to
 scrub everything it writes. The refusal is audited.
+
+**Internals at each run.** A schedule with `include_internals` is checked again every time it
+runs. The platform has no directory of people, so what a person holds is what their token carried
+when they last called a reports route (`report_author` record, refreshed at most hourly unless it
+changes); it stands for `[api] report_standing_days` (default 30). A run whose author is unknown,
+no longer holds `deception.manage`, or was not heard of within that time is scrubbed like any
+other; an API key author is checked against its key (revoked, expired, roles). The audit record of
+the run says why (`internals_dropped`). A person who lost the permission and never calls a reports
+route again keeps the old record until it ages out.
+
+**Who reads the result.** A report that keeps internals is read by holders of `deception.manage`
+only: `getReport` refuses others, `listReports` leaves it out (the count and the pages too), the
+notification carries neither title nor file, and the rendered file is recorded as restricted
+(`report_restricted_object`) before the report is ready, so `downloadObject` asks for the
+permission as well as `evidence.download`. A file rendered before that record existed has
+none: a download of an unrecorded object looks through the reports that keep internals and
+records the one that produced it. The audit record of the report names who reads it
+(`readers`).
 
 ## Content
 
@@ -57,7 +74,7 @@ Helvetica in WinAnsi, text and rules only, at most 500 pages).
 
 | Port | In-memory implementation | Should be implemented by |
 |---|---|---|
-| `Repository<Report>`, `Repository<ReportSchedule>` | `MemoryRepository` | the state store |
+| `Repository<Report>`, `Repository<ReportSchedule>`, `Repository<AuthorStanding>`, `Repository<RestrictedObject>` | `MemoryRepository` | the state store |
 | `render::ReportRenderer` (`enqueue` → job reference, `status`) | `MemoryReportRenderer`: renders at once (`default`) or on `run_pending` (`queued`), keeps the bytes in memory | `StoredReportRenderer` (the store backend): renders on a blocking task, writes the output to the captures bucket, served by `downloadObject` |
 | `sharing::opsec::OpsecInventory` | shared with the sharing module | the fleet state |
 

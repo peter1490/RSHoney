@@ -11,6 +11,7 @@ mod stage_attribute_support;
 mod stage_cluster_support;
 mod stage_publish_support;
 
+mod console;
 mod crash_sim;
 mod e2e;
 mod functional;

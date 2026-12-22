@@ -54,6 +54,13 @@
   }
 }
 
+.side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  min-width: 0;
+}
+
 .kv {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);

@@ -9,20 +9,24 @@
 //! * **Single sign-on** decides who is an administrator: it only changes through the two-person
 //!   flow (kind `sso_settings`). There is no client secret (public clients with PKCE).
 //!
-//! Applied settings go to the [`RetentionApplier`] and [`SsoApplier`] ports.
+//! Applied settings go to the [`RetentionApplier`] and [`SsoApplier`] ports. What the stores do
+//! whether or not retention is applied (keeping what cases refer to, counting what settings
+//! would delete) is the [`RetentionGuard`] port. The rule every deletion follows is in
+//! `rsh_store::jobs`.
 
 use std::sync::Arc;
 
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use parking_lot::Mutex;
 use rsh_base::BoxFuture;
 use rsh_core::Timestamp;
+use rsh_store::RetentionPolicy;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::app::{ApiJson, Ctx, tagged};
+use crate::app::{ApiJson, ApiQuery, Ctx, tagged};
 use crate::audit::AuditEvent;
 use crate::authz::Role;
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
@@ -73,8 +77,13 @@ pub struct RetentionSettings {
     pub aggregates_days: Option<u32>,
     /// Per-source roll-ups, days.
     pub source_rollup_days: u32,
-    /// Packet captures of unflagged sessions, days.
+    /// Packet captures of unflagged sessions, days. **Without effect** while `not_covered` of
+    /// the retention view names `captures`.
     pub captures_days: u32,
+    /// The legal period: evidence of a closed case is kept this long after the closure, days.
+    /// A case records its date when it is closed.
+    #[serde(default = "legal_days")]
+    pub case_legal_days: u32,
     /// Audit log, days (at least 395).
     pub audit_min_days: u32,
     /// Ingest staging, days.
@@ -84,6 +93,10 @@ pub struct RetentionSettings {
     pub objects_transition: Option<ObjectTransition>,
     /// Lag before downsampling, hours.
     pub downsample_lag_hours: u32,
+}
+
+fn legal_days() -> u32 {
+    RetentionPolicy::default().case_legal_days
 }
 
 impl Default for RetentionSettings {
@@ -98,6 +111,7 @@ impl Default for RetentionSettings {
             aggregates_days: Some(1825),
             source_rollup_days: 395,
             captures_days: 30,
+            case_legal_days: legal_days(),
             audit_min_days: AUDIT_MIN_DAYS,
             staging_days: 1,
             objects_transition: None,
@@ -106,7 +120,12 @@ impl Default for RetentionSettings {
     }
 }
 
-/// Floors below which a retention change takes two people (docs/06 §8).
+/// Floors below which a retention change takes two people.
+///
+/// From docs/06 §8: events 90 days hot and 13 months in all, events of internal decoys "as
+/// events" (13 months), attempted credentials 90 days, packet captures 30 days. The plan gives
+/// no period for the per-source roll-ups, the aggregates, the staging objects and the legal
+/// period of closed cases: their floor is the default in force when nothing is set.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RetentionFloors {
@@ -118,6 +137,16 @@ pub struct RetentionFloors {
     pub credentials_days: u32,
     /// Packet captures, days.
     pub captures_days: u32,
+    /// Events of internal decoys, days.
+    pub internal_events_days: u32,
+    /// Per-source roll-ups, days.
+    pub source_rollup_days: u32,
+    /// Aggregates, days.
+    pub aggregates_days: u32,
+    /// Staging objects, days.
+    pub staging_days: u32,
+    /// The legal period of closed cases, days.
+    pub case_legal_days: u32,
 }
 
 impl Default for RetentionFloors {
@@ -127,6 +156,11 @@ impl Default for RetentionFloors {
             events_total_days: 395,
             credentials_days: 90,
             captures_days: 30,
+            internal_events_days: 395,
+            source_rollup_days: 395,
+            aggregates_days: 1825,
+            staging_days: 1,
+            case_legal_days: 395,
         }
     }
 }
@@ -144,6 +178,7 @@ pub fn retention_problems(s: &RetentionSettings) -> Vec<FieldProblem> {
         ("credentials_days", s.credentials_days),
         ("source_rollup_days", s.source_rollup_days),
         ("captures_days", s.captures_days),
+        ("case_legal_days", s.case_legal_days),
         ("staging_days", s.staging_days),
         ("downsample_lag_hours", s.downsample_lag_hours),
     ] {
@@ -178,13 +213,12 @@ pub fn retention_problems(s: &RetentionSettings) -> Vec<FieldProblem> {
         ));
     }
     if let Some(v) = &s.events_cold_volume
-        && (v.is_empty()
-            || v.len() > 64
-            || !v
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        && !RetentionPolicy::is_volume_name(v)
     {
-        p.push(bad("events_cold_volume", "1 to 64 of `A-Za-z0-9_-`"));
+        p.push(bad(
+            "events_cold_volume",
+            "1 to 63 of `a-z0-9_`, not starting with a digit",
+        ));
     }
     if let Some(t) = &s.objects_transition {
         if t.days == 0 || t.days > 36_500 {
@@ -218,6 +252,25 @@ pub fn below_floor(s: &RetentionSettings, f: &RetentionFloors) -> Vec<&'static s
     if s.captures_days < f.captures_days {
         out.push("captures_days");
     }
+    // Absent: as events, which have their own floor.
+    if s.internal_events_days
+        .is_some_and(|d| d < f.internal_events_days)
+    {
+        out.push("internal_events_days");
+    }
+    if s.source_rollup_days < f.source_rollup_days {
+        out.push("source_rollup_days");
+    }
+    // Absent: kept for good.
+    if s.aggregates_days.is_some_and(|d| d < f.aggregates_days) {
+        out.push("aggregates_days");
+    }
+    if s.staging_days < f.staging_days {
+        out.push("staging_days");
+    }
+    if s.case_legal_days < f.case_legal_days {
+        out.push("case_legal_days");
+    }
     out
 }
 
@@ -250,8 +303,12 @@ pub struct RetentionRecord {
 pub struct RetentionView {
     /// Settings recorded here (the defaults until first changed).
     pub settings: RetentionSettings,
-    /// Whether this server applies them to the stores. When it does not, the stores keep what
-    /// their own configuration says, and changes answer `not_configured`.
+    /// Whether these settings are being carried out: no store has a rule that deletes by
+    /// itself, the rules that move data and clear leftovers read back as these settings, and
+    /// the last expiry pass deleted under them (it did not only count), recently, with nothing
+    /// left over and no problem. Also `false` on a server that does not apply retention, where
+    /// changes answer `not_configured`.
+    // The reasons for `false` are logged.
     pub enforced: bool,
     /// Floors below which a change takes two people.
     pub floors: RetentionFloors,
@@ -268,13 +325,230 @@ pub struct RetentionView {
     pub revision: u64,
     /// Entity tag.
     pub etag: String,
+    /// The last expiry pass of the stores, when one ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pass: Option<RetentionPassView>,
+    /// What the periods, legal holds and erasure do not reach. Absent when they reach all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_covered: Vec<NotCovered>,
+}
+
+/// Data that retention does not act on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NotCovered {
+    /// The data: `captures` (session recordings).
+    pub what: String,
+    /// Why, and what that means.
+    pub reason: String,
+}
+
+/// What no period, hold or erasure reaches in this build. Recordings stay here until a
+/// component registers them (writes their `objects` rows).
+fn not_covered() -> Vec<NotCovered> {
+    vec![NotCovered {
+        what: "captures".to_owned(),
+        reason: "no component registers session recordings yet: `captures_days` deletes none, \
+                 a legal hold does not lock them and an erasure does not find them; they are \
+                 kept"
+            .to_owned(),
+    }]
+}
+
+/// What expiry deletes, or would delete.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionCounts {
+    /// Events.
+    pub events: u64,
+    /// Attempted-credential rows.
+    pub credential_records: u64,
+    /// Packet captures.
+    pub captures: u64,
+    /// A per-run limit stopped before all of them.
+    #[serde(default)]
+    pub more: bool,
+}
+
+/// One expiry pass.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionPassView {
+    /// When it finished.
+    pub finished_at: Timestamp,
+    /// Nothing was deleted: the counts are what would be. The first pass of a deployment, and
+    /// the first one after a period got shorter, only count; deletion starts one interval
+    /// later.
+    pub counted_only: bool,
+    /// What it deleted, or counted.
+    pub counts: RetentionCounts,
+    /// Whether events that cases refer to were spared.
+    pub held: bool,
+    /// What it could not do.
+    pub problems: Vec<String>,
+}
+
+/// What settings would delete.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionPreview {
+    /// The settings counted: those in force, with the periods of the request.
+    pub settings: RetentionSettings,
+    /// What a pass under them would delete now.
+    pub would_delete: RetentionCounts,
+    /// What the periods do not reach: none of it is in `would_delete`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_covered: Vec<NotCovered>,
+}
+
+/// Periods to count instead of those in force.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionPreviewParams {
+    /// Events kept in all, days.
+    #[serde(default)]
+    pub events_total_days: Option<u32>,
+    /// Events of internal decoys, days.
+    #[serde(default)]
+    pub internal_events_days: Option<u32>,
+    /// Attempted credentials, days.
+    #[serde(default)]
+    pub credentials_days: Option<u32>,
+    /// Packet captures, days.
+    #[serde(default)]
+    pub captures_days: Option<u32>,
+    /// The legal period of closed cases, days.
+    #[serde(default)]
+    pub case_legal_days: Option<u32>,
+}
+
+/// How much of an alert's sessions a case keeps as evidence, said when the alert lists only
+/// some of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct AlertSessionCoverage {
+    /// Sessions the alert has, at least.
+    pub sessions_total: u64,
+    /// Sessions kept as evidence of the case.
+    pub sessions_kept: u64,
+    /// Whether every session of the alert is among them. When not, the alert's grouping does
+    /// not say which events are its own: attach the missing sessions as items.
+    pub complete: bool,
+}
+
+/// Held while data that a case is to refer to is being recorded ([`RetentionGuard::shield`]).
+/// Dropping it lets the expiry passes look again.
+pub struct Shield(#[allow(dead_code, reason = "held for its drop")] Box<dyn std::any::Any + Send>);
+
+impl Shield {
+    /// A shield that lasts as long as `held`.
+    pub fn new(held: impl std::any::Any + Send) -> Self {
+        Self(Box::new(held))
+    }
+}
+
+/// Which store [`RetentionGuard::cover`] could not use, and what it said.
+#[derive(Debug, thiserror::Error)]
+#[error("{store}: {error}")]
+pub struct Uncovered {
+    /// The store, as the answer to the caller names it.
+    pub store: &'static str,
+    /// The store's own words, for the log.
+    pub error: String,
+}
+
+/// What the stores can do whether or not retention is applied: keep what cases refer to, and
+/// count what settings would delete. Installed whenever there are stores that could delete.
+pub trait RetentionGuard: Send + Sync + 'static {
+    /// The periods of the deployment's configuration, in force until some are set here.
+    fn baseline(&self) -> RetentionSettings;
+
+    /// Call before a change that makes data case evidence is stored, and keep the result until
+    /// [`cover`](Self::cover) has run: no store deletes by a rule of its own, no delete of
+    /// events is under way and none starts meanwhile. On an error, nothing must be stored.
+    fn shield(&self) -> BoxFuture<'_, Result<Shield, String>>;
+
+    /// Call once such a change of `case` is stored: what it refers to is spared by every delete
+    /// from then on, and its stored objects carry the case's hold.
+    fn cover(&self, case: rsh_core::CaseId) -> BoxFuture<'_, Result<(), Uncovered>>;
+
+    /// Call before a lifted hold of `case` is stored: takes off the object holds that this case
+    /// alone put. The case still reads as held, so nothing is deleted by it.
+    fn unmark(&self, case: rsh_core::CaseId) -> BoxFuture<'_, Result<(), String>>;
+
+    /// What a pass under `s` would delete now.
+    fn preview<'a>(
+        &'a self,
+        s: &'a RetentionSettings,
+    ) -> BoxFuture<'a, Result<RetentionCounts, String>>;
+
+    /// The last expiry pass, `None` before the first.
+    fn last_pass(&self) -> BoxFuture<'_, Result<Option<RetentionPassView>, String>>;
+
+    /// What a case that refers to `alert` keeps of its sessions (`None`: nothing to say).
+    fn alert_sessions(
+        &self,
+        alert: rsh_core::AlertId,
+    ) -> BoxFuture<'_, Result<Option<AlertSessionCoverage>, String>>;
+}
+
+/// In-memory [`RetentionGuard`]: no store, so nothing to keep, to count or to delete.
+#[derive(Default)]
+pub struct MemoryRetentionGuard;
+
+impl RetentionGuard for MemoryRetentionGuard {
+    fn baseline(&self) -> RetentionSettings {
+        RetentionSettings::default()
+    }
+
+    fn shield(&self) -> BoxFuture<'_, Result<Shield, String>> {
+        Box::pin(async { Ok(Shield::new(())) })
+    }
+
+    fn cover(&self, _: rsh_core::CaseId) -> BoxFuture<'_, Result<(), Uncovered>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn unmark(&self, _: rsh_core::CaseId) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn preview<'a>(
+        &'a self,
+        _: &'a RetentionSettings,
+    ) -> BoxFuture<'a, Result<RetentionCounts, String>> {
+        Box::pin(async { Ok(RetentionCounts::default()) })
+    }
+
+    fn last_pass(&self) -> BoxFuture<'_, Result<Option<RetentionPassView>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn alert_sessions(
+        &self,
+        _: rsh_core::AlertId,
+    ) -> BoxFuture<'_, Result<Option<AlertSessionCoverage>, String>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Applies retention settings (production: `rsh-store`, which turns them into table TTLs and
-/// object lifecycle rules).
+/// object lifecycle rules, and runs the expiry jobs).
 pub trait RetentionApplier: Send + Sync + 'static {
-    /// Applies `s`.
-    fn apply<'a>(&'a self, s: &'a RetentionSettings) -> BoxFuture<'a, Result<(), String>>;
+    /// Applies `s`. No expiry pass decides or deletes while the result is held: the caller
+    /// keeps it until the settings are stored.
+    fn apply<'a>(&'a self, s: &'a RetentionSettings) -> BoxFuture<'a, Result<Shield, String>>;
+
+    /// Reads the stores back: the reasons `s` is not in force, empty when it is.
+    fn drift<'a>(&'a self, s: &'a RetentionSettings) -> BoxFuture<'a, Result<Vec<String>, String>>;
+
+    /// The periods the deployment's configuration gives the stores, in force until one is set
+    /// here (`None`: the documented defaults).
+    fn baseline(&self) -> Option<RetentionSettings> {
+        None
+    }
+
+    /// New settings are stored: look again now.
+    fn changed(&self) {}
 }
 
 /// In-memory [`RetentionApplier`]: keeps what it applied.
@@ -285,14 +559,24 @@ pub struct MemoryRetentionApplier {
 }
 
 impl RetentionApplier for MemoryRetentionApplier {
-    fn apply<'a>(&'a self, s: &'a RetentionSettings) -> BoxFuture<'a, Result<(), String>> {
+    fn apply<'a>(&'a self, s: &'a RetentionSettings) -> BoxFuture<'a, Result<Shield, String>> {
         Box::pin(async move {
             let mut a = self.applied.lock();
             if a.len() >= 1000 {
                 a.remove(0);
             }
             a.push(s.clone());
-            Ok(())
+            Ok(Shield::new(()))
+        })
+    }
+
+    fn drift<'a>(&'a self, s: &'a RetentionSettings) -> BoxFuture<'a, Result<Vec<String>, String>> {
+        Box::pin(async move {
+            Ok(if self.applied.lock().last() == Some(s) {
+                Vec::new()
+            } else {
+                vec!["these settings were not applied".to_owned()]
+            })
         })
     }
 }
@@ -306,65 +590,166 @@ pub async fn current_retention(ctx: &Ctx) -> Result<Option<Versioned<RetentionRe
     Ok(retention_repo(ctx)?.get(CURRENT).await?)
 }
 
-fn retention_view(ctx: &Ctx, v: Option<Versioned<RetentionRecord>>) -> RetentionView {
-    let enforced = ctx.state.port::<dyn RetentionApplier>().is_some();
-    match v {
-        Some(v) => RetentionView {
-            settings: v.value.settings,
-            enforced,
-            floors: RetentionFloors::default(),
-            updated_at: Some(v.value.updated_at),
-            updated_by: Some(v.value.updated_by),
-            approval: v.value.approval,
-            revision: v.revision,
-            etag: etag(RETENTION_KIND, CURRENT, v.revision),
-        },
-        None => RetentionView {
-            settings: RetentionSettings::default(),
-            enforced,
-            floors: RetentionFloors::default(),
-            updated_at: None,
-            updated_by: None,
-            approval: None,
-            revision: 0,
-            etag: etag(RETENTION_KIND, CURRENT, 0),
-        },
+/// The settings in force: the stored ones, else those of the deployment's configuration.
+fn in_force(ctx: &Ctx, v: Option<&Versioned<RetentionRecord>>) -> RetentionSettings {
+    v.map(|v| v.value.settings.clone()).unwrap_or_else(|| {
+        ctx.state
+            .port::<dyn RetentionApplier>()
+            .and_then(|a| a.baseline())
+            .or_else(|| ctx.state.port::<dyn RetentionGuard>().map(|g| g.baseline()))
+            .unwrap_or_default()
+    })
+}
+
+/// The settings in force now (see [`current_retention`]).
+pub async fn settings_in_force(ctx: &Ctx) -> Result<RetentionSettings, ApiError> {
+    Ok(in_force(ctx, current_retention(ctx).await?.as_ref()))
+}
+
+/// Of each period, the longer of `old` and `new`: what neither would delete. What is not a
+/// period is `new`'s.
+fn longest(old: &RetentionSettings, new: &RetentionSettings) -> RetentionSettings {
+    // Absent is the longest: aggregates kept for good, internal decoys as every event.
+    let longer = |a: Option<u32>, b: Option<u32>| a.zip(b).map(|(a, b)| a.max(b));
+    RetentionSettings {
+        events_total_days: old.events_total_days.max(new.events_total_days),
+        internal_events_days: longer(old.internal_events_days, new.internal_events_days),
+        credentials_days: old.credentials_days.max(new.credentials_days),
+        aggregates_days: longer(old.aggregates_days, new.aggregates_days),
+        source_rollup_days: old.source_rollup_days.max(new.source_rollup_days),
+        captures_days: old.captures_days.max(new.captures_days),
+        case_legal_days: old.case_legal_days.max(new.case_legal_days),
+        audit_min_days: old.audit_min_days.max(new.audit_min_days),
+        staging_days: old.staging_days.max(new.staging_days),
+        downsample_lag_hours: old.downsample_lag_hours.max(new.downsample_lag_hours),
+        ..new.clone()
     }
 }
 
-/// Writes retention settings at `base` revision (0: none yet) and applies them; the caller has
-/// validated and audited. `approval_stale` when the revision moved.
+async fn retention_view(ctx: &Ctx, v: Option<Versioned<RetentionRecord>>) -> RetentionView {
+    let settings = in_force(ctx, v.as_ref());
+    let enforced = match ctx.state.port::<dyn RetentionApplier>() {
+        None => false,
+        Some(applier) => match applier.drift(&settings).await {
+            Ok(drift) if drift.is_empty() => true,
+            Ok(drift) => {
+                tracing::info!(reasons = %drift.join("; "), "retention is not enforced");
+                false
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "retention cannot be read back from the stores");
+                false
+            }
+        },
+    };
+    let last_pass = match ctx.state.port::<dyn RetentionGuard>() {
+        None => None,
+        Some(guard) => guard.last_pass().await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "the last retention pass cannot be read");
+            None
+        }),
+    };
+    let revision = v.as_ref().map_or(0, |v| v.revision);
+    let (updated_at, updated_by, approval) = match v {
+        Some(v) => (
+            Some(v.value.updated_at),
+            Some(v.value.updated_by),
+            v.value.approval,
+        ),
+        None => (None, None, None),
+    };
+    RetentionView {
+        settings,
+        enforced,
+        floors: RetentionFloors::default(),
+        updated_at,
+        updated_by,
+        approval,
+        revision,
+        etag: etag(RETENTION_KIND, CURRENT, revision),
+        last_pass,
+        not_covered: not_covered(),
+    }
+}
+
+/// Stores retention settings at `base` revision (0: none yet); the caller has validated and
+/// audited. What a change lengthens reaches the stores before it is stored; what it shortens
+/// reaches them only once it is stored, with the pass it wakes. A change that answers an error
+/// therefore never deletes anything. `approval_stale` when the revision moved.
 pub async fn write_retention(
     ctx: &Ctx,
     base: u64,
     settings: RetentionSettings,
     approval: Option<ApprovalId>,
 ) -> Result<Versioned<RetentionRecord>, ApiError> {
+    let repo = retention_repo(ctx)?;
+    let applier = ctx.port::<dyn RetentionApplier>()?;
+    let current = repo.get(CURRENT).await?;
+    if current.as_ref().map_or(0, |v| v.revision) != base {
+        return Err(ApiError::new(ErrorCode::PreconditionFailed)
+            .detail("the object changed; read it again and retry with the new ETag"));
+    }
+    let longer = longest(&in_force(ctx, current.as_ref()), &settings);
+    let applied = match applier.apply(&longer).await {
+        Ok(applied) => applied,
+        Err(e) => {
+            tracing::error!(error = %e, "retention settings not applied: nothing is stored");
+            applier.changed();
+            return Err(ApiError::unavailable()
+                .detail("the stores did not take these settings: nothing was changed"));
+        }
+    };
     let rec = RetentionRecord {
         settings,
         updated_at: ctx.now(),
         updated_by: ctx.principal().id.clone(),
         approval,
     };
-    let repo = retention_repo(ctx)?;
-    let applier = ctx.port::<dyn RetentionApplier>()?;
-    let v = if base == 0 {
-        repo.insert(CURRENT, rec).await?
+    let stored = if base == 0 {
+        repo.insert(CURRENT, rec).await
     } else {
-        repo.update(CURRENT, base, rec).await?
+        repo.update(CURRENT, base, rec).await
     };
-    applier
-        .apply(&v.value.settings)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "retention settings stored but not applied");
-            ApiError::unavailable()
-        })?;
-    Ok(v)
+    // Stored or not, the pass brings the stores to what is stored.
+    drop(applied);
+    applier.changed();
+    Ok(stored?)
+}
+
+pub(super) async fn preview_retention(
+    ctx: Ctx,
+    ApiQuery(params): ApiQuery<RetentionPreviewParams>,
+) -> Result<Response, ApiError> {
+    let guard = ctx.port::<dyn RetentionGuard>()?;
+    let mut settings = settings_in_force(&ctx).await?;
+    if let Some(v) = params.events_total_days {
+        settings.events_total_days = v;
+        // A shorter total takes the periods that may not exceed it with it.
+        settings.events_hot_days = settings.events_hot_days.min(v);
+        settings.credentials_days = settings.credentials_days.min(v);
+        settings.internal_events_days = settings.internal_events_days.map(|d| d.min(v));
+    }
+    settings.internal_events_days = params
+        .internal_events_days
+        .or(settings.internal_events_days);
+    settings.credentials_days = params.credentials_days.unwrap_or(settings.credentials_days);
+    settings.captures_days = params.captures_days.unwrap_or(settings.captures_days);
+    settings.case_legal_days = params.case_legal_days.unwrap_or(settings.case_legal_days);
+    validate_retention(&settings)?;
+    let would_delete = guard.preview(&settings).await.map_err(|e| {
+        tracing::warn!(error = %e, "expiry could not be counted");
+        ApiError::unavailable().detail("the stores could not be counted")
+    })?;
+    Ok(axum::Json(RetentionPreview {
+        settings,
+        would_delete,
+        not_covered: not_covered(),
+    })
+    .into_response())
 }
 
 pub(super) async fn get_retention(ctx: Ctx) -> Result<Response, ApiError> {
-    let view = retention_view(&ctx, current_retention(&ctx).await?);
+    let view = retention_view(&ctx, current_retention(&ctx).await?).await;
     Ok(tagged(StatusCode::OK, &view.etag.clone(), &view))
 }
 
@@ -386,16 +771,16 @@ pub(super) async fn replace_retention(
         )));
     }
     ctx.port::<dyn RetentionApplier>()?;
-    let before = retention_view(&ctx, cur.clone());
+    let before = in_force(&ctx, cur.as_ref());
     ctx.audit_write(
         AuditEvent::object(RETENTION_KIND, CURRENT)
-            .before(&before.settings)
+            .before(&before)
             .after(&settings)
             .detail(json!({ "settings": settings })),
     )
     .await?;
     let v = write_retention(&ctx, base, settings, None).await?;
-    let view = retention_view(&ctx, Some(v));
+    let view = retention_view(&ctx, Some(v)).await;
     Ok(tagged(StatusCode::OK, &view.etag.clone(), &view))
 }
 
@@ -651,13 +1036,10 @@ pub async fn write_sso(
     } else {
         repo.update(CURRENT, base, rec).await?
     };
-    applier
-        .apply(&v.value.settings)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "single sign-on settings stored but not applied");
-            ApiError::unavailable()
-        })?;
+    applier.apply(&v.value.settings).await.map_err(|e| {
+        tracing::error!(error = %e, "single sign-on settings stored but not applied");
+        ApiError::unavailable()
+    })?;
     Ok(v)
 }
 
@@ -704,9 +1086,30 @@ mod tests {
             below_floor(&s, &RetentionFloors::default()),
             vec!["events_hot_days"]
         );
-        let mut s = d;
+        let mut s = d.clone();
         s.events_hot_days = 500;
         assert!(!retention_problems(&s).is_empty());
+        // What is accepted here is what the store's policy accepts: a name it refused would
+        // stop every retention pass.
+        for (name, ok) in [
+            ("cold", true),
+            ("_cold_2", true),
+            ("Cold", false),
+            ("cold-1", false),
+            ("2cold", false),
+            ("", false),
+            (&"c".repeat(63), true),
+            (&"c".repeat(64), false),
+        ] {
+            let mut s = d.clone();
+            s.events_cold_volume = Some(name.to_owned());
+            assert_eq!(retention_problems(&s).is_empty(), ok, "{name}");
+            let policy = rsh_store::RetentionPolicy {
+                events_cold_volume: Some(name.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(policy.validate().is_ok(), ok, "{name}");
+        }
     }
 
     #[test]

@@ -630,6 +630,9 @@ impl Engine {
 
     /// Routes, then applies each destination's digest schedule and rate limit.
     fn deliver(&mut self, alert: &Alert, reason: NotifyReason, now: Timestamp) -> Vec<RoutedAlert> {
+        if alert.silenced {
+            return Vec::new();
+        }
         let routes = self.router.route(alert, reason, &self.ctx(Timestamp(0)));
         if routes.is_empty() {
             return routes;
@@ -777,6 +780,7 @@ impl Engine {
         alert.superseded_by = superseded_by;
         self.closed_index.insert(key.to_owned(), alert.id.clone());
         self.stats.closed += 1;
+        closing(&mut alert);
         let routes = self.deliver(&alert, NotifyReason::Closed, now);
         Some(AlertAction::Closed { alert, routes })
     }
@@ -1221,7 +1225,8 @@ impl Engine {
                 }
                 continue;
             }
-            if alert.pending_firings == 0 {
+            // A silent mute covering the latest firing hides that one, not those before it.
+            if alert.pending_firings == 0 || (alert.silenced && !alert.notify_pending) {
                 continue;
             }
             let intervals = rule
@@ -1238,6 +1243,8 @@ impl Engine {
             alert.notifications = alert.notifications.saturating_add(1);
             alert.last_notified_at = now;
             alert.pending_firings = 0;
+            alert.notify_pending = false;
+            alert.silenced = false;
             let alert = alert.clone();
             self.stats.renotified += 1;
             let routes = self.deliver(&alert, NotifyReason::Renotified, now);
@@ -1285,7 +1292,7 @@ impl Engine {
 
     fn dispatch(&mut self, firings: Vec<Firing<'_>>, now: Timestamp) -> Vec<AlertAction> {
         let mut actions = Vec::new();
-        let mut survivors: Vec<(Firing<'_>, String, Vec<String>)> = Vec::new();
+        let mut survivors: Vec<(Firing<'_>, String, Vec<String>, bool)> = Vec::new();
         let lim = self.config.limits.clone();
         for f in firings {
             let Some(rule) = self.pack.rules.get(f.rule) else {
@@ -1301,7 +1308,10 @@ impl Engine {
                 .suppressor
                 .matches(&rule.id, rule.severity, &f.doc, &ctx, now);
             if by.is_empty() {
-                survivors.push((f, key, parts));
+                let silenced = self
+                    .suppressor
+                    .silences(&rule.id, rule.severity, &f.doc, &ctx, now);
+                survivors.push((f, key, parts, silenced));
                 continue;
             }
             let vars = RenderVars {
@@ -1333,16 +1343,30 @@ impl Engine {
             }
             actions.push(AlertAction::Suppressed { firing });
         }
+        // The most severe of each group, of all firings and of those that will be told: a
+        // silently muted one takes nothing from one that is told, so that a mute hides only
+        // what it matches.
         let mut best: BTreeMap<String, crate::alert::Severity> = BTreeMap::new();
-        for (f, _, _) in &survivors {
+        let mut best_told: BTreeMap<String, crate::alert::Severity> = BTreeMap::new();
+        for (f, _, _, silenced) in &survivors {
             if let Some(rule) = self.pack.rules.get(f.rule)
                 && let Some(x) = &rule.exclusive
             {
                 let e = best.entry(x.clone()).or_insert(rule.severity);
                 *e = (*e).max(rule.severity);
+                if !silenced {
+                    let e = best_told.entry(x.clone()).or_insert(rule.severity);
+                    *e = (*e).max(rule.severity);
+                }
             }
         }
-        for (f, key, parts) in survivors {
+        // The alerts this event fires, and whether mutes cover all of each one's firings: an
+        // alert of a group is judged as this event leaves it, whatever the order of the rules.
+        let mut fired: BTreeMap<String, bool> = BTreeMap::new();
+        for (_, key, _, silenced) in &survivors {
+            *fired.entry(key.clone()).or_insert(true) &= *silenced;
+        }
+        for (f, key, parts, silenced) in survivors {
             let Some(rule) = self.pack.rules.get(f.rule) else {
                 continue;
             };
@@ -1350,7 +1374,7 @@ impl Engine {
             let mut superseded = rule
                 .exclusive
                 .as_ref()
-                .and_then(|x| best.get(x))
+                .and_then(|x| if silenced { &best } else { &best_told }.get(x))
                 .is_some_and(|b| severity < *b);
             let activity = self.activity_of(rule, &f, &parts);
             let slot = match (&rule.exclusive, &activity) {
@@ -1370,9 +1394,10 @@ impl Engine {
                         continue;
                     }
                     if let Some(a) = self.open.peek(k) {
-                        if a.severity > severity {
+                        let muted = fired.get(k).copied().unwrap_or(a.silenced);
+                        if a.severity > severity && (silenced || self.still_heard(a, muted, now)) {
                             superseded = true;
-                        } else if a.severity < severity {
+                        } else if a.severity < severity && (!silenced || muted) {
                             lower.push(k.clone());
                         }
                     }
@@ -1385,7 +1410,7 @@ impl Engine {
                 }
                 continue;
             }
-            let out = self.upsert(f, key.clone(), parts, activity, now);
+            let out = self.upsert(f, key.clone(), parts, activity, silenced, now);
             actions.extend(out);
             if !lower.is_empty() {
                 let by = self.open.peek(&key).map(|a| a.id.clone());
@@ -1402,6 +1427,27 @@ impl Engine {
         actions
     }
 
+    /// Whether `alert` still speaks for its activity to those who are told: its latest
+    /// firing is one no silent mute covers (`muted` is false), or such a firing is recent,
+    /// within the interval after which the alert is notified again (always, for one that
+    /// never is). With a mute on some sources only, the latest firing alone would change the
+    /// answer at each event.
+    fn still_heard(&self, alert: &Alert, muted: bool, now: Timestamp) -> bool {
+        if !muted {
+            return true;
+        }
+        let Some(heard) = alert.unmuted_at else {
+            return false;
+        };
+        let intervals = self
+            .rule_index
+            .get(&alert.rule_id)
+            .and_then(|i| self.pack.rules.get(*i))
+            .and_then(|r| r.renotify.as_deref())
+            .unwrap_or(&self.config.renotify);
+        renotify_due(intervals, alert.notifications).is_none_or(|d| now.since(heard) < d)
+    }
+
     fn new_id(&self) -> String {
         let mut b = [0u8; 16];
         self.env.fill_random(&mut b);
@@ -1414,6 +1460,7 @@ impl Engine {
         key: String,
         parts: Vec<String>,
         activity: Option<String>,
+        silenced: bool,
         now: Timestamp,
     ) -> Vec<AlertAction> {
         let mut out = Vec::new();
@@ -1430,8 +1477,13 @@ impl Engine {
             alert.entities.merge(&f.entities, lim.max_entities_per_kind);
             alert.rule_version = rule.version;
             alert.severity = rule.severity;
+            alert.silenced = silenced;
             alert.updated_at = now;
             alert.pending_firings = alert.pending_firings.saturating_add(1);
+            alert.notify_pending |= !silenced;
+            if !silenced {
+                alert.unmuted_at = Some(now);
+            }
             let vars = RenderVars {
                 rule,
                 vars: &f.vars,
@@ -1440,19 +1492,31 @@ impl Engine {
             };
             alert.summary = rule.summary.render(&f.doc, &vars, lim.max_summary_bytes);
             let intervals = rule.renotify.as_deref().unwrap_or(&self.config.renotify);
-            let due = renotify_due(intervals, alert.notifications)
-                .is_some_and(|d| now.since(alert.last_notified_at) >= d);
+            // A silenced firing notifies nobody and counts for nothing in the schedule. The
+            // first one no mute covers is the alert's first notification when there was
+            // none, whatever the schedule says.
+            let first = alert.notifications == 0;
+            let due = !silenced
+                && (first
+                    || renotify_due(intervals, alert.notifications)
+                        .is_some_and(|d| now.since(alert.last_notified_at) >= d));
             if due {
                 alert.notifications = alert.notifications.saturating_add(1);
                 alert.last_notified_at = now;
                 alert.pending_firings = 0;
+                alert.notify_pending = false;
             }
             let alert = alert.clone();
             self.open.set_rank(&key, alert.severity as u8);
             self.stats.updated += 1;
             if due {
                 self.stats.renotified += 1;
-                let routes = self.deliver(&alert, NotifyReason::Renotified, now);
+                let reason = if first {
+                    NotifyReason::Opened
+                } else {
+                    NotifyReason::Renotified
+                };
+                let routes = self.deliver(&alert, reason, now);
                 out.push(AlertAction::Updated {
                     alert,
                     renotified: true,
@@ -1497,13 +1561,16 @@ impl Engine {
             dedup_key: key.clone(),
             dedup_values: parts,
             status: AlertStatus::Open,
+            silenced,
             opened_at: now,
             updated_at: now,
             closed_at: None,
             close_reason: None,
-            notifications: 1,
+            notifications: u32::from(!silenced),
             last_notified_at: now,
             pending_firings: 0,
+            notify_pending: false,
+            unmuted_at: (!silenced).then_some(now),
             previous_alert: self.closed_index.peek(&key).cloned(),
             exclusive_group: activity.as_ref().and(rule.exclusive.clone()),
             activity,
@@ -1537,6 +1604,7 @@ impl Engine {
             self.closed_index.insert(old_key, old.id.clone());
             self.stats.closed += 1;
             self.stats.open_alerts_evicted += 1;
+            closing(&mut old);
             let routes = self.deliver(&old, NotifyReason::Closed, now);
             out.push(AlertAction::Closed { alert: old, routes });
         }
@@ -1749,6 +1817,14 @@ pub(crate) fn process_with_clock(
 /// Engine tick helper for back-testing.
 pub(crate) fn tick_with_clock(engine: &mut Engine, now: Timestamp) -> Vec<AlertAction> {
     engine.tick_at(now)
+}
+
+/// Who was told an alert opened is told it closed: a silent mute covers firings, and the
+/// latest one being covered hides nothing else.
+fn closing(alert: &mut Alert) {
+    if alert.notifications > 0 {
+        alert.silenced = false;
+    }
 }
 
 #[cfg(test)]

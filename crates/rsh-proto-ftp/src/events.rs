@@ -189,6 +189,10 @@ pub enum FtpEventKind {
         line_ending: LineEndingSeen,
         /// Codes of the replies sent while handling the command, in order.
         replies: Vec<u16>,
+        /// `false`: the line was received and the server did not act on it, so nothing was
+        /// answered or executed. It was sent by a client that was gone, or lay behind the end
+        /// of the session, or was discarded by the persona's read discipline.
+        served: bool,
     },
     /// A login attempt and its verdict.
     Credential {
@@ -198,6 +202,9 @@ pub enum FtpEventKind {
         username_raw: Vec<u8>,
         /// The verdict applied.
         decision: AuthDecision,
+        /// `false`: the line carrying the password was not served (see `Command::served`).
+        /// The policy was not asked and `decision` is `Reject`.
+        served: bool,
     },
     /// A login succeeded.
     Login {

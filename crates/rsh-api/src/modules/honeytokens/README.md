@@ -35,6 +35,7 @@ The types mirror `rsh-honeytoken`: `KindClass` → `TokenClass`, `KeyStanding`, 
 ## Assumptions
 
 - The descriptor ids `dev-<kind>` and the value formats are development placeholders, not product profiles. Real descriptors come from `rsh-honeytoken`.
+- On the state store each placement also goes into its token's index row (`settings` key `placement-of/<token uuid>`, at most 16 places), which the pipeline reads to say on a trip where the token was planted. A trip on a token planted in one place carries that `placement_id`.
 - Placements given at creation are `planted`. Placements that sessions emit (`emitted`) are expected to come from the producer.
 
 ## Gaps

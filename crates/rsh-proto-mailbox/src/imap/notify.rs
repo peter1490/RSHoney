@@ -414,7 +414,9 @@ impl Session {
         state: &str,
     ) -> R<Line> {
         let poll = match (&self.notify, &self.p.notify) {
-            (Some(_), Some(n)) => std::time::Duration::from_secs(n.poll_secs.max(1)),
+            (Some(_), Some(n)) if !self.stream.silent() => {
+                std::time::Duration::from_secs(n.poll_secs.max(1))
+            }
             _ => return self.read_line_timed(max, secs, state).await,
         };
         let (limit, deadline) = self.read_timeout(secs);
@@ -424,7 +426,9 @@ impl Session {
             let left = end.saturating_duration_since(Instant::now());
             match self.stream.read_line(max, left.min(poll), mode).await {
                 Ok(line) => return Ok(line),
-                Err(StreamError::Timeout) if Instant::now() < end => {
+                Err(StreamError::Timeout)
+                    if Instant::now() < end && self.stream.lost().is_none() =>
+                {
                     self.notify_poll(false).await?;
                     self.flush().await?;
                 }

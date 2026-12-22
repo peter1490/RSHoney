@@ -3,7 +3,6 @@ import { useMemo, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import type { DisclosureView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { useTimeRange } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import { Button } from '@/components';
 import { ListView, type SortState, useTableUrlState } from '@/investigation';
@@ -26,7 +25,6 @@ const NOVELTY = /^nov_[0-7][0-9a-hjkmnp-tv-z]{25}$/;
 export function DisclosuresTab() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { now } = useTimeRange();
   const [params, setSearch] = useSearchParams();
   const [query, setQuery] = useSearchParamState('disclosures.q', '', { replace: false });
   const { sort } = useTableUrlState('disclosures', DISCLOSURE_COLUMNS, DEFAULT_SORT);
@@ -96,7 +94,6 @@ export function DisclosuresTab() {
       {(building || (fromUrl && canCreate.allowed)) && (
         <NewDisclosureDialog
           prefill={prefill}
-          now={now}
           onClose={close}
           onCreated={(id) => {
             setBuilding(false);

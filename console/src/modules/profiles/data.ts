@@ -8,8 +8,18 @@
  */
 
 import { useMemo } from 'react';
-import { useApiInfiniteList, useApiMutation, useApiQuery, useApiResource, useExport } from '@/api';
-import type { FieldCatalog, ProfileRef } from '@/api/schemas';
+import {
+  useApiInfiniteList,
+  useApiMutation,
+  useApiQuery,
+  useApiResource,
+  useExport,
+  useForgetNotConfigured,
+  outcomeUnknown,
+  useInvalidateModules,
+  useSecretMutation,
+} from '@/api';
+import type { FieldCatalog, NewLabWorker, ProfileRef } from '@/api/schemas';
 import type { FieldDescriptor } from '@/lib/query';
 import { quoteValue } from '@/lib/query';
 
@@ -21,7 +31,7 @@ export interface ListArgs {
   sort?: string;
 }
 
-type StudioList = 'listProfiles' | 'listMisses' | 'listCorpora';
+type StudioList = 'listProfiles' | 'listMisses' | 'listCorpora' | 'listLabJobs' | 'listLabWorkers';
 
 function toDescriptors(catalog: FieldCatalog | undefined): FieldDescriptor[] {
   return (catalog?.fields ?? []).map((f) => ({
@@ -173,4 +183,84 @@ export function useBoundDecoys(refs: readonly ProfileRef[]) {
 /** Sets the vuln packs of a decoy's bindings (changes what the decoy answers). */
 export function useSetVulnPacks() {
   return useApiMutation('setDecoyVulnPacks', { invalidates: ['profiles', 'fleet'] });
+}
+
+// --- Fidelity lab --------------------------------------------------------------------------
+
+/** How often the lab's queue is read again: jobs move without the console being told. */
+const LAB_REFRESH_MS = 15_000;
+
+/** The lab's queue: open and finished jobs. */
+export function useLabJobs({ q, sort }: ListArgs) {
+  return useApiInfiniteList(
+    'listLabJobs',
+    { query: { q: q || undefined, sort } },
+    { limit: STUDIO_PAGE_SIZE, refetchInterval: LAB_REFRESH_MS },
+  );
+}
+
+/** One job, read from the queue by identifier. */
+export function useLabJob(id: string) {
+  const q = useApiQuery(
+    'listLabJobs',
+    id ? { query: { q: `id:${quoteValue(id)}`, limit: 1 } } : null,
+    // As often as the list, so the open job never says less than its row.
+    { refetchInterval: LAB_REFRESH_MS },
+  );
+  return { ...q, job: q.data?.items.find((j) => j.id === id) ?? null };
+}
+
+/** Ends a waiting or held job (204). What waited for it then says it was cancelled. */
+export function useCancelLabJob() {
+  return useApiMutation('cancelLabJob', { invalidates: ['profiles', 'sessions'] });
+}
+
+/** Asks the lab to score a version or check it for drift (202: a job that waits). */
+export function useCreateMeasurement() {
+  return useApiMutation('createProfileLabJob');
+}
+
+/** Removes a probe set, or one version of it (204). */
+export function useDeleteCorpusSet() {
+  return useApiMutation('deleteCorpusSet');
+}
+
+/** The lab workers' keys (`admin.manage`), newest first. */
+export function useLabWorkers(enabled: boolean) {
+  return useApiInfiniteList(
+    'listLabWorkers',
+    { query: { sort: '-created_at' } },
+    { limit: STUDIO_PAGE_SIZE, enabled },
+  );
+}
+
+/** What the server refuses while no worker key is valid. */
+const NEEDS_A_WORKER = ['replayMiss', 'createProfileLabJob', 'runSessionAction:replay_in_lab'];
+
+/** Creates a worker key. The token stays in the caller's memory only. */
+export function useCreateLabWorker() {
+  const m = useSecretMutation('createLabWorker');
+  const invalidate = useInvalidateModules();
+  const forget = useForgetNotConfigured();
+  return {
+    ...m,
+    create: async (body: NewLabWorker) => {
+      try {
+        const r = await m.reveal({ body });
+        // With a valid key the server takes lab jobs again: offer those actions again.
+        forget(NEEDS_A_WORKER);
+        void invalidate(['profiles']);
+        return r;
+      } catch (err) {
+        // The answer was lost, not necessarily the key: read the table again to see it.
+        if (outcomeUnknown(err)) void invalidate(['profiles']);
+        throw err;
+      }
+    },
+  };
+}
+
+/** Revokes a worker key (204). */
+export function useRevokeLabWorker() {
+  return useApiMutation('revokeLabWorker');
 }

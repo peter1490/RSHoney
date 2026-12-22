@@ -114,6 +114,9 @@ strings when UTF-8 and as `{"base64": ...}` otherwise; `{"hex": ...}` is accepte
 | `limits.max_body`, `max_body_wire` | Decoded body; body on the wire (chunk overhead) |
 | `limits.max_chunk_line`, `max_trailers` | Chunk-size line; trailer section |
 | `limits.max_anomalies`, `read_chunk` | Anomaly list cap; bytes asked per read |
+| `limits.close_grace_ms`, `close_grace_bytes` | How long, and how much, is still read from a client that can no longer be answered (default 2,000 ms and 256 KiB; 0 reads nothing more) |
+| `limits.stored_request_bytes`, `stored_requests` | For callers that keep each request as an object (the farm): most bytes of one (default 64 KiB, at most 16 MiB; 0 keeps none) and most requests of a connection (default 1,024, at most 65,536). The engine only carries them |
+| `limits.publish_queue`, `publish_queue_bytes` | For callers that record a request behind its answer (the farm): most records of a connection waiting (default 16, 1 to 1,024) and the bytes they hold (default 1 MiB, at most 64 MiB); past either, the next request waits. The engine only carries them |
 | `timeouts.initial_idle`, `keepalive_idle`, `header`, `body` | `{ after_ms, on_fire: close \| delegate \| plan{plan} }` |
 | `timeouts.send_ms`, `max_connection_ms` | Per-write bound; hard lifetime cap (take-over included) |
 | `timeouts.header_start` | Header timer starts at `first_byte` \| `accept` (first request) \| `wait_start` (every request) |
@@ -141,12 +144,22 @@ strings when UTF-8 and as `{"base64": ...}` otherwise; `{"hex": ...}` is accepte
 timeouts that close silently. A product profile sets every field from captures (rule R1).
 Timeout plans and keep-alive after a timeout are treated as close.
 
+## A client that leaves
+
+A write that fails, a send timeout or a read error mean the client cannot be answered. A reset
+does not drop what the kernel had already delivered. The engine reads it, within
+`limits.close_grace_*`, and records every request and the piece left. For each of them it
+emits `unanswered` and then `request_received` or `unparseable` (and `credential`), and asks
+the handler nothing: no `respond`, no `before_body`. A body an early answer did not wait for
+is still drained and reported. An end of stream alone is not a loss: a client that closed only
+its sending side is answered as before.
+
 ## Events
 
 `HttpEvent` (serde, `event`-tagged): `request_received`, `unparseable`, `credential`
 (`Basic` and `Digest` as `CapturedCredential`), `interim_sent`, `response_sent` (bytes, first/last byte
 times, completeness, plan source), `body_drained`, `linger_discarded`, `connection_ended`
-(`HttpSummary` with the `EndReason`). Times are microseconds since connection start, from
+(`HttpSummary` with the `EndReason`), `unanswered` (see above). Times are microseconds since connection start, from
 `Env::monotonic`. The raw stream itself is recorded by the caller wrapping `io`.
 
 ## Verified and not verified
@@ -175,6 +188,11 @@ captures. The non-HTTP signatures are protocol record layouts, not product behav
 
 ## Known gaps
 
+* A client that stays but never reads may see the connection close up to 2 s later, and the
+  byte budget of a departed client's requests has no test. Not compared with a capture.
+* Input not yet delivered when a reset arrives is lost: the client never sends it. A request
+  behind an `after: close`, `reset` or `hang` plan of a client that stayed is not read as a
+  request (the recording has its bytes if they were read).
 * Timeouts and delays use tokio's clock (`rsh_base::Env` has no timer); event timestamps use
   `Env`. Tests pause tokio's clock and use an `Env` that follows it.
 * A minimum rate only extends its phase timeout by the bytes received (capped by

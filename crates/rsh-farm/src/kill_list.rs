@@ -96,6 +96,8 @@ pub enum KillStatus {
     Refused,
     /// The last fetch failed.
     Unreachable,
+    /// Applied, but not on disk: a restart would not know it.
+    Unsaved,
 }
 
 impl KillStatus {
@@ -107,6 +109,7 @@ impl KillStatus {
             KillStatus::Stale => "stale",
             KillStatus::Refused => "refused",
             KillStatus::Unreachable => "unreachable",
+            KillStatus::Unsaved => "unsaved",
         }
     }
 }
@@ -129,7 +132,8 @@ pub struct KillCounts {
 /// What a node tells the control plane with each fetch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KillReport {
-    /// Generation of the list applied (0: none).
+    /// Generation of the list applied (0: none). While the applied list is not on disk, that
+    /// of the one that is: the control plane is told only what a restart would still know.
     pub generation: u64,
     /// Standing.
     pub status: KillStatus,
@@ -226,6 +230,8 @@ struct StoredHeard {
 struct ListState {
     /// The newest list applied whole.
     full: Option<KillList>,
+    /// Generation of the list on disk (0: none).
+    stored: u64,
     /// The signed document `full` arrived in.
     raw: Vec<u8>,
     /// Switches of lists that could not replace it.
@@ -509,10 +515,26 @@ impl KillListManager {
     /// What the next fetch reports.
     pub fn report(&self) -> KillReport {
         let s = self.state.lock();
+        let status = self.standing(&s);
+        if s.unsaved.is_some() {
+            return KillReport {
+                generation: s.stored,
+                status: if status == KillStatus::Applied {
+                    KillStatus::Unsaved
+                } else {
+                    status
+                },
+            };
+        }
         KillReport {
             generation: s.full.as_ref().map_or(0, |l| l.generation),
-            status: self.standing(&s),
+            status,
         }
+    }
+
+    /// Generation of the list applied (0: none), on disk or not.
+    pub fn applied_generation(&self) -> u64 {
+        self.state.lock().full.as_ref().map_or(0, |l| l.generation)
     }
 
     /// How many switches the node holds, and whether it stops everything.
@@ -602,6 +624,7 @@ impl KillListManager {
                 .and_then(|b| b.map(|b| self.verify(&b).map(|l| (l, b))).transpose());
             match stored {
                 Ok(Some((list, raw))) => {
+                    s.stored = list.generation;
                     s.full = Some(list);
                     s.raw = raw;
                     // Its age is judged like any other's: stale until the source confirms.
@@ -709,8 +732,10 @@ impl KillListManager {
         // generation of exactly these switches.
         let told: BTreeSet<KillEntry> = {
             let s = self.state.lock();
+            // While the list is not stored, the report names another one.
             s.full
                 .iter()
+                .filter(|_| s.unsaved.is_none())
                 .flat_map(|l| l.engaged.iter().cloned())
                 .collect()
         };
@@ -843,8 +868,11 @@ impl KillListManager {
         let stored = if lists { self.store(s) } else { Ok(()) };
         match stored.and_then(|()| self.store_date(s)) {
             Ok(()) => {
-                if lists && s.unsaved.take().is_some() {
-                    tracing::info!("kill list stored");
+                if lists {
+                    s.stored = s.full.as_ref().map_or(0, |l| l.generation);
+                    if s.unsaved.take().is_some() {
+                        tracing::info!("kill list stored");
+                    }
                 }
             }
             Err(e) => {
@@ -1240,6 +1268,45 @@ mod tests {
             assert!(next.load_stored());
             assert_eq!(next.report().generation, generation);
         }
+    }
+
+    /// The control plane hears only of what a restart would know, and nothing is taken as
+    /// told to it until then.
+    #[tokio::test]
+    async fn a_list_that_is_not_stored_is_not_reported_as_applied() {
+        let rig = Rig::new();
+        let m = rig.manager();
+        rig.serve(Some(rig.list(1, Duration::ZERO, &[])));
+        m.poll().await;
+        mode(rig.dir.path(), 0o500);
+        if std::fs::write(rig.dir.path().join("probe"), b"x").is_ok() {
+            eprintln!("skipped: permissions do not bind this user");
+            mode(rig.dir.path(), 0o700);
+            return;
+        }
+        rig.serve(Some(rig.list(2, Duration::ZERO, &["a"])));
+        assert!(m.poll().await);
+        m.poll().await;
+        let unsaved = KillReport {
+            generation: 1,
+            status: KillStatus::Unsaved,
+        };
+        assert_eq!(m.report(), unsaved);
+        assert_eq!(rig.served.1.lock().last(), Some(&unsaved));
+        assert_eq!(m.applied_generation(), 2);
+        mode(rig.dir.path(), 0o700);
+        m.poll().await;
+        assert_eq!(
+            rig.served.1.lock().last(),
+            Some(&KillReport {
+                generation: 2,
+                status: KillStatus::Applied,
+            })
+        );
+        // What is stored is what a node that restarts reports.
+        let next = rig.manager();
+        assert!(next.load_stored());
+        assert_eq!(next.report().generation, 2);
     }
 
     /// Only the system calls show an `fsync`: the test runs its own binary under `strace`.

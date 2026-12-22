@@ -107,6 +107,8 @@ export function ValidityCheckPage() {
 
   const c = q.data;
   const blocker = decisionBlocker(c, perm.allowed, perm.reason, identity?.id ?? null);
+  // Approving runs the check, which needs a checker; rejecting does not.
+  const approveBlocker = blocker || (unavailable?.detail ?? '');
   const open = (d: Decision) => {
     op.reset();
     setComment('');
@@ -153,8 +155,8 @@ export function ValidityCheckPage() {
               size="sm"
               variant="primary"
               icon={<Check size={14} aria-hidden="true" />}
-              disabled={!!blocker}
-              title={blocker || undefined}
+              disabled={!!approveBlocker}
+              title={approveBlocker || undefined}
               onClick={() => open('approve')}
             >
               Approve and check…
@@ -219,6 +221,12 @@ export function ValidityCheckPage() {
             <p className={`${styles.banner} ${styles.bannerWarning}`} role="note">
               {REFUSAL_LABEL[c.refusal]}: the checker refused and nothing was checked.
             </p>
+          )}
+          {c.effective_status === 'pending' && (
+            <NotConfiguredNotice
+              operation="approveValidityCheck"
+              consequence="Nothing can be checked; the request can still be rejected."
+            />
           )}
           {c.effective_status === 'pending' && (
             <p className={styles.muted} role="note">

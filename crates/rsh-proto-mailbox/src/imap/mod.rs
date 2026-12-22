@@ -129,6 +129,17 @@ pub(crate) struct Session {
     stats: Stats,
     cur: CurCmd,
     pending_end: Option<EndReason>,
+    /// How the server ended the session, once it has.
+    ended: Option<EndReason>,
+    /// The `Unanswered` event was emitted.
+    announced: bool,
+    /// The server ended the session itself: of what follows, only passwords, messages and
+    /// the unfinished line are recorded, and the other commands are counted.
+    quiet: bool,
+    /// Commands counted while quiet.
+    unrecorded: u32,
+    /// The last command recorded unserved was IDLE: the `DONE` behind it is not a command.
+    unserved_idle: bool,
     limits: ParseLimits,
     /// CONDSTORE is enabled (RFC 7162 §3.1).
     condstore: bool,
@@ -162,6 +173,16 @@ const REV2_FOLDED: &[&str] = &[
     "SPECIAL-USE",
     "STATUS=SIZE",
 ];
+
+/// Where the arguments of a command start: at the space behind the verb, or at the end.
+fn after_verb(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b' ')
+        .nth(1)
+        .map_or(bytes.len(), |(i, _)| i)
+}
 
 fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
@@ -198,12 +219,16 @@ impl Session {
         };
         let started = Instant::now();
         let deadline = started + Duration::from_secs(l.session.max_secs);
-        let stream = Stream::new(
+        let mut stream = Stream::new(
             io,
             Arc::clone(&handler),
             l.session.max_input_bytes,
             Duration::from_secs(l.session.write_timeout_secs),
             deadline,
+        );
+        stream.set_close_grace(
+            Duration::from_millis(l.session.close_grace_ms),
+            l.session.close_grace_bytes,
         );
         Self {
             p,
@@ -225,6 +250,11 @@ impl Session {
             stats: Stats::default(),
             cur: CurCmd::default(),
             pending_end: None,
+            ended: None,
+            announced: false,
+            quiet: false,
+            unrecorded: 0,
+            unserved_idle: false,
             limits,
             condstore: false,
             qresync: false,
@@ -244,6 +274,7 @@ impl Session {
             Err(End(r)) => r,
         };
         self.stream.close().await;
+        let reason = self.unserved(reason).await;
         let profile = std::mem::take(&mut self.profile);
         self.event(MailboxEventKind::ClientProfile(profile));
         self.event(MailboxEventKind::SessionEnd(reason.clone()));
@@ -269,10 +300,17 @@ impl Session {
         self.greet().await?;
         loop {
             let input = self.read_command().await?;
-            if !matches!(input, Input::Skip) {
-                // What others changed is told before the command is answered.
-                self.notify_poll(true).await?;
+            // What others changed is told before the command is answered.
+            let told = if matches!(input, Input::Skip) || self.stream.lost().is_some() {
+                Ok(())
+            } else {
+                self.notify_poll(true).await
+            };
+            if self.stream.lost().is_some() {
+                self.record_unserved(input).await;
+                return told.and(Err(End(EndReason::ClientClosed)));
             }
+            told?;
             match input {
                 Input::Skip => {}
                 Input::Command { bytes, literals } => self.execute(bytes, literals).await?,
@@ -402,6 +440,14 @@ impl Session {
         if self.anomalies >= ANOMALY_CAP {
             return;
         }
+        if self.quiet
+            && !matches!(
+                kind,
+                AnomalyKind::UnterminatedLine | AnomalyKind::UnrecordedCommands
+            )
+        {
+            return;
+        }
         self.anomalies += 1;
         self.event(MailboxEventKind::Anomaly {
             kind,
@@ -435,6 +481,9 @@ impl Session {
 
     /// Sends a response without the BAD-limit check.
     async fn send_inner(&mut self, r: &ImapReply, prefix: &str, v: Values<'_>) -> R {
+        if self.stream.silent() {
+            return Ok(());
+        }
         let (bytes, code) = {
             let v = Values {
                 tag: v.tag.or(Some(prefix)),
@@ -469,6 +518,9 @@ impl Session {
 
     /// Sends a response; closes when the BAD limit is reached.
     async fn send(&mut self, r: &ImapReply, prefix: &str, v: Values<'_>) -> R {
+        if self.stream.silent() {
+            return Ok(());
+        }
         self.send_inner(r, prefix, v).await?;
         let p = Arc::clone(&self.p);
         if let Some(limit) = p.errors.bad_limit
@@ -502,8 +554,12 @@ impl Session {
         out.extend_from_slice(b"+ ");
         out.extend_from_slice(text.as_bytes());
         out.extend_from_slice(b"\r\n");
-        self.queue(&out).await?;
-        self.flush().await
+        // A failed write loses the client. It may have sent the rest without waiting, so the
+        // reading goes on.
+        if self.queue(&out).await.is_ok() {
+            let _ = self.flush().await;
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------------------
@@ -550,11 +606,7 @@ impl Session {
             }
             StreamError::Eof { partial } => {
                 if !partial.is_empty() {
-                    self.anomaly(
-                        AnomalyKind::UnterminatedLine,
-                        "connection closed inside a line",
-                        Some(&partial),
-                    );
+                    self.partial_line(&partial);
                 }
                 End(EndReason::ClientClosed)
             }
@@ -579,9 +631,10 @@ impl Session {
         }
     }
 
-    /// Reads exactly `n` bytes of literal data.
-    async fn read_exact(&mut self, n: u64) -> R<Vec<u8>> {
-        let mut out = Vec::with_capacity(usize::try_from(n.min(1 << 20)).unwrap_or(0));
+    /// Reads exactly `n` bytes of literal data onto `out`, which keeps what arrived when the
+    /// rest does not.
+    async fn read_exact(&mut self, n: u64, out: &mut Vec<u8>) -> R {
+        out.reserve(usize::try_from(n.min(1 << 20)).unwrap_or(0));
         let mut left = n;
         while left > 0 {
             let (t, dl) = self.read_timeout(self.p.timeouts.literal_secs);
@@ -601,7 +654,7 @@ impl Session {
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Reads and drops `n` bytes.
@@ -778,10 +831,18 @@ impl Session {
                 }));
                 self.continuation(text).await?;
             }
-            let data = self.read_exact(size).await?;
             cmd.extend_from_slice(b"\r\n");
-            cmd.extend_from_slice(&data);
-            let rest = self.read_line_timed(p.limits.line_max, secs, state).await?;
+            if let Err(end) = self.read_exact(size, &mut cmd).await {
+                self.partial_line(&cmd);
+                return Err(end);
+            }
+            let rest = match self.read_line_timed(p.limits.line_max, secs, state).await {
+                Ok(rest) => rest,
+                Err(end) => {
+                    self.partial_line(&cmd);
+                    return Err(end);
+                }
+            };
             self.note_line(&rest);
             if rest.too_long {
                 self.over_long(&rest).await?;
@@ -927,9 +988,18 @@ impl Session {
     }
 
     async fn execute(&mut self, bytes: Vec<u8>, literals: u32) -> R {
+        let (tag, verb) = self.begin_command(&bytes);
+        let credentials = self.stats.credentials;
+        let res = self.execute_inner(&bytes, tag, &verb).await;
+        self.end_command(&bytes, literals, credentials);
+        res
+    }
+
+    /// Counts a command and starts its event; returns its tag and verb.
+    fn begin_command(&mut self, bytes: &[u8]) -> (Option<String>, String) {
         self.stats.commands = self.stats.commands.saturating_add(1);
-        let tag = parser::tag_of(&bytes).map(|t| lossy(&t));
-        let raw_verb = parser::raw_verb_of(&bytes).unwrap_or_default();
+        let tag = parser::tag_of(bytes).map(|t| lossy(&t));
+        let raw_verb = parser::raw_verb_of(bytes).unwrap_or_default();
         let verb = self.normalise_verb(&raw_verb);
         self.cur = CurCmd {
             tag: tag.clone(),
@@ -938,34 +1008,203 @@ impl Session {
         };
         if verb == "LOGIN" || verb == "AUTHENTICATE" {
             // Hidden unless the parser narrows it to the secret.
-            let start = bytes
-                .iter()
-                .position(|&b| b == b' ')
-                .and_then(|t| {
-                    bytes
-                        .get(t + 1..)
-                        .and_then(|r| r.iter().position(|&b| b == b' '))
-                        .map(|v| t + 1 + v)
-                })
-                .unwrap_or(bytes.len());
-            self.cur.redact = Some(start..bytes.len());
+            self.cur.redact = Some(after_verb(bytes)..bytes.len());
         }
         self.record_profile(
             tag.as_deref(),
             &verb,
             raw_verb.bytes().any(|b| b.is_ascii_lowercase()),
         );
-        let credentials = self.stats.credentials;
-        let res = self.execute_inner(&bytes, tag, &verb).await;
+        (tag, verb)
+    }
+
+    /// Emits the event of the command begun. `credentials` is their count before it.
+    fn end_command(&mut self, bytes: &[u8], literals: u32, credentials: u32) {
         // Hidden only when a credential event has it.
         if self.cur.redact.is_some()
             && self.stats.credentials == credentials
-            && !self.refused_credential(&bytes)
+            && !self.refused_credential(bytes)
         {
             self.cur.redact = None;
         }
-        self.emit_command(&bytes, literals);
-        res
+        if self.quiet {
+            self.unrecorded = self.unrecorded.saturating_add(1);
+            return;
+        }
+        self.emit_command(bytes, literals);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // What was not served
+    // -----------------------------------------------------------------------------------
+
+    /// Records what the client had sent and was not served, and returns how the session
+    /// ended. A lost client is read on, within the close grace; otherwise only what is
+    /// already buffered is left.
+    async fn unserved(&mut self, end: EndReason) -> EndReason {
+        // A client that left, or one that stopped taking replies, and not a server decision.
+        let left = matches!(
+            end,
+            EndReason::ClientClosed
+                | EndReason::Timeout { .. }
+                | EndReason::InputLimit
+                | EndReason::Io { .. }
+        );
+        let end = match self.stream.lost() {
+            Some(lost) if left => Self::write_end(lost.clone()).0,
+            _ => end,
+        };
+        // What follows a failed handshake is not a command.
+        if matches!(end, EndReason::TlsFailed { .. }) {
+            return end;
+        }
+        if self.stream.lost().is_none() {
+            self.stream.silence();
+        }
+        self.ended = Some(end.clone());
+        self.quiet = self.stream.lost().is_none() || !left;
+        while let Ok(input) = self.read_command().await {
+            self.record_unserved(input).await;
+        }
+        let partial = self.stream.take_partial();
+        if !partial.is_empty() {
+            self.partial_line(&partial);
+        }
+        if self.unrecorded > 0 {
+            let n = self.unrecorded;
+            self.anomaly(
+                AnomalyKind::UnrecordedCommands,
+                format!("{n} more commands received after the session ended"),
+                None,
+            );
+        }
+        end
+    }
+
+    /// Says, once, that what follows is not answered.
+    fn unanswered(&mut self) {
+        if self.announced {
+            return;
+        }
+        self.announced = true;
+        let reason = match self.stream.lost() {
+            Some(lost) => Self::write_end(lost.clone()).0,
+            None => self.ended.clone().unwrap_or(EndReason::ClientClosed),
+        };
+        self.event(MailboxEventKind::Unanswered { reason });
+    }
+
+    /// Records a command that is not served: nothing is answered, run or put to the policy.
+    async fn record_unserved(&mut self, input: Input) {
+        match input {
+            Input::Skip => {}
+            Input::Command { bytes, literals } => {
+                self.record_unserved_command(&bytes, literals).await;
+            }
+            Input::Append {
+                start,
+                prefix,
+                literals,
+            } => {
+                self.unanswered();
+                self.stats.commands = self.stats.commands.saturating_add(1);
+                let tag = lossy(&start.tag);
+                let raw_verb = parser::raw_verb_of(&prefix).unwrap_or_default();
+                self.cur = CurCmd {
+                    tag: Some(tag.clone()),
+                    verb: "APPEND".into(),
+                    ..CurCmd::default()
+                };
+                self.record_profile(
+                    Some(&tag),
+                    "APPEND",
+                    raw_verb.bytes().any(|b| b.is_ascii_lowercase()),
+                );
+                // A message cut short is reported by what reads it.
+                let _ = self.capture_append(&start, &tag).await;
+                if self.quiet {
+                    self.unrecorded = self.unrecorded.saturating_add(1);
+                } else {
+                    self.emit_command(&prefix, literals.saturating_add(1));
+                }
+            }
+        }
+    }
+
+    async fn record_unserved_command(&mut self, bytes: &[u8], literals: u32) {
+        let done = std::mem::take(&mut self.unserved_idle)
+            && sasl::trim_ws(bytes).eq_ignore_ascii_case(b"DONE");
+        if done {
+            return;
+        }
+        self.unanswered();
+        let (tag, verb) = self.begin_command(bytes);
+        let credentials = self.stats.credentials;
+        let mut exchange = None;
+        if let Ok(cmd) = parser::parse_command(bytes, &self.limits) {
+            if cmd.uid {
+                self.cur.verb = format!("UID {}", cmd.verb);
+            }
+            // The secret is where it would be hidden had the command been served.
+            match cmd.args {
+                Args::Login { pass_span, .. } => self.cur.redact = Some(pass_span),
+                Args::Authenticate {
+                    mechanism,
+                    initial,
+                    initial_span,
+                } => {
+                    self.cur.redact = initial_span;
+                    exchange = Some((mechanism, initial));
+                }
+                _ => {}
+            }
+        }
+        self.unserved_idle = verb == "IDLE";
+        // A login whose client speaks first is read as far as the client went.
+        if let Some(tag) = tag
+            && let Some((mechanism, initial)) = exchange
+            && self
+                .p
+                .auth
+                .mechanisms
+                .get(&mechanism)
+                .is_some_and(sasl::client_speaks_first)
+        {
+            let _ = self.cmd_authenticate(&tag, mechanism, initial).await;
+        }
+        self.end_command(bytes, literals, credentials);
+    }
+
+    /// An unfinished command is never run; a password in it is still a credential.
+    fn partial_line(&mut self, partial: &[u8]) {
+        let raw_verb = parser::raw_verb_of(partial).unwrap_or_default();
+        let verb = self.normalise_verb(&raw_verb);
+        let mut raw = partial.to_vec();
+        if verb == "LOGIN" || verb == "AUTHENTICATE" {
+            self.unanswered();
+            let cur = std::mem::take(&mut self.cur);
+            if self.refused_credential(partial) {
+                raw = partial.get(..after_verb(partial)).unwrap_or(&[]).to_vec();
+                raw.extend_from_slice(b"***");
+            }
+            self.cur = cur;
+        }
+        self.anomaly(
+            AnomalyKind::UnterminatedLine,
+            "connection closed inside a line",
+            Some(&raw),
+        );
+    }
+
+    /// Asks the policy, unless the client can no longer be answered.
+    async fn decide(&mut self, credential: &CapturedCredential) -> AuthDecision {
+        if self.stream.silent() {
+            return AuthDecision::Reject;
+        }
+        self.handler
+            .auth_policy()
+            .check(&self.conn, SERVICE, credential)
+            .await
     }
 
     /// Records the credential of a LOGIN or AUTHENTICATE that was refused without reading it
@@ -1526,6 +1765,9 @@ impl Session {
         decision: AuthDecision,
     ) {
         self.stats.credentials = self.stats.credentials.saturating_add(1);
+        if self.stream.silent() {
+            self.unanswered();
+        }
         self.event(MailboxEventKind::Credential {
             credential,
             authzid,
@@ -1555,6 +1797,10 @@ impl Session {
         username: &str,
         mechanism: Option<&str>,
     ) -> R {
+        // Nothing is opened for a client that cannot be told.
+        if self.stream.silent() {
+            return Ok(());
+        }
         let p = Arc::clone(&self.p);
         match decision {
             AuthDecision::Accept { principal } => {
@@ -1626,11 +1872,7 @@ impl Session {
                 )
                 .await;
         }
-        let handler = Arc::clone(&self.handler);
-        let decision = handler
-            .auth_policy()
-            .check(&self.conn, SERVICE, &credential)
-            .await;
+        let decision = self.decide(&credential).await;
         self.record_credential(credential, None, decision.clone());
         self.finish_auth(tag, decision, &username, None).await
     }
@@ -1988,6 +2230,13 @@ impl Session {
                     );
                     return self.send(&p.idle.bad_done, tag, Values::default()).await;
                 }
+                Err(StreamError::Timeout) if self.stream.lost().is_some() => {
+                    self.event(MailboxEventKind::Idle {
+                        duration_ms: elapsed(start),
+                        ended_by: "closed".into(),
+                    });
+                    return Err(End(EndReason::ClientClosed));
+                }
                 Err(StreamError::Timeout) => {
                     let now = Instant::now();
                     if now >= self.deadline || now >= idle_end {
@@ -2078,5 +2327,9 @@ impl SaslHost for Session {
 
     fn sasl_anomaly(&mut self, kind: AnomalyKind, detail: String, raw: Option<&[u8]>) {
         self.anomaly(kind, detail, raw);
+    }
+
+    fn answering(&self) -> bool {
+        !self.stream.silent()
     }
 }

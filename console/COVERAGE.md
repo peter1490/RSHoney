@@ -9,7 +9,7 @@ page nor a reason.
 not say that every role may use it there: the API decides, and the page says why when it cannot.
 A call inside a shared hook counts for every page that uses the hook.
 
-286 operations: 266 reached from a page, 20 without one.
+308 operations: 278 reached from a page, 30 without one.
 
 ## actors
 
@@ -29,44 +29,46 @@ A call inside a shared hook counts for every page that uses the hook.
 
 ## admin
 
-| Operation            | Request                                   | Page                                                            |
-| -------------------- | ----------------------------------------- | --------------------------------------------------------------- |
-| `addLicence`         | `POST /api/v1/admin/licences`             | `/admin/licences`                                               |
-| `approveAdminChange` | `POST /api/v1/admin/changes/{id}/approve` | `/admin/changes/:id`                                            |
-| `cancelAdminChange`  | `POST /api/v1/admin/changes/{id}/cancel`  | `/admin/changes/:id`                                            |
-| `createApiKey`       | `POST /api/v1/admin/api-keys`             | `/admin/api-keys`                                               |
-| `createGrant`        | `POST /api/v1/admin/grants`               | `/admin/grants`                                                 |
-| `createIntegration`  | `POST /api/v1/admin/integrations`         | `/admin/integrations`, `/admin/integrations/:id`                |
-| `deleteIntegration`  | `DELETE /api/v1/admin/integrations/{id}`  | `/admin/integrations/:id`                                       |
-| `deleteLicence`      | `DELETE /api/v1/admin/licences/{id}`      | `/admin/licences/:id`                                           |
-| `executeAdminChange` | `POST /api/v1/admin/changes/{id}/execute` | `/admin/changes/:id`                                            |
-| `getAdminChange`     | `GET /api/v1/admin/changes/{id}`          | `/admin/changes/:id`                                            |
-| `getApiKey`          | `GET /api/v1/admin/api-keys/{id}`         | `/admin/api-keys/:id`                                           |
-| `getAuditRecord`     | `GET /api/v1/admin/audit/{id}`            | `/admin/audit/:id`                                              |
-| `getBackup`          | `GET /api/v1/admin/backups/{id}`          | `/admin/backups/:id`                                            |
-| `getGrant`           | `GET /api/v1/admin/grants/{id}`           | `/admin/grants/:id`                                             |
-| `getIntegration`     | `GET /api/v1/admin/integrations/{id}`     | `/admin/changes/:id`, `/admin/integrations/:id`                 |
-| `getLicence`         | `GET /api/v1/admin/licences/{id}`         | `/admin/licences/:id`                                           |
-| `getRetention`       | `GET /api/v1/admin/retention`             | `/admin/changes/:id`, `/admin/retention`                        |
-| `getSsoSettings`     | `GET /api/v1/admin/sso`                   | `/admin/changes`, `/admin/changes/:id`, `/admin/sso`            |
-| `listAdminChanges`   | `GET /api/v1/admin/changes`               | `/admin/changes`                                                |
-| `listApiKeys`        | `GET /api/v1/admin/api-keys`              | `/admin/api-keys`                                               |
-| `listAuditRecords`   | `GET /api/v1/admin/audit`                 | `/admin/audit`                                                  |
-| `listBackups`        | `GET /api/v1/admin/backups`               | `/admin/backups`                                                |
-| `listGrants`         | `GET /api/v1/admin/grants`                | `/admin/grants`                                                 |
-| `listIntegrations`   | `GET /api/v1/admin/integrations`          | `/admin/integrations`                                           |
-| `listLicences`       | `GET /api/v1/admin/licences`              | `/admin/licences`                                               |
-| `listQuarantines`    | `GET /api/v1/admin/quarantines`           | `/admin/maintenance`                                            |
-| `rebuildRollups`     | `POST /api/v1/admin/rollups/rebuild`      | `/admin/maintenance`                                            |
-| `rejectAdminChange`  | `POST /api/v1/admin/changes/{id}/reject`  | `/admin/changes/:id`                                            |
-| `replaceIntegration` | `PUT /api/v1/admin/integrations/{id}`     | `/admin/integrations`, `/admin/integrations/:id`                |
-| `replaceLicence`     | `PUT /api/v1/admin/licences/{id}`         | `/admin/licences/:id`                                           |
-| `replaceRetention`   | `PUT /api/v1/admin/retention`             | `/admin/retention`                                              |
-| `requestAdminChange` | `POST /api/v1/admin/changes`              | `/admin/changes`, `/admin/integrations/:id`, `/admin/retention` |
-| `resealSecrets`      | `POST /api/v1/admin/secrets/reseal`       | `/admin/maintenance`                                            |
-| `revokeApiKey`       | `DELETE /api/v1/admin/api-keys/{id}`      | `/admin/api-keys/:id`                                           |
-| `revokeGrant`        | `DELETE /api/v1/admin/grants/{id}`        | `/admin/grants/:id`                                             |
-| `startBackup`        | `POST /api/v1/admin/backups`              | `/admin/backups`                                                |
+| Operation              | Request                                                       | Page                                                                          |
+| ---------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `addLicence`           | `POST /api/v1/admin/licences`                                 | `/admin/licences`                                                             |
+| `approveAdminChange`   | `POST /api/v1/admin/changes/{id}/approve`                     | `/admin/changes/:id`                                                          |
+| `cancelAdminChange`    | `POST /api/v1/admin/changes/{id}/cancel`                      | `/admin/changes/:id`                                                          |
+| `createApiKey`         | `POST /api/v1/admin/api-keys`                                 | `/admin/api-keys`                                                             |
+| `createGrant`          | `POST /api/v1/admin/grants`                                   | `/admin/grants`                                                               |
+| `createIntegration`    | `POST /api/v1/admin/integrations`                             | `/admin/integrations`, `/admin/integrations/:id`                              |
+| `deleteIntegration`    | `DELETE /api/v1/admin/integrations/{id}`                      | `/admin/integrations/:id`                                                     |
+| `deleteLicence`        | `DELETE /api/v1/admin/licences/{id}`                          | `/admin/licences/:id`                                                         |
+| `executeAdminChange`   | `POST /api/v1/admin/changes/{id}/execute`                     | `/admin/changes/:id`                                                          |
+| `getAdminChange`       | `GET /api/v1/admin/changes/{id}`                              | `/admin/changes/:id`                                                          |
+| `getApiKey`            | `GET /api/v1/admin/api-keys/{id}`                             | `/admin/api-keys/:id`                                                         |
+| `getAuditRecord`       | `GET /api/v1/admin/audit/{id}`                                | `/admin/audit/:id`                                                            |
+| `getBackup`            | `GET /api/v1/admin/backups/{id}`                              | `/admin/backups/:id`                                                          |
+| `getGrant`             | `GET /api/v1/admin/grants/{id}`                               | `/admin/grants/:id`                                                           |
+| `getIntegration`       | `GET /api/v1/admin/integrations/{id}`                         | `/admin/changes/:id`, `/admin/integrations/:id`                               |
+| `getLicence`           | `GET /api/v1/admin/licences/{id}`                             | `/admin/licences/:id`                                                         |
+| `getRetention`         | `GET /api/v1/admin/retention`                                 | `/admin/changes/:id`, `/admin/retention`                                      |
+| `getSsoSettings`       | `GET /api/v1/admin/sso`                                       | `/admin/changes`, `/admin/changes/:id`, `/admin/sso`                          |
+| `listAdminChanges`     | `GET /api/v1/admin/changes`                                   | `/admin/changes`                                                              |
+| `listApiKeys`          | `GET /api/v1/admin/api-keys`                                  | `/admin/api-keys`                                                             |
+| `listAuditRecords`     | `GET /api/v1/admin/audit`                                     | `/admin/audit`, `/admin/integrations/:id`                                     |
+| `listBackups`          | `GET /api/v1/admin/backups`                                   | `/admin/backups`                                                              |
+| `listGrants`           | `GET /api/v1/admin/grants`                                    | `/admin/grants`                                                               |
+| `listIntegrations`     | `GET /api/v1/admin/integrations`                              | `/admin/integrations`                                                         |
+| `listLicences`         | `GET /api/v1/admin/licences`                                  | `/admin/licences`                                                             |
+| `listQuarantines`      | `GET /api/v1/admin/quarantines`                               | `/admin/maintenance`                                                          |
+| `previewRetention`     | `GET /api/v1/admin/retention/preview`                         | `/admin/changes/:id`, `/admin/retention`                                      |
+| `rebuildRollups`       | `POST /api/v1/admin/rollups/rebuild`                          | `/admin/maintenance`                                                          |
+| `rejectAdminChange`    | `POST /api/v1/admin/changes/{id}/reject`                      | `/admin/changes/:id`                                                          |
+| `replaceIntegration`   | `PUT /api/v1/admin/integrations/{id}`                         | `/admin/integrations`, `/admin/integrations/:id`                              |
+| `replaceLicence`       | `PUT /api/v1/admin/licences/{id}`                             | `/admin/licences/:id`                                                         |
+| `replaceRetention`     | `PUT /api/v1/admin/retention`                                 | `/admin/retention`                                                            |
+| `requestAdminChange`   | `POST /api/v1/admin/changes`                                  | `/admin/changes`, `/admin/integrations/:id`, `/admin/retention`, `/cases/:id` |
+| `resealSecrets`        | `POST /api/v1/admin/secrets/reseal`                           | `/admin/maintenance`                                                          |
+| `resetAuditForwarding` | `POST /api/v1/admin/integrations/{id}/audit-forwarding/reset` | `/admin/integrations/:id`                                                     |
+| `revokeApiKey`         | `DELETE /api/v1/admin/api-keys/{id}`                          | `/admin/api-keys/:id`                                                         |
+| `revokeGrant`          | `DELETE /api/v1/admin/grants/{id}`                            | `/admin/grants/:id`                                                           |
+| `startBackup`          | `POST /api/v1/admin/backups`                                  | `/admin/backups`                                                              |
 
 ## approvals
 
@@ -99,19 +101,26 @@ A call inside a shared hook counts for every page that uses the hook.
 | `assistLookupAddress`   | `GET /api/v1/assist/addresses/{ip}`  | None: Compact, audited reads for the SOC assistants (docs/05 §5, MCP). A person searches sessions by `source.ip` and reads Actors. |
 | `assistSearchSessions`  | `GET /api/v1/assist/sessions`        | None: Compact, audited reads for the SOC assistants (docs/05 §5, MCP). A person uses the session search.                           |
 
+## capabilities
+
+| Operation          | Request                    | Page                               |
+| ------------------ | -------------------------- | ---------------------------------- |
+| `listCapabilities` | `GET /api/v1/capabilities` | every page (the application shell) |
+
 ## cases
 
-| Operation                 | Request                                               | Page                             |
-| ------------------------- | ----------------------------------------------------- | -------------------------------- |
-| `addCaseItem`             | `POST /api/v1/cases/{id}/items`                       | `/cases`, `/cases/:id`           |
-| `createCase`              | `POST /api/v1/cases`                                  | `/cases`                         |
-| `exportCaseEvidence`      | `POST /api/v1/cases/{id}/evidence-exports`            | `/cases/:id`                     |
-| `getCase`                 | `GET /api/v1/cases/{id}`                              | `/cases/:id`                     |
-| `getCaseEvidenceExport`   | `GET /api/v1/cases/{id}/evidence-exports/{export_id}` | `/cases/:id`                     |
-| `listCaseEvidenceExports` | `GET /api/v1/cases/{id}/evidence-exports`             | `/cases/:id`                     |
-| `listCases`               | `GET /api/v1/cases`                                   | `/alerting/alerts/:id`, `/cases` |
-| `syncCase`                | `POST /api/v1/cases/{id}/sync`                        | `/cases/:id`                     |
-| `updateCase`              | `PATCH /api/v1/cases/{id}`                            | `/cases/:id`                     |
+| Operation                 | Request                                               | Page                               |
+| ------------------------- | ----------------------------------------------------- | ---------------------------------- |
+| `addCaseItem`             | `POST /api/v1/cases/{id}/items`                       | `/cases`, `/cases/:id`             |
+| `createCase`              | `POST /api/v1/cases`                                  | `/cases`                           |
+| `exportCaseEvidence`      | `POST /api/v1/cases/{id}/evidence-exports`            | `/cases/:id`                       |
+| `getCase`                 | `GET /api/v1/cases/{id}`                              | `/admin/changes/:id`, `/cases/:id` |
+| `getCaseEvidenceExport`   | `GET /api/v1/cases/{id}/evidence-exports/{export_id}` | `/cases/:id`                       |
+| `holdCase`                | `POST /api/v1/cases/{id}/legal-hold`                  | `/cases/:id`                       |
+| `listCaseEvidenceExports` | `GET /api/v1/cases/{id}/evidence-exports`             | `/cases/:id`                       |
+| `listCases`               | `GET /api/v1/cases`                                   | `/alerting/alerts/:id`, `/cases`   |
+| `syncCase`                | `POST /api/v1/cases/{id}/sync`                        | `/cases/:id`                       |
+| `updateCase`              | `PATCH /api/v1/cases/{id}`                            | `/cases/:id`                       |
 
 ## credentials
 
@@ -131,58 +140,58 @@ A call inside a shared hook counts for every page that uses the hook.
 
 ## detection
 
-| Operation                  | Request                                             | Page                                          |
-| -------------------------- | --------------------------------------------------- | --------------------------------------------- |
-| `acknowledgeAlert`         | `POST /api/v1/alerts/{id}/ack`                      | `/alerting`, `/alerting/alerts/:id`           |
-| `addKnownScanner`          | `POST /api/v1/detection/known-scanners`             | `/alerting/routing`                           |
-| `assignAlert`              | `POST /api/v1/alerts/{id}/assign`                   | `/alerting`, `/alerting/alerts/:id`           |
-| `backtestAlertRule`        | `POST /api/v1/detection/rules/{id}/backtest`        | `/alerting/rules`, `/alerting/rules/:id`      |
-| `closeAlert`               | `POST /api/v1/alerts/{id}/close`                    | `/alerting`, `/alerting/alerts/:id`           |
-| `createAlertRule`          | `POST /api/v1/detection/rules`                      | `/alerting/rules`, `/alerting/rules/:id`      |
-| `createMaintenanceWindow`  | `POST /api/v1/detection/maintenance-windows`        | `/alerting/routing`                           |
-| `createNotificationRoute`  | `POST /api/v1/detection/routes`                     | `/alerting/routing`                           |
-| `createSuppression`        | `POST /api/v1/suppressions`                         | `/alerting/routing`                           |
-| `createWebhook`            | `POST /api/v1/webhooks`                             | `/alerting/routing`                           |
-| `deleteAlertRule`          | `DELETE /api/v1/detection/rules/{id}`               | `/alerting/rules`, `/alerting/rules/:id`      |
-| `deleteKnownScanner`       | `DELETE /api/v1/detection/known-scanners/{id}`      | `/alerting/routing`                           |
-| `deleteMaintenanceWindow`  | `DELETE /api/v1/detection/maintenance-windows/{id}` | `/alerting/routing`                           |
-| `deleteNotificationRoute`  | `DELETE /api/v1/detection/routes/{id}`              | `/alerting/routing`                           |
-| `deleteRuleDraft`          | `DELETE /api/v1/detection/drafts/{id}`              | `/alerting/drafts`, `/alerting/drafts/:id`    |
-| `deleteSuppression`        | `DELETE /api/v1/suppressions/{id}`                  | `/alerting/routing`                           |
-| `deleteWebhook`            | `DELETE /api/v1/webhooks/{id}`                      | `/alerting/routing`                           |
-| `discardDelivery`          | `DELETE /api/v1/deliveries/{id}`                    | `/alerting/deliveries`                        |
-| `draftRule`                | `POST /api/v1/detection/drafts`                     | `/alerting/drafts`, `/alerting/drafts/:id`    |
-| `exportRuleDraft`          | `POST /api/v1/detection/drafts/{id}/export`         | `/alerting/drafts`, `/alerting/drafts/:id`    |
-| `getAlert`                 | `GET /api/v1/alerts/{id}`                           | `/alerting/alerts/:id`                        |
-| `getAlertRule`             | `GET /api/v1/detection/rules/{id}`                  | `/alerting/rules/:id`                         |
-| `getDetectionJob`          | `GET /api/v1/detection/jobs/{id}`                   | `/alerting/drafts/:id`, `/alerting/rules/:id` |
-| `getKnownScanner`          | `GET /api/v1/detection/known-scanners/{id}`         | `/alerting/routing`                           |
-| `getMaintenanceWindow`     | `GET /api/v1/detection/maintenance-windows/{id}`    | `/alerting/routing`                           |
-| `getNotificationRoute`     | `GET /api/v1/detection/routes/{id}`                 | `/alerting/routing`                           |
-| `getRuleDraft`             | `GET /api/v1/detection/drafts/{id}`                 | `/alerting/drafts/:id`                        |
-| `getSuppression`           | `GET /api/v1/suppressions/{id}`                     | `/alerting/routing`                           |
-| `getWebhook`               | `GET /api/v1/webhooks/{id}`                         | `/alerting/routing`                           |
-| `linkAlertToCase`          | `POST /api/v1/alerts/{id}/case`                     | `/alerting`, `/alerting/alerts/:id`           |
-| `listAlertRules`           | `GET /api/v1/detection/rules`                       | `/alerting/rules`                             |
-| `listAlerts`               | `GET /api/v1/alerts`                                | `/alerting`                                   |
-| `listDeliveries`           | `GET /api/v1/deliveries`                            | `/alerting/deliveries`                        |
-| `listKnownScanners`        | `GET /api/v1/detection/known-scanners`              | `/alerting/routing`                           |
-| `listMaintenanceWindows`   | `GET /api/v1/detection/maintenance-windows`         | `/alerting/routing`                           |
-| `listNotificationRoutes`   | `GET /api/v1/detection/routes`                      | `/alerting/routing`                           |
-| `listRuleDrafts`           | `GET /api/v1/detection/drafts`                      | `/alerting/drafts`                            |
-| `listSuppressions`         | `GET /api/v1/suppressions`                          | `/alerting/routing`                           |
-| `listWebhooks`             | `GET /api/v1/webhooks`                              | `/alerting/routing`                           |
-| `replaceAlertRule`         | `PUT /api/v1/detection/rules/{id}`                  | `/alerting/rules`, `/alerting/rules/:id`      |
-| `replaceKnownScanner`      | `PUT /api/v1/detection/known-scanners/{id}`         | `/alerting/routing`                           |
-| `replaceMaintenanceWindow` | `PUT /api/v1/detection/maintenance-windows/{id}`    | `/alerting/routing`                           |
-| `replaceNotificationRoute` | `PUT /api/v1/detection/routes/{id}`                 | `/alerting/routing`                           |
-| `replaceRuleDraft`         | `PUT /api/v1/detection/drafts/{id}`                 | `/alerting/drafts`, `/alerting/drafts/:id`    |
-| `replaceSuppression`       | `PUT /api/v1/suppressions/{id}`                     | `/alerting/routing`                           |
-| `replaceWebhook`           | `PUT /api/v1/webhooks/{id}`                         | `/alerting/routing`                           |
-| `retryDelivery`            | `POST /api/v1/deliveries/{id}/retry`                | `/alerting/deliveries`                        |
-| `rotateWebhookSecret`      | `POST /api/v1/webhooks/{id}/rotate-secret`          | `/alerting/routing`                           |
-| `testRuleDraft`            | `POST /api/v1/detection/drafts/{id}/test`           | `/alerting/drafts`, `/alerting/drafts/:id`    |
-| `testWebhook`              | `POST /api/v1/webhooks/{id}/test`                   | `/alerting/routing`                           |
+| Operation                  | Request                                             | Page                                                          |
+| -------------------------- | --------------------------------------------------- | ------------------------------------------------------------- |
+| `acknowledgeAlert`         | `POST /api/v1/alerts/{id}/ack`                      | `/alerting`, `/alerting/alerts/:id`                           |
+| `addKnownScanner`          | `POST /api/v1/detection/known-scanners`             | `/alerting/routing`                                           |
+| `assignAlert`              | `POST /api/v1/alerts/{id}/assign`                   | `/alerting`, `/alerting/alerts/:id`                           |
+| `backtestAlertRule`        | `POST /api/v1/detection/rules/{id}/backtest`        | `/alerting/rules`, `/alerting/rules/:id`                      |
+| `closeAlert`               | `POST /api/v1/alerts/{id}/close`                    | `/alerting`, `/alerting/alerts/:id`                           |
+| `createAlertRule`          | `POST /api/v1/detection/rules`                      | `/alerting/rules`, `/alerting/rules/:id`                      |
+| `createMaintenanceWindow`  | `POST /api/v1/detection/maintenance-windows`        | `/alerting/routing`                                           |
+| `createNotificationRoute`  | `POST /api/v1/detection/routes`                     | `/alerting/routing`                                           |
+| `createSuppression`        | `POST /api/v1/suppressions`                         | `/alerting/routing`                                           |
+| `createWebhook`            | `POST /api/v1/webhooks`                             | `/alerting/routing`                                           |
+| `deleteAlertRule`          | `DELETE /api/v1/detection/rules/{id}`               | `/alerting/rules`, `/alerting/rules/:id`                      |
+| `deleteKnownScanner`       | `DELETE /api/v1/detection/known-scanners/{id}`      | `/alerting/routing`                                           |
+| `deleteMaintenanceWindow`  | `DELETE /api/v1/detection/maintenance-windows/{id}` | `/alerting/routing`                                           |
+| `deleteNotificationRoute`  | `DELETE /api/v1/detection/routes/{id}`              | `/alerting/routing`                                           |
+| `deleteRuleDraft`          | `DELETE /api/v1/detection/drafts/{id}`              | `/alerting/drafts`, `/alerting/drafts/:id`                    |
+| `deleteSuppression`        | `DELETE /api/v1/suppressions/{id}`                  | `/alerting/routing`                                           |
+| `deleteWebhook`            | `DELETE /api/v1/webhooks/{id}`                      | `/alerting/routing`                                           |
+| `discardDelivery`          | `DELETE /api/v1/deliveries/{id}`                    | `/alerting/deliveries`                                        |
+| `draftRule`                | `POST /api/v1/detection/drafts`                     | `/alerting/drafts`, `/alerting/drafts/:id`                    |
+| `exportRuleDraft`          | `POST /api/v1/detection/drafts/{id}/export`         | `/alerting/drafts`, `/alerting/drafts/:id`                    |
+| `getAlert`                 | `GET /api/v1/alerts/{id}`                           | `/alerting/alerts/:id`                                        |
+| `getAlertRule`             | `GET /api/v1/detection/rules/{id}`                  | `/alerting/rules/:id`                                         |
+| `getDetectionJob`          | `GET /api/v1/detection/jobs/{id}`                   | `/alerting/drafts/:id`, `/alerting/rules/:id`                 |
+| `getKnownScanner`          | `GET /api/v1/detection/known-scanners/{id}`         | `/alerting/routing`                                           |
+| `getMaintenanceWindow`     | `GET /api/v1/detection/maintenance-windows/{id}`    | `/alerting/routing`                                           |
+| `getNotificationRoute`     | `GET /api/v1/detection/routes/{id}`                 | `/alerting/routing`                                           |
+| `getRuleDraft`             | `GET /api/v1/detection/drafts/{id}`                 | `/alerting/drafts/:id`                                        |
+| `getSuppression`           | `GET /api/v1/suppressions/{id}`                     | `/alerting/routing`                                           |
+| `getWebhook`               | `GET /api/v1/webhooks/{id}`                         | `/alerting/routing`                                           |
+| `linkAlertToCase`          | `POST /api/v1/alerts/{id}/case`                     | `/alerting`, `/alerting/alerts/:id`                           |
+| `listAlertRules`           | `GET /api/v1/detection/rules`                       | `/alerting/routing`, `/alerting/rules`, `/alerting/rules/:id` |
+| `listAlerts`               | `GET /api/v1/alerts`                                | `/alerting`                                                   |
+| `listDeliveries`           | `GET /api/v1/deliveries`                            | `/alerting/deliveries`                                        |
+| `listKnownScanners`        | `GET /api/v1/detection/known-scanners`              | `/alerting/routing`, `/alerting/rules`, `/alerting/rules/:id` |
+| `listMaintenanceWindows`   | `GET /api/v1/detection/maintenance-windows`         | `/alerting/routing`, `/alerting/rules`, `/alerting/rules/:id` |
+| `listNotificationRoutes`   | `GET /api/v1/detection/routes`                      | `/alerting/routing`, `/alerting/rules`, `/alerting/rules/:id` |
+| `listRuleDrafts`           | `GET /api/v1/detection/drafts`                      | `/alerting/drafts`                                            |
+| `listSuppressions`         | `GET /api/v1/suppressions`                          | `/alerting/routing`, `/alerting/rules`, `/alerting/rules/:id` |
+| `listWebhooks`             | `GET /api/v1/webhooks`                              | `/alerting/routing`                                           |
+| `replaceAlertRule`         | `PUT /api/v1/detection/rules/{id}`                  | `/alerting/rules`, `/alerting/rules/:id`                      |
+| `replaceKnownScanner`      | `PUT /api/v1/detection/known-scanners/{id}`         | `/alerting/routing`                                           |
+| `replaceMaintenanceWindow` | `PUT /api/v1/detection/maintenance-windows/{id}`    | `/alerting/routing`                                           |
+| `replaceNotificationRoute` | `PUT /api/v1/detection/routes/{id}`                 | `/alerting/routing`                                           |
+| `replaceRuleDraft`         | `PUT /api/v1/detection/drafts/{id}`                 | `/alerting/drafts`, `/alerting/drafts/:id`                    |
+| `replaceSuppression`       | `PUT /api/v1/suppressions/{id}`                     | `/alerting/routing`                                           |
+| `replaceWebhook`           | `PUT /api/v1/webhooks/{id}`                         | `/alerting/routing`                                           |
+| `retryDelivery`            | `POST /api/v1/deliveries/{id}/retry`                | `/alerting/deliveries`                                        |
+| `rotateWebhookSecret`      | `POST /api/v1/webhooks/{id}/rotate-secret`          | `/alerting/routing`                                           |
+| `testRuleDraft`            | `POST /api/v1/detection/drafts/{id}/test`           | `/alerting/drafts`, `/alerting/drafts/:id`                    |
+| `testWebhook`              | `POST /api/v1/webhooks/{id}/test`                   | `/alerting/routing`                                           |
 
 ## exploits
 
@@ -197,63 +206,67 @@ A call inside a shared hook counts for every page that uses the hook.
 
 ## fleet
 
-| Operation                  | Request                                       | Page                                                                                                |
-| -------------------------- | --------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `applyCampaignTemplate`    | `POST /api/v1/fleet/templates/{id}/apply`     | `/fleet/templates/:id`                                                                              |
-| `checkPersona`             | `POST /api/v1/personas/{id}/check`            | `/fleet/decoys/new`, `/fleet/personas/:id`                                                          |
-| `createCampaignTemplate`   | `POST /api/v1/fleet/templates`                | `/fleet/templates`, `/fleet/templates/:id`                                                          |
-| `createDecoy`              | `POST /api/v1/decoys`                         | `/fleet/decoys/new`                                                                                 |
-| `createFarmNode`           | `POST /api/v1/farm-nodes`                     | `/fleet/farm-nodes`, `/fleet/farm-nodes/:id`                                                        |
-| `createPersona`            | `POST /api/v1/personas`                       | `/fleet/personas`, `/fleet/personas/:id`                                                            |
-| `createSensor`             | `POST /api/v1/sensors`                        | `/fleet/sensors`, `/fleet/sensors/:id`                                                              |
-| `createTwinPool`           | `POST /api/v1/twin-pools`                     | `/fleet/twin-pools`, `/fleet/twin-pools/:id`                                                        |
-| `deleteCampaignTemplate`   | `DELETE /api/v1/fleet/templates/{id}`         | `/fleet/templates/:id`                                                                              |
-| `deleteDecoy`              | `DELETE /api/v1/decoys/{id}`                  | `/fleet/decoys/:id`                                                                                 |
-| `deleteFarmNode`           | `DELETE /api/v1/farm-nodes/{id}`              | `/fleet/farm-nodes/:id`                                                                             |
-| `deletePersona`            | `DELETE /api/v1/personas/{id}`                | `/fleet/personas/:id`                                                                               |
-| `deleteProfileVersion`     | `DELETE /api/v1/profile-versions/{id}`        | `/fleet/profile-versions/:id`                                                                       |
-| `deleteSensor`             | `DELETE /api/v1/sensors/{id}`                 | `/fleet/sensors/:id`                                                                                |
-| `deleteTwinPool`           | `DELETE /api/v1/twin-pools/{id}`              | `/fleet/twin-pools/:id`                                                                             |
-| `engageKillSwitch`         | `POST /api/v1/kill-switches`                  | `/fleet/kill-switches`                                                                              |
-| `getCampaignTemplate`      | `GET /api/v1/fleet/templates/{id}`            | `/fleet/templates/:id`                                                                              |
-| `getDecoy`                 | `GET /api/v1/decoys/{id}`                     | `/admin/approvals/:id`, `/alerting/alerts/:id`, `/fleet/decoys/:id`                                 |
-| `getFarmNode`              | `GET /api/v1/farm-nodes/{id}`                 | `/fleet/farm-nodes/:id`                                                                             |
-| `getFleetHealth`           | `GET /api/v1/fleet/health`                    | `/fleet`, `/fleet/decoys/:id`, `/fleet/farm-nodes/:id`, `/fleet/health` and 2 more                  |
-| `getInternalRanges`        | `GET /api/v1/fleet/internal-ranges`           | `/fleet/decoys/:id`, `/fleet/internal-ranges`                                                       |
-| `getKillSwitch`            | `GET /api/v1/kill-switches/{id}`              | `/admin/approvals/:id`, `/fleet/kill-switches`, `/fleet/kill-switches/:id`                          |
-| `getPersona`               | `GET /api/v1/personas/{id}`                   | `/fleet/decoys/:id`, `/fleet/personas/:id`                                                          |
-| `getProfileVersion`        | `GET /api/v1/profile-versions/{id}`           | `/fleet/decoys/:id`, `/fleet/profile-versions/:id`, `/fleet/templates/:id`, `/profiles/:name`       |
-| `getPublishedDesiredState` | `GET /api/v1/desired-state`                   | `/fleet/desired-state`                                                                              |
-| `getSensor`                | `GET /api/v1/sensors/{id}`                    | `/fleet/sensors/:id`                                                                                |
-| `getTwinPool`              | `GET /api/v1/twin-pools/{id}`                 | `/fleet/twin-pools/:id`                                                                             |
-| `issueFarmNodeCredential`  | `POST /api/v1/farm-nodes/{id}/credentials`    | `/fleet/farm-nodes/:id`                                                                             |
-| `issueSensorCredential`    | `POST /api/v1/sensors/{id}/credentials`       | `/fleet/sensors/:id`                                                                                |
-| `keepPausedOnRelease`      | `POST /api/v1/kill-switches/{id}/keep-paused` | `/fleet/kill-switches/:id`                                                                          |
-| `listCampaignTemplates`    | `GET /api/v1/fleet/templates`                 | `/fleet/templates`                                                                                  |
-| `listDecoys`               | `GET /api/v1/decoys`                          | `/alerting`, `/fleet`, `/fleet/decoys/:id`, `/fleet/decoys/new` and 10 more                         |
-| `listFarmNodes`            | `GET /api/v1/farm-nodes`                      | `/fleet/desired-state`, `/fleet/farm-nodes`                                                         |
-| `listKillSwitches`         | `GET /api/v1/kill-switches`                   | `/fleet/decoys/:id`, `/fleet/kill-switches`, `/fleet/kill-switches/:id`, `/fleet/sensors/:id`       |
-| `listNodeCredentials`      | `GET /api/v1/node-credentials`                | `/fleet/credentials`, `/fleet/farm-nodes/:id`, `/fleet/sensors/:id`                                 |
-| `listPersonas`             | `GET /api/v1/personas`                        | `/fleet/decoys/:id`, `/fleet/decoys/new`, `/fleet/personas`, `/fleet/templates/:id`                 |
-| `listProfileVersions`      | `GET /api/v1/profile-versions`                | `/fleet/decoys/new`, `/fleet/profile-versions`, `/fleet/templates`, `/fleet/templates/:id`          |
-| `listSensors`              | `GET /api/v1/sensors`                         | `/fleet/decoys/:id`, `/fleet/decoys/new`, `/fleet/desired-state`, `/fleet/kill-switches` and 4 more |
-| `listTwinPools`            | `GET /api/v1/twin-pools`                      | `/fleet/decoys/:id`, `/fleet/desired-state`, `/fleet/twin-pools`                                    |
-| `previewDesiredState`      | `GET /api/v1/desired-state/preview`           | `/fleet/desired-state`                                                                              |
-| `publishDesiredState`      | `POST /api/v1/desired-state/publish`          | `/fleet/desired-state`                                                                              |
-| `pullDesiredState`         | `GET /api/v1/nodes/desired-state`             | None: Called by farm nodes and sensors with their node credential, not by people.                   |
-| `pullKillSwitches`         | `GET /api/v1/nodes/kill-switches`             | None: Called by farm nodes and sensors with their node credential, not by people.                   |
-| `registerProfileVersion`   | `POST /api/v1/profile-versions`               | `/fleet/profile-versions`, `/fleet/profile-versions/:id`                                            |
-| `replaceCampaignTemplate`  | `PUT /api/v1/fleet/templates/{id}`            | `/fleet/templates`, `/fleet/templates/:id`                                                          |
-| `replaceDecoy`             | `PUT /api/v1/decoys/{id}`                     | `/fleet/decoys/:id`                                                                                 |
-| `replaceFarmNode`          | `PUT /api/v1/farm-nodes/{id}`                 | `/fleet/farm-nodes`, `/fleet/farm-nodes/:id`                                                        |
-| `replacePersona`           | `PUT /api/v1/personas/{id}`                   | `/fleet/personas`, `/fleet/personas/:id`                                                            |
-| `replaceProfileVersion`    | `PUT /api/v1/profile-versions/{id}`           | `/fleet/profile-versions`, `/fleet/profile-versions/:id`                                            |
-| `replaceSensor`            | `PUT /api/v1/sensors/{id}`                    | `/fleet/sensors`, `/fleet/sensors/:id`                                                              |
-| `replaceTwinPool`          | `PUT /api/v1/twin-pools/{id}`                 | `/fleet/twin-pools`, `/fleet/twin-pools/:id`                                                        |
-| `revokeNodeCredential`     | `DELETE /api/v1/node-credentials/{id}`        | `/fleet/credentials`, `/fleet/farm-nodes/:id`, `/fleet/sensors/:id`                                 |
-| `rotateDecoy`              | `POST /api/v1/decoys/{id}/rotate`             | `/fleet/decoys/:id`                                                                                 |
-| `rotateNodeCredential`     | `POST /api/v1/node-credentials/{id}/rotate`   | `/fleet/credentials`, `/fleet/farm-nodes/:id`, `/fleet/sensors/:id`                                 |
-| `setDecoyLifecycle`        | `POST /api/v1/decoys/{id}/lifecycle`          | `/fleet/decoys/:id`                                                                                 |
+| Operation                  | Request                                       | Page                                                                                                                   |
+| -------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `applyCampaignTemplate`    | `POST /api/v1/fleet/templates/{id}/apply`     | `/fleet/templates/:id`                                                                                                 |
+| `checkPersona`             | `POST /api/v1/personas/{id}/check`            | `/fleet/decoys/new`, `/fleet/personas/:id`                                                                             |
+| `createCampaignTemplate`   | `POST /api/v1/fleet/templates`                | `/fleet/templates`, `/fleet/templates/:id`                                                                             |
+| `createDecoy`              | `POST /api/v1/decoys`                         | `/fleet/decoys/new`                                                                                                    |
+| `createFarmNode`           | `POST /api/v1/farm-nodes`                     | `/fleet/farm-nodes`, `/fleet/farm-nodes/:id`                                                                           |
+| `createPersona`            | `POST /api/v1/personas`                       | `/fleet/personas`, `/fleet/personas/:id`                                                                               |
+| `createSensor`             | `POST /api/v1/sensors`                        | `/fleet/sensors`, `/fleet/sensors/:id`                                                                                 |
+| `createTwinPool`           | `POST /api/v1/twin-pools`                     | `/fleet/twin-pools`, `/fleet/twin-pools/:id`                                                                           |
+| `deleteCampaignTemplate`   | `DELETE /api/v1/fleet/templates/{id}`         | `/fleet/templates/:id`                                                                                                 |
+| `deleteDecoy`              | `DELETE /api/v1/decoys/{id}`                  | `/fleet/decoys/:id`                                                                                                    |
+| `deleteFarmNode`           | `DELETE /api/v1/farm-nodes/{id}`              | `/fleet/farm-nodes/:id`                                                                                                |
+| `deletePersona`            | `DELETE /api/v1/personas/{id}`                | `/fleet/personas/:id`                                                                                                  |
+| `deleteProfileVersion`     | `DELETE /api/v1/profile-versions/{id}`        | `/fleet/profile-versions/:id`                                                                                          |
+| `deleteSensor`             | `DELETE /api/v1/sensors/{id}`                 | `/fleet/sensors/:id`                                                                                                   |
+| `deleteTwinPool`           | `DELETE /api/v1/twin-pools/{id}`              | `/fleet/twin-pools/:id`                                                                                                |
+| `engageKillSwitch`         | `POST /api/v1/kill-switches`                  | `/fleet/kill-switches`                                                                                                 |
+| `getCampaignTemplate`      | `GET /api/v1/fleet/templates/{id}`            | `/fleet/templates/:id`                                                                                                 |
+| `getDecoy`                 | `GET /api/v1/decoys/{id}`                     | `/admin/approvals/:id`, `/alerting/alerts/:id`, `/fleet/decoys/:id`                                                    |
+| `getFarmNode`              | `GET /api/v1/farm-nodes/{id}`                 | `/fleet/farm-nodes/:id`                                                                                                |
+| `getFleetHealth`           | `GET /api/v1/fleet/health`                    | `/fleet`, `/fleet/decoys/:id`, `/fleet/farm-nodes/:id`, `/fleet/health` and 3 more                                     |
+| `getInternalRanges`        | `GET /api/v1/fleet/internal-ranges`           | `/fleet/decoys/:id`, `/fleet/internal-ranges`                                                                          |
+| `getKillSwitch`            | `GET /api/v1/kill-switches/{id}`              | `/admin/approvals/:id`, `/fleet/kill-switches`, `/fleet/kill-switches/:id`                                             |
+| `getPersona`               | `GET /api/v1/personas/{id}`                   | `/fleet/decoys/:id`, `/fleet/personas/:id`                                                                             |
+| `getProfileVersion`        | `GET /api/v1/profile-versions/{id}`           | `/fleet/decoys/:id`, `/fleet/profile-versions/:id`, `/fleet/templates/:id`, `/profiles/:name`                          |
+| `getPublishedDesiredState` | `GET /api/v1/desired-state`                   | `/fleet/desired-state`                                                                                                 |
+| `getSensor`                | `GET /api/v1/sensors/{id}`                    | `/fleet/sensors/:id`                                                                                                   |
+| `getTwinPool`              | `GET /api/v1/twin-pools/{id}`                 | `/fleet/twin-pools/:id`                                                                                                |
+| `issueFarmNodeCredential`  | `POST /api/v1/farm-nodes/{id}/credentials`    | `/fleet/farm-nodes/:id`                                                                                                |
+| `issueSensorCredential`    | `POST /api/v1/sensors/{id}/credentials`       | `/fleet/sensors/:id`                                                                                                   |
+| `keepPausedOnRelease`      | `POST /api/v1/kill-switches/{id}/keep-paused` | `/fleet/kill-switches/:id`                                                                                             |
+| `listCampaignTemplates`    | `GET /api/v1/fleet/templates`                 | `/fleet/templates`                                                                                                     |
+| `listDecoys`               | `GET /api/v1/decoys`                          | `/alerting`, `/fleet`, `/fleet/decoys/:id`, `/fleet/decoys/new` and 10 more                                            |
+| `listFarmNodes`            | `GET /api/v1/farm-nodes`                      | `/fleet/desired-state`, `/fleet/farm-nodes`                                                                            |
+| `listKillSwitches`         | `GET /api/v1/kill-switches`                   | `/fleet/decoys/:id`, `/fleet/farm-nodes/:id`, `/fleet/kill-switches`, `/fleet/kill-switches/:id` and 1 more            |
+| `listNodeCredentials`      | `GET /api/v1/node-credentials`                | `/fleet/credentials`, `/fleet/farm-nodes/:id`, `/fleet/sensors/:id`                                                    |
+| `listPersonas`             | `GET /api/v1/personas`                        | `/fleet/decoys/:id`, `/fleet/decoys/new`, `/fleet/personas`, `/fleet/templates/:id`                                    |
+| `listProfileVersions`      | `GET /api/v1/profile-versions`                | `/fleet/decoys/new`, `/fleet/farm-nodes/:id`, `/fleet/profile-versions`, `/fleet/templates` and 1 more                 |
+| `listSensors`              | `GET /api/v1/sensors`                         | `/fleet/decoys/:id`, `/fleet/decoys/new`, `/fleet/desired-state`, `/fleet/kill-switches` and 4 more                    |
+| `listTwinPools`            | `GET /api/v1/twin-pools`                      | `/fleet/decoys/:id`, `/fleet/desired-state`, `/fleet/twin-pools`                                                       |
+| `previewDesiredState`      | `GET /api/v1/desired-state/preview`           | `/fleet/desired-state`                                                                                                 |
+| `publishDesiredState`      | `POST /api/v1/desired-state/publish`          | `/fleet/desired-state`                                                                                                 |
+| `pullDesiredState`         | `GET /api/v1/nodes/desired-state`             | None: Called by farm nodes and sensors with their node credential, not by people.                                      |
+| `pullKillSwitches`         | `GET /api/v1/nodes/kill-switches`             | None: Called by farm nodes and sensors with their node credential, not by people.                                      |
+| `pullNodeCatalogue`        | `GET /api/v1/nodes/catalogue`                 | None: Called by farm nodes with their node credential, not by people. What a node reports is on the fleet Health page. |
+| `pullNodeObject`           | `GET /api/v1/nodes/objects/{sha256}`          | None: Called by farm nodes with their node credential, not by people. What a node reports is on the fleet Health page. |
+| `registerProfileVersion`   | `POST /api/v1/profile-versions`               | `/fleet/profile-versions`, `/fleet/profile-versions/:id`                                                               |
+| `replaceCampaignTemplate`  | `PUT /api/v1/fleet/templates/{id}`            | `/fleet/templates`, `/fleet/templates/:id`                                                                             |
+| `replaceDecoy`             | `PUT /api/v1/decoys/{id}`                     | `/fleet/decoys/:id`                                                                                                    |
+| `replaceFarmNode`          | `PUT /api/v1/farm-nodes/{id}`                 | `/fleet/farm-nodes`, `/fleet/farm-nodes/:id`                                                                           |
+| `replacePersona`           | `PUT /api/v1/personas/{id}`                   | `/fleet/personas`, `/fleet/personas/:id`                                                                               |
+| `replaceProfileVersion`    | `PUT /api/v1/profile-versions/{id}`           | `/fleet/profile-versions`, `/fleet/profile-versions/:id`                                                               |
+| `replaceSensor`            | `PUT /api/v1/sensors/{id}`                    | `/fleet/sensors`, `/fleet/sensors/:id`                                                                                 |
+| `replaceTwinPool`          | `PUT /api/v1/twin-pools/{id}`                 | `/fleet/twin-pools`, `/fleet/twin-pools/:id`                                                                           |
+| `reportNodeContent`        | `POST /api/v1/nodes/report`                   | None: Called by farm nodes with their node credential, not by people. What a node reports is on the fleet Health page. |
+| `revokeNodeCredential`     | `DELETE /api/v1/node-credentials/{id}`        | `/fleet/credentials`, `/fleet/farm-nodes/:id`, `/fleet/sensors/:id`                                                    |
+| `rotateDecoy`              | `POST /api/v1/decoys/{id}/rotate`             | `/fleet/decoys/:id`                                                                                                    |
+| `rotateNodeCredential`     | `POST /api/v1/node-credentials/{id}/rotate`   | `/fleet/credentials`, `/fleet/farm-nodes/:id`, `/fleet/sensors/:id`                                                    |
+| `setDecoyLifecycle`        | `POST /api/v1/decoys/{id}/lifecycle`          | `/fleet/decoys/:id`                                                                                                    |
+| `uploadProfileBundle`      | `PUT /api/v1/profile-versions/{id}/bundle`    | `/fleet/profile-versions/:id`                                                                                          |
 
 ## honeytokens
 
@@ -288,17 +301,31 @@ A call inside a shared hook counts for every page that uses the hook.
 
 ## profiles
 
-| Operation               | Request                                      | Page                                                                                                          |
-| ----------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `closeMiss`             | `POST /api/v1/misses/{id}/close`             | `/profiles`                                                                                                   |
-| `getFidelityScorecard`  | `GET /api/v1/profiles/{name}/scorecard`      | `/admin/approvals/:id`, `/fleet/decoys/new`, `/fleet/profile-versions/:id`, `/fleet/templates/:id` and 1 more |
-| `getProfileDiff`        | `GET /api/v1/profiles/{name}/diff`           | `/profiles/:name`                                                                                             |
-| `listCorpora`           | `GET /api/v1/corpora`                        | `/profiles`                                                                                                   |
-| `listMisses`            | `GET /api/v1/misses`                         | `/profiles`                                                                                                   |
-| `listProfiles`          | `GET /api/v1/profiles`                       | `/profiles`, `/profiles/:name`                                                                                |
-| `promoteProfileVersion` | `POST /api/v1/profile-versions/{id}/promote` | `/profiles/:name`                                                                                             |
-| `replayMiss`            | `POST /api/v1/misses/{id}/replay`            | `/profiles`                                                                                                   |
-| `setDecoyVulnPacks`     | `PUT /api/v1/decoys/{id}/vuln-packs`         | `/profiles/:name`                                                                                             |
+| Operation               | Request                                       | Page                                                                                                                                             |
+| ----------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cancelLabJob`          | `DELETE /api/v1/lab/jobs/{id}`                | `/profiles`                                                                                                                                      |
+| `claimLabJob`           | `POST /api/v1/lab/worker/claim`               | None: Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages. |
+| `closeMiss`             | `POST /api/v1/misses/{id}/close`              | `/profiles`                                                                                                                                      |
+| `createLabWorker`       | `POST /api/v1/lab/workers`                    | `/profiles`                                                                                                                                      |
+| `createProfileLabJob`   | `POST /api/v1/profiles/{name}/lab-jobs`       | `/profiles`, `/profiles/:name`                                                                                                                   |
+| `deleteCorpusSet`       | `DELETE /api/v1/corpora/{set}`                | `/profiles`                                                                                                                                      |
+| `getFidelityScorecard`  | `GET /api/v1/profiles/{name}/scorecard`       | `/admin/approvals/:id`, `/fleet/decoys/new`, `/fleet/profile-versions/:id`, `/fleet/templates/:id` and 1 more                                    |
+| `getProfileDiff`        | `GET /api/v1/profiles/{name}/diff`            | `/profiles/:name`                                                                                                                                |
+| `listCorpora`           | `GET /api/v1/corpora`                         | `/profiles`                                                                                                                                      |
+| `listLabJobs`           | `GET /api/v1/lab/jobs`                        | `/profiles`                                                                                                                                      |
+| `listLabWorkers`        | `GET /api/v1/lab/workers`                     | `/profiles`                                                                                                                                      |
+| `listMisses`            | `GET /api/v1/misses`                          | `/profiles`                                                                                                                                      |
+| `listProfiles`          | `GET /api/v1/profiles`                        | `/profiles`, `/profiles/:name`                                                                                                                   |
+| `promoteProfileVersion` | `POST /api/v1/profile-versions/{id}/promote`  | `/profiles/:name`                                                                                                                                |
+| `publishLabCorpora`     | `POST /api/v1/lab/worker/corpora`             | None: Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages. |
+| `readLabJobInput`       | `POST /api/v1/lab/worker/jobs/{id}/inputs`    | None: Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages. |
+| `renewLabJob`           | `POST /api/v1/lab/worker/jobs/{id}/heartbeat` | None: Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages. |
+| `replayMiss`            | `POST /api/v1/misses/{id}/replay`             | `/profiles`                                                                                                                                      |
+| `reportLabJob`          | `POST /api/v1/lab/worker/jobs/{id}/result`    | None: Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages. |
+| `revokeLabWorker`       | `DELETE /api/v1/lab/workers/{id}`             | `/profiles`                                                                                                                                      |
+| `setDecoyVulnPacks`     | `PUT /api/v1/decoys/{id}/vuln-packs`          | `/profiles/:name`                                                                                                                                |
+| `uploadLabJobArtifact`  | `POST /api/v1/lab/worker/jobs/{id}/artifacts` | None: Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages. |
+| `waitingLabJobs`        | `GET /api/v1/lab/worker/waiting`              | None: Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages. |
 
 ## reports
 

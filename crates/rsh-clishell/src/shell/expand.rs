@@ -43,6 +43,8 @@ pub(super) struct Fields {
     /// The bytes of `IFS`, as a table: it may be as long as any variable.
     ifs: [bool; 256],
     pub max: usize,
+    /// Whether a word that does not fit ends the line, rather than go on as its first part.
+    whole: bool,
     /// Every byte put into a field is charged to the line.
     ctx: Arc<SessionCtx>,
 }
@@ -59,12 +61,23 @@ impl Fields {
             cur: Field::default(),
             ifs: table,
             max,
+            whole: true,
             ctx,
+        }
+    }
+
+    /// Says that not all of a word fitted.
+    fn overflowed(&self) {
+        if self.whole {
+            self.ctx.meter.overrun();
         }
     }
 
     fn lit(&mut self, b: &[u8], active: bool) {
         let room = self.max.saturating_sub(self.cur.bytes.len());
+        if b.len() > room {
+            self.overflowed();
+        }
         let b = b.get(..b.len().min(room)).unwrap_or_default();
         if self.ctx.meter.build(b.len()) {
             self.cur.bytes.extend_from_slice(b);
@@ -122,6 +135,8 @@ impl Fields {
                 if self.cur.bytes.len() < self.max {
                     self.cur.bytes.push(b);
                     self.cur.active.push(true);
+                } else {
+                    self.overflowed();
                 }
                 self.cur.started = true;
                 i += 1;
@@ -273,12 +288,21 @@ impl ShellEngine {
         out: &'a mut Response,
         io: &'a mut dyn Interaction,
     ) -> BoxFuture<'a, Vec<Vec<u8>>> {
+        let max = self.ctx.limits.max_variable_bytes.max(4096);
+        self.expand_within(w, max, glob, split, out, io)
+    }
+
+    fn expand_within<'a>(
+        &'a mut self,
+        w: &'a Word,
+        max: usize,
+        glob: bool,
+        split: bool,
+        out: &'a mut Response,
+        io: &'a mut dyn Interaction,
+    ) -> BoxFuture<'a, Vec<Vec<u8>>> {
         Box::pin(async move {
-            let mut f = Fields::new(
-                self.ifs(),
-                self.ctx.limits.max_variable_bytes.max(4096),
-                Arc::clone(&self.ctx),
-            );
+            let mut f = Fields::new(self.ifs(), max, Arc::clone(&self.ctx));
             self.expand_parts(&w.parts, &mut f, split, false, out, io)
                 .await;
             let fields = f.finish();
@@ -313,6 +337,20 @@ impl ShellEngine {
         self.expand_word(w, false, false, out, io).await.join(&b' ')
     }
 
+    /// The body of a here-document or a here-string: what a command reads, not a value the
+    /// shell keeps, so it is bounded as a file is.
+    pub(super) async fn expand_data(
+        &mut self,
+        w: &Word,
+        out: &mut Response,
+        io: &mut dyn Interaction,
+    ) -> Vec<u8> {
+        let max = self.ctx.limits.max_file_bytes.max(4096);
+        self.expand_within(w, max, false, false, out, io)
+            .await
+            .join(&b' ')
+    }
+
     /// Expands a pattern: bytes and which of them are active pattern characters.
     pub(super) async fn expand_pattern(
         &mut self,
@@ -325,6 +363,8 @@ impl ShellEngine {
             self.ctx.limits.max_variable_bytes.max(4096),
             Arc::clone(&self.ctx),
         );
+        // A pattern is matched as far as it is held.
+        f.whole = false;
         self.expand_parts(&w.parts, &mut f, false, false, out, io)
             .await;
         let mut bytes = Vec::new();
@@ -569,7 +609,7 @@ impl ShellEngine {
         if let Some(s) = o.source {
             out.degrade_to(s);
         }
-        let max = self.ctx.limits.max_output_bytes;
+        let max = self.output_bound();
         self.emit_err(out, &o.stderr);
         out.push(Stream::Stdout, &o.stdout, 0, max);
         self.status = o.status;

@@ -2,9 +2,11 @@
 //! the signed desired state nodes pull, internet exposure through two-person approval, and kill
 //! switches.
 
+pub mod delivery;
 pub mod exposure;
 pub mod health;
 mod holds;
+mod leaving;
 pub mod mirror;
 pub mod model;
 pub mod ranges;
@@ -17,6 +19,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::response::{IntoResponse, Response};
 use http::{HeaderMap, HeaderValue, StatusCode, header};
+use rsh_core::fleet::catalogue::NodeReport;
 use rsh_core::fleet::{
     Decoy, EgressPolicy, FarmNode, LifecycleState, Sensor, TwinPoolSpec, TwinQualificationPolicy,
 };
@@ -39,16 +42,18 @@ use crate::ids::{KillSwitchId, NodeCredentialId};
 use crate::list::{FieldSet, ListSpec, NoParams};
 use crate::modules::shared::{
     Resource, Stored, View, create_resource, crud, delete_resource, get_resource, list_resources,
-    load, replace_resource, repo_of, repo_source,
+    load, replace_resource, replace_stored, repo_of, repo_source, view,
 };
+use crate::modules::world;
 use crate::store::{Repository, StoreError, Versioned};
-use model::{
-    InternalRanges, KeepPaused, KillSwitch, KillSwitchNotifier, LocalSigner, MemoryNotifier,
-    NodeKillReport, ProfileVersion, Published, Signer, kill_switch_fields,
-};
 use exposure::DecoyWritten;
 use holds::Holds;
-use state::{EngageKillSwitch, FleetFinding, PublicationSummary};
+use model::FarmLeaving;
+use model::{
+    InternalRanges, KeepPaused, KillSwitch, KillSwitchNotifier, LocalSigner, MemoryNotifier,
+    NodeKillReport, PendingPublication, ProfileVersion, Published, Signer, kill_switch_fields,
+};
+use state::{EngageKillSwitch, FleetFinding, PENDING_COLLECTION, PublicationSummary};
 
 /// Module description.
 pub const MODULE: ModuleInfo = ModuleInfo {
@@ -72,8 +77,14 @@ pub fn register(r: &mut Registrar) {
     r.resource_repository::<Persona>(100_000);
     r.resource_repository::<ProfileVersion>(100_000);
     r.repository::<Published>("published", 16);
+    r.repository::<PendingPublication>(PENDING_COLLECTION, 4);
     r.repository::<KillSwitch>("kill_switch", 100_000);
     r.repository::<NodeKillReport>("kill_node_report", 10_000);
+    r.repository::<FarmLeaving>(leaving::COLLECTION, 10_000);
+    r.repository::<delivery::BundleRelease>("bundle_release", 100_000);
+    r.repository::<delivery::NodeContent>("node_release_report", 10_000);
+    r.port(|| Arc::new(delivery::BundleObjects::memory()));
+    r.port(|| Arc::new(delivery::BundleLimits::default()));
     r.repository::<InternalRanges>("internal_ranges", 4);
     r.provide(Arc::new(state::FleetLocks::default()));
     let env = r.env();
@@ -137,28 +148,7 @@ pub fn register(r: &mut Registrar) {
         Permission::DeployInternal,
         "name",
     );
-    crud::<Persona, Persona>(
-        r,
-        "/api/v1/personas",
-        "/api/v1/personas/{id}",
-        [
-            "listPersonas",
-            "createPersona",
-            "getPersona",
-            "replacePersona",
-            "deletePersona",
-        ],
-        [
-            "List personas",
-            "Create a persona",
-            "Get a persona",
-            "Replace a persona",
-            "Delete a persona",
-        ],
-        Permission::Read,
-        Permission::DeceptionManage,
-        "persona",
-    );
+    persona_routes(r);
     r.add(
         Op::post("/api/v1/personas/{id}/check", "checkPersona", READ)
             .summary("Run the persona consistency checker")
@@ -191,6 +181,7 @@ pub fn register(r: &mut Registrar) {
     );
     credential_routes(r);
     desired_state_routes(r);
+    delivery_routes(r);
     kill_switch_routes(r);
     r.repository::<templates::CampaignTemplate>("campaign_template", 1_000);
     r.port(|| Arc::new(health::MemoryTelemetry::default()) as Arc<dyn health::FleetTelemetry>);
@@ -297,15 +288,11 @@ fn campaign_template_routes(r: &mut Registrar) {
         templates::create,
     );
     r.add(
-        Op::get(
-            "/api/v1/fleet/templates/{id}",
-            "getCampaignTemplate",
-            READ,
-        )
-        .summary("Get a campaign template")
-        .path_param::<String>("id", tid)
-        .ok::<templates::CampaignTemplate>(200, "The template.")
-        .etag(),
+        Op::get("/api/v1/fleet/templates/{id}", "getCampaignTemplate", READ)
+            .summary("Get a campaign template")
+            .path_param::<String>("id", tid)
+            .ok::<templates::CampaignTemplate>(200, "The template.")
+            .etag(),
         templates::get,
     );
     r.add(
@@ -457,9 +444,7 @@ fn sensor_routes(r: &mut Registrar) {
     r.add(
         Op::post("/api/v1/sensors", "createSensor", DEPLOY)
             .summary("Register a sensor")
-            .describe(
-                "A tunnel key or address that an engaged kill switch holds is refused.",
-            )
+            .describe("A tunnel key or address that an engaged kill switch holds is refused.")
             .body::<mirror::Sensor>()
             .ok::<View<mirror::Sensor>>(201, "Created.")
             .etag()
@@ -542,6 +527,13 @@ async fn create_sensor(ctx: Ctx, ApiJson(spec): ApiJson<Sensor>) -> Result<Respo
     create_resource::<Sensor>(ctx, ApiJson(spec)).await
 }
 
+/// A sensor change is flagged before the write, and again once it is stored (a publication
+/// that ended in between cleared the first flag): the kill list is signed first, and a request
+/// cut off there would otherwise publish nothing.
+async fn announce_sensors(ctx: &Ctx) {
+    state::announce(ctx, "a sensor changed").await;
+}
+
 /// Publishes a change of the sensors: the kill list first, which names the retired ones.
 async fn publish_sensors(ctx: &Ctx) -> (Option<PublicationSummary>, Option<String>) {
     let list = state::publish_kill_switches(ctx, None)
@@ -549,7 +541,11 @@ async fn publish_sensors(ctx: &Ctx) -> (Option<PublicationSummary>, Option<Strin
         .err()
         .map(|e| format!("kill list: {e}"));
     let (publication, desired) = exposure::publish(ctx).await;
-    let error = list.into_iter().chain(desired).collect::<Vec<_>>().join("; ");
+    let error = list
+        .into_iter()
+        .chain(desired)
+        .collect::<Vec<_>>()
+        .join("; ");
     (publication, (!error.is_empty()).then_some(error))
 }
 
@@ -566,8 +562,10 @@ async fn replace_sensor(
         Holds::load(&ctx)
             .await?
             .check_sensor(Some(&current.value.spec), &spec)?;
+        announce_sensors(&ctx).await;
         replace_resource::<Sensor>(ctx.clone(), if_match, ApiPath(key.clone()), ApiJson(spec))
             .await?;
+        announce_sensors(&ctx).await;
     }
     let (publication, publication_error) = publish_sensors(&ctx).await;
     let v = load::<Sensor>(&ctx, &key).await?;
@@ -596,7 +594,10 @@ async fn delete_sensor(
         Holds::load(&ctx)
             .await?
             .check_delete_sensor(&current.value.spec)?;
-        delete_resource::<Sensor>(ctx.clone(), if_match, ApiPath(key)).await?
+        announce_sensors(&ctx).await;
+        let response = delete_resource::<Sensor>(ctx.clone(), if_match, ApiPath(key)).await?;
+        announce_sensors(&ctx).await;
+        response
     };
     match publish_sensors(&ctx).await.1 {
         None => Ok(response),
@@ -1072,6 +1073,13 @@ fn credential_routes(r: &mut Registrar) {
             DEPLOY,
         )
         .summary("Revoke a node credential")
+        .describe(
+            "Immediate, for a node that is dead or in other hands. A node that still runs is \
+             then refused: it receives no switch and no change any more, keeps serving what it \
+             holds, and stops everything only when its last kill list is 24 h old (sooner if \
+             its own settings say so). Stop it on the machine. To remove a node that runs, \
+             delete or retire it instead: it is told to stop and revoked once it says it did.",
+        )
         .path_param::<NodeCredentialId>("id", "Credential identifier.")
         .if_match()
         .no_content("Revoked."),
@@ -1087,8 +1095,8 @@ fn credential_routes(r: &mut Registrar) {
         .describe(
             "The old credential keeps working for `overlap_seconds` (default one hour, at most \
              seven days; 0 revokes it at once) so the node can install the new token, then \
-             expires. A credential rotates once; a revoked or expired one cannot rotate. Nodes \
-             cannot rotate their own credential.",
+             expires. A credential rotates once; a revoked or expired one cannot rotate, nor one \
+             of a removed node that is still to stop. Nodes cannot rotate their own credential.",
         )
         .path_param::<NodeCredentialId>("id", "Credential identifier.")
         .if_match()
@@ -1164,10 +1172,13 @@ async fn rotate_credential(
     if_match.check(&etag("node_credential", &key, cur.revision))?;
     let now = ctx.now();
     let old = &cur.value;
+    if leaving::holds(&ctx, id).await? {
+        return Err(ApiError::new(ErrorCode::Conflict)
+            .detail("the node was removed and is being told to stop; revoke the credential"));
+    }
     if old.revoked_at.is_some() || now >= old.expires_at || old.replaced_by.is_some() {
-        return Err(ApiError::new(ErrorCode::Conflict).detail(
-            "only a live credential that was not rotated yet rotates; issue a new one",
-        ));
+        return Err(ApiError::new(ErrorCode::Conflict)
+            .detail("only a live credential that was not rotated yet rotates; issue a new one"));
     }
     let overlap = body
         .overlap_seconds
@@ -1212,7 +1223,9 @@ async fn rotate_credential(
     ctx.audit_write(
         AuditEvent::object("node_credential", new_id)
             .action("node_credential.rotate")
-            .detail(json!({"node": rec.node.label(), "replaces": id, "expires_at": rec.expires_at})),
+            .detail(
+                json!({"node": rec.node.label(), "replaces": id, "expires_at": rec.expires_at}),
+            ),
     )
     .await?;
     let out = IssuedNodeCredential {
@@ -1285,13 +1298,18 @@ async fn revoke_credential(
         .await?
         .ok_or_else(|| ApiError::not_found("node credential"))?;
     if_match.check(&etag("node_credential", &key, cur.revision))?;
+    let event = |detail| AuditEvent::object("node_credential", id).detail(detail);
+    let node = cur.value.node.label();
     if cur.value.revoked_at.is_some() {
+        // Asked again (the first answer was lost): recorded like any revoke, nothing changes.
+        ctx.audit_write(event(json!({"node": node, "already_revoked": true})))
+            .await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let mut next = cur.value.clone();
     next.revoked_at = Some(ctx.now());
-    ctx.audit_write(AuditEvent::object("node_credential", id).detail(json!({"node": next.node.label()})))
-        .await?;
+    ctx.audit_write(event(json!({"node": node}))).await?;
+    // A removed node's machine stays listed until a day after it was last heard ([`leaving`]).
     repo.update(&key, cur.revision, next).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -1310,6 +1328,218 @@ pub struct DesiredStatePreview {
     /// Currently published generation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub published_generation: Option<u64>,
+}
+
+/// The persona resource: the shared CRUD routes, with a replacement that reaches the nodes.
+fn persona_routes(r: &mut Registrar) {
+    const BASE: &str = "/api/v1/personas";
+    const ITEM: &str = "/api/v1/personas/{id}";
+    const WRITE: Access = Access::Permission(Permission::DeceptionManage);
+    r.add(
+        Op::get(BASE, "listPersonas", READ)
+            .summary("List personas")
+            .list::<View<Persona>, NoParams>(ListSpec {
+                fields: Persona::fields,
+                default_sort: "persona",
+            }),
+        list_resources::<Persona>,
+    );
+    r.add(
+        Op::post(BASE, "createPersona", WRITE)
+            .summary("Create a persona")
+            .describe(Persona::WRITE_NOTE)
+            .body::<Persona>()
+            .ok::<View<Persona>>(201, "Created.")
+            .etag()
+            .errors(&[ErrorCode::AlreadyExists, ErrorCode::PolicyViolation]),
+        create_resource::<Persona>,
+    );
+    r.add(
+        Op::get(ITEM, "getPersona", READ)
+            .summary("Get a persona")
+            .path_param::<String>("id", "Identifier.")
+            .ok::<View<Persona>>(200, "The resource.")
+            .etag(),
+        get_resource::<Persona>,
+    );
+    r.add(
+        Op::put(ITEM, "replacePersona", WRITE)
+            .summary("Replace a persona")
+            .describe(Persona::WRITE_NOTE)
+            .path_param::<String>("id", "Identifier.")
+            .if_match()
+            .body::<Persona>()
+            .ok::<PersonaWritten>(200, "Replaced.")
+            .etag()
+            .errors(&[ErrorCode::PolicyViolation, ErrorCode::ApprovalRequired]),
+        replace_persona,
+    );
+    r.add(
+        Op::delete(ITEM, "deletePersona", WRITE)
+            .summary("Delete a persona")
+            .path_param::<String>("id", "Identifier.")
+            .if_match()
+            .no_content("Deleted.")
+            .error(ErrorCode::InUse),
+        delete_resource::<Persona>,
+    );
+}
+
+/// A persona after a replacement, and the publication that carries it to the nodes.
+#[derive(Debug, Serialize, JsonSchema)]
+struct PersonaWritten {
+    /// The persona.
+    #[serde(flatten)]
+    persona: View<Persona>,
+    /// The publication carrying the change (absent when no deployed decoy uses the persona).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication: Option<PublicationSummary>,
+    /// Why the nodes do not have the change. A publication that failed is tried again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication_error: Option<String>,
+}
+
+/// The deployed decoys that use persona `key`.
+async fn decoys_using(ctx: &Ctx, key: &str) -> Result<Vec<String>, ApiError> {
+    Ok(repo_of::<Decoy>(ctx)?
+        .scan(100_000)
+        .await?
+        .into_iter()
+        .filter(|(_, d)| {
+            exposure::deployed(d.value.spec.lifecycle) && d.value.spec.persona.to_string() == key
+        })
+        .map(|(id, _)| id)
+        .collect())
+}
+
+/// A persona that deployed decoys use reaches the nodes with the next publication, so the
+/// world rules of a publication are checked before the write, and the publication follows it.
+async fn replace_persona(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(key): ApiPath<String>,
+    ApiJson(spec): ApiJson<Persona>,
+) -> Result<Response, ApiError> {
+    let checked = !decoys_using(&ctx, &key).await?.is_empty();
+    // Flagged only once the new world was checked: the flag alone gets it published.
+    let announce = || state::announce(&ctx, "the persona of a deployed decoy changed");
+    if checked {
+        world::ensure_deployable(&ctx, &[&spec]).await?;
+        announce().await;
+    }
+    let stored = replace_stored::<Persona>(&ctx, if_match, &key, spec).await?;
+    if checked {
+        announce().await;
+    }
+    // Asked again after the write: a decoy put in service meanwhile gets this persona too.
+    let used = decoys_using(&ctx, &key).await?;
+    let (mut publication, mut publication_error) = (None, None);
+    if !used.is_empty() {
+        let allowed = if checked {
+            Ok(())
+        } else {
+            world::ensure_deployable(&ctx, &[&stored.value.spec]).await
+        };
+        match allowed {
+            Ok(()) => (publication, publication_error) = exposure::publish(&ctx).await,
+            Err(e) => publication_error = Some(e.to_string()),
+        }
+    }
+    if let Some(p) = &publication {
+        publication_error = if p.stale_catalogues.is_empty() {
+            used.iter().find_map(|id| p.why_left_out(id))
+        } else {
+            Some(format!(
+                "the node catalogue of {} could not be built; it is tried again",
+                p.stale_catalogues.join(", ")
+            ))
+        };
+    }
+    let persona = view::<Persona>(&ctx, &key, &stored);
+    let tag = persona.meta.etag.clone();
+    Ok(tagged(
+        StatusCode::OK,
+        &tag,
+        &PersonaWritten {
+            persona,
+            publication,
+            publication_error,
+        },
+    ))
+}
+
+fn delivery_routes(r: &mut Registrar) {
+    r.add(
+        Op::get("/api/v1/nodes/catalogue", "pullNodeCatalogue", Access::Node)
+            .summary("Node pull: the signed catalogue of what the desired state refers to")
+            .describe(
+                "Farm nodes only. It names personas and profile releases by content hash, with \
+                 the generation of the desired state published with it and, as `audience`, the \
+                 node it is for. A removed node that has not stopped gets an empty one. \
+                 Supports `If-None-Match` with the returned `ETag`.",
+            )
+            .header_param::<String>("If-None-Match", false, "ETag of the copy the node holds.")
+            .ok::<mirror::SignedDocument>(200, "The signed document (`rshoney.node-catalogue.v1`).")
+            .etag()
+            .empty(304, "Not modified: the node's copy is current.")
+            .error(ErrorCode::NotFound),
+        delivery::pull_catalogue,
+    );
+    r.add(
+        Op::get(
+            "/api/v1/nodes/objects/{sha256}",
+            "pullNodeObject",
+            Access::Node,
+        )
+        .summary("Node pull: one object the catalogue names")
+        .describe(
+            "Farm nodes only: the JSON of a persona, or a file of a profile release, by the \
+             SHA-256 of its bytes. Only objects of the published catalogue are served, and \
+             none to a removed node.",
+        )
+        .path_param::<String>("sha256", "SHA-256 of the object, lower-case hex.")
+        .ok_media(200, "application/octet-stream", None, "The bytes.")
+        .error(ErrorCode::NotFound),
+        delivery::pull_object,
+    );
+    r.add(
+        Op::post("/api/v1/nodes/report", "reportNodeContent", Access::Node)
+            .may_record_nothing()
+            .counts_refusals()
+            .summary("Node report: the releases a farm node runs and what it could not get")
+            .describe(
+                "Farm nodes only. Codes, identifiers and hashes; no free text. A report that \
+                 differs from the node's last one is audited (`nodes.content.report`), at most \
+                 once a minute for one node: the next record counts the changes between. The \
+                 report of a removed node is what lets its credential be revoked.",
+            )
+            .body::<NodeReport>()
+            .no_content("Recorded."),
+        delivery::post_report,
+    );
+    r.add(
+        Op::put(
+            "/api/v1/profile-versions/{id}/bundle",
+            "uploadProfileBundle",
+            Access::Permission(Permission::DeceptionManage),
+        )
+        .summary("Upload the bundle of a registered profile version")
+        .describe(
+            "The files of the bundle, base64, by their path inside it. `manifest.yaml` must be \
+             the registered `bundle_sha256`. Farm nodes get it through the catalogue once the \
+             version is on `canary` or `fleet`; a `development` one goes only to a farm node \
+             whose `rsh.development-releases` label gives the reason, a `withdrawn` one to none. \
+             A node refuses a bundle without a signature by a key it pins unless \
+             `require_bundle_signature` is off, checks the gate result only with \
+             `require_gate_pass`, and runs handler modules only from a bundle whose signature \
+             verified.",
+        )
+        .path_param::<String>("id", "`name@version`.")
+        .body::<delivery::BundleUpload>()
+        .ok::<delivery::BundleUploaded>(200, "Stored.")
+        .errors(&[ErrorCode::PolicyViolation]),
+        delivery::upload_bundle,
+    );
 }
 
 fn desired_state_routes(r: &mut Registrar) {
@@ -1337,7 +1567,8 @@ fn desired_state_routes(r: &mut Registrar) {
             "Refused with `policy_violation` (each finding in `errors`) when the state does \
                  not validate, or when the world claimed by a deployed decoy's persona has an \
                  error-level finding. Each sensor group receives a document with its own decoys \
-                 and sensors; farm nodes receive the complete state.",
+                 and sensors. Each farm node receives one for itself alone: every sensor and \
+                 twin pool, the decoys not labelled for another node, and no other farm node.",
         )
         .ok::<PublicationSummary>(201, "The new publication.")
         .error(ErrorCode::PolicyViolation),
@@ -1350,7 +1581,12 @@ fn desired_state_routes(r: &mut Registrar) {
             Access::Node,
         )
         .summary("Node pull: the signed desired state for the calling node")
-        .describe("Supports `If-None-Match` with the returned `ETag` (304 when unchanged).")
+        .describe(
+            "A farm node's document names it in `audience`. A deleted or retired farm node \
+             that has not stopped gets one with itself `down` and nothing to serve; a retired \
+             or deleted sensor, one that stops it. Supports `If-None-Match` with the returned \
+             `ETag` (304 when unchanged).",
+        )
         .header_param::<String>("If-None-Match", false, "ETag of the copy the node holds.")
         .ok::<mirror::SignedDocument>(200, "The signed document (`rshoney.desired-state.v1`).")
         .etag()
@@ -1364,11 +1600,14 @@ fn desired_state_routes(r: &mut Registrar) {
             "pullKillSwitches",
             Access::Node,
         )
+        // A node busy fetching content still hears a switch.
+        .own_rate_limit()
         .summary("Node pull: the signed list of engaged kill switches")
         // The node's report headers are described rather than declared: the console's
         // generator knows no header parameters beyond the conditional ones.
         .describe(
-            "Signed again when the published list is older than 30 s. A node says what it \
+            "Every farm node that holds a credential gets it, removed or not. Signed again \
+             when the published list is older than 30 s. A node says what it \
              applies in two request headers, which the kill switches report per node: \
              `Rsh-Kill-Generation` (generation of the list it applies, 0 for none) and \
              `Rsh-Kill-Status` (`applied`, `stale`, `refused`, `unreachable` or `missing`).",
@@ -1463,10 +1702,24 @@ async fn sensor_document(
 }
 
 async fn pull_desired(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
+    // What could not be published goes out before a node is answered.
+    if ctx.principal().node.is_some() {
+        if let Some(NodeRef::FarmNode { .. }) = &ctx.principal().node {
+            delivery::farm_caller(&ctx).await?;
+        }
+        state::retry_pending(&ctx).await;
+    }
     let doc = match &ctx.principal().node {
         Some(NodeRef::Sensor { sensor_id }) => sensor_document(&ctx, *sensor_id).await?,
         Some(NodeRef::FarmNode { .. }) => {
-            state::desired_document(&ctx, &["farm".to_owned()]).await?.1
+            let audience = match delivery::farm_caller(&ctx).await? {
+                delivery::Caller::Member(node) => {
+                    state::documents_for_new_node(&ctx, &node).await?;
+                    state::farm_audience(&node)
+                }
+                delivery::Caller::Leaving(l) => state::leaving_audience(&l.1.value.node),
+            };
+            state::desired_document(&ctx, &[audience]).await?.1
         }
         None => return Err(ApiError::new(ErrorCode::Forbidden)),
     };
@@ -1474,16 +1727,40 @@ async fn pull_desired(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError
 }
 
 async fn pull_kill(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
+    // Served to every farm node that holds a credential, registered or not: a switch only
+    // ever stops things.
+    let leaving = leaving::of_caller(&ctx).await?;
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     if let Some(generation) = text("rsh-kill-generation").and_then(|v| v.parse::<u64>().ok())
         && let Some(said) = text("rsh-kill-status")
     {
         // A word of a newer node is kept as `unknown`: the report, and its generation, count.
-        let status = ["applied", "stale", "refused", "unreachable", "missing"]
-            .into_iter()
-            .find(|s| *s == said)
-            .unwrap_or("unknown");
-        state::note_node_report(&ctx, generation, status).await;
+        let status = [
+            "applied",
+            "stale",
+            "refused",
+            "unreachable",
+            "missing",
+            "unsaved",
+        ]
+        .into_iter()
+        .find(|s| *s == said)
+        .unwrap_or("unknown");
+        match &leaving {
+            Some((key, _)) => {
+                if let Err(e) = leaving::note_kill(&ctx, key, generation, status).await {
+                    tracing::warn!(error = %e, "kill-list report of a leaving node not recorded");
+                }
+            }
+            None => state::note_node_report(&ctx, generation, status).await,
+        }
+    }
+    // A node asks every few seconds: what its reports left to record is written then.
+    if leaving.is_none()
+        && let Some(NodeRef::FarmNode { name }) = &ctx.principal().node
+        && let Err(e) = delivery::record_overdue(&ctx, name).await
+    {
+        tracing::warn!(node = %name, error = %e, "report change not recorded yet");
     }
     let doc = state::kill_list_document(&ctx).await?;
     Ok(doc_response(&headers, &doc))

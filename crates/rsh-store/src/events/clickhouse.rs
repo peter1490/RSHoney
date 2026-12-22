@@ -5,6 +5,7 @@
 //! `insert_deduplication_token` derived from the batch, so a retried batch is written once
 //! (including into the materialised views).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,10 +18,12 @@ use serde_json::Value as Json;
 
 use crate::config::{ClickHouseConfig, QueryLimits};
 use crate::error::{StoreError, StoreResult};
+use crate::events::NOT_WHOLE;
 use crate::events::columns::{ColumnRef, canonical_ip, ip_to_v6};
+use crate::events::expiry::{REFERENCE_KINDS, RefMark, RefScope, References, Spare};
 use crate::events::query::{
-    self, AggregateQuery, AggregateResult, ExportQuery, HistogramBucket, RAggregation, SearchPage,
-    SearchQuery, StoredEvent, TailPage, TailQuery, TermBucket, TimeRange,
+    self, AggregateQuery, AggregateResult, ExportQuery, Filter, HistogramBucket, RAggregation,
+    SearchPage, SearchQuery, StoredEvent, TailPage, TailQuery, TermBucket, TimeRange,
 };
 use crate::events::rollup::{
     DimFilter, DimType, MetricKind, MetricValue, Rollup, RollupQuery, RollupRow, validate_rollup,
@@ -48,6 +51,28 @@ pub struct ClickHouseEventStore {
     retention: RetentionPolicy,
     env: Arc<dyn Env>,
     observer: Arc<dyn StoreObserver>,
+    /// One change of the TTL rules at a time.
+    rule_change: tokio::sync::Mutex<()>,
+    /// Since when this process waits for the merges a removed delete rule may still be
+    /// running in.
+    merges_since: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    /// The sets of references this process wrote last, by scope.
+    written: tokio::sync::Mutex<HashMap<String, Written>>,
+}
+
+/// The set a delete was sent with: when it was written, and how many rows it has with its seal.
+#[derive(Clone, Copy)]
+struct Seal {
+    generation: u64,
+    rows: u64,
+}
+
+/// What a set of references looked like when it was written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Written {
+    digest: [u8; 32],
+    rows: u64,
+    generation: u64,
 }
 
 impl std::fmt::Debug for ClickHouseEventStore {
@@ -59,6 +84,55 @@ impl std::fmt::Debug for ClickHouseEventStore {
             .finish_non_exhaustive()
     }
 }
+
+/// How long a migration waits for the merges a removed delete rule started.
+const MIGRATE_WAIT: Duration = Duration::from_secs(300);
+/// How long applying the tier moves waits for the same.
+const MOVES_WAIT: Duration = Duration::from_secs(30);
+/// Most time one request that only sends a delete may take.
+const SEND_DELETE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long what was protected stays in the references table beside the sets: far longer than
+/// any delete can take to reach the server.
+const PROTECTED_KEPT_MICROS: u64 = 24 * 3_600 * 1_000_000;
+/// Rows per insert into the references table.
+const REFERENCES_PER_INSERT: usize = 20_000;
+/// The scope of what was protected beside the sets.
+const PROTECTED: &str = "protected";
+/// The kind of the row written after a set: its value is how many references the set has.
+const SEAL: &str = "seal";
+/// The pause between the two looks that must both find no delete. It is for a part a delete
+/// has been given and whose task is not listed yet, and is far longer than that takes, on one
+/// condition: the server gives a part to a mutation only when a thread is free to run it, whose
+/// first act is to list itself. [`may_wait_unlisted`] says when that does not hold.
+const UNLISTED_PAUSE: Duration = Duration::from_millis(100);
+/// The merge tree setting that keeps mutations from a pool without a free thread.
+const FREE_ENTRIES: &str = "number_of_free_entries_in_pool_to_execute_mutation";
+
+/// Whether a server with `threads` for merges and mutations and `tasks` slots for them can
+/// choose a mutation that then waits for a thread. It chooses one while at most one slot is
+/// taken, or while `free` slots or more are free.
+fn may_wait_unlisted(threads: u64, tasks: u64, free: u64) -> bool {
+    tasks > threads && tasks.saturating_sub(free).max(1) >= threads
+}
+
+/// The value of [`FREE_ENTRIES`] a table sets for itself, as its engine text has it.
+fn free_entries_of_table(engine: &str) -> Option<u64> {
+    let (_, after) = engine.split_once(FREE_ENTRIES)?;
+    let digits: String = after
+        .trim_start()
+        .strip_prefix('=')?
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// The unfinished mutations that delete rows.
+const DELETING: &str = "(`command` LIKE '%DELETE%' OR `command` LIKE '%_row_exists%')";
+
+/// What [`ClickHouseEventStore::table_ttls`] says of a table that does not exist.
+const NO_TABLE: &str = "the table is missing";
 
 /// Settings value list.
 type Settings = Vec<(&'static str, String)>;
@@ -94,6 +168,9 @@ impl ClickHouseEventStore {
             retention,
             env,
             observer: Arc::new(NoopObserver),
+            rule_change: tokio::sync::Mutex::new(()),
+            merges_since: tokio::sync::Mutex::new(None),
+            written: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -207,15 +284,21 @@ impl ClickHouseEventStore {
         extra: Settings,
         op: &'static str,
     ) -> StoreResult<()> {
+        let timeout = Duration::from_millis(self.cfg.request_timeout_ms);
+        self.execute_within(sql, extra, op, timeout).await
+    }
+
+    async fn execute_within(
+        &self,
+        sql: &Sql,
+        extra: Settings,
+        op: &'static str,
+        timeout: Duration,
+    ) -> StoreResult<()> {
         let mut settings: Settings = vec![("wait_end_of_query", "1".into())];
         settings.extend(extra);
         let rb = self
-            .request(
-                None,
-                &sql.params,
-                &settings,
-                Some(Duration::from_millis(self.cfg.request_timeout_ms)),
-            )
+            .request(None, &sql.params, &settings, Some(timeout))
             .body(sql.text.clone());
         let resp = self.send(rb, op).await?;
         let _ = bounded_text(resp, 4096).await;
@@ -257,6 +340,8 @@ impl ClickHouseEventStore {
 
     /// Creates or updates the schema (idempotent) and records its version.
     pub async fn ensure_schema(&self) -> StoreResult<SchemaVersion> {
+        // Before anything else touches the merges: an older version let the store delete.
+        self.settle_rules(MIGRATE_WAIT).await?;
         let o = self.schema_options();
         let stmts = schema::events_ddl(&o);
         let checksum = schema::ddl_checksum(&stmts);
@@ -267,25 +352,6 @@ impl ClickHouseEventStore {
                     params: Vec::new(),
                 },
                 Vec::new(),
-                "ddl",
-            )
-            .await
-            .map_err(|e| schema_error(&st.label, e))?;
-        }
-        for st in schema::ttl_statements(&o) {
-            // A roll-up kept indefinitely: `REMOVE TTL` fails on a table that has none (a new
-            // one, or one this already ran on).
-            if let Some(table) = schema::removed_ttl_table(&o, &st)
-                && !self.has_table_ttl(&table).await?
-            {
-                continue;
-            }
-            self.execute(
-                &Sql {
-                    text: st.sql.clone(),
-                    params: Vec::new(),
-                },
-                vec![("materialize_ttl_after_modify", "0".into())],
                 "ddl",
             )
             .await
@@ -307,20 +373,759 @@ impl ClickHouseEventStore {
         })
     }
 
-    async fn has_table_ttl(&self, table: &str) -> StoreResult<bool> {
+    /// The events table, then the roll-up tables.
+    fn tables(&self) -> Vec<String> {
+        let mut tables = vec![self.table().to_owned()];
+        tables.extend(Rollup::ALL.map(|r| r.spec().table(self.table())));
+        tables
+    }
+
+    async fn alter_rules(&self, st: &schema::DdlStatement, extra: Settings) -> StoreResult<()> {
+        self.execute(
+            &Sql {
+                text: st.sql.clone(),
+                params: Vec::new(),
+            },
+            extra,
+            "ddl",
+        )
+        .await
+        .map_err(|e| schema_error(&st.label, e))
+    }
+
+    /// The rules of each of `tables` as the server gives them back; a table that is missing or
+    /// whose rules cannot be read says why.
+    async fn table_ttls(
+        &self,
+        tables: &[String],
+    ) -> StoreResult<Vec<Result<Vec<schema::TtlRule>, String>>> {
         let mut b = Builder::new();
-        let name = b.string(table);
+        let names: Vec<String> = tables.iter().map(|t| b.string(t)).collect();
         let sql = b.finish(format!(
-            "SELECT count() FROM system.tables WHERE `database` = currentDatabase() \
-             AND `name` = {name} AND match(`create_table_query`, '\\\\sTTL\\\\s')"
+            "SELECT `name`, `create_table_query` FROM system.tables \
+             WHERE `database` = currentDatabase() AND `name` IN ({})",
+            names.join(", ")
         ));
-        let rows = self.select(&sql, &self.cfg.limits, 1, "table_ttl").await?;
-        // A 64-bit count comes back as a number or as a string, depending on the settings.
-        let count = rows.first().and_then(|r| r.first()).and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        let rows = self
+            .select(&sql, &self.cfg.limits, tables.len(), "table_ttl")
+            .await?;
+        Ok(tables
+            .iter()
+            .map(|name| {
+                rows.iter()
+                    .find(|r| r.first().and_then(Json::as_str) == Some(name.as_str()))
+                    .and_then(|r| r.get(1))
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| NO_TABLE.to_owned())
+                    .and_then(schema::parse_table_ttl)
+            })
+            .collect())
+    }
+
+    /// The component of the schema table that says whether the merges of the delete rules
+    /// removed last have been waited for.
+    fn rules_marker(&self) -> String {
+        format!("{}.delete_rules", self.table())
+    }
+
+    async fn rules_waited_for(&self) -> StoreResult<bool> {
+        let mut b = Builder::new();
+        let component = b.string(&self.rules_marker());
+        let sql = b.finish(format!(
+            "SELECT `version` FROM {} FINAL WHERE `component` = {component}",
+            ident(SCHEMA_VERSION_TABLE)
+        ));
+        match self.select(&sql, &self.cfg.limits, 1, "rules_marker").await {
+            Ok(rows) => Ok(rows.first().and_then(|r| r.first()).and_then(json_u64) == Some(1)),
+            Err(StoreError::Schema(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn mark_rules_waited_for(&self, done: bool) -> StoreResult<()> {
+        self.execute(
+            &Sql {
+                text: schema::version_table(),
+                params: Vec::new(),
+            },
+            Vec::new(),
+            "ddl",
+        )
+        .await?;
+        let mut b = Builder::new();
+        let component = b.string(&self.rules_marker());
+        let sql = b.finish(format!(
+            "INSERT INTO {} (`component`, `version`, `checksum`) VALUES ({component}, {}, '')",
+            ident(SCHEMA_VERSION_TABLE),
+            u8::from(done)
+        ));
+        self.execute(
+            &sql,
+            vec![("insert_deduplicate", "0".into())],
+            "rules_marker",
+        )
+        .await
+    }
+
+    /// How many merges of the events table could delete rows under a rule that is gone: those
+    /// started for a TTL, and, with `older_than`, any that already ran that long.
+    async fn deleting_merges(&self, older_than: Option<Duration>) -> StoreResult<u64> {
+        let mut b = Builder::new();
+        let name = b.string(self.table());
+        let older = older_than.map_or_else(String::new, |age| {
+            format!(
+                " OR `elapsed` > {}",
+                b.param("Float64", age.as_secs_f64().to_string())
+            )
         });
-        Ok(count.is_some_and(|n| n > 0))
+        let sql = b.finish(format!(
+            "SELECT count() FROM system.merges WHERE `database` = currentDatabase() \
+             AND `table` = {name} AND NOT `is_mutation` AND (`merge_type` != 'Regular'{older})"
+        ));
+        Ok(first_count(
+            &self.select(&sql, &self.cfg.limits, 1, "merges").await?,
+        ))
+    }
+
+    /// Removes every rule that deletes rows by age from the tables, and waits, at most
+    /// `limit`, until no merge can still delete by one of them.
+    async fn settle_rules(&self, limit: Duration) -> StoreResult<()> {
+        let _one = self.rule_change.lock().await;
+        let tables = self.tables();
+        let found = self.table_ttls(&tables).await?;
+        if found
+            .first()
+            .is_some_and(|f| f.as_ref().is_err_and(|e| e == NO_TABLE))
+        {
+            return Ok(());
+        }
+        let mut removals = Vec::new();
+        for (table, found) in tables.iter().zip(found) {
+            let keep = match found {
+                Ok(rules) => {
+                    let (delete, keep): (Vec<_>, Vec<_>) = rules
+                        .into_iter()
+                        .partition(|r| r.action == schema::TtlAction::Delete);
+                    if delete.is_empty() {
+                        continue;
+                    }
+                    keep
+                }
+                // No table, so nothing that could expire.
+                Err(e) if e == NO_TABLE => continue,
+                // Rules this module does not read (set by hand): none of them stays.
+                Err(_) => Vec::new(),
+            };
+            removals.push(schema::set_ttl_statement(table, &keep));
+        }
+        let mut since = self.merges_since.lock().await;
+        if !removals.is_empty() {
+            // Recorded first: a process that dies in between leaves the next one to wait.
+            self.mark_rules_waited_for(false).await?;
+            for statement in &removals {
+                self.alter_rules(
+                    statement,
+                    vec![("materialize_ttl_after_modify", "0".into())],
+                )
+                .await?;
+            }
+            *since = Some(tokio::time::Instant::now());
+        }
+        // A merge that started before a rule went away still has it, whatever it was
+        // started for.
+        let waited = removals.is_empty() && self.rules_waited_for().await?;
+        let since_when = (!waited).then(|| *since.get_or_insert_with(tokio::time::Instant::now));
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let running = self
+                .deleting_merges(since_when.map(|s| s.elapsed()))
+                .await?;
+            if running == 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(StoreError::Unavailable(format!(
+                    "{running} merge(s) of {} that may still delete rows by a removed rule are \
+                     running after {limit:?}",
+                    self.table()
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if !waited {
+            self.mark_rules_waited_for(true).await?;
+            *since = None;
+        }
+        Ok(())
+    }
+
+    async fn apply_moves(&self, policy: &RetentionPolicy) -> StoreResult<()> {
+        policy.validate().map_err(StoreError::invalid)?;
+        self.settle_rules(MOVES_WAIT).await?;
+        let _one = self.rule_change.lock().await;
+        let expected = schema::events_ttl_rules(policy);
+        let table = self.table().to_owned();
+        let found = self.table_ttls(std::slice::from_ref(&table)).await?;
+        let held = found
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Err(NO_TABLE.to_owned()))
+            .map_err(|e| StoreError::invalid(format!("{table}: {e}")))?;
+        if schema::ttl_differences(&table, &expected, &held).is_empty() {
+            return Ok(());
+        }
+        // The stored parts are dated by the new moves without being rewritten.
+        self.alter_rules(
+            &schema::DdlStatement {
+                label: format!("{table}.recalculate"),
+                sql: format!(
+                    "ALTER TABLE {} MODIFY SETTING materialize_ttl_recalculate_only = 1",
+                    ident(&table)
+                ),
+            },
+            Vec::new(),
+        )
+        .await?;
+        self.alter_rules(&schema::set_ttl_statement(&table, &expected), Vec::new())
+            .await
+    }
+
+    async fn ttl_drift(&self, policy: &RetentionPolicy) -> StoreResult<Vec<String>> {
+        let tables = self.tables();
+        let found = self.table_ttls(&tables).await?;
+        let mut out = Vec::new();
+        for (i, (table, found)) in tables.iter().zip(found).enumerate() {
+            let expected = if i == 0 {
+                schema::events_ttl_rules(policy)
+            } else {
+                Vec::new()
+            };
+            match found {
+                Ok(held) => out.extend(schema::ttl_differences(table, &expected, &held)),
+                Err(e) => out.push(format!("{table}: {e}")),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The references table, with its database: a mutation runs without one of its own.
+    fn references(&self) -> String {
+        format!(
+            "{}.{}",
+            ident(&self.cfg.database),
+            ident(&schema::references_table_name(self.table()))
+        )
+    }
+
+    /// Creates the references table if it is not there: a migration has not yet, or somebody
+    /// dropped it. Asked before every use, so that nothing stays broken until a restart.
+    async fn ensure_references(&self) -> StoreResult<()> {
+        let st = schema::references_table(self.table());
+        self.alter_rules(&st, Vec::new()).await
+    }
+
+    /// The server's clock, in microseconds: the order of the references.
+    async fn server_order(&self) -> StoreResult<u64> {
+        let sql = Sql {
+            text: "SELECT toUnixTimestamp64Micro(now64(6))".into(),
+            params: Vec::new(),
+        };
+        self.select(&sql, &self.cfg.limits, 1, "server_time")
+            .await?
+            .first()
+            .and_then(|r| r.first())
+            .and_then(json_u64)
+            .ok_or_else(|| StoreError::Rejected("the server gave no time".into()))
+    }
+
+    async fn scope_rows(&self, scope: &str) -> StoreResult<(u64, u64)> {
+        let mut b = Builder::new();
+        let scope = b.string(scope);
+        let sql = b.finish(format!(
+            "SELECT count(), max(`generation`) FROM {} WHERE `scope` = {scope}",
+            self.references()
+        ));
+        let rows = self.select(&sql, &self.cfg.limits, 1, "references").await?;
+        let of = |i: usize| rows.first().and_then(|r| r.get(i)).and_then(json_u64);
+        Ok((of(0).unwrap_or(0), of(1).unwrap_or(0)))
+    }
+
+    /// Writes `references` under `scope`, dated `generation` or, without one, by the server
+    /// as the rows arrive. They go in the request body, however many there are.
+    async fn insert_references(
+        &self,
+        scope: &str,
+        references: &References,
+        generation: Option<u64>,
+    ) -> StoreResult<()> {
+        let columns = if generation.is_some() {
+            "`scope`, `kind`, `value`, `generation`"
+        } else {
+            "`scope`, `kind`, `value`"
+        };
+        let query = format!(
+            "INSERT INTO {} ({columns}) FORMAT JSONCompactEachRow",
+            self.references()
+        );
+        let mut rows: Vec<(&str, &str)> = Vec::with_capacity(references.len());
+        for (kind, _) in REFERENCE_KINDS {
+            let values = references.of(kind).into_iter().flatten();
+            rows.extend(values.map(|v| (kind, v.as_str())));
+        }
+        for batch in rows.chunks(REFERENCES_PER_INSERT) {
+            let mut body = Vec::new();
+            for &(kind, value) in batch {
+                let mut row = vec![Json::from(scope), Json::from(kind), Json::from(value)];
+                row.extend(generation.map(Json::from));
+                serde_json::to_writer(&mut body, &row)
+                    .map_err(|e| StoreError::invalid(format!("encoding a reference: {e}")))?;
+                body.push(b'\n');
+            }
+            let settings: Settings = vec![
+                ("insert_deduplicate", "0".into()),
+                ("async_insert", "0".into()),
+                ("wait_end_of_query", "1".into()),
+            ];
+            let rb = self
+                .request(
+                    Some(&query),
+                    &[],
+                    &settings,
+                    Some(Duration::from_millis(self.cfg.request_timeout_ms)),
+                )
+                .body(body);
+            let resp = self.send(rb, "references").await?;
+            let _ = bounded_text(resp, 4096).await;
+        }
+        Ok(())
+    }
+
+    /// Says that the set of `scope` dated `generation` has `count` references.
+    async fn insert_seal(&self, scope: &str, count: u64, generation: u64) -> StoreResult<()> {
+        let mut b = Builder::new();
+        let scope = b.string(scope);
+        let kind = b.string(SEAL);
+        let value = b.string(&count.to_string());
+        let generation = b.param("UInt64", generation.to_string());
+        let sql = b.finish(format!(
+            "INSERT INTO {} (`scope`, `kind`, `value`, `generation`) \
+             VALUES ({scope}, {kind}, {value}, {generation})",
+            self.references()
+        ));
+        let settings = vec![
+            ("insert_deduplicate", "0".into()),
+            ("async_insert", "0".into()),
+        ];
+        self.execute(&sql, settings, "references").await
+    }
+
+    /// The set of `scope` written last, as its seal describes it.
+    async fn seal(&self, scope: &str) -> StoreResult<Seal> {
+        let mut b = Builder::new();
+        let name = b.string(scope);
+        let kind = b.string(SEAL);
+        let sql = b.finish(format!(
+            "SELECT `generation`, `value` FROM {} WHERE `scope` = {name} AND `kind` = {kind} \
+             ORDER BY `generation` DESC LIMIT 1",
+            self.references()
+        ));
+        let rows = self.select(&sql, &self.cfg.limits, 1, "references").await?;
+        let of = |i: usize| rows.first().and_then(|r| r.get(i)).and_then(json_u64);
+        match (of(0), of(1)) {
+            (Some(generation), Some(count)) => Ok(Seal {
+                generation,
+                rows: count.saturating_add(1),
+            }),
+            _ => Err(StoreError::Unavailable(format!(
+                "{NOT_WHOLE}: nothing says what the set of {scope} holds"
+            ))),
+        }
+    }
+
+    /// Removes the references of `scope` dated before `before`.
+    async fn delete_references(&self, scope: &str, before: u64) -> StoreResult<()> {
+        let mut b = Builder::new();
+        let scope = b.string(scope);
+        let before = b.param("UInt64", before.to_string());
+        let sql = b.finish(format!(
+            "ALTER TABLE {} DELETE WHERE `scope` = {scope} AND `generation` < {before}",
+            self.references()
+        ));
+        self.execute(
+            &sql,
+            vec![("mutations_sync", "2".into())],
+            "references_delete",
+        )
+        .await
+    }
+
+    async fn replace_references(
+        &self,
+        scope: &RefScope,
+        references: &References,
+    ) -> StoreResult<()> {
+        self.ensure_references().await?;
+        let name = scope.name();
+        let digest = references.digest();
+        let mut written = self.written.lock().await;
+        let (rows, generation) = self.scope_rows(&name).await?;
+        // The set in the table is the one written last and nobody touched it since.
+        let unchanged = written.get(&name).is_some_and(|w| {
+            *w == Written {
+                digest,
+                rows,
+                generation,
+            }
+        });
+        if !unchanged {
+            let now = self.server_order().await?;
+            self.insert_references(&name, references, Some(now)).await?;
+            let count = u64::try_from(references.len()).unwrap_or(u64::MAX);
+            // Written last: a set without its seal is not one a delete is sent with.
+            self.insert_seal(&name, count, now).await?;
+            // The new set is in place before the old one goes: never a moment with neither.
+            if rows > 0 {
+                self.delete_references(&name, now).await?;
+            }
+            written.insert(
+                name,
+                Written {
+                    digest,
+                    rows: count.saturating_add(1),
+                    generation: now,
+                },
+            );
+        }
+        if *scope == RefScope::Retention {
+            let stale = self
+                .server_order()
+                .await?
+                .saturating_sub(PROTECTED_KEPT_MICROS);
+            let mut b = Builder::new();
+            let protected = b.string(PROTECTED);
+            let stale_param = b.param("UInt64", stale.to_string());
+            let sql = b.finish(format!(
+                "SELECT count() FROM {} WHERE `scope` = {protected} AND `generation` < {stale_param}",
+                self.references()
+            ));
+            if first_count(&self.select(&sql, &self.cfg.limits, 1, "references").await?) > 0 {
+                self.delete_references(PROTECTED, stale).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The condition under which `spare` names a row in none of the four ways. It is read when
+    /// the statement runs, not when it is sent, and it fails, taking nothing, unless the set
+    /// of `seal` is then whole. Each look at the references checks what itself has read, so
+    /// nothing can go between the check and the read. The row added to what is read makes the
+    /// check run when the table is empty, whatever the server's settings.
+    fn sparing(&self, b: &mut Builder, spare: &Spare, seal: Seal) -> String {
+        let scope = b.string(&spare.scope.name());
+        let protected = b.string(PROTECTED);
+        let since = b.param("UInt64", spare.since.0.to_string());
+        let generation = b.param("UInt64", seal.generation.to_string());
+        let rows = seal.rows;
+        let conditions: Vec<String> = REFERENCE_KINDS
+            .iter()
+            .map(|(kind, column)| {
+                let kind = b.string(kind);
+                let column = ident(column);
+                format!(
+                    "(isNull({column}) OR {column} NOT IN (SELECT arrayJoin(groupArrayIf(`value`, \
+                     `kind` = {kind} AND (`scope` = {scope} OR `generation` > {since}))) FROM \
+                     (SELECT `scope`, `kind`, `value`, `generation` FROM {} WHERE `scope` = \
+                     {scope} OR `scope` = {protected} UNION ALL SELECT '', '', '', 0) \
+                     HAVING throwIf(countIf(`scope` = {scope} AND `generation` = {generation}) != \
+                     {rows}, '{NOT_WHOLE}') = 0))",
+                    self.references()
+                )
+            })
+            .collect();
+        conditions.join(" AND ")
+    }
+
+    /// `WHERE` of the rows of `req` that `spare` does not name.
+    fn taken(
+        &self,
+        b: &mut Builder,
+        req: &DeleteRequest,
+        spare: &Spare,
+        seal: Seal,
+    ) -> StoreResult<String> {
+        req.range.validate(u32::MAX / 86_400)?;
+        let filter = query::validate_filter(&req.filter, &self.cfg.limits)?;
+        let from = b.ts(req.range.from);
+        let to = b.ts(req.range.to);
+        let matching = sql::filter_expr(b, &filter);
+        let sparing = self.sparing(b, spare, seal);
+        Ok(format!(
+            "`timestamp` >= {from} AND `timestamp` < {to} AND {matching} AND {sparing}"
+        ))
+    }
+
+    async fn count_taken(&self, req: &DeleteRequest, spare: &Spare) -> StoreResult<u64> {
+        self.ensure_references().await?;
+        let seal = self.seal(&spare.scope.name()).await?;
+        let mut b = Builder::new();
+        let wh = self.taken(&mut b, req, spare, seal)?;
+        let final_ = if self.final_() { " FINAL" } else { "" };
+        let sql = b.finish(format!(
+            "SELECT count() FROM {}{final_} WHERE {wh}",
+            ident(self.table())
+        ));
+        Ok(first_count(
+            &self
+                .select(&sql, &self.cfg.limits, 1, "delete_count")
+                .await?,
+        ))
+    }
+
+    async fn days_taken(
+        &self,
+        req: &DeleteRequest,
+        spare: &Spare,
+        max: usize,
+    ) -> StoreResult<Vec<Timestamp>> {
+        self.ensure_references().await?;
+        let seal = self.seal(&spare.scope.name()).await?;
+        let mut b = Builder::new();
+        let wh = self.taken(&mut b, req, spare, seal)?;
+        let limit = b.param("UInt64", max.to_string());
+        let sql = b.finish(format!(
+            "SELECT intDiv(toUnixTimestamp(`timestamp`), 86400) * 86400 AS `day` FROM {} \
+             WHERE {wh} GROUP BY `day` ORDER BY `day` LIMIT {limit}",
+            ident(self.table())
+        ));
+        let limits = QueryLimits {
+            max_result_rows: u64::try_from(max).unwrap_or(u64::MAX),
+            ..self.cfg.limits
+        };
+        self.select(&sql, &limits, max, "delete_days")
+            .await?
+            .iter()
+            .map(|r| {
+                r.first()
+                    .and_then(json_i64)
+                    .and_then(Timestamp::from_unix_seconds)
+                    .ok_or_else(|| StoreError::Rejected("unreadable day".into()))
+            })
+            .collect()
+    }
+
+    async fn send_delete(
+        &self,
+        req: &DeleteRequest,
+        spare: &Spare,
+        day: Timestamp,
+    ) -> StoreResult<()> {
+        self.ensure_references().await?;
+        let seal = self.seal(&spare.scope.name()).await?;
+        let mut b = Builder::new();
+        let wh = self.taken(&mut b, req, spare, seal)?;
+        // The events table is partitioned by day.
+        let date = day.as_offset_date_time().date();
+        let partition = format!(
+            "{:04}{:02}{:02}",
+            date.year(),
+            u8::from(date.month()),
+            date.day()
+        );
+        let sql = b.finish(format!(
+            "ALTER TABLE {} DELETE IN PARTITION ID '{partition}' WHERE {wh}",
+            ident(self.table())
+        ));
+        let timeout = SEND_DELETE_TIMEOUT.min(Duration::from_millis(self.cfg.request_timeout_ms));
+        self.execute_within(
+            &sql,
+            vec![("mutations_sync", "0".into())],
+            "delete",
+            timeout,
+        )
+        .await
+    }
+
+    async fn delete_taken(&self, req: &DeleteRequest, spare: &Spare) -> StoreResult<u64> {
+        let n = self.count_taken(req, spare).await?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let seal = self.seal(&spare.scope.name()).await?;
+        let mut b = Builder::new();
+        let wh = self.taken(&mut b, req, spare, seal)?;
+        let sql = b.finish(format!(
+            "ALTER TABLE {} DELETE WHERE {wh}",
+            ident(self.table())
+        ));
+        self.execute(&sql, vec![("mutations_sync", "2".into())], "delete")
+            .await?;
+        Ok(n)
+    }
+
+    /// One look for deletes that can still remove a row: the unfinished delete mutations,
+    /// else the mutation tasks still running. A killed mutation leaves the first list at once
+    /// while its task runs on and commits, and nothing says afterwards whose a task was: every
+    /// mutation task of the table counts. In that order: what has left the first list by the
+    /// time it is read is in the second until it is over.
+    async fn deletes_seen(&self) -> StoreResult<u64> {
+        // A statement still inside the server may have registered nothing yet. Read first:
+        // one that ends meanwhile is in the next list.
+        let mut b = Builder::new();
+        let table = b.string(&format!("(?i)(^|[^0-9a-z_]){}([^0-9a-z_]|$)", self.table()));
+        let sql = b.finish(format!(
+            "SELECT count() FROM system.processes WHERE `query_kind` IN ('Alter', 'Delete') \
+             AND (`current_database` = currentDatabase() \
+             OR position(`query`, currentDatabase()) > 0) AND match(`query`, {table}) \
+             AND (positionCaseInsensitive(`query`, 'DELETE') > 0 \
+             OR position(`query`, '_row_exists') > 0)"
+        ));
+        let arriving = first_count(
+            &self
+                .select(&sql, &self.cfg.limits, 1, "arriving_deletes")
+                .await?,
+        );
+        if arriving > 0 {
+            return Ok(arriving);
+        }
+        let mut b = Builder::new();
+        let name = b.string(self.table());
+        let sql = b.finish(format!(
+            "SELECT count() FROM system.mutations WHERE `database` = currentDatabase() \
+             AND `table` = {name} AND NOT `is_done` AND {DELETING}"
+        ));
+        let unfinished = first_count(
+            &self
+                .select(&sql, &self.cfg.limits, 1, "pending_deletes")
+                .await?,
+        );
+        if unfinished > 0 {
+            return Ok(unfinished);
+        }
+        let mut b = Builder::new();
+        let name = b.string(self.table());
+        let sql = b.finish(format!(
+            "SELECT count() FROM system.merges WHERE `database` = currentDatabase() \
+             AND `table` = {name} AND `is_mutation`"
+        ));
+        Ok(first_count(
+            &self
+                .select(&sql, &self.cfg.limits, 1, "running_deletes")
+                .await?,
+        ))
+    }
+
+    /// Fails when this server could leave a delete unseen: a grant to one of the lists is
+    /// missing, or a mutation can be chosen while no thread is free to list it.
+    async fn deletes_can_be_seen(&self) -> StoreResult<()> {
+        self.deletes_seen().await?;
+        let mut b = Builder::new();
+        let name = b.string(self.table());
+        let sql = b.finish(format!(
+            "SELECT \
+             (SELECT toUInt64(`value`) FROM system.server_settings \
+              WHERE `name` = 'background_pool_size'), \
+             (SELECT toUInt64(`value`) FROM system.metrics \
+              WHERE `metric` = 'BackgroundMergesAndMutationsPoolSize'), \
+             (SELECT toUInt64(`value`) FROM system.merge_tree_settings \
+              WHERE `name` = '{FREE_ENTRIES}'), \
+             (SELECT `engine_full` FROM system.tables \
+              WHERE `database` = currentDatabase() AND `name` = {name})"
+        ));
+        let rows = self
+            .select(&sql, &self.cfg.limits, 1, "delete_conditions")
+            .await?;
+        let row = rows.first().map(Vec::as_slice).unwrap_or_default();
+        let number = |i: usize| row.get(i).and_then(json_u64);
+        let own = row
+            .get(3)
+            .and_then(Json::as_str)
+            .and_then(free_entries_of_table);
+        let (Some(threads), Some(tasks), Some(free)) = (number(0), number(1), own.or(number(2)))
+        else {
+            return Err(StoreError::Unavailable(
+                "the size of the pool that runs deletes is not known".into(),
+            ));
+        };
+        if may_wait_unlisted(threads, tasks, free) {
+            return Err(StoreError::Unavailable(format!(
+                "the server can choose a delete when no thread is free to start it, and nothing \
+                 would tell when it is over: background_pool_size is {threads}, with {tasks} task \
+                 slots, and {FREE_ENTRIES} is {free}. Set it above the {spare} slots the pool has \
+                 beyond its threads, or lower the pool",
+                spare = tasks.saturating_sub(threads)
+            )));
+        }
+        Ok(())
+    }
+
+    /// How many deletes can still remove a row; zero only after two looks in a row.
+    async fn unfinished_deletes(&self) -> StoreResult<u64> {
+        let seen = self.deletes_seen().await?;
+        if seen > 0 {
+            return Ok(seen);
+        }
+        tokio::time::sleep(UNLISTED_PAUSE).await;
+        self.deletes_seen().await
+    }
+
+    /// Why a delete under way takes nothing: the set it was sent with is not whole.
+    async fn refused_delete(&self) -> StoreResult<Option<String>> {
+        let mut b = Builder::new();
+        let name = b.string(self.table());
+        let marker = b.string(NOT_WHOLE);
+        let sql = b.finish(format!(
+            "SELECT count() FROM system.mutations WHERE `database` = currentDatabase() \
+             AND `table` = {name} AND NOT `is_done` AND {DELETING} \
+             AND position(`latest_fail_reason`, {marker}) > 0"
+        ));
+        let rows = self
+            .select(&sql, &self.cfg.limits, 1, "refused_deletes")
+            .await?;
+        Ok((first_count(&rows) > 0).then(|| NOT_WHOLE.to_owned()))
+    }
+
+    async fn kill_deletes(&self) -> StoreResult<()> {
+        let mut b = Builder::new();
+        let name = b.string(self.table());
+        let sql = b.finish(format!(
+            "KILL MUTATION WHERE `database` = currentDatabase() AND `table` = {name} \
+             AND NOT `is_done` AND {DELETING} SYNC"
+        ));
+        self.execute(&sql, Vec::new(), "kill_delete").await
+    }
+
+    async fn distinct_sessions(
+        &self,
+        range: &TimeRange,
+        filter: &Filter,
+        max: usize,
+    ) -> StoreResult<(Vec<String>, bool)> {
+        range.validate(u32::MAX / 86_400)?;
+        let filter = query::validate_filter(filter, &self.cfg.limits)?;
+        let mut b = Builder::new();
+        let from = b.ts(range.from);
+        let to = b.ts(range.to);
+        let matching = sql::filter_expr(&mut b, &filter);
+        let most = max.saturating_add(1);
+        let limit = b.param("UInt64", most.to_string());
+        let sql = b.finish(format!(
+            "SELECT DISTINCT `rshoney_session_id` FROM {} WHERE `timestamp` >= {from} AND \
+             `timestamp` < {to} AND {matching} AND isNotNull(`rshoney_session_id`) LIMIT {limit}",
+            ident(self.table())
+        ));
+        let limits = QueryLimits {
+            max_result_rows: u64::try_from(most).unwrap_or(u64::MAX),
+            ..self.cfg.limits
+        };
+        let mut sessions: Vec<String> = self
+            .select(&sql, &limits, most, "sessions")
+            .await?
+            .iter()
+            .filter_map(|r| r.first().and_then(Json::as_str).map(str::to_owned))
+            .collect();
+        let more = sessions.len() > max;
+        sessions.truncate(max);
+        Ok((sessions, more))
     }
 
     /// The recorded schema version, if any.
@@ -396,6 +1201,14 @@ impl ClickHouseEventStore {
     fn final_(&self) -> bool {
         self.cfg.dedup_on_read
     }
+}
+
+/// The number a one-row count query answers.
+fn first_count(rows: &[Vec<Json>]) -> u64 {
+    rows.first()
+        .and_then(|r| r.first())
+        .and_then(json_u64)
+        .unwrap_or(0)
 }
 
 /// Maps a ClickHouse exception code to an error class.
@@ -627,6 +1440,111 @@ fn metric_value(kind: MetricKind, v: Option<&Json>) -> StoreResult<MetricValue> 
 }
 
 impl EventStore for ClickHouseEventStore {
+    fn apply_retention<'a>(
+        &'a self,
+        policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.apply_moves(policy))
+    }
+
+    fn retention_drift<'a>(
+        &'a self,
+        policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(self.ttl_drift(policy))
+    }
+
+    fn remove_delete_rules<'a>(&'a self, limit: Duration) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.settle_rules(limit))
+    }
+
+    fn reference_mark<'a>(&'a self) -> BoxFuture<'a, StoreResult<RefMark>> {
+        Box::pin(async move { self.server_order().await.map(RefMark) })
+    }
+
+    fn set_references<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        references: &'a References,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.replace_references(scope, references))
+    }
+
+    fn add_protected<'a>(&'a self, references: &'a References) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            self.ensure_references().await?;
+            self.insert_references(PROTECTED, references, None).await
+        })
+    }
+
+    fn drop_references<'a>(&'a self, scope: &'a RefScope) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            self.ensure_references().await?;
+            let name = scope.name();
+            self.written.lock().await.remove(&name);
+            self.delete_references(&name, u64::MAX).await
+        })
+    }
+
+    fn count_sparing<'a>(
+        &'a self,
+        req: &'a DeleteRequest,
+        spare: &'a Spare,
+    ) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(self.count_taken(req, spare))
+    }
+
+    fn days_sparing<'a>(
+        &'a self,
+        req: &'a DeleteRequest,
+        spare: &'a Spare,
+        max: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<Timestamp>>> {
+        Box::pin(self.days_taken(req, spare, max))
+    }
+
+    fn start_delete<'a>(
+        &'a self,
+        req: &'a DeleteRequest,
+        spare: &'a Spare,
+        day: Timestamp,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.send_delete(req, spare, day))
+    }
+
+    fn delete_sparing<'a>(
+        &'a self,
+        req: &'a DeleteRequest,
+        spare: &'a Spare,
+    ) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(self.delete_taken(req, spare))
+    }
+
+    fn pending_deletes<'a>(&'a self) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(self.unfinished_deletes())
+    }
+
+    fn delete_preconditions<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.deletes_can_be_seen())
+    }
+
+    fn delete_refusal<'a>(&'a self) -> BoxFuture<'a, StoreResult<Option<String>>> {
+        Box::pin(self.refused_delete())
+    }
+
+    fn cancel_deletes<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.kill_deletes())
+    }
+
+    fn sessions_matching<'a>(
+        &'a self,
+        range: &'a TimeRange,
+        filter: &'a Filter,
+        max: usize,
+    ) -> BoxFuture<'a, StoreResult<(Vec<String>, bool)>> {
+        Box::pin(self.distinct_sessions(range, filter, max))
+    }
+
     fn insert<'a>(&'a self, batch: &'a EventBatch) -> BoxFuture<'a, StoreResult<InsertReport>> {
         Box::pin(async move {
             let rows = u64::try_from(batch.len()).unwrap_or(u64::MAX);
@@ -920,24 +1838,31 @@ impl EventStore for ClickHouseEventStore {
 
     fn delete<'a>(&'a self, req: &'a DeleteRequest) -> BoxFuture<'a, StoreResult<u64>> {
         Box::pin(async move {
+            let n = self.count_matching(req).await?;
+            if n == 0 {
+                return Ok(0);
+            }
+            let filter = query::validate_filter(&req.filter, &self.cfg.limits)?;
+            let del = sql::delete(self.table(), &req.range, &filter);
+            self.execute(&del, vec![("mutations_sync", "2".into())], "delete")
+                .await?;
+            Ok(n)
+        })
+    }
+
+    fn count_matching<'a>(&'a self, req: &'a DeleteRequest) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(async move {
             let limits = &self.cfg.limits;
             req.range.validate(u32::MAX / 86_400)?;
             let filter = query::validate_filter(&req.filter, limits)?;
             let count = sql::count_matching(self.table(), self.final_(), &req.range, &filter);
-            let n = self
+            Ok(self
                 .select(&count, limits, 1, "delete_count")
                 .await?
                 .first()
                 .and_then(|r| r.first())
                 .and_then(json_u64)
-                .unwrap_or(0);
-            if n == 0 {
-                return Ok(0);
-            }
-            let del = sql::delete(self.table(), &req.range, &filter);
-            self.execute(&del, vec![("mutations_sync", "2".into())], "delete")
-                .await?;
-            Ok(n)
+                .unwrap_or(0))
         })
     }
 
@@ -1128,6 +2053,39 @@ fn decode_group_key(c: ColumnRef, v: &Json) -> StoreResult<FlatValue> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pool_that_can_leave_a_mutation_waiting_is_told_apart() {
+        // threads, task slots, number_of_free_entries_in_pool_to_execute_mutation.
+        for safe in [
+            (16, 32, 20),
+            (1, 1, 20),
+            (3, 3, 20),
+            (19, 38, 20),
+            (24, 48, 25),
+        ] {
+            assert!(
+                !super::may_wait_unlisted(safe.0, safe.1, safe.2),
+                "{safe:?}"
+            );
+        }
+        for unsafe_ in [
+            (24, 48, 20),
+            (24, 48, 24),
+            (20, 40, 20),
+            (1, 2, 20),
+            (16, 32, 16),
+        ] {
+            assert!(
+                super::may_wait_unlisted(unsafe_.0, unsafe_.1, unsafe_.2),
+                "{unsafe_:?}"
+            );
+        }
+        let engine = "MergeTree ORDER BY a SETTINGS \
+                      number_of_free_entries_in_pool_to_execute_mutation = 30, index_granularity = 8192";
+        assert_eq!(super::free_entries_of_table(engine), Some(30));
+        assert_eq!(super::free_entries_of_table("MergeTree ORDER BY a"), None);
+    }
+
     use super::*;
 
     #[test]

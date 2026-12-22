@@ -27,21 +27,30 @@
 //! scheme and response for a challenge–response). For a request answered on its head, they
 //! arrive after the answer and are reported at the next request or at the end of the
 //! session.
+//!
+//! A request read from a client that could no longer be answered ([`HttpSession::unanswered`])
+//! is never shown to the profile or a twin: nothing is executed for it. At the end of the
+//! session it yields its `rshoney.http` event, marked `answered: false`, and its credential
+//! events, without a decision: those of its authorization and URL fields, and those in the
+//! fields where the profile reads a login, whatever route it was for.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret, TokenExchange, TokenStep};
 use rsh_core::AttackStage;
 use rsh_core::event::{
-    AnomalyDetail, Capture, CredentialAttempt as CoreCredential, Event, HeaderField, Http,
-    HttpBody, HttpDetail, HttpRequest, HttpResponse, HttpTransaction, Payload, TwinDetail,
-    TwinState, Url, UserAgent,
+    AnomalyDetail, CredentialAttempt as CoreCredential, Event, HeaderField, Http, HttpBody,
+    HttpDetail, HttpRequest, HttpResponse, HttpTransaction, Payload, TwinDetail, TwinState, Url,
+    UserAgent,
 };
 use rsh_fingerprint::{FingerprintKind, Material, Registry};
 use rsh_http::RawBytes;
-use rsh_profile::spec::{AuthFailureSpec, OutcomeKindSpec, StageSpec};
+use rsh_profile::spec::{
+    AuthFailureSpec, FieldSourceSpec, OutcomeKindSpec, SplitDomainSpec, StageSpec,
+};
 use rsh_profile::{
     Annotations, AuthVerdict, CredentialAttempt, HeadCheck, HeadOutcome, HttpRequestView, Miss,
     Outcome, PlannedHeader, PlannedMessage, RequestContext, RequestExtras, ResponsePlan,
@@ -52,12 +61,14 @@ use rsh_twin::{ExploitStage, SessionFacts};
 
 use super::HttpInstance;
 use super::plan::{TwinAnswer, head_fields, read_response};
+use super::publish::{Body, Job, Publisher, RequestJob, not_kept};
 use super::relay::{self, Attached, History};
 use crate::events::{Basis, annotate_response};
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::services::SessionCtx;
+use crate::shared::access;
 use crate::shared::honeytokens::TokenRef;
-use crate::shared::redact::{Presented, percent_decode, url_passwords};
+use crate::shared::redact::{Presented, percent_decode, percent_decode_bytes, url_passwords};
 
 /// Largest NTLM/Negotiate token accepted from a header.
 const MAX_AUTH_TOKEN: usize = 64 * 1024;
@@ -72,6 +83,8 @@ const MAX_PENDING_CREDENTIALS: usize = 16;
 const MAX_PENDING_HEADS: usize = 128;
 /// Most requests answered on their head whose late credentials are still awaited.
 const MAX_EARLY: usize = 8;
+/// Most requests of a departed client reported; how many more there were is said.
+const MAX_UNANSWERED: usize = 256;
 
 static FINGERPRINTS: std::sync::LazyLock<Registry> = std::sync::LazyLock::new(Registry::default);
 
@@ -90,9 +103,14 @@ pub struct ExchangeIn<'a> {
     pub h2: bool,
     /// Whether the method is HEAD (no body in the answer).
     pub head_request: bool,
-    /// The body was already recorded as it streamed (HTTP/2 uploads and tunnels): its
-    /// artifact digest, if one was stored. `None`: the session stores the view's body.
-    pub streamed_body: Option<Option<String>>,
+    /// The body was already recorded as it streamed (HTTP/2 uploads and tunnels): what is
+    /// left to do with it. `None`: the session stores the view's body.
+    pub streamed_body: Option<parking_lot::Mutex<Body>>,
+    /// `raw` is not the whole request: its body was not read, or more was sent than was
+    /// held.
+    pub cut: bool,
+    /// Set once the request's event is handed over for publication.
+    pub done: AtomicBool,
 }
 
 impl<'a> ExchangeIn<'a> {
@@ -106,8 +124,55 @@ impl<'a> ExchangeIn<'a> {
             h2,
             head_request: view.method.eq_ignore_ascii_case(b"HEAD"),
             streamed_body: None,
+            cut: false,
+            done: AtomicBool::new(false),
         }
     }
+}
+
+/// Whether the request's head announces a body.
+fn declares_body(view: &HttpRequestView) -> bool {
+    view.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case(b"transfer-encoding")
+            || name.eq_ignore_ascii_case(b"content-length") && value.trim_ascii() != b"0"
+    })
+}
+
+/// Where a profile reads a login, for the requests it is never shown.
+#[derive(Clone, Debug)]
+pub(crate) struct LoginField {
+    pub mechanism: String,
+    pub username: Option<FieldSourceSpec>,
+    pub password: FieldSourceSpec,
+    pub domain: Option<FieldSourceSpec>,
+    pub split_domain: SplitDomainSpec,
+}
+
+/// A request read from a client that could no longer be answered.
+#[derive(Debug)]
+pub struct Unanswered {
+    /// The request's key on its connection.
+    pub key: u64,
+    pub view: HttpRequestView,
+    /// The request's bytes as they arrived.
+    pub raw: Bytes,
+    pub head_raw: Option<Bytes>,
+    /// Whether it came over HTTP/2.
+    pub h2: bool,
+    /// As [`ExchangeIn::cut`].
+    pub cut: bool,
+    /// Why the handler was not asked about it, or did not finish with it.
+    pub cause: &'static str,
+    /// Whether an answer was written all the same (the connection policy's own).
+    pub answered: bool,
+    /// The request metrics have it already.
+    pub counted: bool,
+    /// Its credential events were published.
+    pub judged: bool,
+    /// The credentials the wire engine found in it.
+    pub credentials: Vec<CapturedCredential>,
+    /// What is left of a body that was recorded as it streamed.
+    pub body: Option<Body>,
 }
 
 /// What to do with a request whose head is complete ([`HttpSession::before_body`]).
@@ -138,6 +203,8 @@ struct State {
     history: History,
     twin: Option<Attached>,
     ntlm: Option<Box<dyn TokenExchange>>,
+    /// Credential events published so far: a request that adds to it holds a credential.
+    reported: u64,
 }
 
 #[derive(Default)]
@@ -149,6 +216,10 @@ struct Pending {
     /// Requests answered on their head: their key and the credentials the profile reported,
     /// for the engine's credentials that arrive after the answer.
     early: VecDeque<(u64, Vec<CapturedCredential>)>,
+    /// Requests of a departed client, reported when the session ends.
+    unanswered: Vec<Unanswered>,
+    /// Those past [`MAX_UNANSWERED`].
+    unanswered_dropped: u64,
     h2_fingerprint: Option<String>,
 }
 
@@ -172,8 +243,59 @@ pub struct StreamedBody {
     pub received: u64,
     /// The client ended the stream (`false`: reset, or the connection ended first).
     pub complete: bool,
-    /// Digest of the stored body, when it was stored.
-    pub body_ref: Option<String>,
+    /// What is left to do with the body: commit what was written, or say why nothing was.
+    pub body: Body,
+    /// Every byte is in `kept` and nothing was stored: the session stores it with the
+    /// request.
+    pub in_kept: bool,
+}
+
+/// Records an exchange whose handling stops before its event is handed over: the future
+/// that handles it is dropped when the session is cancelled or its stream reset.
+struct CutShort<'a, 'e> {
+    session: &'a HttpSession,
+    ex: &'a ExchangeIn<'e>,
+    /// The engine's credentials for the request, once taken.
+    engine: Vec<CapturedCredential>,
+    /// Its credential events are being published.
+    judged: bool,
+}
+
+impl<'a, 'e> CutShort<'a, 'e> {
+    fn new(session: &'a HttpSession, ex: &'a ExchangeIn<'e>) -> Self {
+        Self {
+            session,
+            ex,
+            engine: Vec::new(),
+            judged: false,
+        }
+    }
+}
+
+impl Drop for CutShort<'_, '_> {
+    fn drop(&mut self) {
+        let ex = self.ex;
+        if ex.done.load(Ordering::Acquire) {
+            return;
+        }
+        self.session.unanswered(Unanswered {
+            key: ex.key,
+            view: ex.view.clone(),
+            raw: ex.raw.clone(),
+            head_raw: ex.head_raw.clone(),
+            h2: ex.h2,
+            cut: ex.cut,
+            cause: "cancelled",
+            answered: false,
+            counted: true,
+            judged: self.judged,
+            credentials: std::mem::take(&mut self.engine),
+            body: ex
+                .streamed_body
+                .as_ref()
+                .map(|b| std::mem::take(&mut *b.lock())),
+        });
+    }
 }
 
 /// The HTTP state of one connection.
@@ -181,6 +303,8 @@ pub struct HttpSession {
     inst: Arc<HttpInstance>,
     ctx: SessionCtx,
     state: tokio::sync::Mutex<State>,
+    /// Stores and publishes behind the answers.
+    publisher: Publisher,
     pending: parking_lot::Mutex<Pending>,
 }
 
@@ -351,6 +475,133 @@ fn set_auth_header(plan: &mut ResponsePlan, scheme: &str, value: &str) -> bool {
     false
 }
 
+/// The value `source` reads in a request.
+fn field_value(view: &HttpRequestView, source: &FieldSourceSpec) -> Option<Vec<u8>> {
+    // `a=1&b=2`, decoded.
+    let pair = |text: &[u8], name: &str| {
+        text.split(|&b| b == b'&').find_map(|piece| {
+            let at = piece.iter().position(|&b| b == b'=')?;
+            let (key, value) = piece.split_at_checked(at)?;
+            (percent_decode_bytes(key, true) == name.as_bytes())
+                .then(|| percent_decode_bytes(value.get(1..).unwrap_or_default(), true))
+        })
+    };
+    match source {
+        FieldSourceSpec::Form(name) => {
+            let form = header(&view.headers, "content-type").is_none_or(|v| {
+                String::from_utf8_lossy(v)
+                    .to_ascii_lowercase()
+                    .contains("x-www-form-urlencoded")
+            });
+            form.then(|| pair(&view.body, name)).flatten()
+        }
+        FieldSourceSpec::Query(name) => {
+            let target: &[u8] = &view.target;
+            let query = target.splitn(2, |&b| b == b'?').nth(1)?;
+            pair(query.split(|&b| b == b'#').next().unwrap_or_default(), name)
+        }
+        FieldSourceSpec::Header(name) => header(&view.headers, name).map(|v| v.to_vec()),
+        FieldSourceSpec::Cookie(name) => header(&view.headers, "cookie")?
+            .split(|&b| b == b';')
+            .find_map(|piece| {
+                let piece = piece.trim_ascii();
+                let at = piece.iter().position(|&b| b == b'=')?;
+                let (key, value) = piece.split_at_checked(at)?;
+                (key == name.as_bytes()).then(|| value.get(1..).unwrap_or_default().to_vec())
+            }),
+        FieldSourceSpec::Json(name) => {
+            match serde_json::from_slice::<serde_json::Value>(&view.body) {
+                Ok(body) => match body.get(name)? {
+                    serde_json::Value::String(v) => Some(v.as_bytes().to_vec()),
+                    // A password of digits sent as a number is a password.
+                    serde_json::Value::Number(v) => Some(v.to_string().into_bytes()),
+                    _ => None,
+                },
+                // A body that did not come whole: the field, as far as it came.
+                Err(e) if e.is_eof() => cut_json_value(&view.body, name),
+                Err(_) => None,
+            }
+        }
+        // The engine reads the `Basic` field.
+        FieldSourceSpec::BasicUsername | FieldSourceSpec::BasicPassword => None,
+    }
+}
+
+/// The value of `"name":` in a JSON text that stops short: a string (all that came of it when
+/// its end did not) or a number.
+fn cut_json_value(body: &[u8], name: &str) -> Option<Vec<u8>> {
+    let key = serde_json::to_string(name).ok()?;
+    let at = body.windows(key.len()).position(|w| w == key.as_bytes())?;
+    let rest = body.get(at.saturating_add(key.len())..)?.trim_ascii_start();
+    let value = rest.strip_prefix(b":")?.trim_ascii_start();
+    let Some(text) = value.strip_prefix(b"\"") else {
+        let digits = value
+            .iter()
+            .take_while(|&&b| b.is_ascii_digit() || b"+-.eE".contains(&b))
+            .count();
+        return value
+            .get(..digits)
+            .filter(|v| !v.is_empty())
+            .map(<[u8]>::to_vec);
+    };
+    let mut escaped = false;
+    for (i, &b) in text.iter().enumerate() {
+        if b == b'"' && !escaped {
+            let literal = value.get(..i.saturating_add(2))?;
+            return serde_json::from_slice::<String>(literal)
+                .ok()
+                .map(String::into_bytes);
+        }
+        escaped = b == b'\\' && !escaped;
+    }
+    Some(text.to_vec())
+}
+
+/// The logins in the fields where the profile reads one.
+fn login_credentials<'a>(
+    view: &'a HttpRequestView,
+    fields: &'a [LoginField],
+) -> impl Iterator<Item = CapturedCredential> + 'a {
+    fields.iter().filter_map(|f| {
+        let password = field_value(view, &f.password).filter(|p| !p.is_empty())?;
+        let mut username = f.username.as_ref().and_then(|s| field_value(view, s));
+        let mut domain = f.domain.as_ref().and_then(|s| field_value(view, s));
+        // As the profile runtime splits `DOMAIN\user` and `user@domain`.
+        if let Some(u) = &username {
+            let split = match f.split_domain {
+                SplitDomainSpec::None => None,
+                SplitDomainSpec::Backslash => u.iter().position(|&b| b == b'\\').map(|p| (p, true)),
+                SplitDomainSpec::At => u.iter().rposition(|&b| b == b'@').map(|p| (p, false)),
+            };
+            if let Some((at, domain_first)) = split {
+                let before = u.get(..at).unwrap_or_default().to_vec();
+                let after = u.get(at.saturating_add(1)..).unwrap_or_default().to_vec();
+                let (d, name) = if domain_first {
+                    (before, after)
+                } else {
+                    (after, before)
+                };
+                domain.get_or_insert(d);
+                username = Some(name);
+            }
+        }
+        let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+        let secret = match String::from_utf8(password) {
+            Ok(password) => CapturedSecret::Plaintext { password },
+            Err(e) => CapturedSecret::PlaintextBytes {
+                password: e.into_bytes(),
+            },
+        };
+        Some(CapturedCredential {
+            mechanism: f.mechanism.clone(),
+            username: username.map(text),
+            domain: domain.map(text),
+            workstation: None,
+            secret,
+        })
+    })
+}
+
 /// Most URL passwords of one request reported as credentials; past it they stay in the event.
 const MAX_URL_CREDENTIALS: usize = 16;
 
@@ -464,9 +715,11 @@ fn is_accept(d: &AuthDecision) -> bool {
 impl HttpSession {
     /// The state of one connection.
     pub fn new(inst: Arc<HttpInstance>, ctx: SessionCtx) -> Self {
+        let publisher = Publisher::start(inst.clone(), ctx.clone());
         Self {
             inst,
             ctx,
+            publisher,
             state: tokio::sync::Mutex::new(State::default()),
             pending: parking_lot::Mutex::new(Pending::default()),
         }
@@ -476,9 +729,122 @@ impl HttpSession {
     /// with key `key` (HTTP/1 exchange index, HTTP/2 stream id).
     pub fn engine_credential(&self, key: u64, credential: CapturedCredential) {
         let mut p = self.pending.lock();
-        if p.credentials.len() < MAX_PENDING_CREDENTIALS {
+        if let Some(r) = p.unanswered.iter_mut().rev().find(|r| r.key == key) {
+            if r.credentials.len() < MAX_PENDING_CREDENTIALS {
+                r.credentials.push(credential);
+            }
+        } else if p.credentials.len() < MAX_PENDING_CREDENTIALS {
             p.credentials.push((key, credential));
         }
+    }
+
+    /// Keeps a request the handler did not answer until the session ends.
+    pub fn unanswered(&self, mut request: Unanswered) {
+        let mut p = self.pending.lock();
+        // The engine's credentials for it that came before it did.
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut p.credentials)
+            .into_iter()
+            .partition(|(k, _)| *k == request.key);
+        p.credentials = rest;
+        let room = MAX_PENDING_CREDENTIALS.saturating_sub(request.credentials.len());
+        request
+            .credentials
+            .extend(mine.into_iter().take(room).map(|(_, c)| c));
+        if p.unanswered.len() < MAX_UNANSWERED {
+            p.unanswered.push(request);
+        } else {
+            p.unanswered_dropped = p.unanswered_dropped.saturating_add(1);
+        }
+    }
+
+    /// The events of the requests a departed client had sent: nothing was executed.
+    async fn report_unanswered(&self, st: &mut State) {
+        let (requests, dropped) = {
+            let mut p = self.pending.lock();
+            (
+                std::mem::take(&mut p.unanswered),
+                std::mem::take(&mut p.unanswered_dropped),
+            )
+        };
+        for r in requests {
+            let ex = ExchangeIn {
+                key: r.key,
+                view: &r.view,
+                raw: r.raw,
+                head_raw: r.head_raw,
+                h2: r.h2,
+                head_request: r.view.method.eq_ignore_ascii_case(b"HEAD"),
+                streamed_body: r.body.map(parking_lot::Mutex::new),
+                cut: r.cut,
+                done: AtomicBool::new(false),
+            };
+            if !r.counted {
+                Metrics::inc(&self.ctx.metrics.requests);
+                self.ctx
+                    .metrics
+                    .decoy(&self.ctx.conn.decoy_id, DecoyCounter::Request);
+            }
+            let reported = st.reported;
+            let presented = self
+                .unjudged_credentials(st, r.credentials, ex.view, !r.judged)
+                .await;
+            let mut event = self.http_event(&ex, &presented, None, None, None, None, None);
+            let extra = &mut event.response_mut().extra;
+            extra.insert("answered".into(), r.answered.into());
+            extra.insert("cause".into(), r.cause.into());
+            self.publish(st, &ex, event, reported);
+        }
+        if dropped > 0 {
+            self.anomaly(
+                "unanswered_requests_dropped",
+                format!("{dropped} more requests of a client that had left"),
+            )
+            .await;
+        }
+    }
+
+    /// The credential events of a request nothing judged; `emit` is false when they were
+    /// published before its handling stopped.
+    async fn unjudged_credentials(
+        &self,
+        st: &mut State,
+        engine: Vec<CapturedCredential>,
+        view: &HttpRequestView,
+        emit: bool,
+    ) -> Presented {
+        let mut all: Vec<CapturedCredential> = Vec::new();
+        let read = engine
+            .into_iter()
+            .chain(basic_fields(view))
+            .chain(login_credentials(view, &self.inst.login_fields))
+            .chain(url_credentials(view).take(MAX_URL_CREDENTIALS));
+        for c in read {
+            if !all.iter().any(|p| p.secret == c.secret) {
+                all.push(c);
+            }
+        }
+        if !emit {
+            // Counted as reported by this request, so that its objects are marked.
+            st.reported = st
+                .reported
+                .saturating_add(u64::try_from(all.len()).unwrap_or(u64::MAX));
+            return Presented::of(&all, &self.inst.password_fields);
+        }
+        for c in &all {
+            if self.inst.auth.is_honey_credential(c) {
+                st.honey_used = true;
+            }
+            let mut credential = CoreCredential::from_captured("http", c, None);
+            credential.credential.honey_account = Some(
+                c.username
+                    .as_deref()
+                    .is_some_and(|u| self.inst.auth.is_honey(u)),
+            );
+            let event = self.ctx.emitter.event(Payload::Credential(credential));
+            st.reported = st.reported.saturating_add(1);
+            self.ctx.emitter.emit(event).await;
+        }
+        Presented::of(&all, &self.inst.password_fields)
     }
 
     /// The engine credentials of request `key`.
@@ -541,9 +907,11 @@ impl HttpSession {
     }
 
     /// Ends the session: reports the engine credentials still kept, drops the head checks
-    /// of requests never answered, detaches the twin, if any.
+    /// of requests never answered, detaches the twin, if any, and waits for the events of
+    /// its requests to be published.
     pub async fn finish(&self) {
         let mut st = self.state.lock().await;
+        self.report_unanswered(&mut st).await;
         self.flush_late(&mut st, true).await;
         self.pending.lock().heads.clear();
         let attached = st.twin.take();
@@ -552,6 +920,12 @@ impl HttpSession {
             self.twin_event(&a, TwinState::Detached, Some("session ended".into()))
                 .await;
         }
+        self.publisher.drain(&self.ctx.cancel).await;
+    }
+
+    /// Publishes a TLS handshake's event once its client hello is stored.
+    pub(super) fn hello(&self, event: Event, raw: Vec<u8>) {
+        self.publisher.push(Job::Hello(Box::new(event), raw));
     }
 
     async fn twin_event(&self, a: &Attached, state: TwinState, reason: Option<String>) {
@@ -578,24 +952,61 @@ impl HttpSession {
         self.ctx.emitter.emit(event).await;
     }
 
-    async fn store_body(&self, view: &HttpRequestView) -> Option<String> {
-        if view.body.is_empty() || view.body.len() < self.inst.http.store_bodies_from {
-            return None;
-        }
-        let mut meta = BodyMeta::new(BodyRole::Request);
-        meta.label = Some("http-request-body".into());
-        meta.media_type = header(&view.headers, "content-type").map(|v| capped(v));
-        match self.ctx.recorder.store_body(meta, &view.body).await {
-            Ok(entry) => Some(entry.sha256.to_hex()),
-            Err(e) => {
-                tracing::debug!(error = %e, "request body not stored");
-                None
+    /// Hands the request's event over for publication, with what to keep for it.
+    /// `reported` is what [`State::reported`] was before the request's credentials were.
+    fn publish(&self, st: &State, ex: &ExchangeIn<'_>, event: Event, reported: u64) {
+        let streamed = ex
+            .streamed_body
+            .as_ref()
+            .map(|b| std::mem::take(&mut *b.lock()));
+        // A body written as it streamed was marked before it could be read.
+        let holds = st.reported > reported
+            || matches!(streamed, Some(Body::Streamed(_)))
+            || self.may_hold_secret(ex);
+        let body = streamed.unwrap_or_else(|| {
+            let view = ex.view;
+            if view.body.is_empty() || view.body.len() < self.inst.http.store_bodies_from {
+                return Body::None;
             }
-        }
+            let media_type = header(&view.headers, "content-type").map(|v| capped(v));
+            Body::Held(view.body.clone(), media_type)
+        });
+        self.publisher.push(Job::Request(Box::new(RequestJob {
+            event,
+            raw: ex.raw.clone(),
+            h2: ex.h2,
+            cut: ex.cut,
+            body,
+            holds,
+        })));
+        ex.done.store(true, Ordering::Release);
     }
 
-    /// The farm's own NTLM/Negotiate exchange (profiles without a `token_exchange`
-    /// extractor; with one, the runtime steps the exchange).
+    /// Whether the request holds, or may hold, a secret that no credential event of its own
+    /// reports: what decides who may read the objects that keep it.
+    fn may_hold_secret(&self, ex: &ExchangeIn<'_>) -> bool {
+        const FIELDS: [&str; 3] = ["authorization", "proxy-authorization", "cookie"];
+        let named = |line: &str| {
+            let line = line.as_bytes();
+            ex.raw
+                .windows(line.len())
+                .any(|w| w.eq_ignore_ascii_case(line))
+        };
+        ex.view.headers.iter().any(|(n, _)| {
+            FIELDS
+                .iter()
+                .any(|f| n.eq_ignore_ascii_case(f.as_bytes()))
+        })
+            // A head nothing could parse still names its fields.
+            || named("authorization:")
+            || named("cookie:")
+            || login_credentials(ex.view, &self.inst.login_fields)
+                .next()
+                .is_some()
+            || url_credentials(ex.view).next().is_some()
+            || self.inst.auth.contains_password(&ex.raw)
+    }
+
     /// Reads a streamed HTTP/2 body to its end: the first `keep` bytes are kept for the
     /// request view, and the whole body is recorded as it arrives (in bounded memory, the
     /// recorder's limits applying) when it reaches `http.store_bodies_from` bytes.
@@ -607,13 +1018,14 @@ impl HttpSession {
         media_type: Option<String>,
     ) -> StreamedBody {
         let threshold = self.inst.http.store_bodies_from.max(1);
-        // The writer opens once the kept prefix would no longer hold what came before it.
-        let open_at = threshold.min(keep.max(1));
+        // The writer opens once the kept prefix no longer holds everything: a smaller body
+        // is stored with its request, when its credentials are known.
+        let open_at = keep.saturating_add(1);
         let mut kept = bytes::BytesMut::new();
         let mut received: u64 = 0;
         let mut complete = false;
         let mut writer: Option<rsh_recorder::BodyWriter> = None;
-        let mut failed = false;
+        let mut failed: Option<&'static str> = None;
         while let Some(chunk) = body.next().await {
             let data = match chunk {
                 rsh_http2::BodyChunk::Data(d) => d,
@@ -627,30 +1039,30 @@ impl HttpSession {
             received = received.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
             let room = keep.saturating_sub(kept.len());
             kept.extend_from_slice(data.get(..room.min(data.len())).unwrap_or_default());
-            if failed {
+            if failed.is_some() {
                 continue;
             }
             if writer.is_none() && before.saturating_add(data.len()) >= open_at {
                 let mut meta = BodyMeta::new(BodyRole::Request);
-                meta.label = Some(label.to_owned());
+                // Stored before it can be read: it may hold a credential.
+                meta.label = Some(access::label(label, true));
                 meta.media_type = media_type.clone();
                 match self.ctx.recorder.body_writer(meta).await {
                     Ok(mut w) => {
                         // What came before this chunk is in the kept prefix (`open_at` is
                         // at most `keep`).
                         let prior = kept.get(..before.min(kept.len())).unwrap_or_default();
-                        if w.write(prior).await.is_err() {
-                            failed = true;
-                        } else {
-                            writer = Some(w);
+                        match w.write(prior).await {
+                            Err(e) => failed = Some(not_kept(&e)),
+                            Ok(()) => writer = Some(w),
                         }
                     }
                     Err(e) => {
                         tracing::debug!(error = %e, "streamed body not stored");
-                        failed = true;
+                        failed = Some(not_kept(&e));
                     }
                 }
-                if failed {
+                if failed.is_some() {
                     continue;
                 }
             }
@@ -659,32 +1071,42 @@ impl HttpSession {
             {
                 tracing::debug!(error = %e, "streamed body not stored");
                 writer = None;
-                failed = true;
+                failed = Some(not_kept(&e));
             }
         }
-        let body_ref = match writer {
-            Some(w) if received >= u64::try_from(threshold).unwrap_or(u64::MAX) => {
-                match w.finish().await {
-                    Ok(entry) => Some(entry.sha256.to_hex()),
-                    Err(e) => {
-                        tracing::debug!(error = %e, "streamed body not stored");
-                        None
-                    }
-                }
+        let in_kept = failed.is_none()
+            && writer.is_none()
+            && received == u64::try_from(kept.len()).unwrap_or(0);
+        let body = match (writer, failed) {
+            (_, Some(why)) => Body::Lost(why),
+            (Some(w), None) if received >= u64::try_from(threshold).unwrap_or(u64::MAX) => {
+                Body::Streamed(Box::new(w))
             }
             // Below the threshold: dropping the writer discards what it wrote.
-            _ => None,
+            _ => Body::None,
         };
         StreamedBody {
             kept: kept.freeze(),
             received,
             complete,
-            body_ref,
+            body,
+            in_kept,
         }
     }
 
     /// Notes in the recording what a CONNECT tunnel carried (never relayed anywhere).
-    pub fn tunnel_closed(&self, key: u64, authority: &[u8], body: &StreamedBody) {
+    pub async fn tunnel_closed(&self, key: u64, authority: &[u8], body: StreamedBody) {
+        // No answer waits for this one: it is committed here.
+        let sha256 = match body.body {
+            Body::Streamed(writer) => match writer.finish().await {
+                Ok(entry) => Some(entry.sha256.to_hex()),
+                Err(e) => {
+                    tracing::debug!(error = %e, "tunnel bytes not stored");
+                    None
+                }
+            },
+            _ => None,
+        };
         let _ = self.ctx.recorder.note(
             "http2_connect_tunnel",
             None,
@@ -693,11 +1115,13 @@ impl HttpSession {
                 "authority": capped(authority),
                 "bytes": body.received,
                 "client_ended": body.complete,
-                "sha256": body.body_ref,
+                "sha256": sha256,
             }),
         );
     }
 
+    /// The farm's own NTLM/Negotiate exchange (profiles without a `token_exchange`
+    /// extractor; with one, the runtime steps the exchange).
     fn ntlm_step(&self, st: &mut State, view: &HttpRequestView) -> Option<NtlmStep> {
         if self.inst.runtime_exchange {
             return None;
@@ -904,6 +1328,7 @@ impl HttpSession {
                     .is_some_and(|u| self.inst.auth.is_honey(u)),
             );
             let event = self.ctx.emitter.event(Payload::Credential(credential));
+            st.reported = st.reported.saturating_add(1);
             self.ctx.emitter.emit(event).await;
         }
         Presented::of(
@@ -1006,6 +1431,7 @@ impl HttpSession {
     /// twin replay: its body was never read, so the request cannot be replayed whole.
     pub async fn before_body(&self, ex: ExchangeIn<'_>) -> HeadReply {
         let mut st = self.state.lock().await;
+        self.publisher.room().await;
         self.flush_late(&mut st, false).await;
         if st.twin.is_some() {
             return HeadReply::Read(Vec::new());
@@ -1061,6 +1487,7 @@ impl HttpSession {
             ));
         }
         self.note_stage(&mut st, &plan.annotations);
+        let reported = st.reported;
         let presented = self
             .credential_events(
                 &mut st,
@@ -1079,13 +1506,17 @@ impl HttpSession {
             Some(&plan.annotations),
             None,
             None,
-            None,
         );
         event.response_mut().extra.insert(
             "before_body".into(),
             serde_json::to_value(early.body).unwrap_or(serde_json::Value::Null),
         );
-        self.ctx.emitter.emit(event).await;
+        // Answered on its head: a body it declares is not among the bytes held.
+        let ex = ExchangeIn {
+            cut: ex.cut || declares_body(ex.view),
+            ..ex
+        };
+        self.publish(&st, &ex, event, reported);
         self.honeytoken_events(&plan.annotations).await;
         HeadReply::Early(Box::new(plan), early.body)
     }
@@ -1095,15 +1526,17 @@ impl HttpSession {
         let metrics = &self.ctx.metrics;
         Metrics::inc(&metrics.requests);
         metrics.decoy(&self.ctx.conn.decoy_id, DecoyCounter::Request);
+        // Dropped before the request's event is handed over (the session was stopped, the
+        // stream reset), it records the request all the same.
+        let mut cut_short = CutShort::new(self, &ex);
         let mut st = self.state.lock().await;
+        self.publisher.room().await;
         self.flush_late(&mut st, false).await;
         let engine_creds = self.take_credentials(ex.key);
+        cut_short.engine.clone_from(&engine_creds);
         // Taken whatever answers: a check left behind would be completed by another request.
         let head_check = self.take_head(ex.key);
-        let body_ref = match &ex.streamed_body {
-            Some(r) => r.clone(),
-            None => self.store_body(ex.view).await,
-        };
+        let reported = st.reported;
         let (max_requests, max_bytes) = self
             .inst
             .twins
@@ -1117,6 +1550,7 @@ impl HttpSession {
         {
             match relay::relay(attached, manager, &self.ctx, &ex.raw, ex.head_request).await {
                 Ok(answer) => {
+                    cut_short.judged = true;
                     let presented = self
                         .credential_events(&mut st, &[], engine_creds, None, Some(ex.view))
                         .await;
@@ -1129,9 +1563,8 @@ impl HttpSession {
                         None,
                         None,
                         None,
-                        body_ref.as_deref(),
                     );
-                    self.ctx.emitter.emit(event).await;
+                    self.publish(&st, &ex, event, reported);
                     st.history.push(ex.raw.clone(), max_requests, max_bytes);
                     return Reply::Twin(Box::new(answer));
                 }
@@ -1184,6 +1617,7 @@ impl HttpSession {
         let reply = match outcome {
             Outcome::Answer(mut plan) => {
                 self.note_stage(&mut st, &plan.annotations);
+                cut_short.judged = true;
                 let presented = self
                     .credential_events(
                         &mut st,
@@ -1212,15 +1646,15 @@ impl HttpSession {
                     Some(&plan.annotations),
                     None,
                     None,
-                    body_ref.as_deref(),
                 );
-                self.ctx.emitter.emit(event).await;
+                self.publish(&st, &ex, event, reported);
                 self.honeytoken_events(&plan.annotations).await;
                 Reply::Profile(Box::new(plan))
             }
             Outcome::Miss(miss) => {
                 Metrics::inc(&metrics.misses);
                 metrics.decoy(&self.ctx.conn.decoy_id, DecoyCounter::Miss);
+                cut_short.judged = true;
                 let presented = self
                     .credential_events(
                         &mut st,
@@ -1241,9 +1675,8 @@ impl HttpSession {
                             None,
                             Some(&miss),
                             None,
-                            body_ref.as_deref(),
                         );
-                        self.ctx.emitter.emit(event).await;
+                        self.publish(&st, &ex, event, reported);
                         Reply::Twin(Box::new(answer))
                     }
                     other => {
@@ -1263,9 +1696,8 @@ impl HttpSession {
                                     Some(&plan.annotations),
                                     Some(&miss),
                                     refusal.as_deref(),
-                                    body_ref.as_deref(),
                                 );
-                                self.ctx.emitter.emit(event).await;
+                                self.publish(&st, &ex, event, reported);
                                 Reply::Profile(plan)
                             }
                             None => {
@@ -1277,9 +1709,8 @@ impl HttpSession {
                                     None,
                                     Some(&miss),
                                     refusal.as_deref(),
-                                    body_ref.as_deref(),
                                 );
-                                self.ctx.emitter.emit(event).await;
+                                self.publish(&st, &ex, event, reported);
                                 Reply::Close
                             }
                         }
@@ -1371,7 +1802,6 @@ impl HttpSession {
         annotations: Option<&Annotations>,
         miss: Option<&Miss>,
         twin_refusal: Option<&str>,
-        body_ref: Option<&str>,
     ) -> Event {
         let view = ex.view;
         // What the request presented as a password goes in its credential event: it is cut
@@ -1534,13 +1964,33 @@ impl HttpSession {
                 serde_json::Value::String(r.to_owned()),
             );
         }
-        if let Some(sha) = body_ref {
-            event
-                .rshoney
-                .capture
-                .get_or_insert_with(Capture::default)
-                .request_body_sha256 = Some(sha.to_owned());
-        }
         event
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_json_password_of_digits_or_cut_short_is_read() {
+        let source = FieldSourceSpec::Json("password".to_owned());
+        let read = |body: &'static str| {
+            let view = HttpRequestView::new("POST", "/login").with_body(body);
+            field_value(&view, &source).map(|v| String::from_utf8_lossy(&v).into_owned())
+        };
+        assert_eq!(
+            read(r#"{"password": 48151623}"#).as_deref(),
+            Some("48151623")
+        );
+        // The body stops short: the client left.
+        assert_eq!(read(r#"{"password": 4815"#).as_deref(), Some("4815"));
+        assert_eq!(read(r#"{"password": "a\"b","x""#).as_deref(), Some("a\"b"));
+        assert_eq!(
+            read(r#"{"password": "correct-ho"#).as_deref(),
+            Some("correct-ho")
+        );
+        assert_eq!(read(r#"{"password": "#), None);
+        assert_eq!(read(r#"{"password": true}"#), None);
     }
 }

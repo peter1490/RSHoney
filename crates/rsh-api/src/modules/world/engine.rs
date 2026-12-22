@@ -5,7 +5,8 @@
 //! output are kept in repositories, so they survive a restart on the state store).
 //!
 //! Generation is deterministic (seed and specification), so the checker regenerates rather
-//! than storing the world. Product facts come from the operator's catalogue
+//! than storing the world; a generated job does keep the frozen world (its canonical bytes,
+//! under their SHA-256, `frozen_sha256`) for the farm nodes. Product facts come from the operator's catalogue
 //! (`[world] catalog_file`), never from this crate (rule R1); names, words and calendars come
 //! from `rsh-world`'s built-in packs. Every collection is bounded by the specification's
 //! limits (`rsh_world::spec::Limits` defaults).
@@ -14,7 +15,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use rsh_base::{BoxFuture, Env};
+use rsh_core::fleet::catalogue::MAX_WORLD_BYTES;
+use rsh_core::ports::ObjectStore;
 use rsh_core::{Sha256Digest, Timestamp};
 use rsh_world::spec::{ContentSpec, ProductSpec};
 use rsh_world::{Catalog, CheckOptions, Packs, World, WorldSpec};
@@ -26,6 +30,8 @@ use super::model::{
 };
 use super::ports::{ContentQueue, DenyLists, WorldChecker};
 use crate::error::ApiError;
+use crate::modules::fleet::model::PendingPublication;
+use crate::modules::fleet::state;
 use crate::modules::shared::Stored;
 use crate::store::{Repository, StoreError};
 
@@ -46,6 +52,11 @@ pub struct WorldStores {
     pub jobs: Arc<dyn Repository<ContentJob>>,
     /// Latest output per world.
     pub generated: Arc<dyn Repository<GeneratedWorld>>,
+    /// Holds the frozen worlds by content hash (the profiles bucket), where the node
+    /// catalogue reads them.
+    pub content: Arc<dyn ObjectStore>,
+    /// Flagged when a world was generated, so that the nodes get it with the next publication.
+    pub pending: Arc<dyn Repository<PendingPublication>>,
 }
 
 struct Inner {
@@ -204,7 +215,8 @@ impl Inner {
             .await;
             return;
         }
-        self.finish(&key, |j| j.state = ContentJobState::Running).await;
+        self.finish(&key, |j| j.state = ContentJobState::Running)
+            .await;
         let me = self.clone();
         let refresh_to = job.refresh_to;
         let spec = def.value.spec.clone();
@@ -215,22 +227,29 @@ impl Inner {
                 .iter()
                 .map(finding)
                 .collect();
-            Ok::<_, String>((counts(&world), frozen.hash, findings))
+            Ok::<_, String>((counts(&world), frozen, findings))
         })
         .await
         .unwrap_or_else(|_| Err("the builder stopped".into()));
         let now = Timestamp::now(self.env.as_ref());
-        match out.and_then(|(c, hash, f)| {
-            Sha256Digest::parse(&hash)
-                .map(|d| (c, d, f))
-                .map_err(|_| "the frozen world has no digest".to_owned())
-        }) {
-            Ok((counts, frozen_sha256, findings)) => {
+        let out = match out {
+            Ok((counts, frozen, findings)) => match Sha256Digest::parse(&frozen.hash) {
+                Ok(digest) => self
+                    .keep(&key, frozen.canonical)
+                    .await
+                    .map(|size| (counts, digest, size, findings)),
+                Err(_) => Err("the frozen world has no digest".to_owned()),
+            },
+            Err(e) => Err(e),
+        };
+        match out {
+            Ok((counts, frozen_sha256, frozen_bytes, findings)) => {
                 let output = GeneratedWorld {
                     world: job.world,
                     world_revision: job.world_revision,
                     job: job.id,
                     frozen_sha256,
+                    frozen_bytes,
                     generated_at: now,
                     counts,
                     findings,
@@ -253,6 +272,16 @@ impl Inner {
                 };
                 match stored {
                     Ok(()) => {
+                        // Before the job says it succeeded: whoever waits for it may count on
+                        // the flag.
+                        state::flag_pending(
+                            &*self.stores.pending,
+                            &job.queued_by,
+                            "a world was generated",
+                            now,
+                            None,
+                        )
+                        .await;
                         job.frozen_sha256 = Some(frozen_sha256);
                         self.finish(&key, |j| {
                             j.state = ContentJobState::Succeeded;
@@ -281,6 +310,25 @@ impl Inner {
                 .await;
             }
         }
+    }
+
+    /// Keeps the frozen world for the farm nodes. One too large to deliver is not kept (the
+    /// job still succeeds: it was generated and checked); a store that fails fails the job.
+    async fn keep(&self, job: &str, canonical: Vec<u8>) -> Result<Option<u64>, String> {
+        let size = u64::try_from(canonical.len()).unwrap_or(u64::MAX);
+        if size > MAX_WORLD_BYTES {
+            tracing::warn!(job, bytes = size, "world too large for farm nodes");
+            return Ok(None);
+        }
+        self.stores
+            .content
+            .put(Bytes::from(canonical))
+            .await
+            .map(|_| Some(size))
+            .map_err(|e| {
+                tracing::error!(error = %e, job, "generated world not kept");
+                "the generated world could not be kept".to_owned()
+            })
     }
 
     /// Applies `f` to the stored job `key` (one retry on a concurrent change).
@@ -362,19 +410,17 @@ impl WorldChecker for WorldEngine {
         Box::pin(async move {
             let inner = self.inner.clone();
             let def = world.clone();
-            let mut out = tokio::task::spawn_blocking(move || {
-                match inner.build(&def, None) {
-                    Ok(w) => rsh_world::check(&w, &inner.options())
-                        .iter()
-                        .map(finding)
-                        .collect(),
-                    Err(e) => vec![WorldFinding {
-                        rule: "generation_failed".into(),
-                        severity: WorldSeverity::Error,
-                        path: "definition".into(),
-                        message: crate::error::clip(&e, 1000),
-                    }],
-                }
+            let mut out = tokio::task::spawn_blocking(move || match inner.build(&def, None) {
+                Ok(w) => rsh_world::check(&w, &inner.options())
+                    .iter()
+                    .map(finding)
+                    .collect(),
+                Err(e) => vec![WorldFinding {
+                    rule: "generation_failed".into(),
+                    severity: WorldSeverity::Error,
+                    path: "definition".into(),
+                    message: crate::error::clip(&e, 1000),
+                }],
             })
             .await
             .map_err(|_| ApiError::unavailable().detail("the world checker stopped"))?;

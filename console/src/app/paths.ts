@@ -37,7 +37,7 @@ export type HoneytokenView = 'tokens' | 'trips';
 /** Tabs of a honeytoken page (`?tab=`). */
 export type TokenTab = 'placements' | 'trips' | 'path';
 /** Views of the profile studio landing page (`?view=`). */
-export type StudioView = 'registry' | 'misses' | 'corpora';
+export type StudioView = 'registry' | 'misses' | 'corpora' | 'jobs' | 'workers';
 /** Tabs of a profile page (`?tab=`). */
 export type ProfileTab = 'scorecard' | 'diff' | 'release' | 'packs';
 /** Tabs of the reports page (`?tab=`). */
@@ -313,6 +313,8 @@ export const paths = {
     `/profiles${query({ view: 'misses', mq: q, miss })}`,
   profile: (name: string, tab?: ProfileTab, version?: string) =>
     `/profiles/${enc(name)}${query({ tab: tab === 'scorecard' ? null : tab, version })}`,
+  /** The lab's job queue, optionally with one job open (`job`). */
+  labJobs: (job?: string) => `/profiles${query({ view: 'jobs', job })}`,
   /** The page where a second person executes a pending gate override. */
   profileOverride: (name: string, version: string, to: string, request: string) =>
     `/profiles/${enc(name)}${query({ tab: 'release', version, to, override: request })}`,

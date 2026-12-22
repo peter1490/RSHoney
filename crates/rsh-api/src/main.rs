@@ -40,6 +40,7 @@ use rsh_api::backend::StoreBackend;
 use rsh_api::deploy::{DeployConfig, OpenStores};
 use rsh_api::inventory::{PortClass, StandInPolicy};
 use rsh_base::{Env, SystemEnv};
+use tokio_util::sync::CancellationToken;
 
 /// Command line (the variables of `rsh_api::deploy::ENV_VARS` override the file; flags
 /// override both).
@@ -83,6 +84,11 @@ fn init_logs(format: &str) {
         builder.json().flatten_event(true).init();
     }
 }
+
+/// How long the process waits for retention once the server has returned: a little more than a
+/// pass allows itself, and below the grace period of compose (10 s) when no request is in
+/// flight.
+const RETENTION_STOP: std::time::Duration = std::time::Duration::from_secs(9);
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -448,6 +454,46 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
         }
         None => tracing::warn!("[delivery] enabled = false: webhooks are not sent"),
     }
+    // The audit log goes to the integrations that ask for it, under the same rules.
+    let forwarder = cfg
+        .delivery
+        .audit_destinations(env.clone())
+        .map_err(|e| e.to_string())?
+        .map(|out| {
+            std::sync::Arc::new(rsh_api::backend::audit_forward::StoreAuditForwarder::new(
+                backend.audit_log().clone(),
+                out,
+                env.clone(),
+            ))
+        });
+    if let Some(f) = &forwarder {
+        builder = builder
+            .with_port::<dyn rsh_api::modules::admin::integrations::AuditForwarder>(f.clone());
+    }
+    // `syncCase` and the poller talk to the organisation's case tool.
+    if let Some(tool) = cfg.case_tool.build().map_err(|e| e.to_string())? {
+        builder =
+            builder.with_port::<dyn rsh_api::modules::cases::ports::CaseToolSync>(Arc::new(tool));
+    }
+    // Shared artifacts go to the configured TAXII and MISP partners.
+    let cti = cfg
+        .cti
+        .build(&cfg.sharing)
+        .map_err(|e| e.to_string())?
+        .map(Arc::new);
+    if let Some(c) = &cti {
+        builder = builder.with_port::<dyn rsh_api::modules::artifacts::model::CtiSink>(c.clone());
+    }
+    // Exposure correlation reads the operator's export of the organisation's assets.
+    let inventory = cfg
+        .inventory
+        .build(env.clone())
+        .map_err(|e| e.to_string())?
+        .map(Arc::new);
+    if let Some(i) = &inventory {
+        builder = builder
+            .with_port::<dyn rsh_api::modules::exploits::exposure::ExposureCorrelator>(i.clone());
+    }
     if let Some(path) = &cfg.credentials.keys_file {
         let opener = rsh_api::modules::credentials::seals::CredintelOpener::from_key_file(path)?;
         builder = builder
@@ -476,6 +522,33 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
     if let Some(repository) = cfg.detection.repository().map_err(|e| e.to_string())? {
         builder = builder.with_port::<dyn rsh_api::modules::detection::jobs::RuleRepository>(
             std::sync::Arc::new(repository),
+        );
+    }
+    // What cases refer to is kept whether or not retention is applied.
+    let retention = backend.retention(
+        cfg.stores
+            .as_ref()
+            .map(|s| s.retention.clone())
+            .unwrap_or_default(),
+        Duration::from_secs(cfg.retention.interval_secs),
+        cfg.retention.rebuild_days,
+    );
+    builder = builder
+        .with_port::<dyn rsh_api::modules::admin::settings::RetentionGuard>(retention.clone());
+    if cfg.retention.apply {
+        tracing::info!(
+            every_secs = cfg.retention.interval_secs,
+            "retention is applied: a pass under new or shorter periods only counts, later ones \
+             delete what is past its period and no case refers to"
+        );
+        builder = builder.with_port::<dyn rsh_api::modules::admin::settings::RetentionApplier>(
+            retention.clone(),
+        );
+    } else {
+        tracing::warn!(
+            "[retention] apply = false: nothing is deleted by age (delete rules left on the \
+             stores are removed at start), retention settings cannot be changed here; legal \
+             holds are recorded and enforced"
         );
     }
     let scheduler = std::sync::Arc::new(rsh_api::modules::reports::schedule::ReportScheduler);
@@ -513,6 +586,14 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
     }
     let app = builder.with_stand_ins(stand_ins).build().map_err(|e| e.0)?;
     log_inventory(&app);
+    // What the partners' connector may not let out is what the sharing module knows.
+    if let Some(c) = &cti
+        && let Some(opsec) = app.port::<dyn rsh_api::modules::sharing::opsec::OpsecInventory>()
+        && let Some(allow) = app
+            .port::<dyn rsh_api::store::Repository<rsh_api::modules::sharing::model::AllowEntry>>()
+    {
+        c.protect(opsec, allow);
+    }
     if let Some(key) = cfg.dev.dev_key() {
         let id = rsh_api::dev::mint_dev_key(&app, cfg.dev.is_development(), &key)
             .await
@@ -540,8 +621,59 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             std::future::pending(),
         ))
     });
+    let forwarding = forwarder.map(|f| {
+        tokio::spawn(f.run(
+            app.state().clone(),
+            cfg.delivery.poll(),
+            std::future::pending(),
+        ))
+    });
+    // The asset inventory: imported now and every interval, by each process for itself.
+    let importing = inventory.map(|i| {
+        let refresher = Arc::new(rsh_api::backend::estate::InventoryRefresher::new(
+            i,
+            backend.actor_state(),
+            env.clone(),
+        ));
+        tokio::spawn(refresher.run(
+            app.state().clone(),
+            cfg.inventory.interval(),
+            std::future::pending(),
+        ))
+    });
+    // Linked cases are looked at again (stopped when the server returns).
+    let polling = cfg.case_tool.poll().map(|every| {
+        tokio::spawn(rsh_api::modules::cases::sync::run(
+            app.state().clone(),
+            every,
+            std::future::pending(),
+        ))
+    });
+    // The signal to stop, for what has to be told rather than dropped.
+    let stopping = CancellationToken::new();
+    tokio::spawn({
+        let stopping = stopping.clone();
+        async move {
+            shutdown_signal().await;
+            stopping.cancel();
+        }
+    });
+    // Expiry passes (one process at a time runs them), or, without retention, the start-up
+    // that takes every delete rule off the stores. A pass is told to stop and waited for: it
+    // stops its delete, records and audits what went.
+    let retaining = if cfg.retention.apply {
+        tokio::spawn(retention.run(app.state().clone(), stopping.clone().cancelled_owned()))
+    } else {
+        tokio::spawn(retention.keep_everything())
+    };
     // Report schedules; several processes may run them (stopped when the server returns).
     let reporting = tokio::spawn(scheduler.run(
+        app.state().clone(),
+        Duration::from_secs(30),
+        std::future::pending(),
+    ));
+    // Lab jobs no worker takes: expired, or put back when a lease lapsed.
+    let sweeping = tokio::spawn(rsh_api::modules::profiles::lab::run_sweep(
         app.state().clone(),
         Duration::from_secs(30),
         std::future::pending(),
@@ -559,9 +691,11 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
         .map_err(|e| format!("bind {}: {e}", cfg.api.listen))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     tracing::info!(listen = %local, "rsh-api listening");
-    let served = rsh_api::server::serve(listener, app.router(), &config, shutdown_signal())
+    let told = stopping.clone().cancelled_owned();
+    let served = rsh_api::server::serve(listener, app.router(), &config, told)
         .await
         .map_err(|e| e.to_string());
+    stopping.cancel();
     if let Some(t) = tail {
         t.abort();
     }
@@ -570,5 +704,26 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
     }
     reporting.abort();
     backtesting.abort();
+    if let Some(t) = forwarding {
+        t.abort();
+    }
+    if let Some(t) = importing {
+        t.abort();
+    }
+    if let Some(t) = polling {
+        t.abort();
+    }
+    sweeping.abort();
+    // Last, with the state store still open: the pass has its own limit, this is the backstop.
+    if cfg.retention.apply {
+        if tokio::time::timeout(RETENTION_STOP, retaining)
+            .await
+            .is_err()
+        {
+            tracing::error!("a retention pass did not stop in time");
+        }
+    } else {
+        retaining.abort();
+    }
     served
 }

@@ -2,17 +2,11 @@ import { Link, useLocation, useParams } from 'react-router';
 import type { KillSwitch } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { Banner, Card, ErrorState, KeyValues, Page, PageHeader, Skeleton } from '@/components';
 import { ApprovalRequest, ApprovalStatus } from '@/components/approval';
 import { hasAheadNodes, refreshInterval } from '@/domain/killStanding';
-import {
-  StaleWarning,
-  SwitchProblems,
-  useNowTicking,
-  useOutOfDate,
-  Verdict,
-} from '@/investigation';
+import { StaleWarning, SwitchProblems, useOutOfDate, Verdict } from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useApprovalsFor, useKillSwitch } from './data';
 import { AffectedLink } from './EngageKillSwitchDialog';
@@ -32,10 +26,9 @@ const isOpen = (status: string) => status === 'pending' || status === 'approved'
 export function KillSwitchPage() {
   const { id = '' } = useParams();
   const location = useLocation();
-  const { now } = useTimeRange();
   const k = useKillSwitch(id);
-  const clock = useNowTicking();
-  const asOf = useOutOfDate(k, refreshInterval(k.data, clock));
+  const now = useNowTicking();
+  const asOf = useOutOfDate(k, refreshInterval(k.data, now));
   const link = (to: string) => withGlobalParams(to, location.search);
   const crumbs = [
     { label: 'Fleet', to: link(paths.fleet) },

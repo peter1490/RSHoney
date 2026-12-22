@@ -760,6 +760,21 @@ pub struct Limits {
     pub max_input_bytes: u64,
     /// Most bytes of a statement or parameter kept in events.
     pub max_event_bytes: usize,
+    /// Once a reply cannot be written, how long, in milliseconds, what the client had already
+    /// sent is still read and recorded. Zero reads nothing more.
+    #[serde(default = "default_close_grace_ms")]
+    pub close_grace_ms: u64,
+    /// Bytes read at most from such a client.
+    #[serde(default = "default_close_grace_bytes")]
+    pub close_grace_bytes: u64,
+}
+
+fn default_close_grace_ms() -> u64 {
+    2000
+}
+
+fn default_close_grace_bytes() -> u64 {
+    256 * 1024
 }
 
 /// A timeout and what is sent when it fires.
@@ -1262,6 +1277,12 @@ impl PgPersona {
         if l.max_fields == 0 || l.max_statements == 0 || l.max_tokens == 0 || l.max_event_bytes == 0
         {
             return Err(perr("limits", "counts must be positive"));
+        }
+        if l.close_grace_ms > 60_000 {
+            return Err(perr("limits.close_grace_ms", "must be at most 60000"));
+        }
+        if l.close_grace_bytes > 1 << 24 {
+            return Err(perr("limits.close_grace_bytes", "must be at most 16 MiB"));
         }
         let t = &self.timeouts;
         for (path, to) in [

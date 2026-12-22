@@ -29,7 +29,7 @@ import {
   ChangeError,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { formatTimestamp } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
@@ -355,7 +355,7 @@ export function LicencePage() {
 
 function LicenceBody({ id }: { id: string }) {
   const navigate = useNavigate();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const toast = useToast();
   const q = useLicence(id);
   const replace = useReplaceLicence();

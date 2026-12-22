@@ -222,7 +222,7 @@ A candidate built on this machine is put behind the same kind of gateway with `c
 internal network of its own, so the wrappers run against it as `cand-<name>`:
 
 ```sh
-rsh-lab serve --bundle profiles/nginx/1.30.9/bundle \
+rsh-lab serve-bundle --bundle profiles/nginx/1.30.9/bundle \
         --tls-persona profiles/tls/nginx/1.30.9/persona.yaml     # prints http=<port> https=<port>
 lab/candidate.sh up nginx http=80:<port> https=443:<port> --like nginx-1.30.9
 lab/tools/nmap.sh cand-nginx

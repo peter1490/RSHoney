@@ -184,6 +184,14 @@ function labOf(
         references: ['ref-unpatched', 'ref-patched'],
         reference_misbehaved: false,
         detail: 'illustrative replay of the first request',
+        worker: { id: typedId(ctx.rng(`lab-worker:${id}`), 'lbw'), name: 'lab-bench-1.example' },
+        provenance: {
+          reference: 'ref-unpatched',
+          image: 'registry.example/reference/http',
+          image_digest: `sha256:${sha256Hex(utf8('illustrative reference image'))}`,
+          capture_ids: ['capture-http-1'],
+          corpora: [],
+        },
         transactions: references.map((r) => ({
           transaction: r.transaction,
           reference: r.reference,
@@ -513,7 +521,14 @@ export default defineMock((ctx) => {
           case 'watch':
             return { status: 202, body: { ...base, status: 'done', pin: typedId(actions, 'pin') } };
           case 'replay_in_lab':
-            return { status: 202, body: { ...base, lab_replay: typedId(actions, 'lrp') } };
+            return {
+              status: 202,
+              body: {
+                ...base,
+                lab_replay: typedId(actions, 'lrp'),
+                lab: { worker_last_seen: iso(ctx.now - 2 * 60_000) },
+              },
+            };
           case 'end_session': {
             if (!ctx.endSession) problem('not_configured', 'no kill switches on this server');
             const k = ctx.endSession(row.summary.id, reason, req.principal?.id ?? 'unknown');

@@ -36,9 +36,7 @@ pub(super) async fn live_credentials(ctx: &Ctx) -> Result<Credentials, ApiError>
             continue;
         }
         if let NodeRef::Sensor { sensor_id } = &v.value.node {
-            out.entry(sensor_id.to_string())
-                .or_default()
-                .push((key, v));
+            out.entry(sensor_id.to_string()).or_default().push((key, v));
         }
     }
     Ok(out)
@@ -127,11 +125,7 @@ pub(super) async fn revoke_if_stopped(
     }
     let repo = ctx.port::<dyn Repository<NodeCredentialRecord>>()?;
     let now = ctx.now();
-    for (key, v) in live_credentials(ctx)
-        .await?
-        .remove(&id)
-        .unwrap_or_default()
-    {
+    for (key, v) in live_credentials(ctx).await?.remove(&id).unwrap_or_default() {
         let mut next = v.value;
         next.revoked_at = Some(now);
         ctx.audit_write(

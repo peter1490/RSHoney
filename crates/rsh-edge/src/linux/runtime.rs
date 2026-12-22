@@ -1134,7 +1134,7 @@ pub async fn run(cfg: SensorConfig, key: PrivateKey) -> Result<(), RuntimeError>
             }
         }
         if let Some(kill) = &sensor.kill {
-            let now = (kill.generation(), kill.status(sensor.env.monotonic()));
+            let now = kill.reported(sensor.env.monotonic());
             report.send_if_modified(|r| std::mem::replace(r, now) != now);
         }
         if let Some(decoys) = sensor.pending_filter.take()

@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 
 use super::engine::{Outcome, ShellEngine, ShellOpts};
 use super::fs::{Appended, FileKind, FileMeta, FsError, VPath};
+use super::input::is_stdin_path;
+use super::input::{Measured, StdinKind, measures_stream, want_of};
 use super::interp::reads_stdin;
 use super::octets;
 use super::syntax::valid_name;
@@ -213,13 +215,29 @@ impl ShellEngine {
         io: &mut dyn Interaction,
     ) -> Outcome {
         let args: Vec<String> = argv.iter().skip(1).map(|a| value_of(a)).collect();
-        // A filter without input of its own reads the enclosing compound's input, or the
-        // terminal (`cat` echoes each line as it comes).
+        // A filter without input of its own reads the enclosing compound's input, the
+        // client's, or the terminal (`cat` writes what it reads as it comes).
         let mut stdin = stdin;
-        if stdin.is_none() && imp != "read" && reads_stdin(imp, &args) {
-            let stream = imp == "cat" && tty && args.is_empty();
+        // A tool that only measures the client's bytes does so as they arrive: it holds
+        // none, so their number is not bounded by what may be held.
+        if stdin.is_none() && self.input_open() && measures_stream(imp, &args) {
+            if self.flush_out(out, io).await {
+                return Outcome::status(self.status);
+            }
+            self.measured = Some(self.measure(imp, io).await);
+            stdin = Some(Vec::new());
+        }
+        if stdin.is_none()
+            && imp != "read"
+            && !(imp == "sh" && self.input_open())
+            && reads_stdin(imp, &args)
+        {
+            let through = tty || (self.input_open() && self.stdout_through);
+            let stream = imp == "cat" && through && args.is_empty();
             let from_terminal = self.stdin_stack.is_empty();
-            match self.inherited_stdin(stream, out, io).await {
+            let lines = self.opt_u64(name, "default_lines").unwrap_or(10);
+            let want = want_of(imp, &args, lines);
+            match self.inherited_stdin(stream, want, out, io).await {
                 Ok(Some(d)) if stream && from_terminal => {
                     let _ = d;
                     return Outcome::default();
@@ -228,15 +246,37 @@ impl ShellEngine {
                 Err(()) => return Outcome::status(self.status),
             }
         }
-        if super::interp::is_language_builtin(imp)
+        // Input too long to be held: a command that copies it fails where it is written;
+        // one that would count, search or change a part of it, as if it were all, ends as
+        // killed.
+        if stdin
+            .as_ref()
+            .is_some_and(|d| d.len() > self.ctx.limits.max_file_bytes)
+            && !matches!(imp, "cat" | "tee" | "head" | "dd" | "read")
+        {
+            self.ctx.meter.overrun();
+            return Outcome::status(self.status);
+        }
+        // What opens `/dev/stdin` reads this input (a shell takes it as `-s` does).
+        if imp != "sh"
+            && args
+                .iter()
+                .any(|a| is_stdin_path(a.strip_prefix("if=").unwrap_or(a)))
+        {
+            self.stdin_file = stdin.take();
+        }
+        let o = if super::interp::is_language_builtin(imp)
             && let Some(o) = self
                 .language_builtin(imp, name, &args, stdin.take(), out, io)
                 .await
         {
-            return o;
-        }
-        self.utility(imp, name, argv, args, stdin, tty, out, io)
-            .await
+            o
+        } else {
+            self.utility(imp, name, argv, args, stdin, tty, out, io)
+                .await
+        };
+        self.stdin_file = None;
+        o
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -459,11 +499,14 @@ impl ShellEngine {
         stdin: &Option<Vec<u8>>,
         o: &mut Outcome,
     ) -> Vec<u8> {
+        // One byte over `max_file_bytes` is kept: writing the result to a file then fails,
+        // where a silent cut would report success.
+        let max = self.ctx.limits.max_file_bytes.saturating_add(1);
         let mut all = Vec::new();
         for (_, d) in self.inputs(cmd, files, stdin, o) {
             all.extend(d);
-            if all.len() > self.ctx.limits.max_file_bytes {
-                all.truncate(self.ctx.limits.max_file_bytes);
+            if all.len() >= max {
+                all.truncate(max);
                 break;
             }
         }
@@ -592,7 +635,7 @@ impl ShellEngine {
             .option(name, "hex_escapes")
             .and_then(Json::as_bool)
             .unwrap_or(true);
-        let (bytes, bad) = printf::printf_checked(fmt, rest, self.ctx.limits.max_output_bytes, hex);
+        let (bytes, bad) = printf::printf_checked(fmt, rest, self.output_bound(), hex);
         let mut o = Outcome::ok(bytes);
         // What could not be read as a number counts as zero, and the status says so.
         if let Some(bad) = bad {
@@ -1099,7 +1142,7 @@ impl ShellEngine {
     fn pay_ls(&self, rows: usize, long: bool, o: &Outcome) -> bool {
         // A long row is some twenty values and as many texts, a short one its name.
         let (work, bytes) = if long { (64, 1024) } else { (8, 64) };
-        o.stdout.len() < self.ctx.limits.max_output_bytes
+        o.stdout.len() < self.output_bound()
             && self.pay_context()
             && self.ctx.meter.work(16 + (rows as u64).saturating_mul(work))
             && self.ctx.meter.build(rows.saturating_mul(bytes))
@@ -1349,11 +1392,17 @@ impl ShellEngine {
             "c": !any || opts.has('c'),
             "m": opts.has('m'),
         });
-        let inputs = self.inputs(name, &opts.operands, &stdin, &mut o);
-        let counts: Vec<(Option<String>, text::WcCounts)> = inputs
-            .iter()
-            .map(|(p, d)| (p.clone(), text::wc(d)))
-            .collect();
+        let counts: Vec<(Option<String>, text::WcCounts)> = match self.measured.take() {
+            Some(Measured::Counts(c)) => {
+                let named = opts.operands.first().filter(|f| *f != "-");
+                vec![(named.cloned(), c)]
+            }
+            _ => self
+                .inputs(name, &opts.operands, &stdin, &mut o)
+                .iter()
+                .map(|(p, d)| (p.clone(), text::wc(d)))
+                .collect(),
+        };
         let mut total = text::WcCounts::default();
         for (_, c) in &counts {
             total.lines = total.lines.saturating_add(c.lines);
@@ -1491,11 +1540,7 @@ impl ShellEngine {
             if !self.ctx.meter.work(work) {
                 break;
             }
-            let room = self
-                .ctx
-                .limits
-                .max_output_bytes
-                .saturating_sub(o.stdout.len());
+            let room = self.output_bound().saturating_sub(o.stdout.len());
             let prefix = prefix.then_some(shown.as_bytes());
             let (text_out, n) = text::grep_bounded(&data, &re, go, prefix, room);
             selected = selected.saturating_add(n);
@@ -1504,7 +1549,7 @@ impl ShellEngine {
                 o.stdout.push(b'\n');
             }
             o.stdout.extend(text_out);
-            if o.stdout.len() > self.ctx.limits.max_output_bytes {
+            if o.stdout.len() > self.output_bound() {
                 break;
             }
         }
@@ -1763,7 +1808,7 @@ impl ShellEngine {
                 .max_awk_steps
                 .min(self.ctx.meter.work_left() / AWK_STEP_WORK),
             max_string: self.ctx.limits.max_variable_bytes.max(1024),
-            max_output: self.ctx.limits.max_output_bytes,
+            max_output: self.output_bound(),
             max_array_entries: self.ctx.limits.max_awk_entries.max(16),
             max_depth: self.ctx.limits.max_syntax_depth,
             max_memory: self.ctx.limits.max_awk_memory,
@@ -3556,7 +3601,14 @@ impl ShellEngine {
             self.child_opts = opts;
             return self.interpret(&src, pos, Some(arg0), out, io, false).await;
         }
-        if let Some(file) = args.get(i).filter(|_| !from_stdin) {
+        // `sh /dev/stdin a b` is `sh -s -- a b` with the path as `$0`.
+        let as_file = args
+            .get(i)
+            .filter(|f| !from_stdin && is_stdin_path(f))
+            .cloned();
+        if as_file.is_some() {
+            i += 1;
+        } else if let Some(file) = args.get(i).filter(|_| !from_stdin) {
             let file = file.clone();
             self.child_opts = opts;
             // `sh <(…)`
@@ -3580,6 +3632,17 @@ impl ShellEngine {
             return o;
         }
         self.child_opts = opts;
+        if stdin.is_none() && (self.input_open() || self.stdin.kind == StdinKind::Terminal) {
+            // `sh -s -- a b`
+            let mut pos = args.get(i..).unwrap_or_default();
+            if pos.first().is_some_and(|a| a == "--") {
+                pos = pos.get(1..).unwrap_or_default();
+            }
+            let pos = pos.to_vec();
+            let argv = argv.iter().map(|a| value_of(a)).collect();
+            let arg0 = as_file.unwrap_or_else(|| name.to_owned());
+            return self.stdin_script(name, argv, pos, arg0, out, io).await;
+        }
         match stdin {
             Some(src) => {
                 self.ctx.emit(ShellEvent::ExecutionAttempt {
@@ -3596,8 +3659,8 @@ impl ShellEngine {
                     pos = pos.get(1..).unwrap_or_default();
                 }
                 let pos = pos.to_vec();
-                self.interpret(&src, pos, Some(name.to_owned()), out, io, false)
-                    .await
+                let arg0 = as_file.unwrap_or_else(|| name.to_owned());
+                self.interpret(&src, pos, Some(arg0), out, io, false).await
             }
             // An interactive child shell: the session simply continues.
             None => Outcome::default(),

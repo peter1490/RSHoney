@@ -9,11 +9,12 @@ import { Link, useLocation } from 'react-router';
 import type { KillSwitch, KillSwitchScope } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
+import { useNowTicking } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import { Banner, Button, Card, ChangeError, Checkbox, describeError } from '@/components';
 import { ApprovalRequest, ApprovalStatus } from '@/components/approval';
 import { pausedDecoys, releaseEffect, type ReleaseItem } from '@/domain/killStanding';
-import { useNowTicking, useOutOfDate } from '@/investigation';
+import { useOutOfDate } from '@/investigation';
 import { formatTimestamp } from '@/lib/format';
 import {
   engagedInterval,

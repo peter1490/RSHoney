@@ -36,6 +36,7 @@ import {
   TextInput,
   useToast,
   failureTitle,
+  NotConfiguredNotice,
 } from '@/components';
 import { SEVERITIES, SEVERITY_LABEL, SEVERITY_RANK } from '@/domain/vocab';
 import {
@@ -649,6 +650,7 @@ export function DraftPage() {
             This draft changed since it was opened. It was reloaded: check it and try again.
           </p>
         )}
+        <NotConfiguredNotice operation="exportRuleDraft" />
         {job && (
           <JobStatus key={job.id} accepted={job} onSettled={() => void invalidate(['detection'])} />
         )}
