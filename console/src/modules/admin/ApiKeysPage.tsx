@@ -22,7 +22,7 @@ import {
   ChangeError,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
-import { useTimeRange } from '@/app/time';
+import { useClock, useNowTicking } from '@/app/time';
 import { formatRelative, formatTimestamp } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
@@ -67,7 +67,7 @@ function columns(now: number): ColumnDef<ApiKeyView>[] {
 /** API keys for automation (docs/05 §5): list, create (token shown once), open one to revoke. */
 export function ApiKeysPage() {
   const navigate = useNavigate();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const [query, setQuery] = useSearchParamState('q', '', { replace: false });
   const [draft, setDraft] = useState<string | null>(null);
   const canCreate = useOperationAccess('createApiKey');
@@ -161,7 +161,7 @@ function unquote(v: string): string {
  */
 function CreateKeyDialog({ onClose }: { onClose: () => void }) {
   const create = useCreateApiKey();
-  const { now } = useTimeRange();
+  const clock = useClock();
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [roles, setRoles] = useState<Role[]>(['viewer']);
@@ -180,7 +180,7 @@ function CreateKeyDialog({ onClose }: { onClose: () => void }) {
         name: name.trim(),
         description: description.trim() || null,
         roles,
-        expires_at: new Date(now + d * 86_400_000).toISOString(),
+        expires_at: new Date(clock() + d * 86_400_000).toISOString(),
       });
     } catch {
       // Shown in the dialog.

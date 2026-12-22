@@ -33,10 +33,11 @@ import {
   useRegisterProfileVersion,
   useReplaceProfileVersion,
 } from './data';
+import { BundleUploadCard, RunningNodesCard } from './BundleCards';
 import { FidelityGate } from './FidelityGate';
 import { FleetListView, useFleetListState } from './FleetList';
 import { ChannelBadge, FleetNav, LifecycleBadge, styles } from './ui';
-import { CHANNEL_LABEL, RELEASE_CHANNELS } from './vocab';
+import { CHANNEL_LABEL, RELEASE_CHANNELS, isDeployedState } from './vocab';
 import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'profile', desc: false };
@@ -321,6 +322,10 @@ export function ProfileVersionPage() {
   const users = (decoys.data?.items ?? []).filter((d) =>
     d.spec.profiles.some((b) => b.profile === v.profile),
   );
+  const deployedUsers = users.filter((d) => isDeployedState(d.spec.lifecycle)).length;
+  // None in a list that did not arrive, or arrived in part, is not "none".
+  const deployed =
+    deployedUsers > 0 || (decoys.data && !decoys.data.next_cursor) ? deployedUsers : null;
   return (
     <Page>
       <PageHeader
@@ -372,6 +377,8 @@ export function ProfileVersionPage() {
         <Card title="Fidelity gate">
           <FidelityGate profile={v.profile} />
         </Card>
+        <BundleUploadCard key={v.profile} version={v} deployed={deployed} />
+        <RunningNodesCard version={v} />
         <Card title="Decoys running it">
           {users.length === 0 ? (
             <p className={styles.muted}>No decoy runs this version.</p>

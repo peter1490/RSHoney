@@ -19,6 +19,7 @@ import {
 } from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
+import { useNowTicking } from '@/app/time';
 import { ChannelBadge, GateBadge, SignatureBadge } from './badges';
 import { usePromote, useProfileVersion } from './data';
 import styles from './profiles.module.css';
@@ -66,28 +67,27 @@ export function gateCheck(
   const soft: string[] = [];
   const signature = summary?.signature ?? score?.signature?.status ?? null;
   const gate = summary?.gate ?? score?.gate?.status ?? null;
+  const reasons = score?.gate?.reasons ?? [];
+  const why = reasons.length > 0 ? `: ${reasons.join('; ')}` : '.';
   if (signature === 'rejected')
     hard.push('The bundle signature does not verify: the bundle is refused everywhere.');
   if (summary?.digest_matches === false)
     hard.push('The registry’s bundle digest differs from the registered one.');
-  if (signature === null && gate === null) {
-    soft.push('The profile registry does not know this bundle: gate and signature are unknown.');
+  // The registry gives a signature status for every bundle it knows, `absent` when there is
+  // none: nothing at all is a bundle it says nothing of, which is not the same as unsigned.
+  if (signature === null) {
+    soft.push(`The gate and the signature of this bundle are not known${why}`);
     return { hard, soft };
   }
-  if (gate !== 'passed') {
-    const reasons = score?.gate?.reasons ?? [];
+  if (gate !== 'passed')
     soft.push(
       gate === 'failed'
-        ? `The fidelity gate failed${reasons.length ? `: ${reasons.join('; ')}` : '.'}`
-        : 'The fidelity gate has not been measured.',
+        ? `The fidelity gate failed${why}`
+        : `The fidelity gate has not been measured${why}`,
     );
-  }
-  if (signature !== 'verified' && signature !== 'rejected')
-    soft.push(
-      signature === 'unverified'
-        ? 'The bundle is signed, but no verifier is configured for its key.'
-        : 'The bundle is not signed.',
-    );
+  if (signature === 'unverified')
+    soft.push('The bundle is signed, but no verifier is configured for its key.');
+  if (signature === 'absent') soft.push('The bundle is not signed.');
   return { hard, soft };
 }
 
@@ -140,6 +140,50 @@ function overrideLink(name: string, o: S.GateOverride): string {
   return typeof window === 'undefined' ? path : `${window.location.origin}${path}`;
 }
 
+/**
+ * The latest gate override of a version, and where it stands: who asked, who approved, what it
+ * bypassed. A request past its expiry is no longer waiting for anyone.
+ */
+function LatestOverride({ name, override }: { name: string; override: S.GateOverride }) {
+  const now = useNowTicking();
+  const expired = override.status === 'pending' && Date.parse(override.expires_at) <= now;
+  const bypassed = override.blockers.join('; ');
+  return (
+    <p
+      className={override.status === 'executed' ? styles.warning : styles.muted}
+      aria-label={`Latest gate override of ${override.version}`}
+    >
+      {override.status === 'executed' ? (
+        <>
+          Promoted to {override.to} with a gate override: requested by {override.requested_by} (“
+          {override.reason}”), approved by {override.approved_by ?? 'a second person'}. It bypassed:{' '}
+          {bypassed}.
+        </>
+      ) : override.status === 'failed' ? (
+        <>
+          The override requested by {override.requested_by} failed when executed: nothing was
+          promoted by it.
+        </>
+      ) : expired ? (
+        <>
+          The override requested by {override.requested_by} expired on{' '}
+          {formatTimestamp(override.expires_at)}: nothing was promoted by it.
+        </>
+      ) : (
+        <>
+          Gate override to {override.to} requested by {override.requested_by}, waiting for a second
+          person until {formatTimestamp(override.expires_at)}.{' '}
+          <Link
+            to={paths.profileOverride(name, versionOf(override.version), override.to, override.id)}
+          >
+            Review it
+          </Link>
+        </>
+      )}
+    </p>
+  );
+}
+
 /** The pending override record, as the API returned it (202). */
 function PendingOverride({ name, override }: { name: string; override: S.GateOverride }) {
   const link = overrideLink(name, override);
@@ -150,6 +194,7 @@ function PendingOverride({ name, override }: { name: string; override: S.GateOve
         {override.requested_by}. A second person must approve and execute it before{' '}
         {formatTimestamp(override.expires_at)}.
       </p>
+      <p>Reason given: “{override.reason}”</p>
       <p>It bypasses:</p>
       <ul className={styles.list}>
         {override.blockers.map((b) => (
@@ -293,9 +338,10 @@ function PromoteDialog({
         {needsOverride && !pending && (
           <>
             <p className={styles.warning}>
-              The gate refuses this promotion. A gate override needs two people: you file the
-              request with a reason, and a second person reviews what it bypasses and executes it.
-              Nothing changes until then.
+              The gate refuses this promotion. A gate override needs two different people who both
+              hold <span className="mono">deception.manage</span>: you file the request with a
+              reason, and a second person reviews what it bypasses and executes it. Service accounts
+              cannot. Nothing changes until then.
             </p>
             <Field
               label="Why the gate must be overridden"
@@ -340,10 +386,50 @@ function PromoteDialog({
   );
 }
 
+/** What the second person is asked to approve: who asked, why, what it bypasses, until when. */
+function AskedOverride({
+  request,
+  override,
+}: {
+  request: string;
+  override: S.GateOverride | null;
+}) {
+  const now = useNowTicking();
+  if (!override)
+    return (
+      <p className={styles.warning}>
+        This is not the version’s latest override request, so its reason cannot be shown here.{' '}
+        <Link to={paths.approval(request)}>Read it on its approval</Link> before you approve it.
+      </p>
+    );
+  const over =
+    override.status === 'executed'
+      ? 'It was already executed.'
+      : override.status === 'failed'
+        ? 'It failed when executed.'
+        : Date.parse(override.expires_at) <= now
+          ? 'It has expired.'
+          : `It expires on ${formatTimestamp(override.expires_at)}.`;
+  return (
+    <div className={styles.notice} role="group" aria-label="The request">
+      <p>
+        Requested by {override.requested_by} on {formatTimestamp(override.requested_at)}: “
+        {override.reason}”. {over}
+      </p>
+      <p>It was filed to bypass:</p>
+      <ul className={styles.list}>
+        {override.blockers.map((b) => (
+          <li key={b}>{b}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 /**
- * The second person's view of a pending gate override (from the shared link): what it
- * bypasses today, a comment, and "Approve and promote". The API refuses the requester, a stale
- * request (version or gate result changed) and an expired one.
+ * The second person's view of a pending gate override (from the shared link): the request and
+ * its reason, what blocks the version today, a comment, and "Approve and promote". The API
+ * refuses the requester, a stale request (version or gate result changed) and an expired one.
  */
 function ExecuteOverride({
   name,
@@ -351,6 +437,7 @@ function ExecuteOverride({
   version,
   to,
   check,
+  record,
   onDone,
 }: {
   name: string;
@@ -358,6 +445,8 @@ function ExecuteOverride({
   version: string;
   to: Forward;
   check: GateCheck;
+  /** The version's latest override, when it is the one asked about. */
+  record: S.GateOverride | null;
   onDone: () => void;
 }) {
   const ref = `${name}@${version}`;
@@ -394,6 +483,7 @@ function ExecuteOverride({
       actions={<ShieldAlert size={16} aria-hidden="true" />}
     >
       <div className={styles.form}>
+        <AskedOverride request={request} override={record} />
         <GateList check={check} />
         {check.hard.length > 0 && (
           <p className={styles.danger}>
@@ -483,6 +573,7 @@ function VersionCard({
   const check = gateCheck(row.summary, row.score);
   const signature = row.summary?.signature ?? row.score?.signature?.status ?? null;
   const gate = row.summary?.gate ?? row.score?.gate?.status ?? null;
+  const override = row.summary?.gate_override ?? row.score?.gate_override ?? null;
   return (
     <li className={styles.version} aria-label={row.ref}>
       <span className={styles.versionTitle}>
@@ -496,6 +587,7 @@ function VersionCard({
         {row.summary?.digest_matches === false && <Badge tone="danger">Digest mismatch</Badge>}
         {row.summary && <Badge>{formatInt(row.summary.decoys)} decoys</Badge>}
       </span>
+      {override && <LatestOverride name={name} override={override} />}
       {next && (
         <Button
           size="sm"
@@ -548,6 +640,11 @@ export function ReleaseTab({
           version={versionParam}
           to={executeTo}
           check={gateCheck(executeRow?.summary, executeRow?.score)}
+          record={
+            [executeRow?.summary?.gate_override, executeRow?.score?.gate_override].find(
+              (o) => o?.id === request,
+            ) ?? null
+          }
           onDone={() => setParams({ override: null, to: null }, false)}
         />
       )}

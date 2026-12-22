@@ -24,7 +24,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::common::*;
-use crate::svc_redis_support::{REDIS_PORT, fixtures, redis_surface};
+use crate::svc_redis_support::{
+    REDIS_PORT, anomalies, db_commands, encode as request, fixtures, redis_surface,
+};
 
 /// The run id of the reference (persona `server.run_id`), never served by a decoy.
 const REFERENCE_RUN_ID: &str = "0c560e6c22997731be124fad95d448a3baa65ea9";
@@ -565,35 +567,194 @@ async fn the_farm_answers_the_redis_reference_probes_byte_for_byte() {
     farm.stop().await;
 }
 
-/// The engine keeps its sorted sets and streams to itself: the service cannot save them.
+/// Sends `commands` on one connection and returns every reply byte received.
+async fn exchange(farm: &Farm, commands: &[&[&str]], replies: &[u8]) {
+    let mut s = TcpStream::connect(farm.addr(DECOY_IP, REDIS_PORT))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    s.write_all(&pipeline(commands))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let got = read_exactly(&mut s, replies.len()).await;
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        String::from_utf8_lossy(replies)
+    );
+}
+
+fn pipeline(commands: &[&[&str]]) -> Vec<u8> {
+    commands
+        .iter()
+        .flat_map(|c| request(&c.iter().map(|a| a.as_bytes()).collect::<Vec<_>>()))
+        .collect()
+}
+
+async fn read_exactly(s: &mut TcpStream, len: usize) -> Vec<u8> {
+    let mut got = vec![0u8; len];
+    tokio::time::timeout(Duration::from_secs(15), s.read_exact(&mut got))
+        .await
+        .unwrap_or_else(|_| panic!("no reply of {len} bytes"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    got
+}
+
+/// Sorted sets and streams are part of an actor's keyspace: they are saved when a session
+/// ends and are there, scores, order and identifiers, on the next connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_sorted_set_that_cannot_be_saved_is_reported() {
+async fn sorted_sets_and_streams_are_saved_between_sessions() {
+    let mut farm = farm().await;
+    exchange(
+        &farm,
+        &[
+            &["ZADD", "board", "2", "two", "-inf", "low", "2", "also"],
+            &["XADD", "log", "5-1", "cmd", "id"],
+            &["XADD", "log", "6-0", "cmd", "whoami"],
+            &["XDEL", "log", "6-0"],
+            &["EXPIRE", "board", "3600"],
+        ],
+        b":3\r\n$3\r\n5-1\r\n$3\r\n6-0\r\n:1\r\n:1\r\n",
+    )
+    .await;
+    farm.wait_summaries(1).await;
+    exchange(
+        &farm,
+        &[
+            &["ZRANGE", "board", "0", "-1", "WITHSCORES"],
+            &["XRANGE", "log", "-", "+"],
+            &["XLEN", "log"],
+        ],
+        b"*6\r\n$3\r\nlow\r\n$4\r\n-inf\r\n$4\r\nalso\r\n$1\r\n2\r\n$3\r\ntwo\r\n$1\r\n2\r\n\
+          *1\r\n*2\r\n$3\r\n5-1\r\n*2\r\n$3\r\ncmd\r\n$2\r\nid\r\n:1\r\n",
+    )
+    .await;
+    // The deleted entry's identifier is remembered: not above the last one, refused.
+    let mut s = TcpStream::connect(farm.addr(DECOY_IP, REDIS_PORT))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    s.write_all(&pipeline(&[&["XADD", "log", "6-0", "a", "b"]]))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(read_exactly(&mut s, 5).await, b"-ERR ");
+    drop(s);
+    let events = farm.wait_summaries(3).await;
+    assert!(anomalies(&events, "keyspace_not_saved").is_empty());
+    assert!(anomalies(&events, "keyspace_not_loaded").is_empty());
+    farm.stop().await;
+}
+
+/// Twenty each of `SET`, `ZADD` and `XADD`, written at once.
+fn sixty_writes() -> Vec<u8> {
+    (0..20)
+        .flat_map(|i| {
+            let n = i.to_string();
+            let member = format!("m{i}");
+            let key = format!("k{i}");
+            [
+                request(&[b"SET", key.as_bytes(), b"v"]),
+                request(&[b"ZADD", b"zs", n.as_bytes(), member.as_bytes()]),
+                request(&[b"XADD", b"xs", b"*", b"f", n.as_bytes()]),
+            ]
+            .concat()
+        })
+        .collect()
+}
+
+/// Every one of the sixty writes is in an event and in the saved keyspace.
+async fn all_sixty_kept(farm: &Farm) {
+    let events = farm.wait_summaries(1).await;
+    for command in ["SET", "ZADD", "XADD"] {
+        assert_eq!(db_commands(&events, command).len(), 20, "{command}");
+    }
+    assert!(anomalies(&events, "keyspace_not_saved").is_empty());
+    exchange(
+        farm,
+        &[&["ZCARD", "zs"], &["XLEN", "xs"], &["EXISTS", "k0", "k19"]],
+        b":20\r\n:20\r\n:2\r\n",
+    )
+    .await;
+}
+
+/// A client that sends everything and leaves at once, reading nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_sends_everything_and_leaves_loses_nothing() {
     let mut farm = farm().await;
     let mut s = TcpStream::connect(farm.addr(DECOY_IP, REDIS_PORT))
         .await
         .unwrap_or_else(|e| panic!("{e}"));
-    s.write_all(b"ZADD scores 1 one\r\nSET kept yes\r\n")
+    s.write_all(&sixty_writes())
         .await
         .unwrap_or_else(|e| panic!("{e}"));
+    drop(s);
+    all_sixty_kept(&farm).await;
+    farm.stop().await;
+}
+
+/// A client that resets the connection once the server has its commands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_resets_loses_nothing() {
+    let mut farm = farm().await;
+    let mut s = TcpStream::connect(farm.addr(DECOY_IP, REDIS_PORT))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    s.write_all(&sixty_writes())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Sixty replies: the last one is the identifier of the last entry.
     let mut got = Vec::new();
-    while got.len() < b":1\r\n+OK\r\n".len() {
-        let mut b = [0u8; 256];
+    while got.windows(5).filter(|w| w == b"+OK\r\n").count() < 20 {
+        let mut b = [0u8; 4096];
         let n = s.read(&mut b).await.unwrap_or_else(|e| panic!("{e}"));
-        assert!(n > 0, "closed after {got:?}");
+        assert!(n > 0, "closed after {}", String::from_utf8_lossy(&got));
         got.extend_from_slice(&b[..n]);
     }
-    assert_eq!(String::from_utf8_lossy(&got), ":1\r\n+OK\r\n");
+    s.set_zero_linger().unwrap_or_else(|e| panic!("{e}"));
+    drop(s);
+    all_sixty_kept(&farm).await;
+    farm.stop().await;
+}
+
+/// A flood of commands and password guesses over a queue of eight events: commands may be
+/// dropped (and are counted), no guess is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_keeps_every_credential() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let path = dir.path().join("illustrative-redis-small-queue.yaml");
+    let text = std::fs::read_to_string(fixtures().join("illustrative-redis-captured-service.yaml"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(text.contains("event_queue: 4096"));
+    std::fs::write(&path, text.replace("event_queue: 4096", "event_queue: 8"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(move |c: &mut NodeConfig, _| {
+            configure(c);
+            c.catalog
+                .descriptors
+                .entry("redis".into())
+                .or_default()
+                .insert("illustrative-gateway".into(), path);
+        })),
+        decoys_from: Some(Box::new(|f: &Fleet| {
+            vec![f.decoy_with(&f.decoy, DECOY_IP, vec![redis_surface()])]
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+
+    let mut flood = Vec::new();
+    for i in 0..100 {
+        let guess = format!("guess-{i:03}");
+        for _ in 0..20 {
+            flood.extend(request(&[b"PING"]));
+        }
+        flood.extend(request(&[b"AUTH", guess.as_bytes()]));
+    }
+    let mut s = TcpStream::connect(farm.addr(DECOY_IP, REDIS_PORT))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    s.write_all(&flood).await.unwrap_or_else(|e| panic!("{e}"));
     drop(s);
     let events = farm.wait_summaries(1).await;
-    let reported: Vec<String> = events
-        .iter()
-        .map(ToString::to_string)
-        .filter(|e| e.contains("keyspace_not_saved"))
-        .collect();
-    assert_eq!(reported.len(), 1, "{reported:?}");
-    assert!(
-        reported[0].contains("1 sorted sets or streams are not saved"),
-        "{reported:?}"
-    );
+    let guesses = of_dataset(&events, "rshoney.credential");
+    assert_eq!(guesses.len(), 100);
     farm.stop().await;
 }

@@ -22,11 +22,21 @@ import {
   type MockContext,
 } from '@/api/mock/kit';
 import type * as S from '@/api/schemas';
-import { CORPUS_CATALOG, MISS_CATALOG, PROFILE_CATALOG } from './catalog';
+import { decidePermission } from '@/api/access';
+import { whoAmIFor } from '@/api/mock/mockTransport';
+import {
+  CORPUS_CATALOG,
+  LAB_JOB_CATALOG,
+  LAB_WORKER_CATALOG,
+  MISS_CATALOG,
+  PROFILE_CATALOG,
+} from './catalog';
 import {
   blockersOf,
   decoyView,
   diffOf,
+  labPresence,
+  labWorkerUsable,
   missView,
   profileName,
   profilesState,
@@ -39,6 +49,10 @@ import {
 const HOUR = 3_600_000;
 /** Lifetime of a gate override request (the API's `approval_ttl`; illustrative default). */
 const OVERRIDE_TTL_MS = 24 * HOUR;
+/** The server's answer while no worker key is valid. */
+const NO_LAB = 'no fidelity lab is configured on this server; nothing was queued or scored';
+const MAX_WORKERS = 100;
+const DEFAULT_KEY_LIFETIME_MS = 90 * 24 * HOUR;
 const REFERENCE = /^[a-z0-9._-]{1,64}$/;
 
 function profileRows(state: ProfilesState): S.ProfileSummary[] {
@@ -75,6 +89,7 @@ function profileRows(state: ProfilesState): S.ProfileSummary[] {
         digest_matches:
           v.channel !== null && v.registry ? v.registry.bundleSha256 === v.bundleSha256 : null,
         decoys: bound.get(v.key) ?? 0,
+        gate_override: latestOverride(state, v.key),
       })),
     });
   }
@@ -138,6 +153,44 @@ const MISS_SPEC: ListSpec<S.MissView> = {
   id: (m) => m.id,
 };
 
+const LAB_JOB_SPEC: ListSpec<S.LabJobView> = {
+  catalog: LAB_JOB_CATALOG,
+  fields: {
+    id: (j) => j.id,
+    kind: (j) => j.kind,
+    state: (j) => j.state,
+    queued_by: (j) => j.queued_by,
+    queued_at: (j) => j.queued_at,
+    finished_at: (j) => j.finished_at ?? null,
+    attempts: (j) => j.attempts,
+    detail: (j) => j.detail ?? '',
+  },
+  freeText: (j) => [j.detail ?? ''],
+  id: (j) => j.id,
+};
+
+const LAB_WORKER_SPEC: ListSpec<S.LabWorkerView> = {
+  catalog: LAB_WORKER_CATALOG,
+  fields: {
+    id: (w) => w.id,
+    name: (w) => w.name,
+    created_at: (w) => w.created_at,
+    expires_at: (w) => w.expires_at,
+    last_used_at: (w) => w.last_used_at ?? null,
+  },
+  freeText: (w) => [w.name],
+  id: (w) => w.id,
+};
+
+const isOpen = (j: S.LabJobView) => j.state === 'queued' || j.state === 'leased';
+
+/** The latest gate override filed for a version. */
+function latestOverride(state: ProfilesState, ref: string): S.GateOverride | null {
+  const all = [...state.overrides.values()].filter((o) => o.version === ref);
+  all.sort((a, b) => a.requested_at.localeCompare(b.requested_at));
+  return all.at(-1) ?? null;
+}
+
 function invalid(field: string, message: string, location: S.Location = 'body'): never {
   problem('validation_failed', message, { errors: [{ location, field, message }] });
 }
@@ -200,6 +253,7 @@ function promotion(
     });
   const o = req.body.override ?? null;
   const principal = req.principal?.id ?? 'unknown';
+  const gate: S.GateStatus = rec.registry?.gate.status ?? 'not_measured';
   const promote = (executed: S.GateOverride | null) => {
     rec.channel = to;
     rec.revision += 1;
@@ -215,6 +269,7 @@ function promotion(
         to,
         blockers: executed?.blockers ?? [],
         gate_override: executed,
+        gate,
         version: view,
       },
       etag: view.meta.etag,
@@ -277,6 +332,7 @@ function promotion(
         to,
         blockers: b.soft,
         gate_override: ov,
+        gate,
         version: view,
       },
       etag: view.meta.etag,
@@ -330,6 +386,8 @@ export default defineMock((ctx) => {
       listProfiles: PROFILE_CATALOG,
       listCorpora: CORPUS_CATALOG,
       listMisses: MISS_CATALOG,
+      listLabJobs: LAB_JOB_CATALOG,
+      listLabWorkers: LAB_WORKER_CATALOG,
     },
     handlers: {
       listProfiles: (req) => listPage(req, profileRows(state), PROFILE_SPEC),
@@ -347,9 +405,15 @@ export default defineMock((ctx) => {
             versions: versions.map((v) => ({
               profile: v.key,
               channel: v.channel,
-              gate: v.registry?.gate ?? null,
+              // A version the registry does not know is never a pass (`unknown_gate`).
+              gate: v.registry?.gate ?? {
+                status: 'not_measured' as const,
+                reasons: ['the profile registry does not know this bundle'],
+              },
               signature: v.registry?.signature ?? null,
               scorecard: scorecardOf(v, ctx.now),
+              drift: state.drift.get(v.key) ?? null,
+              gate_override: latestOverride(state, v.key),
             })),
           },
         };
@@ -396,6 +460,8 @@ export default defineMock((ctx) => {
           problem('conflict', 'a replay of this miss is already queued or running');
         if (!m.request.request_sha256)
           problem('policy_violation', 'the raw request was not kept: it cannot be replayed');
+        if (!state.labWorkers.some((w) => labWorkerUsable(w, ctx.now)))
+          problem('not_configured', NO_LAB, { capability: 'fidelity_lab' });
         const job: S.LabJob = {
           id: ids.next('lrp'),
           miss: m.id,
@@ -412,7 +478,27 @@ export default defineMock((ctx) => {
           replays: [...(m.replays ?? []), job].slice(-20),
           revision: m.revision + 1,
         };
-        return { status: 202, body: { job, miss: missView(rec) } };
+        state.labJobs.unshift({
+          id: job.id,
+          kind: 'miss_replay',
+          spec: {
+            kind: 'miss_replay',
+            miss: m.id,
+            profile: m.profile,
+            protocol: m.request.protocol,
+            reference,
+            request_sha256: job.request_sha256,
+          },
+          state: 'queued',
+          attempts: 0,
+          queued_at: job.queued_at,
+          queued_by: job.queued_by,
+          lab: { worker_last_seen: null },
+        });
+        return {
+          status: 202,
+          body: { job, miss: missView(rec), lab: labPresence(state, ctx.now) },
+        };
       },
 
       closeMiss: (req) => {
@@ -455,6 +541,155 @@ export default defineMock((ctx) => {
       },
 
       promoteProfileVersion: (req) => promotion(ctx, state, req, ids),
+
+      listLabJobs: (req) => {
+        const lab = labPresence(state, ctx.now);
+        return listPage(
+          req,
+          state.labJobs.map((j) => ({ ...j, lab })),
+          LAB_JOB_SPEC,
+        );
+      },
+
+      cancelLabJob: (req) => {
+        const job = state.labJobs.find((j) => j.id === req.path.id);
+        if (!job) problem('not_found', 'no such lab job');
+        const who = req.principal ? whoAmIFor(req.principal, ctx.now) : null;
+        const holds = (p: S.Permission) => decidePermission(who, p, ctx.now).allowed;
+        if (!holds('deception.manage') && !(job.kind === 'session_replay' && holds('cases.write')))
+          problem('forbidden', 'cancelling needs what asking for this job needs', {
+            requiredPermission: 'deception.manage',
+          });
+        if (!isOpen(job)) problem('conflict', 'the job is already finished');
+        job.state = 'failed';
+        job.detail = `cancelled by ${req.principal?.id ?? 'unknown'}`;
+        job.finished_at = iso(ctx.now);
+        job.lease_expires_at = null;
+        job.not_before = null;
+        if (job.spec.kind === 'miss_replay') {
+          const rec = state.misses.get(job.spec.miss);
+          if (rec && rec.miss.status !== 'closed') {
+            const replays = (rec.miss.replays ?? []).map((r) =>
+              r.id === job.id ? { ...r, state: 'failed' as const, detail: job.detail } : r,
+            );
+            const waiting = replays.some((r) => r.state === 'queued' || r.state === 'running');
+            const done = replays.some((r) => r.state === 'done');
+            rec.miss = {
+              ...rec.miss,
+              replays,
+              status: waiting ? 'replaying' : done ? 'replayed' : 'open',
+              revision: rec.miss.revision + 1,
+            };
+          }
+        }
+        return { status: 204, body: undefined };
+      },
+
+      createProfileLabJob: (req) => {
+        const { version, kind } = req.body;
+        const reference = req.body.reference ?? null;
+        if (reference !== null && kind === 'score') invalid('reference', 'only for `drift`');
+        if (reference === null && kind === 'drift')
+          invalid('reference', 'name the lab reference to check the version against');
+        if (reference !== null && !REFERENCE.test(reference))
+          invalid('reference', '1–64 characters of lowercase letters, digits, `.`, `_`, `-`');
+        const rec = state.versions.get(`${req.path.name}@${version}`);
+        if (!rec) problem('not_found', 'no such profile version');
+        if (!state.labWorkers.some((w) => labWorkerUsable(w, ctx.now)))
+          problem('not_configured', NO_LAB, { capability: 'fidelity_lab' });
+        const pending = state.labJobs.some(
+          (j) =>
+            isOpen(j) &&
+            j.kind === kind &&
+            (j.spec.kind === 'score' || j.spec.kind === 'drift') &&
+            j.spec.profile === rec.key,
+        );
+        if (pending)
+          problem('conflict', 'this measurement of this version is already queued or running');
+        const corpora = state.corpora.map((c) => ({
+          set: c.set,
+          version: c.version,
+          sha256: c.sha256 ?? null,
+        }));
+        const common = { profile: rec.key, bundle_sha256: rec.bundleSha256, corpora };
+        const job: S.LabJobView = {
+          id: ids.next('lrp'),
+          kind,
+          spec:
+            kind === 'score'
+              ? { kind: 'score', ...common }
+              : { kind: 'drift', reference, ...common },
+          state: 'queued',
+          attempts: 0,
+          queued_at: iso(ctx.now),
+          queued_by: req.principal?.id ?? 'unknown',
+          lab: { worker_last_seen: null },
+        };
+        state.labJobs.unshift(job);
+        return { status: 202, body: { job: { ...job, lab: labPresence(state, ctx.now) } } };
+      },
+
+      listLabWorkers: (req) => listPage(req, state.labWorkers, LAB_WORKER_SPEC),
+
+      createLabWorker: (req) => {
+        if (!req.principal) problem('human_required', 'a lab worker key is created by a person');
+        const name = req.body.name.trim();
+        // eslint-disable-next-line no-control-regex -- the server refuses control characters
+        if (name.length === 0 || name.length > 200 || /[\u0000-\u001f\u007f]/.test(name))
+          invalid('name', '1 to 200 characters, no control characters');
+        const expires = req.body.expires_at ?? null;
+        if (expires !== null && Date.parse(expires) <= ctx.now)
+          invalid('expires_at', 'in the future and no later than the longest key lifetime');
+        if (state.labWorkers.length >= MAX_WORKERS)
+          problem('conflict', `at most ${MAX_WORKERS} lab worker keys are kept`);
+        const worker: S.LabWorkerView = {
+          id: ids.next('lbw'),
+          name,
+          created_at: iso(ctx.now),
+          created_by: req.principal.id,
+          expires_at: expires ?? iso(ctx.now + DEFAULT_KEY_LIFETIME_MS),
+          last_used_at: null,
+          revoked_at: null,
+        };
+        state.labWorkers.push(worker);
+        return {
+          status: 201,
+          body: {
+            worker,
+            // The server's shape (`rshl_<id>_<43 characters>`), with no secret in it.
+            token: `rshl_${worker.id.slice(4)}_${fakeSha256(`lab-key:${worker.id}`).slice(0, 43)}`,
+          },
+        };
+      },
+
+      revokeLabWorker: (req) => {
+        const i = state.labWorkers.findIndex((w) => w.id === req.path.id);
+        const worker = state.labWorkers[i];
+        if (!worker) problem('not_found', 'no such lab worker');
+        if (worker.revoked_at) problem('conflict', 'the key is already revoked');
+        state.labWorkers[i] = { ...worker, revoked_at: iso(ctx.now) };
+        return { status: 204, body: undefined };
+      },
+
+      deleteCorpusSet: (req) => {
+        const wanted = (name: string, version: number) =>
+          name === req.path.set &&
+          (req.query.version === undefined ||
+            req.query.version === null ||
+            req.query.version === version);
+        if (!state.corpora.some((c) => wanted(c.set, c.version)))
+          problem('not_found', 'no such probe set');
+        const used = state.labJobs.some(
+          (j) =>
+            isOpen(j) &&
+            (j.spec.kind === 'score' || j.spec.kind === 'drift') &&
+            (j.spec.corpora ?? []).some((c) => wanted(c.set, c.version)),
+        );
+        if (used)
+          problem('in_use', 'a queued or running measurement uses it: wait for it, or cancel it');
+        state.corpora = state.corpora.filter((c) => !wanted(c.set, c.version));
+        return { status: 204, body: undefined };
+      },
 
       setDecoyVulnPacks: (req) => {
         const rec = state.decoys.get(req.path.id);

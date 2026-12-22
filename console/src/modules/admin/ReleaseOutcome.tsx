@@ -9,15 +9,10 @@ import { useApiQuery } from '@/api';
 import type { ApprovalView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
+import { useNowTicking } from '@/app/time';
 import { Banner, Card, ErrorState, SkeletonText } from '@/components';
 import { refreshInterval } from '@/domain/killStanding';
-import {
-  StaleWarning,
-  SwitchProblems,
-  useNowTicking,
-  useOutOfDate,
-  Verdict,
-} from '@/investigation';
+import { StaleWarning, SwitchProblems, useOutOfDate, Verdict } from '@/investigation';
 import { useApprovalAgain } from './data';
 import { APPROVAL_STATUS_LABEL, styles } from './ui';
 

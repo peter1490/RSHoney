@@ -6445,7 +6445,7 @@
         "description": "One capability.",
         "properties": {
           "configured": {
-            "description": "Whether an adapter stands behind it. A configured one can still miss a part (a sharing\npartner without a connector), which the operation then says.",
+            "description": "Whether an adapter stands behind it. A configured one can still miss a part (a sharing\npartner without a connector), which the operation then says. `fidelity_lab` and\n`lab_replay` are not configured until a lab worker is registered: nothing would take\ntheir jobs.",
             "type": "boolean"
           },
           "detail": {
@@ -6457,7 +6457,7 @@
             "type": "string"
           },
           "operations": {
-            "description": "The operations that answer `501 not_configured` without it.",
+            "description": "The operations that answer `501 not_configured` without it. Where only the lab worker\nis missing, what is recorded stays readable and is not listed.",
             "items": {
               "$ref": "#/components/schemas/DependentOperation"
             },
@@ -22336,6 +22336,25 @@
         },
         "type": "object"
       },
+      "NotCovered": {
+        "additionalProperties": false,
+        "description": "Data that retention does not act on.",
+        "properties": {
+          "reason": {
+            "description": "Why, and what that means.",
+            "type": "string"
+          },
+          "what": {
+            "description": "The data: `captures` (session recordings).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "what",
+          "reason"
+        ],
+        "type": "object"
+      },
       "NoteId": {
         "description": "Note identifier: `not_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^not_[0-7][0-9a-hjkmnp-tv-z]{25}$",
@@ -26580,6 +26599,13 @@
         "additionalProperties": false,
         "description": "What settings would delete.",
         "properties": {
+          "not_covered": {
+            "description": "What the periods do not reach: none of it is in `would_delete`.",
+            "items": {
+              "$ref": "#/components/schemas/NotCovered"
+            },
+            "type": "array"
+          },
           "settings": {
             "$ref": "#/components/schemas/RetentionSettings",
             "description": "The settings counted: those in force, with the periods of the request."
@@ -26615,7 +26641,7 @@
             "type": "integer"
           },
           "captures_days": {
-            "description": "Packet captures of unflagged sessions, days.",
+            "description": "Packet captures of unflagged sessions, days. **Without effect** while `not_covered` of\nthe retention view names `captures`.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -26739,6 +26765,13 @@
               }
             ],
             "description": "The last expiry pass of the stores, when one ran."
+          },
+          "not_covered": {
+            "description": "What the periods, legal holds and erasure do not reach. Absent when they reach all.",
+            "items": {
+              "$ref": "#/components/schemas/NotCovered"
+            },
+            "type": "array"
           },
           "revision": {
             "description": "Revision (0 until first changed).",

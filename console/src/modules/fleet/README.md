@@ -1,7 +1,7 @@
 # Fleet module
 
 Deploy, rotate, retire and stop decoys from the console (docs/05 §2.9 and §4, workflows W4 and
-W5, rule R2), on the `fleet` API module (55 operations).
+W5, rule R2), on the `fleet` API module (59 operations).
 
 ## Pages
 
@@ -24,9 +24,36 @@ W5, rule R2), on the `fleet` API module (55 operations).
 
 Not called by a page:
 
-- `pullDesiredState`, `pullKillSwitches`: node-only (access kind `node`). The mock builds the
-  signed documents (`nodeDocuments`) but does not register them: a person is refused 403 before
-  any handler, and the shared mock test expects every registered read to answer a person.
+- `pullDesiredState`, `pullKillSwitches`, `pullNodeCatalogue`, `pullNodeObject`,
+  `reportNodeContent`: node-only (access kind `node`). The mock builds the signed documents
+  (`nodeDocuments`) but does not register them: a person is refused 403 before any handler, and
+  the shared mock test expects every registered read to answer a person.
+- `uploadProfileBundle` is on the profile version page ("Release bundle").
+
+## What a node holds, and nodes that are leaving
+
+- Fleet health and the farm node page show what a node last reported: whether it applied and
+  kept its desired state, catalogue problems, content and build failures, releases by profile
+  channel, and how old the report is. Unknown codes are shown as they are. A node that refused
+  its document, or could not store what it applied, is a problem, not fine
+  (`nodeReport.ts`, `NodeContent.tsx`).
+- A deleted or retired node whose machine may still run stays in fleet health and in the kill
+  switches' node lists as "Leaving", with what is awaited. Revoking its credential does not stop
+  it: it stops everything a day after its last kill list. The server also drops the row of a node
+  it can no longer tell anything and has not heard for a day, so a row that went is not a machine
+  that stopped. A removal that was not recorded carries one advice, the server's. When health
+  cannot be read, a deleted node's page says it is not known whether it still runs.
+- A farm node that refuses the kill list, holds none, holds a stale one or could not store it has
+  a banner on its page: a content report says nothing of the kill list. A report's age is counted
+  from when it was made, so it goes on counting on an open page.
+- "Nodes leaving" is counted from the listed rows: above 1,000 the page says there may be more.
+- A change that is stored but not published says so: `publication_error`, kept (stale)
+  catalogues, and "published with a problem" are told apart. A deleted sensor the nodes were not
+  told about says that it is deleted and not published.
+- Uploading a bundle checks size and the manifest digest before sending; signatures are checked
+  by the nodes, not by the upload, and an unsigned release is refused by farm nodes unless they
+  are configured otherwise. Before the upload, the card says what it will do: it is published at
+  once when a deployed decoy uses the version, and stored only otherwise.
 
 ## Kill switches
 
@@ -111,6 +138,8 @@ lab draft, a hostile draft and a retired decoy so that every state is shown.
 
 ## Gaps
 
+- Node reports and leaving nodes are not verified against a real farm node: states follow
+  `crates/rsh-api/src/modules/fleet`.
 - The history table does not say what the nodes apply: the switch page and the cards do.
 - "Changed since the publication" compares `updated_at` with the publication time, so it does
   not show deletions.

@@ -17,7 +17,7 @@ import {
   When,
   failureTitle,
 } from '@/components';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { quoteValue } from '@/lib/query';
 import { useApiKey, useRevokeApiKey } from './data';
 import { AdminNav, CredentialStateBadge, Mono, styles } from './ui';
@@ -37,7 +37,7 @@ export function ApiKeyPage() {
 }
 
 function KeyBody({ id }: { id: string }) {
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const q = useApiKey(id);
   const revoke = useRevokeApiKey();
   const canRevoke = useOperationAccess('revokeApiKey');

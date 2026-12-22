@@ -63,8 +63,11 @@ fn anomalies(obs: &CollectingObserver, kind: &str) -> usize {
 
 #[tokio::test]
 async fn output_cut_on_its_way_to_a_file_a_pipe_or_a_variable_is_reported() {
+    // What goes to a file, a pipe or a variable is bounded by the file limit, not by what
+    // the client is sent.
     let small = Limits {
         max_output_bytes: 4096,
+        max_file_bytes: 4096,
         ..Limits::default()
     };
     let big = "printf '%03000d' 1; printf '%03000d' 1";

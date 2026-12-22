@@ -4,7 +4,7 @@ import { Link, useLocation, useNavigate } from 'react-router';
 import { fieldProblemsOf, isApiError, type ListItem } from '@/api';
 import type * as S from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { useTimeRange } from '@/app/time';
+import { useClock } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Button,
@@ -114,7 +114,7 @@ function lines(raw: string): string[] {
  */
 function CreateWorldDialog({ onClose }: { onClose: () => void }) {
   const navigate = useNavigate();
-  const { now } = useTimeRange();
+  const clock = useClock();
   const create = useCreateWorld();
   const access = useOperationAccess('createWorld');
   const [name, setName] = useState('');
@@ -144,7 +144,7 @@ function CreateWorldDialog({ onClose }: { onClose: () => void }) {
       people: Number(people),
       sites: Number(sites),
       seed: hashString(effectiveSlug),
-      reference_time: new Date(now).toISOString(),
+      reference_time: new Date(clock()).toISOString(),
       domains: lines(domains),
     };
     try {

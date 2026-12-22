@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { isApiError } from '@/api';
 import type { FeedDetail, PublicationState, PublishedEntry, TwoPersonVerdict } from '@/api/schemas';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Banner,
@@ -40,6 +40,7 @@ import {
   PURPOSE_LABEL,
   PublicationBadge,
   TLP_LABEL,
+  ListsRefusedBanner,
 } from './ui';
 import styles from './sharing.module.css';
 import { paths, parsePushed, parseSessions } from '@/app/paths';
@@ -88,7 +89,7 @@ export function FeedPage() {
   const { id = '' } = useParams();
   const navigate = useNavigate();
   const toast = useToast();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const [params] = useSearchParams();
   const pushed = useMemo(() => parsePushed(params), [params]);
   const sessions = useMemo(() => parseSessions(params), [params]);
@@ -212,6 +213,7 @@ export function FeedPage() {
           </span>
         }
       />
+      <ListsRefusedBanner refused={feed.refused} />
       {pushed.length > 0 && blocked !== null && (
         <Banner tone="warning" label="Indicators not added">
           {formatInt(pushed.length)} indicators came with the link, but they cannot be added here:{' '}
@@ -318,13 +320,7 @@ export function FeedPage() {
         <EntryDialog key={entry.key} feed={feed} row={entry} onClose={() => setEntry(null)} />
       )}
       {showAdd && (
-        <AddEntriesDialog
-          feed={feed}
-          initial={pushed}
-          sessions={sessions}
-          now={now}
-          onClose={closeAdd}
-        />
+        <AddEntriesDialog feed={feed} initial={pushed} sessions={sessions} onClose={closeAdd} />
       )}
     </Page>
   );

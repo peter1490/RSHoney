@@ -37,6 +37,7 @@ export const APPROVAL_KIND_LABEL: Readonly<Record<ApprovalKind, string>> = {
   'admin.sso_change': 'Change single sign-on',
   'admin.retention_below_floor': 'Retention below its floor',
   'admin.audit_forwarding_off': 'Stop forwarding the audit log',
+  'admin.legal_hold_release': 'Lift a legal hold',
 };
 
 /** A kind's label, or the kind itself when the contract adds one the console does not know. */
@@ -61,6 +62,7 @@ export const APPROVAL_KIND_PERMISSION: Readonly<Record<ApprovalKind, Permission>
   'admin.sso_change': 'admin.manage',
   'admin.retention_below_floor': 'admin.manage',
   'admin.audit_forwarding_off': 'admin.manage',
+  'admin.legal_hold_release': 'admin.manage',
 };
 
 /**

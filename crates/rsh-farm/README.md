@@ -722,9 +722,6 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   start, closed at `CLOSE` / transfer end and at every teardown); SMB handles are matched to
   engine opens by path because `rsh-proto-smb` exposes no open identity, and FTP downloads
   stay path-based (see the service READMEs).
-- Redis persistence does not keep sorted sets and streams (`rsh-proto-redis` gives no public
-  way to export or restore them): a session that changed some reports `keyspace_not_saved`.
-- SSH `exec` takes no standard input (`rsh-clishell` has no entry point for it).
 - Windows `cmd` (`command_line.engine: cmd`, SSH and Telnet): runs only with a
   `cmd-dialect/<name>` the catalogue maps; no dialect ships with the farm.
 - Recorder: with a durable sink the chain checkpoint is required (`recorder.checkpoint_file`,

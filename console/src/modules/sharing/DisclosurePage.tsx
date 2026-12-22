@@ -2,7 +2,7 @@ import { Download } from 'lucide-react';
 import { useParams } from 'react-router';
 import { isApiError } from '@/api';
 import type { DisclosureState, ManifestFile, TwoPersonVerdict } from '@/api/schemas';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Banner,
@@ -41,7 +41,7 @@ const REQUEST_STATE: Record<DisclosureState, RequestState> = {
 export function DisclosurePage() {
   const { id = '' } = useParams();
   const toast = useToast();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const q = useDisclosure(id);
   const canDecide = useOperationAccess('decideDisclosure');
   const canDownload = useOperationAccess('downloadObject');

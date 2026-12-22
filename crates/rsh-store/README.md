@@ -195,15 +195,24 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   when a case was recorded.
 - **A delete is one mutation on one day partition** (`ALTER TABLE .. DELETE IN PARTITION ID`,
   `mutations_sync = 0`). `pending_deletes` counts what can still remove a row of the events
-  table, whoever sent it: the unfinished delete mutations (`system.mutations`) and, when there
-  are none, the mutation tasks still running on the table (`system.merges`). `cancel_deletes`
+  table, whoever sent it: the delete statements the server still works on, which have
+  registered nothing yet (`system.processes`), else the unfinished delete mutations
+  (`system.mutations`), else the mutation tasks still running on the table (`system.merges`),
+  read in that order. `cancel_deletes`
   kills the mutations (`KILL MUTATION .. SYNC`). A killed one leaves `system.mutations` at once,
   while a running task of it goes on and commits, so whoever needs the rows waits for zero.
   Zero is two looks 100 ms apart: the pause is for a part given to a delete whose task is not
-  listed yet. Rows already removed stay removed.
+  listed yet. That holds only where a delete is chosen when a thread is free to start it:
+  `delete_preconditions` reads `background_pool_size`, the task slots
+  (`system.metrics`), `number_of_free_entries_in_pool_to_execute_mutation` (the server's, or
+  the table's own) and refuses a server with more task slots than threads where the setting
+  does not keep them below the thread count. With the default ratio of 2 slots a thread, the
+  setting must be above `background_pool_size`: the default, 20, covers up to 19 threads. Rows
+  already removed stay removed.
 - **Grants of the ClickHouse user** (on its database `<db>`):
   `SELECT, INSERT, ALTER, CREATE TABLE, CREATE VIEW ON <db>.*`, `SELECT ON system.mutations`,
-  `SELECT ON system.merges`. `ALTER` covers the deletes, the TTL changes and `KILL MUTATION`.
+  `system.merges`, `system.processes`, `system.server_settings`,
+  `system.merge_tree_settings` and `system.metrics`. `ALTER` covers the deletes, the TTL changes and `KILL MUTATION`.
   `SYSTEM TTL MERGES` is no longer used. The test `retention_grants` runs the whole flow with
   exactly these.
 - **Ingest.** A bounded queue (back-pressure: `submit` waits, `try_submit` fails). Batches are
@@ -426,11 +435,12 @@ These are the interpretations, and they are assumptions:
 
 Not verified: AWS S3 itself (SSE-KMS, object-lock compliance mode, lifecycle transitions),
 ClickHouse cold-volume moves (they need a storage policy). A replicated or sharded ClickHouse:
-`system.mutations` and `system.merges` are read on the server that answers only. The 100 ms
-between the two looks of `pending_deletes` was not tried against a task held back between being
-chosen and being listed. It rests on `number_of_free_entries_in_pool_to_execute_mutation` at
-its default, 20: with less than half the pool set aside, a mutation can be chosen while no
-thread is free to list it. An
+`system.processes`, `system.mutations` and `system.merges` are read on the server that answers
+only. A statement still on its way to the server is in none of them. The 100 ms between the two
+looks of `pending_deletes` was not tried against a task held back between being chosen and
+being listed. The pool condition of `delete_preconditions` comes from how ClickHouse 26.8 picks
+a mutation; by hand, a pool of 24 threads with the setting at 20 and all threads busy lost rows
+45 s after "none" in 4 of 5 rounds, and 24 did not in 5. The exact boundary was not measured. An
 `OPTIMIZE .. FINAL` typed by hand over several partitions while the rules are being removed
 might carry the old rules into the parts it has not reached yet: not tried.
 

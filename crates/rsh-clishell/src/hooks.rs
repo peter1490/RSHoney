@@ -10,6 +10,22 @@ use crate::event::{CollectingObserver, EngineKind, MissReason, NullObserver, She
 use crate::raw::RawText;
 
 // ---------------------------------------------------------------------------------------------
+// Memory
+// ---------------------------------------------------------------------------------------------
+
+/// How much of the client's input a session may hold at once, when the caller accounts for
+/// it, in a budget it shares between sessions for instance
+/// ([`crate::ShellSession::allow_input`]). Without one, the session's own limits are the only
+/// bound.
+pub trait InputAllowance: std::fmt::Debug + Send + Sync {
+    /// `more` bytes of input are about to be held. `false`: they must not be, and the command
+    /// line ends as killed.
+    fn hold(&mut self, more: usize) -> bool;
+    /// What was held so far has been let go of (the command line it was for is over).
+    fn release(&mut self);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Misses
 // ---------------------------------------------------------------------------------------------
 

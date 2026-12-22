@@ -231,7 +231,9 @@ and fixed texts only. It is read from the ports of the running application and f
 entry on a server without the adapter and compares the answer, and checks that the operations
 declaring `501` and the listed ones are the same. That test cannot find a new request variant of
 an operation that already declares `501`. `configured: true` means an adapter is there, not that
-its far side answers.
+its far side answers. One exception: `fidelity_lab` and `lab_replay` are configured only once a
+lab worker is registered, as the operations that queue a job ask; until then their listed
+operations are those that refuse, not the reads of what a lab recorded.
 
 No adapter is provided, on purpose, for:
 
@@ -264,10 +266,19 @@ because it deletes data; turn it on in one deployment only.
   set of references the delete was sent with is no longer whole when it runs, it takes nothing:
   the pass stops it, says so among its problems, and the next pass writes the set again.
 - **What a pass deleted** is in its record and in the audit log however it ends: finished,
-  stopped by a change of the settings, taken over by another process, or failed. Where a delete
-  cannot be counted afterwards, what it was sent for is recorded and the problems say so. One
-  case is not covered: the process ending in the middle of a pass leaves no summary of it
-  (captures and credential rows are audited one by one as they go, events are not).
+  stopped by a change of the settings, taken over by another process, failed, or stopped with
+  the server. Where a delete cannot be counted afterwards, what it was sent for is recorded and
+  the problems say so.
+- **When the server stops** (SIGTERM, Ctrl-C) a pass gets the signal itself. It sends nothing
+  more, stops the delete under way, counts, records and audits what had gone, within 8 seconds
+  of the signal; the process waits for it (9 seconds at most once the last request is over).
+  That fits the grace period of compose (10 s by default) and of Kubernetes (30 s): **do not
+  set a shorter one**. A delete that cannot be confirmed stopped in half of that time is said
+  so among the problems.
+- **A process that dies in a pass** (crash, `SIGKILL`, a grace period that is too short) leaves
+  no count. Before each delete the pass writes where it is; the next pass that finds this says
+  in its record and in the audit log (`retention.unfinished`) when the pass began, which class
+  and day it was at, and that the number is not known.
 - **Protection before the answer.** Attaching an item, opening a case from a session, linking an
   alert, reopening (by hand or by the case tool) and holding take the rules lock, remove any rule
   that deletes by itself, wait for or stop every delete of events under way whoever sent it (a
@@ -282,8 +293,9 @@ because it deletes data; turn it on in one deployment only.
 - **The lock** is a lease of 60 seconds, renewed while held, so a process that dies blocks
   holds for about a minute. A delete is sent only just after a renewal. One case is left: a
   process suspended longer than the lease between that renewal and the send. Its delete of
-  events still spares what was protected meanwhile (the references are read when it runs); a
-  delete of one capture or credential row by key is not covered.
+  events still spares what was protected meanwhile (the references are read when it runs). A
+  delete by key is not covered: one capture, or the credential step the process had begun, which
+  is up to 1 000 rows (the lock is renewed before a step, not before each page of it).
 - **Hosts must have synchronised clocks** (NTP). A lease is dated by the clock of the host that
   takes it, so a replica whose clock is ahead by more than what is left of a lease takes it
   while the holder still counts on it: 90 seconds ahead takes a rules lock that was just
@@ -307,6 +319,10 @@ because it deletes data; turn it on in one deployment only.
 - **With `apply = false`** nothing is deleted by age. Start-up does the removal above and stops
   any delete left under way. Settings cannot be changed (`not_configured`). Legal holds work:
   they are recorded and enforced.
+- **Recordings are not covered.** `getRetention` and `previewRetention` say so in `not_covered`
+  (`what: "captures"`, with the reason): no component registers session recordings yet, so
+  `captures_days` has no effect, a legal hold does not lock them and an erasure does not find
+  them. They are kept. Whatever registers them has to take this entry away.
 - **What a case keeps.** The events, credential rows and stored files its items refer to, and the
   sessions of every alert linked to it (from the case or from the alert page).
 - **An alert with more sessions than its list.** `sessions_total` and `sessions_cut` say so on
@@ -341,9 +357,16 @@ is set.
   Otherwise the reasons are logged (not in the answer: the contract has no field for them).
 - Settings in force before the first change are those of `[stores.retention]`.
 - **Grants of the ClickHouse user** (on its database `<db>`): `SELECT, INSERT, ALTER, CREATE
-  TABLE, CREATE VIEW ON <db>.*`, `SELECT ON system.mutations`, `SELECT ON system.merges`.
-  `ALTER` covers the deletes, the TTL changes and `KILL MUTATION`. `SYSTEM TTL MERGES` is not
-  used any more.
+  TABLE, CREATE VIEW ON <db>.*`, `SELECT ON system.mutations`, `system.merges`,
+  `system.processes`, `system.server_settings`, `system.merge_tree_settings` and
+  `system.metrics`. `ALTER` covers the deletes, the TTL changes and `KILL MUTATION`. `SYSTEM
+  TTL MERGES` is not used any more. A server where one is missing says so at start.
+- **A mutation pool that can leave a delete waiting unseen** (more threads free for merges than
+  `number_of_free_entries_in_pool_to_execute_mutation` allows for; see `rsh-store`): retention
+  does not start, and no pass deletes. Both say why.
+- **A delete that got no answer** is not reported as not done: the pass says it may still run,
+  leaves that class for the next pass, and a delete still under way is stopped before any protection
+  is answered.
 - `--migrate` also removes the delete rules of existing tables and of the captures bucket.
   After an upgrade it records the new schema checksum: until then readiness says the schema
   differs.
@@ -739,7 +762,9 @@ cluster descriptor (fixtures written from memory) in the proof.
   old TTL rules are tested in `rsh-store` against RustFS 1.0.7 and ClickHouse 26.8.
   `captures_days` deletes nothing in a deployment yet: no component writes an `objects` row
   for a recording (see `rsh-store`). The API's
-  adapter is tested on the in-memory doubles, and two tests on ClickHouse 26.8
+  adapter is tested on the in-memory doubles (shutdown in the middle of a pass included; the
+  server binary with a `SIGTERM` during a pass on real stores is not), and three tests on
+  ClickHouse 26.8
   (`RSH_API_DOCKER_CLICKHOUSE=1`): an upgrade with rules and a delete under way lose nothing
   held, a paused server makes a hold answer 503, and a shorter period is counted first. Not
   tried: AWS S3, a replicated ClickHouse (`system.mutations` and `system.merges` are read on one

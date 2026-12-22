@@ -1287,6 +1287,31 @@ async fn retention_delete_steps(c: &Container) -> R<()> {
             "erased {gone}, {left} left, {scoped} references kept"
         ));
     }
+    // A statement the server still works on has registered nothing, and is counted. Here a
+    // scalar subquery is slow: the server answers it before it registers the mutation.
+    let sender = Command::new("docker")
+        .args(["exec", &c.name, "clickhouse-client", "--user", "rsh"])
+        .args(["--password", PASSWORD, "--query"])
+        .arg(
+            "ALTER TABLE rsh.events_step DELETE WHERE rshoney_session_id = \
+             (SELECT toString(sum(sleepEachRow(1))) FROM numbers(3) SETTINGS max_block_size = 1) \
+             SETTINGS mutations_sync = 0",
+        )
+        .spawn()
+        .map_err(err("send by hand"))?;
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let arriving = store.pending_deletes().await.map_err(err("pending"))?;
+    let registered = client(
+        c,
+        "SELECT count() FROM system.mutations WHERE table = 'events_step' AND NOT is_done",
+    )?;
+    let sent = sender.wait_with_output().map_err(err("sent by hand"))?;
+    if arriving != 1 || registered != "0" || !sent.status.success() {
+        return Err(format!(
+            "arriving {arriving}, registered {registered}, sent {:?}",
+            sent.status
+        ));
+    }
     Ok(())
 }
 
@@ -1299,7 +1324,11 @@ async fn retention_grants(c: &Container) -> R<()> {
          CREATE USER limited IDENTIFIED BY 'limited-test'; \
          GRANT SELECT, INSERT, ALTER, CREATE TABLE, CREATE VIEW ON limited.* TO limited; \
          GRANT SELECT ON system.mutations TO limited; \
-         GRANT SELECT ON system.merges TO limited",
+         GRANT SELECT ON system.merges TO limited; \
+         GRANT SELECT ON system.processes TO limited; \
+         GRANT SELECT ON system.server_settings TO limited; \
+         GRANT SELECT ON system.merge_tree_settings TO limited; \
+         GRANT SELECT ON system.metrics TO limited",
     )?;
     let cfg = ClickHouseConfig {
         database: "limited".into(),
@@ -1341,6 +1370,10 @@ async fn retention_grants(c: &Container) -> R<()> {
         .await
         .map_err(err("start"))?;
     let pending = store.pending_deletes().await.map_err(err("pending"))?;
+    store
+        .delete_preconditions()
+        .await
+        .map_err(err("preconditions"))?;
     store.cancel_deletes().await.map_err(err("cancel"))?;
     client(c, "SYSTEM START MERGES limited.events")?;
     if pending == 0 {
