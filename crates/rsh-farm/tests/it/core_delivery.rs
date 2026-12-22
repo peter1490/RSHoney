@@ -401,7 +401,11 @@ async fn a_decoy_labelled_for_another_node_is_neither_served_nor_fetched() {
     // The default assignment is every decoy that no label gives to another node.
     let node = test.start(test.config()).await;
     let report = node.report().expect("report");
-    assert_eq!(report.added, vec![test.fleet.decoy.to_string()], "{report:?}");
+    assert_eq!(
+        report.added,
+        vec![test.fleet.decoy.to_string()],
+        "{report:?}"
+    );
     assert_eq!(favicon(&node, DECOY2_IP).await, None);
     assert!(
         !test.cp.0.lock().asked.contains(&Sha256Digest::of(&secret)),
@@ -460,7 +464,10 @@ async fn a_version_that_cannot_be_built_is_not_built_again_until_something_chang
     test.publish(
         2,
         vec![decoy],
-        &[(test.fleet.persona, serde_json::to_vec(&broken).expect("json"))],
+        &[(
+            test.fleet.persona,
+            serde_json::to_vec(&broken).expect("json"),
+        )],
         &[v1],
     );
     let report = node.poll_now().await.expect("poll").expect("applied");
@@ -880,9 +887,8 @@ async fn handler_miss(test: &Test, node: &NodeHandle) -> &'static str {
     let addr = node
         .bound(&Endpoint::tcp(decoy_addr(DECOY_IP, 80)))
         .expect("served");
-    let request = format!(
-        "POST /api/diagnostics HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 1\r\n\r\nx"
-    );
+    let request =
+        format!("POST /api/diagnostics HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 1\r\n\r\nx");
     let seen = test.events.messages().len();
     let _ = http_once(addr, request.as_bytes()).await;
     for _ in 0..200 {

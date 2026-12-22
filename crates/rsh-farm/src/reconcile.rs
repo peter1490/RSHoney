@@ -204,9 +204,9 @@ struct Built {
 /// modules are WebAssembly: such a decoy gets no handler host, so none of it runs.
 fn unverified(catalog: &Catalog, decoy: &Decoy) -> bool {
     decoy.profiles.iter().any(|b| {
-        catalog.bundle(&b.profile).is_ok_and(|bundle| {
-            !matches!(bundle.signature(), SignatureStatus::Verified { .. })
-        })
+        catalog
+            .bundle(&b.profile)
+            .is_ok_and(|bundle| !matches!(bundle.signature(), SignatureStatus::Verified { .. }))
     })
 }
 

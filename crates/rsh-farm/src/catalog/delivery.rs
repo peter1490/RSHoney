@@ -38,8 +38,8 @@ use rsh_core::fleet::catalogue::{
 use rsh_core::fleet::signing::{SignedDocument, TrustedKeys};
 use rsh_core::ids::PersonaId;
 use rsh_core::persona::Persona;
-use rsh_profile::{Bundle, SignatureStatus};
 use rsh_profile::spec::ManifestSpec;
+use rsh_profile::{Bundle, SignatureStatus};
 use rsh_world::{FrozenWorld, World};
 
 use super::{Catalog, LoadedPersona};
