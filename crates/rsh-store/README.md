@@ -237,7 +237,10 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   expire non-current versions, an optional storage-class transition, and in the captures
   bucket, expire objects tagged `rsh-retention=expire` after `captures_days`. Captures that
   could be evidence are deleted by the job, which checks flags, cases and holds, not by an
-  untagged rule.
+  untagged rule. `retention_drift` reports every enabled rule that is not exactly one of these,
+  including what the crate never writes (an expiry at a date, a transition of old versions, a
+  size filter, a second action added to one of its rules). A disabled rule is ignored unless it
+  is one of ours, which is then reported as not in place.
 
 ### Actor state
 - The `actor_state` table stores values with an expiry (from `Env` wall-clock time).

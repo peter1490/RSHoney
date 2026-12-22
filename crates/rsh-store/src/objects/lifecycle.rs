@@ -44,6 +44,13 @@ pub enum RuleAction {
         /// Target class.
         storage_class: String,
     },
+    /// Something found in a bucket that this module does not write: an expiry at a date, a
+    /// transition of old versions, a filter on the object size. Reported as drift, never
+    /// applied.
+    Unread {
+        /// The element that was not read.
+        element: String,
+    },
 }
 
 /// One lifecycle rule.
@@ -162,6 +169,7 @@ pub fn render_lifecycle_xml(rules: &[LifecycleRule]) -> String {
                 "<Transition><Days>{days}</Days><StorageClass>{}</StorageClass></Transition>",
                 xml_escape(storage_class)
             )),
+            RuleAction::Unread { .. } => {}
         }
         x.push_str("</Rule>");
     }
@@ -196,8 +204,98 @@ fn number(xml: &str, outer: &str, inner: &str) -> Option<u32> {
     element(element(xml, outer)?, inner)?.trim().parse().ok()
 }
 
+/// The elements a rule this module writes is made of.
+const WRITTEN: [&str; 16] = [
+    "ID",
+    "Status",
+    "Filter",
+    "And",
+    "Prefix",
+    "Tag",
+    "Key",
+    "Value",
+    "Expiration",
+    "Days",
+    "AbortIncompleteMultipartUpload",
+    "DaysAfterInitiation",
+    "NoncurrentVersionExpiration",
+    "NoncurrentDays",
+    "Transition",
+    "StorageClass",
+];
+
+/// The elements a rule of this module holds at most once.
+const ONCE: [&str; 5] = [
+    "Tag",
+    "Expiration",
+    "AbortIncompleteMultipartUpload",
+    "NoncurrentVersionExpiration",
+    "Transition",
+];
+
+/// The longest element name quoted in a report.
+const NAMED: usize = 64;
+
+/// The first thing in `rule` that reading its actions and its filter would pass over.
+fn unread_element(rule: &str) -> Option<String> {
+    let mut seen = [false; ONCE.len()];
+    for tag in rule.split('<').skip(1) {
+        if tag.starts_with(['/', '!', '?']) {
+            continue;
+        }
+        let name = tag
+            .split(|c: char| c == '>' || c == '/' || c.is_whitespace())
+            .next()
+            .unwrap_or_default();
+        // A server may spell out this default.
+        if name == "ExpiredObjectDeleteMarker"
+            && element(rule, name).map(str::trim) == Some("false")
+        {
+            continue;
+        }
+        let repeated = ONCE
+            .iter()
+            .position(|o| *o == name)
+            .and_then(|i| seen.get_mut(i))
+            .is_some_and(|s| std::mem::replace(s, true));
+        if repeated || !WRITTEN.contains(&name) {
+            return Some(name.chars().take(NAMED).collect());
+        }
+    }
+    None
+}
+
+/// The actions of one rule that this module reads.
+fn actions(rule: &str) -> Vec<RuleAction> {
+    let mut out = Vec::new();
+    if let Some(days) = number(rule, "Expiration", "Days") {
+        out.push(RuleAction::Expire { days });
+    }
+    if let Some(days) = number(
+        rule,
+        "AbortIncompleteMultipartUpload",
+        "DaysAfterInitiation",
+    ) {
+        out.push(RuleAction::AbortIncompleteMultipart { days });
+    }
+    if let Some(days) = number(rule, "NoncurrentVersionExpiration", "NoncurrentDays") {
+        out.push(RuleAction::ExpireNoncurrent { days });
+    }
+    if let (Some(days), Some(class)) = (
+        number(rule, "Transition", "Days"),
+        element(rule, "Transition").and_then(|t| element(t, "StorageClass")),
+    ) {
+        out.push(RuleAction::Transition {
+            days,
+            storage_class: xml_text(class.trim()),
+        });
+    }
+    out
+}
+
 /// The enabled rules of a `GetBucketLifecycleConfiguration` document, for comparison with what
-/// was applied. A rule whose action this module does not write is returned as no rule.
+/// was applied. A rule with several actions is returned once for each, and whatever this module
+/// does not write is returned as [`RuleAction::Unread`], so that no rule passes unnoticed.
 pub fn parse_lifecycle_xml(xml: &str) -> Vec<LifecycleRule> {
     let mut rules = Vec::new();
     for rule in xml.split("<Rule>").skip(1) {
@@ -205,36 +303,25 @@ pub fn parse_lifecycle_xml(xml: &str) -> Vec<LifecycleRule> {
         if element(rule, "Status").map(str::trim) != Some("Enabled") {
             continue;
         }
-        let action = if let Some(days) = number(rule, "Expiration", "Days") {
-            RuleAction::Expire { days }
-        } else if let Some(days) = number(
-            rule,
-            "AbortIncompleteMultipartUpload",
-            "DaysAfterInitiation",
-        ) {
-            RuleAction::AbortIncompleteMultipart { days }
-        } else if let Some(days) = number(rule, "NoncurrentVersionExpiration", "NoncurrentDays") {
-            RuleAction::ExpireNoncurrent { days }
-        } else if let (Some(days), Some(class)) = (
-            number(rule, "Transition", "Days"),
-            element(rule, "Transition").and_then(|t| element(t, "StorageClass")),
-        ) {
-            RuleAction::Transition {
-                days,
-                storage_class: xml_text(class.trim()),
-            }
-        } else {
-            continue;
-        };
+        let mut found = actions(rule);
+        match unread_element(rule) {
+            Some(element) => found.push(RuleAction::Unread { element }),
+            None if found.is_empty() => found.push(RuleAction::Unread {
+                element: "Rule".to_owned(),
+            }),
+            None => {}
+        }
         let filter = element(rule, "Filter").unwrap_or(rule);
         let tag = element(filter, "Tag")
             .and_then(|t| Some((xml_text(element(t, "Key")?), xml_text(element(t, "Value")?))));
-        rules.push(LifecycleRule {
-            id: element(rule, "ID").map(xml_text).unwrap_or_default(),
-            prefix: element(filter, "Prefix").map(xml_text).unwrap_or_default(),
-            tag,
+        let id = element(rule, "ID").map(xml_text).unwrap_or_default();
+        let prefix = element(filter, "Prefix").map(xml_text).unwrap_or_default();
+        rules.extend(found.into_iter().map(|action| LifecycleRule {
+            id: id.clone(),
+            prefix: prefix.clone(),
+            tag: tag.clone(),
             action,
-        });
+        }));
     }
     rules
 }
@@ -252,15 +339,22 @@ pub(crate) fn lifecycle_differences(
             r.id
         ));
     }
-    for r in found
-        .iter()
-        .filter(|r| !expected.iter().any(|e| e.id == r.id))
-    {
-        out.push(format!(
-            "{bucket}: the bucket has a lifecycle rule {} the settings do not say",
-            r.id
-        ));
+    for r in found.iter().filter(|r| !expected.contains(r)) {
+        let mut ours = expected.iter().filter(|e| e.id == r.id).peekable();
+        if ours.peek().is_none() {
+            out.push(format!(
+                "{bucket}: the bucket has a lifecycle rule {} the settings do not say",
+                r.id
+            ));
+        } else if ours.any(|e| found.contains(e)) {
+            out.push(format!(
+                "{bucket}: the lifecycle rule {} also does something the settings do not say",
+                r.id
+            ));
+        }
     }
+    // A foreign rule with several actions is one rule.
+    out.dedup();
     out
 }
 
@@ -349,6 +443,71 @@ mod tests {
         ] {
             let _ = parse_lifecycle_xml(text);
         }
+    }
+
+    #[test]
+    fn a_rule_this_module_does_not_write_is_reported_as_drift() {
+        let rules = lifecycle_rules(&RetentionPolicy::default(), ObjectKind::Capture, "");
+        let xml = render_lifecycle_xml(&rules);
+        let differences = |xml: &str| lifecycle_differences("c", &rules, &parse_lifecycle_xml(xml));
+        let added = |rule: &str| {
+            differences(&xml.replace(
+                "</LifecycleConfiguration>",
+                &format!("{rule}</LifecycleConfiguration>"),
+            ))
+        };
+        // A foreign rule that would delete everything on a date.
+        for action in [
+            "<Expiration><Date>2020-01-01T00:00:00Z</Date></Expiration>",
+            "<NoncurrentVersionTransition><NoncurrentDays>1</NoncurrentDays>\
+             <StorageClass>GLACIER</StorageClass></NoncurrentVersionTransition>",
+            "<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>",
+            "<Expiration><Days>1</Days></Expiration><Transition><Days>1</Days>\
+             <StorageClass>GLACIER</StorageClass></Transition>",
+        ] {
+            let found = added(&format!(
+                "<Rule><ID>hand-made</ID><Filter><Prefix></Prefix></Filter>\
+                 <Status>Enabled</Status>{action}</Rule>"
+            ));
+            assert_eq!(found.len(), 1, "{action}: {found:?}");
+            assert!(found[0].contains("hand-made"), "{found:?}");
+        }
+        // The same things added to one of our own rules, which still does what it should.
+        let staging = "<Expiration><Days>1</Days></Expiration>";
+        for more in [
+            "<Transition><Date>2020-01-01T00:00:00Z</Date><StorageClass>GLACIER</StorageClass>\
+             </Transition>",
+            "<Transition><Days>1</Days><StorageClass>GLACIER</StorageClass></Transition>",
+            "<Expiration><Days>2</Days></Expiration>",
+        ] {
+            let found = differences(&xml.replacen(staging, &format!("{staging}{more}"), 1));
+            assert_eq!(found.len(), 1, "{more}: {found:?}");
+            assert!(found[0].contains("rsh-staging also"), "{found:?}");
+        }
+        let sized = xml.replacen(
+            "<Filter>",
+            "<Filter><ObjectSizeGreaterThan>5</ObjectSizeGreaterThan>",
+            1,
+        );
+        assert_eq!(differences(&sized).len(), 1);
+        // Our rule turned into an expiry on a date is not in place.
+        let dated = xml.replacen(
+            staging,
+            "<Expiration><Date>2020-01-01T00:00:00Z</Date></Expiration>",
+            1,
+        );
+        assert_eq!(
+            differences(&dated),
+            ["c: the lifecycle rule rsh-staging is not in place"]
+        );
+        // A default the server spells out changes nothing.
+        let spelled = xml.replacen(
+            staging,
+            "<Expiration><Days>1</Days>\
+             <ExpiredObjectDeleteMarker>false</ExpiredObjectDeleteMarker></Expiration>",
+            1,
+        );
+        assert!(differences(&spelled).is_empty());
     }
 
     #[test]
