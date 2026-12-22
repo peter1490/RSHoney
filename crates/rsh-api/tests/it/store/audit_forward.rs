@@ -11,12 +11,16 @@ use std::time::Duration;
 use common::{Harness, relaxed};
 use http::StatusCode;
 use parking_lot::Mutex;
+use rsh_api::audit::AuditRecord;
 use rsh_api::backend::StoreBackend;
-use rsh_api::backend::audit_forward::{AuditCursor, AuditDestinations, StoreAuditForwarder};
+use rsh_api::backend::audit_forward::{
+    AuditCursor, AuditDestinations, AuditTail, StoreAuditForwarder,
+};
 use rsh_api::backend::lease::{Lease, LeaseRecord};
 use rsh_api::modules::admin::integrations::AuditForwarder;
 use rsh_api::store::Repository;
-use rsh_base::{Env, TestEnv};
+use rsh_base::{BoxFuture, Env, TestEnv};
+use rsh_core::Sha256Digest;
 use rsh_publish::egress::EgressPolicy;
 use rsh_publish::net::Cidr;
 use rsh_publish::sink::http::TlsTrust;
@@ -287,4 +291,141 @@ async fn syslog_receivers_get_one_rfc5424_message_a_record_over_tls() {
         let record: Value = serde_json::from_str(&m[m.find(" {").unwrap() + 1..]).unwrap();
         assert_eq!(record["hash"], params["hash"].as_str());
     }
+}
+
+/// An audit log that can be replaced under the forwarder, as a restore does.
+struct Replaced(Mutex<Vec<AuditRecord>>);
+
+impl AuditTail for Replaced {
+    fn after(&self, seq: u64, limit: usize) -> BoxFuture<'_, Result<Vec<AuditRecord>, String>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .lock()
+                .iter()
+                .filter(|r| r.seq > seq)
+                .take(limit)
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn head(&self) -> BoxFuture<'_, Result<Option<(u64, Sha256Digest)>, String>> {
+        Box::pin(async move { Ok(self.0.lock().last().map(|r| (r.seq, r.hash))) })
+    }
+}
+
+#[tokio::test]
+async fn a_restored_or_rewritten_log_stops_the_destination_until_it_is_reset() {
+    let net = network().await;
+    let env = Arc::new(TestEnv::new(common::START, 21));
+    let backend = Arc::new(StoreBackend::memory(env.clone()));
+    let tail = Arc::new(Replaced(Mutex::new(Vec::new())));
+    let out = AuditDestinations {
+        https: net.delivery(false).client,
+        policy: EgressPolicy::default(),
+        trust: TlsTrust::default(),
+    };
+    let forwarder = Arc::new(StoreAuditForwarder::new(tail.clone(), out, env.clone()));
+    let port = forwarder.clone();
+    let h = Harness::build_on(backend.clone(), relaxed(), move |b| {
+        b.with_port::<dyn AuditForwarder>(port)
+    })
+    .await;
+    let w = World { env, h, forwarder };
+    let id = w
+        .integration(&net.url("hooks.zz", "/audit"), json!({"token": TOKEN}))
+        .await;
+    for i in 0..12 {
+        w.act(&format!("a{i}")).await;
+    }
+    let all = backend.audit_log().after(0, 1000).await.unwrap();
+    assert!(all.len() >= 12);
+    let sent = || -> Vec<u64> {
+        net.receiver
+            .take()
+            .iter()
+            .flat_map(|g| lines(&g.body))
+            .map(|r| r["seq"].as_u64().unwrap())
+            .collect()
+    };
+    let lease = w.lease();
+    let admin = w.h.token("ada", &["admin"]);
+    let state =
+        async || w.h.get(&format!("{INT}/{id}"), &admin).await.json["audit_forwarding"].clone();
+
+    *tail.0.lock() = all[..10].to_vec();
+    w.pass(&lease).await;
+    assert_eq!(sent(), (1..=10).collect::<Vec<_>>());
+    assert_eq!(state().await["stopped"], false);
+
+    // Restored from an older backup.
+    *tail.0.lock() = all[..8].to_vec();
+    assert_eq!(w.pass(&lease).await, (0, 1));
+    assert!(sent().is_empty());
+    let shown = state().await;
+    assert_eq!(shown["stopped"], true, "{shown}");
+    assert_eq!(shown["last_seq"], 10);
+    let problem = shown["problem"].as_str().unwrap();
+    assert!(problem.contains("no longer in the log"), "{problem}");
+
+    // It grows past what was sent again: still stopped, nothing skipped in silence.
+    let mut rewritten = all[..12].to_vec();
+    rewritten[10].prev_hash = Sha256Digest([9; 32]);
+    *tail.0.lock() = rewritten;
+    assert_eq!(w.pass(&lease).await, (0, 1));
+    assert!(sent().is_empty());
+
+    // A reset sends the log from its first record, and stops again where it does not follow.
+    let r =
+        w.h.post(
+            &format!("{INT}/{id}/audit-forwarding/reset"),
+            &admin,
+            json!({"reason": "restored from a backup"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    w.h.contract().check("resetAuditForwarding", &r);
+    assert_eq!(r.json["audit_forwarding"]["stopped"], false, "{}", r.text());
+    w.pass(&lease).await;
+    assert_eq!(sent(), (1..=10).collect::<Vec<_>>());
+    let shown = state().await;
+    assert_eq!(shown["stopped"], true, "{shown}");
+    let problem = shown["problem"].as_str().unwrap();
+    assert!(
+        problem.contains("does not continue at record 11"),
+        "{problem}"
+    );
+}
+
+#[tokio::test]
+async fn a_destination_that_refuses_a_batch_shows_where_it_is_stuck() {
+    let net = network().await;
+    let out = AuditDestinations {
+        https: net.delivery(false).client,
+        policy: EgressPolicy::default(),
+        trust: TlsTrust::default(),
+    };
+    let w = world(out).await;
+    let id = w
+        .integration(&net.url("hooks.zz", "/audit"), json!({"token": TOKEN}))
+        .await;
+    net.receiver.answers.lock().push_back(400);
+    assert_eq!(w.pass(&w.lease()).await, (0, 1));
+    let admin = w.h.token("ada", &["admin"]);
+    let r = w.h.get(&format!("{INT}/{id}"), &admin).await;
+    w.h.contract().check("getIntegration", &r);
+    let shown = &r.json["audit_forwarding"];
+    assert_eq!(shown["failures"], 1, "{shown}");
+    assert_eq!(shown["stopped"], false);
+    let problem = shown["problem"].as_str().unwrap();
+    assert!(problem.starts_with("stuck at record 1: "), "{problem}");
+    assert!(problem.contains("400"), "{problem}");
+    let r = w.h.get(INT, &admin).await;
+    assert_eq!(
+        r.json["items"][0]["audit_forwarding"]["failures"],
+        1,
+        "{}",
+        r.text()
+    );
 }

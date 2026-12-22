@@ -25,12 +25,14 @@ use serde_json::json;
 
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
+use crate::backend::audit_forward::AuditCursor;
 use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::IntegrationId;
 use crate::list::export::ListSource;
 use crate::list::{FieldSet, ListQuery, PageOut};
 use crate::macros::api_enum;
+use crate::modules::sharing::check_text;
 use crate::store::{Repository, Versioned};
 
 /// Sends the audit log to the integrations that ask for it (`forward_audit`). Without one, an
@@ -189,6 +191,60 @@ pub struct SecretState {
     pub updated_by: String,
 }
 
+/// Where the audit log stands with one destination.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ForwardingStatus {
+    /// Last record the destination took (0: none yet).
+    pub last_seq: u64,
+    /// When it took records last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<Timestamp>,
+    /// Failures since the last success.
+    pub failures: u32,
+    /// What went wrong last: it names the record forwarding is stuck at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// Nothing more is sent until the destination is reset: the log no longer continues what
+    /// was sent.
+    pub stopped: bool,
+}
+
+impl From<&AuditCursor> for ForwardingStatus {
+    fn from(c: &AuditCursor) -> Self {
+        Self {
+            last_seq: c.seq,
+            sent_at: c.sent_at,
+            failures: c.failures,
+            problem: c.problem.clone(),
+            stopped: c.stopped.is_some(),
+        }
+    }
+}
+
+/// The body of `resetAuditForwarding`.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditForwardingReset {
+    /// Why (1–500 characters).
+    pub reason: String,
+}
+
+/// `view` with where its audit forwarding stands, for a destination that forwards.
+async fn with_forwarding(
+    cursors: Option<&Arc<dyn Repository<AuditCursor>>>,
+    mut view: IntegrationView,
+) -> Result<IntegrationView, ApiError> {
+    if view.forward_audit
+        && let Some(cursors) = cursors
+    {
+        view.audit_forwarding = cursors
+            .get(&view.id.to_string())
+            .await?
+            .map(|c| ForwardingStatus::from(&c.value));
+    }
+    Ok(view)
+}
+
 /// An integration as served: no secret, only whether each is set.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct IntegrationView {
@@ -209,6 +265,10 @@ pub struct IntegrationView {
     pub settings: BTreeMap<String, String>,
     /// Secrets that are set.
     pub secrets: BTreeMap<String, SecretState>,
+    /// Where its audit forwarding stands (absent until something was tried, and on an
+    /// integration that does not forward).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_forwarding: Option<ForwardingStatus>,
     /// Creation.
     pub created_at: Timestamp,
     /// Creator.
@@ -235,6 +295,7 @@ impl IntegrationView {
             enabled: r.enabled,
             forward_audit: r.forward_audit,
             settings: r.settings.clone(),
+            audit_forwarding: None,
             secrets: r
                 .secrets
                 .iter()
@@ -475,12 +536,20 @@ fn approval_needed(what: &str) -> ApiError {
 
 pub(super) async fn list(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
     let repo = repo(&ctx)?;
+    let cursors = ctx.state.port::<dyn Repository<AuditCursor>>();
     let source: Arc<dyn ListSource<IntegrationView>> = Arc::new(
         move |q: ListQuery| -> BoxFuture<'static, Result<PageOut<IntegrationView>, ApiError>> {
             let repo = repo.clone();
+            let cursors = cursors.clone();
             Box::pin(async move {
-                let page = repo.list(&q).await?;
-                Ok(page.map(|(_, v)| IntegrationView::of(&v)))
+                let mut page = repo
+                    .list(&q)
+                    .await?
+                    .map(|(_, v)| IntegrationView::of(&v));
+                for item in &mut page.items {
+                    *item = with_forwarding(cursors.as_ref(), item.clone()).await?;
+                }
+                Ok(page)
             })
         },
     );
@@ -541,6 +610,46 @@ pub(super) async fn get(
     ApiPath(id): ApiPath<IntegrationId>,
 ) -> Result<Response, ApiError> {
     let out = IntegrationView::of(&load(&ctx, id).await?);
+    let cursors = ctx.state.port::<dyn Repository<AuditCursor>>();
+    let out = with_forwarding(cursors.as_ref(), out).await?;
+    Ok(tagged(StatusCode::OK, &out.etag.clone(), &out))
+}
+
+pub(super) async fn reset_forwarding(
+    ctx: Ctx,
+    ApiPath(id): ApiPath<IntegrationId>,
+    ApiJson(body): ApiJson<AuditForwardingReset>,
+) -> Result<Response, ApiError> {
+    check_text("reason", &body.reason, 1, 500)?;
+    ctx.port::<dyn AuditForwarder>()?;
+    let cur = load(&ctx, id).await?;
+    if !cur.value.forwarding() {
+        return Err(ApiError::new(ErrorCode::Conflict)
+            .detail("this integration does not forward the audit log"));
+    }
+    let cursors = ctx.port::<dyn Repository<AuditCursor>>()?;
+    let key = id.to_string();
+    let before = cursors.get(&key).await?;
+    ctx.audit_write(
+        AuditEvent::object(KIND, id)
+            .action("integrations.audit_forwarding.reset")
+            .detail(json!({
+                "reason": body.reason.trim(),
+                "was": before.as_ref().map(|b| ForwardingStatus::from(&b.value)),
+            })),
+    )
+    .await?;
+    match before {
+        Some(v) => {
+            cursors
+                .update(&key, v.revision, AuditCursor::beginning())
+                .await?;
+        }
+        None => {
+            cursors.insert(&key, AuditCursor::beginning()).await?;
+        }
+    }
+    let out = with_forwarding(Some(&cursors), IntegrationView::of(&cur)).await?;
     Ok(tagged(StatusCode::OK, &out.etag.clone(), &out))
 }
 

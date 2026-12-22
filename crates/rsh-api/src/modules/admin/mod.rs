@@ -208,6 +208,28 @@ fn integration_routes(r: &mut Registrar) {
         i::replace,
     );
     r.add(
+        Op::post(
+            "/api/v1/admin/integrations/{id}/audit-forwarding/reset",
+            "resetAuditForwarding",
+            MANAGE,
+        )
+        .summary("Send the audit log to a destination again, from its first record")
+        .describe(
+            "A destination is stopped when the log no longer continues what was sent to it (a \
+             restore, a cut, a rewrite): see `audit_forwarding` on the integration. A reset \
+             sends every record of the log as it is stored now, so the receiver sees what \
+             changed.",
+        )
+        .path_param::<IntegrationId>("id", iid)
+        .body::<i::AuditForwardingReset>()
+        .body_example(json!({"reason": "restored from last night's backup"}))
+        .ok::<i::IntegrationView>(200, "The integration.")
+        .etag()
+        .error(ErrorCode::Conflict)
+        .error(crate::error::ErrorCode::NotConfigured),
+        i::reset_forwarding,
+    );
+    r.add(
         Op::delete(
             "/api/v1/admin/integrations/{id}",
             "deleteIntegration",

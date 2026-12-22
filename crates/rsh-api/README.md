@@ -290,13 +290,17 @@ header, else the secret `token` as `Bearer`), or over `tls://host:port` (`siem`)
 `facility`, default 13, `hostname`, `app_name`, `sd_id`). At least once: a cursor per
 integration (`audit_cursor`) moves after the destination took the records (HTTPS 2xx; syslog has
 no acknowledgement, a completed write counts), so a failure sends them again after a pause of up
-to five minutes. A new destination gets the whole log, unless its setting `start` is `now`. A
-record that does not follow the one sent before is sent and reported (log, cursor `problem`); a
-log shorter than what was sent stops that destination with a problem. A record over 60 KiB goes
-without its `detail` (`detail_omitted`). Only addresses outbound delivery may reach are used
-(`allow_networks`, `deny_networks`, `ca_file`); one process forwards at a time (lease). Creating
-or enabling a forwarding integration without an endpoint is refused. The cursor and its problem
-are not served by the API yet.
+to five minutes. A new destination gets the whole log, unless its setting `start` is `now`.
+Before each batch the record sent last must still be in the log with the hash it had, and each
+new record must follow the one before. A restored, cut or rewritten log stops the destination
+until an administrator calls `resetAuditForwarding`, which sends the log again from its first
+record (also for a `start = "now"` destination; receivers tell records apart by `seq` and
+`hash`). `audit_forwarding` on the integration shows the last record taken, the failures, what
+went wrong ("stuck at record N: …", so a destination that refuses a batch with a 4xx is seen)
+and whether it is stopped. A record over 60 KiB goes without its `detail` (`detail_omitted`).
+Only addresses outbound delivery may reach are used (`allow_networks`, `deny_networks`,
+`ca_file`); one process forwards at a time (lease). Creating or enabling a forwarding
+integration without an endpoint is refused.
 
 Verified against local TLS receivers (HTTPS and syslog) in tests, not against a SIEM product.
 

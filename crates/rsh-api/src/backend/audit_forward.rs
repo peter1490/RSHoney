@@ -11,8 +11,11 @@
 //!   minutes.
 //! * **From the start.** A new destination gets the whole log, so that it can check the chain
 //!   from its first record; the plain setting `start = "now"` begins at the current head.
-//! * **The chain.** Records carry `prev_hash` and `hash`. A record that does not follow the
-//!   one sent before is sent all the same (the receiver must see it) and said as a problem.
+//! * **The chain.** Records carry `prev_hash` and `hash`. Before each batch the record sent last
+//!   must still be in the log with the hash it was sent with, and every new record must follow
+//!   the one before. A log that was restored, cut or rewritten stops the destination until an
+//!   administrator resets it, which sends the whole log again. The state is served on the
+//!   integration.
 //! * Addresses are those outbound delivery may reach (`[delivery]`: `allow_networks`,
 //!   `deny_networks`, `ca_file`).
 //!
@@ -77,6 +80,27 @@ pub struct AuditCursor {
     pub retry_at: Option<Timestamp>,
     /// What went wrong last, or what the chain showed.
     pub problem: Option<String>,
+    /// Why nothing more is sent until the destination is reset.
+    #[serde(default)]
+    pub stopped: Option<String>,
+}
+
+/// Longest problem kept: it can quote the destination.
+const MAX_PROBLEM: usize = 300;
+
+impl AuditCursor {
+    /// A destination that has taken nothing: it gets the log from its first record.
+    pub fn beginning() -> Self {
+        Self {
+            seq: 0,
+            hash: Sha256Digest([0; 32]),
+            sent_at: None,
+            failures: 0,
+            retry_at: None,
+            problem: None,
+            stopped: None,
+        }
+    }
 }
 
 /// Reads the chain forward, from where a destination stands.
@@ -271,15 +295,31 @@ impl StoreAuditForwarder {
             Some("now") => self.tail.head().await?,
             Some(_) => return Err("the setting `start` is `beginning` or `now`".to_owned()),
         };
-        let (seq, hash) = head.unwrap_or((0, Sha256Digest([0; 32])));
-        Ok(AuditCursor {
-            seq,
-            hash,
-            sent_at: None,
-            failures: 0,
-            retry_at: None,
-            problem: None,
-        })
+        let mut cursor = AuditCursor::beginning();
+        if let Some((seq, hash)) = head {
+            (cursor.seq, cursor.hash) = (seq, hash);
+        }
+        Ok(cursor)
+    }
+
+    /// Records that nothing more is sent to the destination of `key`, and why.
+    async fn stop(
+        &self,
+        ports: &Ports,
+        key: &str,
+        revision: u64,
+        mut cursor: AuditCursor,
+        why: String,
+    ) -> Result<u64, String> {
+        tracing::error!(integration = %key, why, "audit forwarding stopped until reset");
+        cursor.problem = Some(why.clone());
+        cursor.stopped = Some(why.clone());
+        ports
+            .cursors
+            .update(key, revision, cursor)
+            .await
+            .map_err(|e| e.to_string())?;
+        Err(why)
     }
 
     async fn forward(
@@ -298,6 +338,9 @@ impl StoreAuditForwarder {
                 (v.value, v.revision)
             }
         };
+        if let Some(why) = cursor.stopped {
+            return Err(why);
+        }
         let mut sent = 0u64;
         let now = Timestamp::now(self.env.as_ref());
         if cursor.retry_at.is_some_and(|at| at > now) {
@@ -311,19 +354,41 @@ impl StoreAuditForwarder {
             {
                 return Ok(sent);
             }
+            if cursor.seq > 0 {
+                let there = self.tail.after(cursor.seq.saturating_sub(1), 1).await?;
+                if !there
+                    .first()
+                    .is_some_and(|r| r.seq == cursor.seq && r.hash == cursor.hash)
+                {
+                    let why = format!(
+                        "record {} that was sent is no longer in the log as it was sent: the log \
+                         was restored, cut or rewritten",
+                        cursor.seq
+                    );
+                    return self.stop(ports, &key, revision, cursor, why).await;
+                }
+            }
             let mut records = self.tail.after(cursor.seq, READ).await?;
             if records.is_empty() {
-                // A log shorter than what was sent was restored or cut.
-                if let Some((head, _)) = self.tail.head().await?
-                    && head < cursor.seq
-                {
-                    return Err(format!(
-                        "the audit log ends at {head}, before record {} that was sent",
-                        cursor.seq
-                    ));
-                }
                 break;
             }
+            // Only what follows what was sent goes out.
+            let mut next = (cursor.seq, cursor.hash);
+            let follows = records
+                .iter()
+                .take_while(|r| {
+                    let follows = r.seq == next.0.saturating_add(1) && r.prev_hash == next.1;
+                    if follows {
+                        next = (r.seq, r.hash);
+                    }
+                    follows
+                })
+                .count();
+            if let Some(broken) = records.get(follows).filter(|_| follows == 0) {
+                let why = format!("the chain does not continue at record {}", broken.seq);
+                return self.stop(ports, &key, revision, cursor, why).await;
+            }
+            records.truncate(follows);
             let lines: Vec<Value> = records.iter().map(line).collect();
             let taken = match i.endpoint.as_deref() {
                 Some(e) if e.starts_with("https://") => {
@@ -338,7 +403,9 @@ impl StoreAuditForwarder {
                 Err(why) => {
                     cursor.failures = cursor.failures.saturating_add(1);
                     cursor.retry_at = now.checked_add(backoff(cursor.failures));
-                    cursor.problem = Some(why.clone());
+                    let stuck = cursor.seq.saturating_add(1);
+                    let problem = format!("stuck at record {stuck}: {why}");
+                    cursor.problem = Some(problem.chars().take(MAX_PROBLEM).collect());
                     ports
                         .cursors
                         .update(&key, revision, cursor)
@@ -351,21 +418,7 @@ impl StoreAuditForwarder {
             let Some(last) = records.last() else {
                 break;
             };
-            let broken = records
-                .iter()
-                .try_fold((cursor.seq, cursor.hash), |(seq, hash), r| {
-                    if r.seq == seq.saturating_add(1) && r.prev_hash == hash {
-                        Ok((r.seq, r.hash))
-                    } else {
-                        Err(r.seq)
-                    }
-                });
-            if let Err(at) = broken {
-                tracing::error!(integration = %i.id, seq = at, "the audit chain does not continue");
-                cursor.problem = Some(format!("the chain does not continue at record {at}"));
-            } else {
-                cursor.problem = None;
-            }
+            cursor.problem = None;
             cursor.seq = last.seq;
             cursor.hash = last.hash;
             cursor.sent_at = Some(now);

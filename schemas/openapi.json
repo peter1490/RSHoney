@@ -4470,6 +4470,20 @@
         ],
         "type": "object"
       },
+      "AuditForwardingReset": {
+        "additionalProperties": false,
+        "description": "The body of `resetAuditForwarding`.",
+        "properties": {
+          "reason": {
+            "description": "Why (1–500 characters).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
       "AuditObject": {
         "additionalProperties": false,
         "description": "The object acted on.",
@@ -14488,6 +14502,51 @@
         ],
         "type": "string"
       },
+      "ForwardingStatus": {
+        "description": "Where the audit log stands with one destination.",
+        "properties": {
+          "failures": {
+            "description": "Failures since the last success.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_seq": {
+            "description": "Last record the destination took (0: none yet).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "problem": {
+            "description": "What went wrong last: it names the record forwarding is stuck at.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sent_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it took records last."
+          },
+          "stopped": {
+            "description": "Nothing more is sent until the destination is reset: the log no longer continues what\nwas sent.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "last_seq",
+          "failures",
+          "stopped"
+        ],
+        "type": "object"
+      },
       "FrameDirection": {
         "description": "Direction of a frame.\n\n* `client_to_server`: From the attacker to the decoy.\n* `server_to_client`: From the decoy to the attacker.",
         "enum": [
@@ -16817,6 +16876,17 @@
       "IntegrationView": {
         "description": "An integration as served: no secret, only whether each is set.",
         "properties": {
+          "audit_forwarding": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ForwardingStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where its audit forwarding stands (absent until something was tried, and on an\nintegration that does not forward)."
+          },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp",
             "description": "Creation."
@@ -39500,6 +39570,252 @@
           "approval_required",
           "precondition_failed",
           "precondition_required",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "not_configured",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/admin/integrations/{id}/audit-forwarding/reset": {
+      "post": {
+        "description": "A destination is stopped when the log no longer continues what was sent to it (a restore, a cut, a rewrite): see `audit_forwarding` on the integration. A reset sends every record of the log as it is stored now, so the receiver sees what changed.\n\nRequires `admin.manage` (admin).",
+        "operationId": "resetAuditForwarding",
+        "parameters": [
+          {
+            "description": "Integration identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/IntegrationId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "reason": "restored from last night's backup"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/AuditForwardingReset"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrationView"
+                }
+              }
+            },
+            "description": "The integration.",
+            "headers": {
+              "ETag": {
+                "description": "Entity tag of the returned revision; send it in If-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not implemented: `not_configured`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Send the audit log to a destination again, from its first record",
+        "tags": [
+          "admin"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
           "rate_limited",
           "internal",
           "audit_missing",

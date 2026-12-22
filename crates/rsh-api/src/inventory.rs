@@ -336,6 +336,7 @@ pub const REFUSALS: &[(Capability, &[Refusal])] = &[
         &[
             only("createIntegration", "forward_audit", "true"),
             only("replaceIntegration", "forward_audit", "true"),
+            all("resetAuditForwarding"),
         ],
     ),
     (

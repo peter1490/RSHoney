@@ -665,6 +665,14 @@ fn request(
             json!({"name": "SIEM 2", "kind": "siem", "endpoint": "https://siem.example.org/in",
                    "forward_audit": true}),
         ),
+        ("resetAuditForwarding", _) => post(
+            ADA,
+            format!(
+                "/api/v1/admin/integrations/{}/audit-forwarding/reset",
+                local().integration.0
+            ),
+            json!({"reason": "the log was restored"}),
+        ),
         ("replaceIntegration", _) => put(
             ADA,
             format!("/api/v1/admin/integrations/{}", local().integration.0),
