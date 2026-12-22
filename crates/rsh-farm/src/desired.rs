@@ -203,15 +203,42 @@ impl HttpsSource {
 
     /// One `GET` with the node token and `headers`, bounded in time and size.
     pub(crate) async fn get(&self, headers: &[(&str, String)]) -> Result<Vec<u8>, FarmError> {
+        let answer = self.send(&self.url, headers, None, self.max).await?;
+        let status = answer.status;
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(FarmError::NodeToken(format!(
+                "the control plane refused this node's token (HTTP {})",
+                status.as_u16()
+            )));
+        }
+        if !status.is_success() {
+            return Err(FarmError::Pull(format!("HTTP {status}")));
+        }
+        answer.body.ok_or_else(|| {
+            FarmError::DesiredState(format!("document larger than {} bytes", self.max))
+        })
+    }
+
+    /// One request to `url` (on the same control plane) with the node token, bounded in time:
+    /// a `POST` of `body` when there is one, else a `GET`. The body of a success answer is
+    /// read up to `max` bytes.
+    pub(crate) async fn send(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        body: Option<Vec<u8>>,
+        max: usize,
+    ) -> Result<Answer, FarmError> {
         let token = read_node_token(&self.token_file)?;
         let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| FarmError::NodeToken("not a valid header value".into()))?;
         auth.set_sensitive(true);
         drop(token);
-        let mut request = self
-            .client
-            .get(&self.url)
-            .header(reqwest::header::AUTHORIZATION, auth);
+        let mut request = match body {
+            Some(body) => self.client.post(url).body(body),
+            None => self.client.get(url),
+        }
+        .header(reqwest::header::AUTHORIZATION, auth);
         for (name, value) in headers {
             request = request.header(*name, value);
         }
@@ -220,14 +247,19 @@ impl HttpsSource {
             .await
             .map_err(|e| FarmError::Pull(e.without_url().to_string()))?;
         let status = resp.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(FarmError::NodeToken(format!(
-                "the control plane refused this node's token (HTTP {})",
-                status.as_u16()
-            )));
-        }
-        if !resp.status().is_success() {
-            return Err(FarmError::Pull(format!("HTTP {}", resp.status())));
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let mut answer = Answer {
+            status,
+            retry_after,
+            body: Some(Vec::new()),
+        };
+        // What an error answer says is not used.
+        if !status.is_success() {
+            return Ok(answer);
         }
         let mut body = Vec::new();
         while let Some(chunk) = resp
@@ -235,16 +267,24 @@ impl HttpsSource {
             .await
             .map_err(|e| FarmError::Pull(format!("body: {}", e.without_url())))?
         {
-            if body.len().saturating_add(chunk.len()) > self.max {
-                return Err(FarmError::DesiredState(format!(
-                    "document larger than {} bytes",
-                    self.max
-                )));
+            if body.len().saturating_add(chunk.len()) > max {
+                answer.body = None;
+                return Ok(answer);
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(body)
+        answer.body = Some(body);
+        Ok(answer)
     }
+}
+
+/// One answer of the control plane.
+pub(crate) struct Answer {
+    pub status: reqwest::StatusCode,
+    /// `Retry-After`, in seconds, when the server named it so.
+    pub retry_after: Option<u64>,
+    /// The body of a success answer (empty for another); `None` when it is over the bound.
+    pub body: Option<Vec<u8>>,
 }
 
 /// A verified desired state and the raw document it came from.

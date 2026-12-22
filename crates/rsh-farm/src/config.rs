@@ -246,6 +246,39 @@ pub struct CatalogConfig {
     /// Directory of `<kind>/<name>.<ext>` service descriptors.
     #[serde(default)]
     pub descriptors_dir: Option<PathBuf>,
+    /// What the control plane delivers (the signed node catalogue). Used when
+    /// `desired_state.url` and `node.state_dir` are set.
+    #[serde(default)]
+    pub delivery: DeliveryConfig,
+}
+
+/// Limits on what is pulled from the control plane beside the desired state: the personas and
+/// profile releases the signed node catalogue names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DeliveryConfig {
+    /// Pull the node catalogue and its content.
+    pub enabled: bool,
+    /// Largest single object (a persona, or one file of a release).
+    pub max_file_bytes: u64,
+    /// Largest release, all its files together.
+    pub max_release_bytes: u64,
+    /// Most files in a release.
+    pub max_files: usize,
+    /// Most bytes of delivered content kept under `node.state_dir`.
+    pub max_store_bytes: u64,
+}
+
+impl Default for DeliveryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_file_bytes: 16 * 1024 * 1024,
+            max_release_bytes: 64 * 1024 * 1024,
+            max_files: 2000,
+            max_store_bytes: 512 * 1024 * 1024,
+        }
+    }
 }
 
 impl Default for CatalogConfig {
@@ -269,6 +302,7 @@ impl Default for CatalogConfig {
             ntlm_by_profile: BTreeMap::new(),
             descriptors: BTreeMap::new(),
             descriptors_dir: None,
+            delivery: DeliveryConfig::default(),
         }
     }
 }

@@ -28,6 +28,7 @@ use rsh_bus::{
     StreamSpec, Telemetry, Topology,
 };
 use rsh_core::Timestamp;
+use rsh_core::fleet::catalogue::NodeReport;
 use rsh_core::fleet::{DesiredState, FleetIssue};
 use rsh_core::ports::EventSink;
 use rsh_profile::{MemoryStateStore, StateStore};
@@ -43,6 +44,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::budget::{Budgets, Refusal as BudgetRefusal};
 use crate::catalog::Catalog;
+use crate::catalog::delivery::{CatalogueSource, Delivery, HttpsCatalogueSource, Wanted};
 use crate::config::{BusKind, FrontendKind, NodeConfig, OverBudget, RecorderSink, StateKind};
 use crate::datagram::{InFlight, InFlightRefusal};
 use crate::decoy::BuiltDecoy;
@@ -68,6 +70,45 @@ use crate::shared::handlers::ScriptHandlers;
 use crate::shared::honeytokens::NodeHoneytokens;
 use crate::shared::state::KvStateStore;
 use crate::twin::{FarmRecorderObserver, TwinGate, TwinManager};
+
+/// Whether applying a state asks the control plane for its content.
+#[derive(Clone, Copy)]
+enum Content {
+    /// What is stored or local (the last good state at start).
+    Stored,
+    /// Fetch what is missing, and report.
+    Fetch,
+}
+
+/// What fetches the node catalogue, when the node has a control plane and a state directory.
+pub(crate) fn node_catalogue(
+    config: &NodeConfig,
+    source: Option<Arc<dyn CatalogueSource>>,
+    catalog: &Arc<Catalog>,
+    env: &Arc<dyn Env>,
+) -> Result<Option<Delivery>, FarmError> {
+    if !config.catalog.delivery.enabled || (source.is_none() && config.desired_state.url.is_none())
+    {
+        return Ok(None);
+    }
+    let Some(state_dir) = &config.node.state_dir else {
+        tracing::warn!(
+            "no node.state_dir: the node catalogue is not pulled; personas and bundles come from local files"
+        );
+        return Ok(None);
+    };
+    let source = match source {
+        Some(source) => source,
+        None => Arc::new(HttpsCatalogueSource::new(&config.desired_state)?),
+    };
+    Ok(Some(Delivery::new(
+        source,
+        catalog.clone(),
+        trusted_keys(&config.desired_state)?,
+        state_dir,
+        env.clone(),
+    )))
+}
 
 /// Name of the in-memory event stream.
 pub const EVENT_STREAM: &str = "RSH_FARM_EVENTS";
@@ -103,6 +144,9 @@ pub struct NodeOptions {
     pub sources: Option<Vec<Arc<dyn StateSource>>>,
     /// Kill-list source (instead of `safety.kill_list` / the URL beside `desired_state.url`).
     pub kill_source: Option<Arc<dyn KillListSource>>,
+    /// Node catalogue source (instead of the routes beside `desired_state.url`). Used when
+    /// `catalog.delivery` is enabled and the node has a state directory.
+    pub catalogue_source: Option<Arc<dyn CatalogueSource>>,
     /// Extra or replacement services.
     pub services: Vec<Arc<dyn Service>>,
     /// Extra containment probes for the twin pool.
@@ -130,6 +174,7 @@ impl NodeOptions {
             frontend: None,
             sources: None,
             kill_source: None,
+            catalogue_source: None,
             services: Vec::new(),
             twin_probes: Vec::new(),
             twin_driver: None,
@@ -228,6 +273,7 @@ struct Inner {
     /// Generation of the newest desired state whose stops were applied.
     stops: Mutex<u64>,
     twins: Option<Arc<TwinManager>>,
+    delivery: Option<Arc<Delivery>>,
     stop_accepting: CancellationToken,
     stop_loops: CancellationToken,
     sessions: CancellationToken,
@@ -622,6 +668,8 @@ impl Node {
             config.node.state_dir.clone(),
             env.clone(),
         )?);
+        let delivery = node_catalogue(&config, options.catalogue_source.clone(), &catalog, &env)?
+            .map(Arc::new);
         let mut registry = Registry::builtin();
         for s in options.services {
             registry = registry.with(s);
@@ -748,6 +796,7 @@ impl Node {
             applying: tokio::sync::Mutex::new(()),
             stops: Mutex::new(0),
             twins,
+            delivery,
             stop_accepting: CancellationToken::new(),
             stop_loops: CancellationToken::new(),
             sessions,
@@ -765,9 +814,13 @@ impl Node {
             }
             inner.poll_kills().await;
         }
-        // Desired state: the last good one first, then the freshest available.
+        // Desired state: the last good one first (with the content stored for it, without
+        // asking the control plane), then the freshest available.
+        if let Some(delivery) = &inner.delivery {
+            Box::pin(delivery.load_stored()).await;
+        }
         if let Some(v) = last_good {
-            inner.apply(&v).await;
+            inner.apply(&v, Content::Stored).await;
         }
         if let Err(e) = inner.poll().await {
             tracing::warn!(error = %e, "no fresh desired state at start; serving the last good one");
@@ -917,12 +970,51 @@ impl Inner {
         state.validate(Timestamp::now(self.env.as_ref()))
     }
 
-    async fn apply(&self, v: &Verified) -> ReconcileReport {
+    /// Fetches what the decoys of `state` on this node refer to; whether that changed what
+    /// their builds would take.
+    async fn deliver(&self, state: &DesiredState) -> bool {
+        let Some(delivery) = &self.delivery else {
+            return false;
+        };
+        let issues = self.issues(state);
+        let name = &self.config.node.name;
+        let (served, _) = select(state, &issues, name, self.config.node.assignment);
+        let wanted = Wanted::of(served);
+        // A slow control plane does not hold up the shutdown.
+        tokio::select! {
+            changed = delivery.sync(&wanted) => changed,
+            () = self.stop_accepting.cancelled() => false,
+        }
+    }
+
+    /// Tells the control plane what this node runs and what it could not get.
+    async fn report_content(&self) {
+        let Some(delivery) = &self.delivery else {
+            return;
+        };
+        let status = delivery.status().await;
+        let report = NodeReport {
+            desired_generation: self.state.lock().as_ref().map(|s| s.generation),
+            catalogue_generation: status.generation,
+            releases: self.reconciler.releases_in_use(),
+            problems: status.problems,
+            failed: self.reconciler.build_failures(),
+        };
+        tokio::select! {
+            () = delivery.report(report) => {}
+            () = self.stop_accepting.cancelled() => {}
+        }
+    }
+
+    async fn apply(&self, v: &Verified, content: Content) -> ReconcileReport {
         let state = &v.state;
         let issues = self.issues(state);
         // Stops first: they wait for no pool resizing, tunnel change or build.
         self.apply_stops(state, &issues).await;
-        let _applying = self.applying.lock().await;
+        let applying = self.applying.lock().await;
+        if matches!(content, Content::Fetch) {
+            Box::pin(self.deliver(state)).await;
+        }
         let newer = self
             .state
             .lock()
@@ -955,27 +1047,36 @@ impl Inner {
         self.desired.lock().await.mark_applied(v);
         *self.state.lock() = Some(Arc::new(state.clone()));
         self.applied.store(true, Ordering::Release);
+        drop(applying);
+        if matches!(content, Content::Fetch) {
+            Box::pin(self.report_content()).await;
+        }
         report
     }
 
     /// Reconciles the current desired state again when a running decoy's inputs changed on
-    /// disk (persona, bundle, or a catalogue document its services read). Returns the report
-    /// when something was rebuilt.
+    /// disk (persona, bundle, or a catalogue document its services read) or the control plane
+    /// delivered other content. Returns the report when something was reconciled.
     async fn reload(&self) -> Option<ReconcileReport> {
-        let _applying = self.applying.lock().await;
+        let applying = self.applying.lock().await;
         if self.stop_accepting.is_cancelled() {
             return None;
         }
+        let state = self.state.lock().clone()?;
+        let delivered = Box::pin(self.deliver(&state)).await;
         let stale = self.reconciler.stale().await;
-        if stale.is_empty() {
+        if (!delivered && stale.is_empty()) || self.stop_accepting.is_cancelled() {
+            drop(applying);
+            Box::pin(self.report_content()).await;
             return None;
         }
-        let state = self.state.lock().clone()?;
-        tracing::info!(decoys = ?stale, "catalogue documents changed; rebuilding");
+        tracing::info!(decoys = ?stale, delivered, "catalogue content changed; rebuilding");
         let issues = self.issues(&state);
         self.apply_stops(&state, &issues).await;
         let report = self.reconciler.apply(&state, &issues).await;
         self.safety.sync(&self.reconciler.table());
+        drop(applying);
+        Box::pin(self.report_content()).await;
         Some(report)
     }
 
@@ -1001,7 +1102,7 @@ impl Inner {
 
     async fn poll(&self) -> Result<Option<ReconcileReport>, FarmError> {
         match self.fetch().await? {
-            Some(v) => Ok(Some(self.apply(&v).await)),
+            Some(v) => Ok(Some(self.apply(&v, Content::Fetch).await)),
             None => Ok(self.reload().await),
         }
     }
@@ -1046,7 +1147,7 @@ impl Inner {
             let applied = self.state.lock().as_ref().map(|s| s.generation);
             match next {
                 Some(v) if applied.is_none_or(|g| v.state.generation > g) => {
-                    self.apply(&v).await;
+                    self.apply(&v, Content::Fetch).await;
                 }
                 _ => {
                     self.reload().await;

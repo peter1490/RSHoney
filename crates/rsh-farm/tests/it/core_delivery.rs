@@ -1,0 +1,790 @@
+//! What the control plane delivers: a node pulls the personas and profile releases its decoys
+//! refer to, serves them, keeps them, and refuses what it cannot verify.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use base64::Engine as _;
+use bytes::Bytes;
+use ed25519_dalek::Signer as _;
+use parking_lot::Mutex;
+use rsh_base::{BoxFuture, Env, SystemEnv};
+use rsh_core::digest::Sha256Digest;
+use rsh_core::fleet::Decoy;
+use rsh_core::fleet::catalogue::{
+    CatalogueItemKind, ContentFailure, ContentSource, DecoyFailureCode, NodeCatalogue, NodeReport,
+    ObjectRef, PersonaEntry, ReleaseEntry,
+};
+use rsh_core::fleet::signing::{SigningKey, TrustedKeys, generate_signing_key};
+use rsh_core::ids::PersonaId;
+use rsh_core::persona::Persona;
+use rsh_core::{ProfileRef, Timestamp};
+use rsh_farm::FarmError;
+use rsh_farm::catalog::Catalog;
+use rsh_farm::catalog::delivery::{
+    CatalogueSource, Delivery, DiskStorage, FetchError, Storage, Wanted,
+};
+use rsh_farm::config::NodeConfig;
+use rsh_farm::desired::StateSource;
+use rsh_farm::frontend::Endpoint;
+use rsh_farm::node::{Node, NodeHandle, NodeOptions};
+use rsh_profile::{LoadOptions, build_manifest, manifest_yaml, read_dir_files};
+use rsh_recorder::MemorySink;
+
+use crate::common;
+use common::*;
+
+/// The id of the key the test releases are signed with.
+const RELEASE_KEY: &str = "release-test";
+
+#[derive(Default)]
+struct ControlPlane {
+    desired: Vec<u8>,
+    catalogue: Option<Vec<u8>>,
+    objects: BTreeMap<Sha256Digest, Vec<u8>>,
+    down: bool,
+    /// Object requests still to be answered "too many requests".
+    busy: u32,
+    reports: Vec<NodeReport>,
+}
+
+#[derive(Clone, Default)]
+struct Cp(Arc<Mutex<ControlPlane>>);
+
+impl StateSource for Cp {
+    fn describe(&self) -> String {
+        "test control plane".into()
+    }
+
+    fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, FarmError>> {
+        Box::pin(async move {
+            let cp = self.0.lock();
+            if cp.down {
+                return Err(FarmError::Pull("down".into()));
+            }
+            Ok(cp.desired.clone())
+        })
+    }
+}
+
+impl CatalogueSource for Cp {
+    fn describe(&self) -> String {
+        "test control plane".into()
+    }
+
+    fn catalogue(&self, _max: u64) -> BoxFuture<'_, Result<Option<Vec<u8>>, FetchError>> {
+        Box::pin(async move {
+            let cp = self.0.lock();
+            if cp.down {
+                return Err(FetchError::Unreachable("down".into()));
+            }
+            Ok(cp.catalogue.clone())
+        })
+    }
+
+    fn object(
+        &self,
+        sha256: Sha256Digest,
+        _max: u64,
+    ) -> BoxFuture<'_, Result<Vec<u8>, FetchError>> {
+        Box::pin(async move {
+            let mut cp = self.0.lock();
+            if cp.down {
+                return Err(FetchError::Unreachable("down".into()));
+            }
+            if cp.busy > 0 {
+                cp.busy -= 1;
+                return Err(FetchError::Busy(Duration::ZERO));
+            }
+            cp.objects.get(&sha256).cloned().ok_or(FetchError::Missing)
+        })
+    }
+
+    fn report<'a>(&'a self, report: &'a NodeReport) -> BoxFuture<'a, Result<(), FetchError>> {
+        Box::pin(async move {
+            let mut cp = self.0.lock();
+            if cp.down {
+                return Err(FetchError::Unreachable("down".into()));
+            }
+            report.check().expect("a report within bounds");
+            cp.reports.push(report.clone());
+            Ok(())
+        })
+    }
+}
+
+/// A release as the control plane holds it: its files, signed.
+#[derive(Clone)]
+struct Release {
+    profile: ProfileRef,
+    files: BTreeMap<String, Bytes>,
+}
+
+fn profile() -> ProfileRef {
+    PROFILE.parse().expect("profile")
+}
+
+/// The illustrative bundle, made different by `revision`, signed by `key`.
+fn release(revision: &str, key: &ed25519_dalek::SigningKey) -> Release {
+    let mut files =
+        read_dir_files(&bundle_dir(), &LoadOptions::default()).expect("the illustrative bundle");
+    files.remove("manifest.yaml");
+    files.remove("signature.yaml");
+    let mut spec = files["profile.yaml"].to_vec();
+    spec.extend_from_slice(format!("\n# revision {revision}\n").as_bytes());
+    files.insert("profile.yaml".into(), spec.into());
+    seal(files, key)
+}
+
+/// Adds the manifest and its signature to `files`.
+fn seal(mut files: BTreeMap<String, Bytes>, key: &ed25519_dalek::SigningKey) -> Release {
+    let manifest = manifest_yaml(&build_manifest(&files));
+    let signature =
+        base64::engine::general_purpose::STANDARD.encode(key.sign(manifest.as_bytes()).to_bytes());
+    files.insert("manifest.yaml".into(), manifest.into_bytes().into());
+    files.insert(
+        "signature.yaml".into(),
+        format!("algorithm: ed25519\nkey_id: {RELEASE_KEY}\nsignature: {signature}\n")
+            .into_bytes()
+            .into(),
+    );
+    Release {
+        profile: profile(),
+        files,
+    }
+}
+
+impl Release {
+    fn entry(&self) -> ReleaseEntry {
+        ReleaseEntry {
+            profile: self.profile.clone(),
+            manifest: ObjectRef::of(&self.files["manifest.yaml"]),
+            signature: self.files.get("signature.yaml").map(|s| ObjectRef::of(s)),
+        }
+    }
+
+    fn digest(&self) -> Sha256Digest {
+        Sha256Digest::of(&self.files["manifest.yaml"])
+    }
+}
+
+/// The illustrative persona as the control plane serves it: its JSON, under `id`, with the
+/// version label `label`.
+fn persona(id: PersonaId, label: &str) -> Vec<u8> {
+    let path = crate_dir().join("tests/fixtures/illustrative-persona-gw-edge-01.yaml");
+    let text = std::fs::read_to_string(path).expect("fixture");
+    let mut persona = Persona::from_yaml_str(&text).expect("persona");
+    persona.id = Some(id);
+    persona
+        .facts
+        .insert("revision".into(), serde_json::json!(label));
+    serde_json::to_vec(&persona).expect("json")
+}
+
+struct Test {
+    cp: Cp,
+    fleet: Fleet,
+    signer: ed25519_dalek::SigningKey,
+    dir: tempfile::TempDir,
+}
+
+impl Test {
+    fn new() -> Self {
+        Self {
+            cp: Cp::default(),
+            fleet: Fleet::new(),
+            signer: ed25519_dalek::SigningKey::from_bytes(&[42; 32]),
+            dir: tempfile::tempdir().expect("tempdir"),
+        }
+    }
+
+    /// The default decoy, clear HTTP only.
+    fn decoy(&self) -> Decoy {
+        self.fleet
+            .decoy_with(&self.fleet.decoy, DECOY_IP, vec![Fleet::surface_http()])
+    }
+
+    /// Publishes `generation`: a desired state and the node catalogue naming `personas` and
+    /// `releases`, with every object.
+    fn publish(
+        &self,
+        generation: u64,
+        decoys: Vec<Decoy>,
+        personas: &[(PersonaId, Vec<u8>)],
+        releases: &[Release],
+    ) {
+        self.publish_signed(generation, decoys, personas, releases, &self.fleet.key);
+    }
+
+    fn publish_signed(
+        &self,
+        generation: u64,
+        decoys: Vec<Decoy>,
+        personas: &[(PersonaId, Vec<u8>)],
+        releases: &[Release],
+        catalogue_key: &SigningKey,
+    ) {
+        let mut cp = self.cp.0.lock();
+        let mut catalogue = NodeCatalogue::empty(generation, Timestamp::now(&SystemEnv::new()));
+        for (id, bytes) in personas {
+            let object = ObjectRef::of(bytes);
+            catalogue.personas.push(PersonaEntry {
+                id: *id,
+                sha256: object.sha256,
+                size: object.size,
+            });
+            cp.objects.insert(object.sha256, bytes.clone());
+        }
+        for release in releases {
+            catalogue.releases.push(release.entry());
+            for bytes in release.files.values() {
+                cp.objects.insert(Sha256Digest::of(bytes), bytes.to_vec());
+            }
+        }
+        let document = catalogue
+            .sign(catalogue_key, &self.fleet.key_id)
+            .expect("sign");
+        cp.catalogue = Some(serde_json::to_vec(&document).expect("json"));
+        cp.desired = self.fleet.signed(&self.fleet.state(generation, decoys));
+    }
+
+    /// The node's configuration: nothing but what the control plane delivers, signed
+    /// releases only.
+    fn config(&self) -> NodeConfig {
+        let mut config = base_config(self.dir.path(), &self.fleet);
+        config.catalog.personas.clear();
+        config.catalog.bundles.clear();
+        config.catalog.require_bundle_signature = true;
+        config.catalog.bundle_keys.insert(
+            RELEASE_KEY.into(),
+            hex::encode(self.signer.verifying_key().to_bytes()),
+        );
+        config
+    }
+
+    async fn start(&self, config: NodeConfig) -> NodeHandle {
+        let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+        let mut options = NodeOptions::new(env);
+        options.publisher = Some(Arc::new(TestPublisher::default()));
+        options.object_sink = Some(Arc::new(MemorySink::new()));
+        options.sources = Some(vec![Arc::new(self.cp.clone())]);
+        options.catalogue_source = Some(Arc::new(self.cp.clone()));
+        Node::start(config, options).await.expect("node start")
+    }
+
+    fn report(&self) -> NodeReport {
+        self.cp.0.lock().reports.last().cloned().expect("a report")
+    }
+
+    fn down(&self, down: bool) {
+        self.cp.0.lock().down = down;
+    }
+
+    fn delivery_dir(&self) -> PathBuf {
+        self.dir.path().join("state/delivery")
+    }
+}
+
+/// The answer of the decoy at `ip` to the golden request, when it is served.
+async fn favicon(node: &NodeHandle, ip: [u8; 4]) -> Option<Vec<u8>> {
+    let addr = node.bound(&Endpoint::tcp(decoy_addr(ip, 80)))?;
+    Some(http_once(addr, &get_request("/favicon.ico")).await)
+}
+
+fn problem(report: &NodeReport, kind: CatalogueItemKind) -> Option<ContentFailure> {
+    report
+        .problems
+        .iter()
+        .find(|p| p.kind == kind)
+        .map(|p| p.code)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_serves_what_the_control_plane_delivers_and_says_so() {
+    let test = Test::new();
+    let v1 = release("1", &test.signer);
+    test.publish(
+        1,
+        vec![test.decoy()],
+        &[(test.fleet.persona, persona(test.fleet.persona, "a"))],
+        std::slice::from_ref(&v1),
+    );
+    // The control plane asks the node to slow down: it does, and gets everything.
+    test.cp.0.lock().busy = 3;
+    let node = test.start(test.config()).await;
+
+    assert_eq!(favicon(&node, DECOY_IP).await, Some(golden("favicon.http")));
+    let report = test.report();
+    assert_eq!(report.desired_generation, Some(1), "{report:?}");
+    assert_eq!(report.catalogue_generation, Some(1), "{report:?}");
+    assert_eq!(report.problems, vec![], "{report:?}");
+    assert_eq!(report.failed, vec![], "{report:?}");
+    let [used] = report.releases.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(used.profile, profile());
+    assert_eq!(used.bundle_sha256, v1.digest());
+    assert_eq!(used.source, ContentSource::Delivered);
+    assert_eq!(used.decoys, vec![test.fleet.decoy]);
+
+    // Stored by hash, readable by the node only.
+    let objects: Vec<PathBuf> = std::fs::read_dir(test.delivery_dir().join("objects"))
+        .expect("stored objects")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    assert_eq!(objects.len(), v1.files.len() + 1, "{objects:?}");
+    for path in &objects {
+        let name = path.file_name().and_then(|n| n.to_str()).expect("name");
+        let bytes = std::fs::read(path).expect("object");
+        assert_eq!(Sha256Digest::of(&bytes).to_hex(), name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+    }
+
+    // A second poll with nothing new rebuilds nothing and sends nothing again.
+    let sent = test.cp.0.lock().reports.len();
+    assert!(node.poll_now().await.expect("poll").is_none());
+    assert_eq!(test.cp.0.lock().reports.len(), sent);
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreachable_control_plane_leaves_the_last_version_served_across_a_restart() {
+    let test = Test::new();
+    test.publish(
+        1,
+        vec![test.decoy()],
+        &[(test.fleet.persona, persona(test.fleet.persona, "a"))],
+        &[release("1", &test.signer)],
+    );
+    let node = test.start(test.config()).await;
+    test.down(true);
+    assert!(node.poll_now().await.is_err());
+    assert_eq!(favicon(&node, DECOY_IP).await, Some(golden("favicon.http")));
+    node.shutdown().await;
+
+    let node = test.start(test.config()).await;
+    assert_eq!(node.generation(), Some(1));
+    assert_eq!(favicon(&node, DECOY_IP).await, Some(golden("favicon.http")));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_rebuilds_the_decoys_that_use_it_and_no_other() {
+    let test = Test::new();
+    let other = PersonaId::generate(&SystemEnv::new());
+    let first = test.decoy();
+    let mut second =
+        test.fleet
+            .decoy_with(&test.fleet.decoy2, DECOY2_IP, vec![Fleet::surface_http()]);
+    second.persona = other;
+    let decoys = vec![first, second];
+    let v1 = release("1", &test.signer);
+    let kept = persona(other, "a");
+    let old = persona(test.fleet.persona, "a");
+    test.publish(
+        1,
+        decoys.clone(),
+        &[(test.fleet.persona, old.clone()), (other, kept.clone())],
+        std::slice::from_ref(&v1),
+    );
+    let node = test.start(test.config()).await;
+    assert_eq!(node.report().expect("report").added.len(), 2);
+
+    // One persona changes: its decoy only.
+    test.publish(
+        2,
+        decoys.clone(),
+        &[
+            (test.fleet.persona, persona(test.fleet.persona, "b")),
+            (other, kept.clone()),
+        ],
+        &[v1],
+    );
+    let report = node.poll_now().await.expect("poll").expect("applied");
+    assert_eq!(
+        report.changed,
+        vec![test.fleet.decoy.to_string()],
+        "{report:?}"
+    );
+    assert_eq!(
+        report.unchanged,
+        vec![test.fleet.decoy2.to_string()],
+        "{report:?}"
+    );
+    let replaced = test
+        .delivery_dir()
+        .join("objects")
+        .join(Sha256Digest::of(&old).to_hex());
+    assert!(!replaced.exists(), "the replaced persona is removed");
+
+    // The release both use changes: both.
+    let v2 = release("2", &test.signer);
+    test.publish(
+        3,
+        decoys,
+        &[
+            (test.fleet.persona, persona(test.fleet.persona, "b")),
+            (other, kept),
+        ],
+        std::slice::from_ref(&v2),
+    );
+    let report = node.poll_now().await.expect("poll").expect("applied");
+    assert_eq!(report.changed.len(), 2, "{report:?}");
+    let [used] = test
+        .report()
+        .releases
+        .clone()
+        .try_into()
+        .expect("one release");
+    let used: rsh_core::fleet::catalogue::ReleaseInUse = used;
+    assert_eq!(used.bundle_sha256, v2.digest());
+    assert_eq!(used.decoys.len(), 2);
+    node.shutdown().await;
+}
+
+/// What is wrong with a newer release.
+#[derive(Clone, Copy, Debug)]
+enum Defect {
+    /// A file is not the one the manifest lists.
+    Tampered,
+    /// Signed by a key the node does not pin.
+    UntrustedSigner,
+    Unsigned,
+    MissingObject,
+    OverSize,
+    /// A bundle that does not load.
+    Broken,
+    /// Another profile than the one it is published as.
+    OtherProfile,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_that_cannot_be_verified_is_refused_and_the_running_one_stays() {
+    let test = Test::new();
+    let personas = [(test.fleet.persona, persona(test.fleet.persona, "a"))];
+    let v1 = release("1", &test.signer);
+    test.publish(1, vec![test.decoy()], &personas, std::slice::from_ref(&v1));
+    let mut config = test.config();
+    config.catalog.delivery.max_file_bytes = 1 << 20;
+    let node = test.start(config).await;
+
+    let cases = [
+        (Defect::Tampered, ContentFailure::Mismatch),
+        (Defect::UntrustedSigner, ContentFailure::BadSignature),
+        (Defect::Unsigned, ContentFailure::Unsigned),
+        (Defect::MissingObject, ContentFailure::Missing),
+        (Defect::OverSize, ContentFailure::TooLarge),
+        (Defect::Broken, ContentFailure::Invalid),
+        (Defect::OtherProfile, ContentFailure::Invalid),
+    ];
+    for (generation, (defect, expected)) in (2u64..).zip(cases) {
+        let tag = format!("{generation}");
+        let mut next = release(&tag, &test.signer);
+        match defect {
+            Defect::UntrustedSigner => {
+                next = release(&tag, &ed25519_dalek::SigningKey::from_bytes(&[7; 32]));
+            }
+            Defect::Unsigned => {
+                next.files.remove("signature.yaml");
+            }
+            Defect::OverSize => {
+                let mut files = next.files.clone();
+                files.remove("manifest.yaml");
+                files.remove("signature.yaml");
+                let big = vec![b'x'; 2 << 20];
+                let name = format!("blobs/{}", Sha256Digest::of(&big).to_hex());
+                files.insert(name, big.into());
+                next = seal(files, &test.signer);
+            }
+            Defect::Broken => {
+                let mut files = next.files.clone();
+                files.remove("manifest.yaml");
+                files.remove("signature.yaml");
+                files.insert(
+                    "profile.yaml".into(),
+                    format!("not: [a, profile] # {tag}").into_bytes().into(),
+                );
+                next = seal(files, &test.signer);
+            }
+            Defect::OtherProfile => {
+                next.profile = format!("{}@9.9.9", profile().name())
+                    .parse()
+                    .expect("profile");
+            }
+            Defect::Tampered | Defect::MissingObject => {}
+        }
+        let decoy = {
+            let mut decoy = test.decoy();
+            if let Some(binding) = decoy.profiles.first_mut() {
+                binding.profile = next.profile.clone();
+            }
+            decoy
+        };
+        test.publish(
+            generation,
+            vec![decoy],
+            &personas,
+            std::slice::from_ref(&next),
+        );
+        let changed_file = Sha256Digest::of(&next.files["profile.yaml"]);
+        match defect {
+            Defect::Tampered => {
+                test.cp
+                    .0
+                    .lock()
+                    .objects
+                    .insert(changed_file, b"something else".to_vec());
+            }
+            Defect::MissingObject => {
+                test.cp.0.lock().objects.remove(&changed_file);
+            }
+            _ => {}
+        }
+        let _ = node.poll_now().await.expect("poll");
+        let report = test.report();
+        assert_eq!(
+            problem(&report, CatalogueItemKind::Release),
+            Some(expected),
+            "{defect:?}: {report:?}"
+        );
+        // The decoy keeps answering with the release it has.
+        assert_eq!(
+            favicon(&node, DECOY_IP).await,
+            Some(golden("favicon.http")),
+            "{defect:?}"
+        );
+        let running = report.releases.first().map(|r| r.bundle_sha256);
+        if !matches!(defect, Defect::OtherProfile) {
+            assert_eq!(running, Some(v1.digest()), "{defect:?}: {report:?}");
+        } else {
+            // It never held 9.9.9: the decoy's published version is not built.
+            assert_eq!(
+                report.failed.first().map(|f| f.code),
+                Some(DecoyFailureCode::ContentUnavailable),
+                "{report:?}"
+            );
+        }
+    }
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_or_forged_catalogue_changes_nothing() {
+    let test = Test::new();
+    let personas = [(test.fleet.persona, persona(test.fleet.persona, "a"))];
+    let v1 = release("1", &test.signer);
+    test.publish(5, vec![test.decoy()], &personas, std::slice::from_ref(&v1));
+    let node = test.start(test.config()).await;
+    let current = test.cp.0.lock().desired.clone();
+
+    // A replayed older publication.
+    test.publish(
+        4,
+        vec![test.decoy()],
+        &personas,
+        &[release("old", &test.signer)],
+    );
+    test.cp.0.lock().desired = current.clone();
+    assert!(node.poll_now().await.expect("poll").is_none());
+    let report = test.report();
+    assert_eq!(
+        problem(&report, CatalogueItemKind::Catalogue),
+        Some(ContentFailure::Outdated),
+        "{report:?}"
+    );
+
+    // A catalogue signed by a key the node does not pin.
+    let forger = generate_signing_key(&SystemEnv::new());
+    test.publish_signed(
+        6,
+        vec![test.decoy()],
+        &personas,
+        &[release("forged", &test.signer)],
+        &forger,
+    );
+    test.cp.0.lock().desired = current;
+    assert!(node.poll_now().await.expect("poll").is_none());
+    let report = test.report();
+    assert_eq!(
+        problem(&report, CatalogueItemKind::Catalogue),
+        Some(ContentFailure::BadSignature),
+        "{report:?}"
+    );
+    assert_eq!(report.catalogue_generation, Some(5));
+    assert_eq!(
+        report.releases.first().map(|r| r.bundle_sha256),
+        Some(v1.digest())
+    );
+    assert_eq!(favicon(&node, DECOY_IP).await, Some(golden("favicon.http")));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_catalogue_names_is_never_replaced_by_a_local_file() {
+    let test = Test::new();
+    let personas = [(test.fleet.persona, persona(test.fleet.persona, "a"))];
+    let v1 = release("1", &test.signer);
+    test.publish(1, vec![test.decoy()], &personas, std::slice::from_ref(&v1));
+    let manifest = v1.entry().manifest.sha256;
+    test.cp.0.lock().objects.remove(&manifest);
+    // The node has a local persona and a local bundle of the same names.
+    let mut config = base_config(test.dir.path(), &test.fleet);
+    config.catalog.require_bundle_signature = false;
+    let node = test.start(config).await;
+
+    assert!(favicon(&node, DECOY_IP).await.is_none());
+    let report = test.report();
+    assert_eq!(
+        problem(&report, CatalogueItemKind::Release),
+        Some(ContentFailure::Missing),
+        "{report:?}"
+    );
+    assert_eq!(
+        report.failed.first().map(|f| f.code),
+        Some(DecoyFailureCode::ContentUnavailable),
+        "{report:?}"
+    );
+
+    // The object appears: the next poll takes it and starts the decoy.
+    test.cp
+        .0
+        .lock()
+        .objects
+        .insert(manifest, v1.files["manifest.yaml"].to_vec());
+    // The release is signed by the test key, which this configuration does not pin, and it
+    // does not require a signature: it loads.
+    let report = node.poll_now().await.expect("poll").expect("applied");
+    assert_eq!(report.added.len(), 1, "{report:?}");
+    let report = test.report();
+    assert_eq!(
+        report.releases.first().map(|r| r.source),
+        Some(ContentSource::Delivered),
+        "{report:?}"
+    );
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_store_is_not_served() {
+    let test = Test::new();
+    let persona = persona(test.fleet.persona, "a");
+    test.publish(
+        1,
+        vec![test.decoy()],
+        &[(test.fleet.persona, persona.clone())],
+        &[release("1", &test.signer)],
+    );
+    let node = test.start(test.config()).await;
+    node.shutdown().await;
+
+    let stored = test
+        .delivery_dir()
+        .join("objects")
+        .join(Sha256Digest::of(&persona).to_hex());
+    let mut bytes = std::fs::read(&stored).expect("stored persona");
+    if let Some(last) = bytes.last_mut() {
+        *last ^= 1;
+    }
+    std::fs::write(&stored, bytes).expect("damage");
+    test.down(true);
+    let node = test.start(test.config()).await;
+    assert!(favicon(&node, DECOY_IP).await.is_none());
+    let report = node.report().expect("report");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    node.shutdown().await;
+}
+
+/// A disk that fills up.
+#[derive(Default)]
+struct Filling {
+    objects: AtomicBool,
+    everything: AtomicBool,
+}
+
+impl Storage for Filling {
+    fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let object = path.parent().and_then(|p| p.file_name()) == Some("objects".as_ref());
+        if self.everything.load(Ordering::SeqCst) || (object && self.objects.load(Ordering::SeqCst))
+        {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        DiskStorage.write(path, bytes)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_disk_keeps_the_version_held() {
+    let test = Test::new();
+    let personas = [(test.fleet.persona, persona(test.fleet.persona, "a"))];
+    let v1 = release("1", &test.signer);
+    let v2 = release("2", &test.signer);
+    let config = test.config();
+    let state = config.node.state_dir.clone().expect("state dir");
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let catalog = Arc::new(
+        Catalog::new(config.catalog.clone(), Some(state.clone()), env.clone()).expect("catalog"),
+    );
+    let mut keys = TrustedKeys::new();
+    keys.insert_hex(test.fleet.key_id.clone(), &test.fleet.public_hex())
+        .expect("key");
+    let disk = Arc::new(Filling::default());
+    let delivery = Delivery::new(
+        Arc::new(test.cp.clone()),
+        catalog.clone(),
+        keys,
+        &state,
+        env,
+    )
+    .with_storage(disk.clone());
+    let wanted = Wanted::of(&[test.decoy()]);
+
+    test.publish(1, vec![test.decoy()], &personas, std::slice::from_ref(&v1));
+    assert!(delivery.sync(&wanted).await);
+    let held = || {
+        catalog
+            .bundle(&profile())
+            .expect("held")
+            .digest()
+            .to_owned()
+    };
+    assert_eq!(held(), v1.digest().to_hex());
+
+    // The new release does not fit.
+    disk.objects.store(true, Ordering::SeqCst);
+    test.publish(2, vec![test.decoy()], &personas, std::slice::from_ref(&v2));
+    assert!(!delivery.sync(&wanted).await);
+    assert_eq!(held(), v1.digest().to_hex());
+    let status = delivery.status().await;
+    assert_eq!(status.generation, Some(2));
+    assert_eq!(
+        status.problems.first().map(|p| p.code),
+        Some(ContentFailure::Storage)
+    );
+
+    // Not even the next catalogue.
+    disk.everything.store(true, Ordering::SeqCst);
+    test.publish(3, vec![test.decoy()], &personas, std::slice::from_ref(&v2));
+    assert!(!delivery.sync(&wanted).await);
+    let status = delivery.status().await;
+    assert_eq!(status.generation, Some(2), "{status:?}");
+    assert_eq!(
+        status.problems.first().map(|p| (p.kind, p.code)),
+        Some((CatalogueItemKind::Catalogue, ContentFailure::Storage))
+    );
+    assert_eq!(held(), v1.digest().to_hex());
+
+    // Room again.
+    disk.objects.store(false, Ordering::SeqCst);
+    disk.everything.store(false, Ordering::SeqCst);
+    assert!(delivery.sync(&wanted).await);
+    assert_eq!(held(), v2.digest().to_hex());
+    assert_eq!(delivery.status().await.problems, vec![]);
+}

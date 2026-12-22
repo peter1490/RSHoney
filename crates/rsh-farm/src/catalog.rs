@@ -7,17 +7,23 @@
 //!
 //! Nothing here is fetched from a location the attacker can influence: every path comes from
 //! the node configuration, every name from the signed desired state.
+//!
+//! Personas and profile releases that the control plane delivers ([`delivery`]) come before
+//! the local files.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use bytes::Bytes;
+use parking_lot::{Mutex, RwLock};
 use rsh_base::Env;
 use rsh_core::ProfileRef;
+use rsh_core::digest::Sha256Digest;
+use rsh_core::fleet::catalogue::{ContentFailure, ContentSource};
 use rsh_core::ids::{DecoyId, PersonaId};
-use rsh_core::persona::{CertificateSpec, Persona};
+use rsh_core::persona::{CertificateSpec, Persona, PersonaError};
 use rsh_http2::H2Persona;
 use rsh_profile::{Bundle, GateStatus, LoadOptions, SignatureStatus, SignatureVerifier};
 use rsh_proto_ntlm::NtlmPersona;
@@ -28,8 +34,12 @@ use rsh_tls::{CertifiedKey, IdentityEntry, PrivateKey, ServerIdentity, TlsPerson
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::config::CatalogConfig;
+use crate::config::{BundleLocation, CatalogConfig};
 use crate::error::FarmError;
+
+pub mod delivery;
+
+use delivery::Delivered;
 
 /// Largest descriptor (persona, TLS persona, template…) read.
 pub const MAX_DESCRIPTOR_BYTES: u64 = 4 * 1024 * 1024;
@@ -116,6 +126,32 @@ impl Drop for ReadScope {
     }
 }
 
+/// The releases a build took: digest of the manifest and where it came from.
+pub(crate) type ReleasesRead = BTreeMap<ProfileRef, (Sha256Digest, ContentSource)>;
+
+thread_local! {
+    static RELEASES: RefCell<Option<ReleasesRead>> = const { RefCell::new(None) };
+}
+
+fn note_release(profile: &ProfileRef, bundle: &Bundle, source: ContentSource) {
+    RELEASES.with(|r| {
+        if let Some(m) = r.borrow_mut().as_mut()
+            && let Ok(digest) = Sha256Digest::parse(bundle.digest())
+        {
+            m.insert(profile.clone(), (digest, source));
+        }
+    });
+}
+
+/// The releases [`Catalog::bundle`] gave on this thread while `build` ran (a decoy build is
+/// synchronous).
+pub(crate) fn releases_read<T>(build: impl FnOnce() -> T) -> (T, ReleasesRead) {
+    let previous = RELEASES.with(|r| r.replace(Some(ReleasesRead::new())));
+    let built = build();
+    let read = RELEASES.with(|r| r.replace(previous)).unwrap_or_default();
+    (built, read)
+}
+
 /// Ed25519 verification of bundle signatures against pinned keys.
 #[derive(Debug, Default)]
 pub struct BundleVerifier {
@@ -171,6 +207,21 @@ fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// A persona parse error without the parser's words when they are about an account: they
+/// quote the value, which can be a password.
+fn without_secrets(e: &PersonaError) -> String {
+    match e {
+        PersonaError::Parse {
+            path, line, column, ..
+        } if path.contains("account") || path.contains("password") => format!(
+            "at `{path}` (line {}, column {}): not a valid account",
+            line.unwrap_or(0),
+            column.unwrap_or(0)
+        ),
+        other => other.to_string(),
+    }
+}
+
 /// A loaded persona and the digest of its document.
 #[derive(Debug, Clone)]
 pub struct LoadedPersona {
@@ -188,6 +239,7 @@ pub struct Catalog {
     verifier: Arc<BundleVerifier>,
     bundles: Mutex<BTreeMap<(PathBuf, String), Arc<Bundle>>>,
     kept: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    delivered: RwLock<Arc<Delivered>>,
 }
 
 impl std::fmt::Debug for Catalog {
@@ -274,7 +326,17 @@ impl Catalog {
             verifier,
             bundles: Mutex::new(BTreeMap::new()),
             kept: Mutex::new(BTreeMap::new()),
+            delivered: RwLock::default(),
         })
+    }
+
+    /// Puts what the control plane delivers in front of the local files; whether that changed
+    /// what a build would take.
+    pub(crate) fn install(&self, delivered: Arc<Delivered>) -> bool {
+        let mut current = self.delivered.write();
+        let changed = !current.same_as(&delivered);
+        *current = delivered;
+        changed
     }
 
     /// The text of service descriptor `name` of `kind`.
@@ -398,8 +460,16 @@ impl Catalog {
         &self.cfg
     }
 
-    /// Loads persona `id`.
+    /// Loads persona `id`: the delivered one when the control plane delivers it, else the
+    /// local file.
     pub fn persona(&self, id: &PersonaId) -> Result<LoadedPersona, FarmError> {
+        if let Some(found) = self.delivered.read().persona(*id) {
+            return found.clone().map_err(|code| {
+                FarmError::Config(format!(
+                    "persona {id} is delivered by the control plane and not held ({code})"
+                ))
+            });
+        }
         let key = id.to_string();
         let path = locate(
             &self.cfg.personas,
@@ -411,8 +481,9 @@ impl Catalog {
         let bytes = read_limited(&path)?;
         let text = String::from_utf8(bytes)
             .map_err(|_| FarmError::Config(format!("{}: not UTF-8", path.display())))?;
-        let persona = Persona::from_yaml_str(&text)
-            .map_err(|e| FarmError::Config(format!("{}: {e}", path.display())))?;
+        let persona = Persona::from_yaml_str(&text).map_err(|e| {
+            FarmError::Config(format!("{}: {}", path.display(), without_secrets(&e)))
+        })?;
         if let Some(pid) = &persona.id
             && pid != id
         {
@@ -438,8 +509,109 @@ impl Catalog {
         p.is_dir().then_some((p, None))
     }
 
-    /// Loads (or returns the cached) bundle for `r`, verified per the catalogue policy.
+    /// The release `r`, verified per the catalogue policy: the delivered one when the control
+    /// plane delivers it, else the local bundle.
     pub fn bundle(&self, r: &ProfileRef) -> Result<Arc<Bundle>, FarmError> {
+        let delivered = self.delivered.read().release(r).cloned();
+        let (bundle, source) = match delivered {
+            Some(found) => {
+                let bundle = found.map_err(|code| {
+                    FarmError::Config(format!(
+                        "bundle {r} is delivered by the control plane and not held ({code})"
+                    ))
+                })?;
+                (bundle, ContentSource::Delivered)
+            }
+            None => (self.local_bundle(r)?, ContentSource::Local),
+        };
+        note_release(r, &bundle, source);
+        Ok(bundle)
+    }
+
+    fn load_options(&self) -> LoadOptions {
+        LoadOptions {
+            require_manifest: true,
+            require_signature: self.cfg.require_bundle_signature,
+            verifier: if self.verifier.is_empty() {
+                None
+            } else {
+                Some(self.verifier.clone() as Arc<dyn SignatureVerifier>)
+            },
+            require_gate_pass: self.cfg.require_gate_pass,
+            ..LoadOptions::default()
+        }
+    }
+
+    /// Whether a loaded bundle is the release `r` and meets the node's policy.
+    fn check_bundle(&self, r: &ProfileRef, bundle: &Bundle) -> Result<(), String> {
+        if bundle.id() != r.name() {
+            return Err(format!(
+                "it is `{}`, the desired state asks for `{}`",
+                bundle.id(),
+                r.name()
+            ));
+        }
+        let product = &bundle.spec().product;
+        if product.version != r.version() && product.build != r.version() {
+            return Err(format!(
+                "product version {} (build {}) does not match",
+                product.version, product.build
+            ));
+        }
+        if self.cfg.require_bundle_signature
+            && !matches!(bundle.signature(), SignatureStatus::Verified { .. })
+        {
+            return Err("signature not verified".into());
+        }
+        if self.cfg.require_gate_pass && bundle.gate_status() != GateStatus::Passed {
+            return Err("fidelity gate not passed".into());
+        }
+        Ok(())
+    }
+
+    /// The release `r` from delivered `files`, under the node's own policy: the pinned digest
+    /// of `catalog.bundles`, the signature under `catalog.bundle_keys`, the gate.
+    pub(crate) fn delivered_bundle(
+        &self,
+        r: &ProfileRef,
+        files: BTreeMap<String, Bytes>,
+    ) -> Result<Arc<Bundle>, ContentFailure> {
+        let manifest = files.get("manifest.yaml").ok_or(ContentFailure::Invalid)?;
+        if let Some(pin) = self
+            .cfg
+            .bundles
+            .get(&r.to_string())
+            .and_then(BundleLocation::pin)
+            && !pin.eq_ignore_ascii_case(&sha256_hex(manifest))
+        {
+            tracing::warn!(release = %r, "delivered release does not match the pinned digest");
+            return Err(ContentFailure::Mismatch);
+        }
+        let unsigned = !files.contains_key("signature.yaml");
+        if unsigned && self.cfg.require_bundle_signature {
+            tracing::warn!(release = %r, "delivered release is not signed");
+            return Err(ContentFailure::Unsigned);
+        }
+        let bundle = Bundle::from_files(files, &self.load_options()).map_err(|e| {
+            tracing::warn!(release = %r, error = %e, "delivered release refused");
+            if e.diagnostics
+                .iter()
+                .any(|d| d.location.file == "signature.yaml")
+            {
+                ContentFailure::BadSignature
+            } else {
+                ContentFailure::Invalid
+            }
+        })?;
+        self.check_bundle(r, &bundle).map_err(|why| {
+            tracing::warn!(release = %r, %why, "delivered release refused");
+            ContentFailure::Invalid
+        })?;
+        Ok(Arc::new(bundle))
+    }
+
+    /// Loads (or returns the cached) local bundle for `r`.
+    fn local_bundle(&self, r: &ProfileRef) -> Result<Arc<Bundle>, FarmError> {
         let (path, pin) = self
             .bundle_path(r)
             .ok_or_else(|| FarmError::Config(format!("bundle {r} is not in the catalogue")))?;
@@ -456,51 +628,15 @@ impl Catalog {
         if let Some(b) = self.bundles.lock().get(&(path.clone(), digest.clone())) {
             return Ok(b.clone());
         }
-        let opts = LoadOptions {
-            require_manifest: true,
-            require_signature: self.cfg.require_bundle_signature,
-            verifier: if self.verifier.is_empty() {
-                None
-            } else {
-                Some(self.verifier.clone() as Arc<dyn SignatureVerifier>)
-            },
-            require_gate_pass: self.cfg.require_gate_pass,
-            ..LoadOptions::default()
-        };
-        let bundle = Bundle::load_dir(&path, &opts)
+        let bundle = Bundle::load_dir(&path, &self.load_options())
             .map_err(|e| FarmError::Config(format!("bundle {r}: {e}")))?;
         if bundle.digest() != digest {
             return Err(FarmError::Config(format!(
                 "bundle {r}: manifest changed while loading"
             )));
         }
-        if bundle.id() != r.name() {
-            return Err(FarmError::Config(format!(
-                "bundle at {} is `{}`, the desired state asks for `{}`",
-                path.display(),
-                bundle.id(),
-                r.name()
-            )));
-        }
-        let product = &bundle.spec().product;
-        if product.version != r.version() && product.build != r.version() {
-            return Err(FarmError::Config(format!(
-                "bundle {r}: product version {} (build {}) does not match",
-                product.version, product.build
-            )));
-        }
-        if self.cfg.require_bundle_signature
-            && !matches!(bundle.signature(), SignatureStatus::Verified { .. })
-        {
-            return Err(FarmError::Config(format!(
-                "bundle {r}: signature not verified"
-            )));
-        }
-        if self.cfg.require_gate_pass && bundle.gate_status() != GateStatus::Passed {
-            return Err(FarmError::Config(format!(
-                "bundle {r}: fidelity gate not passed"
-            )));
-        }
+        self.check_bundle(r, &bundle)
+            .map_err(|why| FarmError::Config(format!("bundle {r} at {}: {why}", path.display())))?;
         let bundle = Arc::new(bundle);
         let mut cache = self.bundles.lock();
         if cache.len() > 256 {
