@@ -5,9 +5,9 @@
 //! * **Passes.** One process at a time (a [`Lease`]), every `interval`: put the rules back if
 //!   the stores drifted, delete expired credential attempts and their rows, expired events and
 //!   roll-ups, and expired captures. Each job writes its own audit record.
-//! * **Legal hold.** While a case on hold names events, the events table gets no delete rule (a
-//!   TTL cannot spare a row); the jobs delete what is not held. Captures linked to a case are
-//!   kept by the job.
+//! * **Case evidence.** While a case that is open or on legal hold names events, the events
+//!   table gets no delete rule (a TTL cannot spare a row); the jobs delete what is not evidence.
+//!   Captures linked to a case are kept by the job.
 //! * **What is not expired.** The session, visit, finding, source-link and alert rows of the
 //!   state store: the policy names no period for them. The audit log is never deleted.
 
@@ -462,8 +462,34 @@ impl RetentionApplier for StoreRetention {
         Some(settings_of(&self.baseline))
     }
 
-    fn stored(&self) {
-        // The rows and objects no rule deletes go with the next pass, asked for now.
+    fn changed(&self) {
+        // The events rules, and the rows and objects no rule deletes, go with the next pass,
+        // asked for now.
         self.wake.notify_one();
+    }
+
+    fn case_hold<'a>(
+        &'a self,
+        case: rsh_core::CaseId,
+        held: bool,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let report = self
+                .jobs(&self.baseline)
+                .set_case_legal_hold(case, held)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !report.storage_errors.is_empty() {
+                // A bucket without object lock: the jobs still skip the objects.
+                tracing::warn!(
+                    case = %report.case,
+                    errors = report.storage_errors.len(),
+                    first = %report.storage_errors.first().map_or("", String::as_str),
+                    "stored objects carry no legal hold of their own"
+                );
+            }
+            self.wake.notify_one();
+            Ok(())
+        })
     }
 }

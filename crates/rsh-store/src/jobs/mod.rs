@@ -7,6 +7,10 @@
 //! | [`Jobs::expire_credentials`] | deletes `rshoney.credential` events, per-secret roll-ups and `credential_records` rows older than `credentials_days`; user-name aggregates stay |
 //! | [`Jobs::downsample`] | rebuilds roll-ups of settled days, deletes raw events past `events_total_days` (and internal-decoy events past `internal_events_days`), prunes roll-ups past their retention |
 //! | [`Jobs::expire_captures`] | deletes captures older than `captures_days` unless flagged, on legal hold, linked to a case or above low severity |
+//!
+//! Retention jobs spare the evidence of every case that is open, on legal hold, or closed with a
+//! `retain_until` still to come (docs/06 §8: the life of the case plus the legal period). An
+//! erasure request is stopped by a legal hold only.
 //! | [`Jobs::erase_source`] | executes an [`ErasureRequest`]: events, source roll-ups, objects, honeytoken trips, the pipeline and intake rows (sessions, visits, findings, source links, cluster memberships, credential records, enrichment updates) of an address block, except case evidence under legal hold; rewrites alert rows, alert details and their history snapshots so they no longer name an erased address |
 //! | [`Jobs::set_case_legal_hold`] | sets or releases a case's legal hold and propagates it to the objects it references (state flag and S3 object lock) |
 //!
@@ -31,13 +35,13 @@ use crate::events::{
 use crate::objects::{ObjectKind, ObjectStoreExt};
 use crate::retention::RetentionPolicy;
 use crate::state::model::{
-    Alert, Case, CaseItem, CaseItemKind, ErasureRequest, ErasureStatus, ObjectRecord, TokenTrip,
-    kind,
+    Alert, Case, CaseItem, CaseItemKind, CaseStatus, ErasureRequest, ErasureStatus, ObjectRecord,
+    TokenTrip, kind,
 };
 use crate::state::value::SqlField;
 use crate::state::{
-    AuditInput, ChangeSet, Cond, CredentialRow, EnrichmentRow, Entity, FindingRow, ListQuery, Op,
-    SessionRow, SqlValue, StateStore, StateStoreExt, VisitRow,
+    AlertDetails, AuditInput, ChangeSet, Cond, CredentialRow, EnrichmentRow, Entity, FindingRow,
+    ListQuery, Op, SessionRow, SqlValue, StateStore, StateStoreExt, VisitRow,
 };
 
 mod erasure;
@@ -237,7 +241,20 @@ pub struct LegalHoldReport {
     pub storage_errors: Vec<String>,
 }
 
-/// What cases under legal hold point at.
+/// Which cases' evidence a job leaves alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spare {
+    /// Cases on legal hold: nothing removes their evidence, an erasure request included.
+    LegalHold,
+    /// Also open cases, and closed ones whose `retain_until` is still to come: retention keeps
+    /// evidence for the life of the case plus the legal period (docs/06 §8).
+    Retention,
+}
+
+/// Most cases whose items are read in one query.
+const CASES_PER_QUERY: usize = 500;
+
+/// What protected cases point at.
 #[derive(Debug, Default)]
 struct Held {
     event_ids: BTreeSet<String>,
@@ -250,9 +267,13 @@ struct Held {
 const HELD_PER_LIST: usize = 1_000;
 
 impl Held {
-    /// Whether any event is evidence: by id, by store key or by session.
+    /// Whether any event can be evidence: by id, by store key, by session or by the digest of
+    /// the file it is about.
     fn holds_events(&self) -> bool {
-        !(self.event_ids.is_empty() && self.content_keys.is_empty() && self.sessions.is_empty())
+        !(self.event_ids.is_empty()
+            && self.content_keys.is_empty()
+            && self.sessions.is_empty()
+            && self.shas.is_empty())
     }
 
     /// Conditions an event must meet to be none of the held ones.
@@ -262,6 +283,7 @@ impl Held {
             ("event_id", &self.event_ids),
             (crate::events::columns::KEY_COLUMN, &self.content_keys),
             ("rshoney_session_id", &self.sessions),
+            ("file_hash_sha256", &self.shas),
         ] {
             let values: Vec<&str> = values.iter().map(String::as_str).collect();
             for chunk in values.chunks(HELD_PER_LIST) {
@@ -332,20 +354,21 @@ impl Jobs<'_> {
             .await
     }
 
-    /// Whether a case under legal hold names events (by id, store key or session). While it
-    /// does, an age rule of the events store would delete evidence: the retention rules then
-    /// leave deletion to [`Jobs::expire_credentials`] and [`Jobs::downsample`], which spare it.
+    /// Whether a case whose evidence retention keeps names events (by id, store key, session,
+    /// alert or file digest). While it does, an age rule of the events store would delete
+    /// evidence: the retention rules then leave deletion to [`Jobs::expire_credentials`] and
+    /// [`Jobs::downsample`], which spare it.
     pub async fn holds_events(&self) -> StoreResult<bool> {
-        Ok(self.held().await?.holds_events())
+        Ok(self.held(Spare::Retention).await?.holds_events())
     }
 
     /// Deletes credential-attempt events and per-secret roll-up rows older than
-    /// `credentials_days`, except the evidence of cases under legal hold. The user-name
-    /// roll-up is not touched: user names stay in aggregate.
+    /// `credentials_days`, except the evidence of protected cases. The user-name roll-up is not
+    /// touched: user names stay in aggregate.
     pub async fn expire_credentials(&self) -> StoreResult<CredentialExpiryReport> {
         let now = self.state.now();
         let cutoff = before(now, days(self.policy.credentials_days));
-        let held = self.held().await?;
+        let held = self.held(Spare::Retention).await?;
         let mut filters = vec![Filter::eq("event_dataset", "rshoney.credential")];
         filters.extend(held.spared());
         let events_deleted = self.delete_events(cutoff, Filter::and(filters)).await?;
@@ -400,7 +423,7 @@ impl Jobs<'_> {
         } else {
             None
         };
-        let held = self.held().await?;
+        let held = self.held(Spare::Retention).await?;
         let spare_and = |mut filters: Vec<Filter>| {
             filters.extend(held.spared());
             if filters.is_empty() {
@@ -522,6 +545,7 @@ impl Jobs<'_> {
             Cond::Eq("legal_hold".into(), SqlValue::Bool(false)),
         ];
         let mut listed = 0usize;
+        let of_alerts = self.sessions_of_alert_items().await?;
         loop {
             let page = self.state.list::<ObjectRecord>(&q).await?;
             for v in page.items {
@@ -532,9 +556,10 @@ impl Jobs<'_> {
                     report.kept_severity += 1;
                     continue;
                 }
-                if self
-                    .linked_to_case(&r.sha256, r.session_id.as_deref())
-                    .await?
+                if r.session_id.as_ref().is_some_and(|s| of_alerts.contains(s))
+                    || self
+                        .linked_to_case(&r.sha256, r.session_id.as_deref())
+                        .await?
                 {
                     report.kept_case += 1;
                     continue;
@@ -576,28 +601,39 @@ impl Jobs<'_> {
         Ok(report)
     }
 
-    /// What cases under legal hold point at.
-    async fn held(&self) -> StoreResult<Held> {
+    /// What the cases whose evidence `spare` protects point at. An error (more records than a
+    /// run reads included) deletes nothing.
+    async fn held(&self, spare: Spare) -> StoreResult<Held> {
+        let mut queries = vec![vec![Cond::Eq("legal_hold".into(), SqlValue::Bool(true))]];
+        if spare == Spare::Retention {
+            queries.push(vec![Cond::Ne("status".into(), CaseStatus::Closed.to_sql())]);
+            queries.push(vec![Cond::Gt(
+                "retain_until".into(),
+                SqlValue::Timestamp(self.state.now()),
+            )]);
+        }
+        let mut cases = BTreeSet::new();
+        for conditions in queries {
+            let found = self
+                .state
+                .list_all::<Case>(conditions, MAX_RECORDS_PER_RUN)
+                .await?;
+            cases.extend(found.into_iter().map(|c| c.record.id));
+        }
+        let cases: Vec<SqlValue> = cases.into_iter().map(|c| c.to_sql()).collect();
         let mut held = Held::default();
-        let cases = self
-            .state
-            .list_all::<Case>(
-                vec![Cond::Eq("legal_hold".into(), SqlValue::Bool(true))],
-                MAX_RECORDS_PER_RUN,
-            )
-            .await?;
-        for c in cases {
+        for chunk in cases.chunks(CASES_PER_QUERY) {
             let items = self
                 .state
                 .list_all::<CaseItem>(
-                    vec![Cond::Eq("case_id".into(), c.record.id.to_sql())],
+                    vec![Cond::In("case_id".into(), chunk.to_vec())],
                     MAX_RECORDS_PER_RUN,
                 )
                 .await?;
             for i in items {
                 let i = i.record;
-                if let Some(s) = &i.sha256 {
-                    held.shas.insert(s.clone());
+                if let Some(s) = i.sha256 {
+                    held.shas.insert(s);
                 }
                 match i.item_kind {
                     CaseItemKind::Event if i.item_ref.starts_with("h:") => {
@@ -612,11 +648,46 @@ impl Jobs<'_> {
                     CaseItemKind::Object => {
                         held.shas.insert(i.item_ref);
                     }
-                    _ => {}
+                    CaseItemKind::Alert => {
+                        held.sessions
+                            .extend(self.alert_sessions(&i.item_ref).await?);
+                    }
+                    CaseItemKind::Actor | CaseItemKind::Indicator | CaseItemKind::Note => {}
                 }
             }
         }
         Ok(held)
+    }
+
+    /// The sessions of the alert a case item names (`alr_…`).
+    async fn alert_sessions(&self, item_ref: &str) -> StoreResult<Vec<String>> {
+        let Ok(id) = item_ref.parse::<Id<rsh_core::ids::kind::Alert>>() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        if let Some(d) = self.state.get::<AlertDetails>(id).await? {
+            out.extend(d.record.sessions);
+        }
+        if let Some(a) = self.state.get::<Alert>(id).await? {
+            out.extend(a.record.session_id);
+        }
+        Ok(out)
+    }
+
+    /// The sessions of every alert attached to any case.
+    async fn sessions_of_alert_items(&self) -> StoreResult<BTreeSet<String>> {
+        let items = self
+            .state
+            .list_all::<CaseItem>(
+                vec![Cond::Eq("item_kind".into(), CaseItemKind::Alert.to_sql())],
+                MAX_RECORDS_PER_RUN,
+            )
+            .await?;
+        let mut out = BTreeSet::new();
+        for i in items {
+            out.extend(self.alert_sessions(&i.record.item_ref).await?);
+        }
+        Ok(out)
     }
 
     /// Executes an erasure request: deletes the events, source roll-up rows, objects,
@@ -657,7 +728,7 @@ impl Jobs<'_> {
             .unwrap_or_default();
         let request_id = request.to_string();
         let now = self.state.now();
-        let held = self.held().await?;
+        let held = self.held(Spare::LegalHold).await?;
         let mut report = ErasureReport {
             subject: subject.to_string(),
             held_event_ids: held.event_ids.len() as u64,
@@ -969,7 +1040,7 @@ impl Jobs<'_> {
                 MAX_RECORDS_PER_RUN,
             )
             .await?;
-        let held = self.held().await?;
+        let held = self.held(Spare::LegalHold).await?;
         let mut report = LegalHoldReport {
             case: case.to_string(),
             on,
@@ -987,6 +1058,11 @@ impl Jobs<'_> {
                 }
                 CaseItemKind::Session => {
                     probes.push(vec![Cond::Eq("session_id".into(), text(&i.item_ref))]);
+                }
+                CaseItemKind::Alert => {
+                    for session in self.alert_sessions(&i.item_ref).await? {
+                        probes.push(vec![Cond::Eq("session_id".into(), text(&session))]);
+                    }
                 }
                 _ => {}
             }

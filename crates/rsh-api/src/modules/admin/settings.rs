@@ -323,8 +323,18 @@ pub trait RetentionApplier: Send + Sync + 'static {
         None
     }
 
-    /// The settings last applied are now the stored ones: work that reads the store can start.
-    fn stored(&self) {}
+    /// Something retention reads changed (new settings, the evidence of a case): look again now.
+    fn changed(&self) {}
+
+    /// The legal hold of `case` was set or lifted: put or take the holds on the stored objects
+    /// it refers to. The expiry jobs spare a held case's evidence with or without them.
+    fn case_hold<'a>(
+        &'a self,
+        _case: rsh_core::CaseId,
+        _held: bool,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// In-memory [`RetentionApplier`]: keeps what it applied.
@@ -452,7 +462,7 @@ pub async fn write_retention(
     };
     match stored {
         Ok(v) => {
-            applier.stored();
+            applier.changed();
             Ok(v)
         }
         Err(e) => {

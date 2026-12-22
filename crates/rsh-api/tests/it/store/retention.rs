@@ -18,17 +18,20 @@ use rsh_api::backend::retention::StoreRetention;
 use rsh_api::modules::admin::settings::{
     CURRENT, RetentionApplier, RetentionRecord, RetentionSettings,
 };
+use rsh_api::modules::detection::alerts::Alert;
 use rsh_api::store::Repository;
 use rsh_base::{Env, TestEnv};
-use rsh_core::event::{Dataset, Event};
+use rsh_core::event::{Dataset, Event, SessionBlock};
 use rsh_core::ids::Id;
-use rsh_core::{Severity, Timestamp};
+use rsh_core::{AlertId, CaseId, SessionId, Severity, Timestamp};
 use rsh_store::RetentionPolicy;
 use rsh_store::events::{
     AggregateQuery, AggregateResult, Aggregation, EventBatch, Filter, TimeRange,
 };
 use rsh_store::state::StateStoreExt;
-use rsh_store::state::model::{Case, CaseItem, CaseItemKind, CaseStatus};
+use rsh_store::state::model::{
+    Case, CaseItem, CaseItemKind, CaseStatus, Honeytoken, TokenState, TokenTrip as TripRow,
+};
 use serde_json::{Value, json};
 
 const RET: &str = "/api/v1/admin/retention";
@@ -302,8 +305,8 @@ impl RetentionApplier for Half {
         self.0.baseline()
     }
 
-    fn stored(&self) {
-        self.0.stored();
+    fn changed(&self) {
+        self.0.changed();
     }
 }
 
@@ -438,4 +441,265 @@ async fn a_change_overtaken_by_another_leaves_the_stored_rules() {
         ..RetentionPolicy::default()
     };
     assert!(holds_rules(&w, &stored).await);
+}
+
+impl World {
+    /// An event `days` old of session `session`.
+    async fn session_event(&self, days: u64, id: &str, session: SessionId) {
+        let mut e = Event::new(self.ago(days), Dataset::Ssh);
+        e.event.id = Some(id.to_owned());
+        e.rshoney.session = Some(SessionBlock {
+            id: Some(session.to_string()),
+            ..Default::default()
+        });
+        let (batch, rejected) = EventBatch::from_events(&[e], 1 << 20);
+        assert!(rejected.is_empty());
+        self.backend.events().insert(&batch).await.unwrap();
+    }
+
+    /// An alert on `session`, as the pipeline leaves one.
+    async fn alert(&self, session: SessionId) -> String {
+        let id: AlertId = Id::generate(self.env.as_ref());
+        let alert: Alert = serde_json::from_value(json!({
+            "id": id, "title": "brute force", "severity": "high", "status": "open",
+            "raised_at": self.ago(1), "sessions": [session],
+        }))
+        .unwrap();
+        let repo = self.h.app.port::<dyn Repository<Alert>>().unwrap();
+        repo.insert(&id.to_string(), alert).await.unwrap();
+        id.to_string()
+    }
+
+    /// A honeytoken trip seen in `session`.
+    async fn trip(&self, session: SessionId) -> String {
+        let state = self.backend.shared().state().clone();
+        let token = Honeytoken {
+            id: Id::generate(self.env.as_ref()),
+            kind: "credential".into(),
+            label: "planted".into(),
+            decoy_id: None,
+            placement: None,
+            fingerprint: "fp".into(),
+            state: TokenState::Tripped,
+        };
+        state.create("test", &token).await.unwrap();
+        let trip = TripRow {
+            id: Id::generate(self.env.as_ref()),
+            token_id: token.id,
+            tripped_at: self.ago(1),
+            source_ip: None,
+            event_key: None,
+            detail: json!({"observed": {"session_id": session}}),
+        };
+        state.create("test", &trip).await.unwrap();
+        trip.id.to_string()
+    }
+}
+
+/// A case with these items, opened by an analyst.
+async fn case_with(w: &World, items: &[(&str, &str)]) -> String {
+    let ana = w.h.token("ana", &["analyst"]);
+    let r =
+        w.h.post("/api/v1/cases", &ana, json!({"title": "incident"}))
+            .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let id = r.json["id"].as_str().unwrap().to_owned();
+    for (kind, ref_id) in items {
+        let r =
+            w.h.post(
+                &format!("/api/v1/cases/{id}/items"),
+                &ana,
+                json!({"kind": kind, "ref_id": ref_id}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{kind}: {}", r.text());
+    }
+    id
+}
+
+async fn close(w: &World, case: &str) {
+    let ana = w.h.token("ana", &["analyst"]);
+    let path = format!("/api/v1/cases/{case}");
+    let etag = w.h.get(&path, &ana).await.etag();
+    let r =
+        w.h.call_with(
+            Method::PATCH,
+            &path,
+            Some(&ana),
+            Some(json!({"status": "closed", "resolution": "handled"})),
+            &[("if-match", &etag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+/// Requests the release as `ada`, approves it as `bob`; what executing it answered.
+async fn release(w: &World, case: &str) -> common::Resp {
+    let ada = w.h.token("ada", &["admin"]);
+    let bob = w.h.token("bob", &["admin"]);
+    let r =
+        w.h.post(
+            "/api/v1/admin/changes",
+            &ada,
+            json!({"change": {"kind": "legal_hold_release", "case_id": case},
+                   "reason": "the ruling is final"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let change = format!("/api/v1/admin/changes/{}", r.json["id"].as_str().unwrap());
+    // One person cannot lift it.
+    let own =
+        w.h.call_with(
+            Method::POST,
+            &format!("{change}/approve"),
+            Some(&ada),
+            Some(json!({})),
+            &[("if-match", &r.etag())],
+        )
+        .await;
+    assert_eq!(own.code(), "self_approval_forbidden", "{}", own.text());
+    let r =
+        w.h.call_with(
+            Method::POST,
+            &format!("{change}/approve"),
+            Some(&bob),
+            Some(json!({})),
+            &[("if-match", &r.etag())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    w.h.post(&format!("{change}/execute"), &ada, json!({}))
+        .await
+}
+
+#[tokio::test]
+async fn an_open_case_keeps_the_events_of_its_alerts_and_trips_and_a_closed_one_does_not() {
+    let w = world().await;
+    let (of_alert, of_trip): (SessionId, SessionId) =
+        (Id::generate(w.env.as_ref()), Id::generate(w.env.as_ref()));
+    w.session_event(398, "alerted", of_alert).await;
+    w.session_event(398, "tripped", of_trip).await;
+    w.event(398, "nobody").await;
+    let alert = w.alert(of_alert).await;
+    let trip = w.trip(of_trip).await;
+    let case = case_with(&w, &[("alert", &alert), ("token_trip", &trip)]).await;
+
+    let lease = w.lease();
+    let record = w.pass(&lease).await.unwrap();
+    assert!(record.held, "{record:?}");
+    assert_eq!(record.events_deleted, 1, "{record:?}");
+
+    close(&w, &case).await;
+    let record = w.pass(&lease).await.unwrap();
+    assert!(!record.held, "{record:?}");
+    assert_eq!(w.events().await, 0, "{record:?}");
+}
+
+#[tokio::test]
+async fn a_legal_hold_is_set_by_one_administrator_and_lifted_by_two() {
+    let w = world().await;
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(398, "evidence", session).await;
+    let alert = w.alert(session).await;
+    let case = case_with(&w, &[("alert", &alert)]).await;
+    close(&w, &case).await;
+
+    let path = format!("/api/v1/cases/{case}/legal-hold");
+    let why = json!({"reason": "police complaint"});
+    let ana = w.h.token("ana", &["analyst"]);
+    let r = w.h.post(&path, &ana, why.clone()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let ada = w.h.token("ada", &["admin"]);
+    let r = w.h.post(&path, &ada, why.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    w.h.contract().check("holdCase", &r);
+    assert_eq!(r.json["legal_hold"]["reason"], "police complaint");
+    // Said again: the same hold.
+    let again = w.h.post(&path, &ada, why).await;
+    assert_eq!(
+        again.json["revision"],
+        r.json["revision"],
+        "{}",
+        again.text()
+    );
+
+    let lease = w.lease();
+    let record = w.pass(&lease).await.unwrap();
+    assert!(record.held, "{record:?}");
+    assert_eq!(w.events().await, 1, "{record:?}");
+
+    let r = release(&w, &case).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = w.h.get(&format!("/api/v1/cases/{case}"), &ana).await;
+    assert!(r.json.get("legal_hold").is_none(), "{}", r.text());
+    w.pass(&lease).await.unwrap();
+    assert_eq!(w.events().await, 0);
+
+    let audit = w
+        .backend
+        .shared()
+        .state()
+        .audit_records(0, 1000)
+        .await
+        .unwrap();
+    for action in ["cases.hold.set", "admin.change.execute"] {
+        assert!(audit.iter().any(|a| a.action == action), "{action}");
+    }
+}
+
+/// Cannot release the stored objects of a case.
+struct Stuck(Arc<StoreRetention>);
+
+impl RetentionApplier for Stuck {
+    fn apply<'a>(
+        &'a self,
+        s: &'a RetentionSettings,
+    ) -> rsh_base::BoxFuture<'a, Result<(), String>> {
+        self.0.apply(s)
+    }
+
+    fn drift<'a>(
+        &'a self,
+        s: &'a RetentionSettings,
+    ) -> rsh_base::BoxFuture<'a, Result<Vec<String>, String>> {
+        self.0.drift(s)
+    }
+
+    fn case_hold<'a>(
+        &'a self,
+        case: CaseId,
+        held: bool,
+    ) -> rsh_base::BoxFuture<'a, Result<(), String>> {
+        if held {
+            self.0.case_hold(case, true)
+        } else {
+            Box::pin(async { Err("object store: unreachable".to_owned()) })
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_release_that_fails_leaves_the_case_held() {
+    let w = world_with(|r| Arc::new(Stuck(r))).await;
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(398, "evidence", session).await;
+    let alert = w.alert(session).await;
+    let case = case_with(&w, &[("alert", &alert)]).await;
+    close(&w, &case).await;
+    let ada = w.h.token("ada", &["admin"]);
+    let r =
+        w.h.post(
+            &format!("/api/v1/cases/{case}/legal-hold"),
+            &ada,
+            json!({"reason": "police complaint"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let r = release(&w, &case).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    let r = w.h.get(&format!("/api/v1/cases/{case}"), &ada).await;
+    assert!(r.json.get("legal_hold").is_some(), "{}", r.text());
+    w.pass(&w.lease()).await.unwrap();
+    assert_eq!(w.events().await, 1);
 }

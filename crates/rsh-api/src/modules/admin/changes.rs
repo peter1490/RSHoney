@@ -2,7 +2,8 @@
 //! floor, and turning off audit forwarding.
 //!
 //! These run on the platform's approvals (`crate::authz::approvals`, docs/05 §4 ◐) with the
-//! kinds `admin.sso_change`, `admin.retention_below_floor` and `admin.audit_forwarding_off`: a
+//! kinds `admin.sso_change`, `admin.retention_below_floor`, `admin.audit_forwarding_off` and
+//! `admin.legal_hold_release`: a
 //! person requests the change with a reason; another person approves it (never the requester,
 //! never an API key); then the requester or the approver executes it, once, while the approval
 //! is valid and the object is still at the revision the request was made against
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::integrations::{ForwardingOperation, apply_forwarding, forwarding_state};
+use crate::modules::cases::{hold_revision, release_hold};
 use super::settings::{
     CURRENT, RETENTION_KIND, RetentionApplier, RetentionSettings, SSO_KIND, SsoApplier,
     SsoSettings, current_retention, current_sso, validate_retention, validate_sso, write_retention,
@@ -63,6 +65,11 @@ pub enum AdminChange {
         /// What to do.
         operation: ForwardingOperation,
     },
+    /// Lift the legal hold of a case.
+    LegalHoldRelease {
+        /// The case.
+        case_id: rsh_core::CaseId,
+    },
 }
 
 impl AdminChange {
@@ -72,6 +79,7 @@ impl AdminChange {
             Self::SsoSettings { .. } => "sso_settings",
             Self::Retention { .. } => "retention",
             Self::AuditForwarding { .. } => "audit_forwarding",
+            Self::LegalHoldRelease { .. } => "legal_hold_release",
         }
     }
 
@@ -83,6 +91,7 @@ impl AdminChange {
             Self::AuditForwarding { integration, .. } => {
                 (super::integrations::KIND, integration.to_string())
             }
+            Self::LegalHoldRelease { case_id } => ("case", case_id.to_string()),
         }
     }
 }
@@ -170,10 +179,11 @@ impl AdminChangeView {
 }
 
 /// The approval kinds of administrative changes.
-pub const KINDS: [ApprovalKind; 3] = [
+pub const KINDS: [ApprovalKind; 4] = [
     ApprovalKind::SsoChange,
     ApprovalKind::RetentionBelowFloor,
     ApprovalKind::AuditForwardingOff,
+    ApprovalKind::LegalHoldRelease,
 ];
 
 impl AdminChange {
@@ -183,6 +193,7 @@ impl AdminChange {
             Self::SsoSettings { .. } => ApprovalKind::SsoChange,
             Self::Retention { .. } => ApprovalKind::RetentionBelowFloor,
             Self::AuditForwarding { .. } => ApprovalKind::AuditForwardingOff,
+            Self::LegalHoldRelease { .. } => ApprovalKind::LegalHoldRelease,
         }
     }
 }
@@ -203,7 +214,7 @@ pub fn change_fields() -> &'static FieldSet {
                 "approval_kind",
                 "/kind",
                 "Approval kind (`admin.sso_change`, `admin.retention_below_floor`, \
-                 `admin.audit_forwarding_off`).",
+                 `admin.audit_forwarding_off`, `admin.legal_hold_release`).",
                 KINDS.iter().map(|k| k.as_str()),
             )
             .keyword("requested_by", "/requested_by", "Requester.")
@@ -270,6 +281,12 @@ async fn check_change(ctx: &Ctx, change: &AdminChange) -> Result<u64, ApiError> 
             }
             Ok(rev)
         }
+        AdminChange::LegalHoldRelease { case_id } => {
+            ctx.port::<dyn RetentionApplier>()?;
+            hold_revision(ctx, *case_id).await?.ok_or_else(|| {
+                ApiError::invalid_field("change.case_id", "no case with a legal hold")
+            })
+        }
     }
 }
 
@@ -300,6 +317,7 @@ async fn current_revision(ctx: &Ctx, change: &AdminChange) -> Result<Option<u64>
                 Err(e) => return Err(e),
             }
         }
+        AdminChange::LegalHoldRelease { case_id } => hold_revision(ctx, *case_id).await?,
     })
 }
 
@@ -324,6 +342,9 @@ async fn apply(
             integration,
             operation,
         } => apply_forwarding(ctx, *integration, *operation, base_revision).await,
+        AdminChange::LegalHoldRelease { case_id } => {
+            release_hold(ctx, *case_id, base_revision).await
+        }
     };
     res.map_err(|e| match e.code {
         ErrorCode::PreconditionFailed | ErrorCode::AlreadyExists | ErrorCode::NotFound => stale(),
@@ -382,7 +403,7 @@ impl ApprovalExecutor for AdminChangeExecutor {
                 AdminChange::SsoSettings { .. } => {
                     ctx.port::<dyn SsoApplier>()?;
                 }
-                AdminChange::Retention { .. } => {
+                AdminChange::Retention { .. } | AdminChange::LegalHoldRelease { .. } => {
                     ctx.port::<dyn RetentionApplier>()?;
                 }
                 AdminChange::AuditForwarding { .. } => {}
@@ -400,6 +421,9 @@ impl ApprovalExecutor for AdminChangeExecutor {
                     operation,
                 } => {
                     json!({ "kind": "audit_forwarding", "integration": integration, "operation": operation.as_str() })
+                }
+                AdminChange::LegalHoldRelease { case_id } => {
+                    json!({ "kind": "legal_hold_release", "case_id": case_id })
                 }
             };
             // Staged: committed with the change on a transactional store, before it otherwise.

@@ -266,10 +266,18 @@ gives no period for the per-source roll-ups (395), the aggregates (1825) and the
   older than two intervals plus an hour. Otherwise the reasons are logged (not in the answer: the
   contract has no field for them).
 - Settings in force before the first change are those of `[stores.retention]`.
-- While a case is on legal hold the events table gets no delete rule and the jobs delete what
-  no held case refers to; held evidence and the credential rows of held sessions stay.
-  The pass applies this before it deletes, so a new hold takes effect at the next pass, and a
-  hold that is lifted restores the delete rule then.
+- A case keeps its evidence while it is open and while it is on legal hold ("life of the case
+  plus the legal period", docs/06 §8; the plan names no period, so after closure only a hold
+  keeps it). While such a case names events (by session, alert, token trip or file digest) the
+  events table gets no delete rule and the jobs delete what is not evidence; its credential rows
+  and captures stay. Attaching an item or setting a hold asks for a pass at once, so the delete
+  rule goes before the next TTL merge in practice, though not by construction.
+- A legal hold is set by one administrator (`holdCase`, which also puts object-lock holds on
+  the case's stored objects when the bucket has object lock) and lifted by two (an admin change
+  of kind `legal_hold_release`; a release that fails leaves the case held). An erasure request
+  is stopped by a legal hold, not by a case being open. Without `[retention] apply` nothing
+  deletes rows from here, `holdCase` still records the hold, and the store's own configured
+  TTLs are not changed by it.
 - Not expired: sessions, visits, findings, source links and alerts (no period is declared for
   them), and the audit log (never deleted).
 - `--migrate` puts the configuration's TTLs back; the next pass restores the stored settings.

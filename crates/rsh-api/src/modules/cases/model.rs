@@ -31,7 +31,7 @@ api_enum! {
         Alert => "alert",
         /// A session (`ses_…`).
         Session => "session",
-        /// An artifact (`art_…`).
+        /// An artifact (its SHA-256).
         Artifact => "artifact",
         /// A honeytoken trip (`trp_…`).
         TokenTrip => "token_trip",
@@ -98,6 +98,27 @@ pub struct ExternalLink {
     pub synced_at: Timestamp,
 }
 
+/// A legal hold: the case's evidence is exempt from retention and erasure until two
+/// administrators lift it (docs/06 §8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LegalHold {
+    /// Who set it.
+    pub set_by: String,
+    /// When.
+    pub set_at: Timestamp,
+    /// Why.
+    pub reason: String,
+}
+
+/// The body of `holdCase`.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewLegalHold {
+    /// Why the evidence must be kept (1–1000 characters).
+    pub reason: String,
+}
+
 /// A case.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -138,6 +159,9 @@ pub struct Case {
     /// Closing time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<Timestamp>,
+    /// Legal hold, when one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legal_hold: Option<LegalHold>,
     /// Creator.
     pub created_by: String,
     /// Creation time.

@@ -13,12 +13,23 @@ record; two-way synchronisation with the organisation's case tool. Status: `comp
 | `getCase` | `GET /api/v1/cases/{id}` | `read` | `CaseView` with items and timeline, ETag |
 | `updateCase` | `PATCH /api/v1/cases/{id}` | `cases.write`, `If-Match` | `CaseView`; closing needs `resolution`, reopening clears it; `assignee: null` unassigns |
 | `addCaseItem` | `POST /api/v1/cases/{id}/items` | `cases.write` | 201 `CaseItemAdded` (item, case revision and ETag); 409 `already_exists` for a duplicate, `conflict` on a closed or full case |
+| `holdCase` | `POST /api/v1/cases/{id}/legal-hold` | `admin.manage` | `CaseView`, ETag; `reason` required; said again it marks the objects again; 501 without a retention adapter |
 | `exportCaseEvidence` | `POST /api/v1/cases/{id}/evidence-exports` | `download` | 202 `EvidenceExportView` (job reference, manifest once packaged); audited as `cases.evidence.export` |
 | `getCaseEvidenceExport` *(new)* | `GET /api/v1/cases/{id}/evidence-exports/{export_id}` | `download`, sensitive read | `EvidenceExportView`; audited as `cases.evidence.read` with the manifest digest |
 | `syncCase` | `POST /api/v1/cases/{id}/sync` | `cases.write` | 202 `SyncResult` (case, remote state, fields taken from the tool); audited as `cases.sync` |
 
 Every write is audited with the case before and after (`head`: the case without its items and
-timeline, which only grow). Attaching an item audits the item (`cases.item.add`).
+timeline, which only grow). Attaching an item audits the item (`cases.item.add`), a hold
+`cases.hold.set`. A hold is lifted only by two administrators: an admin change of kind
+`legal_hold_release` (`admin` module), approval kind `admin.legal_hold_release`.
+
+## Evidence and retention
+
+While a case is open or on hold, retention keeps what its items refer to (crate README,
+"Retention"). An alert item stands for the sessions of the alert, also those it gains later; a
+token trip for the session of the trip, else the event that recorded it; an artifact for the
+file and the events about it; a note for nothing. Artifacts are named by SHA-256 only: nothing
+resolves an `art_…` identifier, and items attached with one before this change protect nothing.
 
 ## Ports
 
@@ -38,8 +49,8 @@ filter (`sharing::opsec`); the manifest marks scrubbed files `redacted`.
 
 - Evidence is exported as recorded by default (forensic integrity); redaction is opt-in. The
   export is gated by `download`, the same permission as raw captures.
-- Alerts and sessions must exist to be attached; artifacts (`art_…` or a SHA-256) and token
-  trips (`trp_…`) are checked for syntax only.
+- Alerts and sessions must exist to be attached; artifacts (a SHA-256) and token trips
+  (`trp_…`) are checked for syntax only.
 - Sync (`sync.rs`): status and assignee are compared with what was last agreed. A field changed
   on one side goes to the other; changed on both (or nothing agreed yet), the later `updated_at`
   wins. A remote close without resolution gets `Closed in <tool>.`. Notes become remote comments,

@@ -315,6 +315,11 @@ pub const REFUSALS: &[(Capability, &[Refusal])] = &[
             only("executeAdminChange", "change.kind", "retention"),
             only("createApproval", "kind", "admin.retention_below_floor"),
             only("executeApproval", "kind", "admin.retention_below_floor"),
+            all("holdCase"),
+            only("requestAdminChange", "change.kind", "legal_hold_release"),
+            only("executeAdminChange", "change.kind", "legal_hold_release"),
+            only("createApproval", "kind", "admin.legal_hold_release"),
+            only("executeApproval", "kind", "admin.legal_hold_release"),
         ],
     ),
     (

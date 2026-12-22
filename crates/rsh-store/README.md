@@ -74,7 +74,7 @@ trait CasActorStateStore: ActorStateStore { get_entry, compare_and_set, compare_
 let jobs = Jobs { events: events.as_ref(), state: &state, objects: Buckets::new().with(ObjectKind::Capture, &captures),
                   policy: &cfg.retention, actor: "system:retention" };
 jobs.expire_credentials().await?; jobs.downsample(2).await?; jobs.expire_captures().await?;
-jobs.holds_events().await?;                  // is a case on legal hold holding events?
+jobs.holds_events().await?;                  // does a case keep events from an age rule?
 // Retention on stores that exist already (EventStore, ObjectStoreExt)
 events.apply_retention(&policy, delete_events).await?;   // false: no delete rule, moves only
 events.retention_drift(&policy, delete_events).await?;   // [] when the tables read as that
@@ -252,20 +252,24 @@ These are the interpretations, and they are assumptions:
   older than the credential period.
 - `aggregates_days` defaults to 1825 days, because the document says "aggregated" without a
   period.
-- While a case is on legal hold, `expire_credentials` and `downsample` spare the events that
-  held cases refer to (event ids, session ids, content keys) and the credential rows of held
-  sessions.
+- A case keeps its evidence while it is open, while it is on legal hold, and while its
+  `retain_until` is still to come ("life of the case plus the legal period"). The plan names no
+  legal period, so nothing sets `retain_until`: after closure only a hold keeps evidence.
+  `expire_credentials` and `downsample` spare the events such cases refer to (event ids, content
+  keys, session ids, the sessions of attached alerts, and events about an attached file digest)
+  and the credential rows of those sessions.
 - Sessions, visits, findings, source links and alerts rows have no period and are not expired;
   the audit log is never deleted.
 - Captures are deleted after `captures_days` unless flagged, under a legal hold (state flag
-  or object lock), referenced by any case item (digest, object or session) or above `low`
-  severity.
+  or object lock), referenced by any case item (digest, object, session, or a session of an
+  attached alert) or above `low` severity.
 - Erasure deletes events whose source falls in the network, the `_source_daily` and
   `_session_daily` rows of the network (by address range in ClickHouse, else by the
   addresses found), objects (every version), records and honeytoken trips, the pipeline and
   intake rows (sessions, visits, findings, source and actor links, credential records,
-  enrichment updates, quarantines). It spares held case evidence: event ids, content keys
-  (`h:…`), sessions and objects. Alert rows, alert details and their history snapshots are
+  enrichment updates, quarantines). It spares the evidence of cases on legal hold only (an
+  open case is no reason to refuse an erasure): event ids, content keys (`h:…`), sessions (those
+  of attached alerts included) and objects. Alert rows, alert details and their history snapshots are
   rewritten with the addresses replaced by `[erased]` (`ERASED`). Text is matched after
   reading zero-padded IPv4 numbers as decimal and undoing up to two rounds of
   percent-encoding; IPv4-mapped spellings are the same address, also as the subject. An IPv6

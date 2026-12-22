@@ -61,6 +61,8 @@ api_enum! {
         RetentionBelowFloor => "admin.retention_below_floor",
         /// Stop forwarding the audit log (`admin.manage`).
         AuditForwardingOff => "admin.audit_forwarding_off",
+        /// Lift the legal hold of a case (`admin.manage`).
+        LegalHoldRelease => "admin.legal_hold_release",
     }
 }
 
@@ -79,7 +81,8 @@ impl ApprovalKind {
             ApprovalKind::Disclosure => Permission::IntelWrite,
             ApprovalKind::SsoChange
             | ApprovalKind::RetentionBelowFloor
-            | ApprovalKind::AuditForwardingOff => Permission::AdminManage,
+            | ApprovalKind::AuditForwardingOff
+            | ApprovalKind::LegalHoldRelease => Permission::AdminManage,
         }
     }
 

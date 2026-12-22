@@ -1148,6 +1148,25 @@
               "operation"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Lift the legal hold of a case.",
+            "properties": {
+              "case_id": {
+                "$ref": "#/components/schemas/CaseId",
+                "description": "The case."
+              },
+              "kind": {
+                "const": "legal_hold_release",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "case_id"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -2774,7 +2793,7 @@
         "type": "string"
       },
       "ApprovalKind": {
-        "description": "What a two-person request changes.\n\n* `decoy.exposure`: Expose a decoy to the internet (`decoys.expose`).\n* `decoy.egress_policy`: Change a decoy's egress policy (`policy.change`).\n* `decoy.twin_policy`: Change a decoy's twin-qualification policy (`policy.change`).\n* `killswitch.release`: Release an engaged kill switch (`decoys.expose`).\n* `credentials.validity_check`: Check captured credentials against the directory (`credentials.cleartext`).\n* `artifact.sharing`: Send an artifact to a sharing partner (`evidence.download`).\n* `profile.gate_override`: Promote a profile past its fidelity gate (`deception.manage`).\n* `feed.external_publication`: Publish to an external blocking feed (`feeds.publish`).\n* `intel.disclosure`: Disclose a vulnerability or campaign to a third party (`intel.write`).\n* `admin.sso_change`: Change the single sign-on settings (`admin.manage`).\n* `admin.retention_below_floor`: Set a retention period below its documented floor (`admin.manage`).\n* `admin.audit_forwarding_off`: Stop forwarding the audit log (`admin.manage`).",
+        "description": "What a two-person request changes.\n\n* `decoy.exposure`: Expose a decoy to the internet (`decoys.expose`).\n* `decoy.egress_policy`: Change a decoy's egress policy (`policy.change`).\n* `decoy.twin_policy`: Change a decoy's twin-qualification policy (`policy.change`).\n* `killswitch.release`: Release an engaged kill switch (`decoys.expose`).\n* `credentials.validity_check`: Check captured credentials against the directory (`credentials.cleartext`).\n* `artifact.sharing`: Send an artifact to a sharing partner (`evidence.download`).\n* `profile.gate_override`: Promote a profile past its fidelity gate (`deception.manage`).\n* `feed.external_publication`: Publish to an external blocking feed (`feeds.publish`).\n* `intel.disclosure`: Disclose a vulnerability or campaign to a third party (`intel.write`).\n* `admin.sso_change`: Change the single sign-on settings (`admin.manage`).\n* `admin.retention_below_floor`: Set a retention period below its documented floor (`admin.manage`).\n* `admin.audit_forwarding_off`: Stop forwarding the audit log (`admin.manage`).\n* `admin.legal_hold_release`: Lift the legal hold of a case (`admin.manage`).",
         "enum": [
           "decoy.exposure",
           "decoy.egress_policy",
@@ -2787,7 +2806,8 @@
           "intel.disclosure",
           "admin.sso_change",
           "admin.retention_below_floor",
-          "admin.audit_forwarding_off"
+          "admin.audit_forwarding_off",
+          "admin.legal_hold_release"
         ],
         "type": "string"
       },
@@ -6515,7 +6535,7 @@
         "type": "string"
       },
       "CaseItemKind": {
-        "description": "What an item attached to a case is.\n\n* `alert`: An alert (`alr_…`).\n* `session`: A session (`ses_…`).\n* `artifact`: An artifact (`art_…`).\n* `token_trip`: A honeytoken trip (`trp_…`).\n* `note`: A note written in the case.",
+        "description": "What an item attached to a case is.\n\n* `alert`: An alert (`alr_…`).\n* `session`: A session (`ses_…`).\n* `artifact`: An artifact (its SHA-256).\n* `token_trip`: A honeytoken trip (`trp_…`).\n* `note`: A note written in the case.",
         "enum": [
           "alert",
           "session",
@@ -6578,6 +6598,17 @@
             "format": "uint",
             "minimum": 0,
             "type": "integer"
+          },
+          "legal_hold": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LegalHold"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Legal hold, when one is set."
           },
           "revision": {
             "description": "Revision.",
@@ -6765,6 +6796,17 @@
               "$ref": "#/components/schemas/CaseItem"
             },
             "type": "array"
+          },
+          "legal_hold": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LegalHold"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Legal hold, when one is set."
           },
           "resolution": {
             "description": "Resolution (closed cases).",
@@ -17857,6 +17899,30 @@
         ],
         "type": "object"
       },
+      "LegalHold": {
+        "additionalProperties": false,
+        "description": "A legal hold: the case's evidence is exempt from retention and erasure until two\nadministrators lift it (docs/06 §8).",
+        "properties": {
+          "reason": {
+            "description": "Why.",
+            "type": "string"
+          },
+          "set_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When."
+          },
+          "set_by": {
+            "description": "Who set it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "set_by",
+          "set_at",
+          "reason"
+        ],
+        "type": "object"
+      },
       "Licence": {
         "additionalProperties": false,
         "description": "A licence of a product image.",
@@ -19630,6 +19696,20 @@
         "required": [
           "name",
           "kind"
+        ],
+        "type": "object"
+      },
+      "NewLegalHold": {
+        "additionalProperties": false,
+        "description": "The body of `holdCase`.",
+        "properties": {
+          "reason": {
+            "description": "Why the evidence must be kept (1–1000 characters).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
         ],
         "type": "object"
       },
@@ -44217,7 +44297,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Validates the change against the object's current revision and files a pending request. People only (API keys cannot request). The permission depends on the kind, and both persons must hold it: `decoys.expose` for `decoy.exposure` and `killswitch.release`; `policy.change` for `decoy.egress_policy` and `decoy.twin_policy`; `credentials.cleartext` for `credentials.validity_check`; `evidence.download` for `artifact.sharing`; `deception.manage` for `profile.gate_override`; `feeds.publish` for `feed.external_publication`; `intel.write` for `intel.disclosure`; `admin.manage` for `admin.sso_change`, `admin.retention_below_floor` and `admin.audit_forwarding_off`. `x-rsh-access` lists them all; holding one that is not the kind's own is refused with `forbidden`.\n\nRequires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver), `credentials.cleartext` (intel with a named grant, admin with a named grant), `evidence.download` (analyst, intel, detection, deception, admin), `deception.manage` (deception, admin), `feeds.publish` (analyst, intel, admin), `intel.write` (intel, admin), `admin.manage` (admin); refined by the request.",
+        "description": "Validates the change against the object's current revision and files a pending request. People only (API keys cannot request). The permission depends on the kind, and both persons must hold it: `decoys.expose` for `decoy.exposure` and `killswitch.release`; `policy.change` for `decoy.egress_policy` and `decoy.twin_policy`; `credentials.cleartext` for `credentials.validity_check`; `evidence.download` for `artifact.sharing`; `deception.manage` for `profile.gate_override`; `feeds.publish` for `feed.external_publication`; `intel.write` for `intel.disclosure`; `admin.manage` for `admin.sso_change`, `admin.retention_below_floor`, `admin.legal_hold_release` and `admin.audit_forwarding_off`. `x-rsh-access` lists them all; holding one that is not the kind's own is refused with `forbidden`.\n\nRequires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver), `credentials.cleartext` (intel with a named grant, admin with a named grant), `evidence.download` (analyst, intel, detection, deception, admin), `deception.manage` (deception, admin), `feeds.publish` (analyst, intel, admin), `intel.write` (intel, admin), `admin.manage` (admin); refined by the request.",
         "operationId": "createApproval",
         "requestBody": {
           "content": {
@@ -49802,7 +49882,7 @@
     },
     "/api/v1/cases/{id}/items": {
       "post": {
-        "description": "Alerts and sessions must exist; artifacts are named by `art_…` or by SHA-256, token trips by `trp_…`. The same object is attached once. A closed case takes no item.\n\nRequires `cases.write` (analyst, intel, detection, admin).",
+        "description": "Alerts and sessions must exist; artifacts are named by their SHA-256, token trips by `trp_…`. The same object is attached once. A closed case takes no item.\n\nRequires `cases.write` (analyst, intel, detection, admin).",
         "operationId": "addCaseItem",
         "parameters": [
           {
@@ -50021,6 +50101,252 @@
           "rate_limited",
           "internal",
           "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/cases/{id}/legal-hold": {
+      "post": {
+        "description": "What the case refers to (events, stored objects, captures) is exempt from retention and erasure until the hold is lifted. Lifting takes two people: request an admin change of kind `legal_hold_release`. Repeating the request on a held case marks the stored objects again.\n\nRequires `admin.manage` (admin).",
+        "operationId": "holdCase",
+        "parameters": [
+          {
+            "description": "Case identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/CaseId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "reason": "Police complaint: keep until the ruling."
+              },
+              "schema": {
+                "$ref": "#/components/schemas/NewLegalHold"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaseView"
+                }
+              }
+            },
+            "description": "The case, held.",
+            "headers": {
+              "ETag": {
+                "description": "Entity tag of the returned revision; send it in If-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not implemented: `not_configured`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Set a legal hold on a case",
+        "tags": [
+          "cases"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "not_configured",
           "unavailable",
           "audit_unavailable",
           "overloaded",
@@ -94574,6 +94900,7 @@
   },
   "x-rsh-approval-permissions": {
     "admin.audit_forwarding_off": "admin.manage",
+    "admin.legal_hold_release": "admin.manage",
     "admin.retention_below_floor": "admin.manage",
     "admin.sso_change": "admin.manage",
     "artifact.sharing": "evidence.download",

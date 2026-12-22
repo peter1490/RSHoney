@@ -212,6 +212,9 @@ struct Records {
     /// Approved administrative changes, two of each kind.
     retention_changes: Vec<String>,
     sso_changes: Vec<String>,
+    release_changes: Vec<String>,
+    /// A case on legal hold.
+    held_case: String,
     sharing_approval: String,
     validity_approval: String,
     /// Id and etag.
@@ -245,6 +248,10 @@ fn retention_change(settings: &Value) -> Value {
     let mut low = settings.clone();
     low["captures_days"] = json!(1);
     json!({"kind": "retention", "settings": low})
+}
+
+fn release_change(case: &str) -> Value {
+    json!({"kind": "legal_hold_release", "case_id": case})
 }
 
 fn route() -> Value {
@@ -288,9 +295,19 @@ async fn records(full: &Harness, shared: &Shared) -> Records {
     let current = full.get("/api/v1/admin/retention", &ada).await;
     let settings = current.json["settings"].clone();
     let mut changes = BTreeMap::new();
+    let (held_case, _) = created(full, "/api/v1/cases", &ann, json!({"title": "held"})).await;
+    let r = full
+        .post(
+            &format!("/api/v1/cases/{held_case}/legal-hold"),
+            &ada,
+            json!({"reason": "police complaint"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     for (kind, change) in [
         ("retention", retention_change(&settings)),
         ("sso", sso_change()),
+        ("release", release_change(&held_case)),
     ] {
         for _ in 0..2 {
             let body = json!({"reason": "agreed last week", "change": change});
@@ -360,6 +377,8 @@ async fn records(full: &Harness, shared: &Shared) -> Records {
     Records {
         retention_changes: changes.remove("retention").unwrap(),
         sso_changes: changes.remove("sso").unwrap(),
+        release_changes: changes.remove("release").unwrap(),
+        held_case,
         sharing_approval,
         validity_approval,
         validity_check: (checks[0].0.clone(), checks[0].1.clone()),
@@ -582,11 +601,16 @@ fn request(
             r.settings.clone(),
             &r.retention_etag,
         ),
+        ("holdCase", _) => post(
+            ADA,
+            format!("/api/v1/cases/{}/legal-hold", local().case),
+            json!({"reason": "police complaint"}),
+        ),
         ("requestAdminChange", Some(kind)) => {
-            let change = if kind == "retention" {
-                retention_change(&r.settings)
-            } else {
-                sso_change()
+            let change = match kind {
+                "retention" => retention_change(&r.settings),
+                "legal_hold_release" => release_change(&r.held_case),
+                _ => sso_change(),
             };
             post(
                 ADA,
@@ -595,10 +619,10 @@ fn request(
             )
         }
         ("executeAdminChange", Some(kind)) => {
-            let id = if kind == "retention" {
-                &r.retention_changes[0]
-            } else {
-                &r.sso_changes[0]
+            let id = match kind {
+                "retention" => &r.retention_changes[0],
+                "legal_hold_release" => &r.release_changes[0],
+                _ => &r.sso_changes[0],
             };
             post(
                 ADA,
@@ -615,6 +639,12 @@ fn request(
         ("createApproval", Some("admin.sso_change")) => {
             approval("admin.sso_change", "sso:current", sso_change(), ADA)
         }
+        ("createApproval", Some("admin.legal_hold_release")) => approval(
+            "admin.legal_hold_release",
+            &r.held_case,
+            release_change(&r.held_case),
+            ADA,
+        ),
         ("createApproval", Some("artifact.sharing")) => {
             approval("artifact.sharing", &shared.sample, share(), ANN)
         }
@@ -622,6 +652,9 @@ fn request(
             execute(&r.retention_changes[1], ADA)
         }
         ("executeApproval", Some("admin.sso_change")) => execute(&r.sso_changes[1], ADA),
+        ("executeApproval", Some("admin.legal_hold_release")) => {
+            execute(&r.release_changes[1], ADA)
+        }
         ("executeApproval", Some("artifact.sharing")) => execute(&r.sharing_approval, ANN),
         ("executeApproval", Some("credentials.validity_check")) => {
             execute(&r.validity_approval, IVY)

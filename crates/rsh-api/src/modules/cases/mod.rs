@@ -2,6 +2,8 @@
 //! and notes; evidence export with hashes and a custody record; two-way synchronisation with
 //! the organisation's case tool. Detection links alerts to cases through [`CaseDirectory`].
 //!
+//! * A legal hold keeps what a case refers to from retention and erasure; one administrator sets
+//!   it (`holdCase`), two lift it (an admin change of kind `legal_hold_release`).
 //! * Every write is audited with the case before and after (without its items and timeline,
 //!   which only grow); attaching an item audits the item.
 //! * Exporting evidence and reading an export are audited sensitive reads (`download`).
@@ -20,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use parking_lot::RwLock;
 use rsh_base::BoxFuture;
-use rsh_core::{AlertId, ArtifactId, CaseId, SessionId, Timestamp};
+use rsh_core::{AlertId, CaseId, SessionId, Timestamp};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -34,6 +36,7 @@ use crate::etag::{IfMatch, etag};
 use crate::ids::{CaseItemId, EvidenceExportId, NoteId, TokenTripId};
 use crate::list::eval::select;
 use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
+use crate::modules::admin::settings::RetentionApplier;
 use crate::modules::detection::alerts::Alert;
 use crate::modules::sessions::model::SessionStore;
 use crate::modules::shared::repo_source;
@@ -153,6 +156,7 @@ impl CaseDirectory for RepoCaseDirectory {
                 external: None,
                 resolution: None,
                 closed_at: None,
+                legal_hold: None,
                 created_by: case.by.clone(),
                 created_at: case.at,
                 updated_by: case.by.clone(),
@@ -188,6 +192,7 @@ impl CaseDirectory for RepoCaseDirectory {
 const READ: Access = Access::Permission(Permission::Read);
 const WRITE: Access = Access::Permission(Permission::CasesWrite);
 const DOWNLOAD: Access = Access::Permission(Permission::Download);
+const HOLD: Access = Access::Permission(Permission::AdminManage);
 
 /// A case as served.
 #[derive(Serialize, JsonSchema)]
@@ -242,6 +247,9 @@ pub struct CaseRow {
     /// Closing time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<Timestamp>,
+    /// Legal hold, when one is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legal_hold: Option<LegalHold>,
     /// Revision.
     pub revision: u64,
     /// Entity tag.
@@ -266,6 +274,7 @@ impl CaseRow {
             created_at: c.created_at,
             updated_at: c.updated_at,
             closed_at: c.closed_at,
+            legal_hold: c.legal_hold,
         }
     }
 }
@@ -354,9 +363,8 @@ pub fn register(r: &mut Registrar) {
         Op::post("/api/v1/cases/{id}/items", "addCaseItem", WRITE)
             .summary("Attach an alert, session, artifact or note")
             .describe(
-                "Alerts and sessions must exist; artifacts are named by `art_…` or by SHA-256, \
-                 token trips by `trp_…`. The same object is attached once. A closed case takes \
-                 no item.",
+                "Alerts and sessions must exist; artifacts are named by their SHA-256, token \
+                 trips by `trp_…`. The same object is attached once. A closed case takes no item.",
             )
             .path_param::<CaseId>("id", id)
             .body::<AddCaseItem>()
@@ -364,6 +372,24 @@ pub fn register(r: &mut Registrar) {
             .ok::<CaseItemAdded>(201, "The item.")
             .errors(&[ErrorCode::AlreadyExists, ErrorCode::Conflict]),
         add_item,
+    );
+    r.add(
+        Op::post("/api/v1/cases/{id}/legal-hold", "holdCase", HOLD)
+            .summary("Set a legal hold on a case")
+            .describe(
+                "What the case refers to (events, stored objects, captures) is exempt from \
+                 retention and erasure until the hold is lifted. Lifting takes two people: \
+                 request an admin change of kind `legal_hold_release`. Repeating the request on \
+                 a held case marks the stored objects again.",
+            )
+            .path_param::<CaseId>("id", id)
+            .body::<NewLegalHold>()
+            .body_example(json!({"reason": "Police complaint: keep until the ruling."}))
+            .ok::<CaseView>(200, "The case, held.")
+            .etag()
+            .error(ErrorCode::Conflict)
+            .error(ErrorCode::NotConfigured),
+        hold_case,
     );
     r.add(
         Op::post(
@@ -547,6 +573,7 @@ async fn create_case(ctx: Ctx, ApiJson(body): ApiJson<NewCase>) -> Result<Respon
         external: None,
         resolution: None,
         closed_at: None,
+        legal_hold: None,
         created_by: by.clone(),
         created_at: now,
         updated_by: by.clone(),
@@ -676,7 +703,114 @@ async fn update_case(
     )
     .await?;
     let v = CaseView::of(repo(&ctx)?.update(&key, cur.revision, next).await?);
+    // A case reopened is evidence again.
+    evidence_changed(&ctx);
     Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
+}
+
+/// Tells retention to look again: what a case refers to is evidence, and a rule of the events
+/// store could delete it before the next pass.
+fn evidence_changed(ctx: &Ctx) {
+    if let Some(retention) = ctx.state.port::<dyn RetentionApplier>() {
+        retention.changed();
+    }
+}
+
+async fn hold_case(
+    ctx: Ctx,
+    ApiPath(id): ApiPath<CaseId>,
+    ApiJson(body): ApiJson<NewLegalHold>,
+) -> Result<Response, ApiError> {
+    check_text("reason", &body.reason, 1, 1000)?;
+    // Before the record says so: nothing would carry it to the stores.
+    let retention = ctx.port::<dyn RetentionApplier>()?;
+    let cur = load(&ctx, id).await?;
+    let key = id.to_string();
+    // Said again on a held case: the hold stays as it is, its objects are marked again.
+    let held = cur.value.legal_hold.is_some();
+    let now = ctx.now();
+    let by = ctx.principal().id.clone();
+    let mut next = cur.value.clone();
+    if !held {
+        next.legal_hold = Some(LegalHold {
+            set_by: by.clone(),
+            set_at: now,
+            reason: body.reason.trim().to_owned(),
+        });
+        next.record(
+            now,
+            &by,
+            "legal_hold_set",
+            Some(body.reason.trim().to_owned()),
+        );
+    }
+    ctx.audit_write(
+        AuditEvent::object("case", &key)
+            .action("cases.hold.set")
+            .after(&next.legal_hold)
+            .detail(json!({ "reason": body.reason.trim() })),
+    )
+    .await?;
+    let v = if held {
+        cur
+    } else {
+        repo(&ctx)?
+            .update(&key, cur.revision, next)
+            .await
+            .map_err(changed)?
+    };
+    retention.case_hold(id, true).await.map_err(|e| {
+        tracing::error!(error = %e, "stored objects of a held case are not marked");
+        ApiError::unavailable().detail(
+            "the hold is recorded and retention keeps the evidence, but the stored objects \
+             could not be marked: repeat the request",
+        )
+    })?;
+    let v = CaseView::of(v);
+    Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
+}
+
+/// The revision of the hold of case `id` (the time it was set), for the request that lifts it.
+pub(crate) async fn hold_revision(ctx: &Ctx, id: CaseId) -> Result<Option<u64>, ApiError> {
+    Ok(repo(ctx)?
+        .get(&id.to_string())
+        .await?
+        .and_then(|c| c.value.legal_hold)
+        .map(|h| u64::try_from(h.set_at.unix_millis()).unwrap_or(0)))
+}
+
+/// Lifts the hold of revision `hold` on case `id`; the caller has had it approved and audited.
+/// The stored objects are released first: a release that fails leaves the case held.
+pub(crate) async fn release_hold(ctx: &Ctx, id: CaseId, hold: u64) -> Result<(), ApiError> {
+    let retention = ctx.port::<dyn RetentionApplier>()?;
+    let cur = load(ctx, id).await?;
+    if hold_revision(ctx, id).await? != Some(hold) {
+        return Err(ApiError::new(ErrorCode::PreconditionFailed));
+    }
+    if let Err(e) = retention.case_hold(id, false).await {
+        tracing::error!(error = %e, "stored objects of a case could not be released");
+        hold_again(retention.as_ref(), id).await;
+        return Err(ApiError::unavailable()
+            .detail("the stored objects could not be released: the hold stays"));
+    }
+    let now = ctx.now();
+    let by = ctx.principal().id.clone();
+    let mut next = cur.value.clone();
+    next.legal_hold = None;
+    next.record(now, &by, "legal_hold_lifted", None);
+    if let Err(e) = repo(ctx)?.update(&id.to_string(), cur.revision, next).await {
+        hold_again(retention.as_ref(), id).await;
+        return Err(changed(e));
+    }
+    retention.changed();
+    Ok(())
+}
+
+/// Puts the hold back on the stored objects after a release that was not recorded.
+async fn hold_again(retention: &dyn RetentionApplier, id: CaseId) {
+    if let Err(e) = retention.case_hold(id, true).await {
+        tracing::error!(error = %e, "stored objects of a held case are not marked");
+    }
 }
 
 /// Checks the reference of an item to attach and returns it in canonical form.
@@ -709,13 +843,11 @@ async fn check_ref(ctx: &Ctx, kind: CaseItemKind, r: Option<&str>) -> Result<Str
             Ok(id.to_string())
         }
         CaseItemKind::Artifact => {
+            // By digest only: nothing else names a stored file, and retention has to find it.
             if r.len() == 64 && r.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Ok(r.to_ascii_lowercase());
             }
-            let id: ArtifactId = r
-                .parse()
-                .map_err(|_| bad("an artifact identifier or a SHA-256"))?;
-            Ok(id.to_string())
+            Err(bad("an artifact is named by its SHA-256"))
         }
         CaseItemKind::TokenTrip => {
             let id: TokenTripId = r.parse().map_err(|_| bad("not a token trip identifier"))?;
@@ -796,6 +928,7 @@ async fn add_item(
         .update(&key, cur.revision, next)
         .await
         .map_err(changed)?;
+    evidence_changed(&ctx);
     let out = CaseItemAdded {
         case_id: id,
         item,
@@ -1028,6 +1161,7 @@ mod tests {
             external: None,
             resolution: None,
             closed_at: None,
+            legal_hold: None,
             created_by: "user:a".into(),
             created_at: t,
             updated_by: "user:a".into(),
