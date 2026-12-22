@@ -24,6 +24,13 @@ pub const MAX_LEASE_SECONDS: u64 = 1800;
 pub const DEFAULT_LEASE_SECONDS: u64 = 600;
 /// Longest a job may stay leased over all its renewals, seconds.
 pub const MAX_RUN_SECONDS: u64 = 4 * 3600;
+/// A job no worker finished this long after it was asked for is given up.
+pub const MAX_WAIT_SECONDS: u64 = 7 * 86_400;
+/// Waits before a job that failed, and may work later, is offered again: after its first try,
+/// then after each further one.
+pub const RETRY_WAIT_SECONDS: [u64; 2] = [300, 1800];
+/// How long a claim in progress keeps another claim of the same worker out.
+pub const CLAIM_SECONDS: u64 = 30;
 /// Most jobs waiting or running at once.
 pub const MAX_PENDING_JOBS: usize = 500;
 /// Jobs kept, finished ones included; the oldest finished ones are dropped beyond it.
@@ -179,6 +186,16 @@ impl LabJobSpec {
         }
     }
 
+    /// The reference the job asked for.
+    pub fn reference(&self) -> Option<&str> {
+        match self {
+            LabJobSpec::MissReplay { reference, .. }
+            | LabJobSpec::SessionReplay { reference, .. }
+            | LabJobSpec::Drift { reference, .. } => reference.as_deref(),
+            LabJobSpec::Score { .. } => None,
+        }
+    }
+
     /// The object digests the job lets its worker read.
     pub fn inputs(&self) -> Vec<Sha256Digest> {
         match self {
@@ -237,6 +254,9 @@ pub struct LabQueueJob {
     /// Why it failed, or what the lab noted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Not offered to a worker before this time (a retry after a failure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<Timestamp>,
     /// What the result was measured against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<LabProvenance>,
@@ -290,9 +310,21 @@ pub struct LabJobView {
     /// Why it failed, or what the lab noted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Not offered to a worker before this time (a retry after a failure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<Timestamp>,
     /// What the result was measured against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<LabProvenance>,
+    /// Whether a lab worker has been seen.
+    pub lab: LabPresence,
+}
+
+/// Whether a lab worker has been seen: a job waits while none calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LabPresence {
+    /// When a worker whose key still works last called (to the minute); null: never.
+    pub worker_last_seen: Option<Timestamp>,
 }
 
 impl LabJobView {
@@ -311,6 +343,8 @@ impl LabJobView {
             queued_by: job.queued_by,
             started_at: job.started_at,
             finished_at: job.finished_at,
+            not_before: job.not_before,
+            lab: LabPresence::default(),
             detail: job.detail,
             provenance: job.provenance,
         }
@@ -501,6 +535,15 @@ pub enum LabReport {
 }
 
 impl LabReport {
+    /// What the lab noted.
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            LabReport::MissReplay(r) | LabReport::SessionReplay(r) => r.detail.as_deref(),
+            LabReport::Score(m) | LabReport::Drift(m) => m.detail.as_deref(),
+            LabReport::Failed { .. } => None,
+        }
+    }
+
     /// The kind a successful report answers.
     pub fn kind(&self) -> Option<LabJobKind> {
         match self {
@@ -539,6 +582,12 @@ pub struct DriftSummary {
     /// Some of them (at most 50).
     #[serde(default)]
     pub changed_probes: Vec<String>,
+    /// Probes the lab left out of its report, which holds a bounded number.
+    #[serde(default)]
+    pub not_reported: u64,
+    /// What the lab noted about the check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// What it was measured against.
     pub provenance: LabProvenance,
     /// The alert raised for it.
@@ -618,6 +667,9 @@ pub struct LabWorkerKey {
     /// Revocation time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<Timestamp>,
+    /// When a use of this revoked key was last recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_use_at: Option<Timestamp>,
 }
 
 impl LabWorkerKey {
@@ -815,14 +867,20 @@ pub struct ResultAnswer {
 /// What a publication took.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct CorporaPublished {
-    /// Sets written.
+    /// Set versions written: the ones not published before.
     pub sets: u64,
+    /// `set@version` already published with other content, which was kept.
+    pub kept: Vec<String>,
 }
 
-/// The lab's probe sets, published by a worker.
+/// The lab's probe sets, published by a worker that holds a job.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CorpusPublication {
+    /// A job the worker holds.
+    pub job: LabReplayId,
+    /// Its lease token.
+    pub lease: String,
     /// At most 200 sets.
     pub sets: Vec<PublishedCorpus>,
 }

@@ -45,7 +45,7 @@ use crate::modules::fleet::exposure::{self, DecoyChange};
 use crate::modules::fleet::model::{ProfileVersion, ReleaseChannel};
 use crate::modules::shared::{Resource, Stored, View, load, repo_of, repo_source};
 use crate::store::{Repository, StoreError, Versioned};
-use lab::model::DriftSummary;
+use lab::model::{DriftSummary, LabPresence};
 use model::{
     BundleRecord, CloseMiss, CorpusSet, DiffQuery, GateOverride, GateState, GateStatus, LabJob,
     LabJobState,
@@ -721,6 +721,9 @@ async fn replay_miss(
     let out = ReplayAccepted {
         job,
         miss: miss_view(&key, v),
+        lab: LabPresence {
+            worker_last_seen: lab.worker_last_seen().await?,
+        },
     };
     Ok((StatusCode::ACCEPTED, Json(out)).into_response())
 }

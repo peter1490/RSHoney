@@ -1151,12 +1151,19 @@ async fn operation_inner(
                 })
         } else if matches!(spec.access, Access::Lab) {
             // The lab worker's routes take its key and nothing else.
-            crate::modules::profiles::lab::authenticate(&state, req.headers(), now)
-                .await
-                .map(|(principal, scope)| {
-                    req.extensions_mut().insert(scope);
-                    principal
-                })
+            let route = format!("{} {}", spec.method, spec.path);
+            crate::modules::profiles::lab::authenticate(
+                &state,
+                req.headers(),
+                now,
+                from.as_deref(),
+                &route,
+            )
+            .await
+            .map(|(principal, scope)| {
+                req.extensions_mut().insert(scope);
+                principal
+            })
         } else {
             state
                 .authn()

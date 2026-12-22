@@ -43,6 +43,7 @@ use crate::modules::exploits::stats::ExploitStats;
 use crate::modules::honeytokens::model::TripStore;
 use crate::modules::overview::ports::{ActivityStats, PlatformSignals};
 use crate::modules::profiles::lab::model::{LabQueueJob, LabSessionRecord, LabWorkerKey};
+use crate::modules::profiles::lab::queue::{LabDoneJob, LabSlot};
 use crate::modules::profiles::model::{DiffReport, Miss, Scorecard};
 use crate::modules::profiles::ports::FidelityLab;
 use crate::modules::sessions::actions::LabReplayQueue;
@@ -297,6 +298,8 @@ impl StoreBackend {
         let lab_jobs: Arc<dyn Repository<LabQueueJob>> = self.documents("lab_job", 10_000);
         let lab_workers: Arc<dyn Repository<LabWorkerKey>> =
             self.documents("lab_worker", crate::modules::profiles::lab::MAX_WORKERS);
+        let lab_done: Arc<dyn Repository<LabDoneJob>> = self.documents("lab_done", 10_000);
+        let lab_slots: Arc<dyn Repository<LabSlot>> = self.documents("lab_slot", 100);
         let lab_sessions: Arc<dyn Repository<LabSessionRecord>> =
             self.documents("lab_session", 100_000);
         let lab_scores: Arc<dyn Repository<Scorecard>> = self.documents("lab_score", 10_000);
@@ -304,6 +307,8 @@ impl StoreBackend {
         let misses: Arc<dyn Repository<Miss>> = self.documents("miss", 100_000);
         let lab = Arc::new(super::lab::StoreLab {
             jobs: lab_jobs.clone(),
+            done: lab_done.clone(),
+            slots: lab_slots.clone(),
             workers: lab_workers.clone(),
             misses: misses.clone(),
             sessions: lab_sessions.clone(),
@@ -314,6 +319,8 @@ impl StoreBackend {
         });
         builder
             .with_port::<dyn Repository<LabQueueJob>>(lab_jobs)
+            .with_port::<dyn Repository<LabDoneJob>>(lab_done)
+            .with_port::<dyn Repository<LabSlot>>(lab_slots)
             .with_port::<dyn Repository<LabWorkerKey>>(lab_workers)
             .with_port::<dyn Repository<LabSessionRecord>>(lab_sessions)
             .with_port::<dyn Repository<Scorecard>>(lab_scores)

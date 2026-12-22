@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use parking_lot::{Mutex, RwLock};
 use rsh_base::BoxFuture;
-use rsh_core::ProfileRef;
+use rsh_core::{ProfileRef, Timestamp};
 
 use super::model::{BundleRecord, DiffReport, LabJob, Scorecard};
 use crate::error::ApiError;
@@ -72,6 +72,10 @@ pub trait FidelityLab: Send + Sync + 'static {
     /// anything is written.
     fn available(&self) -> BoxFuture<'_, Result<bool, ApiError>> {
         Box::pin(async { Ok(true) })
+    }
+    /// When a lab worker last called; `None`: never, or this lab cannot say.
+    fn worker_last_seen(&self) -> BoxFuture<'_, Result<Option<Timestamp>, ApiError>> {
+        Box::pin(async { Ok(None) })
     }
 }
 

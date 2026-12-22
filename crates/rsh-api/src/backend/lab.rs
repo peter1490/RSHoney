@@ -10,10 +10,10 @@ use rsh_core::{ProfileRef, SessionId, Timestamp};
 
 use crate::error::ApiError;
 use crate::modules::profiles::lab::model::{
-    LabJobSpec, LabQueueJob, LabQueueState, LabSessionRecord, LabWorkerKey,
+    LabJobSpec, LabQueueJob, LabSessionRecord, LabWorkerKey,
 };
-use crate::modules::profiles::lab::queue::LabQueue;
-use crate::modules::profiles::lab::worker_registered;
+use crate::modules::profiles::lab::queue::{LabDoneJob, LabQueue, LabSlot};
+use crate::modules::profiles::lab::{worker_last_seen, worker_registered};
 use crate::modules::profiles::model::{DiffReport, LabJob, Miss, Scorecard};
 use crate::modules::profiles::ports::FidelityLab;
 use crate::modules::sessions::actions::{LabReplayQueue, LabReplayRequest};
@@ -24,8 +24,12 @@ use crate::store::{Repository, StoreError};
 
 /// [`FidelityLab`], [`LabReplayQueue`] and [`LabEvidence`] over the lab's records.
 pub struct StoreLab {
-    /// The job queue.
+    /// The open jobs.
     pub jobs: Arc<dyn Repository<LabQueueJob>>,
+    /// The finished jobs.
+    pub done: Arc<dyn Repository<LabDoneJob>>,
+    /// What each worker holds.
+    pub slots: Arc<dyn Repository<LabSlot>>,
     /// Worker keys: without a usable one nothing is queued.
     pub workers: Arc<dyn Repository<LabWorkerKey>>,
     /// Misses (a replay takes the protocol of its miss).
@@ -48,7 +52,7 @@ impl StoreLab {
     }
 
     fn queue(&self) -> LabQueue {
-        LabQueue::new(self.jobs.clone())
+        LabQueue::new(self.jobs.clone(), self.done.clone(), self.slots.clone())
     }
 
     async fn registered(&self) -> Result<bool, StoreError> {
@@ -59,7 +63,7 @@ impl StoreLab {
     async fn session_jobs(&self, session: SessionId) -> Result<Vec<LabQueueJob>, StoreError> {
         let mut jobs: Vec<LabQueueJob> = self
             .queue()
-            .all()
+            .open()
             .await?
             .into_iter()
             .map(|(_, v)| v.value)
@@ -117,6 +121,10 @@ impl FidelityLab for StoreLab {
     fn available(&self) -> BoxFuture<'_, Result<bool, ApiError>> {
         Box::pin(async move { Ok(self.registered().await?) })
     }
+
+    fn worker_last_seen(&self) -> BoxFuture<'_, Result<Option<Timestamp>, ApiError>> {
+        Box::pin(async move { Ok(worker_last_seen(self.workers.as_ref(), self.now()).await?) })
+    }
 }
 
 impl LabReplayQueue for StoreLab {
@@ -142,13 +150,15 @@ impl LabReplayQueue for StoreLab {
         max: usize,
     ) -> BoxFuture<'_, Result<Vec<LabReplayRequest>, String>> {
         Box::pin(async move {
+            let now = self.now();
             let jobs = self
                 .session_jobs(session)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(jobs
                 .into_iter()
-                .filter(|j| j.state == LabQueueState::Queued)
+                // Waiting: queued, or held by a worker whose lease lapsed.
+                .filter(|j| !j.held(now))
                 .filter_map(|j| match j.spec {
                     LabJobSpec::SessionReplay {
                         profile, requests, ..
@@ -172,6 +182,14 @@ impl LabReplayQueue for StoreLab {
 
     fn available(&self) -> BoxFuture<'_, Result<bool, String>> {
         Box::pin(async move { self.registered().await.map_err(|e| e.to_string()) })
+    }
+
+    fn worker_last_seen(&self) -> BoxFuture<'_, Result<Option<Timestamp>, String>> {
+        Box::pin(async move {
+            worker_last_seen(self.workers.as_ref(), self.now())
+                .await
+                .map_err(|e| e.to_string())
+        })
     }
 }
 

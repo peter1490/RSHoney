@@ -9,21 +9,28 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::Method;
+use rsh_api::config::ApiConfig;
 use rsh_api::ids::MissId;
-use rsh_api::modules::profiles::lab::model::{LabQueueJob, LabSessionRecord};
-use rsh_api::modules::profiles::model::Miss;
-use rsh_api::store::Repository;
-use rsh_base::{SystemEnv, TestEnv};
-use rsh_core::Sha256Digest;
+use rsh_api::list::{ListQuery, PageOut};
+use rsh_api::modules::profiles::lab::model::LabSessionRecord;
+use rsh_api::modules::profiles::model::{Miss, Scorecard};
+use rsh_api::modules::sessions::model::record_from_events;
+use rsh_api::store::{Keyed, MemoryRepository, Repository, StoreError, Versioned};
+use rsh_base::{BoxFuture, ConnInfo, SystemEnv, TestEnv};
+use rsh_core::event::{Dataset, Event};
 use rsh_core::ports::ObjectStore;
+use rsh_core::{SessionId, Sha256Digest, Timestamp, TransactionId};
 use rsh_lab::runner::client::Token;
 use rsh_lab::runner::{Done, Options, Worker};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::common::{self, Harness, Resp};
@@ -117,7 +124,83 @@ impl Fx {
     }
 }
 
+/// A session of one request per row (request digest, response digest) in the events store, as
+/// the pipeline leaves it.
+async fn a_session(h: &Harness, rows: &[(Option<&str>, Option<&str>)]) -> (SessionId, Vec<String>) {
+    let ids = TestEnv::new(common::START, 777);
+    let session = SessionId::generate(&ids);
+    let mut transactions = Vec::new();
+    let events = rows
+        .iter()
+        .zip(0..)
+        .map(|((request, response), at)| {
+            let at = Timestamp::from_unix_seconds(common::START as i64 - 60 + at).unwrap();
+            let mut e = Event::new(at, Dataset::Http);
+            let mut conn = ConnInfo::for_test();
+            conn.session_id = session.to_string();
+            e.set_conn(&conn);
+            let mut doc = serde_json::to_value(&e).unwrap();
+            doc["network"]["protocol"] = json!("http");
+            doc["rshoney"]["decoy"]["profile"] = json!("nginx@1.30.9");
+            doc["rshoney"]["capture"] = json!({
+                "request_body_sha256": request,
+                "response_body_sha256": response,
+            });
+            let e: Event = serde_json::from_value(doc).expect("event shape");
+            let id = TransactionId::generate(&ids);
+            transactions.push(id.to_string());
+            (id, e)
+        })
+        .collect();
+    let record = record_from_events(session, events).unwrap();
+    common::insert_events(h.backend().unwrap().events().as_ref(), &record).await;
+    (session, transactions)
+}
+
 impl Fx {
+    async fn replay_session(&self, session: SessionId) -> Resp {
+        self.h
+            .post(
+                &format!("/api/v1/sessions/{session}/actions/replay_in_lab"),
+                &self.dee,
+                json!({}),
+            )
+            .await
+    }
+
+    /// The replays the session page shows.
+    async fn replays_of(&self, session: SessionId) -> Value {
+        let r = self
+            .h
+            .get(&format!("/api/v1/sessions/{session}/lab"), &self.dee)
+            .await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json["replays"].clone()
+    }
+
+    async fn cancel(&self, token: &str, job: &str) -> Resp {
+        self.h
+            .call(
+                Method::DELETE,
+                &format!("/api/v1/lab/jobs/{job}"),
+                Some(token),
+                None,
+            )
+            .await
+    }
+
+    async fn jobs(&self, token: &str) -> Vec<Value> {
+        let r = self.h.get("/api/v1/lab/jobs", token).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json["items"].as_array().unwrap().clone()
+    }
+
+    async fn sweep(&self) {
+        rsh_api::modules::profiles::lab::sweep(self.h.app.state())
+            .await
+            .unwrap();
+    }
+
     /// The kinds a claim of `key` would find work for.
     async fn waiting(&self, key: &str) -> Value {
         let r = self.h.get("/api/v1/lab/worker/waiting", key).await;
@@ -268,7 +351,8 @@ async fn the_worker_routes_hold_their_leases_and_bounds() {
     // A result is checked against its job.
     let result = format!("jobs/{job}/result");
     let provenance = json!({
-        "reference": "nginx-1.30.9", "image": "nginx", "image_digest": "sha256:00",
+        "reference": "nginx-1.30.9", "image": "nginx",
+        "image_digest": format!("sha256:{}", "00".repeat(32)),
         "capture_ids": ["c1"], "corpora": [],
     });
     let report = |kind: &str, response: Value| {
@@ -317,6 +401,12 @@ async fn the_worker_routes_hold_their_leases_and_bounds() {
     let r = fx.worker(&second, &result, failed(&lease_2)).await;
     assert_eq!(r.json["state"], "queued", "{}", r.text());
     assert_eq!(fx.miss(&miss).await["replays"][0]["state"], "queued");
+    // Not at once: whatever was busy gets time to stop being so.
+    fx.h.env.advance(Duration::from_secs(1799));
+    assert_eq!(fx.waiting(&second).await, json!([]));
+    let r = fx.worker(&second, "claim", json!({})).await;
+    assert_eq!(r.json, json!({}), "{}", r.text());
+    fx.h.env.advance(Duration::from_secs(1));
     let r = fx.worker(&second, "claim", json!({})).await;
     assert_eq!(r.json["job"]["attempt"], 3, "{}", r.text());
     let lease_3 = r.json["job"]["lease"].as_str().unwrap().to_owned();
@@ -395,33 +485,18 @@ async fn a_session_is_replayed_against_its_reference() {
         let stored = objects.put(Bytes::copy_from_slice(bytes)).await.unwrap();
         digests.push(stored.sha256.to_hex());
     }
-    let ids = TestEnv::new(common::START, 777);
-    let session = rsh_core::SessionId::generate(&ids);
-    let transactions: Vec<_> = (0..3)
-        .map(|_| rsh_core::TransactionId::generate(&ids).to_string())
-        .collect();
-    let job: LabQueueJob = serde_json::from_value(json!({
-        "id": rsh_api::ids::LabReplayId::generate(&ids).to_string(),
-        "spec": {
-            "kind": "session_replay",
-            "session": session.to_string(),
-            "reference": "nginx-1.30.9",
-            "requests": [
-                {"transaction": transactions[0], "protocol": "http",
-                 "request_sha256": digests[0], "decoy_response_sha256": digests[1]},
-                {"transaction": transactions[1], "protocol": "http",
-                 "request_sha256": digests[2]},
-                {"transaction": transactions[2], "protocol": "http"},
-            ],
-        },
-        "state": "queued",
-        "attempts": 0,
-        "queued_at": "2025-12-31T23:59:00Z",
-        "queued_by": "user:dee",
-    }))
-    .unwrap();
-    let jobs = fx.h.app.port::<dyn Repository<LabQueueJob>>().unwrap();
-    jobs.insert(&job.id.to_string(), job.clone()).await.unwrap();
+    // What the console does: ask the lab to replay a session of the events store.
+    let (session, transactions) = a_session(
+        &fx.h,
+        &[
+            (Some(&digests[0]), Some(&digests[1])),
+            (Some(&digests[2]), None),
+            (None, None),
+        ],
+    )
+    .await;
+    let r = fx.replay_session(session).await;
+    assert_eq!(r.status, 202, "{}", r.text());
 
     let done = fx.run_worker().await.expect("a job");
     assert_eq!(done.state, "done", "{done:?}");
@@ -626,4 +701,634 @@ async fn a_miss_is_replayed_against_its_reference() {
     );
     assert_eq!(replay_containers(), BTreeSet::new(), "containers left over");
     let _ = std::fs::remove_dir_all(job_dir(&done.job));
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a worker key cannot do, and what happens when no worker answers. No Docker: the reports
+// are posted to the worker routes.
+
+/// A `sha256:` image digest as the lab writes it.
+fn image_digest() -> String {
+    format!("sha256:{}", "ab".repeat(32))
+}
+
+fn provenance(reference: &str) -> Value {
+    json!({"reference": reference, "image": "nginx", "image_digest": image_digest(),
+           "capture_ids": ["c1"], "corpora": [{"set": "http-core", "version": 1}]})
+}
+
+/// A score or drift report: `passed` and `failed` probes, and the layers as `states`.
+fn measured(
+    kind: &str,
+    reference: &str,
+    passed: u64,
+    failed: u64,
+    states: &[(&str, &str)],
+) -> Value {
+    let total = passed + failed;
+    let ratio = if total == 0 {
+        0.0
+    } else {
+        passed as f64 / total as f64
+    };
+    let layers: Vec<Value> = states
+        .iter()
+        .map(|(name, state)| json!({"name": name, "state": state, "detail": ""}))
+        .collect();
+    let probes: Vec<Value> = (0..total.min(20))
+        .map(|i| json!({"probe": format!("http-core/p{i}"), "passed": i >= failed}))
+        .collect();
+    json!({
+        "kind": kind, "provenance": provenance(reference), "score": 99.0, "layers": layers,
+        "sets": [{"set": "http-core", "probes": total, "byte_parity": ratio, "verdict": "pass"}],
+        "byte_parity": {"passed": passed, "failed": failed, "total": total, "ratio": ratio},
+        "probes": probes, "omitted": 0,
+    })
+}
+
+const ALL_PASSED: &[(&str, &str)] = &[
+    ("bytes", "passed"),
+    ("timing", "passed"),
+    ("fingerprints", "passed"),
+    ("tools", "waived"),
+];
+
+impl Fx {
+    /// Registers `nginx@1.30.9` and asks for a measurement of it.
+    async fn measure(&self, kind: &str, reference: Option<&str>) -> Resp {
+        let mut body = json!({"version": "1.30.9", "kind": kind});
+        if let Some(r) = reference {
+            body["reference"] = json!(r);
+        }
+        self.h
+            .post("/api/v1/profiles/nginx/lab-jobs", &self.dee, body)
+            .await
+    }
+
+    async fn register_version(&self) {
+        let digest = "ab".repeat(32);
+        common::seed_profile_version(&self.h, &self.dee, "nginx@1.30.9", &digest, "development")
+            .await;
+    }
+
+    /// The job and lease of a claim that finds something.
+    async fn take(&self, key: &str) -> (String, String) {
+        let r = self
+            .worker(key, "claim", json!({"lease_seconds": 60}))
+            .await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let job = &r.json["job"];
+        (
+            job["id"].as_str().unwrap().to_owned(),
+            job["lease"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    async fn report(&self, key: &str, job: &str, lease: &str, report: Value) -> Resp {
+        self.worker(
+            key,
+            &format!("jobs/{job}/result"),
+            json!({"lease": lease, "report": report}),
+        )
+        .await
+    }
+
+    async fn scorecard(&self) -> Value {
+        let r = self
+            .h
+            .get("/api/v1/profiles/nginx/scorecard?version=1.30.9", &self.dee)
+            .await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json["versions"][0].clone()
+    }
+}
+
+fn layer<'a>(card: &'a Value, name: &str) -> &'a str {
+    card["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["name"] == name)
+        .and_then(|l| l["state"].as_str())
+        .unwrap_or_else(|| panic!("no {name} layer: {card}"))
+}
+
+/// A stolen key writes reports; it does not write verdicts.
+#[tokio::test]
+async fn a_worker_cannot_raise_a_verdict() {
+    let fx = setup().await;
+    let key = fx.token.clone();
+    fx.register_version().await;
+    assert_eq!(fx.measure("score", None).await.status, 202);
+    let (job, lease) = fx.take(&key).await;
+
+    // Numbers that are not numbers of a measurement are refused, one at a time.
+    let honest = measured("score", "nginx-1.30.9", 0, 10, ALL_PASSED);
+    type Forge = fn(&mut Value);
+    let forgeries: [(&str, Forge); 9] = [
+        ("digest", |r| {
+            r["provenance"]["image_digest"] = json!("sha256:not-hex!")
+        }),
+        ("reference name", |r| {
+            r["provenance"]["reference"] = json!("Not A Name")
+        }),
+        ("abstract reference", |r| {
+            r["provenance"]["reference"] = json!("patched")
+        }),
+        ("score", |r| r["score"] = json!(999.0)),
+        ("ratio", |r| r["byte_parity"]["ratio"] = json!(1.0)),
+        ("set ratio", |r| r["sets"][0]["byte_parity"] = json!(7.0)),
+        ("counts", |r| r["byte_parity"]["total"] = json!(3)),
+        ("probes", |r| {
+            r["probes"] = json!([{"probe": "http-core/p0", "passed": true}]);
+        }),
+        ("layers", |r| {
+            r["layers"] = json!([{"name": "tools", "state": "failed"},
+                                 {"name": "tools", "state": "passed"}]);
+        }),
+    ];
+    for (what, forge) in forgeries {
+        let mut report = honest.clone();
+        forge(&mut report);
+        let r = fx.report(&key, &job, &lease, report).await;
+        assert_eq!(r.code(), "validation_failed", "{what}: {}", r.text());
+    }
+
+    // Layers said to have passed over ten failed probes: the counts decide.
+    let r = fx.report(&key, &job, &lease, honest).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let card = fx.scorecard().await["scorecard"].clone();
+    assert_eq!(card["verdict"], "fail", "{card}");
+    assert_eq!(layer(&card, "bytes"), "failed");
+    assert_eq!(layer(&card, "timing"), "not-measured");
+    assert_eq!(layer(&card, "fingerprints"), "not-measured");
+
+    // Every probe passed and every layer claimed: still not a pass, timing was never measured.
+    assert_eq!(fx.measure("score", None).await.status, 202);
+    let (job, lease) = fx.take(&key).await;
+    let mut report = measured("score", "nginx-1.30.9", 10, 0, ALL_PASSED);
+    report["detail"] = json!("one set was replayed in part");
+    report["omitted"] = json!(7);
+    let r = fx.report(&key, &job, &lease, report).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let card = fx.scorecard().await["scorecard"].clone();
+    assert_eq!(card["verdict"], "incomplete", "{card}");
+    assert_eq!(layer(&card, "bytes"), "passed");
+    assert_eq!(
+        layer(&card, "tools"),
+        "not-measured",
+        "no waiver from the lab"
+    );
+    // What the lab noted is kept and shown.
+    assert_eq!(card["detail"], "one set was replayed in part", "{card}");
+    let r =
+        fx.h.get("/api/v1/profiles/nginx/diff?version=1.30.9", &fx.dee)
+            .await;
+    assert_eq!(r.json["not_reported"], 7, "{}", r.text());
+    assert_eq!(r.json["detail"], "one set was replayed in part");
+    let shown = fx.jobs(&fx.dee).await;
+    assert!(
+        shown
+            .iter()
+            .any(|j| j["detail"] == "one set was replayed in part"),
+        "{shown:?}"
+    );
+}
+
+/// A drift check says what it compared and against what was asked; a difference is alerted.
+#[tokio::test]
+async fn a_drift_report_is_held_to_its_job_and_raises_an_alert() {
+    let fx = setup().await;
+    let key = fx.token.clone();
+    fx.register_version().await;
+    let r = fx.measure("drift", None).await;
+    assert_eq!(r.status, 422, "{}", r.text());
+    let alerts = || async {
+        let r = fx.h.get("/api/v1/alerts?q=rule:lab.drift", &fx.dee).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json["items"].as_array().unwrap().clone()
+    };
+
+    let changed = [("bytes", "failed")];
+    for round in 0..2 {
+        assert_eq!(fx.measure("drift", Some("nginx-1.30.9")).await.status, 202);
+        let (job, lease) = fx.take(&key).await;
+        // Nothing compared is not "nothing changed", and another reference is another check.
+        let empty = measured("drift", "nginx-1.30.9", 0, 0, &[]);
+        let r = fx.report(&key, &job, &lease, empty).await;
+        assert_eq!(r.code(), "validation_failed", "{}", r.text());
+        let elsewhere = measured("drift", "nginx-1.28.3", 10, 0, &[]);
+        let r = fx.report(&key, &job, &lease, elsewhere).await;
+        assert_eq!(r.code(), "validation_failed", "{}", r.text());
+        assert!(r.text().contains("nginx-1.30.9"), "{}", r.text());
+        assert_eq!(alerts().await.len(), usize::from(round > 0));
+        let report = measured("drift", "nginx-1.30.9", 8, 2, &changed);
+        let r = fx.report(&key, &job, &lease, report).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        // The same difference is not alerted twice.
+        let raised = alerts().await;
+        assert_eq!(raised.len(), 1, "round {round}: {raised:?}");
+        assert!(
+            raised[0]["title"]
+                .as_str()
+                .unwrap()
+                .contains("on 2 of 10 probes"),
+            "{raised:?}"
+        );
+        let drift = fx.scorecard().await["drift"].clone();
+        assert_eq!(drift["changed"], 2, "{drift}");
+        assert_eq!(drift["alert"], raised[0]["id"], "{drift}");
+    }
+}
+
+/// A store whose next write never ends.
+struct Stalling<V> {
+    inner: MemoryRepository<V>,
+    stall: AtomicBool,
+}
+
+impl<V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static> Stalling<V> {
+    async fn wait(&self) {
+        if self.stall.swap(false, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl<V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static> Repository<V>
+    for Stalling<V>
+{
+    fn get<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Versioned<V>>, StoreError>> {
+        self.inner.get(id)
+    }
+    fn list<'a>(
+        &'a self,
+        query: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<Keyed<V>>, StoreError>> {
+        self.inner.list(query)
+    }
+    fn insert<'a>(
+        &'a self,
+        id: &'a str,
+        value: V,
+    ) -> BoxFuture<'a, Result<Versioned<V>, StoreError>> {
+        Box::pin(async move {
+            self.wait().await;
+            self.inner.insert(id, value).await
+        })
+    }
+    fn update<'a>(
+        &'a self,
+        id: &'a str,
+        expected: u64,
+        value: V,
+    ) -> BoxFuture<'a, Result<Versioned<V>, StoreError>> {
+        Box::pin(async move {
+            self.wait().await;
+            self.inner.update(id, expected, value).await
+        })
+    }
+    fn delete<'a>(&'a self, id: &'a str, expected: u64) -> BoxFuture<'a, Result<(), StoreError>> {
+        self.inner.delete(id, expected)
+    }
+    fn scan<'a>(&'a self, limit: usize) -> BoxFuture<'a, Result<Vec<Keyed<V>>, StoreError>> {
+        self.inner.scan(limit)
+    }
+}
+
+/// The request is cut while the result is being written: the job stays with its worker, the same
+/// report is taken again, and nothing says `done` before the result is there.
+#[tokio::test]
+async fn a_report_cut_short_is_taken_again() {
+    let scores = Arc::new(Stalling {
+        inner: MemoryRepository::<Scorecard>::new(100),
+        stall: AtomicBool::new(false),
+    });
+    let port = scores.clone();
+    let config = ApiConfig {
+        request_timeout: Duration::from_millis(500),
+        ..common::relaxed()
+    };
+    let h = Harness::build(config, |b| b.with_port::<dyn Repository<Scorecard>>(port)).await;
+    let adm = h.token("adm", &["admin"]);
+    let r = h
+        .post("/api/v1/lab/workers", &adm, json!({"name": "lab-1"}))
+        .await;
+    let key = r.json["token"].as_str().unwrap().to_owned();
+    let dee = h.token("dee", &["deception"]);
+    let fx = Fx {
+        h,
+        server: String::new(),
+        token: key.clone(),
+        dee,
+    };
+    fx.register_version().await;
+    assert_eq!(fx.measure("score", None).await.status, 202);
+    let (job, lease) = fx.take(&key).await;
+    let report = measured("score", "nginx-1.30.9", 10, 0, ALL_PASSED);
+
+    scores.stall.store(true, Ordering::SeqCst);
+    let r = fx.report(&key, &job, &lease, report.clone()).await;
+    assert!(r.status.is_server_error(), "{}", r.text());
+    assert_eq!(fx.jobs(&fx.dee).await[0]["state"], "leased");
+
+    let r = fx.report(&key, &job, &lease, report).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json["state"], "done");
+    assert_eq!(fx.jobs(&fx.dee).await[0]["state"], "done");
+    let written = scores.inner.get("nginx@1.30.9").await.unwrap();
+    assert!(written.is_some(), "the scorecard is there");
+}
+
+/// With no worker to take it, a job is shown as waiting, can be cancelled and ends by itself.
+#[tokio::test]
+async fn a_job_no_worker_takes_is_waiting_then_given_up() {
+    let fx = setup().await;
+    let key = fx.token.clone();
+    let miss = record_miss(&fx.h, b"GET / HTTP/1.1\r\n\r\n").await;
+    let ask = format!("/api/v1/misses/{miss}/replay");
+    let r = fx.h.post(&ask, &fx.dee, json!({})).await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    // The key never called: the answer and the job list say so.
+    assert_eq!(
+        r.json["lab"],
+        json!({"worker_last_seen": null}),
+        "{}",
+        r.text()
+    );
+    assert_eq!(
+        fx.jobs(&fx.dee).await[0]["lab"]["worker_last_seen"],
+        Value::Null
+    );
+
+    let (job, _) = fx.take(&key).await;
+    assert!(
+        fx.jobs(&fx.dee).await[0]["lab"]["worker_last_seen"].is_string(),
+        "it has called now"
+    );
+    // The worker dies: the job goes back to waiting, without a claim from anyone.
+    fx.h.env.advance(Duration::from_secs(61));
+    fx.sweep().await;
+    assert_eq!(fx.miss(&miss).await["replays"][0]["state"], "queued");
+    assert_eq!(fx.audited("lab.job.requeue"), 1);
+    assert_eq!(fx.jobs(&fx.dee).await[0]["state"], "queued");
+    let r = fx.h.post(&ask, &fx.dee, json!({})).await;
+    assert_eq!(r.code(), "conflict", "{}", r.text());
+
+    // A week later nobody waits for it: the miss can be replayed again.
+    fx.h.env.advance(Duration::from_secs(7 * 86_400));
+    fx.sweep().await;
+    let dee = fx.h.token("dee", &["deception"]);
+    let fx = Fx { dee, ..fx };
+    let m = fx.miss(&miss).await;
+    assert_eq!(m["status"], "open", "{m}");
+    assert_eq!(m["replays"][0]["state"], "failed");
+    assert!(
+        m["replays"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("7 days"),
+        "{m}"
+    );
+    assert_eq!(fx.audited("lab.job.expire"), 1);
+    let listed = fx.jobs(&fx.dee).await;
+    assert_eq!(listed[0]["id"], job.as_str());
+    assert_eq!(listed[0]["state"], "failed");
+    let r = fx.h.post(&ask, &fx.dee, json!({})).await;
+    assert_eq!(r.status, 202, "{}", r.text());
+
+    // Or it is cancelled, by whoever may ask for it.
+    let job = r.json["job"]["id"].as_str().unwrap().to_owned();
+    for (who, roles) in [("vic", ["viewer"]), ("ann", ["analyst"])] {
+        let token = fx.h.token(who, &roles);
+        let r = fx.cancel(&token, &job).await;
+        assert_eq!(r.status, 403, "{who}: {}", r.text());
+    }
+    let r = fx.cancel(&fx.dee, &job).await;
+    assert_eq!(r.status, 204, "{}", r.text());
+    assert_eq!(fx.audited("lab.job.cancel"), 1);
+    let m = fx.miss(&miss).await;
+    assert_eq!(m["status"], "open", "{m}");
+    assert_eq!(m["replays"][1]["state"], "failed", "{m}");
+    let r = fx.cancel(&fx.dee, &job).await;
+    assert_eq!(r.code(), "conflict", "{}", r.text());
+    let unknown = rsh_api::ids::LabReplayId::generate(&TestEnv::new(1, 1)).to_string();
+    let r = fx.cancel(&fx.dee, &unknown).await;
+    assert_eq!(r.status, 404, "{}", r.text());
+    assert_eq!(fx.waiting(&key).await, json!([]));
+}
+
+/// The console's replay action reaches a worker with the session's requests, and the session
+/// page follows it: queued, running, waiting again when the lease lapses, cancelled.
+#[tokio::test]
+async fn a_session_replay_is_shown_from_the_action_to_its_end() {
+    let fx = setup().await;
+    let key = fx.token.clone();
+    let (request, response) = ("11".repeat(32), "22".repeat(32));
+    let (session, transactions) = a_session(
+        &fx.h,
+        &[
+            (Some(&request), Some(&response)),
+            (Some(&response), None),
+            (None, None),
+        ],
+    )
+    .await;
+    let r = fx.replay_session(session).await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    assert_eq!(
+        r.json["lab"],
+        json!({"worker_last_seen": null}),
+        "{}",
+        r.text()
+    );
+    assert_eq!(fx.replays_of(session).await[0]["status"], "queued");
+
+    let r = fx.worker(&key, "claim", json!({"lease_seconds": 60})).await;
+    let spec = &r.json["job"]["spec"];
+    assert_eq!(spec["kind"], "session_replay", "{}", r.text());
+    assert_eq!(spec["session"], session.to_string());
+    let asked = spec["requests"].as_array().unwrap();
+    assert_eq!(asked.len(), 3, "{}", r.text());
+    assert_eq!(asked[0]["transaction"], transactions[0].as_str());
+    assert_eq!(asked[0]["request_sha256"], request.as_str());
+    assert_eq!(asked[0]["decoy_response_sha256"], response.as_str());
+    let job = r.json["job"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(fx.replays_of(session).await[0]["status"], "running");
+
+    // Lapsed: waiting again, at once, before anything swept the queue.
+    fx.h.env.advance(Duration::from_secs(61));
+    let shown = fx.replays_of(session).await;
+    assert_eq!(shown[0]["status"], "queued", "{shown}");
+    assert_eq!(shown[0]["id"], job.as_str());
+
+    let ann = fx.h.token("ann", &["analyst"]);
+    let r = fx.cancel(&ann, &job).await;
+    assert_eq!(r.status, 204, "{}", r.text());
+    let shown = fx.replays_of(session).await;
+    assert_eq!(shown[0]["status"], "failed", "{shown}");
+    assert_eq!(shown[0]["detail"], "cancelled by user:ann", "{shown}");
+    // A finished job no longer carries the request list.
+    assert_eq!(fx.jobs(&fx.dee).await[0]["spec"]["requests"], json!([]));
+}
+
+/// An upload is counted before it is stored.
+#[tokio::test]
+async fn a_job_stores_no_more_answers_than_it_replays() {
+    let fx = setup().await;
+    let key = fx.token.clone();
+    let objects = fx.h.app.port::<dyn ObjectStore>().unwrap();
+    let upload = |job: &str, lease: &str, bytes: &'static [u8]| {
+        (
+            format!("jobs/{job}/artifacts"),
+            json!({"lease": lease, "data_b64": STANDARD.encode(bytes)}),
+        )
+    };
+    // A measurement uploads nothing.
+    fx.register_version().await;
+    assert_eq!(fx.measure("score", None).await.status, 202);
+    let (job, lease) = fx.take(&key).await;
+    let (path, body) = upload(&job, &lease, b"not an answer");
+    let r = fx.worker(&key, &path, body).await;
+    assert_eq!(r.code(), "policy_violation", "{}", r.text());
+    let stored = objects
+        .get(&Sha256Digest::of(b"not an answer"))
+        .await
+        .unwrap();
+    assert!(stored.is_none(), "refused and not kept");
+    let done = json!({"kind": "failed", "reason": "enough", "retryable": false});
+    assert_eq!(fx.report(&key, &job, &lease, done).await.status, 200);
+
+    // A miss replay has one request, so one answer.
+    fx.queued_miss(b"GET / HTTP/1.1\r\n\r\n").await;
+    let (job, lease) = fx.take(&key).await;
+    for (bytes, status) in [(&b"first"[..], 201), (b"second", 422), (b"first", 201)] {
+        let (path, body) = upload(&job, &lease, bytes);
+        let r = fx.worker(&key, &path, body).await;
+        assert_eq!(r.status, status, "{}", r.text());
+        let kept = objects.get(&Sha256Digest::of(bytes)).await.unwrap();
+        assert_eq!(kept.is_some(), status == 201);
+    }
+}
+
+/// A key writes probe sets only under a job it holds, and never over a published version.
+#[tokio::test]
+async fn probe_sets_are_published_under_a_job_and_kept() {
+    let fx = setup().await;
+    let key = fx.token.clone();
+    let set = |job: &str, lease: &str, version: u32, probes: u64| {
+        json!({"job": job, "lease": lease,
+               "sets": [{"set": "http-core", "version": version, "probes": probes}]})
+    };
+    let listed = || async {
+        let r = fx.h.get("/api/v1/corpora", &fx.dee).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json["items"].as_array().unwrap().clone()
+    };
+    let nobody = rsh_api::ids::LabReplayId::generate(&TestEnv::new(1, 1)).to_string();
+    let r = fx.worker(&key, "corpora", set(&nobody, "x", 1, 40)).await;
+    assert_eq!(r.status, 404, "{}", r.text());
+    fx.queued_miss(b"GET / HTTP/1.1\r\n\r\n").await;
+    let (job, lease) = fx.take(&key).await;
+    let r = fx.worker(&key, "corpora", set(&job, "guess", 1, 40)).await;
+    assert_eq!(r.code(), "conflict", "{}", r.text());
+    assert!(listed().await.is_empty());
+
+    let r = fx.worker(&key, "corpora", set(&job, &lease, 1, 40)).await;
+    assert_eq!(r.json, json!({"sets": 1, "kept": []}), "{}", r.text());
+    let r = fx.worker(&key, "corpora", set(&job, &lease, 1, 40)).await;
+    assert_eq!(r.json, json!({"sets": 0, "kept": []}), "{}", r.text());
+    let r = fx.worker(&key, "corpora", set(&job, &lease, 1, 2)).await;
+    assert_eq!(
+        r.json,
+        json!({"sets": 0, "kept": ["http-core@1"]}),
+        "{}",
+        r.text()
+    );
+    assert_eq!(listed().await[0]["probes"], 40);
+    let r = fx
+        .worker(&key, "corpora", set(&job, &lease, u32::MAX, 2))
+        .await;
+    assert_eq!(r.code(), "validation_failed", "{}", r.text());
+    assert_eq!(listed().await.len(), 1);
+}
+
+/// Somebody still holds a revoked key: that is on the record, once an hour.
+#[tokio::test]
+async fn a_revoked_key_still_in_use_is_recorded() {
+    let fx = setup().await;
+    let (id, key) = fx.new_key("gone").await;
+    let adm = fx.h.token("adm", &["admin"]);
+    let r =
+        fx.h.call(
+            Method::DELETE,
+            &format!("/api/v1/lab/workers/{id}"),
+            Some(&adm),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, 204, "{}", r.text());
+    for _ in 0..3 {
+        assert_eq!(fx.worker(&key, "claim", json!({})).await.status, 401);
+    }
+    assert_eq!(fx.audited("lab.worker.revoked_use"), 1);
+    let records = fx.h.audit.records();
+    let rec = records
+        .iter()
+        .find(|r| r.action == "lab.worker.revoked_use")
+        .unwrap();
+    assert_eq!(rec.actor.id, format!("labworker:{id}"));
+    assert_eq!(rec.status, Some(401));
+    // A wrong secret for the same key is nobody's use of it.
+    let wrong = format!("{}0", &key[..key.len() - 1]);
+    if wrong != key {
+        assert_eq!(fx.worker(&wrong, "claim", json!({})).await.status, 401);
+    }
+    fx.h.env.advance(Duration::from_secs(3600));
+    assert_eq!(fx.worker(&key, "claim", json!({})).await.status, 401);
+    assert_eq!(fx.audited("lab.worker.revoked_use"), 2);
+}
+
+/// Only a person makes a worker key, and a key ends when it says it does.
+#[tokio::test]
+async fn worker_keys_are_made_by_people_and_expire() {
+    let h = Harness::new().await;
+    let adm = h.token("adm", &["admin"]);
+    let r = h
+        .post(
+            "/api/v1/admin/api-keys",
+            &adm,
+            json!({"name": "ci", "roles": ["admin"], "description": "ci"}),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let machine = r.json["token"].as_str().unwrap().to_owned();
+    let r = h
+        .post("/api/v1/lab/workers", &machine, json!({"name": "mine"}))
+        .await;
+    assert_eq!(r.code(), "human_required", "{}", r.text());
+
+    let soon = Timestamp::from_unix_seconds(common::START as i64 + 3600).unwrap();
+    let r = h
+        .post(
+            "/api/v1/lab/workers",
+            &adm,
+            json!({"name": "short", "expires_at": soon}),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let key = r.json["token"].as_str().unwrap().to_owned();
+    let r = h.get("/api/v1/lab/worker/waiting", &key).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+
+    h.env.advance(Duration::from_secs(3600));
+    let r = h.get("/api/v1/lab/worker/waiting", &key).await;
+    assert_eq!(r.code(), "token_expired", "{}", r.text());
+    // With no key that works, nothing is queued for nobody.
+    let dee = h.token("dee", &["deception"]);
+    let miss = record_miss(&h, b"GET / HTTP/1.1\r\n\r\n").await;
+    let r = h
+        .post(&format!("/api/v1/misses/{miss}/replay"), &dee, json!({}))
+        .await;
+    assert_eq!(r.code(), "not_configured", "{}", r.text());
 }

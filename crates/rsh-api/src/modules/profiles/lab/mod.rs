@@ -7,14 +7,17 @@
 //!   takes it. A key holds no role.
 //! - A worker holds one job at a time, under a lease it renews; a lapsed job is tried again, at
 //!   most [`model::MAX_ATTEMPTS`] times.
-//! - A worker reads only the objects its job names, and a result names only the answers that
-//!   job uploaded.
+//! - A worker reads only the objects its job names, writes only under a job it holds, and a
+//!   result names only the answers that job uploaded.
+//! - A result is written before its job ends: a report cut short is taken again.
+//! - The verdict of a score is computed here; the worker cannot raise it.
 //! - A route the lab proposes is never approved here.
 
 mod apply;
 pub mod model;
 pub mod queue;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +27,7 @@ use base64::Engine;
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use http::{HeaderMap, HeaderValue, StatusCode};
+use rsh_base::BoxFuture;
 use rsh_core::ports::ObjectStore;
 use rsh_core::{ProfileRef, Sha256Digest, Timestamp};
 use serde_json::json;
@@ -33,28 +37,29 @@ pub use apply::DRIFT_RULE;
 use self::model::{
     ArtifactAnswer, ArtifactUpload, ClaimAnswer, ClaimRequest, CorporaPublished, CorpusPublication,
     CreatedLabWorker, DriftSummary, InputRequest, LabBytes, LabCorpus, LabJobKind, LabJobSpec,
-    LabJobView, LabQueueJob, LabReport, LabSessionRecord, LabWorkerKey, LabWorkerView,
-    LeaseAnswer, LeaseRequest, MAX_ARTIFACT_BYTES, MAX_INPUT_BYTES, MAX_RESPONSES, MeasureKind,
+    LabJobView, LabPresence, LabQueueJob, LabReport, LabSessionRecord, LabWorkerKey, LabWorkerView,
+    LeaseAnswer, LeaseRequest, MAX_ARTIFACT_BYTES, MAX_INPUT_BYTES, MeasureKind,
     MeasurementAccepted, NewLabWorker, NewMeasurement, ResultAnswer, ResultRequest, WaitingAnswer,
 };
-use self::queue::LabQueue;
+use self::queue::{LabDoneJob, LabQueue, LabSlot, Swept};
 use crate::app::{ApiJson, ApiPath, AppState, Ctx, ListReq, Registrar};
-use crate::audit::AuditEvent;
+use crate::audit::{AuditActor, AuditEntry, AuditEvent, AuditObject, AuditOutcome};
 use crate::auth::secret::{
     LAB_TOKEN_PREFIX, digest_eq, format_token, hash_secret, new_secret, split_token,
 };
 use crate::auth::{Principal, PrincipalKind};
 use crate::authz::{Access, Permission};
 use crate::contract::Op;
-use crate::error::{ApiError, ErrorCode};
-use crate::ids::{LabReplayId, LabWorkerId};
+use crate::error::{ApiError, ErrorCode, current_request_id};
+use crate::ids::{AuditRecordId, LabReplayId, LabWorkerId};
 use crate::inventory::FIDELITY_LAB;
-use crate::list::{ListSpec, NoParams};
+use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
+use crate::modules::credentials::rows::select_rows;
 use crate::modules::fleet::model::ProfileVersion;
-use crate::modules::profiles::model::{CorpusSet, DiffReport, Scorecard};
+use crate::modules::profiles::model::{CorpusSet, DiffReport, Miss, Scorecard};
 use crate::modules::profiles::ports::ProfileRegistry;
 use crate::modules::shared::{Stored, repo_source};
-use crate::store::{Repository, StoreError};
+use crate::store::{Repository, StoreError, Versioned};
 
 /// Most lab worker keys kept, revoked and expired ones included.
 pub const MAX_WORKERS: usize = 100;
@@ -62,6 +67,10 @@ pub const MAX_WORKERS: usize = 100;
 pub const DEFAULT_KEY_LIFETIME: Duration = Duration::from_secs(90 * 86_400);
 /// How often the last use of a key is written.
 const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
+/// How often the use of a revoked key is recorded, per key.
+const REVOKED_USE_INTERVAL: Duration = Duration::from_secs(3600);
+/// How far ahead of the newest published version of a probe set a new one may be.
+const MAX_VERSION_STEP: u32 = 1000;
 /// Longest `Authorization` value read.
 const MAX_AUTHORIZATION: usize = 1024;
 /// Most probe sets in one publication.
@@ -84,11 +93,107 @@ fn challenge(code: ErrorCode, detail: &'static str) -> ApiError {
     )
 }
 
+/// Records that a revoked key was used: somebody still holds it. At most once an hour per key,
+/// so that a worker left running does not fill the log.
+async fn record_revoked_use(
+    state: &AppState,
+    keys: &dyn Repository<LabWorkerKey>,
+    stored: Versioned<LabWorkerKey>,
+    now: Timestamp,
+    source: Option<&str>,
+    route: &str,
+) {
+    let key = stored.value;
+    let recent = key
+        .revoked_use_at
+        .and_then(|t| now.duration_since(t))
+        .is_some_and(|d| d < REVOKED_USE_INTERVAL);
+    if recent {
+        return;
+    }
+    let mut next = key.clone();
+    next.revoked_use_at = Some(now);
+    // Of several calls at once, the one that writes the key records.
+    if keys
+        .update(&key.id.to_string(), stored.revision, next)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut entry = system_entry(
+        state,
+        now,
+        "lab.worker.revoked_use",
+        route,
+        "lab_worker",
+        key.id.to_string(),
+    );
+    entry.actor = AuditActor {
+        id: format!("labworker:{}", key.id),
+        kind: PrincipalKind::ApiKey,
+        name: Some(key.name),
+        roles: BTreeSet::new(),
+        api_key: None,
+        owner: None,
+    };
+    entry.source = source.map(str::to_owned);
+    entry.outcome = AuditOutcome::Denied;
+    entry.status = Some(StatusCode::UNAUTHORIZED.as_u16());
+    entry.error = Some(ErrorCode::InvalidToken.as_str().to_owned());
+    if let Err(e) = state.audit_log().append(entry).await {
+        tracing::error!(error = %e, "audit write of a revoked key's use failed");
+    }
+}
+
+/// A record of something the control plane did on its own.
+fn system_entry(
+    state: &AppState,
+    now: Timestamp,
+    action: &str,
+    route: &str,
+    kind: &str,
+    id: String,
+) -> AuditEntry {
+    AuditEntry {
+        id: AuditRecordId::generate(state.env().as_ref()),
+        at: now,
+        request_id: current_request_id().unwrap_or_else(|| "lab-queue".to_owned()),
+        actor: AuditActor {
+            id: "system:lab-queue".to_owned(),
+            kind: PrincipalKind::System,
+            name: Some("lab queue".to_owned()),
+            roles: BTreeSet::new(),
+            api_key: None,
+            owner: None,
+        },
+        source: None,
+        action: action.to_owned(),
+        route: route.to_owned(),
+        permission: None,
+        mode: None,
+        grant: None,
+        approval: None,
+        object: Some(AuditObject {
+            kind: kind.to_owned(),
+            id,
+        }),
+        outcome: AuditOutcome::Success,
+        status: None,
+        error: None,
+        before: None,
+        after: None,
+        detail: None,
+    }
+}
+
 /// Authenticates a lab worker key. The principal it gives holds no role.
 pub(crate) async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
     now: Timestamp,
+    source: Option<&str>,
+    route: &str,
 ) -> Result<(Principal, LabScope), ApiError> {
     let unknown = || challenge(ErrorCode::InvalidToken, "unknown or revoked lab worker key");
     let mut values = headers.get_all(AUTHORIZATION).iter();
@@ -114,9 +219,11 @@ pub(crate) async fn authenticate(
         .port::<dyn Repository<LabWorkerKey>>()
         .ok_or_else(ApiError::unavailable)?;
     let stored = repo.get(&id.to_string()).await?.ok_or_else(unknown)?;
-    if !digest_eq(&stored.value.secret_sha256, &hash_secret(secret))
-        || stored.value.revoked_at.is_some()
-    {
+    if !digest_eq(&stored.value.secret_sha256, &hash_secret(secret)) {
+        return Err(unknown());
+    }
+    if stored.value.revoked_at.is_some() {
+        record_revoked_use(state, repo.as_ref(), stored, now, source, route).await;
         return Err(unknown());
     }
     if now >= stored.value.expires_at {
@@ -146,6 +253,20 @@ pub(crate) async fn authenticate(
     Ok((principal, LabScope(id)))
 }
 
+/// When a worker whose key still works last called; `None`: never.
+pub async fn worker_last_seen(
+    keys: &dyn Repository<LabWorkerKey>,
+    now: Timestamp,
+) -> Result<Option<Timestamp>, StoreError> {
+    Ok(keys
+        .scan(MAX_WORKERS.saturating_mul(2))
+        .await?
+        .iter()
+        .filter(|(_, k)| k.value.usable(now))
+        .filter_map(|(_, k)| k.value.last_used_at)
+        .max())
+}
+
 /// Whether a lab worker could take a job: a key that is neither revoked nor expired exists.
 /// Without one a queued job would wait for nobody.
 pub async fn worker_registered(
@@ -164,13 +285,90 @@ fn repo<V: Send + Sync + 'static>(ctx: &Ctx) -> Result<Arc<dyn Repository<V>>, A
 }
 
 fn queue(ctx: &Ctx) -> Result<LabQueue, ApiError> {
-    Ok(LabQueue::new(repo::<LabQueueJob>(ctx)?))
+    Ok(LabQueue::new(
+        repo::<LabQueueJob>(ctx)?,
+        repo::<LabDoneJob>(ctx)?,
+        repo::<LabSlot>(ctx)?,
+    ))
+}
+
+async fn presence(ctx: &Ctx) -> Result<LabPresence, ApiError> {
+    let keys = repo::<LabWorkerKey>(ctx)?;
+    Ok(LabPresence {
+        worker_last_seen: worker_last_seen(keys.as_ref(), ctx.now()).await?,
+    })
+}
+
+/// What no worker call does while none calls: gives up jobs that waited too long, puts lapsed
+/// ones back, and says so where their requesters look. Run on a timer (see [`run_sweep`]).
+pub async fn sweep(state: &AppState) -> Result<(), ApiError> {
+    let (Some(jobs), Some(done), Some(slots), Some(misses), Some(sessions)) = (
+        state.port::<dyn Repository<LabQueueJob>>(),
+        state.port::<dyn Repository<LabDoneJob>>(),
+        state.port::<dyn Repository<LabSlot>>(),
+        state.port::<dyn Repository<Miss>>(),
+        state.port::<dyn Repository<LabSessionRecord>>(),
+    ) else {
+        return Ok(());
+    };
+    let now = state.now();
+    let Swept { failed, requeued } = LabQueue::new(jobs, done, slots).sweep(now).await?;
+    let to = apply::Targets::new(misses, sessions, now);
+    let changed = failed
+        .iter()
+        .map(|j| (j, "lab.job.expire"))
+        .chain(requeued.iter().map(|j| (j, "lab.job.requeue")));
+    for (job, action) in changed {
+        let mut entry = system_entry(
+            state,
+            now,
+            action,
+            "lab queue",
+            "lab_job",
+            job.id.to_string(),
+        );
+        entry.detail = Some(json!({"kind": job.spec.kind().as_str(), "why": job.detail}));
+        if let Err(e) = state.audit_log().append(entry).await {
+            tracing::error!(error = %e, job = %job.id, "audit write of a sweep failed");
+        }
+        let written = if job.pending() {
+            apply::requeued(&to, job).await
+        } else {
+            apply::failed(&to, job, job.detail.as_deref().unwrap_or("given up")).await
+        };
+        if let Err(e) = written {
+            tracing::warn!(error = %e.code.as_str(), job = %job.id, "swept job not recorded");
+        }
+    }
+    Ok(())
+}
+
+/// [`sweep`] every `every`, until `stop` resolves.
+pub async fn run_sweep(
+    state: AppState,
+    every: Duration,
+    stop: impl std::future::Future<Output = ()> + Send,
+) {
+    let work = async {
+        loop {
+            if let Err(e) = sweep(&state).await {
+                tracing::warn!(error = %e.code.as_str(), "lab queue sweep failed");
+            }
+            tokio::time::sleep(every).await;
+        }
+    };
+    tokio::select! {
+        () = stop => {}
+        () = work => {}
+    }
 }
 
 /// Registers the lab's routes and records.
 pub(super) fn register(r: &mut Registrar) {
     r.repository::<LabWorkerKey>("lab_worker", MAX_WORKERS);
     r.repository::<LabQueueJob>("lab_job", 10_000);
+    r.repository::<LabDoneJob>("lab_done", 10_000);
+    r.repository::<LabSlot>("lab_slot", MAX_WORKERS);
     r.repository::<LabSessionRecord>("lab_session", 100_000);
     r.repository::<Scorecard>("lab_score", 10_000);
     r.repository::<DiffReport>("lab_diff", 10_000);
@@ -218,6 +416,19 @@ pub(super) fn register(r: &mut Registrar) {
         list_jobs,
     );
     r.add(
+        Op::delete("/api/v1/lab/jobs/{id}", "cancelLabJob", READ)
+            .summary("Cancel a lab job")
+            .describe(
+                "A job that is waiting or running; a worker holding it loses its lease. Whoever \
+                 may ask for one may cancel it: `deception.manage`, or `cases.write` for a \
+                 session replay.",
+            )
+            .path_param::<LabReplayId>("id", "Lab job identifier.")
+            .no_content("The job is over; what waits for it says it was cancelled.")
+            .errors(&[ErrorCode::Conflict]),
+        cancel_job,
+    );
+    r.add(
         Op::post(
             "/api/v1/profiles/{name}/lab-jobs",
             "createProfileLabJob",
@@ -226,9 +437,9 @@ pub(super) fn register(r: &mut Registrar) {
         .summary("Ask the lab to score a version or check it for drift")
         .describe(
             "`score` replays the lab's probe sets against the version's reference and decoy and \
-             writes the scorecard and diff (bytes and fingerprints; timing is not measured). \
-             `drift` compares the published bundle with a reference build and raises an alert \
-             when they differ.",
+             writes the scorecard and diff (bytes; timing and fingerprints are not measured). \
+             `drift` compares the published bundle with the reference build it names and raises \
+             an alert when they differ.",
         )
         .path_param::<String>("name", "Profile name.")
         .body::<NewMeasurement>()
@@ -335,8 +546,13 @@ pub(super) fn register(r: &mut Registrar) {
         )
         .summary("Publish the lab's probe sets")
         .body::<CorpusPublication>()
-        .body_example(json!({"sets": [{"set": "http-core", "version": 1, "probes": 40}]}))
-        .ok::<CorporaPublished>(200, "How many were taken."),
+        .body_example(json!({
+            "job": "lrp_01kdvdna00fyy8p04rcyrask9j",
+            "lease": "…",
+            "sets": [{"set": "http-core", "version": 1, "probes": 40}]
+        }))
+        .ok::<CorporaPublished>(200, "How many were new, and which versions were kept.")
+        .error(ErrorCode::Conflict),
         publish_corpora,
     );
 }
@@ -397,6 +613,7 @@ async fn create_worker(
         expires_at,
         last_used_at: None,
         revoked_at: None,
+        revoked_use_at: None,
     };
     ctx.audit_write(
         AuditEvent::object("lab_worker", id)
@@ -441,9 +658,58 @@ async fn revoke_worker(
 // The queue, as people see it
 
 async fn list_jobs(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
-    let jobs = repo::<LabQueueJob>(&ctx)?;
-    ctx.list(req, repo_source(jobs, |_, v| LabJobView::of(v.value)))
-        .await
+    let q = queue(&ctx)?;
+    let lab = presence(&ctx).await?;
+    // Open and finished jobs are two records: they are listed as one.
+    let source = move |query: ListQuery| {
+        let q = q.clone();
+        Box::pin(async move {
+            let rows = q
+                .all()
+                .await?
+                .into_iter()
+                .map(|(key, v)| {
+                    let mut view = LabJobView::of(v.value);
+                    view.lab = lab;
+                    (key, view)
+                })
+                .collect();
+            Ok(select_rows(rows, &query))
+        }) as BoxFuture<'static, Result<PageOut<LabJobView>, ApiError>>
+    };
+    ctx.list(req, Arc::new(source)).await
+}
+
+async fn cancel_job(
+    ctx: Ctx,
+    ApiPath(id): ApiPath<LabReplayId>,
+) -> Result<Response, ApiError> {
+    let q = queue(&ctx)?;
+    let job = q
+        .get(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("lab job"))?;
+    // Whoever may ask for this kind of job may cancel it.
+    if matches!(job.spec, LabJobSpec::SessionReplay { .. }) {
+        if ctx.require(Permission::DeceptionManage).await.is_err() {
+            ctx.require(Permission::CasesWrite).await?;
+        }
+    } else {
+        ctx.require(Permission::DeceptionManage).await?;
+    }
+    if !job.pending() {
+        return Err(ApiError::new(ErrorCode::Conflict).detail("the job is already finished"));
+    }
+    ctx.audit(
+        AuditEvent::object("lab_job", id)
+            .action("lab.job.cancel")
+            .detail(json!({"kind": job.spec.kind().as_str()})),
+    )
+    .await?;
+    let reason = format!("cancelled by {}", ctx.principal().id);
+    let cancelled = q.give_up(id, &reason, ctx.now()).await?;
+    apply::failed(&apply::Targets::of(&ctx)?, &cancelled, &reason).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// The newest version of every probe set the lab published.
@@ -476,6 +742,14 @@ async fn create_measurement(
         .map_err(|_| ApiError::invalid_field("version", "not a valid version"))?;
     if body.reference.is_some() && body.kind == MeasureKind::Score {
         return Err(ApiError::invalid_field("reference", "only for `drift`"));
+    }
+    // The control plane does not know which reference a bundle was made from: a result can
+    // only be checked against one the request named.
+    if body.reference.is_none() && body.kind == MeasureKind::Drift {
+        return Err(ApiError::invalid_field(
+            "reference",
+            "name the lab reference to check the version against",
+        ));
     }
     if body
         .reference
@@ -515,9 +789,8 @@ async fn create_measurement(
         },
     };
     let queue = queue(&ctx)?;
-    let same = queue.all().await?.into_iter().any(|(_, j)| {
-        j.value.pending()
-            && j.value.spec.kind() == spec.kind()
+    let same = queue.open().await?.into_iter().any(|(_, j)| {
+        j.value.spec.kind() == spec.kind()
             && matches!(&j.value.spec,
                 LabJobSpec::Score { profile: p, .. } | LabJobSpec::Drift { profile: p, .. }
                     if *p == profile)
@@ -536,9 +809,9 @@ async fn create_measurement(
     let job = queue
         .enqueue(id, spec, ctx.principal().id.clone(), ctx.now())
         .await?;
-    let out = MeasurementAccepted {
-        job: LabJobView::of(job),
-    };
+    let mut view = LabJobView::of(job);
+    view.lab = presence(&ctx).await?;
+    let out = MeasurementAccepted { job: view };
     Ok((StatusCode::ACCEPTED, Json(out)).into_response())
 }
 
@@ -576,12 +849,13 @@ async fn claim(
     };
     ctx.audit(object.action("lab.job.claim").detail(detail))
         .await?;
+    let to = apply::Targets::of(&ctx)?;
     for gone in &claim.given_up {
         let reason = gone.detail.clone().unwrap_or_default();
-        apply::failed(&ctx, gone, &reason).await?;
+        apply::failed(&to, gone, &reason).await?;
     }
     if let Some(job) = &claim.record {
-        apply::started(&ctx, job).await?;
+        apply::started(&to, job).await?;
     }
     Ok(Json(ClaimAnswer { job: claim.job }))
 }
@@ -646,6 +920,15 @@ async fn input(
     }))
 }
 
+/// How many answers a job may upload: one per request it replays; a measurement uploads none.
+fn answers_of(spec: &LabJobSpec) -> usize {
+    match spec {
+        LabJobSpec::MissReplay { .. } => 1,
+        LabJobSpec::SessionReplay { requests, .. } => requests.len(),
+        LabJobSpec::Score { .. } | LabJobSpec::Drift { .. } => 0,
+    }
+}
+
 async fn upload(
     ctx: Ctx,
     axum::Extension(scope): axum::Extension<LabScope>,
@@ -653,7 +936,7 @@ async fn upload(
     ApiJson(body): ApiJson<ArtifactUpload>,
 ) -> Result<Response, ApiError> {
     let q = queue(&ctx)?;
-    q.held(id, scope.0, &body.lease, ctx.now()).await?;
+    let job = q.held(id, scope.0, &body.lease, ctx.now()).await?;
     let too_long = || ApiError::invalid_field("data_b64", "base64 of at most 64 KiB");
     if body.data_b64.len() > MAX_ARTIFACT_BYTES.div_ceil(3).saturating_mul(4) {
         return Err(too_long());
@@ -665,13 +948,47 @@ async fn upload(
         return Err(too_long());
     }
     let sha256 = Sha256Digest::of(&bytes);
-    let jobs = repo::<LabQueueJob>(&ctx)?;
+    // What a job may store is counted before anything is stored.
+    let full = |job: &LabQueueJob| {
+        !job.artifacts.contains(&sha256) && job.artifacts.len() >= answers_of(&job.spec)
+    };
+    let refused = || {
+        ApiError::new(ErrorCode::PolicyViolation).detail("this job has no answer left to upload")
+    };
+    if full(&job.value) {
+        return Err(refused());
+    }
     ctx.audit(
         AuditEvent::object("lab_job", id)
             .action("lab.job.artifact")
             .detail(json!({"sha256": sha256.to_hex(), "bytes": bytes.len()})),
     )
     .await?;
+    let jobs = repo::<LabQueueJob>(&ctx)?;
+    let mut recorded = false;
+    for _ in 0..RETRIES {
+        let job = q.held(id, scope.0, &body.lease, ctx.now()).await?;
+        if full(&job.value) {
+            return Err(refused());
+        }
+        if job.value.artifacts.contains(&sha256) {
+            recorded = true;
+            break;
+        }
+        let mut next = job.value;
+        next.artifacts.push(sha256);
+        match jobs.update(&id.to_string(), job.revision, next).await {
+            Ok(_) => {
+                recorded = true;
+                break;
+            }
+            Err(StoreError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if !recorded {
+        return Err(ApiError::new(ErrorCode::Conflict).detail("the job kept changing; retry"));
+    }
     ctx.port::<dyn ObjectStore>()?
         .put(Bytes::from(bytes))
         .await
@@ -679,27 +996,6 @@ async fn upload(
             tracing::error!(error = %e, "object store write failed");
             ApiError::unavailable().detail("the object store is unavailable")
         })?;
-    for _ in 0..RETRIES {
-        let job = q.held(id, scope.0, &body.lease, ctx.now()).await?;
-        if job.value.artifacts.contains(&sha256) {
-            break;
-        }
-        if job.value.artifacts.len() >= MAX_RESPONSES {
-            return Err(ApiError::new(ErrorCode::PolicyViolation)
-                .detail("this job uploaded as many answers as a result may hold"));
-        }
-        let mut next = job.value;
-        next.artifacts.push(sha256);
-        match jobs.update(&id.to_string(), job.revision, next).await {
-            Ok(_) => break,
-            Err(StoreError::Conflict { .. }) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let q_job = q.held(id, scope.0, &body.lease, ctx.now()).await?;
-    if !q_job.value.artifacts.contains(&sha256) {
-        return Err(ApiError::new(ErrorCode::Conflict).detail("the job kept changing; retry"));
-    }
     Ok((StatusCode::CREATED, Json(ArtifactAnswer { sha256 })).into_response())
 }
 
@@ -722,36 +1018,35 @@ async fn result(
             })),
     )
     .await?;
-    let leased = held.value.clone();
-    let state = match &body.report {
+    // The result is written first and the job ended after: cut short in between, the job stays
+    // leased and the same report is taken again.
+    let job = &held.value;
+    let outcome = match &body.report {
         LabReport::Failed { reason, retryable } => {
-            let done = q
-                .finish(&held, Err((*retryable, reason.clone())), None, ctx.now())
-                .await?;
-            let written = if done.value.pending() {
-                apply::requeued(&ctx, &done.value).await
+            let to = apply::Targets::of(&ctx)?;
+            if queue::retries(job, *retryable) {
+                apply::requeued(&to, job).await?;
             } else {
-                apply::failed(&ctx, &done.value, reason).await
-            };
-            if let Err(e) = written {
-                q.reopen(&done, leased).await?;
-                return Err(e);
+                apply::failed(&to, job, reason).await?;
             }
-            done.value.state
+            Err((*retryable, reason.clone()))
         }
         report => {
-            let done = q
-                .finish(&held, Ok(()), report.provenance().cloned(), ctx.now())
-                .await?;
-            if let Err(e) = apply::succeeded(&ctx, &done.value, report).await {
-                // Nothing may say the job is done while its result is nowhere.
-                q.reopen(&done, leased).await?;
-                return Err(e);
-            }
-            done.value.state
+            apply::succeeded(&ctx, job, report).await?;
+            Ok(report.detail().map(str::to_owned))
         }
     };
-    Ok(Json(ResultAnswer { state }))
+    let done = q
+        .finish(
+            id,
+            scope.0,
+            &body.lease,
+            outcome,
+            body.report.provenance().cloned(),
+            ctx.now(),
+        )
+        .await?;
+    Ok(Json(ResultAnswer { state: done.state }))
 }
 
 fn set_name(s: &str) -> bool {
@@ -763,8 +1058,13 @@ fn set_name(s: &str) -> bool {
 
 async fn publish_corpora(
     ctx: Ctx,
+    axum::Extension(scope): axum::Extension<LabScope>,
     ApiJson(body): ApiJson<CorpusPublication>,
 ) -> Result<Json<CorporaPublished>, ApiError> {
+    // A key alone writes nothing: somebody must have asked for the job it holds.
+    queue(&ctx)?
+        .held(body.job, scope.0, &body.lease, ctx.now())
+        .await?;
     if body.sets.len() > MAX_CORPORA {
         return Err(ApiError::invalid_field("sets", "at most 200 sets"));
     }
@@ -783,14 +1083,29 @@ async fn publish_corpora(
         }
     }
     let repo = repo::<CorpusSet>(&ctx)?;
+    let mut newest = std::collections::BTreeMap::<String, u32>::new();
+    for (_, v) in repo.scan(10_000).await? {
+        let n = newest.entry(v.value.set.clone()).or_default();
+        *n = (*n).max(v.value.version);
+    }
+    for (i, s) in body.sets.iter().enumerate() {
+        let from = newest.get(&s.set).copied().unwrap_or_default();
+        if s.version > from.saturating_add(MAX_VERSION_STEP) {
+            return Err(ApiError::invalid_field(
+                format!("sets.{i}.version"),
+                format!("at most {MAX_VERSION_STEP} after the newest published ({from})"),
+            ));
+        }
+    }
     let now = ctx.now();
     ctx.audit(
         AuditEvent::object("corpus_set", "lab")
             .action("lab.corpora.publish")
-            .detail(json!({"sets": body.sets.len()})),
+            .detail(json!({"sets": body.sets.len(), "job": body.job.to_string()})),
     )
     .await?;
-    let count = u64::try_from(body.sets.len()).unwrap_or(u64::MAX);
+    let mut written = 0u64;
+    let mut kept = Vec::new();
     for s in body.sets {
         let id = format!("{}@{}", s.set, s.version);
         let record = CorpusSet {
@@ -805,7 +1120,25 @@ async fn publish_corpora(
             lint: s.lint,
             updated_at: now,
         };
-        apply::upsert(repo.as_ref(), &id, |_| Some(record.clone())).await?;
+        // A published version is never written again: what it said is what was measured.
+        match repo.insert(&id, record.clone()).await {
+            Ok(_) => written = written.saturating_add(1),
+            Err(StoreError::AlreadyExists) => {
+                let same = repo.get(&id).await?.is_some_and(|cur| {
+                    CorpusSet {
+                        updated_at: now,
+                        ..cur.value
+                    } == record
+                });
+                if !same {
+                    kept.push(id);
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
-    Ok(Json(CorporaPublished { sets: count }))
+    Ok(Json(CorporaPublished {
+        sets: written,
+        kept,
+    }))
 }

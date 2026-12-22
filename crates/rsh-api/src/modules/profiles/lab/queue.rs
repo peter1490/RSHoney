@@ -1,28 +1,55 @@
 //! The job queue: what is waiting, who holds it and until when. One worker holds at most one
 //! job; a job that is not renewed goes back to the queue until it has been tried
-//! [`MAX_ATTEMPTS`] times. All state is in one repository, changed by compare-and-swap, so a
-//! restarted server or a second instance sees the same queue.
+//! [`MAX_ATTEMPTS`] times. A job that failed and may work later waits before it is offered
+//! again, and one no worker finished in [`MAX_WAIT_SECONDS`] is given up.
+//!
+//! Open jobs are in one repository and finished ones in another, so that a poll reads only what
+//! can still be done. Everything is changed by compare-and-swap, so that a restarted server or
+//! a second instance sees the same queue.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rsh_base::Env;
 use rsh_core::{Sha256Digest, Timestamp};
+use serde::{Deserialize, Serialize};
 
 use super::model::{
-    ClaimedJob, DEFAULT_LEASE_SECONDS, LabJobKind, LabJobSpec, LabLease, LabQueueJob,
-    LabQueueState, MAX_ATTEMPTS, MAX_JOBS_KEPT, MAX_LEASE_SECONDS, MAX_PENDING_JOBS,
-    MAX_RUN_SECONDS, MIN_LEASE_SECONDS,
+    CLAIM_SECONDS, ClaimedJob, DEFAULT_LEASE_SECONDS, LabJobKind, LabJobSpec, LabLease,
+    LabQueueJob, LabQueueState, MAX_ATTEMPTS, MAX_JOBS_KEPT, MAX_LEASE_SECONDS, MAX_PENDING_JOBS,
+    MAX_RUN_SECONDS, MAX_WAIT_SECONDS, MIN_LEASE_SECONDS, RETRY_WAIT_SECONDS,
 };
 use crate::auth::secret::{digest_eq, hash_secret, new_secret};
 use crate::error::{ApiError, ErrorCode};
 use crate::ids::{LabReplayId, LabWorkerId};
 use crate::store::{Keyed, Repository, StoreError, Versioned};
 
-/// The queue over a repository of jobs.
+/// How often a write that lost a race is tried again.
+const RETRIES: usize = 8;
+
+/// A finished job. Its own record type, as the repositories are told apart by type.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LabDoneJob(pub LabQueueJob);
+
+/// What a worker holds. A claim takes it first, by compare-and-swap, so that two claims made at
+/// once by one worker cannot each get a job.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabSlot {
+    /// The job the last claim handed out.
+    pub job: Option<LabReplayId>,
+    /// While a claim is being made: no other claim of this worker goes on before this time.
+    pub claiming_until: Option<Timestamp>,
+}
+
+/// The queue over the repositories of jobs.
 #[derive(Clone)]
 pub struct LabQueue {
     jobs: Arc<dyn Repository<LabQueueJob>>,
+    done: Arc<dyn Repository<LabDoneJob>>,
+    slots: Arc<dyn Repository<LabSlot>>,
 }
 
 /// What a claim found: a job, and the jobs it gave up on while looking.
@@ -35,6 +62,15 @@ pub struct Claim {
     pub given_up: Vec<LabQueueJob>,
 }
 
+/// What a sweep changed: the caller records it where the requesters look.
+#[derive(Default)]
+pub struct Swept {
+    /// Given up: waited too long, or the lease lapsed on the last try.
+    pub failed: Vec<LabQueueJob>,
+    /// Back in the queue: the lease lapsed.
+    pub requeued: Vec<LabQueueJob>,
+}
+
 fn add(t: Timestamp, seconds: u64) -> Result<Timestamp, ApiError> {
     t.checked_add(Duration::from_secs(seconds))
         .ok_or_else(ApiError::internal)
@@ -45,20 +81,125 @@ fn lost(detail: &'static str) -> ApiError {
     ApiError::new(ErrorCode::Conflict).detail(detail)
 }
 
+const HOLDS_ONE: &str = "this worker already holds a job: report it or let its lease lapse";
+const CLAIMING: &str = "another claim of this worker is under way";
+
+fn holds(job: &LabQueueJob, worker: LabWorkerId) -> bool {
+    job.lease.as_ref().is_some_and(|l| l.worker == worker)
+}
+
+/// Waiting for a worker: queued, or its lease lapsed.
+fn free(job: &LabQueueJob, now: Timestamp) -> bool {
+    job.state == LabQueueState::Queued || (job.state == LabQueueState::Leased && !job.held(now))
+}
+
+/// Asked for so long ago that nobody waits for it any more.
+fn expired(job: &LabQueueJob, now: Timestamp) -> bool {
+    now.duration_since(job.queued_at)
+        .is_some_and(|d| d >= Duration::from_secs(MAX_WAIT_SECONDS))
+}
+
+/// Free, past its retry wait and not expired: a claim may take it.
+fn ready(job: &LabQueueJob, now: Timestamp) -> bool {
+    free(job, now) && job.not_before.is_none_or(|t| now >= t) && !expired(job, now)
+}
+
+/// Whether `worker` took the job and still has its lease, lapsed or not.
+fn owned(job: &LabQueueJob, worker: LabWorkerId, token: &str) -> bool {
+    let token: Sha256Digest = hash_secret(token);
+    job.state == LabQueueState::Leased
+        && job
+            .lease
+            .as_ref()
+            .is_some_and(|l| l.worker == worker && digest_eq(&l.token_sha256, &token))
+}
+
+fn give_up_record(job: &LabQueueJob, reason: String, now: Timestamp) -> LabQueueJob {
+    let mut next = job.clone();
+    next.state = LabQueueState::Failed;
+    next.lease = None;
+    next.not_before = None;
+    next.finished_at = Some(now);
+    next.detail = Some(reason);
+    next
+}
+
+/// Whether a job that failed goes back to the queue.
+pub fn retries(job: &LabQueueJob, retryable: bool) -> bool {
+    retryable && job.attempts < MAX_ATTEMPTS
+}
+
+fn lapsed_reason() -> String {
+    format!("the lease lapsed on the last of {MAX_ATTEMPTS} tries")
+}
+
 impl LabQueue {
-    /// Over `jobs`.
-    pub fn new(jobs: Arc<dyn Repository<LabQueueJob>>) -> Self {
-        Self { jobs }
+    /// Over `jobs` (open), `done` (finished) and `slots` (one per worker).
+    pub fn new(
+        jobs: Arc<dyn Repository<LabQueueJob>>,
+        done: Arc<dyn Repository<LabDoneJob>>,
+        slots: Arc<dyn Repository<LabSlot>>,
+    ) -> Self {
+        Self { jobs, done, slots }
     }
 
-    /// Up to `MAX_JOBS_KEPT` jobs.
+    /// The jobs still to be done.
+    pub async fn open(&self) -> Result<Vec<Keyed<LabQueueJob>>, StoreError> {
+        let mut jobs = self.jobs.scan(MAX_PENDING_JOBS.saturating_mul(4)).await?;
+        jobs.retain(|(_, j)| j.value.pending());
+        Ok(jobs)
+    }
+
+    /// Every job, open and finished, each once.
     pub async fn all(&self) -> Result<Vec<Keyed<LabQueueJob>>, StoreError> {
-        self.jobs.scan(MAX_JOBS_KEPT.saturating_mul(2)).await
+        let scan = MAX_JOBS_KEPT.saturating_mul(2);
+        let mut all: BTreeMap<String, Versioned<LabQueueJob>> =
+            self.jobs.scan(scan).await?.into_iter().collect();
+        // A job found in both is finished: its open record is about to be removed.
+        for (key, job) in self.done.scan(scan).await? {
+            let job = Versioned {
+                revision: job.revision,
+                value: job.value.0,
+            };
+            all.insert(key, job);
+        }
+        Ok(all.into_iter().collect())
     }
 
     /// One job.
-    pub async fn get(&self, id: LabReplayId) -> Result<Option<Versioned<LabQueueJob>>, StoreError> {
-        self.jobs.get(&id.to_string()).await
+    pub async fn get(&self, id: LabReplayId) -> Result<Option<LabQueueJob>, StoreError> {
+        let key = id.to_string();
+        if let Some(job) = self.done.get(&key).await? {
+            return Ok(Some(job.value.0));
+        }
+        Ok(self.jobs.get(&key).await?.map(|v| v.value))
+    }
+
+    /// Moves a finished job out of the open ones, without its request list: what the replay
+    /// answered is in the session's evidence.
+    async fn archive(&self, key: &str, job: Versioned<LabQueueJob>) -> Result<(), StoreError> {
+        let mut kept = job.value;
+        if let LabJobSpec::SessionReplay { requests, .. } = &mut kept.spec {
+            requests.clear();
+        }
+        kept.artifacts.clear();
+        match self.done.insert(key, LabDoneJob(kept)).await {
+            Ok(_) | Err(StoreError::AlreadyExists) => {}
+            Err(e) => return Err(e),
+        }
+        match self.jobs.delete(key, job.revision).await {
+            Ok(()) | Err(StoreError::NotFound | StoreError::Conflict { .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::archive`] of a job whose end is already recorded: a failure here is not the
+    /// caller's, the next sweep moves it.
+    async fn put_away(&self, job: Versioned<LabQueueJob>) {
+        let key = job.value.id.to_string();
+        if let Err(e) = self.archive(&key, job).await {
+            tracing::warn!(job = key, error = %e, "finished lab job not moved yet");
+        }
     }
 
     /// Queues `spec`. Refuses when too many jobs wait; drops the oldest finished ones when the
@@ -70,17 +211,15 @@ impl LabQueue {
         requested_by: String,
         now: Timestamp,
     ) -> Result<LabQueueJob, ApiError> {
-        let all = self.all().await?;
-        if all.iter().filter(|(_, j)| j.value.pending()).count() >= MAX_PENDING_JOBS {
+        if self.open().await?.len() >= MAX_PENDING_JOBS {
             return Err(ApiError::unavailable().detail("the lab queue is full"));
         }
-        if all.len() >= MAX_JOBS_KEPT {
-            let mut done: Vec<&Keyed<LabQueueJob>> =
-                all.iter().filter(|(_, j)| !j.value.pending()).collect();
-            done.sort_by_key(|(_, j)| j.value.finished_at.unwrap_or(j.value.queued_at));
-            let excess = all.len().saturating_sub(MAX_JOBS_KEPT).saturating_add(1);
+        let mut done = self.done.scan(MAX_JOBS_KEPT.saturating_mul(2)).await?;
+        if done.len() >= MAX_JOBS_KEPT {
+            done.sort_by_key(|(_, j)| j.value.0.finished_at.unwrap_or(j.value.0.queued_at));
+            let excess = done.len().saturating_sub(MAX_JOBS_KEPT).saturating_add(1);
             for (key, job) in done.into_iter().take(excess) {
-                match self.jobs.delete(key, job.revision).await {
+                match self.done.delete(&key, job.revision).await {
                     Ok(()) | Err(StoreError::Conflict { .. } | StoreError::NotFound) => {}
                     Err(e) => return Err(e.into()),
                 }
@@ -97,6 +236,7 @@ impl LabQueue {
             started_at: None,
             finished_at: None,
             detail: None,
+            not_before: None,
             provenance: None,
             artifacts: Vec::new(),
         };
@@ -119,32 +259,81 @@ impl LabQueue {
                 format!("{MIN_LEASE_SECONDS} to {MAX_LEASE_SECONDS}"),
             ));
         }
-        let all = self.all().await?;
-        if all.iter().any(|(_, j)| {
-            j.value.held(now) && j.value.lease.as_ref().is_some_and(|l| l.worker == worker)
-        }) {
-            return Err(lost(
-                "this worker already holds a job: report it or let its lease lapse",
-            ));
+        // Take the worker's slot before looking: of two claims made at once, one gets it.
+        let key = worker.to_string();
+        let slot = self.slots.get(&key).await?;
+        if let Some(s) = &slot {
+            if s.value.claiming_until.is_some_and(|t| now < t) {
+                return Err(lost(CLAIMING));
+            }
+            if let Some(id) = s.value.job
+                && let Some(job) = self.jobs.get(&id.to_string()).await?
+                && job.value.held(now)
+                && holds(&job.value, worker)
+            {
+                return Err(lost(HOLDS_ONE));
+            }
+        }
+        let reserved = LabSlot {
+            job: None,
+            claiming_until: Some(add(now, CLAIM_SECONDS)?),
+        };
+        let reserved = match slot {
+            Some(s) => self.slots.update(&key, s.revision, reserved).await,
+            None => self.slots.insert(&key, reserved).await,
+        };
+        let revision = match reserved {
+            Ok(v) => v.revision,
+            Err(StoreError::Conflict { .. } | StoreError::AlreadyExists) => {
+                return Err(lost(CLAIMING));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let claim = self.take(worker, kinds, seconds, now, env).await;
+        let taken = LabSlot {
+            job: claim
+                .as_ref()
+                .ok()
+                .and_then(|c| c.job.as_ref())
+                .map(|j| j.id),
+            claiming_until: None,
+        };
+        if let Err(e) = self.slots.update(&key, revision, taken).await {
+            tracing::warn!(worker = key, error = %e, "lab worker slot not released");
+        }
+        claim
+    }
+
+    async fn take(
+        &self,
+        worker: LabWorkerId,
+        kinds: &[LabJobKind],
+        seconds: u64,
+        now: Timestamp,
+        env: &dyn Env,
+    ) -> Result<Claim, ApiError> {
+        let all = self.open().await?;
+        if all
+            .iter()
+            .any(|(_, j)| j.value.held(now) && holds(&j.value, worker))
+        {
+            return Err(lost(HOLDS_ONE));
         }
         let mut given_up = Vec::new();
         let mut open: Vec<Keyed<LabQueueJob>> = Vec::new();
         for (key, job) in all {
             let lapsed = job.value.state == LabQueueState::Leased && !job.value.held(now);
             if lapsed && job.value.attempts >= MAX_ATTEMPTS {
-                let mut next = job.value.clone();
-                next.state = LabQueueState::Failed;
-                next.lease = None;
-                next.finished_at = Some(now);
-                next.detail = Some(format!(
-                    "the lease lapsed on the last of {MAX_ATTEMPTS} tries"
-                ));
+                let next = give_up_record(&job.value, lapsed_reason(), now);
                 match self.jobs.update(&key, job.revision, next).await {
-                    Ok(v) => given_up.push(v.value),
+                    Ok(v) => {
+                        given_up.push(v.value.clone());
+                        self.put_away(v).await;
+                    }
                     Err(StoreError::Conflict { .. } | StoreError::NotFound) => {}
                     Err(e) => return Err(e.into()),
                 }
-            } else if (job.value.state == LabQueueState::Queued || lapsed)
+            } else if ready(&job.value, now)
                 && (kinds.is_empty() || kinds.contains(&job.value.spec.kind()))
             {
                 open.push((key, job));
@@ -162,6 +351,9 @@ impl LabQueue {
             next.state = LabQueueState::Leased;
             next.attempts = next.attempts.saturating_add(1);
             next.started_at = next.started_at.or(Some(now));
+            next.not_before = None;
+            // The answers of an earlier try are not this one's.
+            next.artifacts.clear();
             next.lease = Some(LabLease {
                 worker,
                 token_sha256: hash_secret(&token),
@@ -201,18 +393,16 @@ impl LabQueue {
         })
     }
 
-    /// The kinds a claim would find work for: queued jobs and lapsed leases (one that lapsed
-    /// on its last try is given up by that claim). Changes nothing.
+    /// The kinds a claim would find work for. Changes nothing.
     pub async fn waiting(&self, now: Timestamp) -> Result<Vec<LabJobKind>, StoreError> {
-        let all = self.all().await?;
+        let all = self.open().await?;
         Ok(LabJobKind::ALL
             .iter()
             .copied()
             .filter(|kind| {
                 all.iter().any(|(_, j)| {
-                    let free = j.value.state == LabQueueState::Queued
-                        || (j.value.state == LabQueueState::Leased && !j.value.held(now));
-                    free && j.value.spec.kind() == *kind
+                    // One whose lease lapsed on its last try is given up by that claim.
+                    ready(&j.value, now) && j.value.spec.kind() == *kind
                 })
             })
             .collect())
@@ -226,20 +416,14 @@ impl LabQueue {
         token: &str,
         now: Timestamp,
     ) -> Result<Versioned<LabQueueJob>, ApiError> {
-        let job = self
-            .get(id)
-            .await?
-            .ok_or_else(|| ApiError::not_found("lab job"))?;
-        let token: Sha256Digest = hash_secret(token);
-        let mine = job.value.state == LabQueueState::Leased
-            && job
-                .value
-                .lease
-                .as_ref()
-                .is_some_and(|l| l.worker == worker && digest_eq(&l.token_sha256, &token));
-        if !mine {
-            return Err(lost("this worker does not hold this job"));
-        }
+        let job = self.jobs.get(&id.to_string()).await?;
+        let Some(job) = job.filter(|j| owned(&j.value, worker, token)) else {
+            // A job that is gone from the open ones is finished, or never was.
+            return Err(match self.get(id).await? {
+                Some(_) => lost("this worker does not hold this job"),
+                None => ApiError::not_found("lab job"),
+            });
+        };
         if !job.value.held(now) {
             return Err(lost("the lease lapsed"));
         }
@@ -272,63 +456,155 @@ impl LabQueue {
         Ok(until)
     }
 
-    /// Ends the held job `job`: `Ok` when it is done, `Err(retryable)` when it could not be
-    /// done. A retryable failure goes back to the queue while tries remain.
+    /// Ends the job `worker` reported: `Ok(detail)` when it is done, `Err(retryable, reason)`
+    /// when it could not be done. A retryable failure goes back to the queue while tries remain,
+    /// after a wait (see [`retries`]).
+    ///
+    /// The caller has written the result first. The lease may have lapsed while it did so; a job
+    /// another claim took since is left to that claim.
     pub async fn finish(
         &self,
-        job: &Versioned<LabQueueJob>,
-        outcome: Result<(), (bool, String)>,
+        id: LabReplayId,
+        worker: LabWorkerId,
+        token: &str,
+        outcome: Result<Option<String>, (bool, String)>,
         provenance: Option<super::model::LabProvenance>,
         now: Timestamp,
-    ) -> Result<Versioned<LabQueueJob>, ApiError> {
-        let mut next = job.value.clone();
-        next.lease = None;
-        next.provenance = provenance;
-        match outcome {
-            Ok(()) => {
-                next.state = LabQueueState::Done;
-                next.finished_at = Some(now);
-                next.detail = None;
-            }
-            Err((retryable, reason)) => {
-                next.detail = Some(reason);
-                if retryable && next.attempts < MAX_ATTEMPTS {
-                    next.state = LabQueueState::Queued;
-                } else {
-                    next.state = LabQueueState::Failed;
+    ) -> Result<LabQueueJob, ApiError> {
+        for _ in 0..RETRIES {
+            let Some(job) = self
+                .jobs
+                .get(&id.to_string())
+                .await?
+                .filter(|j| owned(&j.value, worker, token))
+            else {
+                return Err(lost("this worker does not hold this job"));
+            };
+            let mut next = job.value;
+            next.lease = None;
+            next.provenance.clone_from(&provenance);
+            match &outcome {
+                Ok(detail) => {
+                    next.state = LabQueueState::Done;
                     next.finished_at = Some(now);
+                    next.detail.clone_from(detail);
+                }
+                Err((retryable, reason)) => {
+                    next.detail = Some(reason.clone());
+                    if retries(&next, *retryable) {
+                        let tried = usize::try_from(next.attempts).unwrap_or(usize::MAX);
+                        let wait = RETRY_WAIT_SECONDS
+                            .get(tried.saturating_sub(1))
+                            .or_else(|| RETRY_WAIT_SECONDS.last())
+                            .copied()
+                            .unwrap_or_default();
+                        next.state = LabQueueState::Queued;
+                        next.not_before = Some(add(now, wait)?);
+                    } else {
+                        next.state = LabQueueState::Failed;
+                        next.finished_at = Some(now);
+                    }
                 }
             }
+            match self.jobs.update(&id.to_string(), job.revision, next).await {
+                Ok(v) => {
+                    let record = v.value.clone();
+                    if !record.pending() {
+                        self.put_away(v).await;
+                    }
+                    return Ok(record);
+                }
+                // A renewal or an upload wrote the job between the read and the write.
+                Err(StoreError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
-        self.jobs
-            .update(&next.id.to_string(), job.revision, next.clone())
-            .await
-            .map_err(|e| match e {
-                StoreError::Conflict { .. } => lost("the job changed; its result was not taken"),
-                e => e.into(),
-            })
+        Err(lost("the job kept changing; report again"))
     }
 
-    /// Puts a finished job back as it was leased, when its result could not be written: the
-    /// lease lapses and it is tried again.
-    pub async fn reopen(
+    /// Gives up a job that is not finished (a cancellation).
+    pub async fn give_up(
         &self,
-        finished: &Versioned<LabQueueJob>,
-        leased: LabQueueJob,
-    ) -> Result<(), ApiError> {
-        self.jobs
-            .update(&leased.id.to_string(), finished.revision, leased.clone())
-            .await?;
-        Ok(())
+        id: LabReplayId,
+        reason: &str,
+        now: Timestamp,
+    ) -> Result<LabQueueJob, ApiError> {
+        for _ in 0..RETRIES {
+            let job = self.jobs.get(&id.to_string()).await?;
+            let Some(job) = job.filter(|j| j.value.pending()) else {
+                return Err(match self.get(id).await? {
+                    Some(_) => lost("the job is already finished"),
+                    None => ApiError::not_found("lab job"),
+                });
+            };
+            let next = give_up_record(&job.value, reason.to_owned(), now);
+            match self.jobs.update(&id.to_string(), job.revision, next).await {
+                Ok(v) => {
+                    let record = v.value.clone();
+                    self.put_away(v).await;
+                    return Ok(record);
+                }
+                Err(StoreError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(lost("the job kept changing; try again"))
+    }
+
+    /// What no worker's call would do while none calls: gives up jobs that waited too long, puts
+    /// lapsed ones back in the queue, and moves finished records that were left among the open
+    /// ones.
+    pub async fn sweep(&self, now: Timestamp) -> Result<Swept, ApiError> {
+        let mut swept = Swept::default();
+        let jobs = self.jobs.scan(MAX_PENDING_JOBS.saturating_mul(4)).await?;
+        for (key, job) in jobs {
+            if !job.value.pending() {
+                self.archive(&key, job).await?;
+                continue;
+            }
+            if job.value.held(now) {
+                continue;
+            }
+            let lapsed = job.value.state == LabQueueState::Leased;
+            let next = if expired(&job.value, now) {
+                let days = MAX_WAIT_SECONDS / 86_400;
+                give_up_record(
+                    &job.value,
+                    format!("no lab worker finished it within {days} days"),
+                    now,
+                )
+            } else if lapsed && job.value.attempts >= MAX_ATTEMPTS {
+                give_up_record(&job.value, lapsed_reason(), now)
+            } else if lapsed {
+                let mut next = job.value.clone();
+                next.state = LabQueueState::Queued;
+                next.lease = None;
+                next
+            } else {
+                continue;
+            };
+            match self.jobs.update(&key, job.revision, next).await {
+                Ok(v) if v.value.pending() => swept.requeued.push(v.value),
+                Ok(v) => {
+                    swept.failed.push(v.value.clone());
+                    self.put_away(v).await;
+                }
+                Err(StoreError::Conflict { .. } | StoreError::NotFound) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(swept)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use rsh_base::TestEnv;
+    use rsh_base::{BoxFuture, TestEnv};
     use rsh_core::{ProfileRef, Sha256Digest};
+    use serde::Serialize;
 
     use super::*;
+    use crate::list::{ListQuery, PageOut};
     use crate::store::MemoryRepository;
 
     fn spec(seed: u8) -> LabJobSpec {
@@ -341,7 +617,11 @@ mod tests {
 
     fn queue() -> (LabQueue, TestEnv) {
         (
-            LabQueue::new(Arc::new(MemoryRepository::<LabQueueJob>::new(10_000))),
+            LabQueue::new(
+                Arc::new(MemoryRepository::<LabQueueJob>::new(10_000)),
+                Arc::new(MemoryRepository::<LabDoneJob>::new(10_000)),
+                Arc::new(MemoryRepository::<LabSlot>::new(100)),
+            ),
             TestEnv::new(1_800_000_000, 3),
         )
     }
@@ -462,7 +742,7 @@ mod tests {
                 Err(_) => break,
             }
         }
-        let started = q.get(id).await.unwrap().unwrap().value.started_at.unwrap();
+        let started = q.get(id).await.unwrap().unwrap().started_at.unwrap();
         assert!(last <= add(started, MAX_RUN_SECONDS).unwrap());
         assert!(
             q.renew(id, w, &c.lease, Timestamp::now(&env))
@@ -485,9 +765,15 @@ mod tests {
                 .job
                 .unwrap();
             assert_eq!(c.attempt, attempt);
-            let held = q.held(id, w, &c.lease, now).await.unwrap();
             let done = q
-                .finish(&held, Err((true, "the reference was busy".into())), None, now)
+                .finish(
+                    id,
+                    w,
+                    &c.lease,
+                    Err((true, "the reference was busy".into())),
+                    None,
+                    now,
+                )
                 .await
                 .unwrap();
             let expect = if attempt < MAX_ATTEMPTS {
@@ -495,7 +781,21 @@ mod tests {
             } else {
                 LabQueueState::Failed
             };
-            assert_eq!(done.value.state, expect);
+            assert_eq!(done.state, expect);
+            if attempt == MAX_ATTEMPTS {
+                break;
+            }
+            // Not at once: the reason it failed gets time to pass.
+            let wait = RETRY_WAIT_SECONDS[usize::try_from(attempt).unwrap() - 1];
+            assert_eq!(done.not_before, Some(add(now, wait).unwrap()));
+            env.advance(Duration::from_secs(wait - 1));
+            let early = Timestamp::now(&env);
+            assert!(q.waiting(early).await.unwrap().is_empty());
+            let none = q.claim(w, &[], Some(60), early, &env).await.unwrap();
+            assert!(none.job.is_none());
+            env.advance(Duration::from_secs(1));
+            let due = Timestamp::now(&env);
+            assert_eq!(q.waiting(due).await.unwrap(), [LabJobKind::Score]);
         }
         assert!(
             q.claim(w, &[], None, Timestamp::now(&env), &env)
@@ -518,13 +818,23 @@ mod tests {
             .unwrap()
             .job
             .unwrap();
-        let held = q.held(id, w, &c.lease, now).await.unwrap();
         let done = q
-            .finish(&held, Err((false, "no such reference".into())), None, now)
+            .finish(
+                id,
+                w,
+                &c.lease,
+                Err((false, "no such reference".into())),
+                None,
+                now,
+            )
             .await
             .unwrap();
-        assert_eq!(done.value.state, LabQueueState::Failed);
-        assert_eq!(done.value.detail.as_deref(), Some("no such reference"));
+        assert_eq!(done.state, LabQueueState::Failed);
+        // Finished: out of the open jobs, and still there to read.
+        assert!(q.open().await.unwrap().is_empty());
+        assert_eq!(q.all().await.unwrap().len(), 1);
+        assert_eq!(q.get(id).await.unwrap().unwrap().state, LabQueueState::Failed);
+        assert_eq!(done.detail.as_deref(), Some("no such reference"));
     }
 
     #[tokio::test]
@@ -562,5 +872,118 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::Unavailable);
+    }
+
+    /// A store that lets others run before each call, as one over a network does.
+    struct Yielding<V>(MemoryRepository<V>);
+
+    impl<V> Repository<V> for Yielding<V>
+    where
+        V: Clone + Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
+    {
+        fn get<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> BoxFuture<'a, Result<Option<Versioned<V>>, StoreError>> {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                self.0.get(id).await
+            })
+        }
+        fn list<'a>(
+            &'a self,
+            query: &'a ListQuery,
+        ) -> BoxFuture<'a, Result<PageOut<Keyed<V>>, StoreError>> {
+            self.0.list(query)
+        }
+        fn insert<'a>(
+            &'a self,
+            id: &'a str,
+            value: V,
+        ) -> BoxFuture<'a, Result<Versioned<V>, StoreError>> {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                self.0.insert(id, value).await
+            })
+        }
+        fn update<'a>(
+            &'a self,
+            id: &'a str,
+            expected: u64,
+            value: V,
+        ) -> BoxFuture<'a, Result<Versioned<V>, StoreError>> {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                self.0.update(id, expected, value).await
+            })
+        }
+        fn delete<'a>(
+            &'a self,
+            id: &'a str,
+            expected: u64,
+        ) -> BoxFuture<'a, Result<(), StoreError>> {
+            self.0.delete(id, expected)
+        }
+        fn scan<'a>(&'a self, limit: usize) -> BoxFuture<'a, Result<Vec<Keyed<V>>, StoreError>> {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                self.0.scan(limit).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn claims_made_at_once_by_one_worker_get_one_job() {
+        let q = LabQueue::new(
+            Arc::new(Yielding(MemoryRepository::<LabQueueJob>::new(100))),
+            Arc::new(Yielding(MemoryRepository::<LabDoneJob>::new(100))),
+            Arc::new(Yielding(MemoryRepository::<LabSlot>::new(100))),
+        );
+        let env = TestEnv::new(1_800_000_000, 3);
+        for seed in 0..3 {
+            put(&q, &env, seed).await;
+        }
+        let now = Timestamp::now(&env);
+        let w = LabWorkerId::generate(&env);
+        // Twice over: the slot is free the first time and released the second.
+        for round in 0..2 {
+            let claim = || q.claim(w, &[], Some(60), now, &env);
+            let (a, b, c) = tokio::join!(claim(), claim(), claim());
+            let got: Vec<_> = [a, b, c]
+                .into_iter()
+                .filter_map(|r| r.ok().and_then(|c| c.job))
+                .collect();
+            assert_eq!(got.len(), usize::from(round == 0), "round {round}");
+        }
+        let held = q.open().await.unwrap();
+        let held = held.iter().filter(|(_, j)| j.value.held(now)).count();
+        assert_eq!(held, 1);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_requeues_lapsed_jobs_and_gives_up_old_ones() {
+        let (q, env) = queue();
+        let id = put(&q, &env, 1).await;
+        let w = LabWorkerId::generate(&env);
+        q.claim(w, &[], Some(60), Timestamp::now(&env), &env)
+            .await
+            .unwrap();
+        // A held job is left to its worker.
+        let none = q.sweep(Timestamp::now(&env)).await.unwrap();
+        assert!(none.failed.is_empty() && none.requeued.is_empty());
+        env.advance(Duration::from_secs(61));
+        let lapsed = q.sweep(Timestamp::now(&env)).await.unwrap();
+        assert_eq!(lapsed.requeued.len(), 1);
+        assert_eq!(lapsed.requeued[0].state, LabQueueState::Queued);
+        assert!(lapsed.requeued[0].lease.is_none());
+        env.advance(Duration::from_secs(MAX_WAIT_SECONDS));
+        let now = Timestamp::now(&env);
+        // Too old to be handed out, even before the sweep.
+        assert!(q.waiting(now).await.unwrap().is_empty());
+        let old = q.sweep(now).await.unwrap();
+        assert_eq!(old.failed.len(), 1);
+        assert_eq!(old.failed[0].id, id);
+        assert!(q.open().await.unwrap().is_empty());
+        assert_eq!(q.get(id).await.unwrap().unwrap().state, LabQueueState::Failed);
     }
 }

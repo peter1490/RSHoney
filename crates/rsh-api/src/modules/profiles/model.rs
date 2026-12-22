@@ -12,7 +12,9 @@ use crate::ids::{ApprovalId, LabReplayId, MissId};
 use crate::list::FieldSet;
 use crate::macros::api_enum;
 use crate::modules::fleet::model::{ProfileVersion, ReleaseChannel};
-use crate::modules::profiles::lab::model::{DriftSummary, LabProvenance, LabResponse};
+use crate::modules::profiles::lab::model::{
+    DriftSummary, LabPresence, LabProvenance, LabResponse,
+};
 use crate::modules::shared::View;
 
 api_enum! {
@@ -212,6 +214,9 @@ pub struct Scorecard {
     /// Corpus sets.
     #[serde(default)]
     pub sets: Vec<SetScore>,
+    /// What the lab noted about the measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// What it was measured against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<LabProvenance>,
@@ -297,6 +302,12 @@ pub struct DiffReport {
     pub timing_passed: Option<bool>,
     /// Probes.
     pub probes: Vec<ProbeDiff>,
+    /// Probes the lab left out of its report, which holds a bounded number.
+    #[serde(default)]
+    pub not_reported: u64,
+    /// What the lab noted about the measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// What it was measured against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<LabProvenance>,
@@ -797,6 +808,8 @@ pub struct ReplayAccepted {
     pub job: LabJob,
     /// The miss after the change.
     pub miss: MissView,
+    /// Whether a lab worker is there to take it.
+    pub lab: LabPresence,
 }
 
 /// Request to close a miss.

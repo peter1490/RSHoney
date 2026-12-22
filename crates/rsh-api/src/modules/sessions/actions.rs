@@ -49,7 +49,7 @@ use crate::modules::detection::routing::{Cidr, KnownScanner, cidr_contains, pars
 use crate::modules::fleet::model::{KillSwitch, KillSwitchScope, KillSwitchState};
 use crate::modules::fleet::state::{self, EngageKillSwitch};
 use crate::inventory::LAB_REPLAY;
-use crate::modules::profiles::lab::model::{LabRequest, MAX_JOB_REQUESTS};
+use crate::modules::profiles::lab::model::{LabPresence, LabRequest, MAX_JOB_REQUESTS};
 use crate::modules::live::pins::{Pin, PinNotifier, PinTargetKind, create_pin};
 use crate::modules::shared::Stored;
 use crate::modules::sharing::model::{AllowEntry, AllowKind};
@@ -113,6 +113,9 @@ pub struct SessionActionResult {
     /// `replay_in_lab`: the queued replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lab_replay: Option<LabReplayId>,
+    /// `replay_in_lab`: whether a lab worker is there to take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab: Option<LabPresence>,
     /// `draft_rule`: the draft (see `getRuleDraft`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<RuleDraftId>,
@@ -138,6 +141,7 @@ impl SessionActionResult {
             session,
             status,
             lab_replay: None,
+            lab: None,
             draft: None,
             case_id: None,
             feed_entry: None,
@@ -197,6 +201,10 @@ pub trait LabReplayQueue: Send + Sync + 'static {
     /// Whether a queued replay would be taken by anything. `false` refuses the request.
     fn available(&self) -> BoxFuture<'_, Result<bool, String>> {
         Box::pin(async { Ok(true) })
+    }
+    /// When a lab worker last called; `None`: never, or this queue cannot say.
+    fn worker_last_seen(&self) -> BoxFuture<'_, Result<Option<Timestamp>, String>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -971,6 +979,9 @@ async fn replay_in_lab(
         .map_err(port_down)?;
     let mut out = SessionActionResult::new(action, id, ActionStatus::Queued);
     out.lab_replay = Some(rid);
+    out.lab = Some(LabPresence {
+        worker_last_seen: queue.worker_last_seen().await.map_err(port_down)?,
+    });
     Ok(out)
 }
 

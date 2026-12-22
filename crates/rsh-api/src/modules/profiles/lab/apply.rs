@@ -3,6 +3,7 @@
 //! transactions of the job and only answers this job uploaded.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use rsh_core::vocab::Severity;
 use rsh_core::{AlertId, Timestamp};
@@ -20,8 +21,8 @@ use crate::audit::AuditEvent;
 use crate::error::{ApiError, ErrorCode};
 use crate::modules::detection::alerts::{Alert, AlertStatus};
 use crate::modules::profiles::model::{
-    DiffReport, LabJob, LabJobState, LabVerdict, LayerScore, LayerState, Miss, MissStatus,
-    ProposedRoute, Scorecard,
+    ByteParity, DiffReport, LabJob, LabJobState, LabVerdict, LayerScore, LayerState, Miss,
+    MissStatus, ProposedRoute, Scorecard, SetScore,
 };
 use crate::modules::sessions::evidence::{LabReplayResult, LabReplayStatus, ReplayedTransaction};
 use crate::store::{Repository, StoreError};
@@ -83,7 +84,17 @@ fn short_opt(field: &str, s: Option<&String>) -> Result<(), ApiError> {
     s.map_or(Ok(()), |s| short(field, s))
 }
 
-fn check_provenance(p: &LabProvenance) -> Result<(), ApiError> {
+/// A digest as the lab writes it: `sha256:` and 64 lowercase hex digits.
+fn image_digest_ok(s: &str) -> bool {
+    s.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// What a result rests on, checked against the job: the lab reference used is a name, and it
+/// is the one the job asked for. `patched` and `unpatched` mean what the worker's `--label`
+/// says, which only the worker knows.
+fn check_provenance(job: &LabQueueJob, p: &LabProvenance) -> Result<(), ApiError> {
     let field = "report.provenance";
     for s in [&p.reference, &p.image, &p.image_digest] {
         if s.is_empty() {
@@ -91,8 +102,24 @@ fn check_provenance(p: &LabProvenance) -> Result<(), ApiError> {
         }
         short(field, s)?;
     }
-    if !p.image_digest.starts_with("sha256:") {
-        return Err(bad(field, "the image digest is `sha256:…`"));
+    if !image_digest_ok(&p.image_digest) {
+        return Err(bad(
+            field,
+            "the image digest is `sha256:` and 64 lowercase hex digits",
+        ));
+    }
+    let abstract_name = |r: &str| matches!(r, "patched" | "unpatched");
+    if !crate::modules::profiles::reference_ok(&p.reference) || abstract_name(&p.reference) {
+        return Err(bad("report.provenance.reference", "a lab reference name"));
+    }
+    if let Some(asked) = job.spec.reference()
+        && !abstract_name(asked)
+        && asked != p.reference
+    {
+        return Err(bad(
+            "report.provenance.reference",
+            format!("the job asked for {asked}"),
+        ));
     }
     if p.capture_ids.is_empty() || p.capture_ids.len() > MAX_RESPONSES {
         return Err(bad(field, "1 to 200 captures: a result names what it rests on"));
@@ -110,7 +137,7 @@ fn check_provenance(p: &LabProvenance) -> Result<(), ApiError> {
 }
 
 fn check_replay(job: &LabQueueJob, r: &ReplayReport) -> Result<(), ApiError> {
-    check_provenance(&r.provenance)?;
+    check_provenance(job, &r.provenance)?;
     if r.responses.len() > MAX_RESPONSES || r.skipped.len() > MAX_RESPONSES {
         return Err(bad("report.responses", "at most 200"));
     }
@@ -162,29 +189,54 @@ fn check_replay(job: &LabQueueJob, r: &ReplayReport) -> Result<(), ApiError> {
     short_opt("report.detail", r.detail.as_ref())
 }
 
-fn check_measure(m: &MeasureReport) -> Result<(), ApiError> {
-    check_provenance(&m.provenance)?;
+fn check_measure(job: &LabQueueJob, m: &MeasureReport) -> Result<(), ApiError> {
+    check_provenance(job, &m.provenance)?;
     if m.layers.len() > 16 || m.sets.len() > MAX_RESPONSES {
         return Err(bad("report.layers", "too many layers or sets"));
     }
     if m.probes.len() > MAX_REPORT_PROBES {
         return Err(bad("report.probes", "at most 500"));
     }
-    let finite = |v: f64| v.is_finite() && (0.0..=1_000.0).contains(&v);
-    if m.score.is_some_and(|s| !finite(s)) || !finite(m.byte_parity.ratio) {
-        return Err(bad("report.score", "a number from 0 to 1000"));
+    let ratio_ok = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
+    if m.score
+        .is_some_and(|v| !v.is_finite() || !(0.0..=100.0).contains(&v))
+    {
+        return Err(bad("report.score", "a number from 0 to 100"));
     }
+    let parity = &m.byte_parity;
+    if parity.passed.checked_add(parity.failed) != Some(parity.total) {
+        return Err(bad("report.byte_parity", "passed plus failed is the total"));
+    }
+    if matches!(job.spec, LabJobSpec::Drift { .. }) && parity.total == 0 {
+        return Err(bad(
+            "report.byte_parity",
+            "a drift check that compared no probe checked nothing",
+        ));
+    }
+    if !ratio_ok(parity.ratio) || (parity.ratio - share(parity)).abs() > 1e-6 {
+        return Err(bad("report.byte_parity.ratio", "passed / total, 0 to 1"));
+    }
+    let listed = |passed: bool| m.probes.iter().filter(|p| p.passed == passed).count();
+    if u64::try_from(listed(true)).map_or(true, |n| n > parity.passed)
+        || u64::try_from(listed(false)).map_or(true, |n| n > parity.failed)
+    {
+        return Err(bad("report.probes", "more probes than the byte counts hold"));
+    }
+    let mut names = BTreeSet::new();
     for l in &m.layers {
         short("report.layers", &l.name)?;
         short("report.layers", &l.detail)?;
+        if !names.insert(l.name.as_str()) {
+            return Err(bad("report.layers", "each layer once"));
+        }
         if l.value.is_some_and(|v| !v.is_finite()) || l.threshold.is_some_and(|v| !v.is_finite()) {
             return Err(bad("report.layers", "finite numbers"));
         }
     }
-    for s in &m.sets {
-        short("report.sets", &s.set)?;
-        if !finite(s.byte_parity) {
-            return Err(bad("report.sets", "a ratio"));
+    for set in &m.sets {
+        short("report.sets", &set.set)?;
+        if !ratio_ok(set.byte_parity) {
+            return Err(bad("report.sets", "a ratio from 0 to 1"));
         }
     }
     for p in &m.probes {
@@ -201,9 +253,6 @@ fn check_measure(m: &MeasureReport) -> Result<(), ApiError> {
             }
         }
     }
-    if m.byte_parity.passed.saturating_add(m.byte_parity.failed) != m.byte_parity.total {
-        return Err(bad("report.byte_parity", "passed plus failed is the total"));
-    }
     short_opt("report.detail", m.detail.as_ref())
 }
 
@@ -214,7 +263,7 @@ pub(super) fn check(job: &LabQueueJob, report: &LabReport) -> Result<(), ApiErro
     }
     match report {
         LabReport::MissReplay(r) | LabReport::SessionReplay(r) => check_replay(job, r),
-        LabReport::Score(m) | LabReport::Drift(m) => check_measure(m),
+        LabReport::Score(m) | LabReport::Drift(m) => check_measure(job, m),
         LabReport::Failed { reason, .. } => short("report.reason", reason),
     }
 }
@@ -229,19 +278,50 @@ fn patched(reference: Option<&String>) -> Option<bool> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Where results go
+
+/// The records a job's progress is written to. A request and the queue's sweep both have them.
+pub(super) struct Targets {
+    misses: Arc<dyn Repository<Miss>>,
+    sessions: Arc<dyn Repository<LabSessionRecord>>,
+    now: Timestamp,
+}
+
+impl Targets {
+    pub(super) fn new(
+        misses: Arc<dyn Repository<Miss>>,
+        sessions: Arc<dyn Repository<LabSessionRecord>>,
+        now: Timestamp,
+    ) -> Self {
+        Self {
+            misses,
+            sessions,
+            now,
+        }
+    }
+
+    pub(super) fn of(ctx: &Ctx) -> Result<Self, ApiError> {
+        Ok(Self::new(
+            ctx.port::<dyn Repository<Miss>>()?,
+            ctx.port::<dyn Repository<LabSessionRecord>>()?,
+            ctx.now(),
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Misses
 
 /// Sets the state of the job's entry on its miss, and the miss status that follows.
 async fn miss_job(
-    ctx: &Ctx,
+    to: &Targets,
     job: &LabQueueJob,
     change: impl Fn(&mut LabJob, &mut Option<ProposedRoute>) + Send + Sync,
 ) -> Result<(), ApiError> {
     let LabJobSpec::MissReplay { miss, .. } = &job.spec else {
         return Ok(());
     };
-    let repo = ctx.port::<dyn Repository<Miss>>()?;
-    upsert(repo.as_ref(), &miss.to_string(), |cur| {
+    upsert(to.misses.as_ref(), &miss.to_string(), |cur| {
         let mut m = cur?;
         let entry = m.replays.iter_mut().find(|j| j.id == job.id)?;
         change(entry, &mut m.proposed);
@@ -264,7 +344,7 @@ async fn miss_job(
 // Sessions
 
 async fn session_record(
-    ctx: &Ctx,
+    to: &Targets,
     job: &LabQueueJob,
     result: LabReplayResult,
     references: Vec<ReferenceRecord>,
@@ -272,14 +352,18 @@ async fn session_record(
     let LabJobSpec::SessionReplay { session, .. } = &job.spec else {
         return Ok(());
     };
-    let repo = ctx.port::<dyn Repository<LabSessionRecord>>()?;
     let session = *session;
-    upsert(repo.as_ref(), &session.to_string(), |cur| {
+    upsert(to.sessions.as_ref(), &session.to_string(), |cur| {
         let mut r = cur.unwrap_or(LabSessionRecord {
             session,
             replays: Vec::new(),
             references: Vec::new(),
         });
+        // A result already written is not replaced by a failure said later.
+        let done = |x: &LabReplayResult| x.status == LabReplayStatus::Completed;
+        if !done(&result) && r.replays.iter().any(|x| x.id == job.id && done(x)) {
+            return None;
+        }
         r.replays.retain(|x| x.id != job.id);
         r.replays.insert(0, result.clone());
         r.replays.truncate(MAX_SESSION_REPLAYS);
@@ -312,25 +396,36 @@ fn session_result(job: &LabQueueJob, now: Timestamp) -> LabReplayResult {
 // The job's life
 
 /// A worker took the job.
-pub(super) async fn started(ctx: &Ctx, job: &LabQueueJob) -> Result<(), ApiError> {
-    miss_job(ctx, job, |j, _| j.state = LabJobState::Running).await
+pub(super) async fn started(to: &Targets, job: &LabQueueJob) -> Result<(), ApiError> {
+    miss_job(to, job, |j, _| j.state = LabJobState::Running).await
 }
 
-/// The job failed for good: said wherever its requester looks.
-pub(super) async fn failed(ctx: &Ctx, job: &LabQueueJob, reason: &str) -> Result<(), ApiError> {
-    miss_job(ctx, job, |j, _| {
-        j.state = LabJobState::Failed;
-        j.detail = Some(reason.to_owned());
+/// The job failed for good: said wherever its requester looks. A result already written stays.
+pub(super) async fn failed(
+    to: &Targets,
+    job: &LabQueueJob,
+    reason: &str,
+) -> Result<(), ApiError> {
+    miss_job(to, job, |j, _| {
+        if j.state != LabJobState::Done {
+            j.state = LabJobState::Failed;
+            j.detail = Some(reason.to_owned());
+        }
     })
     .await?;
-    let mut result = session_result(job, ctx.now());
+    let mut result = session_result(job, to.now);
     result.detail = Some(reason.to_owned());
-    session_record(ctx, job, result, Vec::new()).await
+    session_record(to, job, result, Vec::new()).await
 }
 
 /// The job goes back to the queue.
-pub(super) async fn requeued(ctx: &Ctx, job: &LabQueueJob) -> Result<(), ApiError> {
-    miss_job(ctx, job, |j, _| j.state = LabJobState::Queued).await
+pub(super) async fn requeued(to: &Targets, job: &LabQueueJob) -> Result<(), ApiError> {
+    miss_job(to, job, |j, _| {
+        if j.state != LabJobState::Done {
+            j.state = LabJobState::Queued;
+        }
+    })
+    .await
 }
 
 /// Writes a successful result.
@@ -349,6 +444,7 @@ pub(super) async fn succeeded(
 }
 
 async fn miss_done(ctx: &Ctx, job: &LabQueueJob, r: &ReplayReport) -> Result<(), ApiError> {
+    let to = Targets::of(ctx)?;
     let proposed = r.proposed.as_ref().map(|p| ProposedRoute {
         route_id: p.route_id.clone(),
         tier: p.tier.clone(),
@@ -368,7 +464,7 @@ async fn miss_done(ctx: &Ctx, job: &LabQueueJob, r: &ReplayReport) -> Result<(),
     } else {
         LabJobState::Failed
     };
-    miss_job(ctx, job, |j, miss_proposed| {
+    miss_job(&to, job, |j, miss_proposed| {
         j.state = state;
         j.response.clone_from(&response);
         j.provenance = Some(r.provenance.clone());
@@ -446,31 +542,93 @@ async fn session_done(ctx: &Ctx, job: &LabQueueJob, r: &ReplayReport) -> Result<
     result.reference_misbehaved = answered.then_some(r.reference_misbehaved);
     result.detail.clone_from(&r.detail);
     result.provenance = Some(r.provenance.clone());
-    session_record(ctx, job, result, references).await
+    session_record(&Targets::of(ctx)?, job, result, references).await
 }
 
-/// The three layers a verdict needs; one the report lacks counts as not measured.
-fn layers(reported: &[LayerScore]) -> Vec<LayerScore> {
-    let mut out = reported.to_vec();
-    for kind in LayerKind::ALL {
-        if !out.iter().any(|l| l.name == kind.as_str()) {
-            out.push(LayerScore {
-                name: kind.as_str().to_owned(),
-                state: LayerState::NotMeasured,
-                value: None,
-                threshold: None,
-                detail: "not reported by the lab".to_owned(),
-            });
+/// `passed / total` (0 when nothing was compared).
+fn share(p: &ByteParity) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let (passed, total) = (p.passed as f64, p.total as f64);
+    if total == 0.0 { 0.0 } else { passed / total }
+}
+
+/// The `bytes` layer: it follows the byte counts, and the lab's own state can only lower it
+/// (a reference with unexplained differences, a set replayed in part).
+fn bytes_layer(m: &MeasureReport) -> LayerScore {
+    let parity = &m.byte_parity;
+    let claim = m
+        .layers
+        .iter()
+        .find(|l| l.name == LayerKind::Bytes.as_str());
+    let state = match (claim.map(|l| l.state), parity.total, parity.failed) {
+        (Some(LayerState::Failed), _, _) => LayerState::Failed,
+        (_, 0, _) => LayerState::NotMeasured,
+        (_, _, f) if f > 0 => LayerState::Failed,
+        (Some(LayerState::NotMeasured | LayerState::Waived), _, _) => LayerState::NotMeasured,
+        _ => LayerState::Passed,
+    };
+    let detail = match claim {
+        Some(l) if l.state == state && !l.detail.is_empty() => l.detail.clone(),
+        _ => format!(
+            "{} of {} probes byte-identical",
+            parity.passed, parity.total
+        ),
+    };
+    LayerScore {
+        name: LayerKind::Bytes.as_str().to_owned(),
+        state,
+        value: (state != LayerState::NotMeasured).then(|| share(parity)),
+        threshold: (state != LayerState::NotMeasured).then_some(1.0),
+        detail,
+    }
+}
+
+/// The layers of a scorecard. `bytes` is derived from the counts; the lab has no measurement
+/// of timing or fingerprints yet, so no report makes them measured; a waiver is not the lab's
+/// to give. Other layers (generalisation, consistency, tools, detectors) are shown as
+/// reported: they can lower the verdict and cannot raise it.
+fn layers(m: &MeasureReport) -> Vec<LayerScore> {
+    let not_measured = |name: &str, detail: String| LayerScore {
+        name: name.to_owned(),
+        state: LayerState::NotMeasured,
+        value: None,
+        threshold: None,
+        detail,
+    };
+    let mut out = vec![bytes_layer(m)];
+    for kind in [LayerKind::Timing, LayerKind::Fingerprints] {
+        let why = m
+            .layers
+            .iter()
+            .find(|l| l.name == kind.as_str() && l.state == LayerState::NotMeasured)
+            .map(|l| l.detail.clone())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "the lab has no measurement of this layer".to_owned());
+        out.push(not_measured(kind.as_str(), why));
+    }
+    for l in &m.layers {
+        if LayerKind::ALL.iter().any(|k| k.as_str() == l.name) {
+            continue;
         }
+        out.push(if l.state == LayerState::Waived {
+            not_measured(&l.name, "the control plane takes no waiver from the lab".to_owned())
+        } else {
+            l.clone()
+        });
     }
     out
 }
 
-/// `fail` if a layer failed, `incomplete` while one is not measured, else `pass`.
-pub(super) fn verdict(layers: &[LayerScore]) -> LabVerdict {
-    if layers.iter().any(|l| l.state == LayerState::Failed) {
+/// `fail` if a layer or a probe set failed, `incomplete` while one is not measured, else
+/// `pass`.
+fn verdict(layers: &[LayerScore], sets: &[SetScore]) -> LabVerdict {
+    if layers.iter().any(|l| l.state == LayerState::Failed)
+        || sets.iter().any(|s| s.verdict == LabVerdict::Fail)
+    {
         LabVerdict::Fail
-    } else if layers.iter().any(|l| l.state == LayerState::NotMeasured) {
+    } else if layers.iter().any(|l| l.state == LayerState::NotMeasured)
+        || sets.iter().any(|s| s.verdict == LabVerdict::Incomplete)
+    {
         LabVerdict::Incomplete
     } else {
         LabVerdict::Pass
@@ -487,15 +645,20 @@ async fn score_done(ctx: &Ctx, job: &LabQueueJob, m: &MeasureReport) -> Result<(
         return Ok(());
     };
     let now = ctx.now();
-    let layers = layers(&m.layers);
+    let layers = layers(m);
+    let parity = ByteParity {
+        ratio: share(&m.byte_parity),
+        ..m.byte_parity.clone()
+    };
     let card = Scorecard {
         profile: profile.clone(),
         bundle_sha256: Some(*bundle_sha256),
         measured_at: now,
-        verdict: verdict(&layers),
+        verdict: verdict(&layers, &m.sets),
         score: m.score,
         layers,
         sets: m.sets.clone(),
+        detail: m.detail.clone(),
         provenance: Some(m.provenance.clone()),
     };
     let diff = DiffReport {
@@ -509,9 +672,11 @@ async fn score_done(ctx: &Ctx, job: &LabQueueJob, m: &MeasureReport) -> Result<(
             .join(", "),
         reference: m.provenance.capture_ids.clone(),
         measured_at: now,
-        byte_parity: m.byte_parity.clone(),
+        byte_parity: parity,
         timing_passed: None,
         probes: m.probes.clone(),
+        not_reported: m.omitted,
+        detail: m.detail.clone(),
         provenance: Some(m.provenance.clone()),
     };
     let key = profile.to_string();
@@ -551,12 +716,16 @@ async fn drift_done(ctx: &Ctx, job: &LabQueueJob, m: &MeasureReport) -> Result<(
             && p.changed_probes == changed_probes
             && p.provenance.image_digest == m.provenance.image_digest
     });
+    let alerts = ctx.port::<dyn Repository<Alert>>()?;
+    // A report applied again raises nothing again: the alert is named after its job.
+    let id: AlertId = job.id.cast();
     let alert = if m.byte_parity.failed == 0 {
         None
     } else if known {
         previous.and_then(|p| p.alert)
+    } else if alerts.get(&id.to_string()).await?.is_some() {
+        Some(id)
     } else {
-        let id = AlertId::generate(ctx.env());
         let alert = Alert {
             id,
             title: format!(
@@ -590,9 +759,10 @@ async fn drift_done(ctx: &Ctx, job: &LabQueueJob, m: &MeasureReport) -> Result<(
                 .detail(json!({"profile": key, "job": job.id.to_string()})),
         )
         .await?;
-        ctx.port::<dyn Repository<Alert>>()?
-            .insert(&id.to_string(), alert)
-            .await?;
+        match alerts.insert(&id.to_string(), alert).await {
+            Ok(_) | Err(StoreError::AlreadyExists) => {}
+            Err(e) => return Err(e.into()),
+        }
         Some(id)
     };
     let summary = DriftSummary {
@@ -602,6 +772,8 @@ async fn drift_done(ctx: &Ctx, job: &LabQueueJob, m: &MeasureReport) -> Result<(
         compared: m.byte_parity.total,
         changed: m.byte_parity.failed,
         changed_probes,
+        not_reported: m.omitted,
+        detail: m.detail.clone(),
         provenance: m.provenance.clone(),
         alert,
     };
