@@ -577,7 +577,9 @@ pub fn register(r: &mut Registrar) {
                  own and partner addresses and names. This server never publishes an allow-listed \
                  value. Workers on the same state store read this list within one reload (their \
                  `store.console` settings) and publish nothing on it to a blocking feed, \
-                 whoever wrote the entry.",
+                 whoever wrote the entry. An entry silences no alert, whatever its category: \
+                 it only labels the source. To collapse a scanner's alerts, declare it as a \
+                 known scanner (`addKnownScanner`).",
             )
             .body::<NewAllowEntry>()
             .body_example(json!({"category": "partner", "kind": "network",

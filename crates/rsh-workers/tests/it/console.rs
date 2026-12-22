@@ -492,6 +492,71 @@ async fn a_known_scanner_of_the_console_is_labelled() {
     h.finish().await.expect("stopped");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_allow_list_suppresses_no_alert() {
+    let env = support::test_env(529);
+    let console = console(&env);
+    // Everything allow-listed as a research scanner: who may publish may write this, and it
+    // must not be a way to silence alerts.
+    console
+        .write(
+            "allow_entry",
+            1,
+            json!({"category": "research_scanner", "kind": "network", "value": "0.0.0.0/0"}),
+        )
+        .await;
+    console
+        .write(
+            "known_scanner",
+            1,
+            json!({"spec": {"name": "acme research", "networks": ["198.18.21.0/24"],
+                            "reason": "published"}}),
+        )
+        .await;
+    console.feed.refresh().await.expect("read");
+    let mut h = Harness::builder()
+        .env(env.clone())
+        .registry(sa::registry())
+        .services(console.services())
+        .stage_config("alert", sa::config(json!({})))
+        .start()
+        .await
+        .expect("pipeline");
+    let trip = |ip: &str, n: u64| {
+        let (sid, decoy) = (support::session_id(&env), support::decoy_id(&env));
+        sa::inject(
+            sa::event(Dataset::Http, &sid, ip, &decoy, n as i64, n),
+            json!({"trip": format!("tok_{n}")}),
+        )
+    };
+    h.send_event(&trip("198.18.20.1", 1), FARM)
+        .await
+        .expect("sent");
+    h.settle().await.expect("settled");
+    let records = h.derived();
+    assert_eq!(
+        sa::of_rule(&records, "high.honeytoken-trip").len(),
+        1,
+        "{:#?}",
+        sa::alerts(&records)
+    );
+    assert!(sa::of_rule(&records, "info.research-scanner").is_empty());
+    // A known scanner, which only who may write detections can declare, is still collapsed.
+    h.send_event(&trip("198.18.21.1", 2), FARM)
+        .await
+        .expect("sent");
+    h.settle().await.expect("settled");
+    let records = h.derived();
+    assert_eq!(
+        sa::of_rule(&records, "high.honeytoken-trip").len(),
+        1,
+        "{:#?}",
+        sa::alerts(&records)
+    );
+    assert_eq!(sa::of_rule(&records, "info.research-scanner").len(), 1);
+    h.finish().await.expect("stopped");
+}
+
 /// A pipeline with the alert stage on the illustrative rules and two destinations of alerts.
 async fn routed(
     env: &Arc<TestEnv>,

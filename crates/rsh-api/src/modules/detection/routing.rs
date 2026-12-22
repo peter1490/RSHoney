@@ -710,8 +710,9 @@ impl KnownScanner {
 impl Resource for KnownScanner {
     const WRITE_NOTE: &'static str = "Workers on the same state store read it within one \
         reload (their `store.console` settings): sessions from these networks are labelled as \
-        a research scanner's and none of their addresses is published to a blocking feed. \
-        `block_source` refuses the source.";
+        a research scanner's, the engine's default `known-scanners` suppression list hides \
+        their alerts up to `high`, and none of their addresses is published to a blocking \
+        feed. `block_source` refuses the source.";
     const KIND: &'static str = "known_scanner";
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()

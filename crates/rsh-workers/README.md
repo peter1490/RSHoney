@@ -105,8 +105,11 @@ stopping lane removes it. rsh-api answers `enforced` and accepts routes from the
 live instances.
 
 **Lists.** A known scanner is labelled by the enrich stage (`rshoney.pipeline.source
-.known_scanner`) and marked in the alert stage's view (`rshoney.source.known_scanner`,
-`allow_listed`), so the file's `known-scanners` suppression list applies to it. The publish stage
+.known_scanner`) and marked in the alert stage's view (`rshoney.source.known_scanner`), so the
+file's `known-scanners` suppression list applies to it. An allow entry of any category, research
+scanners included, only adds the label `rshoney.source.allow_listed` there and suppresses
+nothing: writing one needs `feeds.publish`, silencing alerts needs `detection.write` (a known
+scanner or a suppression). The publish stage
 adds both lists to every feed destination's allow-list. An address on either is not published
 to a blocking feed, whoever proposed it. An indicator is held against the lists when it is
 accepted, again while it waits, and before every delivery attempt, so a retry, a queue restored

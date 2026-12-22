@@ -55,9 +55,8 @@ pub(super) fn mark_lists(docs: &mut [(Option<i64>, Value)], lists: &Lists, now_m
         if let Some(name) = scanner {
             source.insert("known_scanner".into(), Value::Bool(true));
             source.insert("known_scanner_name".into(), Value::String(name));
-        } else if allowed.as_deref() == Some("research_scanner") {
-            source.insert("known_scanner".into(), Value::Bool(true));
         }
+        // A label and no more: the default suppression lists do not look at it.
         if let Some(category) = allowed {
             source.insert("allow_listed".into(), Value::String(category));
         }

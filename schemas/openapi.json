@@ -43181,7 +43181,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Research scanners, content-delivery networks, shared egress, the organisation's own and partner addresses and names. This server never publishes an allow-listed value. Workers on the same state store read this list within one reload (their `store.console` settings) and publish nothing on it to a blocking feed, whoever wrote the entry.\n\nRequires `feeds.publish` (analyst, intel, admin).",
+        "description": "Research scanners, content-delivery networks, shared egress, the organisation's own and partner addresses and names. This server never publishes an allow-listed value. Workers on the same state store read this list within one reload (their `store.console` settings) and publish nothing on it to a blocking feed, whoever wrote the entry. An entry silences no alert, whatever its category: it only labels the source. To collapse a scanner's alerts, declare it as a known scanner (`addKnownScanner`).\n\nRequires `feeds.publish` (analyst, intel, admin).",
         "operationId": "createAllowEntry",
         "requestBody": {
           "content": {
@@ -57983,7 +57983,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Workers on the same state store read it within one reload (their `store.console` settings): sessions from these networks are labelled as a research scanner's and none of their addresses is published to a blocking feed. `block_source` refuses the source.\n\nRequires `detection.write` (detection, admin).",
+        "description": "Workers on the same state store read it within one reload (their `store.console` settings): sessions from these networks are labelled as a research scanner's, the engine's default `known-scanners` suppression list hides their alerts up to `high`, and none of their addresses is published to a blocking feed. `block_source` refuses the source.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "addKnownScanner",
         "requestBody": {
           "content": {
@@ -58569,7 +58569,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "Workers on the same state store read it within one reload (their `store.console` settings): sessions from these networks are labelled as a research scanner's and none of their addresses is published to a blocking feed. `block_source` refuses the source.\n\nRequires `detection.write` (detection, admin).",
+        "description": "Workers on the same state store read it within one reload (their `store.console` settings): sessions from these networks are labelled as a research scanner's, the engine's default `known-scanners` suppression list hides their alerts up to `high`, and none of their addresses is published to a blocking feed. `block_source` refuses the source.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "replaceKnownScanner",
         "parameters": [
           {

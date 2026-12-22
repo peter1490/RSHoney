@@ -337,14 +337,14 @@ pub struct Enrich {
     lane: LaneInfo,
 }
 
-/// The name under which the console lists `ip` as a research scanner: its known-scanner list,
-/// or an allow-list entry of that category.
+/// The name under which the console's known-scanner list holds `ip`. The allow-list counts
+/// for nothing here, whatever its category: a scanner's alerts are suppressed, and allowing an
+/// address to go unblocked is not the right to silence it.
 fn listed_by(console: &ConsoleFeed, ip: IpAddr) -> Option<String> {
-    let lists = console.lists();
-    match lists.scanner_of(ip, console.now_ms()) {
-        Some(s) => Some(s.name.clone()),
-        None => (lists.allow_of(ip) == Some("research_scanner")).then(|| "allow-list".to_owned()),
-    }
+    console
+        .lists()
+        .scanner_of(ip, console.now_ms())
+        .map(|s| s.name.clone())
 }
 
 fn class_of(ctx: &SourceContext) -> Option<SourceClass> {
