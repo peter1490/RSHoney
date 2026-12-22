@@ -20,7 +20,7 @@ use crate::state::{AlertDetails, SessionRow, StateStoreExt};
 pub const MAX_ALERT_SESSIONS: usize = 100_000;
 /// The length from which a list written before the cut was recorded may be cut: the smallest
 /// bound it can have gone through.
-const UNRECORDED_CUT: usize = 32;
+pub const UNRECORDED_CUT: usize = 32;
 /// Most values of one kind tried as part of a grouping.
 const CANDIDATES: usize = 8;
 

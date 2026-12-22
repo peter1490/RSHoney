@@ -425,8 +425,17 @@ impl StoreDerivedSink {
                     // A session the list has no room for, here or before it got here, is
                     // never dropped without saying so.
                     let left_out = s.sessions.iter().any(|x| !n.sessions.contains(x));
-                    n.sessions_cut =
-                        Some(n.sessions_cut == Some(true) || s.sessions_cut || left_out);
+                    // A row from before the cut was recorded, with a list long enough to have
+                    // been cut, stays unknown: every reader takes that for cut.
+                    let unrecorded = c.sessions_cut.is_none()
+                        && c.sessions.len() >= rsh_store::jobs::UNRECORDED_CUT;
+                    n.sessions_cut = if c.sessions_cut == Some(true) || s.sessions_cut || left_out {
+                        Some(true)
+                    } else if unrecorded {
+                        None
+                    } else {
+                        Some(false)
+                    };
                     let listed = i64::try_from(n.sessions.len()).unwrap_or(i64::MAX);
                     n.sessions_total = Some(
                         n.sessions_total

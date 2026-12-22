@@ -80,7 +80,7 @@ pub use expiry::{
     CAPTURES_PER_STEP, CREDENTIAL_ROWS_PER_STEP, CaptureWalk, CredentialWalk, DayDelete,
     EventClass, MAX_DAYS_PER_RUN, StepGate,
 };
-pub use sessions::{AlertSessions, MAX_ALERT_SESSIONS, alert_key_digest};
+pub use sessions::{AlertSessions, MAX_ALERT_SESSIONS, UNRECORDED_CUT, alert_key_digest};
 
 pub use erasure::{
     ERASED, PassPosition, Resume, RowPosition, in_network, names_network, redact_addresses,

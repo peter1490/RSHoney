@@ -2772,6 +2772,32 @@ impl World {
     }
 }
 
+/// A row from before the cut was recorded reads as cut when its list is long enough to have
+/// been.
+#[tokio::test]
+async fn an_old_long_alert_of_unknown_completeness_reads_as_cut() {
+    let w = world().await;
+    let sessions: Vec<SessionId> = (0..40).map(|_| Id::generate(w.env.as_ref())).collect();
+    let alert = w.cut_alert(&sessions, "203.0.113.9").await;
+    let state = w.backend.shared().state().clone();
+    let rows = state.list_all::<AlertDetails>(vec![], 10).await.unwrap();
+    let mut old = rows[0].record.clone();
+    old.sessions = sessions.iter().take(32).map(ToString::to_string).collect();
+    old.sessions_cut = None;
+    state
+        .update("test", &old, rows[0].meta.revision)
+        .await
+        .unwrap();
+    let ana = w.h.token("ana", &["analyst"]);
+    let r = w.h.get(&format!("/api/v1/alerts/{alert}"), &ana).await;
+    assert_eq!(
+        (&r.json["sessions_total"], &r.json["sessions_cut"]),
+        (&json!(40), &json!(true)),
+        "{}",
+        r.text()
+    );
+}
+
 /// Finding 9: an alert that lists only some sessions says so, and a case that takes it keeps
 /// them all, or says that it cannot.
 #[tokio::test]

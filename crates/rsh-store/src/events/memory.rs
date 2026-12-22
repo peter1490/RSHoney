@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::oneshot;
 use parking_lot::{Mutex, RwLock};
 use rsh_base::{BoxFuture, Env};
 use rsh_core::Timestamp;
 use rsh_core::event::{ColumnType, FlatRow, FlatValue};
+use tokio::sync::oneshot;
 
 use crate::config::QueryLimits;
 use crate::error::{StoreError, StoreResult};
