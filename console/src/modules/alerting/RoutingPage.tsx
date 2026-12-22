@@ -436,9 +436,20 @@ const createdColumn = <R extends { meta: { created_at: string } }>(): ColumnDef<
 
 function enabledBadge(
   enabled: boolean | null | undefined,
-  { refused, expired }: { refused?: string | null | undefined; expired?: boolean } = {},
+  {
+    refused,
+    expired,
+    silences,
+  }: { refused?: string | null | undefined; expired?: boolean; silences?: boolean } = {},
 ) {
-  return <StateBadge enabled={enabled !== false} refused={!!refused} expired={expired ?? false} />;
+  return (
+    <StateBadge
+      enabled={enabled !== false}
+      refused={!!refused}
+      expired={expired ?? false}
+      silences={silences ?? false}
+    />
+  );
 }
 
 /** Saves through `save`, closing on success; a 412 reloads the object. */
@@ -670,8 +681,8 @@ function RoutesTab() {
         id: 'enabled',
         header: 'State',
         value: (r) => (r.spec.enabled === false ? 'disabled' : 'enabled'),
-        cell: (r) => enabledBadge(r.spec.enabled, { refused: r.refused }),
-        width: 100,
+        cell: (r) => enabledBadge(r.spec.enabled, { refused: r.refused, silences: true }),
+        width: 230,
         sortable: false,
       },
       createdColumn<NotificationRouteView>(),

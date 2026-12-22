@@ -146,6 +146,27 @@ describe('A route the server has something to say about', () => {
     expect(await screen.findByText(/no destination receives alerts/)).toBeInTheDocument();
   });
 
+  it('says on its row that the destination of a disabled route gets nothing', async () => {
+    for (const faults of [[], ['alert_config']] as const) {
+      const runtime = testRuntime({ roles: ['detection'], faults: [...faults] });
+      const routes = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
+      const chat = routes.find((r) => r.spec.name === 'chat-soc');
+      if (!chat) throw new Error('no route');
+      await runtime.transport.call('replaceNotificationRoute', {
+        path: { id: chat.id },
+        body: { ...chat.spec, enabled: false },
+        ifMatch: chat.meta.etag,
+      });
+      const view = renderApp({ path: paths.alertRouting('routes'), runtime });
+      const grid = await screen.findByRole('grid', { name: 'Notification routes' });
+      // While the engines refuse the configuration, the disabling may not be in force either.
+      const words = faults.length ? 'Disabled (stored)' : 'Disabled: destination silenced';
+      expect(await within(grid).findByText(words)).toBeInTheDocument();
+      expect(within(grid).queryByText('Disabled')).toBeNull();
+      view.unmount();
+    }
+  });
+
   it('does not let the warning leave by itself', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
