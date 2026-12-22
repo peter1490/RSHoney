@@ -7,7 +7,10 @@
 //! expiry, addresses are owned by a sensor of the decoy's group…). [`signing`] signs and
 //! verifies the serialised document with Ed25519. [`kill`] is the second signed document: the
 //! kill switches that are engaged, which nodes apply whatever the desired state says.
+//! [`catalogue`] is the third: the personas, profile releases and worlds the state refers to,
+//! named by content hash.
 
+pub mod catalogue;
 pub mod kill;
 pub mod signing;
 
