@@ -3,19 +3,26 @@
 //! `nginx-1.30.9` one.
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use rsh_base::TestEnv;
+use rsh_base::{Env, SystemEnv, TestEnv};
 use rsh_core::fleet::catalogue::{CATALOGUE_KIND, NodeCatalogue};
 use rsh_core::fleet::signing::{SignedDocument, TrustedKeys};
 use rsh_core::{Sha256Digest, Timestamp};
+use rsh_farm::config::NodeConfig;
+use rsh_farm::frontend::Endpoint;
+use rsh_farm::node::{Node, NodeOptions};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 use rsh_api::modules::fleet::model::{LocalSigner, Signer};
 
@@ -45,6 +52,8 @@ fn manifest_sha(files: &BTreeMap<String, Bytes>) -> String {
 struct Fx {
     h: Harness,
     trusted: TrustedKeys,
+    /// The control plane's signing key as a node pins it: id and hex public key.
+    signing: (String, String),
     dee: String,
     files: BTreeMap<String, Bytes>,
     persona: String,
@@ -60,7 +69,23 @@ fn persona_body(password: &str) -> Value {
         "timezone": "UTC", "install_date": "2025-01-01T00:00:00Z",
         "last_boot": "2025-12-01T00:00:00Z",
         "accounts": [{"username": "deploy", "password": password, "role": "user",
-                      "honey": true, "services": ["http"]}]
+                      "honey": true, "services": ["http"]}],
+        // What the nginx bundle renders: the values of its own lab persona
+        // (`.lab/persona-illustrative.yaml`, invented organisation).
+        "facts": {
+            "admin_email": "webmaster@northwind-trading.example",
+            "canonical_host": "www.northwind-trading.example",
+            "city": "London",
+            "content_mtime": {"epoch_hex": "69b529dd",
+                              "http_date": "Sat, 14 Mar 2026 09:26:53 GMT",
+                              "nginx_autoindex": "14-Mar-2026 09:26"},
+            "domain": "northwind-trading.example",
+            "organisation": "Northwind Trading Ltd",
+            "phone": "+44 20 7946 0321",
+            "server_names": ["www.northwind-trading.example", "northwind-trading.example"],
+            "site_title": "Northwind Trading",
+            "tagline": "Wholesale coffee, tea and dry goods since 1998"
+        }
     })
 }
 
@@ -75,6 +100,10 @@ async fn setup() -> Fx {
     let signer = Arc::new(LocalSigner::generate(&TestEnv::new(common::START, 99)));
     let mut trusted = TrustedKeys::new();
     trusted.insert(signer.key_id(), signer.verifying_key());
+    let signing = (
+        signer.key_id(),
+        hex::encode(signer.verifying_key().to_bytes()),
+    );
     let h = Harness::build(relaxed(), move |b| b.with_port::<dyn Signer>(signer)).await;
     let dee = h.token("dee", &["deception"]);
     let files = nginx_files();
@@ -112,6 +141,7 @@ async fn setup() -> Fx {
     Fx {
         h,
         trusted,
+        signing,
         dee,
         files,
         persona,
@@ -512,4 +542,202 @@ async fn a_retired_farm_node_gets_nothing() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = fx.h.get("/api/v1/nodes/catalogue", &fx.node).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+}
+
+/// The clock of the application's test environment, moving: the node must agree with the
+/// dates the control plane puts in what it signs.
+struct ScenarioEnv(SystemEnv);
+
+impl Env for ScenarioEnv {
+    fn now(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(common::START) + self.0.monotonic()
+    }
+    fn monotonic(&self) -> Duration {
+        self.0.monotonic()
+    }
+    fn fill_random(&self, buf: &mut [u8]) {
+        self.0.fill_random(buf);
+    }
+}
+
+/// The application over HTTPS on a loopback port, as a node reaches it: TLS in front of the
+/// API's own server. Returns the port and the CA's PEM.
+async fn over_https(h: &Harness) -> (u16, String) {
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_key = rcgen::KeyPair::generate().expect("key");
+    let ca = rcgen::CertifiedIssuer::self_signed(ca, ca_key).expect("ca");
+    let leaf_key = rcgen::KeyPair::generate().expect("key");
+    let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        .expect("params")
+        .signed_by(&leaf_key, &ca)
+        .expect("leaf");
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(leaf.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+        )
+        .expect("certificate");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+
+    let plain = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api = plain.local_addr().expect("addr");
+    let router = h.app.router();
+    tokio::spawn(async move {
+        let config = relaxed();
+        rsh_api::server::serve(plain, router, &config, std::future::pending()).await
+    });
+    let front = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = front.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = front.accept().await else {
+                return;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut client) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let Ok(mut server) = TcpStream::connect(api).await else {
+                    return;
+                };
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    (port, ca.pem())
+}
+
+/// One request to a decoy; the whole answer.
+async fn ask(addr: SocketAddr) -> String {
+    let mut s = TcpStream::connect(addr).await.expect("connect");
+    s.write_all(b"GET / HTTP/1.1\r\nHost: web-01.corp.example\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("send");
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut answer))
+        .await
+        .expect("an answer in time")
+        .expect("read");
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// Persona, registered release and decoy written through the API; a farm node that has no
+/// file of any of them pulls over HTTPS and answers as nginx.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_farm_node_pulls_and_serves_what_the_console_wrote() {
+    let fx = setup().await;
+
+    // The release is signed, as a node requires by default.
+    let release_key = ed25519_dalek::SigningKey::from_bytes(&[23; 32]);
+    let mut files = fx.files.clone();
+    let signature = {
+        use ed25519_dalek::Signer as _;
+        STANDARD.encode(release_key.sign(&files["manifest.yaml"]).to_bytes())
+    };
+    files.insert(
+        "signature.yaml".into(),
+        format!("algorithm: ed25519\nkey_id: release-1\nsignature: {signature}\n")
+            .into_bytes()
+            .into(),
+    );
+    let r = upload(&fx, &files).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let decoy = deploy(&fx).await;
+
+    let (port, ca_pem) = over_https(&fx.h).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("ca.pem"), ca_pem).expect("ca");
+    std::fs::write(dir.path().join("node-token"), &fx.node).expect("token");
+    let mut config = NodeConfig::minimal("farm-1");
+    config.node.state_dir = Some(dir.path().join("state"));
+    config.desired_state.url = Some(format!(
+        "https://127.0.0.1:{port}/api/v1/nodes/desired-state"
+    ));
+    config.desired_state.ca_file = Some(dir.path().join("ca.pem"));
+    config.desired_state.token_file = Some(dir.path().join("node-token"));
+    config.desired_state.poll_interval_ms = 3_600_000;
+    let (id, key) = fx.signing.clone();
+    config.desired_state.trusted_keys.insert(id, key);
+    config.catalog.bundle_keys.insert(
+        "release-1".into(),
+        hex::encode(release_key.verifying_key().to_bytes()),
+    );
+    let decoy_ip: IpAddr = ADDRESS.parse().expect("address");
+    config
+        .frontend
+        .bind_map
+        .insert(decoy_ip, IpAddr::from([127, 0, 0, 1]));
+    config.frontend.ephemeral_ports = true;
+    config.limits.drain_deadline_ms = 2_000;
+
+    let env: Arc<dyn Env> = Arc::new(ScenarioEnv(SystemEnv::new()));
+    let mut options = NodeOptions::new(env.clone());
+    options.ops = false;
+    let node = Node::start(config.clone(), options)
+        .await
+        .expect("node start");
+    let endpoint = Endpoint::tcp(SocketAddr::new(decoy_ip, 8080));
+    let addr = node
+        .bound(&endpoint)
+        .unwrap_or_else(|| panic!("not served: {:?}", node.report()));
+    let answer = ask(addr).await;
+    assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+    assert!(answer.contains("\r\nServer: nginx/1.30.9\r\n"), "{answer}");
+
+    // The control plane hears which release the decoy runs.
+    let health = fx.h.get("/api/v1/fleet/health", &fx.dee).await;
+    assert_eq!(health.status, StatusCode::OK, "{}", health.text());
+    let farm = health.json["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|n| n["id"] == "farm-1")
+        .expect("farm-1")
+        .clone();
+    let used = &farm["content"]["report"]["releases"][0];
+    assert_eq!(used["profile"], PROFILE, "{farm}");
+    assert_eq!(used["bundle_sha256"], manifest_sha(&files), "{farm}");
+    assert_eq!(used["source"], "delivered", "{farm}");
+    assert_eq!(used["decoys"][0], decoy, "{farm}");
+    assert_eq!(farm["content"]["report"]["failed"], json!([]), "{farm}");
+    assert_eq!(farm["content"]["report"]["problems"], json!([]), "{farm}");
+
+    // The honey password reaches the node's state directory and nothing else.
+    assert!(!health.text().contains(PASSWORD));
+    let check = rsh_farm::check::check(&config, env).await;
+    assert!(check.ok, "{check:?}");
+    let check = serde_json::to_string(&check).expect("json");
+    assert!(!check.contains(PASSWORD), "{check}");
+
+    // A changed persona rebuilds the decoy.
+    let path = format!("/api/v1/personas/{}", fx.persona);
+    let tag = fx.h.get(&path, &fx.dee).await.etag();
+    let mut next = persona_body("Example-Honey-Passw0rd-2");
+    next["id"] = json!(fx.persona);
+    let r =
+        fx.h.call_with(
+            Method::PUT,
+            &path,
+            Some(&fx.dee),
+            Some(next),
+            &[("if-match", &tag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let report = node.poll_now().await.expect("poll").expect("applied");
+    assert_eq!(report.changed, vec![decoy], "{report:?}");
+    let addr = node.bound(&endpoint).expect("served");
+    assert!(ask(addr).await.starts_with("HTTP/1.1 200 OK\r\n"));
+    node.shutdown().await;
 }

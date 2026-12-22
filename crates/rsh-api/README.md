@@ -411,8 +411,12 @@ cluster descriptor (fixtures written from memory) in the proof.
   Example bytes are rebuilt from the highest-scoring report's event (bounded to 64 KiB).
 - Still on in-memory ports, answering `not_configured` or "unknown": asset inventory and
   exposure correlation, the profile registry, the lab job queue, the miss queue, fleet
-  telemetry, delivery of personas to nodes, honeytoken intake from production, retention jobs,
+  telemetry, honeytoken intake from production, retention jobs,
   and every capability listed above without a setting.
+- Farm nodes get personas and uploaded profile releases through the signed node catalogue
+  (`fleet` module); generated worlds are not delivered yet, and TLS personas, certificates and
+  service descriptors stay the nodes' own files. A release must be signed by a key the node
+  pins unless the node is configured not to require it.
 - The console's alert rules, routes, windows and suppressions do not reach the alert engine
   (see "Nothing succeeds on a stand-in").
 - A kill switch says whether its notification was queued, not whether it arrived: a receiver
