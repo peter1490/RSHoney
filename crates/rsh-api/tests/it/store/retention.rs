@@ -5,6 +5,7 @@
 //! tested in `rsh-store`.
 
 use super::common;
+use super::docker::{clickhouse, stack_lock, wait_until};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,9 +13,10 @@ use std::time::Duration;
 use common::Harness;
 use http::{Method, StatusCode};
 use rsh_api::ApiConfig;
-use rsh_api::backend::StoreBackend;
 use rsh_api::backend::lease::{Lease, LeaseRecord};
+use rsh_api::backend::objects::Buckets;
 use rsh_api::backend::retention::StoreRetention;
+use rsh_api::backend::{BackendLimits, StoreBackend};
 use rsh_api::inventory::StandInPolicy;
 use rsh_api::modules::admin::settings::{
     CURRENT, RetentionApplier, RetentionCounts, RetentionGuard, RetentionPassView, RetentionRecord,
@@ -22,16 +24,18 @@ use rsh_api::modules::admin::settings::{
 };
 use rsh_api::modules::detection::alerts::Alert;
 use rsh_api::store::Repository;
-use rsh_base::{Env, TestEnv};
+use rsh_base::{Env, SystemEnv, TestEnv};
 use rsh_core::event::{Dataset, Event, SessionBlock};
 use rsh_core::ids::Id;
 use rsh_core::{AlertId, CaseId, SessionId, Severity, Timestamp};
 use rsh_store::RetentionPolicy;
+use rsh_store::config::QueryLimits;
 use rsh_store::events::{DeleteRequest, EventBatch, Filter, TimeRange};
-use rsh_store::state::StateStoreExt;
+use rsh_store::objects::MemoryObjects;
 use rsh_store::state::model::{
     Case, CaseItem, CaseItemKind, CaseStatus, Honeytoken, TokenState, TokenTrip as TripRow,
 };
+use rsh_store::state::{MemoryStateStore, StateStoreExt};
 use serde_json::{Value, json};
 
 const RET: &str = "/api/v1/admin/retention";
@@ -63,6 +67,14 @@ type Ports = (Option<Arc<dyn RetentionApplier>>, Arc<dyn RetentionGuard>);
 async fn world_of(ports: impl FnOnce(Arc<StoreRetention>) -> Ports) -> World {
     let env = Arc::new(TestEnv::new(common::START, 9));
     let backend = Arc::new(StoreBackend::memory(env.clone()));
+    world_on(env, backend, ports).await
+}
+
+async fn world_on(
+    env: Arc<TestEnv>,
+    backend: Arc<StoreBackend>,
+    ports: impl FnOnce(Arc<StoreRetention>) -> Ports,
+) -> World {
     let retention = backend.retention(RetentionPolicy::default(), EVERY, 0);
     let (applier, guard) = ports(retention.clone());
     let h = Harness::build_on(backend.clone(), ApiConfig::default(), move |b| {
@@ -1307,4 +1319,123 @@ async fn what_shorter_periods_would_delete_is_counted_before_they_are_stored() {
     let viewer = w.h.token("vic", &["viewer"]);
     let r = w.h.get(&preview, &viewer).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+}
+
+/// The deletion rule on a real ClickHouse, whose TTL merges delete by themselves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clickhouse_takes_no_rule_before_the_answer_and_no_shorter_one_before_the_record() {
+    let _one = stack_lock().lock().await;
+    let now = rsh_base::unix_seconds(&SystemEnv::new());
+    let env = Arc::new(TestEnv::new(now, 33));
+    let Some((ch, store)) = clickhouse(env.clone()).await else {
+        return;
+    };
+    // The state store and the buckets in memory, the events on the server.
+    let bucket = || Arc::new(MemoryObjects::new(env.clone()));
+    let buckets = Buckets {
+        captures: bucket(),
+        artifacts: bucket(),
+        samples: bucket(),
+        profiles: bucket(),
+    };
+    let backend = Arc::new(StoreBackend::new(
+        Arc::new(MemoryStateStore::new(env.clone())),
+        store,
+        QueryLimits::default(),
+        buckets,
+        env.clone(),
+        BackendLimits::default(),
+    ));
+    let mut slot = None;
+    let w = world_on(env, backend, |r| {
+        let applier = Arc::new(Overtaken {
+            inner: r.clone(),
+            rival: std::sync::Mutex::new(None),
+        });
+        slot = Some(applier.clone());
+        (Some(applier), r)
+    })
+    .await;
+    let port = slot.unwrap();
+    let ada = w.h.token("ada", &["admin"]);
+    let bob = w.h.token("bob", &["admin"]);
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.pass(&lease).await.unwrap();
+    assert!(holds_rules(&w, &RetentionPolicy::default()).await);
+    w.event(200, "older").await;
+    w.event(1, "recent").await;
+
+    // N5: the hold is answered only once no rule of the table deletes.
+    let case = case_with(&w, &[]).await;
+    let r =
+        w.h.post(
+            &format!("/api/v1/cases/{case}/legal-hold"),
+            &ada,
+            json!({"reason": "police complaint"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(holds_no_delete_rule(&w).await);
+
+    // N3: a shorter period whose change is not stored deletes nothing.
+    let r = put(&w, &ada, |s| s["events_total_days"] = json!(500)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    w.pass(&lease).await.unwrap();
+    let theirs = RetentionSettings {
+        events_total_days: 500,
+        ..RetentionSettings::default()
+    };
+    let rival = (
+        w.h.app.port::<dyn Repository<RetentionRecord>>().unwrap(),
+        RetentionRecord {
+            settings: theirs,
+            updated_at: w.ago(0),
+            updated_by: "eve".to_owned(),
+            approval: None,
+        },
+    );
+    let shorten = async |reason: &str| {
+        let mut s = w.h.get(RET, &ada).await.json["settings"].clone();
+        for field in ["events_hot_days", "credentials_days"] {
+            s[field] = json!(30);
+        }
+        s["events_total_days"] = json!(100);
+        let r =
+            w.h.post(
+                "/api/v1/admin/changes",
+                &ada,
+                json!({"change": {"kind": "retention", "settings": s}, "reason": reason}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+        let change = format!("/api/v1/admin/changes/{}", r.json["id"].as_str().unwrap());
+        let r =
+            w.h.call_with(
+                Method::POST,
+                &format!("{change}/approve"),
+                Some(&bob),
+                Some(json!({})),
+                &[("if-match", &r.etag())],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        w.h.post(&format!("{change}/execute"), &ada, json!({}))
+            .await
+    };
+    *port.rival.lock().unwrap() = Some(rival);
+    let r = shorten("overtaken").await;
+    assert_eq!(r.code(), "approval_stale", "{}", r.text());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(w.events().await, 2);
+
+    // Stored: the rows are still there until the pass it wakes, then only the recent one.
+    let r = shorten("stored").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(w.events().await, 2);
+    w.pass(&lease).await.unwrap();
+    let gone = wait_until(Duration::from_secs(30), || async { w.events().await == 1 }).await;
+    assert!(gone, "{} events left", w.events().await);
+    drop(w);
+    drop(ch);
 }

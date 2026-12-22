@@ -436,13 +436,15 @@ async fn postgres_and_rustfs() {
     drop(pg);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn clickhouse_session_search() {
+/// A ClickHouse server with the events schema, or `None` with the reason on stderr. Its TTL
+/// goes by the real clock: `env` must tell the real time. Set `RSH_API_DOCKER_CLICKHOUSE=1`.
+pub(crate) async fn clickhouse(
+    env: Arc<TestEnv>,
+) -> Option<(Container, Arc<rsh_store::events::ClickHouseEventStore>)> {
     if std::env::var("RSH_API_DOCKER_CLICKHOUSE").ok().as_deref() != Some("1") {
         eprintln!("skipping: set RSH_API_DOCKER_CLICKHOUSE=1 (ClickHouse needs about 1 GB)");
-        return;
+        return None;
     }
-    let _one = stack_lock().lock().await;
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let dev = format!(
         "{root}/deploy/dev/clickhouse/config.d/rsh-dev.xml:/etc/clickhouse-server/config.d/rsh-dev.xml:ro"
@@ -450,7 +452,7 @@ async fn clickhouse_session_search() {
     let mem = format!(
         "{root}/crates/rsh-store/tests/fixtures/clickhouse-test-memory.xml:/etc/clickhouse-server/config.d/zz-rsh-api-test.xml:ro"
     );
-    let Some(ch) = start(
+    let ch = start(
         "ch",
         CLICKHOUSE_IMAGE,
         &[
@@ -470,11 +472,7 @@ async fn clickhouse_session_search() {
             &mem,
         ],
         8123,
-    ) else {
-        return;
-    };
-    let now = rsh_base::unix_seconds(&SystemEnv::new());
-    let env = Arc::new(TestEnv::new(now, 21));
+    )?;
     let cfg = ClickHouseConfig {
         url: format!("http://127.0.0.1:{}", ch.port),
         database: "rsh".into(),
@@ -483,9 +481,8 @@ async fn clickhouse_session_search() {
         table: "events".into(),
         ..ClickHouseConfig::default()
     };
-    let limits = cfg.limits;
     let store = Arc::new(
-        rsh_store::events::ClickHouseEventStore::new(cfg, RetentionPolicy::default(), env.clone())
+        rsh_store::events::ClickHouseEventStore::new(cfg, RetentionPolicy::default(), env)
             .expect("clickhouse store"),
     );
     let s2 = store.clone();
@@ -495,6 +492,18 @@ async fn clickhouse_session_search() {
     })
     .await;
     assert!(up, "clickhouse did not start:\n{}", logs(&ch));
+    Some((ch, store))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clickhouse_session_search() {
+    let _one = stack_lock().lock().await;
+    let now = rsh_base::unix_seconds(&SystemEnv::new());
+    let env = Arc::new(TestEnv::new(now, 21));
+    let Some((ch, store)) = clickhouse(env.clone()).await else {
+        return;
+    };
+    let limits = QueryLimits::default();
     let events: Arc<dyn EventStore> = store;
     // A fixed population covering every predicate of the query list.
     let memory = MemorySessionStore::default();
