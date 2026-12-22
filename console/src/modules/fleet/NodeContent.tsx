@@ -215,6 +215,8 @@ export function NodeContentDetail({ node }: { node: NodeHealth }) {
  * what a person can do about it.
  */
 export function LeavingStanding({ node }: { node: NodeHealth }) {
+  // Only the server's reason tells a removal that was not recorded (`fleet/health.rs`).
+  const unrecorded = node.reasons.some((r) => r.startsWith('its removal was not recorded'));
   return (
     <div className={styles.stack}>
       <p style={{ margin: 0 }}>
@@ -229,8 +231,10 @@ export function LeavingStanding({ node }: { node: NodeHealth }) {
       <p style={{ margin: 0 }}>
         Revoking its credential does not stop the machine: it can then no longer be told anything. A
         machine that still runs keeps what it holds and stops everything a day after its last kill
-        list. Revoke it for a dead or captured machine, and stop the machine itself if you need it
-        stopped now.
+        list.{' '}
+        {unrecorded
+          ? 'Revoke it, as the server says, and stop the machine itself if you need it stopped now.'
+          : 'Revoke it for a dead or captured machine, and stop the machine itself if you need it stopped now.'}
       </p>
     </div>
   );

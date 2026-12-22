@@ -219,6 +219,42 @@ describe('A node that was removed and may still run', () => {
     expect(notifications).not.toHaveTextContent(/has stopped|is stopped/);
   });
 
+  it.each([
+    [true, 'Revoke it, as the server says', 'for a dead or captured machine'],
+    [false, 'Revoke it for a dead or captured machine', 'as the server says'],
+  ])(
+    'gives one advice on its credential, the server’s when the removal was not recorded (%s)',
+    async (unrecorded, advice, other) => {
+      const runtime = deception();
+      await remove(runtime, 'farm-1');
+      const call = runtime.transport.call.bind(runtime.transport) as unknown as Untyped;
+      const altered: Untyped = async (...args) => {
+        const res = await call(...args);
+        if (args[0] !== 'getFleetHealth' || !unrecorded) return res;
+        const body = res.body as { nodes: NodeHealth[] };
+        const nodes = body.nodes.map((n) =>
+          n.leaving
+            ? {
+                ...n,
+                reasons: [
+                  'its removal was not recorded: it is not told to stop. Revoke its credential',
+                  ...n.reasons,
+                ],
+              }
+            : n,
+        );
+        return { ...res, body: { ...body, nodes } };
+      };
+      vi.spyOn(runtime.transport, 'call').mockImplementation(
+        altered as unknown as typeof runtime.transport.call,
+      );
+      renderApp({ path: paths.fleetHealth, runtime });
+      const section = await screen.findByRole('region', { name: 'Leaving node farm-1' });
+      expect(section).toHaveTextContent(advice);
+      expect(section).not.toHaveTextContent(other);
+    },
+  );
+
   it('keeps its page: what is awaited, its last report and its credentials', async () => {
     const runtime = deception();
     await remove(runtime, 'farm-1');
