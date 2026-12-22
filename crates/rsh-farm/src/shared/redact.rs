@@ -457,6 +457,20 @@ impl Presented {
         self.text(value)
     }
 
+    /// [`Presented::text`] on every string of `v`.
+    pub(crate) fn cut_values(&self, v: &mut Value) {
+        match v {
+            Value::String(s) => {
+                if let Some(cut) = self.text(s) {
+                    *s = cut;
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| self.cut_values(x)),
+            Value::Object(o) => o.values_mut().for_each(|x| self.cut_values(x)),
+            _ => {}
+        }
+    }
+
     /// `text` (a header value, a URL, a query string) without the passwords; `None` when it
     /// holds none.
     pub fn text(&self, text: &str) -> Option<String> {

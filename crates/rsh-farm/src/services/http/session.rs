@@ -53,6 +53,7 @@ use super::HttpInstance;
 use super::plan::{TwinAnswer, head_fields, read_response};
 use super::relay::{self, Attached, History};
 use crate::events::{Basis, annotate_response};
+use crate::shared::redact::Presented;
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::services::SessionCtx;
 use crate::shared::honeytokens::TokenRef;
@@ -785,14 +786,14 @@ impl HttpSession {
     }
 
     /// Credential events: the profile's attempts, the engine's not already covered, and the
-    /// NTLM exchange's.
+    /// NTLM exchange's. Returns what was reported, for the request's event to leave out.
     async fn credential_events(
         &self,
         st: &mut State,
         profile: &[CredentialAttempt],
         engine: Vec<CapturedCredential>,
         ntlm: Option<(CapturedCredential, AuthDecision)>,
-    ) {
+    ) -> Presented {
         // An extractor that took the farm exchange's verdict records the exchange's own
         // credential, which is reported once (below).
         let mut all: Vec<(CapturedCredential, AuthDecision)> = profile
@@ -820,6 +821,7 @@ impl HttpSession {
             let event = self.ctx.emitter.event(Payload::Credential(credential));
             self.ctx.emitter.emit(event).await;
         }
+        Presented::of(all.iter().map(|(c, _)| c))
     }
 
     fn session_facts(&self, st: &State) -> SessionFacts {
@@ -971,11 +973,13 @@ impl HttpSession {
             ));
         }
         self.note_stage(&mut st, &plan.annotations);
-        self.credential_events(&mut st, &plan.annotations.credentials, engine_creds, None)
+        let presented = self
+            .credential_events(&mut st, &plan.annotations.credentials, engine_creds, None)
             .await;
         let info = info_from_plan(&plan);
         let mut event = self.http_event(
             &ex,
+            &presented,
             info.as_ref(),
             Some(basis_of(plan.annotations.source)),
             Some(&plan.annotations),
@@ -1019,11 +1023,13 @@ impl HttpSession {
         {
             match relay::relay(attached, manager, &self.ctx, &ex.raw, ex.head_request).await {
                 Ok(answer) => {
-                    self.credential_events(&mut st, &[], engine_creds, None)
+                    let presented = self
+                        .credential_events(&mut st, &[], engine_creds, None)
                         .await;
                     let info = info_from_twin(&answer);
                     let event = self.http_event(
                         &ex,
+                        &presented,
                         Some(&info),
                         Some(Basis::Twin),
                         None,
@@ -1084,13 +1090,14 @@ impl HttpSession {
         let reply = match outcome {
             Outcome::Answer(mut plan) => {
                 self.note_stage(&mut st, &plan.annotations);
-                self.credential_events(
-                    &mut st,
-                    &plan.annotations.credentials,
-                    engine_creds,
-                    ntlm_cred,
-                )
-                .await;
+                let presented = self
+                    .credential_events(
+                        &mut st,
+                        &plan.annotations.credentials,
+                        engine_creds,
+                        ntlm_cred,
+                    )
+                    .await;
                 if let Some((scheme, value)) = &ntlm_reply
                     && !set_auth_header(&mut plan, scheme, value)
                 {
@@ -1104,6 +1111,7 @@ impl HttpSession {
                 let info = info_from_plan(&plan);
                 let event = self.http_event(
                     &ex,
+                    &presented,
                     info.as_ref(),
                     Some(basis_of(plan.annotations.source)),
                     Some(&plan.annotations),
@@ -1118,13 +1126,15 @@ impl HttpSession {
             Outcome::Miss(miss) => {
                 Metrics::inc(&metrics.misses);
                 metrics.decoy(&self.ctx.conn.decoy_id, DecoyCounter::Miss);
-                self.credential_events(&mut st, &miss.credentials, engine_creds, ntlm_cred)
+                let presented = self
+                    .credential_events(&mut st, &miss.credentials, engine_creds, ntlm_cred)
                     .await;
                 match self.try_twin(&mut st, &ex).await {
                     Some(Ok(answer)) => {
                         let info = info_from_twin(&answer);
                         let event = self.http_event(
                             &ex,
+                            &presented,
                             Some(&info),
                             Some(Basis::Twin),
                             None,
@@ -1146,6 +1156,7 @@ impl HttpSession {
                                 let info = info_from_plan(&plan);
                                 let event = self.http_event(
                                     &ex,
+                                    &presented,
                                     info.as_ref(),
                                     Some(Basis::Degraded),
                                     Some(&plan.annotations),
@@ -1159,6 +1170,7 @@ impl HttpSession {
                             None => {
                                 let event = self.http_event(
                                     &ex,
+                                    &presented,
                                     None,
                                     None,
                                     None,
@@ -1252,6 +1264,7 @@ impl HttpSession {
     fn http_event(
         &self,
         ex: &ExchangeIn<'_>,
+        presented: &Presented,
         response: Option<&ResponseInfo>,
         basis: Option<Basis>,
         annotations: Option<&Annotations>,
@@ -1260,7 +1273,14 @@ impl HttpSession {
         body_ref: Option<&str>,
     ) -> Event {
         let view = ex.view;
+        // What the request presented as a password goes in its credential event only: cut it
+        // from every other field, before the length limit.
+        let text = |b: &[u8]| match presented.text(&String::from_utf8_lossy(b)) {
+            Some(cut) => crate::shared::text::cap(&cut, MAX_EVENT_VALUE),
+            None => capped(b),
+        };
         let target = lossy(&view.target);
+        let target = presented.text(&target).unwrap_or(target);
         let (path, query) = match target.split_once('?') {
             Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
             None => (target.clone(), None),
@@ -1289,7 +1309,7 @@ impl HttpSession {
                 ..HttpBody::default()
             }),
             mime_type: header(&view.headers, "content-type").map(|v| capped(v)),
-            referrer: header(&view.headers, "referer").map(|v| capped(v)),
+            referrer: header(&view.headers, "referer").map(|v| text(v)),
             ..HttpRequest::default()
         };
         let response_block = response.map(|r| HttpResponse {
@@ -1307,7 +1327,12 @@ impl HttpSession {
                 .take(MAX_EVENT_HEADERS)
                 .map(|(n, v)| HeaderField {
                     name: Some(capped(n)),
-                    value: Some(capped(v)),
+                    value: Some(
+                        match presented.header(&lossy(n), &String::from_utf8_lossy(v)) {
+                            Some(cut) => crate::shared::text::cap(&cut, MAX_EVENT_VALUE),
+                            None => capped(v),
+                        },
+                    ),
                     ..HeaderField::default()
                 })
                 .collect::<Vec<_>>()
@@ -1334,7 +1359,7 @@ impl HttpSession {
             header_order: Some(header_order),
             ja4h,
             host: host.clone(),
-            raw_target: Some(capped(&view.target)),
+            raw_target: Some(crate::shared::text::cap(&target, MAX_EVENT_VALUE)),
             ..HttpDetail::default()
         };
         if ex.h2
@@ -1358,14 +1383,14 @@ impl HttpSession {
                 ..Http::default()
             },
             url: Some(Url {
-                original: Some(capped(&view.target)),
+                original: Some(crate::shared::text::cap(&target, MAX_EVENT_VALUE)),
                 path: Some(path),
                 query,
                 domain,
                 ..Url::default()
             }),
             user_agent: header(&view.headers, "user-agent").map(|ua| UserAgent {
-                original: Some(capped(ua)),
+                original: Some(text(ua)),
                 ..UserAgent::default()
             }),
             detail: Some(detail),
@@ -1378,7 +1403,8 @@ impl HttpSession {
             let mut copy = a.clone();
             // Secrets travel in credential events only.
             copy.credentials.clear();
-            if let Ok(v) = serde_json::to_value(&copy) {
+            if let Ok(mut v) = serde_json::to_value(&copy) {
+                presented.cut_values(&mut v);
                 event.response_mut().extra.insert("annotations".into(), v);
             }
             if let Some(v) = &a.vuln {

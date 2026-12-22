@@ -455,3 +455,46 @@ async fn the_honey_password_never_reaches_an_event_or_a_log_line() {
     );
     assert_secrets_absent(&farm, &logs, &["correct-horse"]);
 }
+
+/// What a request presents as a password is in its credential event only: the request's own
+/// event shows neither the authorization header's value, nor a URL's password, nor the same
+/// password copied into the query or a header.
+#[tokio::test]
+async fn a_presented_password_is_in_its_credential_event_only() {
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    let addr = farm.http_addr();
+    let body = "username=eve&password=Atk-Form-1";
+    let form = format!(
+        "POST /api/login?again=Atk-Form-1 HTTP/1.1\r\nHost: {HOST}\r\nReferer: http://{HOST}/?last=Atk-Form-1\r\nCookie: kept=Atk-Form-1; theme=dark\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = http_once(addr, form.as_bytes()).await;
+    // "eve:Atk-Basic-2"
+    let basic = "ZXZlOkF0ay1CYXNpYy0y";
+    let request = format!(
+        "GET http://eve:Atk-Url-3@{HOST}/admin HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Basic {basic}\r\nConnection: close\r\n\r\n"
+    );
+    let _ = http_once(addr, request.as_bytes()).await;
+    let events = farm.wait_summaries(2).await;
+    farm.stop().await;
+    assert_events_valid(&events);
+    let shown = of_dataset(&events, "rshoney.http");
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    for e in &shown {
+        let e = e.to_string();
+        for secret in ["Atk-Form-1", basic, "Atk-Url-3"] {
+            assert!(!e.contains(secret), "{secret}: {e}");
+        }
+    }
+    assert!(
+        shown[0].to_string().contains("theme=dark"),
+        "the rest of the cookie is kept: {}",
+        shown[0]
+    );
+    assert!(
+        of_dataset(&events, "rshoney.credential")
+            .iter()
+            .any(|c| c.to_string().contains("Atk-Form-1"))
+    );
+}
+
