@@ -85,20 +85,28 @@ pub trait Reports {
     fn begins(&self, start: &[u8]) -> bool;
 }
 
-/// The passwords one session reported (the last [`MAX_REPORTED`]).
+/// The passwords one session reported (the [`MAX_REPORTED`] reported most recently).
 #[derive(Clone, Debug, Default)]
 pub struct Reported(VecDeque<Vec<u8>>);
 
 impl Reported {
     /// Remembers that a credential event reports `password`.
     pub fn note(&mut self, password: &[u8]) {
-        if password.is_empty() || self.reports(password) {
+        if password.is_empty() {
             return;
         }
-        if self.0.len() >= MAX_REPORTED {
-            self.0.pop_front();
-        }
-        self.0.push_back(password.to_vec());
+        // Reported again: it moves to the back.
+        let known = self.0.iter().position(|p| p == password);
+        let kept = match known.and_then(|i| self.0.remove(i)) {
+            Some(kept) => kept,
+            None => {
+                if self.0.len() >= MAX_REPORTED {
+                    self.0.pop_front();
+                }
+                password.to_vec()
+            }
+        };
+        self.0.push_back(kept);
     }
 }
 
@@ -1488,6 +1496,17 @@ mod tests {
         }
         // The counter counts.
         assert!(steps(&libpq) >= libpq.len() as u64 / 2);
+    }
+
+    #[test]
+    fn a_password_reported_again_is_the_last_to_be_forgotten() {
+        let mut reported = Reported::default();
+        let note = |r: &mut Reported, i: usize| r.note(format!("Pw-{i}").as_bytes());
+        (0..MAX_REPORTED).for_each(|i| note(&mut reported, i));
+        note(&mut reported, 0);
+        note(&mut reported, MAX_REPORTED);
+        assert!(reported.reports(b"Pw-0"));
+        assert!(!reported.reports(b"Pw-1"));
     }
 
     #[test]

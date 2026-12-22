@@ -244,13 +244,18 @@ impl Session {
         u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn emit(&mut self, kind: PgEventKind) {
+    fn event(&mut self, kind: PgEventKind) -> PgEvent {
         let ev = PgEvent {
             seq: self.seq,
             elapsed_ms: self.elapsed_ms(),
             kind,
         };
         self.seq += 1;
+        ev
+    }
+
+    fn emit(&mut self, kind: PgEventKind) {
+        let ev = self.event(kind);
         self.handler.on_event(&self.conn, &ev);
     }
 
@@ -1206,17 +1211,24 @@ impl Session {
         verified: Option<bool>,
     ) {
         self.stats.credentials += 1;
+        let ev = self.event(PgEventKind::Credential {
+            credential,
+            decision,
+            verified,
+        });
+        // A password whose event was not kept is in no event: it is cut nowhere.
+        if !self.handler.on_credential(&self.conn, &ev) {
+            return;
+        }
+        let PgEventKind::Credential { credential, .. } = &ev.kind else {
+            return;
+        };
         match &credential.secret {
             CapturedSecret::Plaintext { password } => self.passwords.note(password.as_bytes()),
             CapturedSecret::PlaintextBytes { password } => self.passwords.note(password),
             CapturedSecret::Hash { value, .. } => self.passwords.note(value.as_bytes()),
             _ => {}
         }
-        self.emit(PgEventKind::Credential {
-            credential,
-            decision,
-            verified,
-        });
     }
 
     fn credential(&self, mechanism: &str, secret: CapturedSecret) -> CapturedCredential {
@@ -1777,6 +1789,7 @@ impl Session {
         let total = 1 + ulen as usize;
         self.fill(total, wait).await?;
         let msg = self.rbuf.split_to(total);
+        self.handler.wait_for_room().await;
         Ok((tag, msg.get(5..).unwrap_or_default().to_vec()))
     }
 

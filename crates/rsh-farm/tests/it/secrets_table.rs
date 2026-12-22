@@ -9,6 +9,8 @@
 //!   cut short, values that are not the base64 they claim to be, very long values.
 
 use crate::common::*;
+#[cfg(any(feature = "svc-redis", feature = "svc-postgres", feature = "svc-mysql"))]
+use rsh_farm::NodeConfig;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -762,4 +764,186 @@ async fn ldap_passwords_are_in_credential_events_and_payloads_stay_readable() {
         evidence("lookup in a filter", &[jndi]),
     ];
     check("ldap", &events, &table);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Floods: a queue far too small for what one session sends at once
+// ---------------------------------------------------------------------------------------------
+
+/// Gives the gateway's `kind` service a queue of sixteen events.
+#[cfg(any(feature = "svc-redis", feature = "svc-postgres", feature = "svc-mysql"))]
+fn small_queue(c: &mut NodeConfig, kind: &str, dir: &std::path::Path) {
+    let path = c
+        .catalog
+        .descriptors
+        .get_mut(kind)
+        .and_then(|d| d.get_mut("illustrative-gateway"))
+        .expect("the gateway's descriptor");
+    let text = std::fs::read_to_string(&*path).unwrap();
+    let text = text.replace("event_queue: 1024", "event_queue: 16");
+    assert!(text.contains("event_queue: 16"), "{text}");
+    *path = dir.join(format!("small-{kind}.yaml"));
+    std::fs::write(&*path, text).unwrap();
+}
+
+/// Every password sent is in one credential event, and no other event shows one.
+#[cfg(any(feature = "svc-redis", feature = "svc-postgres", feature = "svc-mysql"))]
+fn check_flood(events: &[Value], sent: &[String]) {
+    let mut reported = std::collections::HashMap::new();
+    for e in events {
+        if dataset(e) == "rshoney.credential" {
+            let mut all = Vec::new();
+            strings(e, &mut all);
+            for s in all.into_iter().filter(|s| s.starts_with("Fl-")) {
+                *reported.entry(s).or_insert(0) += 1;
+            }
+        } else {
+            assert!(!shows(e, "Fl-"), "{e}");
+        }
+    }
+    let lost = sent
+        .iter()
+        .filter(|p| reported.get(p.as_str()) != Some(&1))
+        .count();
+    assert_eq!(lost, 0, "of {}", sent.len());
+}
+
+// One thread: the flood is read while nothing empties the queue, unless the engine waits.
+#[cfg(feature = "svc-redis")]
+#[tokio::test]
+async fn redis_flood_loses_no_password() {
+    use crate::svc_redis_support::{
+        ALPHA_SERVICE, REDIS_PORT, configure_redis, encode, redis_surface,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut NodeConfig, dir| {
+            configure_redis(c, Some(ALPHA_SERVICE));
+            small_queue(c, "redis", dir);
+        })),
+        decoys_from: Some(Box::new(|f: &Fleet| {
+            vec![f.decoy_with(&f.decoy, DECOY_IP, vec![redis_surface()])]
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    let sent: Vec<String> = (0..1000).map(|i| format!("Fl-{i:05}")).collect();
+    let mut flood = Vec::new();
+    for password in &sent {
+        let rule = format!(">{password}");
+        flood.extend(encode(&[b"ACL", b"SETUSER", b"eve", rule.as_bytes()]));
+    }
+    let s = tokio::net::TcpStream::connect(farm.addr(DECOY_IP, REDIS_PORT))
+        .await
+        .unwrap();
+    let (mut r, mut w) = s.into_split();
+    let writer = tokio::spawn(async move {
+        w.write_all(&flood).await.unwrap();
+        w
+    });
+    // One line for each command: none is allowed before a login.
+    let mut lines = 0;
+    let mut chunk = [0u8; 8192];
+    while lines < sent.len() {
+        let n = r.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "closed after {lines} replies");
+        lines += chunk[..n].iter().filter(|&&b| b == b'\n').count();
+    }
+    drop((r, writer.await.unwrap()));
+    let events = farm.wait_summaries(1).await;
+    farm.stop().await;
+    check_flood(&events, &sent);
+}
+
+#[cfg(feature = "svc-postgres")]
+#[tokio::test]
+async fn postgres_flood_loses_no_password() {
+    use crate::svc_postgres_support::{DBADMIN, PG, Variant, configure_pg, pg_surfaces, tls_login};
+
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut NodeConfig, dir| {
+            configure_pg(c, Variant::A);
+            small_queue(c, "postgres", dir);
+        })),
+        decoys_from: Some(Box::new(|f: &Fleet| {
+            vec![f.decoy_with(&f.decoy, DECOY_IP, pg_surfaces())]
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    let (mut c, login) = tls_login(farm.addr(DECOY_IP, PG), DBADMIN.0, DBADMIN.1, "appdb").await;
+    assert!(login.ok, "{login:?}");
+    let mut sent = Vec::new();
+    let mut flood = Vec::new();
+    for q in 0..40 {
+        let calls: Vec<String> = (0..31)
+            .map(|i| {
+                let password = format!("Fl-{q:02}-{i:02}");
+                let call = format!("dblink('host=h password={password}', 's')");
+                sent.push(password);
+                call
+            })
+            .collect();
+        let sql = format!("SELECT {}", calls.join(", "));
+        flood.push(b'Q');
+        flood.extend(u32::try_from(sql.len() + 5).unwrap().to_be_bytes());
+        flood.extend(sql.as_bytes());
+        flood.push(0);
+    }
+    c.send_raw(&flood).await.unwrap();
+    for _ in 0..40 {
+        let _ = c.read_results().await;
+    }
+    c.terminate().await;
+    let events = farm.wait_summaries(1).await;
+    farm.stop().await;
+    check_flood(&events, &sent);
+}
+
+#[cfg(feature = "svc-mysql")]
+#[tokio::test]
+async fn mysql_flood_loses_no_password() {
+    use crate::svc_mysql_support::{APPUSER, MY, MyConn, Variant, configure_my, my_surfaces};
+
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut NodeConfig, dir| {
+            configure_my(c, Variant::A);
+            small_queue(c, "mysql", dir);
+        })),
+        decoys_from: Some(Box::new(|f: &Fleet| {
+            vec![f.decoy_with(&f.decoy, DECOY_IP, my_surfaces())]
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    let mut c = MyConn::connect(farm.addr(DECOY_IP, MY)).await;
+    let login = c.login(APPUSER.0, APPUSER.1, Some("app")).await;
+    assert!(login.ok, "{login:?}");
+    let mut sent = Vec::new();
+    let mut flood = Vec::new();
+    for q in 0..40 {
+        let users: Vec<String> = (0..31)
+            .map(|i| {
+                let password = format!("Fl-{q:02}-{i:02}");
+                let user = format!("u{i} IDENTIFIED BY '{password}'");
+                sent.push(password);
+                user
+            })
+            .collect();
+        let sql = format!("CREATE USER {}", users.join(", "));
+        // One packet: its length, sequence 0, `COM_QUERY`.
+        let len = u32::try_from(sql.len() + 1).unwrap().to_le_bytes();
+        flood.extend(&len[..3]);
+        flood.extend([0, 0x03]);
+        flood.extend(sql.as_bytes());
+    }
+    c.send_raw(&flood).await.unwrap();
+    for _ in 0..40 {
+        let _ = c.read_response().await;
+    }
+    c.quit().await;
+    let events = farm.wait_summaries(1).await;
+    farm.stop().await;
+    check_flood(&events, &sent);
 }

@@ -455,6 +455,7 @@ impl PgInstance {
         let events: Arc<dyn EventPush> = queue.clone();
         let session = Arc::new(PgSession {
             queue: queue.clone(),
+            credential_wait: Duration::from_millis(self.bridge.credential_wait_ms),
             tls: self
                 .tls
                 .as_ref()
@@ -600,6 +601,8 @@ impl ServiceInstance for PgInstance {
 /// The engine's view of the farm for one session.
 struct PgSession {
     queue: Arc<EventQueue<PgEvent>>,
+    /// Longest wait for room in the queue before the engine reads more.
+    credential_wait: Duration,
     tls: Option<CapturingUpgrader>,
     auth: Arc<HoneyAuth>,
     responder: SessionResponder,
@@ -612,14 +615,30 @@ struct PgSession {
 }
 
 impl PgHandler for PgSession {
-    fn on_event(&self, _conn: &ConnInfo, event: &PgEvent) {
-        // A credential is noted at once, before the responder is asked about the statement
-        // that writes it: what the responder reports of that statement is cut by it.
-        if self.queue.push(event.clone())
-            && let PgEventKind::Credential { credential, .. } = &event.kind
-        {
-            self.queue.emitter().reported().note(&credential.secret);
+    fn on_event(&self, conn: &ConnInfo, event: &PgEvent) {
+        if matches!(event.kind, PgEventKind::Credential { .. }) {
+            self.on_credential(conn, event);
+        } else {
+            self.queue.push(event.clone());
         }
+    }
+
+    fn on_credential(&self, _conn: &ConnInfo, event: &PgEvent) -> bool {
+        // A credential is noted at once, before the responder is asked about the statement
+        // that writes it: what the responder reports of that statement is cut by it. One the
+        // queue cannot take is in no event, so it is cut nowhere.
+        let kept = self.queue.push_credential(event.clone());
+        if kept && let PgEventKind::Credential { credential, .. } = &event.kind {
+            self.queue
+                .emitter()
+                .reported()
+                .note_queued(&credential.secret);
+        }
+        kept
+    }
+
+    fn wait_for_room(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.queue.room(self.credential_wait))
     }
 
     fn tls_upgrader(&self) -> Option<&dyn rsh_base::TlsUpgrader> {

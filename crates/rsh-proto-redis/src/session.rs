@@ -1,6 +1,6 @@
 //! The connection engine: read loop, dispatch, and every implemented command.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -108,9 +108,6 @@ fn up_to<T>(items: impl Iterator<Item = T>, max: usize, len: impl Fn(&T) -> usiz
 
 /// Distinct patterns of one `CONFIG GET` that are matched against the parameters.
 const MAX_CONFIG_PATTERNS: usize = 1024;
-/// Most arguments remembered as holding a reported secret.
-const MAX_MASKS: usize = 1024;
-
 /// Test builds count the elements a set or hash write looks at, so that its cost can be
 /// asserted without timing anything.
 #[cfg(test)]
@@ -416,6 +413,20 @@ fn reportable(argv: &[Bytes], max: usize) -> Vec<Reportable> {
         .collect()
 }
 
+/// What events show in place of an argument that holds reported secrets.
+struct Mask {
+    /// Held so that its address stands for it.
+    original: Bytes,
+    /// Where the secrets stand in it; `None`: all of it.
+    parts: Vec<Option<std::ops::Range<usize>>>,
+    shown: Bytes,
+}
+
+/// An argument by its place in memory.
+fn place(b: &[u8]) -> (usize, usize) {
+    (b.as_ptr() as usize, b.len())
+}
+
 /// `arg` with `parts` (`None`: all of it) replaced by [`crate::events::REDACTED`].
 fn masked(arg: &[u8], parts: &[Option<std::ops::Range<usize>>]) -> Bytes {
     let mark = crate::events::REDACTED.as_bytes();
@@ -440,12 +451,16 @@ fn masked(arg: &[u8], parts: &[Option<std::ops::Range<usize>>]) -> Bytes {
 
 /// An error may quote the argument it refuses. When that is a secret that was reported,
 /// the quoted secret is cut out of the text.
-fn redact_outcome(outcome: Outcome, masks: &[(Bytes, Bytes)]) -> Outcome {
+fn redact_outcome(
+    outcome: Outcome,
+    args: &[Bytes],
+    masks: &HashMap<(usize, usize), Mask>,
+) -> Outcome {
     let Outcome::Error { mut text } = outcome else {
         return outcome;
     };
-    for (original, _) in masks {
-        let quoted = lossy(original);
+    for mask in args.iter().filter_map(|a| masks.get(&place(a))) {
+        let quoted = lossy(&mask.original);
         if quoted.is_empty() {
             continue;
         }
@@ -516,8 +531,11 @@ pub(crate) struct Session {
     monitor: bool,
     scripts: Vec<(String, Bytes)>,
     /// The arguments that hold a reported secret (the command being run and those of an open
-    /// transaction), with what events show in their place.
-    masks: Vec<(Bytes, Bytes)>,
+    /// transaction), by their place.
+    masks: HashMap<(usize, usize), Mask>,
+    /// The login password of the command being run, reported by the login when it is carried
+    /// out, with the argument that holds it.
+    login: Vec<(Bytes, Reportable)>,
     /// The replica announced `REPLCONF capa eof` (diskless payloads).
     capa_eof: bool,
     /// The replica announced `REPLCONF rdb-only 1` (no stream after the payload).
@@ -606,7 +624,8 @@ impl Session {
             shard: BTreeSet::new(),
             monitor: false,
             scripts: Vec::new(),
-            masks: Vec::new(),
+            masks: HashMap::new(),
+            login: Vec::new(),
             capa_eof: false,
             rdb_only: false,
             sync: None,
@@ -708,13 +727,23 @@ impl Session {
         ) {
             self.st.abuse = self.st.abuse.saturating_add(1);
         }
+        let ev = self.event(kind);
+        self.h.on_event(&self.conn, &ev);
+    }
+
+    fn event(&mut self, kind: RedisEventKind) -> RedisEvent {
         self.seq = self.seq.saturating_add(1);
-        let ev = RedisEvent {
+        RedisEvent {
             seq: self.seq,
             elapsed_ms: self.elapsed_ms(),
             kind,
-        };
-        self.h.on_event(&self.conn, &ev);
+        }
+    }
+
+    /// Emits a `Credential` event: `false` when the handler could not keep it.
+    fn emit_credential(&mut self, kind: RedisEventKind) -> bool {
+        let ev = self.event(kind);
+        self.h.on_credential(&self.conn, &ev)
     }
 
     fn anomaly(&mut self, kind: AnomalyKind, detail: impl Into<String>) {
@@ -728,13 +757,9 @@ impl Session {
     /// reported secret are recognised by their place in memory, and shown without it.
     fn rec(&self, b: &[u8]) -> Arg {
         let max = self.p.limits.max_recorded_arg;
-        match self
-            .masks
-            .iter()
-            .find(|(o, _)| o.as_ptr() == b.as_ptr() && o.len() == b.len())
-        {
-            Some((_, shown)) => {
-                let mut arg = Arg::new(shown, max);
+        match self.masks.get(&place(b)) {
+            Some(mask) => {
+                let mut arg = Arg::new(&mask.shown, max);
                 arg.len = b.len();
                 arg.sha256 = None;
                 arg
@@ -743,23 +768,46 @@ impl Session {
         }
     }
 
-    /// Remembers which arguments of `argv` hold a secret that is reported.
-    fn mask_secrets(&mut self, argv: &[Bytes]) {
+    /// Reports the passwords a command line writes, before it is run: its events are cut of
+    /// those whose credential the handler kept, and of nothing else. The connection's own
+    /// login password is left to the login.
+    fn report_written(&mut self, argv: &[Bytes]) {
         // The commands of an open transaction keep theirs until it ends.
         if self.multi.is_none() {
             self.masks.clear();
         }
-        let found = self.reportable(argv);
-        let mut at: BTreeMap<usize, Vec<Option<std::ops::Range<usize>>>> = BTreeMap::new();
-        for r in found {
-            at.entry(r.at).or_default().push(r.part);
+        let (login, written): (Vec<_>, Vec<_>) = self
+            .reportable(argv)
+            .into_iter()
+            .map(|r| {
+                let argument = argv.get(r.at.saturating_add(1));
+                (argument.cloned().unwrap_or_default(), r)
+            })
+            .partition(|(_, r)| r.login);
+        self.login = login;
+        let kept = self.report(written);
+        self.mask(kept);
+    }
+
+    /// Cuts these places of arguments out of what events show.
+    fn mask(&mut self, places: Vec<(Bytes, Option<std::ops::Range<usize>>)>) {
+        let mut changed = HashSet::new();
+        for (original, part) in places.into_iter().filter(|(a, _)| !a.is_empty()) {
+            let key = place(&original);
+            self.masks
+                .entry(key)
+                .or_insert_with(|| Mask {
+                    original,
+                    parts: Vec::new(),
+                    shown: Bytes::new(),
+                })
+                .parts
+                .push(part);
+            changed.insert(key);
         }
-        for (i, parts) in at {
-            if let Some(original) = argv.get(i.saturating_add(1))
-                && self.masks.len() < MAX_MASKS
-            {
-                self.masks
-                    .push((original.clone(), masked(original, &parts)));
+        for key in changed {
+            if let Some(mask) = self.masks.get_mut(&key) {
+                mask.shown = masked(&mask.original, &mask.parts);
             }
         }
     }
@@ -1599,6 +1647,7 @@ impl Session {
                     if self.st.commands >= self.p.limits.max_commands {
                         return Some(EndReason::CommandLimit);
                     }
+                    self.h.wait_for_room().await;
                     if let Some(end) = self.dispatch(req.args, req.inline, pipelined).await {
                         return Some(end);
                     }
@@ -1760,8 +1809,8 @@ impl Session {
             );
         }
         self.cur_cmd = up.to_ascii_lowercase();
+        self.report_written(&args);
         let logins = self.st.credentials;
-        self.mask_secrets(&args);
         let done = if let Some(d) = self.link_rule(&args) {
             d
         } else if p
@@ -1804,7 +1853,12 @@ impl Session {
         pause(delay).await;
         let pushed = self.push(&done.replies);
         let index = self.st.commands;
-        self.report_secrets(&args, self.st.credentials > logins);
+        // A login password no login took (queued, refused before it was checked).
+        let login = std::mem::take(&mut self.login);
+        if self.st.credentials == logins {
+            let kept = self.report(login);
+            self.mask(kept);
+        }
         self.emit(RedisEventKind::Command {
             index,
             name: self.rec(&name),
@@ -1814,7 +1868,7 @@ impl Session {
             pipelined,
             db: self.db,
             authenticated: self.authed,
-            outcome: redact_outcome(done.outcome, &self.masks),
+            outcome: redact_outcome(done.outcome, &args, &self.masks),
         });
         if let Err(e) = pushed {
             return Some(e);
@@ -2438,12 +2492,20 @@ impl Session {
             }
         };
         self.st.credentials = self.st.credentials.saturating_add(1);
-        self.emit(RedisEventKind::Credential {
+        let kept = self.emit_credential(RedisEventKind::Credential {
             credential: cred,
             form,
             via: via.into(),
             decision: decision.clone(),
         });
+        if kept {
+            let places = self
+                .login
+                .iter()
+                .map(|(a, r)| (a.clone(), r.part.clone()))
+                .collect();
+            self.mask(places);
+        }
         match decision {
             AuthDecision::Accept { principal } => {
                 self.authed = true;
@@ -2464,14 +2526,23 @@ impl Session {
         }
     }
 
-    /// Reports the passwords of a command line that no login took: rules and settings the
-    /// client sends, other servers' passwords, and logins that were not carried out. Nothing
-    /// is checked, so the decision is always a refusal.
-    fn report_secrets(&mut self, argv: &[Bytes], logged_in: bool) {
-        let found = self.reportable(argv);
-        for Reportable {
-            user, via, value, ..
-        } in found.into_iter().filter(|r| !(r.login && logged_in))
+    /// Emits one credential for each password, and returns the places of those the handler
+    /// kept. Nothing is checked, so the decision is always a refusal.
+    fn report(
+        &mut self,
+        found: Vec<(Bytes, Reportable)>,
+    ) -> Vec<(Bytes, Option<std::ops::Range<usize>>)> {
+        let mut kept = Vec::new();
+        for (
+            argument,
+            Reportable {
+                part,
+                user,
+                via,
+                value,
+                ..
+            },
+        ) in found
         {
             let form = if user.is_some() {
                 AuthForm::UserPassword
@@ -2498,7 +2569,7 @@ impl Session {
                 }
             };
             self.st.credentials = self.st.credentials.saturating_add(1);
-            self.emit(RedisEventKind::Credential {
+            let reported = self.emit_credential(RedisEventKind::Credential {
                 credential: CapturedCredential {
                     mechanism: "password".into(),
                     username: user.as_deref().map(lossy),
@@ -2510,7 +2581,11 @@ impl Session {
                 via,
                 decision: AuthDecision::Reject,
             });
+            if reported {
+                kept.push((argument, part));
+            }
         }
+        kept
     }
 
     async fn auth(&mut self, args: &[Bytes]) -> Done {

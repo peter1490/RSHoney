@@ -428,8 +428,9 @@ impl Bridge {
         }
     }
 
-    /// Handles one engine event. Never blocks.
-    pub fn on_event(&self, ev: &RedisEvent) {
+    /// Handles one engine event. Never blocks. `false` when it was a credential the queue
+    /// could not take.
+    pub fn on_event(&self, ev: &RedisEvent) -> bool {
         match &ev.kind {
             RedisEventKind::SessionStart { .. } | RedisEventKind::SessionEnd { .. } => {}
             RedisEventKind::Command { .. } => self.command(ev),
@@ -450,7 +451,7 @@ impl Bridge {
                     .into_iter()
                     .collect(),
                 );
-                self.pump.push(e);
+                return self.pump.offer(e);
             }
             RedisEventKind::ClientInfo {
                 source,
@@ -554,6 +555,7 @@ impl Bridge {
                 self.anomaly("protected_mode_refusal", "refused by protected mode", &[]);
             }
         }
+        true
     }
 
     /// An anomaly of the service itself (keyspace load or save).

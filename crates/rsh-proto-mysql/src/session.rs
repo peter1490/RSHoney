@@ -384,13 +384,18 @@ impl Session {
         u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn emit(&mut self, kind: MyEventKind) {
+    fn event(&mut self, kind: MyEventKind) -> MyEvent {
         let ev = MyEvent {
             seq: self.ev_seq,
             elapsed_ms: self.elapsed_ms(),
             kind,
         };
         self.ev_seq += 1;
+        ev
+    }
+
+    fn emit(&mut self, kind: MyEventKind) {
+        let ev = self.event(kind);
         self.handler.on_event(&self.conn, &ev);
     }
 
@@ -733,6 +738,7 @@ impl Session {
             let pkt = self.plain.split_to(4 + len);
             payload.extend_from_slice(pkt.get(4..).unwrap_or_default());
             if len < MAX_PACKET_PAYLOAD {
+                self.handler.wait_for_room().await;
                 return Ok(payload);
             }
         }
@@ -1540,18 +1546,25 @@ impl Session {
         path: Option<PasswordPath>,
     ) {
         self.stats.credentials += 1;
+        let ev = self.event(MyEventKind::Credential {
+            credential,
+            decision,
+            verified,
+            path,
+        });
+        // A password whose event was not kept is in no event: it is cut nowhere.
+        if !self.handler.on_credential(&self.conn, &ev) {
+            return;
+        }
+        let MyEventKind::Credential { credential, .. } = &ev.kind else {
+            return;
+        };
         match &credential.secret {
             CapturedSecret::Plaintext { password } => self.passwords.note(password.as_bytes()),
             CapturedSecret::PlaintextBytes { password } => self.passwords.note(password),
             CapturedSecret::Hash { value, .. } => self.passwords.note(value.as_bytes()),
             _ => {}
         }
-        self.emit(MyEventKind::Credential {
-            credential,
-            decision,
-            verified,
-            path,
-        });
     }
 
     /// A scramble response, verified against the honey password when one is known.

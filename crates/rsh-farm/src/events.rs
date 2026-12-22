@@ -622,6 +622,30 @@ accounts:
     }
 
     #[tokio::test]
+    async fn a_refused_credential_event_reports_nothing() {
+        use rsh_base::{CapturedCredential, CapturedSecret};
+        use rsh_core::event::CredentialAttempt;
+        // A sink that takes nothing.
+        let mut em = emitter();
+        em.sink = Arc::new(MemoryEventSink::new(0));
+        let secret = CapturedSecret::Plaintext {
+            password: "Refused-19".to_owned(),
+        };
+        let captured = CapturedCredential {
+            mechanism: "password".into(),
+            username: None,
+            domain: None,
+            workstation: None,
+            secret: secret.clone(),
+        };
+        let attempt = CredentialAttempt::from_captured("redis", &captured, None);
+        let event = em.event(Payload::Credential(attempt));
+        assert!(em.reported().holds(&secret));
+        em.emit(event).await;
+        assert!(!em.reported().holds(&secret));
+    }
+
+    #[tokio::test]
     async fn published_events_never_hold_a_persona_password() {
         use rsh_base::{AuthDecision, CapturedCredential};
         use rsh_core::event::{CommandExecution, CredentialAttempt, Process};

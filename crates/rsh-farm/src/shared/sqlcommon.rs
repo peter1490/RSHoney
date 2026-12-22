@@ -47,6 +47,10 @@ pub struct BridgeLimits {
     /// How long a cancelled session may take to send the persona's shutdown answer before
     /// the connection is dropped, in milliseconds.
     pub cancel_grace_ms: u64,
+    /// How long a session waits for room in that queue before it reads more, so that a flood
+    /// does not drop its credentials, in milliseconds.
+    #[serde(default = "crate::shared::pump::default_credential_wait_ms")]
+    pub credential_wait_ms: u64,
 }
 
 // ---------------------------------------------------------------------------------------------

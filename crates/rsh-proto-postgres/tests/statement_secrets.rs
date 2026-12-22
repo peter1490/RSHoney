@@ -6,11 +6,17 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use rsh_base::{AuthDecision, BoxFuture, CapturedSecret};
+use rsh_base::{
+    AuthDecision, AuthPolicy, BoxFuture, CapturedSecret, ConnInfo, Env, TestEnv, TlsUpgrader,
+};
+use rsh_proto_postgres::classify::Classifier;
 use rsh_proto_postgres::responder::{
     Answer, Completion, QueryRequest, QueryResponder, StatementResult,
 };
-use rsh_proto_postgres::{PgEvent, PgEventKind, PgServices};
+use rsh_proto_postgres::{
+    EventLog, MemoryUploadSink, PgEvent, PgEventKind, PgHandler, PgServices, UploadSink,
+    serve_connection,
+};
 use serde_json::Value;
 
 /// Every text an event carries, byte arrays (statement and parameter bytes) included.
@@ -261,4 +267,91 @@ async fn a_password_that_is_also_a_word_is_cut_only_where_it_was_read() {
     assert_eq!(captured(&events), expect(&[("bob", "cmdshell")]));
     assert!(shown(&events, "PASSWORD '<redacted>'"));
     assert!(shown(&events, "xp_cmdshell"));
+}
+
+/// The shipped handler, as one that cannot keep a credential.
+struct Refusing(PgServices);
+
+impl PgHandler for Refusing {
+    fn on_event(&self, conn: &ConnInfo, event: &PgEvent) {
+        self.0.on_event(conn, event);
+    }
+    fn on_credential(&self, _conn: &ConnInfo, _event: &PgEvent) -> bool {
+        false
+    }
+    fn tls_upgrader(&self) -> Option<&dyn TlsUpgrader> {
+        self.0.tls_upgrader()
+    }
+    fn auth_policy(&self) -> &dyn AuthPolicy {
+        self.0.auth_policy()
+    }
+    fn responder(&self) -> &dyn QueryResponder {
+        self.0.responder()
+    }
+    fn classifier(&self) -> &Classifier {
+        self.0.classifier()
+    }
+    fn upload_sink(&self) -> &dyn UploadSink {
+        self.0.upload_sink()
+    }
+    fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
+        self.0.shutdown_signal()
+    }
+}
+
+#[tokio::test]
+async fn a_password_no_credential_event_kept_is_cut_nowhere() {
+    let log = EventLog::new(1000);
+    let services = PgServices::new(Arc::new(Accept))
+        .with_observer(Arc::new(log.clone()))
+        .with_auth_policy(Arc::new(default_honey()));
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let env = Arc::new(TestEnv::new(1_767_225_600, 7));
+    let task = tokio::spawn(serve_connection(
+        server,
+        ConnInfo::for_test(),
+        Arc::new(alpha()),
+        Arc::new(Refusing(services)),
+        env.clone() as Arc<dyn Env>,
+    ));
+    let mut h = Harness {
+        client,
+        task,
+        log,
+        sink: MemoryUploadSink::new(1024),
+        env,
+    };
+    login_clear(&mut h, "appdb").await;
+    for sql in [
+        "ALTER ROLE bob PASSWORD 'Pw-role-1'",
+        "SELECT dblink('host=h password=Pw-conn-2', 'x')",
+    ] {
+        send(&mut h.client, &query(sql)).await;
+        until_ready(&mut h.client).await;
+    }
+    let mut extended = parse("", "UPDATE users SET password = $1", &[]);
+    extended.extend(bind("", "", &[Some(b"Pw-bound-3")], &[]));
+    extended.extend(execute("", 0));
+    extended.extend(sync());
+    send(&mut h.client, &extended).await;
+    until_ready(&mut h.client).await;
+    let (_, events) = finish(h).await;
+    let mut shown = Vec::new();
+    for e in &events {
+        texts(&serde_json::to_value(&e.kind).unwrap(), &mut shown);
+    }
+    for password in ["Pw-role-1", "Pw-conn-2", "Pw-bound-3"] {
+        assert!(
+            shown
+                .iter()
+                .any(|t| t.windows(password.len()).any(|w| w == password.as_bytes())),
+            "{password}"
+        );
+    }
+    let redacted = b"<redacted>";
+    assert!(
+        !shown
+            .iter()
+            .any(|t| t.windows(redacted.len()).any(|w| w == redacted))
+    );
 }

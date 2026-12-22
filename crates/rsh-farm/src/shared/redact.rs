@@ -76,9 +76,19 @@ fn utf16le(password: &[u8]) -> Vec<u8> {
 
 /// The passwords the credential events of one session report: the only ones that are cut out
 /// of its other events. Each is counted, so that an event that is dropped before it is
-/// published takes back only its own.
+/// published takes back only its own. Past [`MAX_REPORTED`], the one reported longest ago is
+/// forgotten.
 #[derive(Debug, Default)]
-pub struct Reported(Mutex<VecDeque<(Box<[u8]>, u32)>>);
+pub struct Reported(Mutex<VecDeque<Entry>>);
+
+#[derive(Debug)]
+struct Entry {
+    secret: Box<[u8]>,
+    /// Credential events built that report it.
+    events: u32,
+    /// Engine credentials queued and not yet built into their event.
+    queued: u32,
+}
 
 /// The bytes of a secret that other events could repeat.
 fn secret_bytes(secret: &CapturedSecret) -> Option<&[u8]> {
@@ -103,18 +113,39 @@ pub(crate) fn reported_by(event: &rsh_core::Event) -> Option<&CapturedSecret> {
 impl Reported {
     /// A credential event of the session reports `secret`.
     pub(crate) fn note(&self, secret: &CapturedSecret) {
+        self.count(secret, |e| {
+            e.queued = e.queued.saturating_sub(1);
+            e.events = e.events.saturating_add(1);
+        });
+    }
+
+    /// An engine queued a credential that reports `secret`. Its event, when it is built, is
+    /// noted by [`Reported::note`]: the two count once.
+    pub(crate) fn note_queued(&self, secret: &CapturedSecret) {
+        self.count(secret, |e| e.queued = e.queued.saturating_add(1));
+    }
+
+    fn count(&self, secret: &CapturedSecret, add: impl FnOnce(&mut Entry)) {
         let Some(bytes) = secret_bytes(secret) else {
             return;
         };
         let mut all = self.0.lock();
-        if let Some(entry) = all.iter_mut().find(|(p, _)| p.as_ref() == bytes) {
-            entry.1 = entry.1.saturating_add(1);
-            return;
-        }
-        if all.len() >= MAX_REPORTED {
-            all.pop_front();
-        }
-        all.push_back((bytes.into(), 1));
+        let known = all.iter().position(|e| e.secret.as_ref() == bytes);
+        let mut entry = match known.and_then(|i| all.remove(i)) {
+            Some(entry) => entry,
+            None => {
+                if all.len() >= MAX_REPORTED {
+                    all.pop_front();
+                }
+                Entry {
+                    secret: bytes.into(),
+                    events: 0,
+                    queued: 0,
+                }
+            }
+        };
+        add(&mut entry);
+        all.push_back(entry);
     }
 
     /// Whether a credential event of the session reports `secret`.
@@ -128,11 +159,11 @@ impl Reported {
             return;
         };
         let mut all = self.0.lock();
-        if let Some(i) = all.iter().position(|(p, _)| p.as_ref() == bytes)
+        if let Some(i) = all.iter().position(|e| e.secret.as_ref() == bytes)
             && let Some(entry) = all.get_mut(i)
         {
-            entry.1 = entry.1.saturating_sub(1);
-            if entry.1 == 0 {
+            entry.events = entry.events.saturating_sub(1);
+            if entry.events == 0 && entry.queued == 0 {
                 all.remove(i);
             }
         }
@@ -148,7 +179,8 @@ impl Reported {
     /// UTF-16LE: for bytes whose layout is not known (the excerpt of a binary protocol).
     pub fn cut_anywhere<'a>(&self, raw: &'a [u8]) -> Cow<'a, [u8]> {
         let mut out = Cow::Borrowed(raw);
-        for (password, _) in self.0.lock().iter().filter(|(p, _)| p.len() >= ANYWHERE) {
+        for entry in self.0.lock().iter().filter(|e| e.secret.len() >= ANYWHERE) {
+            let password = &entry.secret;
             for form in [password.to_vec(), utf16le(password)] {
                 if out.windows(form.len()).any(|w| w == form.as_slice()) {
                     out = Cow::Owned(replace(&out, &form, REDACTED.as_bytes()));
@@ -161,11 +193,11 @@ impl Reported {
 
 impl Reports for Reported {
     fn reports(&self, password: &[u8]) -> bool {
-        self.0.lock().iter().any(|(p, _)| p.as_ref() == password)
+        self.0.lock().iter().any(|e| e.secret.as_ref() == password)
     }
 
     fn begins(&self, start: &[u8]) -> bool {
-        !start.is_empty() && self.0.lock().iter().any(|(p, _)| p.starts_with(start))
+        !start.is_empty() && self.0.lock().iter().any(|e| e.secret.starts_with(start))
     }
 }
 
@@ -1405,6 +1437,35 @@ mod tests {
             auth_lines(b"czNjcmV0\r\n", true, &reported).as_deref(),
             Some(&b"[redacted]\r\n"[..])
         );
+    }
+
+    #[test]
+    fn a_queued_credential_and_its_event_count_once() {
+        let reported = Reported::default();
+        let secret = plain("Sup3r-pass").secret;
+        reported.note_queued(&secret);
+        assert!(reported.holds(&secret));
+        reported.note(&secret);
+        // Its event is refused: nothing reports it.
+        reported.withdraw(&secret);
+        assert!(!reported.holds(&secret));
+        // Another is still queued: it stays reported.
+        reported.note_queued(&secret);
+        reported.note_queued(&secret);
+        reported.note(&secret);
+        reported.withdraw(&secret);
+        assert!(reported.holds(&secret));
+    }
+
+    #[test]
+    fn a_password_reported_again_is_the_last_to_be_forgotten() {
+        let reported = Reported::default();
+        let note = |i: usize| reported.note(&plain(&format!("Pw-{i}")).secret);
+        (0..MAX_REPORTED).for_each(note);
+        note(0);
+        note(MAX_REPORTED);
+        assert!(reported.holds(&plain("Pw-0").secret));
+        assert!(!reported.holds(&plain("Pw-1").secret));
     }
 
     #[test]

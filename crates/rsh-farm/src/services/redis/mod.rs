@@ -23,6 +23,7 @@ pub mod keyspace;
 pub mod telemetry;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rsh_base::{AuthPolicy, BoxFuture, BoxedIo, ConnInfo, Transport};
 use rsh_proto_redis::keyspace::{Store, StoreLimits};
@@ -307,6 +308,15 @@ struct SessionHandler {
 impl RedisHandler for SessionHandler {
     fn on_event(&self, _conn: &ConnInfo, event: &RedisEvent) {
         self.bridge.on_event(event);
+    }
+
+    fn on_credential(&self, _conn: &ConnInfo, event: &RedisEvent) -> bool {
+        self.bridge.on_event(event)
+    }
+
+    fn wait_for_room(&self) -> BoxFuture<'_, ()> {
+        let bound = Duration::from_millis(self.instance.capture.credential_wait_ms);
+        Box::pin(self.bridge.pump.room(bound))
     }
 
     fn auth_policy(&self) -> &dyn AuthPolicy {
