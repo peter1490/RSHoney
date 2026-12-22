@@ -28,7 +28,7 @@ export const MOCK_CAPABILITIES = {
   },
   fidelity_lab: {
     detail: 'no fidelity lab is configured on this server; nothing was queued or scored',
-    calls: ['getFidelityScorecard', 'getProfileDiff', 'replayMiss'],
+    calls: ['getFidelityScorecard', 'getProfileDiff', 'replayMiss', 'createProfileLabJob'],
   },
   retention: {
     detail: 'this server cannot apply retention settings to the stores; nothing was changed',

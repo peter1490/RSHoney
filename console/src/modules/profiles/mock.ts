@@ -27,6 +27,8 @@ import {
   blockersOf,
   decoyView,
   diffOf,
+  labPresence,
+  labWorkerUsable,
   missView,
   profileName,
   profilesState,
@@ -200,6 +202,7 @@ function promotion(
     });
   const o = req.body.override ?? null;
   const principal = req.principal?.id ?? 'unknown';
+  const gate: S.GateStatus = rec.registry?.gate.status ?? 'not_measured';
   const promote = (executed: S.GateOverride | null) => {
     rec.channel = to;
     rec.revision += 1;
@@ -215,6 +218,7 @@ function promotion(
         to,
         blockers: executed?.blockers ?? [],
         gate_override: executed,
+        gate,
         version: view,
       },
       etag: view.meta.etag,
@@ -277,6 +281,7 @@ function promotion(
         to,
         blockers: b.soft,
         gate_override: ov,
+        gate,
         version: view,
       },
       etag: view.meta.etag,
@@ -347,7 +352,8 @@ export default defineMock((ctx) => {
             versions: versions.map((v) => ({
               profile: v.key,
               channel: v.channel,
-              gate: v.registry?.gate ?? null,
+              // A version the registry does not know is never a pass (`unknown_gate`).
+              gate: v.registry?.gate ?? { status: 'not_measured' as const },
               signature: v.registry?.signature ?? null,
               scorecard: scorecardOf(v, ctx.now),
             })),
@@ -396,6 +402,10 @@ export default defineMock((ctx) => {
           problem('conflict', 'a replay of this miss is already queued or running');
         if (!m.request.request_sha256)
           problem('policy_violation', 'the raw request was not kept: it cannot be replayed');
+        if (!state.labWorkers.some((w) => labWorkerUsable(w, ctx.now)))
+          problem('not_configured', 'no fidelity lab is configured on this server', {
+            capability: 'fidelity_lab',
+          });
         const job: S.LabJob = {
           id: ids.next('lrp'),
           miss: m.id,
@@ -412,7 +422,10 @@ export default defineMock((ctx) => {
           replays: [...(m.replays ?? []), job].slice(-20),
           revision: m.revision + 1,
         };
-        return { status: 202, body: { job, miss: missView(rec) } };
+        return {
+          status: 202,
+          body: { job, miss: missView(rec), lab: labPresence(state, ctx.now) },
+        };
       },
 
       closeMiss: (req) => {

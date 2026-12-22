@@ -75,6 +75,8 @@ export interface ProfilesState {
   misses: Map<string, MissRecord>;
   overrides: Map<string, S.GateOverride>;
   corpora: S.CorpusSet[];
+  /** Worker keys (`listLabWorkers`): a job is only offered while one is usable. */
+  labWorkers: S.LabWorkerView[];
 }
 
 /** Name of a profile reference (`name@version` → `name`). */
@@ -390,6 +392,36 @@ function buildMisses(
   return out;
 }
 
+function buildLabWorkers(ctx: MockContext): S.LabWorkerView[] {
+  const rng = ctx.rng('profiles-lab-workers');
+  return [
+    {
+      id: typedId(rng, 'lbw'),
+      name: 'lab-bench-1.example',
+      created_at: iso(ctx.now - 40 * DAY),
+      created_by: 'dev-admin',
+      expires_at: iso(ctx.now + 50 * DAY),
+      last_used_at: iso(ctx.now - 2 * 60_000),
+      revoked_at: null,
+    },
+  ];
+}
+
+/** Whether a worker key is neither revoked nor expired (`LabWorkerKey::usable`). */
+export function labWorkerUsable(w: S.LabWorkerView, now: number): boolean {
+  return !w.revoked_at && Date.parse(w.expires_at) > now;
+}
+
+/** When a worker whose key still works last called; `null`: never (`LabPresence`). */
+export function labPresence(state: ProfilesState, now: number): S.LabPresence {
+  const seen = state.labWorkers
+    .filter((w) => labWorkerUsable(w, now))
+    .map((w) => w.last_used_at)
+    .filter((t): t is string => t != null)
+    .sort();
+  return { worker_last_seen: seen.at(-1) ?? null };
+}
+
 const STATES = new WeakMap<MockContext, ProfilesState>();
 
 /** The profile studio state of one mock transport (built on first use). */
@@ -403,6 +435,7 @@ export function profilesState(ctx: MockContext): ProfilesState {
       misses: buildMisses(ctx, versions),
       overrides: new Map(),
       corpora: buildCorpora(ctx.now),
+      labWorkers: buildLabWorkers(ctx),
     };
     STATES.set(ctx, state);
   }
