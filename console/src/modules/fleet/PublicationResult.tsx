@@ -16,9 +16,13 @@ export interface Published {
   publication_error?: string | null;
 }
 
-/** Whether the outcome needs to stay on screen: not published, or something left out. */
+/** Whether the outcome needs to stay on screen: not published, or something left out or stale. */
 export function needsAttention(p: Published): boolean {
-  return !!p.publication_error || (p.publication?.left_out?.length ?? 0) > 0;
+  return (
+    !!p.publication_error ||
+    (p.publication?.left_out?.length ?? 0) > 0 ||
+    (p.publication?.stale_catalogues?.length ?? 0) > 0
+  );
 }
 
 /** A fleet object (`decoy:<id>`, `sensor:<id>`…) as a link when the console has its page. */
@@ -65,6 +69,30 @@ export function LeftOutList({ leftOut }: { leftOut: readonly LeftOut[] }) {
   );
 }
 
+/** Farm nodes that got the new desired state and kept their previous content catalogue. */
+export function StaleCatalogues({ nodes }: { nodes: readonly string[] }) {
+  if (nodes.length === 0) return null;
+  return (
+    <Banner tone="warning" label="Content catalogues not built">
+      <span>
+        <strong>
+          The content catalogue of {formatInt(nodes.length)} farm node
+          {nodes.length === 1 ? '' : 's'} could not be built.
+        </strong>{' '}
+        {nodes.length === 1 ? 'It has' : 'They have'} the new desired state and{' '}
+        {nodes.length === 1 ? 'keeps' : 'keep'} the content held before. It is tried again.
+      </span>
+      <ul className={styles.list} aria-label="Farm nodes with an old catalogue">
+        {nodes.map((n) => (
+          <li key={n}>
+            <ObjectLink object={`farm_node:${n}`} />
+          </li>
+        ))}
+      </ul>
+    </Banner>
+  );
+}
+
 export function PublicationResult({
   result,
   recorded,
@@ -78,7 +106,17 @@ export function PublicationResult({
   const { publication, publication_error: error } = result;
   return (
     <div className={styles.stack}>
-      {error ? (
+      {error && publication ? (
+        <Banner tone="danger" label="Published with a problem">
+          <span>
+            <strong>
+              {recorded}. Generation {formatInt(publication.generation)} was published, but the
+              server reports:
+            </strong>{' '}
+            {error}
+          </span>
+        </Banner>
+      ) : error ? (
         <Banner tone="danger" label="Not published">
           <span>
             <strong>{recorded}, but not published.</strong> The nodes do not have the change:{' '}
@@ -96,6 +134,7 @@ export function PublicationResult({
         </p>
       )}
       <LeftOutList leftOut={publication?.left_out ?? []} />
+      <StaleCatalogues nodes={publication?.stale_catalogues ?? []} />
     </div>
   );
 }

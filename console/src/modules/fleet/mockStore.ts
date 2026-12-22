@@ -104,6 +104,15 @@ export interface NodeTelemetryRow {
   error: string | null;
 }
 
+/** A deleted or retired farm node that has not stopped (`leaving.rs`). */
+export interface LeavingNode {
+  node: string;
+  deleted: boolean;
+  since: number;
+  /** Generation of the publication that tells it to stop, once made. */
+  generation: number | null;
+}
+
 export interface FleetStore {
   decoys: Table<S.Decoy>;
   sensors: Table<S.Sensor>;
@@ -120,6 +129,10 @@ export interface FleetStore {
   publication: Publication | null;
   decoyTelemetry: Map<string, DecoyTelemetryRow>;
   nodeTelemetry: Map<string, NodeTelemetryRow>;
+  /** What each farm node last said it runs. */
+  farmContent: Map<string, S.NodeContent>;
+  /** Deleted or retired farm nodes whose machine may still run. */
+  leaving: LeavingNode[];
   /** The mock clock: `ctx.now`, then one second later at every write. */
   tick(): number;
   rng: Rng;
@@ -226,6 +239,8 @@ export function createFleetStore(ctx: MockContext): FleetStore {
     nodeReports: new Map(),
     decoyTelemetry: new Map(),
     nodeTelemetry: new Map(),
+    farmContent: new Map(),
+    leaving: [],
     tick,
     rng: root.fork('writes'),
   };
@@ -661,6 +676,52 @@ export function createFleetStore(ctx: MockContext): FleetStore {
     audiences: ['farm', ...groups.map((g) => `group:${g}`)],
     state: assemble(store, generation, now - 2 * HOUR),
   };
+
+  // What the farm nodes say they run. farm-2 lacks a release and could not build a decoy;
+  // farm-3 reads its own files.
+  const served = [...store.decoys.values()]
+    .filter((d) => isExposedState(d.spec.lifecycle))
+    .map((d) => d.spec.id);
+  const release = [...store.versions.values()][0]?.spec;
+  const reportedAt = iso(now - 2 * MINUTE);
+  const inUse = (decoys: string[]): S.ReleaseInUse[] =>
+    release && decoys.length > 0
+      ? [
+          {
+            profile: release.profile,
+            bundle_sha256: release.bundle_sha256,
+            source: 'delivered',
+            decoys,
+          },
+        ]
+      : [];
+  store.farmContent.set('farm-1', {
+    node: 'farm-1',
+    reported_at: reportedAt,
+    report: {
+      desired_generation: generation,
+      catalogue_generation: generation,
+      releases: inUse(served.slice(0, 2)),
+    },
+  });
+  store.farmContent.set('farm-2', {
+    node: 'farm-2',
+    reported_at: reportedAt,
+    recorded_at: iso(now - 3 * MINUTE),
+    unrecorded: 2,
+    report: {
+      desired_generation: generation - 1,
+      catalogue_generation: generation - 1,
+      releases: inUse(served.slice(2, 3)),
+      problems: release ? [{ kind: 'release', name: release.profile, code: 'bad_signature' }] : [],
+      failed: served[3] ? [{ decoy: served[3], code: 'content_unavailable' }] : [],
+    },
+  });
+  store.farmContent.set('farm-3', {
+    node: 'farm-3',
+    reported_at: reportedAt,
+    report: { desired_generation: generation, local_content: true, releases: [] },
+  });
   return store;
 }
 

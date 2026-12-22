@@ -409,7 +409,7 @@ export function CredentialList({ q, showNode }: { q: string; showNode?: boolean 
       {target && (
         <ConfirmDialog
           title={`Revoke ${target.id}`}
-          description={`${nodeLabel(target)} can no longer pull its desired state or kill switches with it.`}
+          description={`${nodeLabel(target)} can no longer pull its desired state or kill switches with it. Revoking does not stop a machine that still runs: it keeps what it holds and stops everything a day after its last kill list.`}
           confirmLabel="Revoke"
           onConfirm={async () => {
             await revoke.mutateAsync({ path: { id: target.id }, ifMatch: target.etag });

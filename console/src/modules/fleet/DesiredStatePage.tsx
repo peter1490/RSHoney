@@ -24,7 +24,7 @@ import {
   usePublishDesiredState,
   usePublishedDesiredState,
 } from './data';
-import { LeftOutList } from './PublicationResult';
+import { LeftOutList, StaleCatalogues } from './PublicationResult';
 import { FleetNav, LifecycleBadge, PermissionLine, styles } from './ui';
 
 /**
@@ -92,6 +92,7 @@ export function DesiredStatePage() {
         </p>
       )}
       <LeftOutList leftOut={p?.left_out ?? []} />
+      <StaleCatalogues nodes={p?.stale_catalogues ?? []} />
       <div className={styles.grid2}>
         <Card title="Published">
           {p ? (
@@ -112,6 +113,14 @@ export function DesiredStatePage() {
                     {p.audiences.join(', ')}
                   </span>,
                 ],
+                ...(p.audiences.some((a) => a.startsWith('leaving:'))
+                  ? ([
+                      [
+                        'Leaving nodes',
+                        'A leaving:<node> document tells a deleted or retired farm node to stop. Fleet health says whether it has.',
+                      ],
+                    ] as [string, string][])
+                  : []),
               ]}
             />
           ) : noPublication ? (

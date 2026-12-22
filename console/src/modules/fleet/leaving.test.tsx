@@ -1,0 +1,285 @@
+/**
+ * What a farm node says it runs, what a removed node is still awaited for, and what the fleet
+ * says when a change is stored and not published.
+ */
+
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it } from 'vitest';
+import { isApiError } from '@/api';
+import type { MockFault } from '@/api/mock';
+import type { NodeHealth, NodeReport } from '@/api/schemas';
+import { paths } from '@/app/paths';
+import { nodeRow, standing } from '@/domain/killStanding';
+import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
+import { documentFailureWords, reportSummary, reportTroubles } from './nodeReport';
+
+const deception = (options: { faults?: MockFault[] } = {}) =>
+  testRuntime({ roles: ['deception', 'admin'], ...options });
+
+/** Removes a farm node as the API would (the seeded credential was used). */
+async function remove(runtime: TestRuntime, id: string) {
+  const current = await runtime.transport.call('getFarmNode', { path: { id } });
+  await runtime.transport.call('deleteFarmNode', {
+    path: { id },
+    ifMatch: current.body.meta.etag,
+  });
+}
+
+async function healthOf(runtime: TestRuntime): Promise<NodeHealth[]> {
+  return (await runtime.transport.call('getFleetHealth')).body.nodes;
+}
+
+describe('A node report in plain words', () => {
+  const report: NodeReport = {
+    desired_state_problems: ['not_stored', 'wrong_node'],
+    problems: [{ kind: 'release', name: 'p@1', code: 'bad_signature' }],
+    failed: [{ decoy: 'dcy_x', code: 'build_failed' }],
+  };
+
+  it('names each kind of trouble, and never says a node is fine', () => {
+    expect(reportTroubles(report)).toEqual([
+      'Desired state not kept',
+      '1 content problem',
+      '1 decoy not built',
+    ]);
+    const row: NodeHealth = {
+      kind: 'farm_node',
+      id: 'n',
+      name: 'n',
+      state: 'active',
+      status: 'ok',
+      reasons: [],
+      content: { node: 'n', reported_at: '2026-12-14T12:00:00Z', report: { releases: [] } },
+      content_age_seconds: 3600,
+    };
+    expect(reportSummary(row)).toBe('No problem reported (60 min old)');
+    expect(reportSummary({ ...row, content: null })).toBe('No content report');
+  });
+
+  it('shows a code it does not know as it is', () => {
+    expect(documentFailureWords('a_new_code')).toBe('a_new_code');
+  });
+});
+
+describe('Node reports on the fleet pages', () => {
+  it('summarises each farm node report on the health page', async () => {
+    renderApp({ path: paths.fleetHealth, roles: ['analyst'] });
+    const grid = await screen.findByRole('grid', { name: 'Node health' });
+    await waitFor(() => expect(within(grid).getByText('farm-2')).toBeInTheDocument());
+    expect(within(grid).getByText(/1 content problem/)).toBeInTheDocument();
+    expect(within(grid).getByText(/1 decoy not built/)).toBeInTheDocument();
+  });
+
+  it('shows releases, problems, unbuilt decoys and unrecorded changes on the node page', async () => {
+    renderApp({ path: paths.farmNode('farm-2'), roles: ['analyst'] });
+    const card = await screen.findByRole('region', { name: 'What the node says it runs' });
+    expect(card).toHaveTextContent('the signature does not verify (bad_signature)');
+    expect(card).toHaveTextContent(
+      'a persona or release it needs is not on the node (content_unavailable)',
+    );
+    expect(card).toHaveTextContent('Changes with no record of their own');
+    expect(card).toHaveTextContent('2 since then');
+    expect(card).toHaveTextContent('From the control plane');
+  });
+
+  it('says a node with its own files takes no content from the control plane', async () => {
+    renderApp({ path: paths.farmNode('farm-3'), roles: ['analyst'] });
+    const card = await screen.findByRole('region', { name: 'What the node says it runs' });
+    expect(card).toHaveTextContent('None: it takes no personas or releases from the control plane');
+    expect(card).toHaveTextContent('It reports no release in use.');
+  });
+});
+
+describe('A node that was removed and may still run', () => {
+  it('is listed as leaving, with what is awaited, on the health page', async () => {
+    const runtime = deception();
+    await remove(runtime, 'farm-1');
+    renderApp({ path: paths.fleetHealth, runtime });
+    const section = await screen.findByRole('region', { name: 'Leaving node farm-1' });
+    const awaited = within(section).getByRole('list', { name: 'What is awaited from farm-1' });
+    expect(awaited).toHaveTextContent(/leaving since .*: deleted/);
+    expect(awaited).toHaveTextContent(/has not reported generation/);
+    expect(awaited).toHaveTextContent(/kill list as applied/);
+    expect(awaited).toHaveTextContent(/its credential is valid until/);
+    expect(section).toHaveTextContent('Revoking its credential does not stop the machine');
+    const grid = screen.getByRole('grid', { name: 'Node health' });
+    expect(within(grid).getByText('Leaving')).toBeInTheDocument();
+  });
+
+  it('keeps its page: what is awaited, its last report and its credentials', async () => {
+    const runtime = deception();
+    await remove(runtime, 'farm-1');
+    renderApp({ path: paths.farmNode('farm-1'), runtime });
+    expect(await screen.findByRole('region', { name: 'Leaving' })).toHaveTextContent(
+      'may still run',
+    );
+    expect(
+      screen.getByRole('region', { name: 'What the leaving machine last said it ran' }),
+    ).toBeInTheDocument();
+    const card = screen.getByRole('region', { name: 'Credentials' });
+    expect(await within(card).findAllByRole('button', { name: /^Revoke / })).not.toHaveLength(0);
+    expect(screen.queryByRole('button', { name: 'Issue a credential' })).toBeNull();
+  });
+
+  it('shows the server words when its credential is rotated (409)', async () => {
+    const user = userEvent.setup();
+    const runtime = deception();
+    await remove(runtime, 'farm-1');
+    renderApp({ path: paths.farmNode('farm-1'), runtime });
+    const card = await screen.findByRole('region', { name: 'Credentials' });
+    const rotate = (await within(card).findAllByRole('button', { name: /^Rotate ncr_/ })).find(
+      (b) => !(b as HTMLButtonElement).disabled,
+    );
+    if (!rotate) throw new Error('no credential to rotate');
+    await user.click(rotate);
+    const dialog = await screen.findByRole('dialog', { name: /^Rotate ncr_/ });
+    await user.click(within(dialog).getByRole('button', { name: 'Rotate' }));
+    expect(
+      await within(dialog).findByRole('alert', { name: 'Rotation refused' }),
+    ).toHaveTextContent('the node was removed and is being told to stop; revoke the credential');
+    expect(within(dialog).getByRole('button', { name: 'Rotate' })).toBeEnabled();
+  });
+
+  it('says that revoking does not stop the machine before revoking', async () => {
+    const user = userEvent.setup();
+    const runtime = deception();
+    await remove(runtime, 'farm-1');
+    renderApp({ path: paths.farmNode('farm-1'), runtime });
+    const card = await screen.findByRole('region', { name: 'Credentials' });
+    const [revoke] = await within(card).findAllByRole('button', { name: /^Revoke ncr_/ });
+    if (!revoke) throw new Error('no credential');
+    await user.click(revoke);
+    expect(await screen.findByRole('dialog', { name: /^Revoke ncr_/ })).toHaveTextContent(
+      'Revoking does not stop a machine that still runs',
+    );
+  });
+
+  it('stops being leaving when a retired node is brought back', async () => {
+    const runtime = deception();
+    const current = await runtime.transport.call('getFarmNode', { path: { id: 'farm-1' } });
+    const retired = await runtime.transport.call('replaceFarmNode', {
+      path: { id: 'farm-1' },
+      body: { ...current.body.spec, state: 'retired' },
+      ifMatch: current.body.meta.etag,
+    });
+    expect((await healthOf(runtime)).filter((n) => n.leaving).map((n) => n.name)).toEqual([
+      'farm-1',
+    ]);
+    await runtime.transport.call('replaceFarmNode', {
+      path: { id: 'farm-1' },
+      body: { ...current.body.spec, state: 'active' },
+      ifMatch: retired.body.meta.etag,
+    });
+    expect((await healthOf(runtime)).filter((n) => n.leaving)).toEqual([]);
+  });
+
+  it('is marked in the node list of a kill switch', async () => {
+    const runtime = testRuntime({ roles: ['admin', 'deception'] });
+    await remove(runtime, 'farm-1');
+    const engaged = await runtime.transport.call('engageKillSwitch', {
+      body: { scope: 'twin_farm', reason: 'r' },
+    });
+    const node = (engaged.body.nodes ?? []).find((n) => n.node === 'farm_node:farm-1');
+    expect(node?.leaving).toBe(true);
+    renderApp({ path: paths.killSwitch(engaged.body.id), runtime });
+    const table = await screen.findByRole('table', { name: /Nodes, worst first/ });
+    const row = (await within(table).findByText('Leaving')).closest('tr');
+    expect(row).toHaveTextContent('farm-1');
+  });
+});
+
+describe('Kill standing', () => {
+  const node = (over: Partial<Parameters<typeof nodeRow>[0]> = {}) => ({
+    node: 'farm_node:n',
+    status: 'applied' as const,
+    list_status: 'applied' as string | null,
+    ...over,
+  });
+
+  it('does not confirm a node that could not store its list', () => {
+    const row = nodeRow(node({ list_status: 'unsaved' }));
+    expect(row.confirmed).toBe(false);
+    expect(row.label).toBe('Applied, list unsaved');
+    expect(row.meaning).toMatch(/could not store it/);
+  });
+
+  it('says when a node that is not confirmed was removed', () => {
+    const k = {
+      id: 'ksw',
+      scope: 'global' as const,
+      state: 'engaged' as const,
+      reason: 'r',
+      engaged_at: '2026-12-14T12:00:00Z',
+      engaged_by: 'x',
+      kill_list_generation: 5,
+      nodes: [node({ status: 'silent', leaving: true })],
+    } as unknown as Parameters<typeof standing>[0];
+    expect(standing(k, Date.parse('2026-12-14T12:01:00Z')).detail).toMatch(
+      /deleted or retired node whose machine may still run/,
+    );
+  });
+});
+
+describe('A change that is stored and not published', () => {
+  async function sensor(runtime: TestRuntime) {
+    const res = await runtime.transport.call('listSensors', {
+      query: { limit: 1, sort: 'name' },
+    });
+    const s = res.body.items[0];
+    if (!s) throw new Error('no sensor');
+    return s;
+  }
+
+  it('keeps the server words when 16 publications wait, and the change can be tried again', async () => {
+    const runtime = deception({ faults: ['publication_queue'] });
+    const s = await sensor(runtime);
+    const saved = await runtime.transport.call('replaceSensor', {
+      path: { id: s.id },
+      body: s.spec,
+      ifMatch: s.meta.etag,
+    });
+    expect(saved.body.publication_error).toContain('too many publications are waiting');
+    const user = userEvent.setup();
+    renderApp({ path: paths.desiredState, runtime });
+    await user.click(await screen.findByRole('button', { name: 'Publish' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: /^Publish/ }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'too many publications are waiting; this change is published later',
+    );
+    expect(within(dialog).getByRole('button', { name: /^Publish/ })).toBeEnabled();
+  });
+
+  it('says a persona change did not reach the nodes', async () => {
+    const user = userEvent.setup();
+    const runtime = deception({ faults: ['publication'] });
+    const decoys = await runtime.transport.call('listDecoys', { query: { limit: 100 } });
+    const used = decoys.body.items.find((d) => d.spec.lifecycle === 'active');
+    if (!used) throw new Error('no deployed decoy');
+    renderApp({ path: paths.persona(used.spec.persona), runtime });
+    await user.click(await screen.findByRole('button', { name: 'Edit' }));
+    const dialog = await screen.findByRole('dialog', { name: /^Edit / });
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    const result = await screen.findByRole('alert', { name: 'Not published' });
+    expect(result).toHaveTextContent('Persona saved, but not published.');
+    expect(result).toHaveTextContent('the signer could not be reached');
+  });
+
+  it('says a sensor is deleted and that the nodes do not know it yet', async () => {
+    const user = userEvent.setup();
+    const runtime = deception({ faults: ['publication'] });
+    const s = await sensor(runtime);
+    renderApp({ path: paths.sensor(s.id), runtime });
+    await user.click(await screen.findByRole('button', { name: 'Delete' }));
+    const dialog = await screen.findByRole('dialog', { name: `Delete ${s.spec.name}` });
+    await user.click(within(dialog).getByRole('button', { name: 'Delete' }));
+    expect(
+      await screen.findByText(/the sensor is deleted, but nodes do not know it yet/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(`${s.spec.name} deleted, not published`)).toBeInTheDocument();
+    await expect(runtime.transport.call('getSensor', { path: { id: s.id } })).rejects.toSatisfy(
+      (e) => isApiError(e) && e.status === 404,
+    );
+  });
+});

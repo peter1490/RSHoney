@@ -1,0 +1,190 @@
+/**
+ * What a farm node says it runs, and what a deleted or retired node is still awaited for. The
+ * console repeats the server: it never says a node is fine, nor that it stopped.
+ */
+
+import { Link, useLocation } from 'react-router';
+import type { NodeHealth } from '@/api/schemas';
+import { withGlobalParams } from '@/app/navigation';
+import { paths } from '@/app/paths';
+import { Banner, CopyButton, KeyValues } from '@/components';
+import { formatInt, formatTimestamp } from '@/lib/format';
+import {
+  ageWords,
+  contentFailureWords,
+  decoyFailureWords,
+  documentFailureWords,
+  itemKindWords,
+  sourceWords,
+} from './nodeReport';
+import { styles } from './ui';
+
+/** A content report's desired-state refusals, content problems and unbuilt decoys. */
+function Troubles({ node }: { node: NodeHealth }) {
+  const location = useLocation();
+  const report = node.content?.report;
+  if (!report) return null;
+  const refusals = report.desired_state_problems ?? [];
+  const problems = report.problems ?? [];
+  const failed = report.failed ?? [];
+  return (
+    <>
+      {refusals.length > 0 && (
+        <Banner tone="danger" label="Desired state refused or not kept">
+          <ul className={styles.list} aria-label="Desired state problems">
+            {refusals.map((code) => (
+              <li key={code}>
+                {documentFailureWords(code)} <span className="mono">({code})</span>
+              </li>
+            ))}
+          </ul>
+        </Banner>
+      )}
+      {problems.length > 0 && (
+        <Banner tone="warning" label="Content the node does not hold">
+          <ul className={styles.list} aria-label="Content problems">
+            {problems.map((p, i) => (
+              <li key={`${p.kind}-${p.name}-${i}`}>
+                {itemKindWords(p.kind)} {p.name && <span className="mono">{p.name}</span>}:{' '}
+                {contentFailureWords(p.code)} <span className="mono">({p.code})</span>
+              </li>
+            ))}
+          </ul>
+        </Banner>
+      )}
+      {failed.length > 0 && (
+        <Banner tone="warning" label="Decoys not built as published">
+          <ul className={styles.list} aria-label="Decoys not built">
+            {failed.map((f, i) => (
+              <li key={`${f.decoy}-${i}`}>
+                Decoy{' '}
+                <Link to={withGlobalParams(paths.decoy(f.decoy), location.search)}>{f.decoy}</Link>:{' '}
+                {decoyFailureWords(f.code)} <span className="mono">({f.code})</span>
+              </li>
+            ))}
+          </ul>
+        </Banner>
+      )}
+    </>
+  );
+}
+
+/** A farm node's content report: age, generations, releases in use and what went wrong. */
+export function NodeContentDetail({ node }: { node: NodeHealth }) {
+  const location = useLocation();
+  const content = node.content;
+  if (!content) return <p className={styles.muted}>No content report from this node.</p>;
+  const report = content.report;
+  const releases = report.releases ?? [];
+  const age = node.content_age_seconds;
+  const unrecorded = content.unrecorded ?? 0;
+  return (
+    <div className={styles.stack}>
+      <Troubles node={node} />
+      <KeyValues
+        label="Content report"
+        items={[
+          [
+            'Reported',
+            `${formatTimestamp(content.reported_at)}${
+              age === null || age === undefined ? '' : `, ${ageWords(age)}`
+            }`,
+          ],
+          [
+            'Desired state applied and kept',
+            report.desired_generation == null
+              ? 'None reported'
+              : `Generation ${formatInt(report.desired_generation)}`,
+          ],
+          [
+            'Content catalogue held',
+            report.local_content
+              ? 'None: it takes no personas or releases from the control plane'
+              : report.catalogue_generation == null
+                ? 'None reported'
+                : `Generation ${formatInt(report.catalogue_generation)}`,
+          ],
+          ...(report.labelled_only
+            ? ([['Decoys it serves', 'Only those labelled for it']] as [string, string][])
+            : []),
+          ...(content.recorded_at
+            ? ([['Last change written to the audit log', formatTimestamp(content.recorded_at)]] as [
+                string,
+                string,
+              ][])
+            : []),
+          ...(unrecorded > 0
+            ? ([['Changes with no record of their own', `${formatInt(unrecorded)} since then`]] as [
+                string,
+                string,
+              ][])
+            : []),
+        ]}
+      />
+      {releases.length === 0 ? (
+        <p className={styles.muted}>It reports no release in use.</p>
+      ) : (
+        <table className={styles.table}>
+          <caption className={styles.muted}>Releases it says it runs</caption>
+          <thead>
+            <tr>
+              <th scope="col">Profile</th>
+              <th scope="col">Source</th>
+              <th scope="col">Decoys</th>
+              <th scope="col">Manifest SHA-256</th>
+            </tr>
+          </thead>
+          <tbody>
+            {releases.map((r, i) => (
+              <tr key={`${r.profile}-${i}`}>
+                <th scope="row" className="mono">
+                  {r.profile}
+                </th>
+                <td>{sourceWords(r.source)}</td>
+                <td>
+                  {r.decoys.map((d, j) => (
+                    <span key={d}>
+                      {j > 0 && ', '}
+                      <Link to={withGlobalParams(paths.decoy(d), location.search)}>{d}</Link>
+                    </span>
+                  ))}
+                  {r.decoys.length === 0 && '—'}
+                </td>
+                <td>
+                  <span className="mono">{r.bundle_sha256.slice(0, 12)}…</span>{' '}
+                  <CopyButton value={r.bundle_sha256} label={`Copy SHA-256 of ${r.profile}`} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
+/**
+ * What a deleted or retired node that may still run is awaited for, in the server's words, and
+ * what a person can do about it.
+ */
+export function LeavingStanding({ node }: { node: NodeHealth }) {
+  return (
+    <div className={styles.stack}>
+      <p style={{ margin: 0 }}>
+        <strong>{node.name} has not stopped as far as the server knows.</strong> Its machine may
+        still run.
+      </p>
+      <ul className={styles.list} aria-label={`What is awaited from ${node.name}`}>
+        {node.reasons.map((r, i) => (
+          <li key={i}>{r}</li>
+        ))}
+      </ul>
+      <p style={{ margin: 0 }}>
+        Revoking its credential does not stop the machine: it can then no longer be told anything. A
+        machine that still runs keeps what it holds and stops everything a day after its last kill
+        list. Revoke it for a dead or captured machine, and stop the machine itself if you need it
+        stopped now.
+      </p>
+    </div>
+  );
+}

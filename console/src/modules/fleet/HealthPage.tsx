@@ -2,10 +2,21 @@ import { useMemo } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import type { DecoyBurnHealth, NodeHealth } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { Card, ErrorState, KeyValues, Page, PageHeader, Skeleton, StatTile } from '@/components';
+import {
+  Badge,
+  Card,
+  ErrorState,
+  KeyValues,
+  Page,
+  PageHeader,
+  Skeleton,
+  StatTile,
+} from '@/components';
 import { BarList, DataTable, type ColumnDef } from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useFleetHealth } from './data';
+import { LeavingStanding } from './NodeContent';
+import { reportSummary, reportTroubles } from './nodeReport';
 import {
   BurnBadge,
   ExposureBadge,
@@ -133,7 +144,27 @@ function decoyColumns(link: (to: string) => string): ColumnDef<DecoyBurnHealth>[
 
 function nodeColumns(): ColumnDef<NodeHealth>[] {
   return [
-    { id: 'name', header: 'Node', value: (n) => n.name, width: 200, required: true },
+    {
+      id: 'name',
+      header: 'Node',
+      value: (n) => n.name,
+      cell: (n) => (
+        <>
+          {n.name}
+          {n.leaving && (
+            <>
+              {' '}
+              <Badge tone="danger" title="Deleted or retired: its machine may still run">
+                Leaving
+              </Badge>
+            </>
+          )}
+        </>
+      ),
+      exportValue: (n) => (n.leaving ? `${n.name} (leaving)` : n.name),
+      width: 240,
+      required: true,
+    },
     {
       id: 'kind',
       header: 'Kind',
@@ -175,13 +206,40 @@ function nodeColumns(): ColumnDef<NodeHealth>[] {
       width: 170,
     },
     {
+      id: 'content',
+      header: 'Node report',
+      value: (n) => reportSummary(n),
+      width: 260,
+    },
+    {
       id: 'reasons',
       header: 'Why',
       value: (n) => n.reasons.join('; '),
-      width: 300,
+      width: 420,
       sortable: false,
     },
   ];
+}
+
+/** A key per row: a node that is leaving may share its name with a registered one. */
+export function nodeKeys(nodes: readonly NodeHealth[]): Map<NodeHealth, string> {
+  const seen = new Map<string, number>();
+  const keys = new Map<NodeHealth, string>();
+  for (const n of nodes) {
+    const base = `${n.kind}:${n.id}${n.leaving ? ':leaving' : ''}`;
+    const k = seen.get(base) ?? 0;
+    seen.set(base, k + 1);
+    keys.set(n, k === 0 ? base : `${base}:${k}`);
+  }
+  return keys;
+}
+
+function nodeTone(n: NodeHealth): 'danger' | 'warning' | null {
+  if (n.leaving || n.status === 'down') return 'danger';
+  const troubles = n.content ? reportTroubles(n.content.report) : [];
+  if (n.content?.report.desired_state_problems?.length) return 'danger';
+  if (n.status === 'stale' || n.status === 'lagging' || troubles.length > 0) return 'warning';
+  return null;
 }
 
 /**
@@ -200,6 +258,8 @@ export function HealthPage() {
     [location.search],
   );
   const nodeCols = useMemo(() => nodeColumns(), []);
+  const keys = useMemo(() => nodeKeys(h?.nodes ?? []), [h]);
+  const leaving = useMemo(() => (h?.nodes ?? []).filter((n) => n.leaving), [h]);
   const burnLink = (b: string) => link(`${paths.fleet}?burn=${encodeURIComponent(b)}`);
 
   return (
@@ -248,7 +308,26 @@ export function HealthPage() {
               value={h.totals.nodes_degraded}
               attentionWhenNonZero
             />
+            <StatTile label="Nodes leaving" value={leaving.length} attentionWhenNonZero />
           </div>
+          {leaving.length > 0 && (
+            <Card
+              title="Leaving nodes"
+              subtitle="Deleted or retired farm nodes whose machine may still run."
+            >
+              <div className={styles.stack}>
+                {leaving.map((n) => (
+                  <section key={keys.get(n)} aria-label={`Leaving node ${n.name}`}>
+                    <p style={{ margin: 0 }}>
+                      <Link to={link(paths.farmNode(n.id))}>{n.name}</Link>{' '}
+                      <NodeHealthBadge status={n.status} />
+                    </p>
+                    <LeavingStanding node={n} />
+                  </section>
+                ))}
+              </div>
+            </Card>
+          )}
           <div className={styles.grid2}>
             <Card title="Zones" subtitle="A zone is a sensor group; farm nodes form their own.">
               <table className={styles.table}>
@@ -328,14 +407,8 @@ export function HealthPage() {
             stateKey="n"
             rows={h.nodes}
             columns={nodeCols}
-            rowKey={(n) => `${n.kind}:${n.id}`}
-            rowTone={(n) =>
-              n.status === 'down'
-                ? 'danger'
-                : n.status === 'stale' || n.status === 'lagging'
-                  ? 'warning'
-                  : null
-            }
+            rowKey={(n) => keys.get(n) ?? `${n.kind}:${n.id}`}
+            rowTone={nodeTone}
             onRowActivate={(n) =>
               navigate(link(n.kind === 'farm_node' ? paths.farmNode(n.id) : paths.sensor(n.id)))
             }
