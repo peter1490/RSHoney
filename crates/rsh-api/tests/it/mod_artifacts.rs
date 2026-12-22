@@ -498,11 +498,12 @@ async fn sharing_needs_an_established_partner_and_sends_nothing_by_default() {
         c.check("shareArtifact", &r);
     }
 
-    // Everything in order, but no CTI connector: audited, refused, nothing sent.
+    // Everything in order, but no CTI connector: refused as not configured, nothing sent.
     let before = h.audit.records().len();
     let r = share(&h, &sample, &ann, &tag, ok.clone()).await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
-    assert_eq!(r.code(), "policy_violation");
+    assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED, "{}", r.text());
+    assert_eq!(r.code(), "not_configured");
+    assert_eq!(r.json["capability"], "cti_sharing");
     assert!(r.text().contains("nothing was sent"));
     c.check("shareArtifact", &r);
     let new: Vec<_> = h.audit.records().into_iter().skip(before).collect();

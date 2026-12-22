@@ -152,7 +152,8 @@ pub fn register(r: &mut Registrar) {
         .body::<ShareRequest>()
         .body_example(json!({"destination": "national-cert", "reason": "New loader family seen on the store network", "tlp": "amber"}))
         .ok::<ShareRecord>(202, "Sent.")
-        .errors(&[ErrorCode::PolicyViolation, ErrorCode::Conflict]),
+        .errors(&[ErrorCode::PolicyViolation, ErrorCode::Conflict])
+        .error(crate::error::ErrorCode::NotConfigured),
         share,
     );
     r.add(
@@ -185,7 +186,10 @@ pub struct ShareDestinations {
 
 async fn list_destinations(ctx: Ctx) -> Result<Json<ShareDestinations>, ApiError> {
     let settings = ctx.port::<ShareSettings>()?;
-    let connector_configured = ctx.port::<dyn CtiSink>()?.configured();
+    let connector_configured = ctx
+        .state
+        .port::<dyn CtiSink>()
+        .is_some_and(|sink| sink.configured());
     Ok(Json(ShareDestinations {
         destinations: settings.destinations.iter().take(1000).cloned().collect(),
         connector_configured,
@@ -655,6 +659,8 @@ async fn share_checks(
     check_text("destination", &body.destination, 1, 64)?;
     check_text("reason", &body.reason, 10, 1000)?;
     let case_id = check_case(&body.case_id)?;
+    // Before anyone is asked to approve a share nothing could send.
+    ctx.port::<dyn CtiSink>()?;
     let settings = ctx.port::<ShareSettings>()?;
     let dest = settings
         .destinations
@@ -756,8 +762,7 @@ async fn perform_share(
         .send(&bundle)
         .await
         .map_err(|e| match e {
-            CtiError::Disabled => ApiError::new(ErrorCode::PolicyViolation)
-                .detail("no CTI platform is configured; nothing was sent"),
+            CtiError::Disabled => ApiError::not_configured(crate::inventory::CTI_SHARING),
             CtiError::Refused(m) => {
                 tracing::warn!(error = %m, destination = %dest.id, "CTI platform refused a bundle");
                 ApiError::new(ErrorCode::PolicyViolation)

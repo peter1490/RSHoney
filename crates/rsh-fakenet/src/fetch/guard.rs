@@ -10,6 +10,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::Cidr;
+
 /// Why an address may never be contacted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,17 +76,25 @@ pub struct ForbiddenAddress {
     pub range: ForbiddenRange,
 }
 
-/// Well-known cloud instance-metadata endpoints. All of them are also inside a forbidden
-/// range; listing them gives a precise reason in the logs.
-const METADATA_V4: [Ipv4Addr; 4] = [
+/// Fixed addresses of cloud platform services: instance metadata, credentials, the host's
+/// agent. All but Azure's WireServer are also inside a forbidden range, where listing them
+/// gives a precise reason in the logs; 168.63.129.16 looks like any public address and is
+/// forbidden by this list alone.
+const METADATA_V4: [Ipv4Addr; 6] = [
+    Ipv4Addr::new(168, 63, 129, 16), // Azure WireServer (platform agent, DNS)
     Ipv4Addr::new(169, 254, 169, 254), // AWS, Azure, GCP, OpenStack, Oracle
-    Ipv4Addr::new(169, 254, 170, 2),   // AWS ECS task metadata
+    Ipv4Addr::new(169, 254, 170, 2), // AWS ECS task metadata
+    Ipv4Addr::new(169, 254, 170, 23), // AWS EKS Pod Identity
     Ipv4Addr::new(100, 100, 100, 200), // Alibaba Cloud
-    Ipv4Addr::new(192, 0, 0, 192),     // Oracle Cloud (legacy)
+    Ipv4Addr::new(192, 0, 0, 192),   // Oracle Cloud (legacy)
 ];
 
-/// AWS IPv6 instance-metadata endpoint `fd00:ec2::254`.
-const METADATA_V6: [Ipv6Addr; 1] = [Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)];
+/// The same over IPv6, all inside unique-local space.
+const METADATA_V6: [Ipv6Addr; 3] = [
+    Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254), // AWS instance metadata
+    Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023), // AWS EKS Pod Identity
+    Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254), // Google Compute Engine
+];
 
 const fn v4(a: u8, b: u8, c: u8, d: u8, prefix: u8, range: ForbiddenRange) -> V4Rule {
     V4Rule {
@@ -143,7 +153,7 @@ const fn v6(segments: [u16; 8], prefix: u8, range: ForbiddenRange) -> V6Rule {
 /// IPv6 ranges forbidden inside global unicast `2000::/3` (everything outside it is
 /// forbidden anyway). Teredo and 6to4 embed IPv4 addresses and could tunnel to private
 /// space, so they are refused outright.
-const V6_GLOBAL_RULES: [V6Rule; 5] = [
+const V6_GLOBAL_RULES: [V6Rule; 6] = [
     v6([0x2001, 0, 0, 0, 0, 0, 0, 0], 32, ForbiddenRange::Teredo),
     v6(
         [0x2001, 0xdb8, 0, 0, 0, 0, 0, 0],
@@ -156,6 +166,12 @@ const V6_GLOBAL_RULES: [V6Rule; 5] = [
         ForbiddenRange::ProtocolAssignments,
     ),
     v6([0x2002, 0, 0, 0, 0, 0, 0, 0], 16, ForbiddenRange::SixToFour),
+    // AS112 direct delegation, as its IPv4 counterpart.
+    v6(
+        [0x2620, 0x4f, 0x8000, 0, 0, 0, 0, 0],
+        48,
+        ForbiddenRange::Reserved,
+    ),
     v6(
         [0x3fff, 0, 0, 0, 0, 0, 0, 0],
         20,
@@ -169,6 +185,62 @@ fn in_v4(addr: u32, net: u32, prefix: u8) -> bool {
 
 fn in_v6(addr: u128, net: u128, prefix: u8) -> bool {
     addr & crate::config::mask128(prefix) == net
+}
+
+const NAT64: u128 = 0x0064_ff9b_u128 << 96;
+const MAPPED: u128 = 0xffff_u128 << 32;
+
+/// `ip` and every IPv4 address written inside it: IPv4-mapped, IPv4-compatible,
+/// IPv4-translated, NAT64 (`64:ff9b::/96`), 6to4 and Teredo (server and client).
+fn forms(ip: IpAddr) -> impl Iterator<Item = IpAddr> {
+    let embedded = match ip {
+        IpAddr::V4(_) => [None, None],
+        IpAddr::V6(a) => {
+            let n = u128::from(a);
+            let low = Ipv4Addr::from(n as u32);
+            if in_v6(n, MAPPED, 96)
+                || in_v6(n, NAT64, 96)
+                || in_v6(n, 0xffff_u128 << 48, 96)
+                || (in_v6(n, 0, 96) && n > 1)
+            {
+                [Some(low), None]
+            } else if in_v6(n, 0x2002_u128 << 112, 16) {
+                [Some(Ipv4Addr::from((n >> 80) as u32)), None]
+            } else if in_v6(n, 0x2001_u128 << 112, 32) {
+                [
+                    Some(Ipv4Addr::from((n >> 64) as u32)),
+                    Some(Ipv4Addr::from(!(n as u32))),
+                ]
+            } else {
+                [None, None]
+            }
+        }
+    };
+    std::iter::once(ip).chain(embedded.into_iter().flatten().map(IpAddr::V4))
+}
+
+/// A block, and the IPv4 block it is when written as IPv4-mapped or NAT64 addresses.
+fn block_forms(block: Cidr) -> impl Iterator<Item = Cidr> {
+    let v4 = match block.network {
+        IpAddr::V6(a) if block.prefix >= 96 => {
+            let n = u128::from(a);
+            (in_v6(n, MAPPED, 96) || in_v6(n, NAT64, 96))
+                .then(|| Cidr::new(Ipv4Addr::from(n as u32).into(), block.prefix - 96))
+                .flatten()
+        }
+        _ => None,
+    };
+    std::iter::once(block).chain(v4)
+}
+
+/// Whether a deny list holds `ip`, however either of them is written: an IPv4 block also
+/// denies the IPv6 addresses that carry one of its addresses, and the reverse. For deny lists
+/// only: an allow list read this way would let an address in that merely embeds an allowed
+/// one.
+pub(crate) fn denied(blocks: &[Cidr], ip: IpAddr) -> bool {
+    blocks
+        .iter()
+        .any(|b| block_forms(*b).any(|b| forms(ip).any(|a| b.contains(a))))
 }
 
 /// Checks an address against the hard rules.
@@ -372,6 +444,8 @@ mod tests {
             ("2001:2::1", Some(ProtocolAssignments)),
             ("2002:c0a8:101::1", Some(SixToFour)),
             ("3fff::1", Some(Documentation)),
+            ("2620:4f:8000::1", Some(Reserved)),
+            ("2620:4f:8001::1", None),
             ("4000::1", Some(NotGlobalUnicast)),
             ("1::1", Some(NotGlobalUnicast)),
             ("2606:4700:4700::1111", None),
@@ -380,6 +454,76 @@ mod tests {
         ];
         for (addr, expected) in table {
             assert_eq!(range(addr), *expected, "{addr}");
+        }
+    }
+
+    #[test]
+    fn platform_addresses_outside_the_reserved_ranges() {
+        for a in [
+            "168.63.129.16",
+            "169.254.170.23",
+            "fd00:ec2::23",
+            "fd20:ce::254",
+            "::ffff:168.63.129.16",
+            "64:ff9b::168.63.129.16",
+        ] {
+            assert_eq!(range(a), Some(CloudMetadata), "{a}");
+        }
+        for a in ["168.63.129.17", "168.63.129.15"] {
+            assert_eq!(range(a), None, "{a}");
+        }
+    }
+
+    fn blocks(list: &[&str]) -> Vec<Cidr> {
+        list.iter().map(|s| s.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_deny_list_holds_an_address_however_it_is_written() {
+        let v4 = blocks(&["93.184.0.0/16"]);
+        for a in [
+            "93.184.215.14",
+            "::ffff:93.184.215.14",
+            "::93.184.215.14",
+            "::ffff:0:93.184.215.14",
+            "64:ff9b::93.184.215.14",
+            "2002:5db8:d70e::1",
+            // Teredo: the server, then the client with its bits inverted.
+            "2001:0:5db8:d70e::1",
+            "2001:0:808:808:0:0:a247:28f1",
+        ] {
+            assert!(denied(&v4, a.parse().unwrap()), "{a}");
+        }
+        for a in [
+            "93.185.0.1",
+            "64:ff9b::93.185.0.1",
+            "2002:5db9::1",
+            "2606:4700::5db8:d70e",
+            "::1",
+        ] {
+            assert!(!denied(&v4, a.parse().unwrap()), "{a}");
+        }
+        // Written as IPv6, the block denies the IPv4 address too.
+        for block in ["::ffff:93.184.0.0/112", "64:ff9b::5db8:0/112"] {
+            let list = blocks(&[block]);
+            assert!(denied(&list, "93.184.215.14".parse().unwrap()), "{block}");
+            assert!(!denied(&list, "93.185.0.1".parse().unwrap()), "{block}");
+        }
+        assert!(!denied(
+            &blocks(&["::/1"]),
+            "93.184.215.14".parse().unwrap()
+        ));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn any_address_and_block(a in proptest::num::u128::ANY, b in proptest::num::u128::ANY, p in 0u8..=128) {
+            let ip = IpAddr::V6(Ipv6Addr::from(a));
+            let list: Vec<Cidr> = Cidr::new(Ipv6Addr::from(b).into(), p).into_iter().collect();
+            let _ = denied(&list, ip);
+            // A block holding the address itself always denies it.
+            let own: Vec<Cidr> = Cidr::new(ip, p).into_iter().collect();
+            proptest::prop_assert!(denied(&own, ip));
         }
     }
 

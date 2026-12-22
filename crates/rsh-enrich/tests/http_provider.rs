@@ -73,6 +73,8 @@ fn enricher(provider: HttpJsonProvider, policy: ProviderPolicy, env: Arc<TestEnv
     let cfg = EnrichConfig {
         providers: ProvidersConfig {
             enabled: true,
+            // The documentation addresses stand in for public sources here.
+            send_documentation: true,
             ..ProvidersConfig::default()
         },
         ..EnrichConfig::default()

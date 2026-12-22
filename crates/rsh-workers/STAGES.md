@@ -13,11 +13,15 @@ pub const SPEC: StageSpec = StageSpec { name: "attribute", … };
 pub fn registration() -> StageRegistration { … }
 ```
 
-and one line in the registry, `src/stages/mod.rs`:
+and two lines in the registry, `src/stages/mod.rs`:
 
 ```rust
-stages! { ingest, normalise, enrich, credentials, sessionise, visits, attribute, … }
+pub mod attribute;
+…
+registry! { ingest, normalise, enrich, credentials, sessionise, visits, attribute, … }
 ```
+
+The module is declared outside the macro so that `cargo fmt` reaches its files.
 
 Nothing else changes. Registry order only breaks ties between stages that have no ordering
 constraint between them. Outside this crate (tests, another binary), the same registration can
@@ -94,6 +98,7 @@ pub struct WorkItem {
     pub hints: PartitionHints,       // producer, source, session, decoy
     pub annotations: Annotations,    // everything earlier stages computed (below)
     pub derived: Vec<Derived>,       // records to write besides the event
+    pub replayed: bool,              // an earlier run may have processed this message
     …
 }
 ```
@@ -152,8 +157,11 @@ feed.
   table, namespace `rsh-workers/<kind>/<shard>`, key the SHA-256 of the record's entity. The
   document holds the tagged record JSON (only its digest and length above 1 MiB), so nothing
   is lost when no typed table exists. `Session` and `Visit` documents are versioned (the
-  highest `version` wins, compare-and-set); every other record is written once under its
-  idempotency key.
+  highest `version` wins, compare-and-set; a `superseded` visit replaces only a document that
+  exists); every other record is written once under its idempotency key. A replay after a
+  crash may process messages in another order, so a version must not be a count of what was
+  processed: derive it from what the record contains (sessions and visits raise it to the
+  latest arrival).
 - Some records are also *projected* onto rsh-store's typed entities (alerts, actors,
   campaigns, actor links, honeytoken trips, published indicators, objects), with idempotent
   ids derived from the record's own keys and read-merge-write with optimistic concurrency.
@@ -208,10 +216,21 @@ instance sequentially, so per-lane state needs no locking. Consecutive stages wi
 partition form one segment; a change of partition inserts a merge that restores input order
 first. A `Single` stage is a throughput ceiling: keep it cheap.
 
-The lane clock is event time, not wall time: use the event's timestamp (or
-`sessionise::activity_time`, which falls back to ingestion time for flagged clocks) for windows,
-and `on_tick` (every `tick_interval_ms`, with `cx.now()`) to expire what quiet keys leave
-open. Late and out-of-order events exist: decide explicitly what they do to your windows.
+Two times matter, and they are not the same:
+
+- **What happened** is the event's time (`sessionise::activity_time`: the timestamp, or the
+  ingestion time for flagged clocks). Summaries, durations and detector windows use it.
+- **How far the lane has got** is bus time: when the lane's items reached the bus
+  (`sessionise::arrival_time`). Anything that ends because nothing more arrived (a session, a
+  visit, a cluster window) expires on it. A farm that was cut off, or a backlog the workers
+  drain, delivers old events late; on event time they would end what they belong to after its
+  first event.
+
+Never expire on `cx.now()` in `on_tick`. The lane may still have older messages to process.
+Use `cx.tick_floor_ms()`: the bus time the lane is known to have reached (the wall clock only
+while the source is idle and nothing waits). Bus stamps do not change on redelivery, so a
+replay expires the same things. Late and out-of-order events exist: decide explicitly what
+they do to your windows.
 
 ## 6. Keeping state
 

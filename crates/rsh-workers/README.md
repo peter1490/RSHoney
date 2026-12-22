@@ -54,6 +54,14 @@ cluster → malware → alert → publish`. Every stage is always built; an anal
   records with the same keys. Messages are acknowledged only after an aligned checkpoint: sinks
   flushed, then stage snapshots committed to the `StateBackend`. Redeliveries already covered
   by a checkpoint are recognised and acknowledged without reprocessing.
+- **Reprocessing after a crash.** Redelivered messages may be processed in another order than
+  the first time (farms are served in turn), so what the crashed run stored is brought in line.
+  Session and visit versions are raised to the latest arrival they contain. A visit takes its
+  id from the first session processed, so a replay also closes the other identifiers the
+  crashed run could have used (`close_reason` `superseded`, no sessions; only where a row
+  exists), and its visit records outrank the crashed run's. An alert about one session takes
+  its id from its dedup key, so a second close is the same alert. `tests/it/crash_sim.rs` checks
+  sessions, visits and alerts under kills; what can stay behind is under "Known gaps".
 - **Back-pressure, bounded memory.** Count and byte permits at admission, bounded queues
   between every pair of tasks, request-driven fetching. A failing sink retries with back-off
   and never drops; the pipeline stops fetching until it recovers.
@@ -91,7 +99,7 @@ cluster → malware → alert → publish`. Every stage is always built; an anal
 | `DerivedRecord` | Typed rsh-store entity | Generic form (document kind, mode) |
 |---|---|---|
 | `Session` | `sessions` row (id = the session id; `capture_sha256` = the recording manifest digest the close event names; a later version replaces an earlier one; the highest alert severity, the resolved actor and the capture are kept; without a resolved actor, the actor the cluster stage made the session a `member` of, the latest membership winning, also when the link is written after the row), and an `objects` row per valid file digest | `session`, versioned by `summary.version` |
-| `Visit` | `visits` row (unique `visit_key`, versioned) | `visit`, versioned |
+| `Visit` | `visits` row (unique `visit_key`, versioned; found by that key, so an earlier event arriving late updates it; a `superseded` record only closes a row that exists) | `visit`, versioned (`superseded`: replaces, never creates) |
 | `Finding` (cluster: actor and campaign changes) | `actors`, `actor_links`, `campaigns`, and a `findings` row | `finding`, once |
 | `Finding` (malware `malware_analysis`) | `objects` (size, severity, `flagged`), and a `findings` row | `finding`, once |
 | `Finding` (other stages) | `findings` row, once (detail capped at 16 KiB) | `finding`, once |
@@ -199,10 +207,11 @@ source:
 pipeline:                             # PipelineConfig; defaults shown
   lanes: 4
   queue_capacity: 64
-  in_flight_max: 1024
+  in_flight_max: 1024                  # lowered below every consumer's max_ack_pending
   in_flight_bytes_max: 67108864
   checkpoint_interval_ms: 1000
   tick_interval_ms: 1000
+  redelivery_wait_ms: 30000           # after a restart; see "Assumed" (lane clocks)
 state: { kind: store, name: workers, chunk_bytes: 524288 }  # store | kv | file | memory
 sinks:
   events:  { kind: store }                    # store | jsonl | memory | none
@@ -245,7 +254,7 @@ stages:
     defaults_file: ...
   sessionise:  { inactivity_secs: 900, connection_grace_secs: 60, max_duration_secs: 86400,
                  update_interval_ms: 5000 }
-  visits:      { gap_secs: 1800 }
+  visits:      { gap_secs: 1800, max_open_per_source: 4 }
   novelty:
     deltas: { interval_ms: 300000, max_pending: 4 }  # lane hand-over cadence
     verdicts:                         # analysts' verdicts from rsh-api (needs the store)
@@ -342,7 +351,7 @@ services.insert(job.sink());                        // Arc<dyn DeltaSink>: the l
 let task = job.clone().spawn(cancel.clone());       // merges every interval_ms
 job.flush().await?;                                 // -> FlushReport { merged, duplicates, .. }
 // Analysts' verdicts for the novelty lanes; app::store_services inserts it with the store
-services.insert(NoveltyVerdictStore(backends.docs.clone()));  // Arc<dyn ActorStateStore>
+services.insert(NoveltyVerdictStore(backends.docs.clone()));  // Arc<dyn CasActorStateStore>
 // config: stages.novelty.verdicts = VerdictFeedConfig (namespace VERDICTS_NAMESPACE)
 app::check_reachability(&cfg, env).await;           // -> Vec<Reach { what, ok, detail }>
 
@@ -383,11 +392,21 @@ indicators and objects, hostile records through the mapping (proptest), throughp
 trips; a quarantine reason per malformed class; a stage added through the registry and a
 contained panic; the checkpoint-committed hook; throughput floor; replay idempotence),
 `resilience` (random kills and restarts compared with an uninterrupted run; snapshots; a
-stalled sink stops consumption with bounded memory), `sessions`, `props`, `jetstream` (a real
+stalled sink stops consumption with bounded memory), `sessions`, `session_clock` (farms cut
+off for an hour and for two days beside a live one, a stopped worker's backlog, a crash with
+unacknowledged messages, forgotten sessions, identical replay, a snapshot without arrival
+times, an idle answer from before a pause), `two_farms`, `tick_floor` (each condition under
+which a tick may take the present for its floor), `crash_sim` (seeded kills, stops and
+checkpoint failures, visits and alerts checked afterwards; `RSH_CRASH_SIM_SEED=7` or
+`=100..200` tries other seeds), `store_rows`, `props`, `jetstream` (a real
 NATS JetStream in Docker), and one module per analysis stage (`stage_attribute`,
 `stage_novelty`, `stage_cluster`, `stage_malware`, `stage_alert`, `stage_publish`). Log
 capture is one process-wide subscriber (`support::logs()`, debug and above;
 `RSH_WORKERS_TEST_LOG=trace` widens it) with the binary's filter.
+
+Unit tests beside the code (`cargo test --lib`) cover, among others, the cluster operation
+queue, alert state persistence, the list fetcher, the feature trackers, signed packages and
+the orphan sweep.
 
 **End to end** (`e2e::bus_to_store_on_the_doubles`, always; `e2e::bus_to_store_on_real_backends`
 when the dev stack's pinned ClickHouse, PostgreSQL and RustFS images are present locally):
@@ -412,14 +431,25 @@ and one stack runs at a time (`support::docker::stack_lock`). Images are never p
 
 ## Verified and assumed
 
-Verified by tests in this crate: the guarantees above, against the in-memory bus and against a
-real JetStream 2.12 server (provisioning, consumption, dead-letter payload and detail,
-KV-backed checkpoints, published derived subjects, restart without redelivery); the store
-sinks against rsh-store's in-memory doubles, and once against ClickHouse 26.8, PostgreSQL 18.7
-and RustFS 1.0.7 of the dev stack (the end-to-end run, all checks passing except the final
-secret scan, which found the bus client's trace-level frame log; the cap described under
-"Operations endpoint" was added then, and the images were removed from this machine before
-the run could be repeated).
+Verified by tests in this crate (last full run 2026-12-21, Linux x86_64):
+
+- the guarantees above, against the in-memory bus and against a real JetStream 2.12 server
+  (provisioning, consumption, dead-letter payload and detail, KV-backed checkpoints, published
+  derived subjects, restart without redelivery);
+- the end-to-end run against the store doubles, and against ClickHouse 26.8, PostgreSQL 18.7,
+  RustFS 1.0.7 and NATS 2.12 containers, every check passing, the final secret scan included;
+- independence from the calendar: fixtures are pinned to 2026-12-14, the in-process bus runs
+  on a `harness::ScenarioClock`, runs over a real server (which stamps the real time) set
+  ingest's clock bounds and the stores' retention wide, and one end-to-end scenario runs with
+  a bus clock a year ahead. Events held back for more than `ingest.clock_past_secs` are
+  flagged, count from their ingest time, and their sessions still close;
+- with a test each that could fail: the cluster operation queue (cursor, restart, write-back
+  failures), alert state persistence (warm reload, refused writes) and digests, the
+  attribution feature trackers across a restart, the list fetcher against a local TLS server
+  (HTTPS only, no redirect, size and time limits), delivery state on disk across a crash,
+  signed packages, the orphan sweep and the novelty verdict feed. Except for the delivery
+  state and the list fetcher these use rsh-store's in-memory doubles; the same store calls
+  (revisions, key paging) are checked against PostgreSQL by rsh-store's own suite.
 
 Assumed, not verified against a production system:
 - The farm sets `event.sequence` per producer and the `Rsh-Producer-Id` header; without
@@ -434,8 +464,22 @@ Assumed, not verified against a production system:
 - Actors created from cluster changes get confidence 0.5; `campaign_ended` sets a campaign
   `dormant` (an analyst closes it); an alert row's id derives from the alert id and its first
   firing time.
-- Lane clocks advance with event time; ticks use `max(lane clock, now − tick_lag)` so a quiet
-  lane still closes sessions; live-feed updates are flushed on ticks with the wall clock.
+- Lane clocks of sessionise, visits and cluster advance with bus time (`event.ingested`,
+  stamped where the message enters the bus), that of alert with event time. Producers are
+  served in turn, so bus time is the oldest stamp still waiting for admission or deferred,
+  else the newest one fetched. A tick raises the clocks to the *tick floor* less
+  `tick_lag_secs`: the wall clock while the last fetch found nothing and nothing waits for
+  admission, else that bus time. A session or
+  visit therefore ends when bus time passes its last arrival plus `inactivity_secs`, however
+  old its events are; `max_duration_secs` and the summaries use event time. After a restart
+  from a checkpoint the source is not trusted as idle for `pipeline.redelivery_wait_ms`
+  (30 s, raised to the longest `ack_wait` of the configured consumers), while unacknowledged
+  messages come back. An idle answer is believed for twice the fetch wait plus 5 s after it was
+  asked for, so that the first tick after a pause of the process does not take the present for
+  its floor. Live-feed updates are flushed on ticks with the wall clock.
+- The workers' clock and the bus server's agree to well within `inactivity_secs`: the tick
+  floor of an idle source is the workers' clock, the arrivals it is compared with are the
+  server's.
 - The system DNS resolver is used for the full enrichment path only when configured
   (`full.system_resolver: true`); otherwise the full path runs only with configured providers.
 
@@ -448,7 +492,7 @@ Assumed, not verified against a production system:
   removed by the orphan sweep (`state.{kv,store}.orphan_sweep`: every 100 commits by
   default, first commit after start included, listing bounded by `max_keys`, deletes by
   `max_deletes`, counters `rsh_workers_checkpoint_orphan_*`). A bus bucket whose `KvStore`
-  cannot list keys (`Unsupported`) is not swept. The sweep runs inside the commit, so a
+  cannot list keys by cursor (`keys_after`: `Unsupported`) is not swept. The sweep runs inside the commit, so a
   large namespace delays that commit by up to `list_timeout_ms` plus the deletes. The file
   backend writes whole checkpoints.
 - The credentials stage checkpoints rsh-credintel's own snapshot (`format: credentials/2`).
@@ -456,20 +500,39 @@ Assumed, not verified against a production system:
   checkpoints of the earlier format are replayed through the bounded ring
   (`replay_records`). Pepper `rotation` is checked against the key file's pepper ids at
   start only.
-- The cluster stage's analyst queue (`cluster_ops` documents) is listed with rsh-store's
-  `keys(namespace, limit)`, which has no cursor: settled documents get a TTL
-  (`settled_ttl_secs`, 30 days) and are remembered (bounded), and a listing that reaches
-  `max_keys_per_poll` is reported (`ops_listing_truncated`). Operations are applied at most
-  once (outcomes held in the checkpoint, written back after it commits); the rsh-api side
-  that writes the documents is not part of this crate.
+- **Several consumers or streams.** They are read in turn, one batch each, and the lane clock
+  counts only what has been fetched and is waiting or deferred. Where one consumer is far
+  behind another and what was fetched from it is already processed, the clock can pass what
+  it still holds, which then finds its session or visit ended. The later events start a new
+  epoch or update the closed summary (`late_events`).
+- **A replay in another order.** What the crashed run stored and the replay does not write
+  again stays: actor links; an actor's higher `cluster_revision` tag, until the engine passes
+  it (an operation that expects that revision is refused as stale); a campaign's status from a
+  later event time than any change the replay makes. Both rows keep the highest value on
+  purpose, so that writing old records again, as `rsh-workers replay` does, changes nothing.
+  Also findings and
+  documents written once under an engine sequence number (cluster changes; novelty
+  candidates, numbered per lane); the title and summary of an alert with no more occurrences
+  than before; and event roll-ups, which count a rewritten event twice until a rebuild
+  (rsh-store).
+- A session that was closed and that the lane has since forgotten
+  (`recent_closed_per_lane`) starts again as a new summary. It gets a higher version than
+  the stored one and replaces it, so the store then shows the later life of the session only.
+- Sessions, visits and cluster windows of a checkpoint written before arrival times were
+  kept expire by their last event time, as they did.
+- The cluster stage's analyst queue (`cluster_ops` documents) is read one page of
+  `max_keys_per_poll` keys per poll (rsh-store's `keys_after`), so a long queue takes several
+  polls; settled documents get a TTL (`settled_ttl_secs`, 30 days) and are remembered
+  (bounded), and a full page is reported (`ops_listing_truncated`). Operations are applied at
+  most once (outcomes held in the checkpoint, written back after it commits); the rsh-api
+  side that writes the documents is not part of this crate.
 - The alert stage writes its engine state to rsh-store after each committed checkpoint and
   reloads it in the background at start: the first item waits up to `warm_wait_ms`; state
   arriving later is merged (`state_reload_late`). A `ClearNamespace` write deletes at most
   64 000 keys. Writes taken but not yet written at a crash are in the checkpoint and
   requeued on restore.
 - The attribution stage's feature trackers (`max_feature_trackers` per lane) are restored
-  from the checkpoint as they were, without re-applying a smaller cap until the next
-  eviction.
+  from the checkpoint with the configured cap applied.
 - The enrichment list refresher and provider retry run from lane 0 only; their refresh state
   is in lane 0's checkpoint. Lists are fetched only from their configured `refresh.location`
   (HTTPS, no redirect, no proxy, `list_fetch.max_bytes`, `timeout_ms`).
@@ -483,10 +546,10 @@ Assumed, not verified against a production system:
   high-water mark stays in the baseline. A delta the baseline refuses (limits) is counted and
   dropped. Replay never hands over.
 - Novelty verdicts (`stages.novelty.verdicts`) have these limits:
-  - **Listing.** `keys(namespace, limit)` has no cursor, and the API never deletes a verdict.
-    So every lane lists the whole namespace at each poll, up to `max_keys_per_poll`. A
-    truncated listing is counted (`verdicts_listings_truncated`), and the keys past it are not
-    seen. Lanes do not share the listing.
+  - **Listing.** The API never deletes a verdict, so every lane walks the namespace, one
+    page of `max_keys_per_poll` keys per poll (`verdicts_listings_truncated` counts the full
+    pages). With many documents a verdict is applied several polls after it is written.
+    Lanes do not share the listing.
   - **Lanes.** Candidate ids are per engine (`c1-<template>-<n>`), and the API groups the
     lanes' findings by that id. So a verdict goes to every lane whose engine holds a
     candidate of that id, even when two lanes' candidates of one id are different payload
@@ -512,7 +575,10 @@ Assumed, not verified against a production system:
   intake, the shared `Bytes` of the raw payload and allocator reallocations cannot be wiped
   from here.
 - Visit session and decoy counts are lower bounds once the tracking limits are reached.
-- No new tests were written for this round's additions (cluster operation queue, alert
-  state persistence, digests, feature trackers, list fetcher, durable delivery state,
-  signed packages, orphan sweep) or for the novelty verdict feed: only `cargo check
-  --all-targets` was run.
+- The orphan sweep's cursor lives in memory, so a restart begins at the first key again. On
+  a bus bucket every sweep reads the whole bucket (the server has no listing cursor).
+- An export whose batch is over `packages.max_file_bytes` is written as several signed parts;
+  an item that is over it alone fails its whole batch, which is retried and then abandoned
+  (recorded), and writes no file.
+- Alert state the store refuses (a namespace at its entry limit) is counted
+  (`state_writes_rejected`) and kept in the checkpoints only.

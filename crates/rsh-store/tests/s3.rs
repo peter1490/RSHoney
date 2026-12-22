@@ -91,8 +91,10 @@ async fn s3_backend() {
     let port = container.host_port;
     let probe = store(&config(port), ObjectKind::Capture).expect("store");
     let probe = &probe;
+    // A starting server answers 503: wait until it says whether the bucket is there.
     let ready = docker::wait_until(Duration::from_secs(60), || async move {
-        probe.health().await.reachable
+        let h = probe.health().await;
+        h.schema_current || h.detail.is_some_and(|d| d.ends_with("does not exist"))
     })
     .await;
     assert!(ready, "rustfs did not start:\n{}", docker::logs(&container));
@@ -124,6 +126,7 @@ async fn s3_backend() {
     step!("multipart_used_for_large_objects", multipart(port));
     step!("hash_mismatch_detected", hash_mismatch(port));
     step!("lifecycle_from_retention", lifecycle(port));
+    step!("versioned_purge", versioned_purge(port));
     step!("wrong_credentials", wrong_credentials(port));
     drop(container);
     assert!(
@@ -349,6 +352,101 @@ async fn lifecycle(port: u16) -> R<()> {
     s.apply_lifecycle(&RetentionPolicy::default())
         .await
         .map_err(err("apply again"))?;
+    Ok(())
+}
+
+/// A versioned bucket (object lock turns versioning on): a delete only hides the object,
+/// `purge_versions` removes every version and marker, and neither a retention nor a legal hold
+/// is bypassed.
+async fn versioned_purge(port: u16) -> R<()> {
+    let mut cfg = config(port);
+    cfg.buckets.artifacts = "rsh-store-versioned".into();
+    let plain = store(&cfg, ObjectKind::Artifact)?;
+    cfg.object_lock = Some(ObjectLockConfig {
+        mode: ObjectLockMode::Governance,
+        retain_days: 1,
+    });
+    let locking = store(&cfg, ObjectKind::Artifact)?;
+    locking.ensure_bucket().await.map_err(err("bucket"))?;
+
+    // Written without a retention: two versions and the marker between them.
+    let data = Bytes::from_static(b"erase me");
+    let sha = plain.put(data.clone()).await.map_err(err("put"))?.sha256;
+    let other = plain
+        .put(Bytes::from_static(b"keep me"))
+        .await
+        .map_err(err("put other"))?
+        .sha256;
+    if !plain.delete(&sha).await.map_err(err("delete"))? {
+        return Err("delete reported nothing".into());
+    }
+    if plain.head(&sha).await.map_err(err("head"))?.is_some() {
+        return Err("still there after delete".into());
+    }
+    let kept = plain.versions(&sha).await.map_err(err("versions"))?;
+    if kept.len() != 2 || !kept.iter().any(|v| v.delete_marker && v.is_latest) {
+        return Err(format!(
+            "a delete keeps the version under a marker: {kept:?}"
+        ));
+    }
+    plain.put(data.clone()).await.map_err(err("put again"))?;
+    let n = plain.versions(&sha).await.map_err(err("versions"))?.len();
+    if n != 3 {
+        return Err(format!("expected 3 versions, got {n}"));
+    }
+    let removed = plain.purge_versions(&sha).await.map_err(err("purge"))?;
+    let left = plain.versions(&sha).await.map_err(err("versions"))?;
+    if removed != 3 || !left.is_empty() {
+        return Err(format!("removed {removed}, left {left:?}"));
+    }
+    if plain.purge_versions(&sha).await.map_err(err("again"))? != 0 {
+        return Err("a second purge removed something".into());
+    }
+    if plain.head(&other).await.map_err(err("head"))?.is_none() {
+        return Err("another object went too".into());
+    }
+
+    // A legal hold, on the live version and under a delete marker.
+    let held = plain
+        .put(Bytes::from_static(b"held"))
+        .await
+        .map_err(err("put held"))?
+        .sha256;
+    plain
+        .set_legal_hold(&held, true)
+        .await
+        .map_err(err("hold"))?;
+    match locking.purge_versions(&held).await {
+        Err(StoreError::Forbidden(_)) => {}
+        other => return Err(format!("held, lock configured: {other:?}")),
+    }
+    match plain.purge_versions(&held).await {
+        Err(StoreError::Forbidden(_)) => {}
+        other => return Err(format!("held, the server's refusal: {other:?}")),
+    }
+    let url_still = plain.head(&held).await.map_err(err("head held"))?;
+    if url_still.is_none() {
+        return Err("a held object was removed".into());
+    }
+
+    // A retention that has not run out is not bypassed.
+    let retained = locking
+        .put(Bytes::from_static(b"retained"))
+        .await
+        .map_err(err("put retained"))?
+        .sha256;
+    match locking.purge_versions(&retained).await {
+        Err(StoreError::Forbidden(_)) => {}
+        other => return Err(format!("retained: {other:?}")),
+    }
+    if locking
+        .head(&retained)
+        .await
+        .map_err(err("head"))?
+        .is_none()
+    {
+        return Err("a retained object was removed".into());
+    }
     Ok(())
 }
 

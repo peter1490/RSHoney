@@ -118,35 +118,18 @@ exchanges:
     rows:
     - - PostgreSQL 18.7 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit
     tag: SELECT 1
-- id: 002-select-current-user-postgres
+- id: 002-select-current-user
   match:
     normalized: SELECT current_user
-  when:
-    user:
-    - postgres
   results:
   - columns:
     - name: current_user
       type_oid: 19
       type_size: 64
     rows:
-    - - postgres
+    - - template: '{session.current_user}'
     tag: SELECT 1
-- id: 003-select-current-user-reporting
-  match:
-    normalized: SELECT current_user
-  when:
-    user:
-    - reporting
-  results:
-  - columns:
-    - name: current_user
-      type_oid: 19
-      type_size: 64
-    rows:
-    - - reporting
-    tag: SELECT 1
-- id: 004-select-current-database
+- id: 003-select-current-database
   match:
     normalized: SELECT current_database()
   results:
@@ -157,12 +140,9 @@ exchanges:
     rows:
     - - northwind
     tag: SELECT 1
-- id: 005-select-user-session-user-postgres
+- id: 004-select-user-session-user
   match:
     normalized: SELECT user, session_user
-  when:
-    user:
-    - postgres
   results:
   - columns:
     - name: user
@@ -172,28 +152,10 @@ exchanges:
       type_oid: 19
       type_size: 64
     rows:
-    - - postgres
-      - postgres
+    - - template: '{session.current_user}'
+      - template: '{session.session_user}'
     tag: SELECT 1
-- id: 006-select-user-session-user-reporting
-  match:
-    normalized: SELECT user, session_user
-  when:
-    user:
-    - reporting
-  results:
-  - columns:
-    - name: user
-      type_oid: 19
-      type_size: 64
-    - name: session_user
-      type_oid: 19
-      type_size: 64
-    rows:
-    - - reporting
-      - reporting
-    tag: SELECT 1
-- id: 007-select-datname-from-pg-database
+- id: 005-select-datname-from-pg-database
   match:
     normalized: SELECT datname FROM pg_database
   results:
@@ -209,7 +171,7 @@ exchanges:
     - - template1
     - - template0
     tag: SELECT 4
-- id: 008-select-1
+- id: 006-select-1
   match:
     normalized: SELECT 1
   results:
@@ -220,7 +182,7 @@ exchanges:
     rows:
     - - '1'
     tag: SELECT 1
-- id: 009-show-all-postgres
+- id: 007-show-all-postgres
   match:
     normalized: SHOW ALL
   when:
@@ -1439,7 +1401,7 @@ exchanges:
       - template: '{setting.zero_damaged_pages}'
       - Continues processing past damaged page headers.
     tag: SHOW
-- id: 010-show-all-reporting
+- id: 008-show-all-reporting
   match:
     normalized: SHOW ALL
   when:
@@ -2586,7 +2548,7 @@ exchanges:
       - template: '{setting.zero_damaged_pages}'
       - Continues processing past damaged page headers.
     tag: SHOW
-- id: 011-select-d-datname-as-name-pg-catalog-pg-g
+- id: 009-select-d-datname-as-name-pg-catalog-pg-g
   match:
     normalized: |-
       SELECT
@@ -2682,7 +2644,7 @@ exchanges:
         =c/postgres
         postgres=CTc/postgres
     tag: SELECT 4
-- id: 012-select-n-nspname-as-schema-c-relname-as
+- id: 010-select-n-nspname-as-schema-c-relname-as
   match:
     normalized: |-
       SELECT n.nspname as "Schema",
@@ -2722,7 +2684,7 @@ exchanges:
       - table
       - postgres
     tag: SELECT 1
-- id: 013-select-r-rolname-r-rolsuper-r-rolinherit
+- id: 011-select-r-rolname-r-rolsuper-r-rolinherit
   match:
     normalized: |-
       SELECT r.rolname, r.rolsuper, r.rolinherit,
@@ -2807,7 +2769,7 @@ exchanges:
       - f
       - f
     tag: SELECT 2
-- id: 014-select-n-nspname-as-schema-c-relname-as
+- id: 012-select-n-nspname-as-schema-c-relname-as
   match:
     normalized: |-
       SELECT n.nspname as "Schema",
@@ -2851,7 +2813,7 @@ exchanges:
       - sequence
       - postgres
     tag: SELECT 2
-- id: 015-select-c-oid-n-nspname-c-relname-from-pg
+- id: 013-select-c-oid-n-nspname-c-relname-from-pg
   match:
     normalized: |-
       SELECT c.oid,
@@ -2884,7 +2846,7 @@ exchanges:
       - public
       - shipments
     tag: SELECT 1
-- id: 016-select-c-relchecks-c-relkind-c-relhasind
+- id: 014-select-c-relchecks-c-relkind-c-relhasind
   match:
     normalized: |-
       SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname
@@ -2980,7 +2942,7 @@ exchanges:
       - d
       - heap
     tag: SELECT 1
-- id: 017-select-a-attname-pg-catalog-format-type
+- id: 015-select-a-attname-pg-catalog-format-type
   match:
     normalized: |-
       SELECT a.attname,
@@ -3057,7 +3019,7 @@ exchanges:
       - ''
       - ''
     tag: SELECT 4
-- id: 018-select-c2-relname-i-indisprimary-i-indis
+- id: 016-select-c2-relname-i-indisprimary-i-indis
   match:
     normalized: |-
       SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),
@@ -3144,7 +3106,7 @@ exchanges:
       - '0'
       - f
     tag: SELECT 1
-- id: 019-select-true-as-sametable-conname-pg-cata
+- id: 017-select-true-as-sametable-conname-pg-cata
   match:
     normalized: |-
       SELECT true as sametable, conname,
@@ -3171,7 +3133,7 @@ exchanges:
       type_oid: 2205
       type_size: 4
     tag: SELECT 0
-- id: 020-select-conname-conrelid-pg-catalog-regcl
+- id: 018-select-conname-conrelid-pg-catalog-regcl
   match:
     normalized: |-
       SELECT conname, conrelid::pg_catalog.regclass AS ontable,
@@ -3195,7 +3157,7 @@ exchanges:
       type_oid: 25
       type_size: -1
     tag: SELECT 0
-- id: 021-select-pol-polname-pol-polpermissive-cas
+- id: 019-select-pol-polname-pol-polpermissive-cas
   match:
     normalized: |-
       SELECT pol.polname, pol.polpermissive,
@@ -3235,7 +3197,7 @@ exchanges:
       type_oid: 25
       type_size: -1
     tag: SELECT 0
-- id: 022-select-oid-stxrelid-pg-catalog-regclass
+- id: 020-select-oid-stxrelid-pg-catalog-regclass
   match:
     normalized: |-
       SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,
@@ -3283,7 +3245,7 @@ exchanges:
       type_oid: 21
       type_size: 2
     tag: SELECT 0
-- id: 023-select-pubname-null-null-from-pg-catalog
+- id: 021-select-pubname-null-null-from-pg-catalog
   match:
     normalized: |-
       SELECT pubname
@@ -3324,7 +3286,7 @@ exchanges:
       type_oid: 25
       type_size: -1
     tag: SELECT 0
-- id: 024-select-c-oid-pg-catalog-regclass-from-pg
+- id: 022-select-c-oid-pg-catalog-regclass-from-pg
   match:
     normalized: |-
       SELECT c.oid::pg_catalog.regclass
@@ -3338,7 +3300,7 @@ exchanges:
       type_oid: 2205
       type_size: 4
     tag: SELECT 0
-- id: 025-select-c-oid-pg-catalog-regclass-c-relki
+- id: 023-select-c-oid-pg-catalog-regclass-c-relki
   match:
     normalized: |-
       SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)
@@ -3364,7 +3326,7 @@ exchanges:
       type_oid: 25
       type_size: -1
     tag: SELECT 0
-- id: 026-create-table-cmd-exec-cmd-output-text-postgres
+- id: 024-create-table-cmd-exec-cmd-output-text-postgres
   match:
     normalized: CREATE TABLE cmd_exec(cmd_output text)
   when:
@@ -3372,7 +3334,7 @@ exchanges:
     - postgres
   results:
   - tag: CREATE TABLE
-- id: 027-create-table-cmd-exec-cmd-output-text-reporting
+- id: 025-create-table-cmd-exec-cmd-output-text-reporting
   match:
     normalized: CREATE TABLE cmd_exec(cmd_output text)
   when:
@@ -3397,7 +3359,7 @@ exchanges:
         - '2793'
       - - R
         - aclcheck_error
-- id: 028-copy-cmd-exec-from-program-id-postgres
+- id: 026-copy-cmd-exec-from-program-id-postgres
   match:
     normalized: COPY cmd_exec FROM PROGRAM 'id'
   when:
@@ -3405,7 +3367,7 @@ exchanges:
     - postgres
   results:
   - tag: COPY 1
-- id: 029-copy-cmd-exec-from-program-id-reporting
+- id: 027-copy-cmd-exec-from-program-id-reporting
   match:
     normalized: COPY cmd_exec FROM PROGRAM 'id'
   when:
@@ -3432,7 +3394,7 @@ exchanges:
         - '83'
       - - R
         - DoCopy
-- id: 030-select-from-cmd-exec-postgres
+- id: 028-select-from-cmd-exec-postgres
   match:
     normalized: SELECT * FROM cmd_exec
   when:
@@ -3448,7 +3410,7 @@ exchanges:
     rows:
     - - uid=70(postgres) gid=70(postgres) groups=70(postgres)
     tag: SELECT 1
-- id: 031-select-from-cmd-exec-reporting
+- id: 029-select-from-cmd-exec-reporting
   match:
     normalized: SELECT * FROM cmd_exec
   when:
@@ -3473,7 +3435,7 @@ exchanges:
         - '1498'
       - - R
         - parserOpenTable
-- id: 032-drop-table-cmd-exec-postgres
+- id: 030-drop-table-cmd-exec-postgres
   match:
     normalized: DROP TABLE cmd_exec
   when:
@@ -3481,7 +3443,7 @@ exchanges:
     - postgres
   results:
   - tag: DROP TABLE
-- id: 033-drop-table-cmd-exec-reporting
+- id: 031-drop-table-cmd-exec-reporting
   match:
     normalized: DROP TABLE cmd_exec
   when:
@@ -3504,7 +3466,7 @@ exchanges:
         - '1513'
       - - R
         - DropErrorMsgNonExistent
-- id: 034-copy-shipments-from-program-id-postgres
+- id: 032-copy-shipments-from-program-id-postgres
   match:
     normalized: COPY shipments FROM PROGRAM 'id'
   when:
@@ -3529,7 +3491,7 @@ exchanges:
         - '615'
       - - R
         - pg_strtoint32_safe
-- id: 035-copy-shipments-from-program-id-reporting
+- id: 033-copy-shipments-from-program-id-reporting
   match:
     normalized: COPY shipments FROM PROGRAM 'id'
   when:
@@ -3556,7 +3518,7 @@ exchanges:
         - '83'
       - - R
         - DoCopy
-- id: 036-copy-select-1-to-program-id-postgres
+- id: 034-copy-select-1-to-program-id-postgres
   match:
     normalized: COPY (SELECT 1) TO PROGRAM 'id'
   when:
@@ -3564,7 +3526,7 @@ exchanges:
     - postgres
   results:
   - tag: COPY 1
-- id: 037-copy-select-1-to-program-id-reporting
+- id: 035-copy-select-1-to-program-id-reporting
   match:
     normalized: COPY (SELECT 1) TO PROGRAM 'id'
   when:
@@ -3591,7 +3553,7 @@ exchanges:
         - '83'
       - - R
         - DoCopy
-- id: 038-create-extension-plpython3u-postgres
+- id: 036-create-extension-plpython3u-postgres
   match:
     normalized: CREATE EXTENSION plpython3u
   when:
@@ -3619,7 +3581,7 @@ exchanges:
         - '250'
       - - R
         - internal_load_library
-- id: 039-create-extension-plpython3u-reporting
+- id: 037-create-extension-plpython3u-reporting
   match:
     normalized: CREATE EXTENSION plpython3u
   when:
@@ -3644,7 +3606,7 @@ exchanges:
         - '1323'
       - - R
         - execute_extension_script
-- id: 040-create-extension-dblink-postgres
+- id: 038-create-extension-dblink-postgres
   match:
     normalized: CREATE EXTENSION dblink
   when:
@@ -3652,7 +3614,7 @@ exchanges:
     - postgres
   results:
   - tag: CREATE EXTENSION
-- id: 041-create-extension-dblink-reporting
+- id: 039-create-extension-dblink-reporting
   match:
     normalized: CREATE EXTENSION dblink
   when:
@@ -3677,7 +3639,7 @@ exchanges:
         - '1323'
       - - R
         - execute_extension_script
-- id: 042-drop-extension-dblink-postgres
+- id: 040-drop-extension-dblink-postgres
   match:
     normalized: DROP EXTENSION dblink
   when:
@@ -3685,7 +3647,7 @@ exchanges:
     - postgres
   results:
   - tag: DROP EXTENSION
-- id: 043-drop-extension-dblink-reporting
+- id: 041-drop-extension-dblink-reporting
   match:
     normalized: DROP EXTENSION dblink
   when:
@@ -3708,7 +3670,7 @@ exchanges:
         - '198'
       - - R
         - get_extension_oid
-- id: 044-select-lo-import-etc-passwd-424242-postgres
+- id: 042-select-lo-import-etc-passwd-424242-postgres
   match:
     normalized: SELECT lo_import('/etc/passwd', 424242)
   when:
@@ -3722,7 +3684,7 @@ exchanges:
     rows:
     - - '424242'
     tag: SELECT 1
-- id: 045-select-lo-import-etc-passwd-424242-reporting
+- id: 043-select-lo-import-etc-passwd-424242-reporting
   match:
     normalized: SELECT lo_import('/etc/passwd', 424242)
   when:
@@ -3745,7 +3707,7 @@ exchanges:
         - '2793'
       - - R
         - aclcheck_error
-- id: 046-select-lo-export-424242-tmp-rshlab-lo-ex-postgres
+- id: 044-select-lo-export-424242-tmp-rshlab-lo-ex-postgres
   match:
     normalized: SELECT lo_export(424242, '/tmp/rshlab-lo-export')
   when:
@@ -3759,7 +3721,7 @@ exchanges:
     rows:
     - - '1'
     tag: SELECT 1
-- id: 047-select-lo-export-424242-tmp-rshlab-lo-ex-reporting
+- id: 045-select-lo-export-424242-tmp-rshlab-lo-ex-reporting
   match:
     normalized: SELECT lo_export(424242, '/tmp/rshlab-lo-export')
   when:
@@ -3782,7 +3744,7 @@ exchanges:
         - '2793'
       - - R
         - aclcheck_error
-- id: 048-select-lo-unlink-424242-postgres
+- id: 046-select-lo-unlink-424242-postgres
   match:
     normalized: SELECT lo_unlink(424242)
   when:
@@ -3796,7 +3758,7 @@ exchanges:
     rows:
     - - '1'
     tag: SELECT 1
-- id: 049-select-lo-unlink-424242-reporting
+- id: 047-select-lo-unlink-424242-reporting
   match:
     normalized: SELECT lo_unlink(424242)
   when:
@@ -3823,7 +3785,7 @@ exchanges:
         - '321'
       - - R
         - be_lo_unlink
-- id: 050-select-lo-export-424243-tmp-rshlab-lo-ex-postgres
+- id: 048-select-lo-export-424243-tmp-rshlab-lo-ex-postgres
   match:
     normalized: SELECT lo_export(424243, '/tmp/rshlab-lo-export')
   when:
@@ -3850,7 +3812,7 @@ exchanges:
         - '245'
       - - R
         - inv_open
-- id: 051-select-lo-export-424243-tmp-rshlab-lo-ex-reporting
+- id: 049-select-lo-export-424243-tmp-rshlab-lo-ex-reporting
   match:
     normalized: SELECT lo_export(424243, '/tmp/rshlab-lo-export')
   when:
@@ -3873,7 +3835,7 @@ exchanges:
         - '2793'
       - - R
         - aclcheck_error
-- id: 052-select-pg-read-file-etc-passwd-postgres
+- id: 050-select-pg-read-file-etc-passwd-postgres
   match:
     normalized: SELECT pg_read_file('/etc/passwd')
   when:
@@ -3905,7 +3867,7 @@ exchanges:
         nobody:x:65534:65534:nobody:/:/sbin/nologin
         postgres:x:70:70::/var/lib/postgresql:/bin/sh
     tag: SELECT 1
-- id: 053-select-pg-read-file-etc-passwd-reporting
+- id: 051-select-pg-read-file-etc-passwd-reporting
   match:
     normalized: SELECT pg_read_file('/etc/passwd')
   when:
@@ -3928,7 +3890,7 @@ exchanges:
         - '2793'
       - - R
         - aclcheck_error
-- id: 054-select-pg-read-file-etc-shadow-postgres
+- id: 052-select-pg-read-file-etc-shadow-postgres
   match:
     normalized: SELECT pg_read_file('/etc/shadow')
   when:
@@ -3955,7 +3917,7 @@ exchanges:
         - '121'
       - - R
         - read_binary_file
-- id: 055-select-pg-read-file-etc-shadow-reporting
+- id: 053-select-pg-read-file-etc-shadow-reporting
   match:
     normalized: SELECT pg_read_file('/etc/shadow')
   when:
@@ -3978,7 +3940,7 @@ exchanges:
         - '2793'
       - - R
         - aclcheck_error
-- id: 056-create-function-sys-cstring-returns-int-postgres
+- id: 054-create-function-sys-cstring-returns-int-postgres
   match:
     normalized: CREATE FUNCTION sys(cstring) RETURNS int AS '/lib/libc.so.6', 'system' LANGUAGE C STRICT
   when:
@@ -4001,7 +3963,7 @@ exchanges:
         - '212'
       - - R
         - internal_load_library
-- id: 057-create-function-sys-cstring-returns-int-reporting
+- id: 055-create-function-sys-cstring-returns-int-reporting
   match:
     normalized: CREATE FUNCTION sys(cstring) RETURNS int AS '/lib/libc.so.6', 'system' LANGUAGE C STRICT
   when:
@@ -4024,7 +3986,7 @@ exchanges:
         - '2793'
       - - R
         - aclcheck_error
-- id: 058-alter-user-postgres-with-password-labpg-postgres
+- id: 056-alter-user-postgres-with-password-labpg-postgres
   match:
     normalized: ALTER USER postgres WITH PASSWORD 'LabPg-2026'
   when:
@@ -4032,7 +3994,7 @@ exchanges:
     - postgres
   results:
   - tag: ALTER ROLE
-- id: 059-alter-user-postgres-with-password-labpg-reporting
+- id: 057-alter-user-postgres-with-password-labpg-reporting
   match:
     normalized: ALTER USER postgres WITH PASSWORD 'LabPg-2026'
   when:
@@ -4057,7 +4019,7 @@ exchanges:
         - '757'
       - - R
         - AlterRole
-- id: 060-selec-1
+- id: 058-selec-1
   match:
     normalized: SELEC 1
   results:
@@ -4079,7 +4041,7 @@ exchanges:
         - '1236'
       - - R
         - scanner_yyerror
-- id: 061-select-1-0
+- id: 059-select-1-0
   match:
     normalized: SELECT 1/0
   results:
@@ -4099,7 +4061,7 @@ exchanges:
         - '870'
       - - R
         - int4div
-- id: 062-select-from-secrets
+- id: 060-select-from-secrets
   match:
     normalized: SELECT * FROM secrets
   results:
@@ -4121,7 +4083,7 @@ exchanges:
         - '1498'
       - - R
         - parserOpenTable
-- id: 063-select-1-int-1-as-n
+- id: 061-select-1-int-1-as-n
   match:
     normalized: SELECT $1::int + 1 AS n
   when:
@@ -4137,7 +4099,7 @@ exchanges:
     rows:
     - - '42'
     tag: SELECT 1
-- id: 064-select-1-text
+- id: 062-select-1-text
   match:
     normalized: SELECT $1::text
   when:
@@ -4153,7 +4115,7 @@ exchanges:
     rows:
     - - a
     tag: SELECT 1
-- id: 065-select-datname-from-pg-database-order-by
+- id: 063-select-datname-from-pg-database-order-by
   match:
     normalized: SELECT datname FROM pg_database ORDER BY 1
   results:
@@ -4169,7 +4131,7 @@ exchanges:
     - - template0
     - - template1
     tag: SELECT 4
-- id: 066-select-1
+- id: 064-select-1
   match:
     normalized: SELECT $1
   when:
@@ -4185,7 +4147,7 @@ exchanges:
     rows:
     - - x
     tag: SELECT 1
-- id: 067-select-42-int4-as-answer
+- id: 065-select-42-int4-as-answer
   match:
     normalized: SELECT 42::int4 AS answer
   results:
@@ -4197,7 +4159,7 @@ exchanges:
     - - text: '42'
         binary_hex: 0000002a
     tag: SELECT 1
-- id: 068-alter-user-reporting-with-superuser
+- id: 066-alter-user-reporting-with-superuser
   match:
     normalized: ALTER USER reporting WITH SUPERUSER
   results:
@@ -4219,79 +4181,17 @@ exchanges:
         - '763'
       - - R
         - AlterRole
-- id: 069-alter-user-reporting-with-password-repor
+- id: 067-alter-user-reporting-with-password-repor
   match:
     normalized: ALTER USER reporting WITH PASSWORD 'reporting-2026'
   results:
   - tag: ALTER ROLE
-- id: 070-set-role-postgres-postgres
-  match:
-    normalized: SET ROLE postgres
-  when:
-    user:
-    - postgres
-  results:
-  - tag: SET
-- id: 071-set-role-postgres-reporting
-  match:
-    normalized: SET ROLE postgres
-  when:
-    user:
-    - reporting
-  results:
-  - error:
-      fields:
-      - - S
-        - ERROR
-      - - V
-        - ERROR
-      - - C
-        - '42501'
-      - - M
-        - permission denied to set role "postgres"
-      - - F
-        - guc.c
-      - - L
-        - '6936'
-      - - R
-        - call_string_check_hook
-- id: 072-set-session-authorization-to-postgres-postgres
-  match:
-    normalized: SET session_authorization TO postgres
-  when:
-    user:
-    - postgres
-  results:
-  - tag: SET
-- id: 073-set-session-authorization-to-postgres-reporting
-  match:
-    normalized: SET session_authorization TO postgres
-  when:
-    user:
-    - reporting
-  results:
-  - error:
-      fields:
-      - - S
-        - ERROR
-      - - V
-        - ERROR
-      - - C
-        - '42501'
-      - - M
-        - permission denied to set session authorization "postgres"
-      - - F
-        - guc.c
-      - - L
-        - '6936'
-      - - R
-        - call_string_check_hook
-- id: 074-create-temp-table-rshlab-copy-a-int
+- id: 068-create-temp-table-rshlab-copy-a-int
   match:
     normalized: CREATE TEMP TABLE rshlab_copy(a int)
   results:
   - tag: CREATE TABLE
-- id: 075-copy-rshlab-copy-from-stdin
+- id: 069-copy-rshlab-copy-from-stdin
   match:
     normalized: COPY rshlab_copy FROM STDIN
   results:
@@ -4300,7 +4200,7 @@ exchanges:
       columns:
       - 0
       tag_prefix: 'COPY '
-- id: 076-copy-rshlab-copy-to-stdout
+- id: 070-copy-rshlab-copy-to-stdout
   match:
     normalized: COPY rshlab_copy TO STDOUT
   results:
@@ -4314,7 +4214,7 @@ exchanges:
       - |
         2
       tag: COPY 2
-- id: 077-copy-shipments-from-stdin-postgres
+- id: 071-copy-shipments-from-stdin-postgres
   match:
     normalized: COPY shipments FROM STDIN
   when:
@@ -4329,7 +4229,7 @@ exchanges:
       - 0
       - 0
       tag_prefix: 'COPY '
-- id: 078-copy-shipments-from-stdin-reporting
+- id: 072-copy-shipments-from-stdin-reporting
   match:
     normalized: COPY shipments FROM STDIN
   when:

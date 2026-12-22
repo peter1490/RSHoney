@@ -126,11 +126,16 @@ async fn postgres_backend() {
     }
     step!("init_sql_files_apply_twice", init_files(&container));
     step!("migrations_from_empty_twice", migrations_twice(port));
+    step!(
+        "upgrade_adds_later_indexes",
+        upgrade_adds_indexes(&container)
+    );
     step!("checksum_mismatch_detected", checksum_mismatch(&container));
     step!("conformance", conformance_suite(port));
     step!("actor_state_conformance", actor_state_suite(port));
     step!("audit_permissions", audit_permissions(&container));
     step!("concurrent_updates", concurrent_updates(port));
+    step!("outage_is_retryable", outage_is_retryable(&container));
     step!("audit_tamper_detected", audit_tamper(&container));
     drop(container);
     assert!(
@@ -213,6 +218,32 @@ async fn migrations_twice(port: u16) -> R<()> {
     Ok(())
 }
 
+/// A database of the release before (migrations 1 to 4) gains the indexes of migration 5.
+async fn upgrade_adds_indexes(c: &Container) -> R<()> {
+    psql(c, "rsh", "CREATE DATABASE upgrade_check")?;
+    for (_, sql) in migrations::render_init_files().iter().take(4) {
+        psql(c, "upgrade_check", sql)?;
+    }
+    let report = migrate(&config(c.host_port, "upgrade_check"))
+        .await
+        .map_err(err("upgrade"))?;
+    if report.applied != [5] || report.version != migrations::expected_version() {
+        return Err(format!("upgrade applied {report:?}"));
+    }
+    let found = psql(
+        c,
+        "upgrade_check",
+        "SELECT tablename || ':' || indexdef FROM pg_indexes WHERE indexname LIKE '%created_at_id_idx'",
+    )?;
+    for table in ["alert_details", "honeytoken_trips", "objects"] {
+        let line = found.lines().find(|l| l.trim_start().starts_with(table));
+        if !line.is_some_and(|l| l.contains("(created_at, id)")) {
+            return Err(format!("no (created_at, id) index on {table}: {found}"));
+        }
+    }
+    Ok(())
+}
+
 async fn checksum_mismatch(c: &Container) -> R<()> {
     psql(c, "rsh", "CREATE DATABASE mismatch_check")?;
     let cfg = config(c.host_port, "mismatch_check");
@@ -282,6 +313,52 @@ async fn actor_state_suite(port: u16) -> R<()> {
         .map_err(|e| e.to_string());
     store.close().await;
     r
+}
+
+/// What a failover leaves behind (a read-only server) and a schema in repair (a table away)
+/// say "retry later" to port users, not "this value is wrong".
+async fn outage_is_retryable(c: &Container) -> R<()> {
+    use bytes::Bytes;
+    use rsh_core::ports::{ActorStateStore, PortError};
+    use rsh_store::actor_state::PgActorStateStore;
+
+    psql(c, "rsh", "CREATE DATABASE outage_check")?;
+    let cfg = config(c.host_port, "outage_check");
+    migrate(&cfg).await.map_err(err("migrate"))?;
+    // New connections take the database's settings.
+    let put = || async {
+        let store = PgStateStore::connect(&cfg, Arc::new(TestEnv::default()))
+            .map_err(|e| PortError::Invalid(format!("connect: {e}")))?;
+        let actors = PgActorStateStore::from_state_store(&store);
+        let r = actors.put("ns", "k", Bytes::from_static(b"v"), None).await;
+        store.close().await;
+        r
+    };
+    put().await.map_err(err("healthy put"))?;
+    for (broken, repaired) in [
+        (
+            "ALTER DATABASE outage_check SET default_transaction_read_only = on",
+            "ALTER DATABASE outage_check RESET default_transaction_read_only",
+        ),
+        (
+            "ALTER TABLE actor_state RENAME TO actor_state_away",
+            "ALTER TABLE actor_state_away RENAME TO actor_state",
+        ),
+    ] {
+        let db = if broken.starts_with("ALTER TABLE") {
+            "outage_check"
+        } else {
+            "rsh"
+        };
+        psql(c, db, broken)?;
+        let got = put().await;
+        psql(c, db, repaired)?;
+        if !matches!(got, Err(PortError::Unavailable(_))) {
+            return Err(format!("after `{broken}`: {got:?}"));
+        }
+        put().await.map_err(err("put after repair"))?;
+    }
+    Ok(())
 }
 
 /// The application role may not change the audit log; nobody may, through the triggers.

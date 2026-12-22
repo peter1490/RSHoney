@@ -15,12 +15,14 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::config::{ConfigError, FakeNetConfig, GatewayListen, IdleService};
+use crate::datagram;
 use crate::dns::DnsResponder;
 use crate::events::{
     AnomalyKind, Answer, EventContext, FakeNetEvent, PayloadSummary, Protocol, Verdict,
 };
 use crate::fetch::{
-    Dialer, DirectDialer, FetchPolicy, FetchProxy, FetchSetupError, Resolver, SystemResolver,
+    Dialer, DirectDialer, FetchPolicy, FetchProxy, FetchSetupError, FetchUpstream, Resolver,
+    SystemResolver,
 };
 use crate::http::{self, HttpExit};
 use crate::io::{Counted, Counters, Prefixed};
@@ -44,7 +46,8 @@ pub struct FakeNetDeps {
     pub sessions: Arc<dyn SessionDirectory>,
     /// Real-internet resolver used by the fetch proxy only.
     pub resolver: Arc<dyn Resolver>,
-    /// Connection factory used by the fetch proxy only.
+    /// Opens the fetch proxy's TCP connections: to the configured `CONNECT` proxy, or to
+    /// origins with `fetch_upstream: direct`. It is never used when no way out is configured.
     pub dialer: Arc<dyn Dialer>,
 }
 
@@ -352,14 +355,23 @@ impl FakeNet {
         } else {
             None
         };
-        let fetch = Arc::new(FetchProxy::new(
-            config.fetch.clone(),
-            Arc::clone(&deps.resolver),
-            Arc::clone(&deps.dialer),
-            Arc::clone(&deps.artifacts),
-            Arc::clone(&deps.observer),
-            Arc::clone(&env),
-        )?);
+        // The way out comes from the configuration only, never from the caller's dialer.
+        let fetch = Arc::new(
+            FetchProxy::new(
+                config.fetch.clone(),
+                Arc::clone(&deps.resolver),
+                Arc::clone(&deps.dialer),
+                Arc::clone(&deps.artifacts),
+                Arc::clone(&deps.observer),
+                Arc::clone(&env),
+            )?
+            .with_upstream(&config.fetch_upstream)?,
+        );
+        if config.fetch.enabled && config.fetch_upstream == FetchUpstream::Refuse {
+            tracing::warn!(
+                "the fetch policy is enabled but `fetch_upstream` is not set: every fetch is refused"
+            );
+        }
         let shared = Arc::new(Shared {
             dns: Arc::new(DnsResponder::new(config.dns.clone())),
             ntp: NtpResponder::new(config.ntp.clone()),
@@ -728,7 +740,127 @@ async fn gateway_conn(
         return;
     }
     let io: BoxedIo = Box::new(Prefixed::new(rest, stream));
-    serve_permitted(shared, permit, io, client, destination, gateway).await;
+    if spec.datagrams {
+        datagram_tunnel(shared, permit, io, client, destination, gateway).await;
+    } else {
+        serve_permitted(shared, permit, io, client, destination, gateway).await;
+    }
+}
+
+/// The twin's relayed UDP datagrams. Port 53 is answered as DNS, port 123 as NTP, everything
+/// else is recorded and not answered. The stream ends on anything that is not the framing, on
+/// an idle or lifetime limit, and on shutdown; the relay then reconnects.
+async fn datagram_tunnel(
+    shared: Arc<Shared>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    mut io: BoxedIo,
+    peer: SocketAddr,
+    relay: SocketAddr,
+    gateway: Option<String>,
+) {
+    let limits = &shared.cfg.limits;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(limits.max_connection_ms);
+    let idle = Duration::from_millis(limits.idle_timeout_ms);
+    let max = limits.max_udp_datagram;
+    let cancel = shared.cancel.clone();
+    let mut budget = EventBudget::default();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 4096];
+    let mut greeted = false;
+    let broken = 'tunnel: loop {
+        if !greeted && !buf.is_empty() {
+            let seen = buf.len().min(datagram::MAGIC.len());
+            if buf.get(..seen) != datagram::MAGIC.get(..seen) {
+                break Some("not a relayed datagram stream");
+            }
+            if seen == datagram::MAGIC.len() {
+                buf.drain(..seen);
+                greeted = true;
+            }
+        }
+        if greeted {
+            loop {
+                let (datagram, consumed) = match datagram::parse(&buf, max) {
+                    datagram::FrameParse::Complete { datagram, consumed } => (datagram, consumed),
+                    datagram::FrameParse::NeedMore => break,
+                    datagram::FrameParse::Invalid(why) => break 'tunnel Some(why),
+                };
+                buf.drain(..consumed.min(buf.len()));
+                let client = SocketAddr::new(peer.ip(), datagram.port);
+                let reply = relayed_datagram(&shared, client, &datagram, &gateway, &mut budget);
+                if let Some(frame) =
+                    reply.and_then(|r| datagram::encode(datagram.port, datagram.remote, &r))
+                {
+                    let write = async {
+                        io.write_all(&frame).await?;
+                        io.flush().await
+                    };
+                    let written = tokio::select! {
+                        () = cancel.cancelled() => break 'tunnel None,
+                        r = tokio::time::timeout_at(deadline, write) => r,
+                    };
+                    if !matches!(written, Ok(Ok(()))) {
+                        break 'tunnel None;
+                    }
+                }
+            }
+        }
+        let until = deadline.min(tokio::time::Instant::now() + idle);
+        let read = tokio::select! {
+            () = cancel.cancelled() => break None,
+            r = tokio::time::timeout_at(until, io.read(&mut chunk)) => r,
+        };
+        match read {
+            Ok(Ok(n)) if n > 0 => buf.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+            _ => break None,
+        }
+    };
+    if let Some(why) = broken {
+        let ctx = shared.context_via(Transport::Tcp, peer, relay, gateway);
+        refused_gateway(&shared, ctx, why);
+    }
+}
+
+/// One relayed datagram: reported (within the event budget) and, for DNS and NTP, answered.
+fn relayed_datagram(
+    shared: &Shared,
+    client: SocketAddr,
+    datagram: &datagram::Datagram,
+    gateway: &Option<String>,
+    budget: &mut EventBudget,
+) -> Option<Vec<u8>> {
+    let context = || shared.context_via(Transport::Udp, client, datagram.remote, gateway.clone());
+    let data = datagram.payload.as_slice();
+    let admit = |budget: &mut EventBudget| {
+        budget.admit(shared.now_secs(), shared.cfg.limits.max_udp_events_per_sec)
+    };
+    match datagram.remote.port() {
+        53 => {
+            let mut out = shared.dns.respond(data, Transport::Udp);
+            let reply = out.response.take();
+            let sent = reply.as_ref().map_or(0, |r| r.len() as u64);
+            if let Some(suppressed) = admit(budget) {
+                out.notes.extend(suppressed_note(suppressed));
+                emit_dns_ctx(shared, context(), data, out, sent);
+            }
+            reply
+        }
+        123 => {
+            let out = shared.ntp.handle(data, shared.env.now());
+            let reply = out.reply.clone();
+            let sent = reply.as_ref().map_or(0, |r| r.len() as u64);
+            if let Some(suppressed) = admit(budget) {
+                emit_ntp(shared, context(), data, out, sent, suppressed);
+            }
+            reply
+        }
+        _ => {
+            if let Some(suppressed) = admit(budget) {
+                emit_udp(shared, context(), data, suppressed);
+            }
+            None
+        }
+    }
 }
 
 fn refused_gateway(shared: &Shared, ctx: EventContext, why: &str) {
@@ -1197,39 +1329,50 @@ async fn ntp_loop(shared: Arc<Shared>, socket: UdpSocket) {
             continue;
         };
         let ctx = shared.context(Transport::Udp, client, destination.unwrap_or(client));
-        if out.reflection_probe {
-            shared.emit(FakeNetEvent::Anomaly {
-                ctx: ctx.clone(),
-                protocol: Protocol::Ntp,
-                kind: AnomalyKind::ReflectionProbe,
-                detail: out.note.clone().unwrap_or_default(),
-            });
-        }
-        let answer = if out.reply.is_some() {
-            Answer::Sinkholed
-        } else {
-            Answer::Refused {
-                reason: out.note.clone().unwrap_or_default(),
-            }
-        };
-        let verdict = Verdict {
-            ctx,
-            protocol: Protocol::Ntp,
-            summary: format!("NTP v{} mode {}", out.version, out.mode),
-            answer,
-            bytes_in: n as u64,
-            bytes_out: sent,
-            payload: Some(shared.summarize(request, n as u64)),
-            mail: None,
-            dns: None,
-            notes: out
-                .note
-                .into_iter()
-                .chain(suppressed_note(suppressed))
-                .collect(),
-        };
-        shared.emit(FakeNetEvent::Verdict(verdict));
+        emit_ntp(&shared, ctx, request, out, sent, suppressed);
     }
+}
+
+fn emit_ntp(
+    shared: &Shared,
+    ctx: EventContext,
+    request: &[u8],
+    out: crate::ntp::NtpOutcome,
+    sent: u64,
+    suppressed: u64,
+) {
+    if out.reflection_probe {
+        shared.emit(FakeNetEvent::Anomaly {
+            ctx: ctx.clone(),
+            protocol: Protocol::Ntp,
+            kind: AnomalyKind::ReflectionProbe,
+            detail: out.note.clone().unwrap_or_default(),
+        });
+    }
+    let answer = if out.reply.is_some() {
+        Answer::Sinkholed
+    } else {
+        Answer::Refused {
+            reason: out.note.clone().unwrap_or_default(),
+        }
+    };
+    let verdict = Verdict {
+        ctx,
+        protocol: Protocol::Ntp,
+        summary: format!("NTP v{} mode {}", out.version, out.mode),
+        answer,
+        bytes_in: request.len() as u64,
+        bytes_out: sent,
+        payload: Some(shared.summarize(request, request.len() as u64)),
+        mail: None,
+        dns: None,
+        notes: out
+            .note
+            .into_iter()
+            .chain(suppressed_note(suppressed))
+            .collect(),
+    };
+    shared.emit(FakeNetEvent::Verdict(verdict));
 }
 
 async fn udp_record_loop(shared: Arc<Shared>, socket: UdpSocket) {
@@ -1249,20 +1392,25 @@ async fn udp_record_loop(shared: Arc<Shared>, socket: UdpSocket) {
             continue;
         };
         let ctx = shared.context(Transport::Udp, client, destination.unwrap_or(client));
-        let verdict = Verdict {
-            summary: format!("UDP {} bytes to port {}", n, ctx.destination_port),
-            ctx,
-            protocol: Protocol::Udp,
-            answer: Answer::Recorded,
-            bytes_in: n as u64,
-            bytes_out: 0,
-            payload: Some(shared.summarize(data, n as u64)),
-            mail: None,
-            dns: None,
-            notes: suppressed_note(suppressed).into_iter().collect(),
-        };
-        shared.emit(FakeNetEvent::Verdict(verdict));
+        emit_udp(&shared, ctx, data, suppressed);
     }
+}
+
+/// A datagram that is recorded and not answered.
+fn emit_udp(shared: &Shared, ctx: EventContext, data: &[u8], suppressed: u64) {
+    let verdict = Verdict {
+        summary: format!("UDP {} bytes to port {}", data.len(), ctx.destination_port),
+        ctx,
+        protocol: Protocol::Udp,
+        answer: Answer::Recorded,
+        bytes_in: data.len() as u64,
+        bytes_out: 0,
+        payload: Some(shared.summarize(data, data.len() as u64)),
+        mail: None,
+        dns: None,
+        notes: suppressed_note(suppressed).into_iter().collect(),
+    };
+    shared.emit(FakeNetEvent::Verdict(verdict));
 }
 
 #[cfg(test)]

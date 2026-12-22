@@ -23,8 +23,13 @@ use crate::list::{FieldSet, ListQuery, PageOut};
 use crate::macros::api_enum;
 use crate::store::StoreError;
 
-/// Sealing (and keyed-hash) context of token values.
+/// Keyed-hash context of token values (the same for every token, so equal values compare).
 pub const TOKEN_VALUE_CONTEXT: &str = "rshoney.honeytoken.value";
+
+/// The context the value of `id` is sealed under: it opens for that token only.
+pub fn token_value_context(id: HoneytokenId) -> String {
+    format!("{TOKEN_VALUE_CONTEXT}/{id}")
+}
 
 api_enum! {
     /// Family of a minted token (mirrors `rsh_honeytoken::KindClass`).
@@ -189,7 +194,7 @@ pub struct StoredHoneytoken {
     /// Description (served).
     #[serde(flatten)]
     pub token: Honeytoken,
-    /// The value, sealed with `SecretBox` under [`TOKEN_VALUE_CONTEXT`]. Never served.
+    /// The value, sealed with `SecretBox` under [`token_value_context`]. Never served.
     pub sealed_value: SealedSecret,
 }
 

@@ -58,8 +58,18 @@ limits:
   drain_deadline_ms: 3000
 bus:
   kind: nats
-  subject_prefix: rsh.farm
+  subject_prefix: rsh.farm.local
+  nats:
+    # Server and credential come from RSH_NATS_*; the reply inbox is the farm's own.
+    servers: ["nats://127.0.0.1:4222"]
+    inbox_prefix: _INBOX_farm.local
+    jetstream_api_prefix: RSHJS.API
+state:
+  kind: bus_kv
+  bucket: rsh-farm-state-local
 recorder:
+  signing_key_file: ${RUN}/farm/recorder.key
+  key_id: ${DEMO_FARM_NODE}
   sink:
     kind: s3
     endpoint: ${RSH_S3_ENDPOINT}
@@ -68,6 +78,7 @@ recorder:
     spool:
       dir: ${RUN}/farm/object-spool
 safety:
+  kill_file: ${RUN}/farm/KILL
   decoy_kill_dir: ${RUN}/farm/kill
 ops:
   listen: ${DEMO_FARM_OPS}

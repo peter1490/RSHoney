@@ -27,13 +27,37 @@ sensor_key_source: generate
 sensor_key_ref: "sensors/{{ inventory_hostname }}/tunnel-key"
 sensor_key_file: "{{ sensor_state_dir }}/tunnel.key"
 
+# The signed control plane documents: decoys, farm nodes and kill switches are
+# then pulled from it. Empty url: the sensor is configured by sensor_config
+# alone and receives NO signed kill switch (an internal sensor, whose only flow
+# is its tunnel: deploy/runbooks/kill-switches.md). The kill list is read from
+# the same host. rsh-edge's own defaults hold for every kill_* setting (a list
+# unheard for kill_max_age_secs, one day, makes the sensor capture nothing);
+# set them under sensor_control_extra to change that.
+sensor_control_url: ""           # https://…:8443/api/v1/nodes/desired-state
+sensor_trusted_keys: {}          # {key id: hex public key}, `rsh-api --print-signing-key`
+sensor_node_token_ref: "sensors/{{ inventory_hostname }}/node-token"
+sensor_control_ca_ref: "pki/control-ca-cert"
+sensor_control_extra: {}
+
+sensor_control_section: >-
+  {{ {'control': {'url': sensor_control_url,
+                  'trusted_keys': sensor_trusted_keys,
+                  'token_file': sensor_config_dir ~ '/node-token',
+                  'ca_file': sensor_config_dir ~ '/control-ca.pem',
+                  'state_file': sensor_state_dir ~ '/desired-state.json'}
+                 | combine(sensor_control_extra)}
+     if sensor_control_url else {} }}
+
 # rsh-edge SensorConfig (crates/rsh-edge/src/config.rs), rendered to YAML in
 # host mode. Placeholders only; the inventory supplies real values.
-sensor_config:
+sensor_decoys: []                # decoy addresses and prefixes (CIDR)
+sensor_farm_nodes: []            # [{name, public_key, endpoint: "address:51820"}]
+sensor_config_base:
   sensor_id: "{{ inventory_hostname }}"
   private_key_file: "{{ sensor_key_file }}"
-  decoys: []
-  farm_nodes: []
+  decoys: "{{ sensor_decoys }}"
+  farm_nodes: "{{ sensor_farm_nodes }}"
   capture:
     interface: eth0
     kernel_drop: true
@@ -43,6 +67,8 @@ sensor_config:
   privileges:
     uid: null
     gid: null
+
+sensor_config: "{{ sensor_config_base | combine(sensor_control_section, recursive=True) }}"
 
 # Static addressing (T3: no DHCP, no DNS, no NTP from the corporate network;
 # the only flow is the tunnel). Empty: leave the provider's network config.

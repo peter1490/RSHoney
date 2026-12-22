@@ -143,6 +143,19 @@ impl Engine {
         }
     }
 
+    fn flush_pending(&mut self) {
+        if let Self::Shell(e) = self {
+            e.flush_pending();
+        }
+    }
+
+    async fn end_of_input(&mut self, io: &mut dyn Interaction) -> Option<Response> {
+        match self {
+            Self::Shell(e) => e.end_of_input(io).await,
+            Self::Cli(_) | Self::Cmd(_) => None,
+        }
+    }
+
     fn page_rows(&self) -> Option<u16> {
         match self {
             Self::Cli(e) => e.page_rows(),
@@ -489,7 +502,8 @@ impl ShellSession {
             pty,
             skip_delays: self.skip_delays,
             max_delay_ms: limits.max_delay_ms,
-            max_line: limits.max_line_bytes,
+            max_line: limits.max_plain_line_bytes,
+            cut: 0,
             max_pending: limits.max_pending_input,
             interrupt_keys: self
                 .terminal
@@ -507,6 +521,15 @@ impl ShellSession {
             resized: None,
         };
         let reason = self.run_loop(&mut io).await;
+        // A command still being typed when the session ends: at end of input the shell
+        // reads it as it stands, else it is only reported.
+        if reason == EndReason::EndOfInput
+            && let Some(resp) = self.engine.end_of_input(&mut io).await
+        {
+            self.report_output(&resp);
+            io.write_response(&resp, None, self.size.cols).await;
+        }
+        self.engine.flush_pending();
         let _ = io.output.flush().await;
         self.window = io.window.take();
         self.finish(reason)
@@ -524,6 +547,17 @@ impl ShellSession {
             self.size = size;
             self.engine.set_size(size);
             self.ctx.emit(ShellEvent::WindowChanged { size });
+        }
+    }
+
+    /// Reports what lines read without a terminal lost to the length limit.
+    fn report_cut<R, W>(&self, io: &mut TermIo<R, W>) {
+        let cut = std::mem::take(&mut io.cut);
+        if cut > 0 {
+            self.ctx.emit(ShellEvent::Anomaly {
+                kind: "line_truncated".to_owned(),
+                detail: format!("{cut} bytes"),
+            });
         }
     }
 
@@ -583,7 +617,10 @@ impl ShellSession {
                 EditOutcome::Line(l) => {
                     self.commands += 1;
                     self.ctx.next_seq();
+                    self.report_cut(io);
                     let resp = self.engine.execute(&l, io).await;
+                    // Lines the command itself read.
+                    self.report_cut(io);
                     self.report_output(&resp);
                     let page = match (&self.terminal.pager, self.engine.page_rows()) {
                         (Some(spec), Some(rows)) if io.pty && resp.paged => {
@@ -609,7 +646,17 @@ impl ShellSession {
                     self.ctx.emit(ShellEvent::Signal {
                         kind: SignalKind::EndOfFile,
                     });
-                    return EndReason::Logout;
+                    // At a continuation prompt it ends the command, not the shell.
+                    match self.engine.end_of_input(io).await {
+                        Some(resp) => {
+                            self.report_output(&resp);
+                            io.write_response(&resp, None, self.size.cols).await;
+                            if resp.logout {
+                                return EndReason::Logout;
+                            }
+                        }
+                        None => return EndReason::Logout,
+                    }
                 }
                 EditOutcome::Suspend => {
                     self.ctx.emit(ShellEvent::Signal {
@@ -638,7 +685,10 @@ struct TermIo<R, W> {
     pty: bool,
     skip_delays: bool,
     max_delay_ms: u64,
+    /// Longest line read without a terminal.
     max_line: usize,
+    /// Bytes dropped from such lines and not reported yet.
+    cut: u64,
     max_pending: usize,
     /// Key sequences bound to the interrupt action.
     interrupt_keys: Vec<Vec<u8>>,
@@ -861,9 +911,10 @@ where
                 }
                 return Some(line);
             }
-            // Bytes past the line limit are dropped, as a bounded tty buffer would.
             if line.len() < self.max_line {
                 line.push(b);
+            } else {
+                self.cut = self.cut.saturating_add(1);
             }
         }
     }

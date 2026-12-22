@@ -232,6 +232,20 @@ impl FetchPolicy {
         }
     }
 
+    /// This policy held inside the node policy `ceiling`: everything [`strictest`] narrows
+    /// (switch, selectors, schemes, ports, deny lists, query and certificate rules, sizes,
+    /// redirects, timeouts, rates, quotas and the cache), so that it can never exceed the
+    /// node's. The egress identity is this policy's, with the node's addresses where it has
+    /// none.
+    ///
+    /// [`strictest`]: Self::strictest
+    pub fn bounded_by(&self, ceiling: &FetchPolicy) -> FetchPolicy {
+        let mut held = self.strictest(ceiling);
+        held.egress.bind_v4 = held.egress.bind_v4.or(ceiling.egress.bind_v4);
+        held.egress.bind_v6 = held.egress.bind_v6.or(ceiling.egress.bind_v6);
+        held
+    }
+
     /// Checks the policy. A policy that fails validation is never installed.
     pub fn validate(&self) -> Result<(), ConfigError> {
         for s in &self.schemes {

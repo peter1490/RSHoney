@@ -9,7 +9,9 @@ use rsh_fingerprint::{Fingerprint, FingerprintKind, Material, Registry};
 pub fn ssh_material(ev: &Event) -> Option<Material> {
     let k = ev.rshoney.ssh.as_ref()?.kex.as_ref()?;
     let join = |v: &Option<Vec<String>>| -> Vec<u8> {
-        v.as_ref().map(|l| l.join(",").into_bytes()).unwrap_or_default()
+        v.as_ref()
+            .map(|l| l.join(",").into_bytes())
+            .unwrap_or_default()
     };
     let lists = [
         join(&k.kex_algorithms),
@@ -107,12 +109,16 @@ pub fn fill(ev: &mut Event, fps: &[Fingerprint]) {
                 }
             }
             FingerprintKind::Hassh => {
-                if let Some(s) = ev.rshoney.ssh.as_mut() && s.hassh.is_none() {
+                if let Some(s) = ev.rshoney.ssh.as_mut()
+                    && s.hassh.is_none()
+                {
                     s.hassh = Some(f.value.clone());
                 }
             }
             FingerprintKind::Ja4h => {
-                if let Some(h) = ev.rshoney.http.as_mut() && h.ja4h.is_none() {
+                if let Some(h) = ev.rshoney.http.as_mut()
+                    && h.ja4h.is_none()
+                {
                     h.ja4h = Some(f.value.clone());
                 }
             }

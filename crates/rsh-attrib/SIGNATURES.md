@@ -139,8 +139,9 @@ whether there is any value at all.
 | `http.header_names` | every header name, original case, in order |
 | `http.header_values` | every header value |
 | `http.header_order` | one value: header names joined by `,`, original case |
-| `http.param.<name>` | query and `application/x-www-form-urlencoded` body parameter values, form-decoded once (`+` → space) |
-| `http.args` | every query and form parameter value, form-decoded once |
+| `http.param.<name>` | query and body parameter values (see below) |
+| `http.args` | every query and body parameter value |
+| `http.params_incomplete` | why the two fields above may not show all that a server would see; no value when they do (see below) |
 | `http.body` | body prefix (the part the caller kept) |
 | `http.body_len` | full body length (number), else the prefix length |
 | `http.body_sha256` | body hash supplied by the caller |
@@ -159,8 +160,37 @@ whether there is any value at all.
 | `decoy.product` `decoy.version` `decoy.persona` | the decoy that answered |
 | `annotation.pack` `annotation.route` `annotation.stage` | route annotations of the decoy |
 
+Parameters come from the query and then from the body, according to `Content-Type`:
+
+* `application/x-www-form-urlencoded`: pairs, form-decoded once (`+` → space), like the query;
+* `multipart/form-data`: each named part's content under its name, and its file name
+  (`filename`, `filename*`) under `<name>.filename`;
+* `application/json` and `+json` types: every string, number, boolean and `null`, named by
+  the dotted path of its object keys (`user.name`); array elements share the array's name.
+
+The JSON and multipart readers are more forgiving than a strict parser, so that nothing put
+in front of a parameter hides it: any nesting depth, numbers out of range (given as written),
+lone surrogates (read as U+FFFD), a byte order mark, any number of part headers. A body that
+was cut off gives the parameters read before the cut. At most `max_body_bytes` of a body are
+read and `max_params` parameters kept; names that a rule asks for (`http.param.<name>`) are
+kept past that, up to as many again. Compressed bodies are not decoded.
+
+Whenever something was not read, or would be refused by a strict parser, the attribution
+carries the note `parameters incomplete: <reasons>`, `AttributorStats::params_incomplete`
+counts it, and `http.params_incomplete` yields the reasons, so a rule can match on them
+(`{field: http.params_incomplete, exists: true}`):
+
+| reason | meaning |
+|---|---|
+| `limit` | more parameters than `max_params` (or more than 16 file names on one part) |
+| `body_limit` | the body is longer than what was read |
+| `malformed` | broken or cut off: something was guessed or left out |
+| `irregular` | read here, refused by common strict parsers: nesting over 128, a number out of range, a lone surrogate, a control character in a string |
+| `value_cut` | a name or value longer than `max_value_len` |
+
 Every value is truncated to `max_value_len` bytes. A field yields at most
-`max_values_per_field` values.
+`max_values_per_field` values; `http.param.<name>` and `http.args` are bounded by
+`max_params` instead (at most twice it).
 
 ### 3.3 Transforms
 
@@ -378,6 +408,7 @@ All limits are in `Limits` (serde, every field optional). The defaults are:
 | `max_value_len` / `max_values_per_field` | 64 KiB / 64 | field values and transform outputs |
 | `max_decode_rounds` / `max_transform_outputs` / `min_base64_run` | 8 / 16 / 16 | transforms |
 | `max_params` | 256 | parsed parameters per request |
+| `max_body_bytes` | 1 MiB | body bytes read for parameters and template markers |
 | `max_prior_observations` | 64 | `Observation::prior` replayed |
 | `max_ids_alerts_per_observation` | 64 | IDS alerts read per observation |
 | `max_session_sequence_rules` / `max_hits_per_step` | 1024 / 8 | session sequence state |

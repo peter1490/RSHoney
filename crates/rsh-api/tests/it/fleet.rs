@@ -11,8 +11,11 @@ use std::time::Duration;
 
 use common::{Harness, Resp, relaxed};
 use http::{Method, StatusCode};
-use rsh_api::modules::fleet::model::{KillSwitchNotifier, LocalSigner, MemoryNotifier, Signer};
-use rsh_base::TestEnv;
+use rsh_api::inventory::StandInPolicy;
+use rsh_api::modules::fleet::model::{
+    KillSwitch, KillSwitchNotifier, LocalSigner, MemoryNotifier, Signer,
+};
+use rsh_base::{BoxFuture, TestEnv};
 use rsh_core::fleet::signing::TrustedKeys;
 use serde_json::{Value, json};
 
@@ -772,4 +775,48 @@ async fn fleet_resources_crud() {
     check(h, "listNodeCredentials", &r);
     let r = h.get("/api/v1/decoys?q=lifecycle:active", &vic).await;
     check(h, "listDecoys", &r);
+}
+
+/// A notification channel that takes nothing, as a full delivery queue does.
+struct Refuses;
+
+impl KillSwitchNotifier for Refuses {
+    fn notify<'a>(&'a self, _: &'a KillSwitch) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("the queue is full".to_owned()) })
+    }
+}
+
+#[tokio::test]
+async fn a_kill_switch_engages_and_says_when_nobody_was_told() {
+    let full = Harness::build(relaxed(), |b| {
+        b.with_port::<dyn KillSwitchNotifier>(Arc::new(Refuses))
+    })
+    .await;
+    // A deployment without a notification receiver.
+    let unconfigured =
+        Harness::build(relaxed(), |b| b.with_stand_ins(StandInPolicy::Development)).await;
+    for (h, why) in [
+        (full, "the notification could not be queued"),
+        (
+            unconfigured,
+            "no notification channel is configured for kill switches",
+        ),
+    ] {
+        let ann = h.token("ann", &["analyst"]);
+        let r = h
+            .post(
+                "/api/v1/kill-switches",
+                &ann,
+                json!({"scope": "twin_farm", "reason": "INC-9"}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+        check(&h, "engageKillSwitch", &r);
+        assert_eq!(r.json["state"], "engaged", "{}", r.text());
+        assert_eq!(r.json["notification_failure"], why, "{}", r.text());
+        let id = r.json["id"].as_str().unwrap();
+        let r = h.get(&format!("/api/v1/kill-switches/{id}"), &ann).await;
+        check(&h, "getKillSwitch", &r);
+        assert_eq!(r.json["notification_failure"], why, "{}", r.text());
+    }
 }

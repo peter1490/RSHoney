@@ -7,7 +7,7 @@ pub(crate) mod path;
 mod session;
 mod smb1;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +22,7 @@ use crate::events::{
     AnomalyKind, EndReason, SessionKind, SessionPrincipal, SmbEvent, SmbHandler, SmbSummary,
 };
 use crate::fs::{FileMeta, FsError, OpenId, SmbFilesystem, SmbPath};
+use crate::host::{self, MemHost, SmbHost, Upload};
 use crate::persona::{
     CreditScheme, DialectPersona, EncryptionNonce, KeepaliveFirst, OversizedFrame, PersonaError,
     ShareKind, SmbPersona,
@@ -448,6 +449,8 @@ pub(crate) struct Session {
     pub(crate) kind: SessionKind,
     pub(crate) principal: SessionPrincipal,
     pub(crate) signing_key: Option<SigningKey>,
+    /// The key the RPC services on pipes are given (passwords in `svcctl` calls).
+    pub(crate) app_key: Option<[u8; 16]>,
     pub(crate) signing_required: bool,
     /// Encryption keys and nonce state, once authenticated with a session key.
     pub(crate) cipher: Option<SessionCipher>,
@@ -785,6 +788,12 @@ pub(crate) struct Conn {
     pub(crate) leases: HashMap<[u8; 16], Lease>,
     /// Pipe reads waiting for data, oldest first.
     pub(crate) pending_reads: Vec<PendingRead>,
+    /// The handler's overlay of services and keys, shared as it likes.
+    pub(crate) shared_host: Option<Arc<dyn SmbHost>>,
+    /// Without one, this connection's own, made when first needed.
+    own_host: Option<Arc<MemHost>>,
+    /// Files written on this connection, for linking them to command lines.
+    pub(crate) uploads: VecDeque<Upload>,
 }
 
 /// Writes `frames`; `false` when the peer is gone.
@@ -870,6 +879,7 @@ impl Conn {
         env: Arc<dyn Env>,
         conn: ConnInfo,
     ) -> Self {
+        let shared_host = handler.host(&conn);
         Self {
             persona,
             handler,
@@ -903,7 +913,42 @@ impl Conn {
             retired_cipher: None,
             leases: HashMap::new(),
             pending_reads: Vec::new(),
+            shared_host,
+            own_host: None,
+            uploads: VecDeque::new(),
         }
+    }
+
+    /// The machine the `svcctl` and `winreg` pipes of this connection answer for.
+    pub(crate) fn host(&mut self) -> Arc<dyn SmbHost> {
+        if let Some(h) = &self.shared_host {
+            return h.clone();
+        }
+        let rp = &self.persona.rpc;
+        self.own_host
+            .get_or_insert_with(|| {
+                Arc::new(MemHost::new(
+                    rp.services.as_ref(),
+                    rp.registry.as_ref(),
+                    rp.host_limits,
+                ))
+            })
+            .clone()
+    }
+
+    /// The files clients wrote, this connection's and those the shared overlay knows.
+    pub(crate) fn all_uploads(&self) -> Vec<Upload> {
+        let mut all: Vec<Upload> = self.uploads.iter().cloned().collect();
+        if let Some(h) = &self.shared_host {
+            for u in h.uploads() {
+                if !all.iter().any(|a| {
+                    a.share.eq_ignore_ascii_case(&u.share) && a.path.eq_ignore_ascii_case(&u.path)
+                }) {
+                    all.push(u);
+                }
+            }
+        }
+        all
     }
 
     /// Whether the response to `req` (or a message about it) is encrypted, and with which
@@ -982,6 +1027,29 @@ impl Conn {
     pub(crate) fn emit(&mut self, event: SmbEvent) {
         if matches!(event, SmbEvent::Anomaly { .. }) {
             self.summary.anomalies = self.summary.anomalies.saturating_add(1);
+        }
+        if let SmbEvent::FileWrite {
+            share,
+            path,
+            offset,
+            length,
+            accepted: true,
+            ..
+        } = &event
+        {
+            let upload = Upload {
+                share: share.clone(),
+                path: path.clone(),
+                size: offset.saturating_add(u64::from(*length)),
+            };
+            if let Some(h) = &self.shared_host {
+                h.record_upload(upload.clone());
+            }
+            host::record(
+                &mut self.uploads,
+                upload,
+                self.persona.rpc.host_limits.max_uploads,
+            );
         }
         self.handler.event(&self.conn, event);
     }
@@ -1802,7 +1870,7 @@ impl Conn {
                         cmd::READ => self.read(req).await,
                         cmd::WRITE => self.write(req).await,
                         cmd::LOCK => self.lock(req),
-                        cmd::IOCTL => self.ioctl(req),
+                        cmd::IOCTL => self.ioctl(req).await,
                         cmd::QUERY_DIRECTORY => self.query_directory(req).await,
                         cmd::CHANGE_NOTIFY => self.change_notify(req),
                         cmd::QUERY_INFO => self.query_info(req).await,

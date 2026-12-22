@@ -58,6 +58,9 @@ pub struct CorpusRef {
     pub set: String,
     pub version: u32,
     pub sha256: String,
+    /// The set is held out from the compiler (only the gate replays it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held_out: bool,
 }
 
 /// TLS client hello knobs (used for client variants).
@@ -122,6 +125,9 @@ pub struct Manifest {
     pub condition: Condition,
     /// Snapshot of the target definition, including its variant and persona facts.
     pub target: TargetDef,
+    /// What Docker said the reference was running, for a capture of a lab stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<crate::reference::RunningImage>,
     pub corpus: CorpusRef,
     pub reps: u32,
     pub interval_ms: u64,

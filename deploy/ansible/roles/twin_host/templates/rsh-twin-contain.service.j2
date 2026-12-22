@@ -6,7 +6,9 @@ Description=RSHoney twin containment (self-test failed)
 
 [Service]
 Type=oneshot
-ExecStart=/bin/systemctl stop {{ twin_host_agent_unit }}
+# Every step is tried whatever the others did ("-"): a missing agent unit must
+# not keep the bridges up.
+ExecStart=-/bin/systemctl stop {{ twin_host_agent_unit }}
 {% for n in twin_host_networks %}
 ExecStart=-/usr/sbin/ip link set {{ n.name }} down
 {% endfor %}

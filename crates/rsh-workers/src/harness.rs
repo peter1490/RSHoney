@@ -17,10 +17,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use rsh_base::{Env, TestEnv};
+use rsh_base::{Env, SystemEnv, TestEnv};
 use rsh_core::Event;
 
 use crate::error::WorkerError;
@@ -35,6 +35,47 @@ use crate::state::MemoryStateBackend;
 
 /// Start of the default test clock: 2026-12-14T03:15:00Z.
 pub const TEST_START_UNIX_SECS: u64 = 1_797_218_100;
+
+/// A clock that reads `start` when it is created and then runs in real time.
+///
+/// For the in-process bus (and the store doubles) of a test whose events carry fixed dates. A
+/// bus stamps every message with its own clock and ingest compares the event's time against
+/// that stamp, so a bus on the machine's clock makes the test depend on the day it runs. A
+/// frozen [`TestEnv`] would not do either: acknowledgement waits and redelivery delays run on
+/// [`Env::monotonic`], which this keeps real.
+#[derive(Debug)]
+pub struct ScenarioClock {
+    start: SystemTime,
+    real: SystemEnv,
+}
+
+impl ScenarioClock {
+    /// A clock reading `start_unix_secs` now.
+    pub fn new(start_unix_secs: u64) -> Self {
+        Self {
+            start: UNIX_EPOCH
+                .checked_add(Duration::from_secs(start_unix_secs))
+                .unwrap_or(UNIX_EPOCH),
+            real: SystemEnv::new(),
+        }
+    }
+}
+
+impl Env for ScenarioClock {
+    fn now(&self) -> SystemTime {
+        self.start
+            .checked_add(self.real.monotonic())
+            .unwrap_or(self.start)
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.real.monotonic()
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) {
+        self.real.fill_random(buf);
+    }
+}
 
 /// Builds a [`Harness`].
 pub struct HarnessBuilder {
@@ -262,6 +303,23 @@ impl Harness {
         self.send_raw(bytes, producer).await
     }
 
+    /// Sends an event as a message the bus stored at `published`: its arrival time.
+    pub async fn send_event_at(
+        &mut self,
+        ev: &Event,
+        producer: &str,
+        published: SystemTime,
+    ) -> Result<u64, WorkerError> {
+        let bytes = serde_json::to_vec(ev).map_err(|e| WorkerError::config(e.to_string()))?;
+        let s = self
+            .sender
+            .as_ref()
+            .ok_or_else(|| WorkerError::Stopped("harness finished".into()))?;
+        let n = s.send_at(bytes, producer, &[], Some(published)).await?;
+        self.sent = self.sent.saturating_add(1);
+        Ok(n)
+    }
+
     /// Waits until everything sent is processed, committed and settled.
     pub async fn settle(&self) -> Result<(), WorkerError> {
         self.pipeline()?
@@ -269,9 +327,18 @@ impl Harness {
             .await
     }
 
-    /// Runs one tick on every lane.
+    /// Runs one tick on every lane, once the pipeline has found the channel empty (so that
+    /// the tick's floor is the present; [`Pipeline::tick`] ticks at once).
     pub async fn tick(&self) -> Result<(), WorkerError> {
-        self.pipeline()?.tick().await
+        let p = self.pipeline()?;
+        for _ in 0..400 {
+            let s = p.status();
+            if s.draining || (s.source_idle && s.received >= self.sent) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        p.tick().await
     }
 
     /// Takes a checkpoint now.
@@ -352,9 +419,11 @@ impl Harness {
     /// Stops at once, as a crash would; returns once the pipeline's tasks (and its stage
     /// instances) are gone.
     pub async fn kill(mut self) {
-        self.sender = None;
+        // The channel stays open until the tasks are gone: a closed one reads as an exhausted
+        // source, and the pipeline would drain and checkpoint in the middle of its crash.
         if let Some(p) = self.pipeline.take() {
             p.kill().await;
         }
+        self.sender = None;
     }
 }

@@ -1,0 +1,24 @@
+# What the comparison with the image's smbd adds to the captured persona, after
+# `illustrative-directory-overlay.yaml`: uid 0 is the reference's only administrator, and `net`
+# asks `lsarpc` for the domain before anything else, which the captured persona answers from a
+# transcript that does not hold `net`'s requests.
+
+rpc:
+  administrators: [root]
+
+pipes:
+  - name: srvsvc
+    service: srvsvc
+    interfaces: [{ uuid: 4b324fc8-1670-01d3-1278-5a47bf6ee188, version_major: 3, version_minor: 0 }]
+  - name: wkssvc
+    service: wkssvc
+    interfaces: [{ uuid: 6bffd098-a112-3610-9833-46c3f87e345a, version_major: 1, version_minor: 0 }]
+  - name: lsarpc
+    service: lsarpc
+    interfaces: [{ uuid: 12345778-1234-abcd-ef00-0123456789ab, version_major: 0, version_minor: 0 }]
+  - name: svcctl
+    service: svcctl
+    interfaces: [{ uuid: 367abb81-9844-35f1-ad32-98f038001003, version_major: 2, version_minor: 0 }]
+  - name: winreg
+    service: winreg
+    interfaces: [{ uuid: 338cd001-2244-31f1-aaaa-900038001003, version_major: 1, version_minor: 0 }]

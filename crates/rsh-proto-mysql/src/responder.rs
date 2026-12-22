@@ -192,6 +192,8 @@ pub enum UserValueKind {
     Real,
     /// `NULL`.
     Null,
+    /// A hexadecimal or bit literal: a binary string.
+    Binary,
 }
 
 /// An error to send.
@@ -398,9 +400,18 @@ pub struct SelectUserVariables {
     /// A floating-point value.
     #[serde(default)]
     pub real: Option<ColumnSpec>,
-    /// A variable never set, or set to `NULL` (the cell is NULL).
+    /// A variable set to `NULL` (the cell is NULL).
     #[serde(default)]
     pub null: Option<ColumnSpec>,
+    /// An integer above the signed 64-bit range (absent: `integer`).
+    #[serde(default)]
+    pub unsigned: Option<ColumnSpec>,
+    /// A variable never set (absent: `null`).
+    #[serde(default)]
+    pub unset: Option<ColumnSpec>,
+    /// A hexadecimal or bit literal (absent: `string`).
+    #[serde(default)]
+    pub binary: Option<ColumnSpec>,
 }
 
 impl SelectUserVariables {
@@ -411,6 +422,7 @@ impl SelectUserVariables {
             UserValueKind::Decimal => self.decimal.as_ref(),
             UserValueKind::Real => self.real.as_ref(),
             UserValueKind::Null => self.null.as_ref(),
+            UserValueKind::Binary => self.binary.as_ref(),
         };
         c.unwrap_or(&self.string)
     }
@@ -1036,9 +1048,64 @@ fn value_kind(toks: &[Token]) -> UserValueKind {
             }
         }
         [t] if t.ident_eq("null") => UserValueKind::Null,
+        [t] if matches!(t.kind, TokenKind::Hex | TokenKind::Bits) => UserValueKind::Binary,
         [t] if t.ident_eq("true") || t.ident_eq("false") => UserValueKind::Integer,
         _ => UserValueKind::String,
     }
+}
+
+/// Whether an integer literal is above the signed 64-bit range.
+fn above_signed(written: &str) -> bool {
+    let v = written.trim_start_matches('+');
+    v.parse::<i64>().is_err() && v.parse::<u64>().is_ok()
+}
+
+/// What a server returns for a user variable set from the literal `written`: the bytes of a
+/// hexadecimal or bit literal, `1`/`0` for `TRUE`/`FALSE`, a number without its `+`, and a
+/// floating-point number written out.
+fn literal_value(kind: UserValueKind, written: &str) -> Vec<u8> {
+    let number = written.strip_prefix('+').unwrap_or(written);
+    let text = match kind {
+        UserValueKind::Binary => {
+            return binary_literal(written).unwrap_or_else(|| written.as_bytes().to_vec());
+        }
+        UserValueKind::Integer if written.eq_ignore_ascii_case("true") => "1".into(),
+        UserValueKind::Integer if written.eq_ignore_ascii_case("false") => "0".into(),
+        UserValueKind::Integer | UserValueKind::Decimal => number.to_owned(),
+        UserValueKind::Real => match number.parse::<f64>() {
+            Ok(v) if v.is_finite() && v != 0.0 && !(1e-15..1e15).contains(&v.abs()) => {
+                format!("{v:e}")
+            }
+            Ok(v) if v.is_finite() => v.to_string(),
+            _ => number.to_owned(),
+        },
+        UserValueKind::String | UserValueKind::Null => written.to_owned(),
+    };
+    text.into_bytes()
+}
+
+/// The bytes of `0x41`, `X'41'` or `b'01000001'`.
+fn binary_literal(written: &str) -> Option<Vec<u8>> {
+    let (radix, digits) = match written.as_bytes() {
+        [b'0', b'x', ..] => (16, written.get(2..)?),
+        [b'x' | b'X', b'\'', .., b'\''] => (16, written.get(2..written.len() - 1)?),
+        [b'0', b'b', ..] => (2, written.get(2..)?),
+        [b'b' | b'B', b'\'', .., b'\''] => (2, written.get(2..written.len() - 1)?),
+        _ => return None,
+    };
+    let per_byte = if radix == 16 { 2 } else { 8 };
+    // Digits fill the bytes from the right.
+    let digits = digits.as_bytes();
+    let lead = digits.len() % per_byte;
+    let byte = |d: &[u8]| u8::from_str_radix(std::str::from_utf8(d).ok()?, radix).ok();
+    let mut out = Vec::with_capacity(digits.len() / per_byte + 1);
+    if lead != 0 {
+        out.push(byte(digits.get(..lead)?)?);
+    }
+    for chunk in digits.get(lead..)?.chunks(per_byte) {
+        out.push(byte(chunk)?);
+    }
+    Some(out)
 }
 
 fn set_value(st: &Statement, toks: &[Token]) -> String {
@@ -1477,10 +1544,17 @@ impl RecordedResponder {
                     .copied()
                     .unwrap_or_default(),
             };
-            cols.push(column_def(spec.column(kind), &s, Some(&written)));
+            let column = match value {
+                None => spec.unset.as_ref().unwrap_or_else(|| spec.column(kind)),
+                Some(v) if kind == UserValueKind::Integer && above_signed(v) => {
+                    spec.unsigned.as_ref().unwrap_or_else(|| spec.column(kind))
+                }
+                Some(_) => spec.column(kind),
+            };
+            cols.push(column_def(column, &s, Some(&written)));
             row.push(match (kind, value) {
                 (UserValueKind::Null, _) | (_, None) => Cell::Null,
-                (_, Some(v)) => Cell::Value(v.as_bytes().to_vec()),
+                (_, Some(v)) => Cell::Value(literal_value(kind, v)),
             });
         }
         r.columns = Some(cols);

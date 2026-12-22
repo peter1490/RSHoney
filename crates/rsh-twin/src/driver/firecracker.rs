@@ -911,14 +911,17 @@ mod linux {
 
     const DRIVER: &str = "firecracker";
 
+    /// A twin on record. It stays on record, its tap device reserved, until its process is
+    /// confirmed gone and its files are removed: a failed or cancelled attempt to destroy it
+    /// can be repeated, and can never be mistaken for a success.
     struct FcTwin {
-        id: TwinId,
         process: Box<dyn VmmProcess>,
         api: FirecrackerApi,
         dir: PathBuf,
         /// The jail directory (parent of the chroot), with the jailer.
         jail: Option<PathBuf>,
-        tap: String,
+        /// Taken when the tap goes back to the free set.
+        tap: Option<String>,
         snapshot: bool,
         endpoints: Vec<ServiceEndpoint>,
     }
@@ -967,7 +970,8 @@ mod linux {
         config: FirecrackerDriverConfig,
         launcher: SharedLauncher,
         free_taps: parking_lot::Mutex<BTreeSet<String>>,
-        twins: AsyncMutex<HashMap<TwinId, FcTwin>>,
+        /// Never locked across an `await`.
+        twins: parking_lot::Mutex<HashMap<TwinId, Arc<AsyncMutex<FcTwin>>>>,
     }
 
     impl std::fmt::Debug for FirecrackerDriver {
@@ -995,12 +999,27 @@ mod linux {
                 config,
                 launcher,
                 free_taps: parking_lot::Mutex::new(free_taps),
-                twins: AsyncMutex::new(HashMap::new()),
+                twins: parking_lot::Mutex::new(HashMap::new()),
             })
         }
 
         fn timeout(&self) -> Duration {
             Duration::from_millis(self.config.api_timeout_ms)
+        }
+
+        fn twin(&self, id: &TwinId) -> Result<Arc<AsyncMutex<FcTwin>>, TwinError> {
+            self.twins
+                .lock()
+                .get(id)
+                .cloned()
+                .ok_or_else(|| TwinError::UnknownTwin(id.to_string()))
+        }
+
+        /// The twin's API, without holding the twin while it is used.
+        async fn api(&self, id: &TwinId) -> Result<(FirecrackerApi, bool), TwinError> {
+            let twin = self.twin(id)?;
+            let t = twin.lock().await;
+            Ok((t.api.clone(), t.snapshot))
         }
 
         /// Lays out the jail (or the runtime directory) of a twin and returns the paths the VMM
@@ -1201,28 +1220,112 @@ mod linux {
             }
         }
 
-        async fn release(&self, twin: FcTwin) -> Result<(), TwinError> {
-            let FcTwin {
-                id,
-                mut process,
-                dir,
-                jail,
-                tap,
-                ..
-            } = twin;
-            process.kill().await;
-            let running = process.is_running();
-            self.free_taps.lock().insert(tap);
-            remove_runtime_dir(&self.config.runtime_dir, &dir)?;
-            if running {
+        /// Ends a twin on record. The record and the tap reservation go only once the
+        /// process is gone and its files are removed.
+        async fn release(
+            &self,
+            id: &TwinId,
+            twin: Arc<AsyncMutex<FcTwin>>,
+        ) -> Result<(), TwinError> {
+            let mut t = twin.lock().await;
+            t.process.kill().await;
+            if t.process.is_running() {
                 return Err(TwinError::driver(
                     DRIVER,
                     "destroy",
                     "process still running",
                 ));
             }
-            if let Some(jail) = jail {
-                self.remove_jail(&id, &jail)?;
+            remove_runtime_dir(&self.config.runtime_dir, &t.dir)?;
+            if let Some(jail) = &t.jail {
+                self.remove_jail(id, jail)?;
+            }
+            if let Some(tap) = t.tap.take() {
+                self.free_taps.lock().insert(tap);
+                // Not reached by a second caller, which finds the tap already taken.
+                self.twins.lock().remove(id);
+            }
+            Ok(())
+        }
+
+        /// Processes of this driver instance (by runtime directory or chroot base), tracked or
+        /// left by an earlier run.
+        fn processes(&self) -> Vec<crate::driver::vmm::leftovers::Leftover> {
+            use crate::driver::vmm::leftovers;
+            let fc = &self.config.firecracker_binary;
+            let runtime = &self.config.runtime_dir;
+            let jailer = &self.config.jailer;
+            let mut programs: Vec<&std::ffi::OsStr> = Vec::new();
+            if let Some(n) = fc.file_name() {
+                programs.push(n);
+            }
+            if let Some(n) = jailer.as_ref().and_then(|j| j.jailer_binary.file_name()) {
+                programs.push(n);
+            }
+            let owned = |pid: i32, twin: &TwinId, args: &[&std::ffi::OsStr]| -> bool {
+                let sock = runtime.join(twin.as_str()).join("api.sock");
+                let flag = |name: &str, value: &std::path::Path| {
+                    args.windows(2).any(|w| {
+                        matches!(w, [k, v] if *k == std::ffi::OsStr::new(name) && std::path::Path::new(v) == value)
+                    })
+                };
+                if flag("--api-sock", &sock) {
+                    return true;
+                }
+                if let Some(j) = jailer {
+                    let jail = j.jail_dir(fc, twin.as_str());
+                    if leftovers::process_root(pid).is_some_and(|r| r.starts_with(&jail)) {
+                        return true;
+                    }
+                    if flag("--chroot-base-dir", &j.chroot_base_dir) {
+                        return true;
+                    }
+                }
+                false
+            };
+            let id_of = |v: &str| TwinId::parse(v).ok();
+            leftovers::find(&programs, "--id", &id_of, &owned)
+        }
+
+        /// Twin directories of this driver instance: runtime directories, jails, cgroups.
+        fn directories(&self) -> Result<Vec<(TwinId, PathBuf, PathBuf)>, TwinError> {
+            use crate::driver::vmm::runtime_dirs;
+            let io = |e: std::io::Error| TwinError::driver(DRIVER, "list", e.to_string());
+            let mut roots = vec![self.config.runtime_dir.clone()];
+            if let Some(j) = &self.config.jailer {
+                let fc = &self.config.firecracker_binary;
+                if let Some(jails) = j.jail_dir(fc, "x").parent() {
+                    roots.push(jails.to_owned());
+                }
+                roots.extend(j.cgroup_parent_dir(fc));
+            }
+            let mut out = Vec::new();
+            for root in roots {
+                for (id, dir) in runtime_dirs(&root).map_err(io)? {
+                    out.push((id, root.clone(), dir));
+                }
+            }
+            Ok(out)
+        }
+
+        /// Ends what an earlier run left of one twin that is not on record.
+        async fn release_untracked(&self, id: &TwinId) -> Result<(), TwinError> {
+            let mut victims = self.processes();
+            victims.retain(|v| v.twin == *id);
+            crate::driver::vmm::leftovers::kill(&victims, Duration::from_secs(10))
+                .await
+                .map_err(|alive| {
+                    TwinError::driver(
+                        DRIVER,
+                        "destroy",
+                        format!("processes still alive: {alive:?}"),
+                    )
+                })?;
+            let dir = self.config.runtime_dir.join(id.as_str());
+            remove_runtime_dir(&self.config.runtime_dir, &dir)?;
+            if let Some(j) = &self.config.jailer {
+                let jail = j.jail_dir(&self.config.firecracker_binary, id.as_str());
+                self.remove_jail(id, &jail)?;
             }
             Ok(())
         }
@@ -1261,69 +1364,34 @@ mod linux {
         }
 
         /// Kills VMM processes and removes runtime directories, jails and cgroups left by an
-        /// earlier run of a driver with the same runtime directory or chroot base.
+        /// earlier run of a driver with the same runtime directory or chroot base. Twins on
+        /// record are left to [`release`](Self::release).
         async fn sweep_leftovers(&self) -> Result<usize, TwinError> {
-            use crate::driver::vmm::leftovers;
-            use crate::driver::vmm::runtime_dirs;
-            let fc = self.config.firecracker_binary.clone();
-            let runtime = self.config.runtime_dir.clone();
-            let jailer = self.config.jailer.clone();
-            let mut programs: Vec<&std::ffi::OsStr> = Vec::new();
-            if let Some(n) = fc.file_name() {
-                programs.push(n);
-            }
-            if let Some(n) = jailer.as_ref().and_then(|j| j.jailer_binary.file_name()) {
-                programs.push(n);
-            }
-            let owned = |pid: i32, twin: &TwinId, args: &[&std::ffi::OsStr]| -> bool {
-                let sock = runtime.join(twin.as_str()).join("api.sock");
-                let flag = |name: &str, value: &std::path::Path| {
-                    args.windows(2).any(|w| {
-                        matches!(w, [k, v] if *k == std::ffi::OsStr::new(name) && std::path::Path::new(v) == value)
-                    })
-                };
-                if flag("--api-sock", &sock) {
-                    return true;
-                }
-                if let Some(j) = &jailer {
-                    let jail = j.jail_dir(&fc, twin.as_str());
-                    if leftovers::process_root(pid).is_some_and(|r| r.starts_with(&jail)) {
-                        return true;
-                    }
-                    if flag("--chroot-base-dir", &j.chroot_base_dir) {
-                        return true;
-                    }
-                }
-                false
-            };
-            let id_of = |v: &str| TwinId::parse(v).ok();
-            let victims = leftovers::find(&programs, "--id", &id_of, &owned);
-            let mut n = leftovers::kill(&victims, Duration::from_secs(10))
+            let tracked: BTreeSet<TwinId> = self.twins.lock().keys().cloned().collect();
+            let mut victims = self.processes();
+            victims.retain(|v| !tracked.contains(&v.twin));
+            let mut n = crate::driver::vmm::leftovers::kill(&victims, Duration::from_secs(10))
                 .await
                 .map_err(|alive| {
                     TwinError::driver(DRIVER, "sweep", format!("processes still alive: {alive:?}"))
                 })?;
-            let io = |e: std::io::Error| TwinError::driver(DRIVER, "sweep", e.to_string());
-            for (_, dir) in runtime_dirs(&runtime).map_err(io)? {
-                remove_runtime_dir(&runtime, &dir)?;
+            let cgroups: Vec<PathBuf> = match &self.config.jailer {
+                Some(j) => j.cgroup_parent_dir(&self.config.firecracker_binary),
+                None => Vec::new(),
+            };
+            for (id, root, dir) in self.directories()? {
+                if tracked.contains(&id) {
+                    continue;
+                }
+                if cgroups.contains(&root) {
+                    // A cgroup is removed, never walked.
+                    std::fs::remove_dir(&dir).map_err(|e| {
+                        TwinError::driver(DRIVER, "sweep", format!("cgroup of {id}: {e}"))
+                    })?;
+                } else {
+                    remove_runtime_dir(&root, &dir)?;
+                }
                 n += 1;
-            }
-            if let Some(j) = &jailer {
-                let probe = j.jail_dir(&fc, "x");
-                if let Some(jails) = probe.parent() {
-                    for (_, dir) in runtime_dirs(jails).map_err(io)? {
-                        remove_runtime_dir(jails, &dir)?;
-                        n += 1;
-                    }
-                }
-                for parent in j.cgroup_parent_dir(&fc) {
-                    for (id, dir) in runtime_dirs(&parent).map_err(io)? {
-                        std::fs::remove_dir(&dir).map_err(|e| {
-                            TwinError::driver(DRIVER, "sweep", format!("cgroup of {id}: {e}"))
-                        })?;
-                        n += 1;
-                    }
-                }
             }
             Ok(n)
         }
@@ -1373,6 +1441,17 @@ mod linux {
                     });
                 };
                 spec.validate()?;
+                let ip = spec
+                    .network
+                    .twin_address
+                    .ok_or_else(|| TwinError::config("firecracker twins need twin_address"))?;
+                if self.twins.lock().contains_key(id) {
+                    return Err(TwinError::driver(
+                        DRIVER,
+                        "prepare",
+                        "a twin of this id is on record",
+                    ));
+                }
                 let tap = {
                     let mut free = self.free_taps.lock();
                     let tap = free.iter().next().cloned().ok_or_else(|| {
@@ -1431,16 +1510,18 @@ mod linux {
                 };
                 let connector = Arc::new(UnixSocketConnector::new(&socket));
                 let api = FirecrackerApi::new(connector.clone(), self.timeout());
-                let mut twin = FcTwin {
-                    id: id.clone(),
+                // On record from here on, without an `await` since the launch: whatever
+                // happens to this call, `destroy` finds the process.
+                let twin = Arc::new(AsyncMutex::new(FcTwin {
                     process,
                     api: api.clone(),
                     dir,
                     jail,
-                    tap: tap.clone(),
+                    tap: Some(tap.clone()),
                     snapshot: false,
                     endpoints: Vec::new(),
-                };
+                }));
+                self.twins.lock().insert(id.clone(), twin.clone());
                 let configured = async {
                     wait_for_control(connector.as_ref(), self.timeout())
                         .await
@@ -1450,11 +1531,9 @@ mod linux {
                 .await;
                 match configured {
                     Ok(snapshot) => {
-                        twin.snapshot = snapshot;
-                        let ip = spec.network.twin_address.ok_or_else(|| {
-                            TwinError::config("firecracker twins need twin_address")
-                        })?;
-                        twin.endpoints = spec
+                        let mut t = twin.lock().await;
+                        t.snapshot = snapshot;
+                        t.endpoints = spec
                             .services
                             .iter()
                             .map(|s| ServiceEndpoint {
@@ -1462,11 +1541,16 @@ mod linux {
                                 addr: SocketAddr::new(ip.into(), s.port),
                             })
                             .collect();
-                        self.twins.lock().await.insert(id.clone(), twin);
+                        // Destroyed while it was being configured.
+                        if t.tap.is_none() {
+                            return Err(TwinError::UnknownTwin(id.to_string()));
+                        }
                         Ok(())
                     }
                     Err(e) => {
-                        let _ = self.release(twin).await;
+                        // A process that will not die stays on record, and the pool's own
+                        // `destroy` reports it.
+                        let _ = self.release(id, twin).await;
                         Err(e)
                     }
                 }
@@ -1475,14 +1559,11 @@ mod linux {
 
         fn start<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
             Box::pin(async move {
-                let twins = self.twins.lock().await;
-                let t = twins
-                    .get(id)
-                    .ok_or_else(|| TwinError::UnknownTwin(id.to_string()))?;
-                if t.snapshot {
-                    t.api.resume().await?;
+                let (api, snapshot) = self.api(id).await?;
+                if snapshot {
+                    api.resume().await?;
                 } else {
-                    t.api.start_instance().await?;
+                    api.start_instance().await?;
                 }
                 Ok(())
             })
@@ -1490,11 +1571,9 @@ mod linux {
 
         fn health<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<TwinHealth, TwinError>> {
             Box::pin(async move {
+                let twin = self.twin(id)?;
                 let (api, endpoints, running) = {
-                    let mut twins = self.twins.lock().await;
-                    let t = twins
-                        .get_mut(id)
-                        .ok_or_else(|| TwinError::UnknownTwin(id.to_string()))?;
+                    let mut t = twin.lock().await;
                     (t.api.clone(), t.endpoints.clone(), t.process.is_running())
                 };
                 if !running {
@@ -1525,68 +1604,52 @@ mod linux {
             id: &'a TwinId,
         ) -> BoxFuture<'a, Result<Vec<ServiceEndpoint>, TwinError>> {
             Box::pin(async move {
-                let twins = self.twins.lock().await;
-                twins
-                    .get(id)
-                    .map(|t| t.endpoints.clone())
-                    .ok_or_else(|| TwinError::UnknownTwin(id.to_string()))
+                let twin = self.twin(id)?;
+                let t = twin.lock().await;
+                Ok(t.endpoints.clone())
             })
         }
 
         fn pause<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
             Box::pin(async move {
-                let api = {
-                    let twins = self.twins.lock().await;
-                    twins
-                        .get(id)
-                        .map(|t| t.api.clone())
-                        .ok_or_else(|| TwinError::UnknownTwin(id.to_string()))?
-                };
+                let (api, _) = self.api(id).await?;
                 api.pause().await.map_err(Into::into)
             })
         }
 
         fn resume<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
             Box::pin(async move {
-                let api = {
-                    let twins = self.twins.lock().await;
-                    twins
-                        .get(id)
-                        .map(|t| t.api.clone())
-                        .ok_or_else(|| TwinError::UnknownTwin(id.to_string()))?
-                };
+                let (api, _) = self.api(id).await?;
                 api.resume().await.map_err(Into::into)
             })
         }
 
         fn destroy<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
             Box::pin(async move {
-                let twin = self.twins.lock().await.remove(id);
+                let twin = self.twins.lock().get(id).cloned();
                 match twin {
-                    Some(t) => self.release(t).await,
-                    None => {
-                        let dir = self.config.runtime_dir.join(id.as_str());
-                        remove_runtime_dir(&self.config.runtime_dir, &dir)?;
-                        if let Some(j) = &self.config.jailer {
-                            let jail = j.jail_dir(&self.config.firecracker_binary, id.as_str());
-                            self.remove_jail(id, &jail)?;
-                        }
-                        Ok(())
-                    }
+                    Some(t) => self.release(id, t).await,
+                    None => self.release_untracked(id).await,
                 }
             })
         }
 
         fn sweep(&self) -> BoxFuture<'_, Result<usize, TwinError>> {
             Box::pin(async move {
-                let all: Vec<FcTwin> = self.twins.lock().await.drain().map(|(_, t)| t).collect();
+                let all: Vec<(TwinId, Arc<AsyncMutex<FcTwin>>)> = self
+                    .twins
+                    .lock()
+                    .iter()
+                    .map(|(id, t)| (id.clone(), t.clone()))
+                    .collect();
                 let n = all.len();
                 let mut failed = 0usize;
-                for t in all {
-                    if self.release(t).await.is_err() {
+                for (id, t) in all {
+                    if self.release(&id, t).await.is_err() {
                         failed += 1;
                     }
                 }
+                let leftovers = self.sweep_leftovers().await;
                 if failed > 0 {
                     return Err(TwinError::driver(
                         DRIVER,
@@ -1594,8 +1657,16 @@ mod linux {
                         format!("{failed} twin(s) not released"),
                     ));
                 }
-                let leftovers = self.sweep_leftovers().await?;
-                Ok(n.saturating_add(leftovers))
+                Ok(n.saturating_add(leftovers?))
+            })
+        }
+
+        fn owned_twins(&self) -> BoxFuture<'_, Result<Option<Vec<TwinId>>, TwinError>> {
+            Box::pin(async move {
+                let mut ids: BTreeSet<TwinId> = self.twins.lock().keys().cloned().collect();
+                ids.extend(self.directories()?.into_iter().map(|(id, _, _)| id));
+                ids.extend(self.processes().into_iter().map(|v| v.twin));
+                Ok(Some(ids.into_iter().collect()))
             })
         }
     }

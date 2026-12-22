@@ -64,7 +64,9 @@ pub fn percent_unicode_once(input: &[u8]) -> Option<Vec<u8>> {
     while i < input.len() {
         let b = input.get(i).copied().unwrap_or(0);
         if b == b'%' && matches!(input.get(i + 1), Some(b'u' | b'U')) {
-            let digits: Option<Vec<u8>> = (2..6).map(|k| input.get(i + k).copied().and_then(hex)).collect();
+            let digits: Option<Vec<u8>> = (2..6)
+                .map(|k| input.get(i + k).copied().and_then(hex))
+                .collect();
             if let Some(d) = digits {
                 let cp = d.iter().fold(0u32, |acc, x| acc << 4 | u32::from(*x));
                 let c = char::from_u32(cp).unwrap_or('\u{FFFD}');
@@ -261,7 +263,12 @@ pub fn decode_layers(input: &str, plus_as_space: bool, html: bool, lim: Limits) 
 
 /// Canonicalises a decoded path: backslashes to slashes, dot segments resolved, empty
 /// segments collapsed. Flags what it changed.
-pub fn canonical_path(path: &str, lim: Limits, layers: &mut Vec<DecodeLayer>, flags: &mut Vec<NormFlag>) -> String {
+pub fn canonical_path(
+    path: &str,
+    lim: Limits,
+    layers: &mut Vec<DecodeLayer>,
+    flags: &mut Vec<NormFlag>,
+) -> String {
     let mut p = path.to_owned();
     if p.contains('\\') {
         p = p.replace('\\', "/");
@@ -356,12 +363,18 @@ mod tests {
     fn paths() {
         let mut l = Vec::new();
         let mut f = Vec::new();
-        assert_eq!(canonical_path("/a/./b/../../../etc//passwd", LIM, &mut l, &mut f), "/etc/passwd");
+        assert_eq!(
+            canonical_path("/a/./b/../../../etc//passwd", LIM, &mut l, &mut f),
+            "/etc/passwd"
+        );
         assert!(f.contains(&NormFlag::Traversal));
         assert!(f.contains(&NormFlag::DotSegments));
         assert!(f.contains(&NormFlag::EmptySegments));
         let mut f = Vec::new();
-        assert_eq!(canonical_path("\\windows\\win.ini", LIM, &mut l, &mut f), "/windows/win.ini");
+        assert_eq!(
+            canonical_path("\\windows\\win.ini", LIM, &mut l, &mut f),
+            "/windows/win.ini"
+        );
         assert!(f.contains(&NormFlag::Backslash));
         let mut f = Vec::new();
         assert_eq!(canonical_path("/a/b/", LIM, &mut l, &mut f), "/a/b/");

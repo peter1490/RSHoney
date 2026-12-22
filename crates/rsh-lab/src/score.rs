@@ -180,7 +180,11 @@ pub fn score_with(
             state: ComponentState::NotMeasured,
             value: None,
             threshold: None,
-            detail: "not enough samples in any route class".into(),
+            detail: if diff.timing_skipped {
+                "response times were not compared".into()
+            } else {
+                "not enough samples in any route class".into()
+            },
         },
     });
     let ratio = |p: usize, t: usize| p as f64 / t.max(1) as f64;
@@ -279,6 +283,7 @@ mod tests {
                 set: "s".into(),
                 version: 1,
                 sha256: "x".into(),
+                held_out: false,
             },
             reference: vec![],
             reference_ok: true,
@@ -306,6 +311,7 @@ mod tests {
             }],
             timing_passed: timing,
             timing_procedure: None,
+            timing_skipped: false,
         }
     }
 

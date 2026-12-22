@@ -129,19 +129,25 @@ fn research_membership_contradicted_by_behaviour() {
 }
 
 #[test]
-fn research_user_agent_alone_is_weak() {
+fn a_user_agent_alone_never_makes_a_research_scanner() {
     let c = classifier();
-    let mut f = from("203.0.113.1");
-    f.user_agents = vec!["Mozilla/5.0 (compatible; illustrativeresearchbot/2.1)".into()];
-    f.furthest_stage = Some(Stage::Check);
+    let ua = "Mozilla/5.0 (compatible; illustrativeresearchbot/2.1)";
+    for stage in [None, Some(Stage::Check), Some(Stage::Trigger)] {
+        // Anyone can send it: from an unknown address, or with an unverified reverse name.
+        let mut f = from("203.0.113.1");
+        f.user_agents = vec![ua.into()];
+        f.reverse_dns = Some("crawler-1.research.example.net".into());
+        f.furthest_stage = stage;
+        let r = c.classify(&f);
+        assert_ne!(r.class, SourceClass::ResearchScanner, "{stage:?}");
+        assert!(r.notes.iter().any(|n| n.contains("not counted")), "{r:?}");
+    }
+    // With the scanner's own address it is recorded next to the fact that decides.
+    let mut f = from("198.51.100.77");
+    f.user_agents = vec![ua.into()];
     let r = c.classify(&f);
     assert_eq!(r.class, SourceClass::ResearchScanner);
-    assert!(approx(r.confidence, 0.45));
-    assert_eq!(features(&r), vec!["user_agent"]);
-    // Once it goes past the check stage the user agent is not believed.
-    f.furthest_stage = Some(Stage::Trigger);
-    let r = c.classify(&f);
-    assert_ne!(r.class, SourceClass::ResearchScanner);
+    assert_eq!(features(&r), vec!["source_ip", "user_agent"]);
 }
 
 #[test]

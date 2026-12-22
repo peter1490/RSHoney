@@ -2,6 +2,7 @@
 //! `SET_INFO`, `CHANGE_NOTIFY` and `CANCEL`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::oplock::{Arbitration, Newcomer};
 use super::path::{
@@ -12,10 +13,11 @@ use super::{
     Conn, Enumeration, FsOpen, Open, PendingNotify, PendingRead, Reply, Request, Target, file_key,
     nt,
 };
-use crate::events::{AnomalyKind, SessionKind, SmbEvent};
+use crate::events::{AnomalyKind, SessionKind, SessionPrincipal, SmbEvent};
 use crate::fs::{FileMeta, FsError, OpenId, OpenIntent, SmbFilesystem, SmbPath, StreamInfo};
-use crate::persona::{ShareKind, StatusTable};
-use crate::rpc::{RpcCaller, RpcNote, RpcPipe};
+use crate::host::{Role, ServiceStart};
+use crate::persona::{PipePersona, PipeService, ShareKind, StatusTable};
+use crate::rpc::{HostCtx, RpcCaller, RpcNote, RpcPipe};
 use crate::scope::Sharing;
 use crate::smb2::info::{self, FileInfoCtx};
 use crate::smb2::{self, FileId, Header, cmd, flags, msg};
@@ -899,16 +901,68 @@ impl Conn {
                 RpcNote::Malformed(detail) => {
                     self.anomaly(AnomalyKind::RpcMalformed, None, detail, &[]);
                 }
+                RpcNote::Event(event) => self.emit(*event),
             }
         }
     }
 
     /// Writes to a pipe open and reports what happened.
-    pub(crate) fn pipe_write(&mut self, volatile: u64, data: &[u8]) {
+    pub(crate) async fn pipe_write(&mut self, volatile: u64, data: &[u8]) {
+        self.with_pipe(volatile, |rpc, pipe, caller| rpc.write(pipe, data, caller));
+        if let Some(o) = self.opens.get_mut(&volatile)
+            && matches!(o.target, Target::Pipe { .. })
+        {
+            o.bytes_written = o.bytes_written.saturating_add(data.len() as u64);
+        }
+        // A service start waits for the handler; what follows it is taken up afterwards.
+        while let Some(start) = self.pending_start(volatile) {
+            let (wait, late) = self.persona.rpc.services.as_ref().map_or((0, 0), |s| {
+                (s.start.handler_wait_ms, s.codes.request_timeout)
+            });
+            let answer = tokio::time::timeout(
+                Duration::from_millis(wait),
+                self.handler.start_service(&self.conn, &start),
+            )
+            .await
+            .unwrap_or(Some(late));
+            self.with_pipe(volatile, |rpc, pipe, caller| {
+                let mut notes = Vec::new();
+                rpc.finish_start(answer, caller, &mut notes);
+                notes.extend(rpc.write(pipe, &[], caller));
+                notes
+            });
+        }
+    }
+
+    fn pending_start(&self, volatile: u64) -> Option<ServiceStart> {
+        match &self.opens.get(&volatile)?.target {
+            Target::Pipe { rpc, .. } => rpc.pending_start().cloned(),
+            Target::File { .. } => None,
+        }
+    }
+
+    /// Runs `run` on the RPC state of a pipe open, with what it may see of the caller, and
+    /// reports what it noted.
+    fn with_pipe(
+        &mut self,
+        volatile: u64,
+        run: impl FnOnce(&mut RpcPipe, &PipePersona, &mut RpcCaller<'_>) -> Vec<RpcNote>,
+    ) {
+        let persona = self.persona.clone();
+        let Some(o) = self.opens.get(&volatile) else {
+            return;
+        };
+        let session_id = o.session_id;
+        let Target::Pipe { name, rpc } = &o.target else {
+            return;
+        };
+        let name = name.clone();
+        let Some(pipe) = persona.pipes.get(rpc.pipe_index) else {
+            return;
+        };
         let home = self
-            .opens
-            .get(&volatile)
-            .and_then(|o| self.sessions.get(&o.session_id))
+            .sessions
+            .get(&session_id)
             .and_then(|sess| self.home_share(&sess.principal));
         let mut share_uses: Vec<(String, u32)> = Vec::new();
         for t in self.sessions.values().flat_map(|s| s.trees.values()) {
@@ -917,7 +971,8 @@ impl Conn {
                 None => share_uses.push((t.share_name.clone(), 1)),
             }
         }
-        let persona = self.persona.clone();
+        let host = matches!(pipe.service, PipeService::Svcctl | PipeService::Winreg)
+            .then(|| self.host_ctx(session_id));
         let mut counter = self.counters.assoc;
         let random = self.random_u64();
         let scheme = persona.rpc.assoc_group_id;
@@ -926,22 +981,11 @@ impl Conn {
             counter = counter.wrapping_add(1);
             (id & 0xFFFF_FFFF) as u32
         };
-        let Some(o) = self.opens.get_mut(&volatile) else {
-            return;
-        };
-        let session_id = o.session_id;
-        let Target::Pipe { name, rpc } = &mut o.target else {
-            return;
-        };
         let session = self.sessions.get(&session_id);
         let kind = session.map_or(SessionKind::Anonymous, |s| s.kind);
         let user = session.and_then(|s| s.principal.username.clone());
-        let Some(pipe) = persona.pipes.get(rpc.pipe_index) else {
-            return;
-        };
         let env = self.env.clone();
         let mut rnd = move |b: &mut [u8]| env.fill_random(b);
-
         let mut caller = RpcCaller {
             persona: &persona,
             assoc_group: &mut alloc,
@@ -950,12 +994,51 @@ impl Conn {
             share_uses,
             kind,
             user,
+            host,
         };
-        let notes = rpc.write(pipe, data, &mut caller);
-        let name = name.clone();
-        o.bytes_written = o.bytes_written.saturating_add(data.len() as u64);
+        let Some(Target::Pipe { rpc, .. }) = self.opens.get_mut(&volatile).map(|o| &mut o.target)
+        else {
+            return;
+        };
+        let notes = run(rpc, pipe, &mut caller);
         self.counters.assoc = counter;
         self.rpc_notes(session_id, &name, notes);
+    }
+
+    /// What `svcctl` and `winreg` know of the caller.
+    fn host_ctx(&mut self, session_id: u64) -> HostCtx {
+        let host = self.host();
+        let uploads = self.all_uploads();
+        let session = self.sessions.get(&session_id);
+        let principal = session.map_or_else(
+            || SessionPrincipal {
+                kind: SessionKind::Anonymous,
+                principal: None,
+                username: None,
+                domain: None,
+            },
+            |s| s.principal.clone(),
+        );
+        let administrator = principal.principal.as_ref().is_some_and(|p| {
+            self.persona
+                .rpc
+                .administrators
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(p))
+        });
+        let role = match principal.kind {
+            SessionKind::Authenticated if administrator => Role::Administrator,
+            SessionKind::Authenticated => Role::User,
+            SessionKind::Guest | SessionKind::Anonymous => Role::Anonymous,
+        };
+        HostCtx {
+            session_id,
+            role,
+            app_key: session.and_then(|s| s.app_key),
+            principal,
+            host,
+            uploads,
+        }
     }
 
     /// Reads from a pipe open: data, and whether the message continues.
@@ -1112,7 +1195,7 @@ impl Conn {
         let length = u32::try_from(w.data.len()).unwrap_or(u32::MAX);
         let (path, fs, is_dir, open) = match &o.target {
             Target::Pipe { .. } => {
-                self.pipe_write(v, &w.data);
+                self.pipe_write(v, &w.data).await;
                 self.feed_pending_reads(v);
                 return Reply::ok(msg::write_response(length));
             }

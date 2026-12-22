@@ -87,6 +87,33 @@ pub struct BacktestSummary {
     pub approximate: bool,
     /// The scan stopped at its limit.
     pub truncated: bool,
+    /// Start of the window that was asked for (inclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Timestamp>,
+    /// End of the window that was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Timestamp>,
+    /// Time of the first event read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_event: Option<Timestamp>,
+    /// Time of the last event read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event: Option<Timestamp>,
+    /// Stored events that could not be parsed, and so were not evaluated.
+    #[serde(default)]
+    pub unreadable: u64,
+    /// Times the rule would have fired; absent when only `when` was evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firings: Option<u64>,
+    /// Alerts it would have opened; absent when only `when` was evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerts_opened: Option<u64>,
+    /// Fields the rule reads that none of the events read carries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent_fields: Vec<String>,
+    /// What the result does not cover.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caveats: Vec<String>,
 }
 
 /// Where an exported rule went.
@@ -353,6 +380,19 @@ impl RuleTester for MemoryRuleTester {
                 samples: Vec::new(),
                 approximate: eval.approximate(),
                 truncated,
+                from: Some(req.from),
+                to: Some(req.to),
+                first_event: None,
+                last_event: None,
+                unreadable: 0,
+                firings: None,
+                alerts_opened: None,
+                absent_fields: Vec::new(),
+                caveats: vec![format!(
+                    "Development tester: only the rule's `when` was evaluated, over at most {} \
+                     sessions held in memory.",
+                    self.max_sessions
+                )],
             };
             for rec in &records {
                 let mut hit = false;
@@ -361,6 +401,8 @@ impl RuleTester for MemoryRuleTester {
                         continue;
                     }
                     s.events_scanned += 1;
+                    s.first_event = Some(s.first_event.map_or(t.at, |f| f.min(t.at)));
+                    s.last_event = Some(s.last_event.map_or(t.at, |l| l.max(t.at)));
                     let doc = serde_json::to_value(&t.event).unwrap_or(Value::Null);
                     if eval.matches(&doc) {
                         s.matches += 1;

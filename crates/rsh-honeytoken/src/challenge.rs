@@ -14,8 +14,19 @@
 //! | `mysql_native_password` | 20-byte scramble | SHA1(p) ⊕ SHA1(scramble ‖ SHA1(SHA1(p))) |
 //! | `caching_sha2_password` | 20-byte scramble | SHA256(p) ⊕ SHA256(SHA256(SHA256(p)) ‖ scramble) |
 //! | `postgres-md5` | 4-byte salt | `md5` ‖ hex MD5(hex MD5(p ‖ user) ‖ salt) |
+//! | `ntlmv1`, `ntlmv1-ess`, `lm` (MS-NLMP) | 8-byte server challenge | `LM ‖ NT` (48 bytes) or one 24-byte response |
+//! | `scram-sha-1`, `-256`, `-512`, each also `-plus` (RFC 5802) | AuthMessage, or its first two messages | proof, or the client-final message |
+//! | `http-digest-<algorithm>` (RFC 7616) | `realm:nonce:METHOD:uri:qop:nc:cnonce` | hex response |
+//! | `kerberos-pa-enc-timestamp-<etype>` (RFC 3962, 4757) | salt | cipher text |
 //!
 //! Everything compares in constant time per candidate and never fails on malformed input.
+//! Some candidates are expensive, and some exchanges cannot be checked at all: [`plan`] says
+//! both, so that the scanner can bound the work and report what it did not try.
+
+mod digest;
+mod kerberos;
+mod netntlm;
+mod scram;
 
 use hmac::{Hmac, KeyInit, Mac};
 use md4::Md4;
@@ -24,10 +35,22 @@ use rsh_base::CapturedCredential;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
+/// Prefix of the Kerberos encrypted-timestamp schemes; the encryption type follows.
+const KERBEROS: &str = "kerberos-pa-enc-timestamp-";
+/// Prefix of the HTTP Digest schemes; the algorithm follows.
+const DIGEST: &str = "http-digest-";
+/// Prefix of the SCRAM schemes; the hash follows.
+const SCRAM: &str = "scram-";
+
+fn scram_hash(rest: &str) -> &str {
+    rest.strip_suffix("-plus").unwrap_or(rest)
+}
+
 /// Whether this module knows `scheme`.
 pub(crate) fn supported(scheme: &str) -> bool {
+    let scheme = scheme.to_ascii_lowercase();
     matches!(
-        scheme.to_ascii_lowercase().as_str(),
+        scheme.as_str(),
         "cram-md5"
             | "apop"
             | "ntlmv2"
@@ -35,7 +58,65 @@ pub(crate) fn supported(scheme: &str) -> bool {
             | "mysql_native_password"
             | "caching_sha2_password"
             | "postgres-md5"
-    )
+            | "ntlmv1"
+            | "ntlmv1-ess"
+            | "lm"
+    ) || scheme
+        .strip_prefix(SCRAM)
+        .is_some_and(|h| matches!(scram_hash(h), "sha-1" | "sha-256" | "sha-512"))
+        || scheme.strip_prefix(DIGEST).is_some_and(|a| {
+            matches!(
+                a.strip_suffix("-sess").unwrap_or(a),
+                "md5" | "sha" | "sha-256" | "sha-512" | "sha-512-256"
+            )
+        })
+        || scheme.strip_prefix(KERBEROS).is_some_and(|e| {
+            matches!(
+                e,
+                "rc4-hmac" | "aes128-cts-hmac-sha1-96" | "aes256-cts-hmac-sha1-96"
+            )
+        })
+}
+
+/// What checking one candidate password against an exchange takes.
+pub(crate) struct Plan {
+    /// Hash rounds: the iterations of a key derivation, or the ways a capture splits into its
+    /// fields; 1 for the rest.
+    pub cost: u64,
+    /// False when no candidate can be ruled out: the exchange has a shape, a size or a
+    /// parameter this module does not compute, so only part of it, or none, is tried.
+    pub complete: bool,
+}
+
+/// The [`Plan`] for a supported scheme.
+pub(crate) fn plan(scheme: &str, cred: &CapturedCredential, challenge: &[u8]) -> Plan {
+    let scheme = scheme.to_ascii_lowercase();
+    let exactly = |cost| Plan {
+        cost,
+        complete: true,
+    };
+    if scheme.starts_with(SCRAM) {
+        return match scram::iterations(challenge) {
+            Some(n) => Plan {
+                cost: u64::from(n),
+                complete: !scram::ambiguous(challenge),
+            },
+            None => Plan {
+                cost: 1,
+                complete: false,
+            },
+        };
+    }
+    if scheme.starts_with(DIGEST) {
+        return digest::plan(cred.domain.as_deref(), challenge);
+    }
+    if scheme
+        .strip_prefix(KERBEROS)
+        .is_some_and(|e| e.starts_with("aes"))
+    {
+        return exactly(u64::from(kerberos::ITERATIONS));
+    }
+    exactly(1)
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -73,16 +154,40 @@ fn ntlmv2(password: &str, cred: &CapturedCredential, challenge: &[u8], response:
         return false;
     }
     let nt = Md4::digest(utf16le(password));
-    let user = cred.username.as_deref().unwrap_or_default().to_uppercase();
+    let user = cred.username.as_deref().unwrap_or_default();
     let domain = cred.domain.as_deref().unwrap_or_default();
-    let mut domains = vec![domain.to_owned(), domain.to_uppercase(), String::new()];
+    // MS-NLMP writes `Uppercase(User)`. Windows maps one character to one; clients built on
+    // a full case mapping (impacket calls Python's `str.upper`) turn `ß` into `SS`.
+    let mut users = vec![upcase(user), user.to_uppercase()];
+    users.dedup();
+    let mut domains = vec![
+        domain.to_owned(),
+        upcase(domain),
+        domain.to_uppercase(),
+        String::new(),
+    ];
     domains.dedup();
-    domains.iter().any(|d| {
-        let mut ident = utf16le(&user);
-        ident.extend(utf16le(d));
-        let owf = hmac_md5(&nt, &[&ident]);
-        ct_eq(&hmac_md5(&owf, &[challenge, blob]), proof)
+    users.iter().any(|u| {
+        domains.iter().any(|d| {
+            let mut ident = utf16le(u);
+            ident.extend(utf16le(d));
+            let owf = hmac_md5(&nt, &[&ident]);
+            ct_eq(&hmac_md5(&owf, &[challenge, blob]), proof)
+        })
     })
+}
+
+/// Upper case, one character for one: a character whose upper case takes several stays.
+fn upcase(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let mut up = c.to_uppercase();
+            match (up.next(), up.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        })
+        .collect()
 }
 
 fn xor(a: &[u8], b: &[u8]) -> Vec<u8> {
@@ -134,7 +239,22 @@ pub(crate) fn verify(
     challenge: &[u8],
     response: &[u8],
 ) -> bool {
-    match scheme.to_ascii_lowercase().as_str() {
+    let scheme = scheme.to_ascii_lowercase();
+    if let Some(hash) = scheme.strip_prefix(SCRAM) {
+        return scram::verify(scram_hash(hash), password, challenge, response);
+    }
+    if let Some(algorithm) = scheme.strip_prefix(DIGEST) {
+        let user = cred.username.as_deref().unwrap_or_default();
+        let realm = cred.domain.as_deref();
+        return digest::verify(algorithm, user, realm, password, challenge, response);
+    }
+    if let Some(etype) = scheme.strip_prefix(KERBEROS) {
+        return kerberos::verify(etype, password, challenge, response);
+    }
+    match scheme.as_str() {
+        "ntlmv1" => netntlm::v1(password, challenge, response),
+        "ntlmv1-ess" => netntlm::v1_ess(password, challenge, response),
+        "lm" => netntlm::lm(password, challenge, response),
         "cram-md5" => hex_eq(&hmac_md5(password.as_bytes(), &[challenge]), response),
         "apop" => {
             let mut m = Md5::new();
@@ -147,5 +267,81 @@ pub(crate) fn verify(
         "caching_sha2_password" => caching_sha2(password, challenge, response),
         "postgres-md5" => postgres_md5(password, cred, challenge, response),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsh_base::CapturedSecret;
+    use serde::Deserialize;
+
+    /// One exchange of `tests/fixtures/vectors.json` (`make_vectors.py`).
+    #[derive(Deserialize)]
+    struct Vector {
+        scheme: String,
+        username: Option<String>,
+        domain: Option<String>,
+        password: String,
+        challenge: String,
+        response: String,
+        source: String,
+    }
+
+    #[derive(Deserialize)]
+    struct File {
+        challenges: Vec<Vector>,
+    }
+
+    fn check(v: &Vector, password: &str, challenge: &[u8], response: &[u8]) -> bool {
+        let cred = CapturedCredential {
+            mechanism: v.scheme.clone(),
+            username: v.username.clone(),
+            domain: v.domain.clone(),
+            workstation: None,
+            secret: CapturedSecret::None,
+        };
+        verify(&v.scheme, password, &cred, challenge, response)
+    }
+
+    /// Exchanges written by client libraries that share no code with this module are proven
+    /// by their password and by no other, and no damaged response is accepted.
+    #[test]
+    fn exchanges_from_reference_clients_are_verified() {
+        let file: File = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/vectors.json"
+        )))
+        .expect("vectors");
+        assert!(file.challenges.len() >= 100);
+        let mut wrong = Vec::new();
+        for v in &file.challenges {
+            let challenge = hex::decode(&v.challenge).expect("challenge");
+            let response = hex::decode(&v.response).expect("response");
+            let what = format!("{} {:?} ({})", v.scheme, v.password, v.source);
+            if !supported(&v.scheme) {
+                wrong.push(format!("unsupported: {what}"));
+                continue;
+            }
+            if !check(v, &v.password, &challenge, &response) {
+                wrong.push(format!("not proven: {what}"));
+                continue;
+            }
+            let other = format!("{}x", v.password);
+            assert!(!check(v, &other, &challenge, &response), "{what}");
+            for cut in [0, response.len() / 2, response.len().saturating_sub(2)] {
+                assert!(
+                    !check(v, &v.password, &challenge, &response[..cut]),
+                    "{what} cut at {cut}"
+                );
+            }
+        }
+        wrong.sort();
+        assert!(
+            wrong.is_empty(),
+            "{}: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(30)]
+        );
     }
 }

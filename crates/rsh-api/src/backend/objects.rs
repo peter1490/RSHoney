@@ -15,14 +15,16 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use rsh_base::BoxFuture;
-use rsh_core::Sha256Digest;
 use rsh_core::ports::{ObjectStore, PortError, StoredObject};
+use rsh_core::{Sha256Digest, Timestamp};
 use rsh_store::objects::{ObjectKind as BucketKind, ObjectStoreExt};
 use rsh_store::state::model::ObjectRecord;
 use rsh_store::state::value::SqlValue;
 use rsh_store::state::{Cond, Entity, ListQuery as StateQuery, StateStore};
+use serde::{Deserialize, Serialize};
 
 use crate::modules::sessions::objects::{ObjectCatalog, ObjectKind};
+use crate::store::Repository;
 
 /// A bucket store usable both through the core port and the extension.
 pub trait Bucket: ObjectStore + ObjectStoreExt {}
@@ -96,16 +98,45 @@ impl ObjectStore for BucketObjects {
     }
 }
 
+/// An object the platform built and stored (an evidence package), registered under its
+/// SHA-256 so that the catalogue names it a package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltObject {
+    /// What built it (`evidence_export`).
+    pub what: String,
+    /// The reference of the thing it was built for.
+    pub reference: String,
+    /// Size, bytes.
+    pub size: u64,
+    /// When it was built.
+    pub built_at: Timestamp,
+}
+
+/// The collection of [`BuiltObject`]s, keyed by the hexadecimal SHA-256.
+pub const BUILT_OBJECTS: &str = "built_object";
+
 /// What the `objects` table and the buckets say an object is.
 pub struct ObjectIndex {
     state: Arc<dyn StateStore>,
     buckets: Buckets,
+    built: Option<Arc<dyn Repository<BuiltObject>>>,
 }
 
 impl ObjectIndex {
     /// The index over the `objects` table of `state` and `buckets`.
     pub fn new(state: Arc<dyn StateStore>, buckets: Buckets) -> Self {
-        Self { state, buckets }
+        Self {
+            state,
+            buckets,
+            built: None,
+        }
+    }
+
+    /// Also consults `built`: an object registered there is a package, unless it is captured
+    /// content.
+    pub fn with_built(mut self, built: Arc<dyn Repository<BuiltObject>>) -> Self {
+        self.built = Some(built);
+        self
     }
 
     async fn table_kind(&self, sha256: &Sha256Digest) -> Result<Option<ObjectKind>, String> {
@@ -141,12 +172,24 @@ impl ObjectIndex {
                 kinds.push(kind);
             }
         }
-        Ok(match classify(&kinds) {
+        let known = match classify(&kinds) {
             // A bucket copy of captured content wins over the table's other kinds.
             Some(ObjectKind::CapturedContent) => Some(ObjectKind::CapturedContent),
             Some(k) => Some(table.unwrap_or(k)),
             None => table,
-        })
+        };
+        // Captured content wins over a registration too: it is never served raw.
+        if known != Some(ObjectKind::CapturedContent)
+            && let Some(built) = &self.built
+            && built
+                .get(&sha256.to_hex())
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+        {
+            return Ok(Some(ObjectKind::Package));
+        }
+        Ok(known)
     }
 }
 

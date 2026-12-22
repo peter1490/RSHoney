@@ -15,7 +15,8 @@
 
 use bytes::Bytes;
 
-use crate::keyspace::{Data, Entry};
+use crate::keyspace::{Entry, Slot, Stored};
+use crate::values::{ZSet, format_score};
 
 const fn crc_table() -> [u64; 256] {
     // Reflected form of the Jones polynomial 0xad93d23594c935a9.
@@ -44,6 +45,15 @@ pub fn crc64(mut crc: u64, data: &[u8]) -> u64 {
         crc = CRC_TABLE.get(idx).copied().unwrap_or(0) ^ (crc >> 8);
     }
     crc
+}
+
+/// Whether the trailing CRC-64 of a `DUMP` payload matches its content.
+pub(crate) fn payload_checks(payload: &[u8]) -> bool {
+    let Some(at) = payload.len().checked_sub(8).filter(|&at| at >= 2) else {
+        return false;
+    };
+    let (body, crc) = payload.split_at(at);
+    crc64(0, body).to_le_bytes() == crc
 }
 
 /// Header fields of the dump.
@@ -183,7 +193,7 @@ fn canonical_int(s: &[u8]) -> Option<i64> {
 
 /// The integer `s` spells as a listpack or intset stores it: strict decimal (no sign on
 /// zero, no leading zeros, no `+`), within `i64`.
-fn strict_i64(s: &[u8]) -> Option<i64> {
+pub(crate) fn strict_i64(s: &[u8]) -> Option<i64> {
     if s.is_empty() || s.len() > 20 {
         return None;
     }
@@ -262,7 +272,7 @@ fn lp_entry(out: &mut Vec<u8>, s: &[u8]) {
 }
 
 /// A listpack of `items`: total bytes (u32), element count (u16), entries, `0xFF`.
-fn listpack<'a>(items: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+pub(crate) fn listpack<'a>(items: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
     let mut body = Vec::new();
     let mut n = 0usize;
     for it in items {
@@ -312,10 +322,36 @@ fn node_bytes(fill: i64) -> usize {
     4096usize << (class - 1)
 }
 
+/// Writes a sorted set as a listpack (type 17) of member and score pairs, lowest first, when
+/// it has at most `entries` members of at most `value` bytes; false: use type 5.
+fn write_zset_compact(
+    o: &mut Out<'_>,
+    (entries, value): (usize, usize),
+    key: &[u8],
+    z: &ZSet,
+) -> bool {
+    if z.is_empty() || z.len() > entries || z.longest() > value {
+        return false;
+    }
+    let pairs: Vec<(Bytes, String)> = z
+        .iter()
+        .map(|(m, score)| (m.clone(), format_score(score)))
+        .collect();
+    let lp = listpack(
+        pairs
+            .iter()
+            .flat_map(|(m, score)| [&m[..], score.as_bytes()]),
+    );
+    o.bytes(&[17]);
+    o.string(key);
+    o.string(&lp);
+    true
+}
+
 /// Writes `key` with a compact type when its value fits one; false: use a generic type.
-fn write_compact(o: &mut Out<'_>, c: &CompactLimits, key: &[u8], data: &Data) -> bool {
+fn write_compact(o: &mut Out<'_>, c: &CompactLimits, key: &[u8], data: &Stored) -> bool {
     match data {
-        Data::Hash(kv) => {
+        Stored::Hash(kv) => {
             if kv.is_empty()
                 || kv.len() > c.hash_max_entries
                 || kv
@@ -330,7 +366,7 @@ fn write_compact(o: &mut Out<'_>, c: &CompactLimits, key: &[u8], data: &Data) ->
             o.string(&lp);
             true
         }
-        Data::Set(m) => {
+        Stored::Set(m) => {
             if m.is_empty() {
                 return false;
             }
@@ -354,7 +390,7 @@ fn write_compact(o: &mut Out<'_>, c: &CompactLimits, key: &[u8], data: &Data) ->
             o.string(&lp);
             true
         }
-        Data::List(items) => {
+        Stored::List(items) => {
             if items.is_empty() {
                 return false;
             }
@@ -389,7 +425,7 @@ fn write_compact(o: &mut Out<'_>, c: &CompactLimits, key: &[u8], data: &Data) ->
             }
             true
         }
-        Data::Str(_) => false,
+        Stored::Str(_) | Stored::ZSet(_) | Stored::Stream(_) => false,
     }
 }
 
@@ -540,6 +576,28 @@ pub fn write_encoded(
     dbs: &[(u32, Vec<(Bytes, Entry)>)],
     sink: &mut dyn FnMut(&[u8]),
 ) -> u64 {
+    let dbs: Vec<(u32, Vec<(Bytes, Slot)>)> = dbs
+        .iter()
+        .map(|(db, entries)| {
+            let slots = entries
+                .iter()
+                .map(|(k, e)| (k.clone(), e.clone().into()))
+                .collect();
+            (*db, slots)
+        })
+        .collect();
+    write_slots(header, enc, None, &dbs, sink)
+}
+
+/// [`write_encoded`] for values of every type. Sorted sets are written as listpacks within
+/// `zset` (most members, longest member) or as type 5; streams are left out.
+pub(crate) fn write_slots(
+    header: &RdbHeader,
+    enc: &Encoding,
+    zset: Option<(usize, usize)>,
+    dbs: &[(u32, Vec<(Bytes, Slot)>)],
+    sink: &mut dyn FnMut(&[u8]),
+) -> u64 {
     let mut o = Out {
         sink,
         buf: Vec::with_capacity(16 * 1024),
@@ -554,7 +612,14 @@ pub fn write_encoded(
         o.string(v.as_bytes());
     }
     let mut keys = 0u64;
-    for (db, entries) in dbs {
+    for (db, all) in dbs {
+        let entries: Vec<&(Bytes, Slot)> = all
+            .iter()
+            .filter(|(_, e)| !matches!(e.data, Stored::Stream(_)))
+            .collect();
+        if entries.is_empty() && !all.is_empty() {
+            continue;
+        }
         o.bytes(&[0xFE]);
         o.len(u64::from(*db));
         o.bytes(&[0xFB]);
@@ -570,19 +635,24 @@ pub fn write_encoded(
                 o.bytes(&[0xFC]);
                 o.bytes(&ms.to_le_bytes());
             }
-            if let Some(c) = &enc.compact
-                && write_compact(&mut o, c, key, &e.data)
-            {
+            let compact = match (&e.data, zset) {
+                (Stored::ZSet(z), Some(limits)) => write_zset_compact(&mut o, limits, key, z),
+                _ => enc
+                    .compact
+                    .as_ref()
+                    .is_some_and(|c| write_compact(&mut o, c, key, &e.data)),
+            };
+            if compact {
                 keys = keys.saturating_add(1);
                 continue;
             }
             match &e.data {
-                Data::Str(v) => {
+                Stored::Str(v) => {
                     o.bytes(&[0]);
                     o.string(key);
                     o.string(v);
                 }
-                Data::List(items) => {
+                Stored::List(items) => {
                     o.bytes(&[1]);
                     o.string(key);
                     o.usize_len(items.len());
@@ -590,7 +660,7 @@ pub fn write_encoded(
                         o.string(x);
                     }
                 }
-                Data::Set(items) => {
+                Stored::Set(items) => {
                     o.bytes(&[2]);
                     o.string(key);
                     o.usize_len(items.len());
@@ -598,7 +668,7 @@ pub fn write_encoded(
                         o.string(x);
                     }
                 }
-                Data::Hash(kv) => {
+                Stored::Hash(kv) => {
                     o.bytes(&[4]);
                     o.string(key);
                     o.usize_len(kv.len());
@@ -607,6 +677,17 @@ pub fn write_encoded(
                         o.string(v);
                     }
                 }
+                Stored::ZSet(z) => {
+                    // Type 5: members from the highest score, each with a binary double.
+                    o.bytes(&[5]);
+                    o.string(key);
+                    o.usize_len(z.len());
+                    for (m, score) in z.iter().rev() {
+                        o.string(m);
+                        o.bytes(&score.to_le_bytes());
+                    }
+                }
+                Stored::Stream(_) => continue,
             }
             keys = keys.saturating_add(1);
         }
@@ -625,6 +706,7 @@ pub fn write_encoded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keyspace::Data;
 
     #[test]
     fn crc64_check_value() {

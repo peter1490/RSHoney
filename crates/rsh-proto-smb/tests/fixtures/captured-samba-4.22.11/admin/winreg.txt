@@ -1,0 +1,114 @@
+==== winreg as root
+OpenHKCR MAX                                                     0(0x0) len=24 01000000f535b56875fda94cad5e2c6b5d5bd59300000000
+OpenHKCU MAX                                                     0(0x0) len=24 0100000044853b0abc966a48a870a5bc8ba2962500000000
+OpenHKLM MAX                                                     0(0x0) len=24 01000000c63616602adfca468948faa1178b3b7500000000
+OpenHKPD MAX                                                     0(0x0) len=24 0100000099dc1e223bbee346a09671b524a9541d00000000
+OpenHKU MAX                                                      0(0x0) len=24 01000000d629e9cc21ee5f4e952588af8b92540800000000
+OpenHKCC MAX                                                     2(0x2) len=24 000000000000000000000000000000000000000002000000
+OpenHKPT MAX                                                     0(0x0) len=24 01000000dab2e642ffd3bb4c8da956d940bab47f00000000
+OpenHKLM ALL                                                     0(0x0) len=24 01000000587004a065e74a48990b0b839f26d78e00000000
+GetVersion                                                       0(0x0) len=8 0500000000000000
+OpenKey 'SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion' 2000000     0(0x0) len=24 0100000057e37082830c0443ad79f52a304778f400000000
+OpenKey 'software\\microsoft\\windows nt\\currentversion' 20019     0(0x0) len=24 01000000b9d3dddaa0871c4fb2ffe4cd2a4bfcd000000000
+OpenKey 'SOFTWARE' f003f                                         0(0x0) len=24 01000000034fa49a064e0646bc8ef5fe215d2f9b00000000
+OpenKey 'nosuch' 2000000                                         2(0x2) len=24 000000000000000000000000000000000000000002000000
+OpenKey 'SOFTWARE\\nosuch' 2000000                               2(0x2) len=24 000000000000000000000000000000000000000002000000
+OpenKey '' 2000000                                               0(0x0) len=24 01000000ba63f2f1e7b08e479977f918b61dcd8600000000
+OpenKey 'SYSTEM\\CurrentControlSet\\Control\\Lsa' 2000000        2(0x2) len=24 000000000000000000000000000000000000000002000000
+OpenKey 'SAM' 2000000                                            2(0x2) len=24 000000000000000000000000000000000000000002000000
+OpenKey 'SECURITY' 2000000                                       2(0x2) len=24 000000000000000000000000000000000000000002000000
+OpenKey 'SYSTEM\\CurrentControlSet\\Services' 2000000            0(0x0) len=24 01000000f5f80be826e6ee4887333475841084d600000000
+OpenKey CV kept                                                  0(0x0) len=24 01000000dbdb28672a501d40a4be7f7d8a49dc9500000000
+QueryInfoKey CV                                                  0(0x0) len=48 0000000000000000050000001800000000000000020000001e0000001600000078000000000000000000000000000000
+QueryInfoKey HKLM                                                0(0x0) len=48 000000000000000002000000100000000000000000000000020000000000000078000000000000000000000000000000
+EnumKey HKLM 0                                                   0(0x0) len=72 120000040c00020000020000000000000900000053004f00460054005700410052004500000000001000020000008000140002004000000000000000000000000000000000000000
+EnumKey HKLM 1                                                   0(0x0) len=68 0e0000040c000200000200000000000007000000530059005300540045004d00000000001000020000008000140002004000000000000000000000000000000000000000
+EnumKey HKLM 200                                               259(0x103) len=184 000000040c0002000002000000000000000000001000020082008000140002004000000000000000410000002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000000000000000000003010000
+EnumKey HKLM 0 tiny                                              0(0x0) len=72 120004000c00020002000000000000000900000053004f00460054005700410052004500000000001000020000008000140002004000000000000000000000000000000000000000
+EnumValue CV 0                                               FAULT rpc_x_bad_stub_data
+EnumValue CV 1                                               FAULT rpc_x_bad_stub_data
+EnumValue CV 100                                             FAULT rpc_x_bad_stub_data
+QueryValue 'CurrentVersion' 512                                  0(0x0) len=52 14000200010000001800020008000000000000000800000036002e00310000001c00020008000000200002000800000000000000
+QueryValue 'currentversion' 512                                  0(0x0) len=52 14000200010000001800020008000000000000000800000036002e00310000001c00020008000000200002000800000000000000
+QueryValue 'CurrentVersion' 1                                  234(0xea) len=48 140002000100000018000200080000000000000001000000200000001c000200080000002000020001000000ea000000
+QueryValue 'nosuch' 512                                          2(0x2) len=44 1400020000000000180002000000000000000000000000001c00020000000000200002000000000002000000
+QueryValue '' 512                                                2(0x2) len=44 1400020000000000180002000000000000000000000000001c00020000000000200002000000000002000000
+QueryValue CurrentVersion no data                                0(0x0) len=32 1000020001000000000000001400020008000000180002000000000000000000
+CreateKey SOFTWARE\Acme                                          0(0x0) len=32 0100000045e4f28c238ed14ab89ef39f94216898080002000100000000000000
+CreateKey SOFTWARE\Acme again                                    0(0x0) len=32 01000000b93db7cbc935ea4db126aab647588681080002000200000000000000
+SetValue v                                                       0(0x0) len=4 00000000
+QueryValue v                                                     0(0x0) len=52 14000200010000001800020006000000000000000600000068006900000000001c00020006000000200002000600000000000000
+DeleteValue v                                                    0(0x0) len=4 00000000
+DeleteValue v again                                              2(0x2) len=4 02000000
+SaveKey                                                        161(0xa1) len=4 a1000000
+SaveKey relative                                               161(0xa1) len=4 a1000000
+FlushKey                                                         0(0x0) len=4 00000000
+DeleteKey SOFTWARE\Acme                                          0(0x0) len=4 00000000
+DeleteKey again                                                  2(0x2) len=4 02000000
+DeleteKey with subkeys                                           5(0x5) len=4 05000000
+CloseKey                                                         0(0x0) len=24 000000000000000000000000000000000000000000000000
+CloseKey again                                               FAULT nca_s_fault_context_mismatch 
+QueryInfoKey closed                                          FAULT nca_s_fault_context_mismatch 
+QueryValue closed                                            FAULT nca_s_fault_context_mismatch 
+opnum 12 FAULT rpc_x_bad_stub_data
+opnum 14 FAULT rpc_x_bad_stub_data
+opnum 24 FAULT rpc_x_bad_stub_data
+opnum 30 FAULT rpc_x_bad_stub_data
+opnum 40 FAULT nca_s_op_rng_error
+==== winreg as honey
+OpenHKCR MAX                                                     0(0x0) len=24 010000007f6cf3e2c461c44ca1b73dd47cf2252900000000
+OpenHKCU MAX                                                     0(0x0) len=24 010000008610d6994992f14a9ae0115fce15b03400000000
+OpenHKLM MAX                                                     0(0x0) len=24 01000000be278238ed536e448ac9279e7acf52bc00000000
+OpenHKPD MAX                                                     0(0x0) len=24 01000000836aba6b34c570458c8c9b6dd431ff2500000000
+OpenHKU MAX                                                      0(0x0) len=24 0100000016e0ca06fbff584986043a4e317f80b200000000
+OpenHKCC MAX                                                     2(0x2) len=24 000000000000000000000000000000000000000002000000
+OpenHKPT MAX                                                     0(0x0) len=24 010000008d1e410dc5335f40bbebde730481641100000000
+OpenHKLM ALL                                                     5(0x5) len=24 000000000000000000000000000000000000000005000000
+GetVersion                                                       0(0x0) len=8 0500000000000000
+OpenKey 'SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion' 2000000     0(0x0) len=24 0100000052b0f51097575f409ebe6142ed07151c00000000
+OpenKey 'software\\microsoft\\windows nt\\currentversion' 20019     0(0x0) len=24 010000005dc4d3531d0dcd4b90db4d03207be10b00000000
+OpenKey 'SOFTWARE' f003f                                         5(0x5) len=24 000000000000000000000000000000000000000005000000
+OpenKey 'nosuch' 2000000                                         2(0x2) len=24 000000000000000000000000000000000000000002000000
+OpenKey 'SOFTWARE\\nosuch' 2000000                               2(0x2) len=24 000000000000000000000000000000000000000002000000
+OpenKey '' 2000000                                               0(0x0) len=24 010000009fc9f78a7069bb43a93ded384ae0c84e00000000
+OpenKey 'SYSTEM\\CurrentControlSet\\Control\\Lsa' 2000000        2(0x2) len=24 000000000000000000000000000000000000000002000000
+OpenKey 'SAM' 2000000                                            2(0x2) len=24 000000000000000000000000000000000000000002000000
+OpenKey 'SECURITY' 2000000                                       2(0x2) len=24 000000000000000000000000000000000000000002000000
+OpenKey 'SYSTEM\\CurrentControlSet\\Services' 2000000            0(0x0) len=24 010000008421144e6eeceb4284263e385cf7d0af00000000
+OpenKey CV kept                                                  0(0x0) len=24 010000003d9ffdc7fb247043aee0fbd78927e80100000000
+QueryInfoKey CV                                                  0(0x0) len=48 0000000000000000050000001800000000000000020000001e0000001600000078000000000000000000000000000000
+QueryInfoKey HKLM                                                0(0x0) len=48 000000000000000002000000100000000000000000000000020000000000000078000000000000000000000000000000
+EnumKey HKLM 0                                                   0(0x0) len=72 120000040c00020000020000000000000900000053004f00460054005700410052004500000000001000020000008000140002004000000000000000000000000000000000000000
+EnumKey HKLM 1                                                   0(0x0) len=68 0e0000040c000200000200000000000007000000530059005300540045004d00000000001000020000008000140002004000000000000000000000000000000000000000
+EnumKey HKLM 200                                               259(0x103) len=184 000000040c0002000002000000000000000000001000020082008000140002004000000000000000410000002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000000000000000000003010000
+EnumKey HKLM 0 tiny                                              0(0x0) len=72 120004000c00020002000000000000000900000053004f00460054005700410052004500000000001000020000008000140002004000000000000000000000000000000000000000
+EnumValue CV 0                                               FAULT rpc_x_bad_stub_data
+EnumValue CV 1                                               FAULT rpc_x_bad_stub_data
+EnumValue CV 100                                             FAULT rpc_x_bad_stub_data
+QueryValue 'CurrentVersion' 512                                  0(0x0) len=52 14000200010000001800020008000000000000000800000036002e00310000001c00020008000000200002000800000000000000
+QueryValue 'currentversion' 512                                  0(0x0) len=52 14000200010000001800020008000000000000000800000036002e00310000001c00020008000000200002000800000000000000
+QueryValue 'CurrentVersion' 1                                  234(0xea) len=48 140002000100000018000200080000000000000001000000200000001c000200080000002000020001000000ea000000
+QueryValue 'nosuch' 512                                          2(0x2) len=44 1400020000000000180002000000000000000000000000001c00020000000000200002000000000002000000
+QueryValue '' 512                                                2(0x2) len=44 1400020000000000180002000000000000000000000000001c00020000000000200002000000000002000000
+QueryValue CurrentVersion no data                                0(0x0) len=32 1000020001000000000000001400020008000000180002000000000000000000
+CreateKey SOFTWARE\Acme                                          5(0x5) len=32 0000000000000000000000000000000000000000080002000100000005000000
+CreateKey SOFTWARE\Acme again                                    5(0x5) len=32 0000000000000000000000000000000000000000080002000100000005000000
+SetValue v                                                   FAULT nca_s_fault_context_mismatch 
+QueryValue v                                                 FAULT nca_s_fault_context_mismatch 
+DeleteValue v                                                FAULT nca_s_fault_context_mismatch 
+DeleteValue v again                                          FAULT nca_s_fault_context_mismatch 
+SaveKey                                                      FAULT nca_s_fault_context_mismatch 
+SaveKey relative                                             FAULT nca_s_fault_context_mismatch 
+FlushKey                                                         0(0x0) len=4 00000000
+DeleteKey SOFTWARE\Acme                                          2(0x2) len=4 02000000
+DeleteKey again                                                  2(0x2) len=4 02000000
+DeleteKey with subkeys                                           5(0x5) len=4 05000000
+CloseKey                                                     FAULT nca_s_fault_context_mismatch 
+CloseKey again                                               FAULT nca_s_fault_context_mismatch 
+QueryInfoKey closed                                          FAULT nca_s_fault_context_mismatch 
+QueryValue closed                                            FAULT nca_s_fault_context_mismatch 
+opnum 12 FAULT rpc_x_bad_stub_data
+opnum 14 FAULT rpc_x_bad_stub_data
+opnum 24 FAULT rpc_x_bad_stub_data
+opnum 30 FAULT rpc_x_bad_stub_data
+opnum 40 FAULT nca_s_op_rng_error

@@ -140,7 +140,10 @@ async fn nginx_twin_on_internal_network() {
         instance: instance.clone(),
     };
 
-    let driver = Arc::new(DockerDriver::new(DockerDriverConfig::new(&instance)).expect("driver"));
+    let mut config = DockerDriverConfig::new(&instance);
+    // Everything this run creates is recognisably ours.
+    config.name_prefix = "rsh-twin-".into();
+    let driver = Arc::new(DockerDriver::new(config).expect("driver"));
     let obs = Arc::new(RecordingObserver::default());
     let pool = TwinPool::new(
         PoolConfig {
@@ -157,6 +160,7 @@ async fn nginx_twin_on_internal_network() {
             },
             quotas: Default::default(),
             replenish_parallelism: 2,
+            state_file: None,
         },
         driver.clone(),
         env.clone(),

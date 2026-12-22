@@ -25,6 +25,29 @@ pub mod docker_gateway;
 pub mod firecracker;
 pub mod memory;
 pub(crate) mod process;
+
+/// Writes an executable stand-in for a tool and waits until it can be run: a test that forks
+/// while the file is still open for writing makes it "Text file busy" for a moment.
+#[cfg(all(test, unix))]
+pub(crate) fn write_stub(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let text = format!("#!/bin/sh\n[ -n \"$RSH_STUB_PROBE\" ] && exit 0\n{body}");
+    std::fs::write(path, text).expect("write stub");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    for _ in 0..500 {
+        let mut probe = std::process::Command::new(path);
+        match probe.env("RSH_STUB_PROBE", "1").status() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            status => {
+                assert!(status.expect("run stub").success());
+                return;
+            }
+        }
+    }
+    panic!("{} stays busy", path.display());
+}
 pub mod qemu;
 pub mod vmm;
 

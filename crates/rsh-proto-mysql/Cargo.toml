@@ -15,6 +15,8 @@ bytes = { workspace = true }
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize", "hazmat"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 hex = { workspace = true }
+# PBKDF2 of MariaDB's `parsec` plugin.
+hmac = { workspace = true }
 regex = { workspace = true }
 rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 rsh-base = { workspace = true }

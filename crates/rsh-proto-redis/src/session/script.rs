@@ -1,0 +1,1014 @@
+//! The scripts the decoy can answer: one `return` of a literal, of an argument or of a single
+//! command, the refusals a sandbox gives, and libraries whose functions return a constant.
+//! Nothing else of Lua is interpreted.
+
+use bytes::Bytes;
+
+use super::server::Prop;
+use super::{Done, Reply, Session, arg, arity_ok, bulk, has_flag, parse_int, upper};
+use crate::data_types::CoreSpec;
+use crate::events::{AnomalyKind, Outcome, RedisEventKind};
+use crate::persona::ReplySpec;
+use crate::resp::Value;
+use crate::state::{FunctionLibrary, LibraryFunction};
+
+/// Longest script or library that is read.
+const MAX_SCRIPT: usize = 4096;
+const MAX_TOKENS: usize = 512;
+const MAX_DEPTH: usize = 8;
+/// Libraries one scope keeps.
+const MAX_LIBRARIES: usize = 16;
+/// Functions of one library.
+const MAX_FUNCTIONS: usize = 32;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Ident(String),
+    Str(Vec<u8>),
+    Num(String),
+    Punct(u8),
+}
+
+fn tokens(src: &[u8]) -> Option<Vec<Tok>> {
+    if src.len() > MAX_SCRIPT {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(&c) = src.get(i) {
+        if out.len() > MAX_TOKENS {
+            return None;
+        }
+        match c {
+            c if c.is_ascii_whitespace() => i += 1,
+            b'-' if src.get(i + 1) == Some(&b'-') => {
+                while src.get(i).is_some_and(|&c| c != b'\n') {
+                    i += 1;
+                }
+            }
+            b'\'' | b'"' => {
+                let mut s = Vec::new();
+                i += 1;
+                loop {
+                    let &d = src.get(i)?;
+                    i += 1;
+                    if d == c {
+                        break;
+                    }
+                    if d == b'\n' {
+                        return None;
+                    }
+                    if d != b'\\' {
+                        s.push(d);
+                        continue;
+                    }
+                    let &e = src.get(i)?;
+                    i += 1;
+                    s.push(match e {
+                        b'n' => b'\n',
+                        b't' => b'\t',
+                        b'r' => b'\r',
+                        b'\\' | b'\'' | b'"' => e,
+                        _ => return None,
+                    });
+                }
+                out.push(Tok::Str(s));
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                while src
+                    .get(i)
+                    .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    i += 1;
+                }
+                let word = src.get(start..i)?;
+                out.push(Tok::Ident(String::from_utf8_lossy(word).into_owned()));
+            }
+            c if c.is_ascii_digit() => {
+                let start = i;
+                while src
+                    .get(i)
+                    .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'.')
+                {
+                    i += 1;
+                }
+                let word = src.get(start..i)?;
+                out.push(Tok::Num(String::from_utf8_lossy(word).into_owned()));
+            }
+            _ => {
+                out.push(Tok::Punct(c));
+                i += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Expr {
+    Int(i64),
+    Str(Vec<u8>),
+    Bool(bool),
+    Nil,
+    /// `KEYS` or `ARGV`, whole.
+    All {
+        keys: bool,
+    },
+    /// `KEYS[i]` or `ARGV[i]`.
+    At {
+        keys: bool,
+        index: i64,
+    },
+    /// `#KEYS` or `#ARGV`.
+    Count {
+        keys: bool,
+    },
+    Table(Vec<Expr>),
+    Status(Vec<u8>),
+    Error(Vec<u8>),
+    /// `redis.error_reply`, which names a code when the text has none.
+    ErrorReply(Vec<u8>),
+    Call {
+        protected: bool,
+        args: Vec<Expr>,
+    },
+    /// `os.clock()`.
+    Clock,
+}
+
+struct Parser<'a> {
+    t: &'a [Tok],
+    i: usize,
+}
+
+impl Parser<'_> {
+    fn next(&mut self) -> Option<&Tok> {
+        let t = self.t.get(self.i);
+        self.i += 1;
+        t
+    }
+
+    fn peek(&self) -> Option<&Tok> {
+        self.t.get(self.i)
+    }
+
+    fn eat(&mut self, p: u8) -> bool {
+        let yes = self.peek() == Some(&Tok::Punct(p));
+        if yes {
+            self.i += 1;
+        }
+        yes
+    }
+
+    fn word(&mut self, w: &str) -> bool {
+        let yes = matches!(self.peek(), Some(Tok::Ident(s)) if s == w);
+        if yes {
+            self.i += 1;
+        }
+        yes
+    }
+
+    fn string(&mut self) -> Option<Vec<u8>> {
+        match self.next()? {
+            Tok::Str(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    fn list(&mut self, close: u8, depth: usize) -> Option<Vec<Expr>> {
+        let mut out = Vec::new();
+        loop {
+            if self.eat(close) {
+                return Some(out);
+            }
+            out.push(self.expr(depth)?);
+            if !self.eat(b',') {
+                return self.eat(close).then_some(out);
+            }
+        }
+    }
+
+    fn expr(&mut self, depth: usize) -> Option<Expr> {
+        let depth = depth.checked_sub(1)?;
+        Some(match self.next()?.clone() {
+            Tok::Str(s) => Expr::Str(s),
+            Tok::Num(n) => Expr::Int(number(&n)?),
+            Tok::Punct(b'-') => match self.next()? {
+                Tok::Num(n) => Expr::Int(number(n)?.checked_neg()?),
+                _ => return None,
+            },
+            Tok::Punct(b'#') => match self.next()? {
+                Tok::Ident(s) if s == "KEYS" => Expr::Count { keys: true },
+                Tok::Ident(s) if s == "ARGV" => Expr::Count { keys: false },
+                _ => return None,
+            },
+            Tok::Punct(b'{') => {
+                let field = match (self.peek(), self.t.get(self.i + 1)) {
+                    (Some(Tok::Ident(k)), Some(Tok::Punct(b'='))) if k == "ok" || k == "err" => {
+                        Some(k == "ok")
+                    }
+                    _ => None,
+                };
+                match field {
+                    Some(ok) => {
+                        self.i += 2;
+                        let s = self.string()?;
+                        if !self.eat(b'}') {
+                            return None;
+                        }
+                        if ok { Expr::Status(s) } else { Expr::Error(s) }
+                    }
+                    None => Expr::Table(self.list(b'}', depth)?),
+                }
+            }
+            Tok::Ident(s) => match s.as_str() {
+                "true" => Expr::Bool(true),
+                "false" => Expr::Bool(false),
+                "nil" => Expr::Nil,
+                "KEYS" | "ARGV" => {
+                    let keys = s == "KEYS";
+                    if !self.eat(b'[') {
+                        return Some(Expr::All { keys });
+                    }
+                    let index = match self.next()? {
+                        Tok::Num(n) => number(n)?,
+                        _ => return None,
+                    };
+                    if !self.eat(b']') {
+                        return None;
+                    }
+                    Expr::At { keys, index }
+                }
+                "os" => {
+                    let clock =
+                        self.eat(b'.') && self.word("clock") && self.eat(b'(') && self.eat(b')');
+                    if !clock {
+                        return None;
+                    }
+                    Expr::Clock
+                }
+                "redis" => {
+                    if !self.eat(b'.') {
+                        return None;
+                    }
+                    let method = match self.next()? {
+                        Tok::Ident(m) => m.clone(),
+                        _ => return None,
+                    };
+                    if !self.eat(b'(') {
+                        return None;
+                    }
+                    match method.as_str() {
+                        "call" | "pcall" => Expr::Call {
+                            protected: method == "pcall",
+                            args: self.list(b')', depth)?,
+                        },
+                        "status_reply" | "error_reply" => {
+                            let s = self.string()?;
+                            if !self.eat(b')') {
+                                return None;
+                            }
+                            if method == "status_reply" {
+                                Expr::Status(s)
+                            } else {
+                                Expr::ErrorReply(s)
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            },
+            Tok::Punct(_) => return None,
+        })
+    }
+}
+
+/// A Lua number as the reply shows it: truncated towards zero.
+fn number(s: &str) -> Option<i64> {
+    let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
+    if !frac.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    whole.parse().ok()
+}
+
+/// The value of a script of one statement.
+fn parse_script(t: &[Tok]) -> Option<(bool, Expr)> {
+    let mut p = Parser { t, i: 0 };
+    let returns = p.word("return");
+    if returns && p.peek().is_none() {
+        return Some((true, Expr::Nil));
+    }
+    let e = p.expr(MAX_DEPTH)?;
+    let _ = p.eat(b';');
+    (p.peek().is_none() && (returns || matches!(e, Expr::Call { .. }))).then_some((returns, e))
+}
+
+/// The global a one-statement script reaches for and the sandbox does not have: `Ok` a missing
+/// global, `Err` a missing field of `os`.
+fn sandbox_refusal(t: &[Tok]) -> Option<Result<String, String>> {
+    let rest = match t {
+        [Tok::Ident(r), rest @ ..] if r == "return" => rest,
+        [Tok::Ident(l), Tok::Ident(_), Tok::Punct(b'='), rest @ ..] if l == "local" => rest,
+        _ => return None,
+    };
+    let (first, next) = match rest {
+        [Tok::Ident(first), next @ ..] => (first.as_str(), next),
+        _ => return None,
+    };
+    match first {
+        "io" | "package" | "debug"
+            if matches!(next.first(), None | Some(Tok::Punct(b'.' | b';' | b'['))) =>
+        {
+            Some(Ok(first.to_owned()))
+        }
+        "require" | "dofile" if matches!(next.first(), Some(Tok::Punct(b'(') | Tok::Str(_))) => {
+            Some(Ok(first.to_owned()))
+        }
+        "os" => match next {
+            [Tok::Punct(b'.'), Tok::Ident(field), Tok::Punct(b'('), ..] if field != "clock" => {
+                Some(Err(field.clone()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// What a literal converts to; `None`: not a constant of this small kind.
+fn convert(e: &Expr, keys: &[Bytes], argv: &[Bytes]) -> Option<Value> {
+    let list = |k: bool| if k { keys } else { argv };
+    let at = |k: bool, i: i64| {
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| list(k).get(i))
+    };
+    let line = |s: &[u8]| (!s.iter().any(|&c| c == b'\r' || c == b'\n')).then(|| s.to_vec());
+    Some(match e {
+        Expr::Int(n) => Value::Integer(*n),
+        Expr::Str(s) => Value::Bulk(Bytes::from(s.clone())),
+        Expr::Bool(true) => Value::Integer(1),
+        Expr::Bool(false) | Expr::Nil => Value::NullBulk,
+        Expr::All { keys } => Value::Array(list(*keys).iter().cloned().map(Value::Bulk).collect()),
+        Expr::At { keys, index } => {
+            at(*keys, *index).map_or(Value::NullBulk, |v| Value::Bulk(v.clone()))
+        }
+        Expr::Count { keys } => {
+            Value::Integer(i64::try_from(list(*keys).len()).unwrap_or(i64::MAX))
+        }
+        Expr::Table(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                // An array ends at its first nil.
+                let nil = match item {
+                    Expr::Nil => true,
+                    Expr::At { keys, index } => at(*keys, *index).is_none(),
+                    _ => false,
+                };
+                if nil {
+                    break;
+                }
+                out.push(convert(item, keys, argv)?);
+            }
+            Value::Array(out)
+        }
+        Expr::Status(s) => Value::Simple(Bytes::from(line(s)?)),
+        Expr::Error(s) => Value::Error(Bytes::from(line(s)?)),
+        Expr::ErrorReply(s) => {
+            let s = line(s)?;
+            if s.contains(&b' ') || s.starts_with(b"-") {
+                return None;
+            }
+            Value::Error(Bytes::from([b"ERR ".as_slice(), &s].concat()))
+        }
+        Expr::Clock => Value::Integer(0),
+        Expr::Call { .. } => return None,
+    })
+}
+
+/// Why a library is not loaded.
+#[derive(Debug, PartialEq)]
+enum LoadError {
+    NoMetadata,
+    NoName,
+    Engine(String),
+    NameChars,
+    NoFunctions,
+}
+
+/// Reads a library; `Ok(None)`: code beyond what is read.
+fn parse_library(code: &[u8]) -> Result<Option<FunctionLibrary>, LoadError> {
+    let Some(body) = code.strip_prefix(b"#!") else {
+        return Err(LoadError::NoMetadata);
+    };
+    let Some(eol) = body.iter().position(|&c| c == b'\n') else {
+        return Err(LoadError::NoMetadata);
+    };
+    let (head, rest) = body.split_at(eol);
+    let head = String::from_utf8_lossy(head);
+    let mut words = head.split_ascii_whitespace();
+    let engine = words.next().unwrap_or_default();
+    if !engine.eq_ignore_ascii_case("lua") {
+        return Err(LoadError::Engine(engine.to_owned()));
+    }
+    let Some(name) = words.find_map(|w| w.strip_prefix("name=")) else {
+        return Err(LoadError::NoName);
+    };
+    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return Err(LoadError::NameChars);
+    }
+    let Ok(text) = std::str::from_utf8(code) else {
+        return Ok(None);
+    };
+    let Some(t) = tokens(rest) else {
+        return Ok(None);
+    };
+    let mut p = Parser { t: &t, i: 0 };
+    let mut functions: Vec<LibraryFunction> = Vec::new();
+    while p.peek().is_some() {
+        if !(p.word("redis") && p.eat(b'.') && p.word("register_function")) {
+            // A library that registers nothing at all.
+            let plain = !t.contains(&Tok::Ident("register_function".to_owned()));
+            return if plain && parse_script(&t).is_some() {
+                Err(LoadError::NoFunctions)
+            } else {
+                Ok(None)
+            };
+        }
+        let Some(f) = parse_registration(&mut p) else {
+            return Ok(None);
+        };
+        if functions.len() >= MAX_FUNCTIONS || functions.iter().any(|g| g.name == f.name) {
+            return Ok(None);
+        }
+        functions.push(f);
+        let _ = p.eat(b';');
+    }
+    if functions.is_empty() {
+        return Err(LoadError::NoFunctions);
+    }
+    Ok(Some(FunctionLibrary {
+        name: name.to_owned(),
+        code: text.to_owned(),
+        functions,
+    }))
+}
+
+/// `function(…) return LITERAL end`; the literal's source is kept as its tokens print.
+fn parse_callback(p: &mut Parser<'_>) -> Option<String> {
+    if !(p.word("function") && p.eat(b'(')) {
+        return None;
+    }
+    while !p.eat(b')') {
+        p.next()?;
+    }
+    if !p.word("return") {
+        return None;
+    }
+    let start = p.i;
+    let value = p.expr(MAX_DEPTH)?;
+    let end = p.i;
+    convert(&value, &[], &[])?;
+    if matches!(
+        value,
+        Expr::All { .. } | Expr::At { .. } | Expr::Count { .. }
+    ) {
+        return None;
+    }
+    let source = print(p.t.get(start..end)?)?;
+    p.word("end").then_some(source)
+}
+
+/// Tokens as source text again.
+fn print(t: &[Tok]) -> Option<String> {
+    let mut out = String::new();
+    for tok in t {
+        match tok {
+            Tok::Ident(s) | Tok::Num(s) => out.push_str(s),
+            Tok::Str(s) => {
+                let s = std::str::from_utf8(s).ok()?;
+                out.push('\'');
+                for c in s.chars() {
+                    match c {
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\t' => out.push_str("\\t"),
+                        '\'' | '\\' => {
+                            out.push('\\');
+                            out.push(c);
+                        }
+                        c => out.push(c),
+                    }
+                }
+                out.push('\'');
+            }
+            Tok::Punct(c) => out.push(char::from(*c)),
+        }
+        out.push(' ');
+    }
+    Some(out)
+}
+
+fn parse_registration(p: &mut Parser<'_>) -> Option<LibraryFunction> {
+    if p.eat(b'(') {
+        let name = String::from_utf8(p.string()?).ok()?;
+        if !p.eat(b',') {
+            return None;
+        }
+        let returns = parse_callback(p)?;
+        return p.eat(b')').then_some(LibraryFunction {
+            name,
+            returns,
+            ..LibraryFunction::default()
+        });
+    }
+    if !p.eat(b'{') {
+        return None;
+    }
+    let mut f = LibraryFunction::default();
+    let mut callback = false;
+    while !p.eat(b'}') {
+        let key = match p.next()? {
+            Tok::Ident(k) => k.clone(),
+            _ => return None,
+        };
+        if !p.eat(b'=') {
+            return None;
+        }
+        match key.as_str() {
+            "function_name" => f.name = String::from_utf8(p.string()?).ok()?,
+            "description" => f.description = Some(String::from_utf8(p.string()?).ok()?),
+            "callback" => {
+                f.returns = parse_callback(p)?;
+                callback = true;
+            }
+            "flags" => {
+                if !p.eat(b'{') {
+                    return None;
+                }
+                while !p.eat(b'}') {
+                    let flag = String::from_utf8(p.string()?).ok()?;
+                    let known = [
+                        "no-writes",
+                        "allow-oom",
+                        "allow-stale",
+                        "no-cluster",
+                        "allow-cross-slot-keys",
+                    ];
+                    if !known.contains(&flag.as_str()) || f.flags.len() >= known.len() {
+                        return None;
+                    }
+                    f.flags.push(flag);
+                    let _ = p.eat(b',');
+                }
+            }
+            _ => return None,
+        }
+        let _ = p.eat(b',');
+    }
+    (!f.name.is_empty() && callback).then_some(f)
+}
+
+impl Session {
+    fn script_error(
+        &mut self,
+        spec: &ReplySpec,
+        canon: &str,
+        args: &[Bytes],
+        name: &str,
+        sha: &str,
+    ) -> Done {
+        let vars = vec![("arg", name.to_owned()), ("arg2", sha.to_owned())];
+        Done::reply(self.err_with(spec, canon, args, vars))
+    }
+
+    /// Runs a script the decoy can answer; `None`: it cannot.
+    pub(super) fn run_script(
+        &mut self,
+        canon: &str,
+        args: &[Bytes],
+        sha: &str,
+        body: &[u8],
+    ) -> Option<Done> {
+        let p = std::sync::Arc::clone(&self.p);
+        let c = p.data_types.core.as_deref()?;
+        let nk = usize::try_from(parse_int(arg(args, 2))?).ok()?;
+        let rest = args.get(3..)?;
+        let (keys, argv) = (rest.get(..nk)?, rest.get(nk..)?);
+        let t = tokens(body)?;
+        let readonly = canon.ends_with("_ro");
+        if let Some(refused) = sandbox_refusal(&t) {
+            let (spec, name) = match &refused {
+                Ok(global) => (&c.script_global, global),
+                Err(field) => (&c.script_field, field),
+            };
+            return Some(self.script_error(spec, canon, args, name, sha));
+        }
+        let (returns, value) = parse_script(&t)?;
+        let Expr::Call {
+            protected,
+            args: call,
+        } = value
+        else {
+            let v = convert(&value, keys, argv)?;
+            self.prop = Prop::Nothing;
+            return Some(Done::reply(Reply::V(v)));
+        };
+        if call.is_empty() {
+            return Some(self.script_error(&c.script_no_arguments, canon, args, "", sha));
+        }
+        let mut inner = Vec::with_capacity(call.len());
+        for e in &call {
+            inner.push(match convert(e, keys, argv)? {
+                Value::Bulk(b) => b,
+                Value::Integer(n) => Bytes::from(n.to_string()),
+                _ => return None,
+            });
+        }
+        let name = upper(arg(&inner, 0));
+        let Some(spec) = Self::resolve(&p, &name) else {
+            if protected {
+                let done = self.script_error(&c.script_unknown_command_pcall, canon, args, "", sha);
+                return Some(if returns {
+                    done
+                } else {
+                    Done::reply(Reply::V(Value::NullBulk))
+                });
+            }
+            return Some(self.script_error(&c.script_unknown_command, canon, args, "", sha));
+        };
+        let command = spec.name.to_ascii_lowercase();
+        let flags = spec.flags.clone();
+        if !arity_ok(spec.arity, inner.len()) {
+            return Some(self.script_error(&c.script_wrong_arguments, canon, args, "", sha));
+        }
+        if has_flag(&flags, "noscript") {
+            return Some(self.script_error(&c.script_not_allowed, canon, args, "", sha));
+        }
+        // Nothing that blocks, reaches out or manages the server runs from here.
+        if has_flag(&flags, "blocking") || has_flag(&flags, "admin") || has_flag(&flags, "module") {
+            return None;
+        }
+        if readonly && has_flag(&flags, "write") {
+            return Some(self.script_error(&c.script_write_ro, canon, args, "", sha));
+        }
+        // A script talks to the server in RESP2 whatever the client speaks.
+        let proto = std::mem::replace(&mut self.proto, 2);
+        self.prop = Prop::AsSent;
+        let done = self.exec_sync(&command, &inner);
+        self.proto = proto;
+        self.prop = match std::mem::take(&mut self.prop) {
+            Prop::AsSent if has_flag(&flags, "write") => Prop::Instead(vec![inner]),
+            Prop::Instead(cmds) => Prop::Instead(cmds),
+            _ => Prop::Nothing,
+        };
+        // How an error of the command reaches the client through `call` is not captured.
+        if done.miss || done.end.is_some() || done.replies.len() != 1 {
+            return None;
+        }
+        if !protected && matches!(done.outcome, Outcome::Error { .. }) {
+            return None;
+        }
+        Some(if returns {
+            Done {
+                replies: done.replies,
+                outcome: done.outcome,
+                end: None,
+                miss: false,
+            }
+        } else {
+            Done::reply(Reply::V(Value::NullBulk))
+        })
+    }
+
+    fn libraries(&self) -> Vec<FunctionLibrary> {
+        self.with_state(|s| s.functions.clone())
+    }
+
+    /// `FUNCTION LOAD`, `LIST`, `DELETE`, `FLUSH`, `STATS` and `KILL`.
+    pub(super) fn function(&mut self, c: &CoreSpec, canon: &str, args: &[Bytes]) -> Option<Done> {
+        let sub = upper(arg(args, 1));
+        Some(match sub.as_str() {
+            "LOAD" => self.function_load(c, canon, args)?,
+            "LIST" => {
+                let (mut pattern, mut with_code) = (None, false);
+                let mut i = 2;
+                while i < args.len() {
+                    match upper(arg(args, i)).as_str() {
+                        "WITHCODE" => with_code = true,
+                        "LIBRARYNAME" if i + 1 < args.len() => {
+                            pattern = args.get(i + 1);
+                            i += 1;
+                        }
+                        _ => return None,
+                    }
+                    i += 1;
+                }
+                let key = |s: &'static str| Value::Bulk(Bytes::from_static(s.as_bytes()));
+                let text = |s: &str| Value::Bulk(Bytes::from(s.to_owned()));
+                let libs = self
+                    .libraries()
+                    .iter()
+                    .rev()
+                    .filter(|l| {
+                        pattern.is_none_or(|p| {
+                            crate::keyspace::glob_match(p, l.name.as_bytes(), false)
+                        })
+                    })
+                    .map(|l| {
+                        let functions = l
+                            .functions
+                            .iter()
+                            .map(|f| {
+                                Value::Map(vec![
+                                    (key("name"), text(&f.name)),
+                                    (
+                                        key("description"),
+                                        f.description.as_deref().map_or(Value::NullBulk, text),
+                                    ),
+                                    (
+                                        key("flags"),
+                                        Value::Set(
+                                            f.flags
+                                                .iter()
+                                                .map(|x| Value::Simple(Bytes::from(x.clone())))
+                                                .collect(),
+                                        ),
+                                    ),
+                                ])
+                            })
+                            .collect();
+                        let mut entry = vec![
+                            (key("library_name"), text(&l.name)),
+                            (key("engine"), key("LUA")),
+                            (key("functions"), Value::Array(functions)),
+                        ];
+                        if with_code {
+                            entry.push((key("library_code"), text(&l.code)));
+                        }
+                        Value::Map(entry)
+                    })
+                    .collect();
+                Done::reply(Reply::V(Value::Array(libs)))
+            }
+            "DELETE" if args.len() == 3 => {
+                let name = arg(args, 2);
+                let found = self.with_state(|s| {
+                    let before = s.functions.len();
+                    s.functions.retain(|l| l.name.as_bytes() != name);
+                    s.functions.len() != before
+                });
+                if found {
+                    Done::reply(self.ok())
+                } else {
+                    Done::reply(self.err(&c.library_not_found, canon, args))
+                }
+            }
+            "FLUSH" if args.len() <= 3 => {
+                let mode = arg(args, 2);
+                if args.len() == 3
+                    && !mode.eq_ignore_ascii_case(b"SYNC")
+                    && !mode.eq_ignore_ascii_case(b"ASYNC")
+                {
+                    return None;
+                }
+                self.with_state(|s| s.functions.clear());
+                Done::reply(self.ok())
+            }
+            "KILL" if args.len() == 2 => Done::reply(self.err(&c.notbusy, canon, args)),
+            "RESTORE" if args.len() >= 3 && !crate::rdb::payload_checks(arg(args, 2)) => {
+                Done::reply(self.err(&c.restore_payload, canon, args))
+            }
+            "STATS" if args.len() == 2 => {
+                let libs = self.libraries();
+                let count = |n: usize| Value::Integer(i64::try_from(n).unwrap_or(i64::MAX));
+                let key = |s: &'static str| Value::Bulk(Bytes::from_static(s.as_bytes()));
+                Done::reply(Reply::V(Value::Map(vec![
+                    (key("running_script"), Value::NullBulk),
+                    (
+                        key("engines"),
+                        Value::Map(vec![(
+                            key("LUA"),
+                            Value::Map(vec![
+                                (key("libraries_count"), count(libs.len())),
+                                (
+                                    key("functions_count"),
+                                    count(libs.iter().map(|l| l.functions.len()).sum()),
+                                ),
+                            ]),
+                        )]),
+                    ),
+                ])))
+            }
+            _ => return None,
+        })
+    }
+
+    fn function_load(&mut self, c: &CoreSpec, canon: &str, args: &[Bytes]) -> Option<Done> {
+        let replace = match args.len() {
+            3 => false,
+            4 if arg(args, 2).eq_ignore_ascii_case(b"REPLACE") => true,
+            _ => return None,
+        };
+        let code = args.last()?.clone();
+        let error = |s: &mut Self, spec: &ReplySpec, name: &str| {
+            s.script_error(spec, canon, args, name, "")
+        };
+        let done = match parse_library(&code) {
+            Err(LoadError::NoMetadata) => error(self, &c.library_no_metadata, ""),
+            Err(LoadError::NoName) => error(self, &c.library_no_name, ""),
+            Err(LoadError::Engine(e)) => error(self, &c.library_engine, &e),
+            Err(LoadError::NameChars) => error(self, &c.library_name_chars, ""),
+            Err(LoadError::NoFunctions) => error(self, &c.no_functions, ""),
+            Ok(None) => return None,
+            Ok(Some(lib)) => {
+                let max = self.p.limits.max_state_value;
+                if code.len() > max {
+                    self.anomaly(AnomalyKind::StateFull, "function library");
+                    return None;
+                }
+                let name = lib.name.clone();
+                let taken = self.with_state(|s| {
+                    let exists = s.functions.iter().any(|l| l.name == lib.name);
+                    if exists && !replace {
+                        return Some(Err(None));
+                    }
+                    if let Some(f) = lib.functions.iter().find(|f| {
+                        s.functions
+                            .iter()
+                            .filter(|l| l.name != lib.name)
+                            .any(|l| l.functions.iter().any(|g| g.name == f.name))
+                    }) {
+                        return Some(Err(Some(f.name.clone())));
+                    }
+                    s.functions.retain(|l| l.name != lib.name);
+                    if s.functions.len() >= MAX_LIBRARIES {
+                        return None;
+                    }
+                    s.functions.push(lib);
+                    Some(Ok(()))
+                });
+                match taken {
+                    None => {
+                        self.anomaly(AnomalyKind::StateFull, "function libraries");
+                        return None;
+                    }
+                    Some(Err(None)) => error(self, &c.library_exists, &name),
+                    Some(Err(Some(f))) => error(self, &c.function_exists, &f),
+                    Some(Ok(())) => Done::reply(bulk(Bytes::from(name))),
+                }
+            }
+        };
+        self.emit_library(args, &code, !matches!(done.outcome, Outcome::Error { .. }));
+        Some(done)
+    }
+
+    fn emit_library(&mut self, args: &[Bytes], code: &[u8], answered: bool) {
+        self.emit(RedisEventKind::Script {
+            command: "FUNCTION LOAD".into(),
+            sha1: Some(hex::encode(<sha1::Sha1 as sha1::Digest>::digest(code))),
+            script: Some(self.rec(code)),
+            numkeys: None,
+            keys: vec![],
+            args: self.rec_all(args.get(2..).unwrap_or(&[])),
+            answered,
+        });
+    }
+
+    /// `FCALL` and `FCALL_RO` of a loaded function.
+    pub(super) fn fcall(&mut self, c: &CoreSpec, canon: &str, args: &[Bytes]) -> Option<Done> {
+        let p = std::sync::Arc::clone(&self.p);
+        let name = arg(args, 1);
+        let found = self
+            .libraries()
+            .into_iter()
+            .find_map(|l| l.functions.into_iter().find(|f| f.name.as_bytes() == name));
+        let done = match found {
+            None => Done::reply(self.err(&c.function_not_found, canon, args)),
+            Some(f) => match parse_int(arg(args, 2)) {
+                None => Done::reply(self.err(&c.bad_numkeys, canon, args)),
+                Some(n) if n < 0 => Done::reply(self.err(&p.errors.numkeys_negative, canon, args)),
+                Some(n) if usize::try_from(n).is_ok_and(|n| n > args.len().saturating_sub(3)) => {
+                    Done::reply(self.err(&p.errors.numkeys_too_large, canon, args))
+                }
+                Some(_) if canon == "fcall_ro" && !f.flags.iter().any(|x| x == "no-writes") => {
+                    Done::reply(self.err(&c.function_write_ro, canon, args))
+                }
+                Some(_) => {
+                    let t = tokens(f.returns.as_bytes())?;
+                    let value = Parser { t: &t, i: 0 }.expr(MAX_DEPTH)?;
+                    self.prop = Prop::Nothing;
+                    Done::reply(Reply::V(convert(&value, &[], &[])?))
+                }
+            },
+        };
+        self.emit(RedisEventKind::Script {
+            command: canon.to_ascii_uppercase(),
+            sha1: None,
+            script: Some(self.rec(name)),
+            numkeys: parse_int(arg(args, 2)),
+            keys: vec![],
+            args: self.rec_all(args.get(2..).unwrap_or(&[])),
+            answered: true,
+        });
+        Some(done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn value(s: &str) -> Option<Value> {
+        let t = tokens(s.as_bytes())?;
+        let (_, e) = parse_script(&t)?;
+        convert(&e, &[Bytes::from_static(b"k")], &[])
+    }
+
+    #[test]
+    fn constants_and_their_limits() {
+        assert_eq!(value("return 3.7"), Some(Value::Integer(3)));
+        assert_eq!(
+            value("return {1,nil,3}"),
+            Some(Value::Array(vec![Value::Integer(1)]))
+        );
+        assert_eq!(
+            value("return {KEYS[1],KEYS[2],1}"),
+            Some(Value::Array(vec![Value::Bulk(Bytes::from_static(b"k"))]))
+        );
+        assert_eq!(value("return #ARGV;"), Some(Value::Integer(0)));
+        assert_eq!(value("return 1 + 1"), None);
+        assert_eq!(value("return loadstring('return 1')()"), None);
+        assert_eq!(value("while true do end"), None);
+        assert_eq!(
+            value(&format!("return {}1{}", "{".repeat(20), "}".repeat(20))),
+            None
+        );
+    }
+
+    #[test]
+    fn what_the_sandbox_lacks() {
+        let refusal = |s: &str| sandbox_refusal(&tokens(s.as_bytes()).unwrap());
+        assert_eq!(refusal("return require('os')"), Some(Ok("require".into())));
+        assert_eq!(
+            refusal("local x = io.open('/etc/passwd')"),
+            Some(Ok("io".into()))
+        );
+        assert_eq!(
+            refusal("return os.getenv('PATH')"),
+            Some(Err("getenv".into()))
+        );
+        assert_eq!(refusal("return io"), Some(Ok("io".into())));
+        assert_eq!(refusal("return os.clock()"), None);
+        assert_eq!(refusal("return redis.call('get','io.x')"), None);
+    }
+
+    #[test]
+    fn libraries_are_read_or_refused() {
+        let load = |s: &str| parse_library(s.as_bytes()).map(|l| l.map(|l| l.functions.len()));
+        assert_eq!(load("return 1"), Err(LoadError::NoMetadata));
+        assert_eq!(load("#!lua\nreturn 1"), Err(LoadError::NoName));
+        assert_eq!(
+            load("#!js name=x\nreturn 1"),
+            Err(LoadError::Engine("js".into()))
+        );
+        assert_eq!(load("#!lua name=l-4\n"), Err(LoadError::NameChars));
+        assert_eq!(load("#!lua name=l3\nreturn 1"), Err(LoadError::NoFunctions));
+        assert_eq!(
+            load("#!lua name=l1\nredis.register_function('f1', function(k, a) return 1 end)"),
+            Ok(Some(1))
+        );
+        assert_eq!(
+            load(
+                "#!lua name=l5\nredis.register_function{function_name='h', callback=function() return {1,'a'} end, flags={'no-writes'}}"
+            ),
+            Ok(Some(1))
+        );
+        assert_eq!(load("#!lua name=l6\nlocal x = 1"), Ok(None));
+    }
+
+    proptest! {
+        #[test]
+        fn reading_scripts_never_panics(s in proptest::collection::vec(any::<u8>(), 0..300)) {
+            if let Some(t) = tokens(&s) {
+                let _ = sandbox_refusal(&t);
+                if let Some((_, e)) = parse_script(&t) {
+                    let _ = convert(&e, &[], &[]);
+                }
+            }
+            let _ = parse_library(&[b"#!lua name=a\n".as_slice(), &s].concat());
+        }
+
+        #[test]
+        fn script_like_text_never_panics(s in "(return |local x = |redis\\.call\\(|redis\\.register_function|\\{|\\}|\\(|\\)|'a'|,|1|KEYS\\[|\\]|function|end| ){0,60}") {
+            if let Some(t) = tokens(s.as_bytes()) {
+                let _ = parse_script(&t);
+            }
+            let _ = parse_library(format!("#!lua name=a\n{s}").as_bytes());
+        }
+    }
+}

@@ -185,6 +185,32 @@ pub enum ConfigSource {
     ControlPlane,
 }
 
+/// Something wrong with a sensor, reported in its heartbeat while it lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SensorProblem {
+    /// Captures nothing: a switch covers it, or it cannot know whether one does.
+    Dark,
+    /// Some decoy is withheld by a kill switch.
+    Killed,
+    /// No current kill list for `kill_warn_secs`, or the control plane's is behind the one
+    /// applied.
+    KillList,
+    /// The kill list published is larger than `max_document_bytes`: it cannot be read.
+    KillListTooLarge,
+    /// The newest desired state was rolled back: no node acknowledged a heartbeat sent with
+    /// it within the grace period. It is tried again, later each time.
+    ConfigRolledBack,
+    /// The applied desired state could not be written: a restart would not know it.
+    StateNotSaved,
+    /// The kill list could not be written: a restart would not know it.
+    KillStateNotSaved,
+    /// Hub: a problem a newer sensor reports and this hub does not know. The heartbeat is
+    /// good all the same: unacknowledged, the sensor would undo every change it applies.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Every event the sensor or hub reports.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -232,6 +258,14 @@ pub enum EdgeEvent {
         restored: u64,
         reason: String,
     },
+    /// What kill switches keep the sensor from capturing changed: everything (`dark`, with
+    /// the reason) or single addresses. Both empty: nothing is withheld any more.
+    CaptureWithheld {
+        dark: Option<String>,
+        addresses: Vec<IpAddr>,
+    },
+    /// The sensor's problems changed.
+    HealthChanged { problems: Vec<SensorProblem> },
     /// Hub: a sensor completed a handshake.
     SensorUp {
         sensor: String,
@@ -249,6 +283,9 @@ pub enum EdgeEvent {
     SensorRevoked { sensor: String },
     /// Hub: the revocation of a key was lifted at run time; the key may be authorised again.
     KeyUnrevoked { public_key: crate::keys::PublicKey },
+    /// Hub: the revocation list could not be written. A revocation is in force in this
+    /// process all the same and the write is retried; a lifted one is not applied.
+    RevocationsNotSaved { reason: String },
     /// Hub: a heartbeat arrived.
     Heartbeat {
         sensor: String,

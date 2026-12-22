@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::reuse::PairInfo;
 use super::window::{Ev, K, NextKeys, WindowState};
 use super::wordlist::Sketch;
-use super::{Detectors, Recent, ScopeState, clip_name, note_fired};
+use super::{Detectors, Lane, Recent, ScopeState, Stream, clip_name, note_fired, source_of};
 use crate::finding::{EvidenceRef, FindingKind};
 use crate::keys::{KeyId, KeyedHash};
 use crate::store::StoreError;
@@ -96,6 +96,26 @@ pub struct RecentSnapshot {
     pub product: Option<String>,
     /// Service.
     pub service: String,
+    /// Fingerprint of an offered public key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+}
+
+/// Public-key windows of one scope and what they reported.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyLaneSnapshot {
+    /// Short (burst) window.
+    pub short: WindowSnapshot,
+    /// Long (low-and-slow) window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long: Option<WindowSnapshot>,
+    /// Short-window firings.
+    #[serde(default)]
+    pub fired_short: Vec<FiredSnapshot>,
+    /// Long-window firings.
+    #[serde(default)]
+    pub fired_long: Vec<FiredSnapshot>,
 }
 
 /// State of one scope (a source, or every source together).
@@ -110,6 +130,9 @@ pub struct ScopeSnapshot {
     /// Attempt-count window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<WindowSnapshot>,
+    /// Public-key windows (absent until a key was offered).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<KeyLaneSnapshot>,
     /// Latest observation, Unix milliseconds.
     pub last_seen: u64,
     /// Short-window firings.
@@ -236,6 +259,9 @@ pub struct DetectorSnapshot {
     /// Attempt-count firings across sources.
     #[serde(default)]
     pub attempts_fired: Vec<FiredSnapshot>,
+    /// Public-key burst firings across sources.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_burst_fired: Vec<FiredSnapshot>,
     /// Reuse pairs, first seen first.
     #[serde(default)]
     pub reuse: Vec<ReusePairSnapshot>,
@@ -387,6 +413,7 @@ fn recent_snapshot(r: &Recent) -> RecentSnapshot {
         decoy: r.decoy.clone(),
         product: r.product.clone(),
         service: r.service.clone(),
+        fingerprint: r.fingerprint.clone(),
     }
 }
 
@@ -398,17 +425,24 @@ fn recent_restore(r: &RecentSnapshot) -> Recent {
         decoy: r.decoy.clone(),
         product: r.product.clone(),
         service: r.service.clone(),
+        fingerprint: r.fingerprint.as_deref().map(clip_name),
     }
 }
 
 fn scope_snapshot(s: &ScopeState) -> ScopeSnapshot {
     ScopeSnapshot {
-        short: window_snapshot(&s.short),
-        long: s.long.as_ref().map(window_snapshot),
+        short: window_snapshot(&s.passwords.short),
+        long: s.passwords.long.as_ref().map(window_snapshot),
         attempts: s.attempts.as_ref().map(window_snapshot),
+        keys: s.keys.as_ref().map(|k| KeyLaneSnapshot {
+            short: window_snapshot(&k.short),
+            long: k.long.as_ref().map(window_snapshot),
+            fired_short: fired_snapshot(&k.fired_short),
+            fired_long: fired_snapshot(&k.fired_long),
+        }),
         last_seen: s.last_seen,
-        fired_short: fired_snapshot(&s.fired_short),
-        fired_long: fired_snapshot(&s.fired_long),
+        fired_short: fired_snapshot(&s.passwords.fired_short),
+        fired_long: fired_snapshot(&s.passwords.fired_long),
         fired_attempts: fired_snapshot(&s.fired_attempts),
         recent: s.recent.iter().map(recent_snapshot).collect(),
         last_real_hit: s.last_real_hit,
@@ -425,13 +459,45 @@ struct Keep {
     max_evidence: usize,
 }
 
-/// Restores a scope into a fresh `s`; returns the events dropped.
-fn scope_restore(s: &mut ScopeState, snap: &ScopeSnapshot, keep: &Keep) -> usize {
-    let mut dropped = window_restore(&mut s.short, &snap.short);
-    match (s.long.as_mut(), &snap.long) {
-        (Some(w), Some(ws)) => dropped = dropped.saturating_add(window_restore(w, ws)),
-        (None, Some(ws)) => dropped = dropped.saturating_add(ws.events.len()),
-        _ => {}
+/// Restores a lane's long window; returns the events dropped.
+fn long_restore(lane: &mut Lane, snap: Option<&WindowSnapshot>) -> usize {
+    match (lane.long.as_mut(), snap) {
+        (Some(w), Some(ws)) => window_restore(w, ws),
+        (None, Some(ws)) => ws.events.len(),
+        _ => 0,
+    }
+}
+
+/// Restores a scope into a fresh `s`; returns the events dropped. `key_lane` builds the
+/// public-key windows (`None` when keys are disabled).
+fn scope_restore(
+    s: &mut ScopeState,
+    snap: &ScopeSnapshot,
+    keep: &Keep,
+    key_lane: Option<Lane>,
+) -> usize {
+    let mut dropped = window_restore(&mut s.passwords.short, &snap.short);
+    dropped = dropped.saturating_add(long_restore(&mut s.passwords, snap.long.as_ref()));
+    if let Some(ks) = &snap.keys {
+        match key_lane {
+            Some(mut lane) => {
+                dropped = dropped
+                    .saturating_add(window_restore(&mut lane.short, &ks.short))
+                    .saturating_add(long_restore(&mut lane, ks.long.as_ref()));
+                fired_restore(
+                    &mut lane.fired_short,
+                    &ks.fired_short,
+                    keep.long_ms.max(keep.realert_ms),
+                );
+                fired_restore(&mut lane.fired_long, &ks.fired_long, keep.long_ms);
+                s.keys = Some(lane);
+            }
+            None => {
+                dropped = dropped
+                    .saturating_add(ks.short.events.len())
+                    .saturating_add(ks.long.as_ref().map_or(0, |w| w.events.len()));
+            }
+        }
     }
     match (s.attempts.as_mut(), &snap.attempts) {
         (Some(w), Some(ws)) => dropped = dropped.saturating_add(window_restore(w, ws)),
@@ -440,11 +506,11 @@ fn scope_restore(s: &mut ScopeState, snap: &ScopeSnapshot, keep: &Keep) -> usize
     }
     s.last_seen = snap.last_seen;
     fired_restore(
-        &mut s.fired_short,
+        &mut s.passwords.fired_short,
         &snap.fired_short,
         keep.long_ms.max(keep.realert_ms),
     );
-    fired_restore(&mut s.fired_long, &snap.fired_long, keep.long_ms);
+    fired_restore(&mut s.passwords.fired_long, &snap.fired_long, keep.long_ms);
     fired_restore(
         &mut s.fired_attempts,
         &snap.fired_attempts,
@@ -532,6 +598,7 @@ impl Detectors {
             global: scope_snapshot(&self.global),
             burst_fired: fired_snapshot(&self.burst_fired),
             attempts_fired: fired_snapshot(&self.attempts_fired),
+            key_burst_fired: fired_snapshot(&self.key_burst_fired),
             reuse,
             wordlist,
             dedup,
@@ -561,6 +628,11 @@ impl Detectors {
             max_evidence: cfg.max_evidence.max(1),
         };
         let mut report = DetectorRestoreReport::default();
+        let key_lane = |global| {
+            cfg.public_keys
+                .enabled
+                .then(|| Lane::new(&cfg, Stream::Keys, global))
+        };
 
         // Per-source scopes, most recently seen first so that the caps keep them.
         self.scopes.clear();
@@ -573,14 +645,17 @@ impl Detectors {
         });
         let max_scopes = cfg.max_scopes.max(1);
         for s in order {
-            if self.scopes.len() >= max_scopes || self.scopes.contains_key(&s.source) {
+            // A snapshot from before sources were grouped by IPv6 /64 may name several
+            // addresses of one: the most recently seen is kept.
+            let source = source_of(s.source);
+            if self.scopes.len() >= max_scopes || self.scopes.contains_key(&source) {
                 report.dropped_scopes = report.dropped_scopes.saturating_add(1);
                 continue;
             }
             let mut st = ScopeState::new(&cfg, false);
-            let dropped = scope_restore(&mut st, &s.scope, &keep);
+            let dropped = scope_restore(&mut st, &s.scope, &keep, key_lane(false));
             report.dropped_events = report.dropped_events.saturating_add(dropped);
-            self.scopes.insert(s.source, st);
+            self.scopes.insert(source, st);
         }
         self.total_events = self.scopes.values().map(ScopeState::events).sum();
         let before = self.scopes.len();
@@ -597,10 +672,15 @@ impl Detectors {
 
         // All sources.
         let mut global = ScopeState::new(&cfg, true);
-        let dropped = scope_restore(&mut global, &snap.global, &keep);
+        let dropped = scope_restore(&mut global, &snap.global, &keep, key_lane(true));
         report.dropped_events = report.dropped_events.saturating_add(dropped);
         self.global = global;
         fired_restore(&mut self.burst_fired, &snap.burst_fired, keep.short_ms);
+        fired_restore(
+            &mut self.key_burst_fired,
+            &snap.key_burst_fired,
+            keep.short_ms,
+        );
         fired_restore(
             &mut self.attempts_fired,
             &snap.attempts_fired,

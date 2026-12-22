@@ -5,6 +5,7 @@
 //! - MODP groups 2 and 14: computed offline with Python's `pow(2, x, p)`, where `p` comes from
 //!   the RFC 2409/3526 formula `2^n - 2^(n-64) - 1 + 2^64 * (floor(2^(n-130) * pi) + k)` and the
 //!   secrets are `SHA-256("rsh-ike-kat-x")` and `SHA-256("rsh-ike-kat-y")`.
+//! - AES-GCM: computed offline with OpenSSL through Python's `cryptography`.
 //! - Key derivations: recomputed here step by step from the RFC definitions with HMAC.
 
 use rsh_proto_ike::crypto::cipher::{self, EncrAlg, Integ};
@@ -316,5 +317,36 @@ fn cbc_ciphers_round_trip() {
         cipher::cbc_decrypt(alg, &key, &iv, &mut data).unwrap();
         assert_eq!(data, orig);
         assert!(cipher::cbc_decrypt(alg, &key[1..], &iv, &mut data).is_err());
+    }
+}
+
+/// Every key length a persona may ask for is computed.
+#[test]
+fn aes_gcm_known_answers() {
+    let key: Vec<u8> = (0..32).collect();
+    let salt = [0xa0, 0xa1, 0xa2, 0xa3];
+    let iv: Vec<u8> = (0..8).collect();
+    for (key_bits, expected) in [
+        (
+            128u16,
+            "054e4847efb5a6d2bc32b1c26ecfb68c8bcfc86bfa9aa2d2d4bbaa5841473ce6f4",
+        ),
+        (
+            192,
+            "854e6fa238c2eb57ab5bdc68b195e02050df97dd1e8ce9ed4c3bf3c159b9b35388",
+        ),
+        (
+            256,
+            "8b2dc92e0c92d42c63117934314d49b6f9d6602a74078e0735db664aeaa5cf3b2a",
+        ),
+    ] {
+        let alg = EncrAlg::from_ikev2(20, Some(u64::from(key_bits))).unwrap();
+        let salted = [&key[..usize::from(key_bits / 8)], &salt].concat();
+        let mut data = b"sixteen byte msg+".to_vec();
+        let tag = cipher::aead_seal(alg, &salted, &iv, b"aad", &mut data).unwrap();
+        assert_eq!(hex::encode([&data[..], &tag].concat()), expected);
+        cipher::aead_open(alg, &salted, &iv, b"aad", &mut data, &tag).unwrap();
+        assert_eq!(data, b"sixteen byte msg+");
+        assert!(cipher::aead_open(alg, &salted, &iv, b"other", &mut data, &tag).is_err());
     }
 }

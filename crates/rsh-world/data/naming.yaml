@@ -56,3 +56,23 @@ address_layouts:
     users: { index: 8, vlan: 40 }
     users_min_prefix: 21
     guest: { index: 4, prefix: 23, vlan: 50 }
+# Names of address objects in firewall configurations.
+firewall_objects:
+  host_prefix: "h-"
+  network_prefix: "net-"
+  host6_prefix: "h6-"
+  network6_prefix: "net6-"
+  published6_suffix: "-public"
+# DNS habits of the organisation, used when a world has zones (`content.dns_zones`).
+dns:
+  mx_preference: 10
+  apex_roles: [domain_controller]
+  public_apex: [www, web]
+  aliases:
+    file_server: [files]
+    database: [db]
+    app_server: [apps]
+    print_server: [print]
+    backup: [backup]
+    monitoring: [monitor]
+    mail_server: [smtp]

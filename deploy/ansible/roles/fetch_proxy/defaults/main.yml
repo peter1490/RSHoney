@@ -9,9 +9,15 @@ fetch_proxy_listen: "10.66.1.30"
 fetch_proxy_port: 3128
 # Twin hosts allowed to use it (zone z2_twin_host, private).
 fetch_proxy_allow: ["10.66.1.20/31"]
-# Destination ports (zone model flow fetch-egress-out: 80 and 443). The zone
-# ruleset additionally refuses every reserved or private destination.
-fetch_proxy_connect_ports: [443]
+# CONNECT ports (zone model flow fetch-egress-out: 80 and 443). Port 80 is
+# needed: rsh-fakenet sends plain HTTP through CONNECT too. Anything that is not
+# CONNECT to one of these is refused by tinyproxy, and the host's firewall
+# refuses every reserved, private, link-local, loopback, metadata and own
+# address for the proxy's account (templates/rsh-fetch-proxy.nft.j2).
+fetch_proxy_connect_ports: [80, 443]
+# More networks the proxy must never reach, IPv4 and IPv6: the platform's own
+# public ranges (decoys, sensors, farm and control-plane addresses).
+fetch_proxy_deny_cidrs: []
 fetch_proxy_max_clients: 64
 fetch_proxy_timeout: 30
 # Nothing in requests may identify the platform: no Via header, a generic

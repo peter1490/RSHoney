@@ -130,8 +130,12 @@ build() { # CRATE BIN [FEATURES]
   say "building $bin (debug${features:+, features $features})"
   local args=(build --bin "$bin")
   [ -n "$features" ] && args+=(--features "$features")
+  local target
   if (cd "$REPO/crates/$crate" && cargo "${args[@]}") >>"$RUN/logs/build.log" 2>&1; then
-    cp "$REPO/target/agents/$crate/debug/$bin" "$BIN/$bin.tmp"
+    # Wherever cargo builds this crate (CARGO_TARGET_DIR, a cargo config, or the workspace's).
+    target="$(cd "$REPO/crates/$crate" && cargo metadata --format-version 1 --no-deps |
+      "${PY[@]}" -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+    cp "$target/debug/$bin" "$BIN/$bin.tmp"
     mv -f "$BIN/$bin.tmp" "$BIN/$bin"
   elif [ -x "$BIN/$bin" ]; then
     say "warning: building $bin failed (see $RUN/logs/build.log); using the previous binary"
@@ -143,43 +147,8 @@ build() { # CRATE BIN [FEATURES]
 
 # --- generated keys and configuration ----------------------------------------------------------
 
-hex32() { openssl rand -hex 32; }
-
-make_secrets() {
-  (
-    umask 077
-    mkdir -p "$RUN/api" "$RUN/honeytokens" "$RUN/workers" "$RUN/tls" "$RUN/farm"
-    [ -s "$RUN/api/fleet-signing.key" ] || hex32 >"$RUN/api/fleet-signing.key"
-    if [ ! -s "$RUN/honeytokens/keyring.yaml" ]; then
-      printf '# Demo honeytoken keyring (generated; read by rsh-api and rsh-workers).\n- { id: 1, secret: "%s", state: active }\n' \
-        "$(hex32)" >"$RUN/honeytokens/keyring.yaml"
-    fi
-    if [ ! -s "$RUN/workers/credintel-keys.yaml" ]; then
-      printf '# Demo credential-intelligence keys (generated).\nencryption:\n  - { id: demo-enc-1, key_hex: "%s", current: true }\npeppers:\n  - { id: demo-pep-1, key_hex: "%s", current: true }\n' \
-        "$(hex32)" "$(hex32)" >"$RUN/workers/credintel-keys.yaml"
-    fi
-    # A planted (honey) credential for credential intelligence: a fictional service account
-    # with a random secret. The attack presents it once; nothing else knows it.
-    if [ ! -s "$RUN/workers/honey-credentials.yaml" ]; then
-      printf '# Demo honey credential (generated; read by rsh-workers and the attack).\n- id: honey-demo-backup\n  username: svc-backup\n  secret: "%s"\n  planted_at: "web-01:/srv/backup/.env"\n  planted_on: "2026-12-01T00:00:00Z"\n  campaign: demo-planting\n' \
-        "hc-$(openssl rand -hex 8)" >"$RUN/workers/honey-credentials.yaml"
-    fi
-    # TLS for the API front (the farm pulls over https only): a local CA and a leaf for
-    # 127.0.0.1, renewed when older than 20 days.
-    if [ ! -s "$RUN/tls/api.pem" ] || [ -n "$(find "$RUN/tls/api.pem" -mtime +20 2>/dev/null)" ]; then
-      cd "$RUN/tls"
-      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key -out ca.pem \
-        -days 30 -subj "/CN=RSHoney demo local CA" \
-        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
-      openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout api.key -out api.csr \
-        -subj "/CN=localhost" 2>/dev/null
-      printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' >api.ext
-      openssl x509 -req -in api.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out api.pem -days 25 \
-        -extfile api.ext 2>/dev/null
-      rm -f api.csr api.ext ca.srl
-    fi
-  )
-}
+# shellcheck source=lib/secrets.sh
+. "$DEMO/lib/secrets.sh"
 
 render() { "${PY[@]}" "$DEMO/lib/render.py" "$1" "$2"; }
 

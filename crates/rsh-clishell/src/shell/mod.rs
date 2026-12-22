@@ -13,13 +13,20 @@ pub mod builtins;
 pub mod dialect;
 pub mod engine;
 mod expand;
+mod fds;
 pub mod fs;
 mod interp;
 pub mod ls;
 pub mod net;
+mod octets;
 pub mod printf;
+mod scope;
+mod stack;
 pub mod syntax;
 pub mod text;
+mod tools;
+mod unrun;
+pub mod vars;
 
 pub use dialect::{
     BUILTINS, CommandSpec, CompiledShell, EchoSpec, ExecSpec, LsSort, LsSpec, ScriptMode,
@@ -27,6 +34,6 @@ pub use dialect::{
 };
 pub use engine::{GrEntry, PwEntry, ShellEngine, ShellPersona, fnmatch};
 pub use fs::{
-    Creator, DirEntry, FileKind, FileMeta, FsEntrySpec, FsError, FsSpec, MemFs, PathError, ShellFs,
-    VPath,
+    Appended, Creator, DirEntry, FileKind, FileMeta, FsEntrySpec, FsError, FsSpec, MemFs,
+    PathError, ShellFs, VPath, attribute,
 };

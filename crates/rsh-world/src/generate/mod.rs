@@ -7,6 +7,7 @@
 mod cms;
 mod device;
 pub(crate) mod directory;
+pub(crate) mod dns;
 pub(crate) mod evolve;
 pub(crate) mod files;
 pub(crate) mod hosts;
@@ -74,10 +75,17 @@ pub fn generate_with_report(
     mail::mail(&mut ctx)?;
     cms::cms_sites(&mut ctx)?;
     device::device_configs(&mut ctx)?;
+    if spec.content.network_devices {
+        device::network_configs(&mut ctx)?;
+    }
     shell::shells(&mut ctx)?;
     shell::logs(&mut ctx)?;
     if spec.content.directory {
         directory::directory(&mut ctx)?;
+    }
+    if spec.content.dns_zones {
+        let zones = dns::zones(ctx.w()?, &ctx.packs.naming.dns);
+        ctx.wm()?.content.dns_zones = zones;
     }
     let notes = std::mem::take(&mut ctx.notes);
     let world = ctx.into_world()?;

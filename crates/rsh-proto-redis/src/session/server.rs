@@ -6,10 +6,22 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use super::{Done, Reply, Session, Vars, has_flag, int};
-use crate::keyspace::Entry;
-use crate::persona::ConfigKind;
+use crate::keyspace::Slot;
 use crate::rdb::{CompactLimits, Encoding};
 use crate::state::{FeedItem, ServerState};
+
+/// What a command hands to the replication stream instead of itself, when the persona
+/// rewrites (`replication.propagate.rewrite`).
+#[derive(Default)]
+pub(super) enum Prop {
+    /// Itself, if it is flagged `write`.
+    #[default]
+    AsSent,
+    /// Nothing: it changed nothing.
+    Nothing,
+    /// These commands.
+    Instead(Vec<Vec<Bytes>>),
+}
 
 /// Finishes what time has finished: a background save whose duration ran out, and the AOF
 /// rewrite that waited for it.
@@ -97,8 +109,30 @@ impl Session {
             .as_ref()
             .map(|r| self.render(&r.replid, &[]))
             .unwrap_or_default();
+        let backlog_size: u64 = if name.starts_with("repl_backlog_") {
+            self.config_value("repl-backlog-size")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(u64::MAX)
+        } else {
+            0
+        };
         self.with_state(|s| {
+            // The backlog exists once a replica has attached.
+            let histlen = if s.replid.is_some() {
+                s.repl_offset.min(backlog_size)
+            } else {
+                0
+            };
             Some(match name {
+                "connected_slaves" => s.replicas.len().to_string(),
+                "repl_backlog_active" => u8::from(s.replid.is_some()).to_string(),
+                "repl_backlog_first" => if s.replid.is_some() {
+                    s.repl_offset.saturating_sub(histlen).saturating_add(1)
+                } else {
+                    0
+                }
+                .to_string(),
+                "repl_backlog_histlen" => histlen.to_string(),
                 "master_replid" | "replid" => s.replid.clone().unwrap_or(default_replid),
                 "master_repl_offset" | "offset" => s.repl_offset.to_string(),
                 "sync_full" => s.sync_full.to_string(),
@@ -149,11 +183,6 @@ impl Session {
         if let Some(pw) = requirepass {
             self.acl_requirepass(&pw);
         }
-    }
-
-    /// The reply refusing `value` for a parameter of `kind`, if refused.
-    pub(super) fn kind_refuses(kind: Option<&ConfigKind>, value: &[u8]) -> bool {
-        kind.is_some_and(|k| k.parse(value).is_none())
     }
 
     /// Master named by `REPLICAOF` in this scope.
@@ -248,45 +277,77 @@ impl Session {
         }
     }
 
-    /// A command flagged `write` succeeded: counted as a change, and handed to the scope's
+    /// A command succeeded: counted as a change when it wrote, and handed to the scope's
     /// replicas when the persona propagates writes.
     pub(super) fn wrote(&mut self, flags: &[String], args: &[Bytes], failed: bool) {
-        if failed || !has_flag(flags, "write") {
-            return;
+        let cmds = self.stream_of(flags, args, failed);
+        self.stream(cmds);
+    }
+
+    /// The persona streams what a command changed, not the command as sent.
+    pub(super) fn rewrites(&self) -> bool {
+        self.p
+            .replication
+            .as_ref()
+            .and_then(|r| r.propagate.as_ref())
+            .is_some_and(|p| p.rewrite)
+    }
+
+    /// The commands this one puts on the replication stream, each with its database; a write
+    /// is counted.
+    pub(super) fn stream_of(
+        &mut self,
+        flags: &[String],
+        args: &[Bytes],
+        failed: bool,
+    ) -> Vec<(u32, Vec<Bytes>)> {
+        let prop = std::mem::take(&mut self.prop);
+        if failed {
+            return Vec::new();
         }
+        let cmds = match prop {
+            Prop::Nothing if self.rewrites() => return Vec::new(),
+            Prop::Instead(cmds) if self.rewrites() => cmds,
+            _ if has_flag(flags, "write") => vec![args.to_vec()],
+            _ => return Vec::new(),
+        };
+        self.with_state(|s| s.changes_since_save = s.changes_since_save.saturating_add(1));
         let db = self.db;
-        let select: Option<Vec<Bytes>> = self
+        cmds.into_iter().map(|c| (db, c)).collect()
+    }
+
+    /// Moves the replication offset over `cmds` and hands them to the replicas.
+    pub(super) fn stream(&mut self, cmds: Vec<(u32, Vec<Bytes>)>) {
+        let Some(select) = self
             .p
             .replication
             .as_ref()
             .and_then(|r| r.propagate.as_ref())
-            .map(|pr| {
-                let v: Vars = vec![("db", db.to_string())];
-                pr.select
-                    .iter()
-                    .map(|t| Bytes::from(self.render(t, &v)))
-                    .collect()
-            });
-        let propagate = select.is_some();
-        let len = resp_len(args);
-        self.with_state(|s| {
-            s.changes_since_save = s.changes_since_save.saturating_add(1);
-            // The offset moves only once a replica created the backlog.
-            if let Some(sel) = &select
-                && s.replid.is_some()
-            {
-                if s.stream_db != Some(db) {
-                    s.repl_offset = s.repl_offset.saturating_add(resp_len(sel));
-                    s.stream_db = Some(db);
+            .map(|p| p.select.clone())
+        else {
+            return;
+        };
+        for (db, argv) in cmds {
+            let v: Vars = vec![("db", db.to_string())];
+            let select: Vec<Bytes> = select
+                .iter()
+                .map(|t| Bytes::from(self.render(t, &v)))
+                .collect();
+            let len = resp_len(&argv);
+            self.with_state(|s| {
+                // The offset moves only once a replica created the backlog.
+                if s.replid.is_some() {
+                    if s.stream_db != Some(db) {
+                        s.repl_offset = s.repl_offset.saturating_add(resp_len(&select));
+                        s.stream_db = Some(db);
+                    }
+                    s.repl_offset = s.repl_offset.saturating_add(len);
                 }
-                s.repl_offset = s.repl_offset.saturating_add(len);
-            }
-        });
-        if propagate {
+            });
             let item = FeedItem {
                 origin: self.client_id,
                 db,
-                argv: Arc::from(args.to_vec()),
+                argv: Arc::from(argv),
             };
             let scope = self.scope();
             self.h.shared_state().propagate(&scope, item);
@@ -345,17 +406,26 @@ impl Session {
         Encoding { compact, lzf }
     }
 
+    /// Thresholds of listpack sorted sets, when the persona names the parameters.
+    pub(super) fn rdb_zset_limits(&self) -> Option<(usize, usize)> {
+        let c = self.p.persistence.compact.as_ref()?;
+        let size = |n: &Option<String>| -> Option<usize> {
+            self.config_value(n.as_ref()?)?.trim().parse().ok()
+        };
+        Some((size(&c.zset_max_entries)?, size(&c.zset_max_value)?))
+    }
+
     /// The view's keys and values per database, in hash-table order.
-    pub(super) fn ordered_dump(&self) -> Vec<(u32, Vec<(Bytes, Entry)>)> {
+    pub(super) fn ordered_dump(&self) -> Vec<(u32, Vec<(Bytes, Slot)>)> {
         let mut out = Vec::new();
         for db in 0..self.p.server.databases {
             let (_, keys) = self.table_order(db);
             if keys.is_empty() {
                 continue;
             }
-            let entries: Vec<(Bytes, Entry)> = self.view(|v| {
+            let entries: Vec<(Bytes, Slot)> = self.view(|v| {
                 keys.into_iter()
-                    .filter_map(|(_, k)| v.get(db, &k).map(|e| (k, e)))
+                    .filter_map(|(_, k)| v.slot(db, &k).map(|e| (k, e)))
                     .collect()
             });
             if !entries.is_empty() {

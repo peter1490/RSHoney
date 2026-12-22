@@ -4,7 +4,10 @@
 //! JA3S over the server's TLS records (the ServerHello: version, cipher suite and extension
 //! order as they were on the wire), the X.509 shape of every certificate presented (leaf
 //! first), the negotiated TLS session (`version cipher alpn`), hasshServer over the SSH
-//! server's opening bytes and the HTTP response header order of every HTTP response. A probe
+//! server's opening bytes, the HTTP response header order of every HTTP response and the
+//! HTTP/2 server fingerprint (settings, window update, frames) of an HTTP/2 answer. When a
+//! capture directory holds the packets of its connections ([`PACKETS_FILE`]), the TCP
+//! fingerprint of every SYN-ACK whose SYN is there too is compared as well. A probe
 //! passes a kind when every value the candidate showed was shown by the reference too; a kind
 //! seen on one side only fails.
 //!
@@ -17,14 +20,17 @@
 //! have one value on the candidate.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use rsh_fingerprint::tcp::syn_ack_fingerprint;
 use rsh_fingerprint::{FingerprintKind, Material, Registry};
 use serde::{Deserialize, Serialize};
 
 use crate::capture::model::ProbeRun;
 use crate::capture::store::Capture;
 use crate::error::LabError;
+use crate::pcap;
+use crate::segment::Protocol;
 
 /// Schema of [`FingerprintReport`].
 pub const FINGERPRINTS_SCHEMA: &str = "rsh-lab/fingerprints@1";
@@ -33,6 +39,13 @@ pub const CONSISTENCY_SCHEMA: &str = "rsh-lab/consistency@1";
 
 /// Most bytes of one direction looked at per run.
 const MAX_MATERIAL: usize = 1 << 20;
+
+/// A classic pcap of the capture's connections, seen at the server, next to `runs.jsonl`.
+/// Optional: the capture rig uses ordinary sockets and does not see packets.
+pub const PACKETS_FILE: &str = "packets.pcap";
+
+/// The probe name under which the TCP fingerprints are listed.
+const TCP_PROBE: &str = "(tcp)";
 
 /// One fingerprint kind of one probe on both sides.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,8 +161,25 @@ impl Observed {
             for run in &cap.runs {
                 out.add_run(&cap, run, &registry)?;
             }
+            out.add_packets(&d.join(PACKETS_FILE))?;
         }
         Ok(out)
+    }
+
+    /// The SYN-ACK fingerprints of a packet capture, when there is one.
+    fn add_packets(&mut self, path: &Path) -> Result<(), LabError> {
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(LabError::io(path, e)),
+        };
+        for h in pcap::read_handshakes(file, pcap::MAX_PCAP_BYTES)? {
+            match syn_ack_fingerprint(&h.syn_ack, Some(&h.syn)) {
+                Ok(f) => self.put(TCP_PROBE, f.kind.as_str().to_owned(), f.value),
+                Err(e) => self.parse_errors.push(format!("{TCP_PROBE}: {e}")),
+            }
+        }
+        Ok(())
     }
 
     fn put(&mut self, probe: &str, kind: String, value: String) {
@@ -236,6 +266,11 @@ impl Observed {
                         .push(format!("{probe}: x509_shape[{i}]: {e}")),
                 }
             }
+        }
+        // HTTP/2: the server's settings, window update and first response.
+        if crate::wire::detect(rx) == Some(Protocol::H2) {
+            let m = Material::Http2ServerBytes { bytes: rx.to_vec() };
+            self.compute(probe, registry, &m, FingerprintKind::Http2Server);
         }
         // SSH: the identification string and the KEXINIT.
         if rx.starts_with(b"SSH-") {

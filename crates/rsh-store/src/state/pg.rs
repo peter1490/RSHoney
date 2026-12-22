@@ -39,6 +39,21 @@ type Query<'q> = sqlx::query::Query<'q, Postgres, PgArguments>;
 /// Advisory-lock key serialising audit appends (`"rshaudt"`).
 pub const AUDIT_LOCK_KEY: i64 = 0x0072_7368_6175_6474;
 
+/// Whether the SQLSTATE says that the server cannot serve the statement now (a failover to a
+/// read-only server, a shutdown, a recovery, exhausted resources), not that the statement or
+/// its values are wrong: the same statement may pass later.
+fn is_outage(code: &str) -> bool {
+    matches!(
+        code,
+        // Serialisation, deadlock, lock and object states.
+        "40001" | "40003" | "40P01" | "55000" | "55006" | "55P03"
+        // Read-only server; a transaction the server ended or gave up on.
+        | "25006" | "25P02" | "25P03"
+        // Database gone; shutdown, crash recovery, idle session ended.
+        | "3D000" | "57P01" | "57P02" | "57P03" | "57P04" | "57P05"
+    ) || ["08", "53", "58", "XX"].iter().any(|c| code.starts_with(c))
+}
+
 /// Maps a sqlx error to a store error (never echoes connection strings).
 pub(crate) fn map_err(e: sqlx::Error) -> StoreError {
     match e {
@@ -53,10 +68,7 @@ pub(crate) fn map_err(e: sqlx::Error) -> StoreError {
                 "42501" => StoreError::Forbidden(msg),
                 c if c.starts_with("28") => StoreError::Forbidden(msg),
                 "57014" => StoreError::Timeout(msg),
-                "40001" | "40P01" | "55P03" | "57P01" | "57P02" | "57P03" => {
-                    StoreError::Unavailable(msg)
-                }
-                c if c.starts_with("08") || c.starts_with("53") => StoreError::Unavailable(msg),
+                c if is_outage(c) => StoreError::Unavailable(msg),
                 "42P01" | "42703" | "42883" => StoreError::Schema(msg),
                 c if c.starts_with("22") => StoreError::Invalid(msg),
                 _ => StoreError::Rejected(format!("{code}: {msg}")),
@@ -1422,5 +1434,25 @@ impl StateStore for PgStateStore {
             }
             report
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_outage;
+
+    #[test]
+    fn a_failover_or_a_shutdown_is_an_outage_and_a_bad_statement_is_not() {
+        for code in [
+            "25006", "25P02", "25P03", "40001", "40P01", "55P03", "57P01", "57P03", "57P05",
+            "08006", "53100", "58030", "XX000",
+        ] {
+            assert!(is_outage(code), "{code}");
+        }
+        for code in [
+            "22P02", "22001", "23505", "42501", "42601", "42P01", "54000", "",
+        ] {
+            assert!(!is_outage(code), "{code}");
+        }
     }
 }

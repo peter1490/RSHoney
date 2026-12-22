@@ -75,7 +75,9 @@ compilation.
 - `platform` (internal, no route out of the host): stores, bus, Dex, console,
   gateway, API, workers.
 - `farm`: the farm and the three things it may reach:
-  - NATS, as a user that may only publish, and only under `rsh.farm.>`. The
+  - NATS, as a user that publishes its events under `rsh.farm.>` and reads
+    and writes its own key-value bucket (`rsh-farm-state`, what attackers
+    created in the decoys); it subscribes to its own reply prefix only. The
     NATS monitoring port listens on NATS's own loopback.
   - S3, as its own user (`rsh-farm-…`, key in `farm-config`). It may write and
     read objects under `sha256/` and write and delete them under `staging/` in
@@ -228,6 +230,25 @@ after 15 min, 1 h, 4 h and 1 day. It keeps at most 20,000 open alerts (beyond
 that the oldest close as `evicted`) and 20,000 groups per rule. The rules are
 adapted from the local demo's: tune them to your network. `high.new-tool`
 needs attribution rules, which this stack does not configure.
+
+## Monitoring
+
+Profile `monitoring` adds a Prometheus that scrapes the farm and the workers and
+evaluates the platform's own alert rules (a closed twin gate, a kill switch, a
+failing recorder, lost events, dead letters, a down target:
+[k8s/base/monitoring](../k8s/base/monitoring/rsh-alerts.rules.yaml); each names
+its runbook):
+
+```sh
+docker compose -f deploy/compose/compose.yaml --profile monitoring up -d prometheus
+docker compose -f deploy/compose/compose.yaml --profile monitoring exec prometheus \
+  promtool query instant http://127.0.0.1:9090 'ALERTS{alertstate="firing"}'
+```
+
+It listens on its container's loopback only, because it is on the farm's
+network. **Nothing is notified**: there is no Alertmanager. rsh-api's metrics
+(an API key with `admin.manage`) and disk usage (node_exporter) are not scraped,
+so those rules stay silent here.
 
 ## Accounts and access
 
@@ -434,9 +455,10 @@ Not verified:
 - **Development switch for bootstrap:** the API runs with `[dev] development =
   true` only so that it can mint the 1-day admin key `seed` uses. That is the
   only behaviour the switch changes (crates/rsh-api, "Development API key").
-- **No monitoring, no backups, no MFA.** The binaries' ops endpoints listen on
-  container loopback only. Prometheus and Grafana from `deploy/dev` are not
-  included.
+- **No notifications, no backups, no MFA.** The `monitoring` profile evaluates
+  alerts and tells nobody ([Monitoring](#monitoring)); Grafana from `deploy/dev`
+  is not included. The farm's and the workers' ops endpoints (metrics, health)
+  answer on their compose networks, and are not published.
 - **Illustrative content:** fleet, personas, descriptors, detection rules,
   honeytoken kinds and the profile bundle come from `deploy/dev/demo` and
   test fixtures. See [The decoys](#the-decoys).

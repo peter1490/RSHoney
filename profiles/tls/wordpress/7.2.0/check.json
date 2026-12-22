@@ -1,0 +1,146 @@
+[
+  {
+    "field": "groups.values",
+    "reference": [
+      "X25519MLKEM768",
+      "x25519",
+      "secp256r1",
+      "secp384r1",
+      "secp521r1",
+      "x448",
+      "ffdhe2048",
+      "ffdhe3072"
+    ],
+    "candidate": [
+      "X25519MLKEM768",
+      "x25519",
+      "secp256r1",
+      "secp384r1",
+      "ffdhe2048",
+      "ffdhe3072"
+    ]
+  },
+  {
+    "field": "legacy_hello.bare_hello.description",
+    "reference": 40,
+    "candidate": null
+  },
+  {
+    "field": "legacy_hello.bare_hello.kind",
+    "reference": "alert",
+    "candidate": "hello"
+  },
+  {
+    "field": "legacy_hello.bare_hello.level",
+    "reference": 2,
+    "candidate": null
+  },
+  {
+    "field": "legacy_hello.bare_hello.version",
+    "reference": null,
+    "candidate": "tls1.2"
+  },
+  {
+    "field": "legacy_hello.empty_extensions_block",
+    "reference": null,
+    "candidate": false
+  },
+  {
+    "field": "legacy_hello.unoffered_extensions",
+    "reference": null,
+    "candidate": []
+  },
+  {
+    "field": "legacy_suites.values",
+    "reference": [
+      "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+      "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+      "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+      "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+      "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+      "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
+      "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384",
+      "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256",
+      "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384",
+      "TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+      "TLS_DHE_RSA_WITH_AES_128_CBC_SHA",
+      "TLS_DHE_RSA_WITH_AES_256_CBC_SHA",
+      "TLS_DHE_RSA_WITH_AES_128_CBC_SHA256",
+      "TLS_DHE_RSA_WITH_AES_256_CBC_SHA256",
+      "0xc09e",
+      "0xc09f",
+      "TLS_RSA_WITH_AES_128_GCM_SHA256",
+      "TLS_RSA_WITH_AES_256_GCM_SHA384",
+      "TLS_RSA_WITH_AES_128_CBC_SHA",
+      "TLS_RSA_WITH_AES_256_CBC_SHA",
+      "TLS_RSA_WITH_AES_128_CBC_SHA256",
+      "TLS_RSA_WITH_AES_256_CBC_SHA256",
+      "0xc09c",
+      "0xc09d",
+      "TLS_RSA_WITH_CAMELLIA_128_CBC_SHA",
+      "TLS_RSA_WITH_CAMELLIA_256_CBC_SHA",
+      "0xc050",
+      "0xc051",
+      "0xc060",
+      "0xc061",
+      "0xc076",
+      "0xc077"
+    ],
+    "candidate": [
+      "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+      "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+      "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+      "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+      "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+      "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
+      "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384",
+      "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256",
+      "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384",
+      "TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+      "TLS_DHE_RSA_WITH_AES_128_CBC_SHA",
+      "TLS_DHE_RSA_WITH_AES_256_CBC_SHA",
+      "TLS_DHE_RSA_WITH_AES_128_CBC_SHA256",
+      "TLS_DHE_RSA_WITH_AES_256_CBC_SHA256",
+      "TLS_RSA_WITH_AES_128_GCM_SHA256",
+      "TLS_RSA_WITH_AES_256_GCM_SHA384",
+      "TLS_RSA_WITH_AES_128_CBC_SHA",
+      "TLS_RSA_WITH_AES_256_CBC_SHA",
+      "TLS_RSA_WITH_AES_128_CBC_SHA256",
+      "TLS_RSA_WITH_AES_256_CBC_SHA256"
+    ]
+  },
+  {
+    "field": "reactions.bad_record.description",
+    "reference": 10,
+    "candidate": null
+  },
+  {
+    "field": "reactions.bad_record.kind",
+    "reference": "alert",
+    "candidate": "closed"
+  },
+  {
+    "field": "reactions.bad_record.level",
+    "reference": 2,
+    "candidate": null
+  },
+  {
+    "field": "reactions.not_tls.kind",
+    "reference": "other",
+    "candidate": "closed"
+  },
+  {
+    "field": "reactions.not_tls.start",
+    "reference": "HTTP/1.1 400 Bad Request\\r\\nDate: Tue, 22 Dec 2026 00:55:22 GMT\\r\\nS",
+    "candidate": null
+  },
+  {
+    "field": "certificates",
+    "reference": [
+      "a3634f487ca4ab042aa2dc7cb8d68ce65bb3bc059879ef1c75511578a7944e02"
+    ],
+    "candidate": [
+      "fb4beefd4c429dc09627723d79c03e08a1f5ec707cdfaeb7b586f53d6fd3b9bf"
+    ]
+  }
+]

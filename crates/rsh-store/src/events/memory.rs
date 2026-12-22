@@ -109,6 +109,14 @@ impl MemoryEventStore {
     }
 }
 
+/// The row as the table holds it: the event's columns followed by the derived ones.
+fn with_derived(row: &FlatRow, derived: &[FlatValue]) -> FlatRow {
+    let mut all = row.0.clone();
+    let names = ColumnRef::derived_columns().map(ColumnRef::name);
+    all.extend(names.zip(derived.iter().cloned()));
+    FlatRow(all)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Value access and comparison
 // ---------------------------------------------------------------------------------------------
@@ -556,7 +564,7 @@ impl EventStore for MemoryEventStore {
                         key: r.key.clone(),
                         timestamp: r.timestamp,
                         inserted_at,
-                        row: r.row.clone(),
+                        row: with_derived(&r.row, &r.derived),
                         text: r.text.clone(),
                     },
                 );

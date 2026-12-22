@@ -378,6 +378,42 @@ pub struct NamingPack {
     pub address_layouts: Vec<AddressLayout>,
     /// Purpose words of local VPN accounts and other technical accounts.
     pub technical_words: Vec<String>,
+    /// DNS conventions, used when a world has zones.
+    #[serde(default)]
+    pub dns: DnsNaming,
+    /// Names of the address objects in firewall configurations.
+    pub firewall_objects: ObjectNaming,
+}
+
+/// How the address objects of a firewall are named.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectNaming {
+    /// Before a server's name.
+    pub host_prefix: String,
+    /// Before a subnet's site and zone.
+    pub network_prefix: String,
+    /// Takes the place of `host_prefix` in the IPv6 object of a server.
+    pub host6_prefix: String,
+    /// Takes the place of `network_prefix` in the IPv6 object of a subnet.
+    pub network6_prefix: String,
+    /// After the IPv6 object of a published server's public address.
+    pub published6_suffix: String,
+}
+
+/// DNS conventions of an organisation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DnsNaming {
+    /// Preference of the mail exchanger records.
+    pub mx_preference: u16,
+    /// Internal aliases by role: each points at the first server of the role.
+    pub aliases: BTreeMap<HostRole, Vec<String>>,
+    /// Roles whose servers answer for the internal domain name itself.
+    pub apex_roles: Vec<HostRole>,
+    /// Purposes of published names, in order of preference, whose address the public domain
+    /// name itself gets.
+    pub public_apex: Vec<String>,
 }
 
 /// A file type.
@@ -727,6 +763,23 @@ impl Packs {
         {
             return bad("naming pack has an empty list".into());
         }
+        let o = &self.naming.firewall_objects;
+        let parts = [
+            &o.host_prefix,
+            &o.network_prefix,
+            &o.host6_prefix,
+            &o.network6_prefix,
+            &o.published6_suffix,
+        ];
+        if parts.iter().any(|p| p.is_empty() || p.len() > 16) || o.host_prefix == o.network_prefix {
+            return bad("naming pack has an invalid firewall object name".into());
+        }
+        let dns = &self.naming.dns;
+        if dns.aliases.values().map(Vec::len).sum::<usize>() > 256
+            || !dns.aliases.values().flatten().all(|a| is_dns_label(a))
+        {
+            return bad("naming pack has an invalid DNS alias".into());
+        }
         for layout in &self.naming.address_layouts {
             layout_fits(layout).map_err(WorldError::Pack)?;
         }
@@ -783,6 +836,15 @@ fn slot_blocks(s: &SubnetSlot) -> Option<u64> {
     } else {
         None
     }
+}
+
+/// A host label: letters, digits and inner hyphens, at most 63 of them.
+pub(crate) fn is_dns_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
 }
 
 #[cfg(test)]

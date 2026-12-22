@@ -240,7 +240,13 @@ receiver on port 0 and covers:
 - restart with and without a ledger;
 - bus redelivery after kills giving the same decision keys;
 - registration errors;
-- `--check` connecting to nothing.
+- `--check` connecting to nothing;
+- delivery state under `delivery.state_dir` after a crash (dead letters kept, nothing
+  delivered sent again);
+- a packaged `file` destination writing a signed export that verifies.
+
+`package/tests.rs` covers signing and verification, a wrong key and tampering, a retried batch,
+a crash between export and package, size limits and the key file.
 
 Policy evaluation of arbitrary values is covered by a proptest in `policy.rs`.
 
@@ -279,4 +285,15 @@ Policy evaluation of arbitrary values is covered by a proptest in `policy.rs`.
   in hex or base64; the public key is logged at start). The package is built from the
   export file read back after it is written; a crash between the two leaves an export
   without its package until that batch is retried. Key rotation and the distribution of
-  public keys are the operator's. None of this is tested yet.
+  public keys are the operator's. An export larger than `packages.max_file_bytes` is
+  written in parts, `{prefix}-{batch}-{k}of{n}`, each with its package; number and total are
+  signed. An item alone over the limit fails the delivery.
+
+  **Checking that an export is complete** (receiving side). Verify every package with
+  `rsh_publish::package::verify_signed_package` and the stage's public key, and take the
+  name from the signed manifest (`case_id`), not from the file name. A name without a
+  `-{k}of{n}` suffix is a whole export. Otherwise group by what precedes the suffix: the
+  export is complete when the group holds every `k` from 1 to `n`. A delivery that stopped
+  half way leaves a group incomplete for good, since its items go out again in a later batch.
+  Nothing links batches to each other, so an export whose packages are all missing cannot be
+  noticed from the packages alone.

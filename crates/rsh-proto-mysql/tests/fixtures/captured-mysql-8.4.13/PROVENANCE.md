@@ -81,6 +81,29 @@ Re-running `derive.py` on a later capture reproduces the checked-in tables. The 
 that produced the table. The checked-in `expected.yaml` is from the run `scen-ref-7` (two
 repetitions, no field varying between them other than the masked ones).
 
+## Second capture (2026-12-21): cursors, result-set metadata, user variables, booleans
+
+Same image and digest, `lab/up.sh mysql-8.4.13 --no-build` on a Linux **x86_64** host, the lab's
+gateway on `127.0.0.1:18150`. Only what is listed here comes from it; everything else in the
+persona (including `version_compile_machine`, `aarch64`) is from the first capture.
+
+Fourteen scenarios were added to `scenarios.yaml`, recorded with `examples/lab_scenarios
+--expected` and appended to `expected.yaml`. `cursor-fetch` was recorded after a login that
+left root in the authentication cache.
+
+| Persona or exchange field | Observed in |
+|---|---|
+| `session.cursors` (`clear_column_flags`, `original_name_from_alias`), `errors.cursor_without_result`; `LAST_ROW_SENT` replaces `CURSOR_EXISTS` on the last fetch | cursor-fetch, cursor-exact, cursor-reset, cursor-zero, cursor-absent, cursor-no-result |
+| `session.optional_metadata`, `errors.optional_metadata_unsupported`, `resultset_metadata` values, `errors.wrong_value`, `errors.session_variable` | metadata-optional, metadata-optional-eof, metadata-without-capability, metadata-variable |
+| `invalid_error` of the boolean variables | variables-invalid-boolean |
+| `select_user_variables` columns (string, integer, unsigned, decimal, real, null, binary, unset) and how values are written | uservar-types, uservar-numbers |
+| the `-no-conversion` exchanges (`character_set_results` NULL: each column in its own character set) | metadata-results-null |
+
+`real_client.py` gained the actions `erp-zlib` and `erp-zstd` (`--compression-algorithms`,
+`SHOW DATABASES; SHOW GRANTS; \s`). Run on the same day against this reference and the engine:
+20 of 21 actions identical (`erp-table` is the twin's), both algorithms reported by `status` on
+both sides.
+
 ## Where each value was observed
 
 Scenario names refer to `scenarios.yaml`; "corpus" to the `lab/corpus/mysql` captures.
@@ -129,6 +152,7 @@ Scenario names refer to `scenarios.yaml`; "corpus" to the `lab/corpus/mysql` cap
 | client collation after `COM_RESET_CONNECTION` (defaults) and `COM_CHANGE_USER` (its own) | charset-latin1-erp |
 | `errors.*` (code, SQL state, text, fatal) | the scenario named in the comment above each, or the one listed here; every text is byte-identical to a capture |
 | `exchanges.yaml` answers | each exchange names its scenario (recon-*, attack-*, fatal-erp, variables-*, prepared-*, commands-erp, client-status-*, recon-combined-*) |
+| `create-function-soname-path-root`, `install-plugin-path-root` (1124 for a library name with a slash); `SELECT 1` and `SELECT 2` in any letter case and spacing | read on 2026-12-22 from the same image (a fresh container, root) with a raw client and `mysql`; checked by `attacker_statements_the_scenarios_do_not_hold`, not part of the scenarios |
 | `exchanges.yaml` misses `existing-tables`, `field-list-existing` (`customers`, `orders`: rows only a twin has) | existing-table-erp, `real_client.py` erp-table (the reference answers `3`) |
 
 The reference's TLS certificate (not part of this persona; the farm's TLS upgrader supplies one):
@@ -151,7 +175,9 @@ Oracle's `mysql` client) and TLS 1.2 (`ECDHE-RSA-AES256-GCM-SHA384`) are accepte
 ## Assumed (not captured)
 
 - `tls.early_data: carry` (bytes after the SSL request that are not TLS).
-- `compression`: the reference advertises `compress`; the compressed protocol was not exercised.
+- `compression`: zlib and zstd were exercised with Oracle's client (second capture), which
+  compares what the client prints; the compressed bytes and the threshold at which the server
+  compresses a packet were not compared.
 - `limits.oversized: close` (a packet above `max_allowed_packet` was not sent; the corpus probe
   `oversized-header` only announces one).
 - `session.statistics`: counters other than `Uptime` are a fixed snapshot.
@@ -169,5 +195,4 @@ Oracle's `mysql` client) and TLS 1.2 (`ECDHE-RSA-AES256-GCM-SHA384`) are accepte
 - Character sets: row values are sent as written (the persona's are ASCII, identical in every
   ASCII-compatible character set); `SET NAMES x COLLATE y` was not captured (the engine sets
   x's default collation); after `SET character_set_results = NULL` the server sends each
-  column's own character set, which the persona does not record (the engine sends it as
-  written).
+  column's own character set, recorded only for the statements of metadata-results-null.

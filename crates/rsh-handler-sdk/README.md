@@ -87,6 +87,7 @@ vectors. No product algorithm ships in the SDK.
 - Only Rust has an SDK; ABI.md §8 describes what another language needs.
 - `persona_at` parses the persona once per call only under the dispatcher (the sandbox and
   `testing::run`); called directly it parses every time.
-- `Reply::effects` exist only in the result envelope (version 2): other serde formats, such as
-  JSON logs of a reply, skip them.
+- `Reply::effects` travel in the result envelope (version 2) and in text formats such as JSON
+  (an `effects` field); other binary serde formats skip them, so that the postcard body of a
+  reply does not change.
 - No streaming: request and response bodies are whole buffers, bounded by the host limits.

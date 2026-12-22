@@ -153,6 +153,16 @@ pub enum Change {
         /// Last activity.
         last_seen: Timestamp,
     },
+    /// Campaigns that had been merged into one, or sources an analyst split off, are
+    /// separate campaigns again.
+    CampaignSplit {
+        /// The campaign that was divided.
+        campaign: CampaignId,
+        /// The campaigns taken out of it (an earlier identifier returns where there was one).
+        split_off: Vec<CampaignId>,
+        /// Why.
+        cause: Cause,
+    },
     /// An analyst operation was applied.
     AnalystOperation {
         /// The operation.
@@ -201,6 +211,7 @@ impl Change {
             Change::CampaignActorJoined { .. } => "campaign_actor_joined",
             Change::CampaignResumed { .. } => "campaign_resumed",
             Change::CampaignEnded { .. } => "campaign_ended",
+            Change::CampaignSplit { .. } => "campaign_split",
             Change::AnalystOperation { .. } => "analyst_operation",
             Change::AnalystUndo { .. } => "analyst_undo",
             Change::CapacityLimit { .. } => "capacity_limit",

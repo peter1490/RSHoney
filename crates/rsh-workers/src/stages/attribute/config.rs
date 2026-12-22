@@ -328,7 +328,9 @@ pub fn validate(cfg: &AttributeConfig) -> Result<(), WorkerError> {
         return Err(setup_err("state.max_user_agent_chars must be at most 8192"));
     }
     if s.max_feature_trackers == 0 || s.max_feature_trackers > 10_000_000 {
-        return Err(setup_err("state.max_feature_trackers must be in 1..=10000000"));
+        return Err(setup_err(
+            "state.max_feature_trackers must be in 1..=10000000",
+        ));
     }
     let lists = [
         ("org_terms", &cfg.org_terms),

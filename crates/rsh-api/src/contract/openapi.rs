@@ -85,6 +85,9 @@ fn access_text(access: &Access) -> String {
         Access::Public => "Public: no credentials.".into(),
         Access::Authenticated => "Any authenticated person or API key.".into(),
         Access::Node => "Node credential (`rshn_…`) only.".into(),
+        Access::FeedKey => "The key (`rshf_…`) of this feed only, as `Authorization: Bearer` or \
+                            as the password of HTTP Basic authentication."
+            .into(),
         Access::Permission(p) | Access::AnyOf([p]) => {
             format!("Requires `{}` ({}).", p.as_str(), roles_text(*p))
         }
@@ -258,6 +261,7 @@ fn operation(op: &OperationSpec, g: &mut SchemaGenerator) -> Value {
     let security = match op.access {
         Access::Public => json!([]),
         Access::Node => json!([{"nodeCredential": []}]),
+        Access::FeedKey => json!([{"feedKey": []}, {"feedKeyBasic": []}]),
         _ => json!([{"bearer": []}]),
     };
     o.insert("security".into(), security);
@@ -434,6 +438,17 @@ pub fn document(
                     "type": "http",
                     "scheme": "bearer",
                     "description": "A node credential `rshn_…` issued to a sensor or farm node.",
+                },
+                "feedKey": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": "A feed key `rshf_…` (`createFeedKey`): reads the list of \
+                                    its feed and nothing else.",
+                },
+                "feedKeyBasic": {
+                    "type": "http",
+                    "scheme": "basic",
+                    "description": "The same feed key as the password; the user name is ignored.",
                 },
             },
         },

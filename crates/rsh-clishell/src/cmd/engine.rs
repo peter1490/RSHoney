@@ -1,25 +1,31 @@
 //! The `cmd.exe` engine: state, expansion, paths, execution, redirections, `if`, `for`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
 use minijinja::value::Value;
 use rsh_base::BoxFuture;
 use sha2::{Digest, Sha256};
 
+use super::batch::{Frame, has_path};
 use super::dialect::{CmdPersona, CompiledCmd};
+use super::files::Completion;
 use super::parse::{
     self, Cmd, CmpOp, Cond, ForCmd, ForKind, IfCmd, Join, Node, ParseError, Target,
 };
-use crate::engine::{Interaction, Response, SessionCtx, Stream};
+use crate::engine::{FlushResult, Interaction, Response, SessionCtx, Stream};
 use crate::error::DialectError;
 use crate::event::{
-    EngineKind, MissReason, ParsedCommand, ParsedLine, ResponseSource, ShellEvent, TermSize,
-    WriteCause,
+    EngineKind, MissReason, ParsedCommand, ParsedLine, ResponseSource, ShellEvent, SignalKind,
+    TermSize, WriteCause,
 };
+use crate::meter::Exhausted;
 use crate::raw::RawText;
-use crate::shell::{CommandSpec, Creator, FileKind, FileMeta, FsError, ShellFs, VPath};
+use crate::shell::{
+    Appended, CommandSpec, Creator, DirEntry, FileKind, FileMeta, FsError, ShellFs, VPath,
+    attribute,
+};
 use crate::template::to_value;
 use crate::term::CompletionResult;
 
@@ -58,6 +64,8 @@ impl WinPath {
 pub(super) struct Out {
     pub chunks: Vec<(Stream, Vec<u8>, u64)>,
     pub bytes: usize,
+    /// Something was cut off at the limit on the way here.
+    pub cut: bool,
 }
 
 impl Out {
@@ -67,12 +75,14 @@ impl Out {
         }
         let room = max.saturating_sub(self.bytes);
         let mut b = b;
+        self.cut |= b.len() > room;
         b.truncate(room);
         self.bytes = self.bytes.saturating_add(b.len());
         self.chunks.push((s, b, delay));
     }
 
     pub fn extend(&mut self, o: Out, max: usize) {
+        self.cut |= o.cut;
         for (s, b, d) in o.chunks {
             self.push(s, b, d, max);
         }
@@ -106,6 +116,8 @@ pub(super) struct Res {
     pub status: i32,
     pub missing: Option<MissReason>,
     pub delay_ms: u64,
+    /// The command does not set ERRORLEVEL: `status` is the old one.
+    pub kept: bool,
 }
 
 impl Res {
@@ -113,6 +125,14 @@ impl Res {
         Self {
             status,
             ..Self::default()
+        }
+    }
+
+    /// The result of a command that leaves ERRORLEVEL as it is.
+    pub fn keep(status: i32) -> Self {
+        Self {
+            kept: true,
+            ..Self::status(status)
         }
     }
 }
@@ -125,14 +145,47 @@ enum Dest {
     File(usize),
 }
 
+/// The output redirections of one command, their files already created or truncated.
+struct Sinks {
+    /// Destination of descriptors 0 (unused), 1 and 2.
+    dest: [Dest; 3],
+    /// Target files with the path as written.
+    files: Vec<(VPath, String)>,
+}
+
+/// A jump out of the commands being run, inside a batch file.
+pub(super) enum Flow {
+    /// `goto label`.
+    Goto(String),
+    /// `goto :eof`, `exit /b`: leave the batch context.
+    Return,
+    /// An error that ends every batch context.
+    Terminate,
+    /// Another batch file started without `call` takes the place of this one.
+    Transfer(Box<Frame>),
+}
+
+/// What a child command processor changes without its parent seeing it.
+pub(super) struct Snapshot {
+    vars: Arc<Vars>,
+    cwds: BTreeMap<char, Vec<String>>,
+    drive: char,
+    delayed: bool,
+    echo_on: bool,
+    pushed: Vec<(char, Vec<String>)>,
+}
+
+/// Upper-case name → (name as set, value).
+pub(super) type Vars = IndexMap<String, (String, String)>;
+
 /// The `cmd.exe` emulator over a virtual filesystem.
 pub struct CmdEngine {
     pub(super) d: Arc<CompiledCmd>,
     pub(super) persona: CmdPersona,
     pub(super) fs: Box<dyn ShellFs>,
     pub(super) ctx: Arc<SessionCtx>,
-    /// Upper-case name → (name as set, value).
-    pub(super) vars: IndexMap<String, (String, String)>,
+    /// Shared with the snapshots of child processors until one of them writes.
+    pub(super) vars: Arc<Vars>,
     pub(super) drive: char,
     /// Current directory of each drive.
     pub(super) cwds: BTreeMap<char, Vec<String>>,
@@ -144,10 +197,32 @@ pub struct CmdEngine {
     pub(super) line: Vec<u8>,
     budget: usize,
     budget_reported: bool,
+    /// Downloads the line asked for so far.
+    fetches: usize,
+    truncation_reported: bool,
     pub(super) depth: usize,
     pub(super) logout: bool,
-    stop: bool,
+    pub(super) stop: bool,
+    /// Drive and directory `popd` returns to, innermost last.
+    pub(super) pushed: Vec<(char, Vec<String>)>,
+    /// Batch contexts, innermost last.
+    pub(super) batch: Vec<Frame>,
+    pub(super) flow: Option<Flow>,
+    /// Command lists being run inside one another.
+    level: usize,
+    /// Whether the last command succeeded: what `&&` and `||` test. A command that does
+    /// not set ERRORLEVEL succeeds whatever it holds.
+    succeeded: bool,
+    /// Batch contexts open, those of child processors and their parents together.
+    pub(super) contexts: usize,
+    /// Greater than zero while output is consumed (pipe, redirection, child processor) and
+    /// so must not reach the terminal yet.
+    pub(super) capture: usize,
+    /// The answer to the line being run, as far as it has reached the terminal.
+    live: Response,
     source: Option<ResponseSource>,
+    /// The names Tab is cycling through.
+    pub(super) completion: Mutex<Option<Completion>>,
     facts_v: Value,
     data_v: Value,
 }
@@ -163,8 +238,8 @@ impl std::fmt::Debug for CmdEngine {
 
 /// Built-ins that are part of `cmd` itself (no `.exe`).
 const INTERNAL: &[&str] = &[
-    "cd", "echo", "set", "dir", "type", "copy", "del", "mkdir", "cls", "exit", "rem", "setlocal",
-    "endlocal",
+    "call", "cd", "cls", "copy", "del", "dir", "echo", "endlocal", "exit", "goto", "mkdir", "move",
+    "popd", "pushd", "rem", "ren", "rmdir", "set", "setlocal", "shift", "start", "type", "ver",
 ];
 
 fn is_nul(p: &str) -> bool {
@@ -259,7 +334,7 @@ impl CmdEngine {
             persona,
             fs,
             ctx,
-            vars: IndexMap::new(),
+            vars: Arc::default(),
             drive: first,
             cwds: BTreeMap::new(),
             status: 0,
@@ -269,10 +344,21 @@ impl CmdEngine {
             line: Vec::new(),
             budget: 0,
             budget_reported: false,
+            fetches: 0,
+            truncation_reported: false,
             depth: 0,
             logout: false,
             stop: false,
+            pushed: Vec::new(),
+            batch: Vec::new(),
+            flow: None,
+            level: 0,
+            succeeded: true,
+            contexts: 0,
+            capture: 0,
+            live: Response::default(),
             source: None,
+            completion: Mutex::new(None),
         };
         let start = e
             .parse_win(&e.persona.cwd.clone())
@@ -344,9 +430,9 @@ impl CmdEngine {
         self.render_inline(&src, BTreeMap::new())
     }
 
-    /// No completion.
-    pub fn complete(&self, _before_cursor: &[u8]) -> CompletionResult {
-        CompletionResult::default()
+    /// Tab: replaces the word before the cursor with the next file name it begins.
+    pub fn complete(&self, before_cursor: &[u8]) -> CompletionResult {
+        self.complete_name(before_cursor)
     }
 
     /// No inline help: `?` is an ordinary character.
@@ -389,6 +475,28 @@ impl CmdEngine {
 
     /// A dialect text by `<cmd>.<key>` then `<key>`, rendered.
     pub(super) fn text(
+        &self,
+        cmd: &str,
+        key: &str,
+        extra: BTreeMap<&'static str, Value>,
+    ) -> Option<String> {
+        self.d.text(cmd, key)?;
+        // The line pays for it: the template sees every variable. A line that is over says
+        // nothing more.
+        if !self.pay_context() {
+            return Some(String::new());
+        }
+        self.render_text(cmd, key, extra)
+    }
+
+    /// Charges what [`Self::context`] copies; false when the line must stop.
+    pub(super) fn pay_context(&self) -> bool {
+        let env = self.vars.values().map(|(k, v)| k.len() + v.len()).sum();
+        self.ctx.meter.work(64 + env as u64 / 16) && self.ctx.meter.build(env)
+    }
+
+    /// [`Self::text`] outside a line's budget: what ends an exhausted line.
+    fn render_text(
         &self,
         cmd: &str,
         key: &str,
@@ -490,25 +598,7 @@ impl CmdEngine {
                     "time_format"
                 };
                 let fmt = self.opt_str("", key)?;
-                let off = self
-                    .persona
-                    .facts
-                    .get("tz_offset")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(0);
-                let tz = self
-                    .persona
-                    .facts
-                    .get("tz_name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("UTC");
-                Some(crate::timefmt::strftime(
-                    self.ctx.now_secs(),
-                    &fmt,
-                    off,
-                    tz,
-                    &self.d.dialect.locale,
-                ))
+                Some(self.format_time(self.ctx.now_secs(), &fmt))
             }
             "CMDCMDLINE" => self.opt_str("", "cmdcmdline"),
             "CMDEXTVERSION" => self.opt_str("", "cmdextversion"),
@@ -516,11 +606,133 @@ impl CmdEngine {
         }
     }
 
-    /// Sets (empty value: removes) a variable. New names beyond `max_variables` are dropped.
+    /// `time` in the persona's time zone.
+    pub(super) fn format_time(&self, time: i64, format: &str) -> String {
+        let fact = |k: &str| self.persona.facts.get(k);
+        let off = fact("tz_offset")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let tz = fact("tz_name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("UTC");
+        crate::timefmt::strftime(time, format, off, tz, &self.d.dialect.locale)
+    }
+
+    /// The attributes of an entry; a file the filesystem stores none for has the archive
+    /// attribute.
+    pub(super) fn attributes_of(&self, m: &FileMeta) -> u32 {
+        m.attributes.unwrap_or(if m.kind == FileKind::Dir {
+            0
+        } else {
+            attribute::ARCHIVE
+        })
+    }
+
+    pub(super) fn anomaly(&self, kind: &str, detail: String) {
+        self.ctx.emit(ShellEvent::Anomaly {
+            kind: kind.to_owned(),
+            detail,
+        });
+    }
+
+    /// `cmd /c`, `call`, `start` or a batch file nested past the limit: reported, and the
+    /// command fails with the dialect's text (`nesting_limit`, else that of a line that used
+    /// up a budget).
+    pub(super) fn nesting_refused(&mut self, what: &str) -> Res {
+        self.anomaly("nesting_limit", what.to_owned());
+        let key = if self.d.text("", "nesting_limit").is_some() {
+            "nesting_limit"
+        } else {
+            "exhausted"
+        };
+        let mut r = Res::default();
+        self.fail(&mut r, "", key, BTreeMap::new(), 1);
+        self.status = r.status;
+        r
+    }
+
+    /// [`Self::nesting_refused`] for a caller that returns output.
+    pub(super) fn refused_output(&mut self, what: &str) -> Out {
+        let r = self.nesting_refused(what);
+        let mut out = Out::default();
+        out.push(
+            Stream::Stderr,
+            r.stderr,
+            0,
+            self.ctx.limits.max_output_bytes,
+        );
+        out
+    }
+
+    /// Charges work to the line (see [`crate::meter`]); once it is used up the line stops.
+    pub(super) fn charge(&mut self, work: u64) -> bool {
+        let ok = self.ctx.meter.work(work);
+        self.stop |= !ok;
+        ok
+    }
+
+    /// Charges bytes about to be built; once over the bound the line stops.
+    pub(super) fn charge_bytes(&mut self, n: usize) -> bool {
+        let ok = self.ctx.meter.build(n);
+        self.stop |= !ok;
+        ok
+    }
+
+    /// Whether the line must end here.
+    pub(super) fn halted(&self) -> bool {
+        self.stop || self.logout || self.ctx.meter.exhausted().is_some()
+    }
+
+    /// Takes one command from the line's budget; `false` once it is used up.
+    pub(super) fn spend(&mut self) -> bool {
+        if !self.charge(256) {
+            return false;
+        }
+        if self.budget == 0 {
+            self.end_command_budget();
+            return false;
+        }
+        self.budget -= 1;
+        true
+    }
+
+    /// The line has run all the commands it may: it ends here, with one anomaly.
+    fn end_command_budget(&mut self) {
+        self.stop = true;
+        self.budget = 0;
+        if !self.budget_reported {
+            self.budget_reported = true;
+            self.anomaly(
+                "command_budget",
+                format!("{} commands", self.ctx.limits.max_script_commands),
+            );
+        }
+    }
+
+    /// Takes one download from the line's allowance; without one left the line ends.
+    pub(super) fn may_fetch(&mut self) -> bool {
+        let max = self.ctx.limits.max_fetches_per_line;
+        if self.fetches >= max {
+            self.stop = true;
+            self.budget = 0;
+            if !self.budget_reported {
+                self.budget_reported = true;
+                self.anomaly("fetch_budget", format!("{max} downloads"));
+            }
+            return false;
+        }
+        self.fetches += 1;
+        true
+    }
+
+    /// Sets (empty value: removes) a variable. New names beyond `max_variables`, and values
+    /// that would take the variables past `max_variable_memory`, are dropped.
     pub(super) fn set_var(&mut self, name: &str, value: &str) {
         let upper = name.to_ascii_uppercase();
         if value.is_empty() {
-            self.vars.shift_remove(&upper);
+            if self.vars.contains_key(&upper) {
+                Arc::make_mut(&mut self.vars).shift_remove(&upper);
+            }
             return;
         }
         let mut value = value.to_owned();
@@ -532,30 +744,77 @@ impl CmdEngine {
             }
             value.truncate(cut);
         }
-        if !self.vars.contains_key(&upper) && self.vars.len() >= self.ctx.limits.max_variables {
+        self.ctx
+            .meter
+            .work(value.len() as u64 / 16 + self.vars.len() as u64);
+        let held: usize = self
+            .vars
+            .iter()
+            .filter(|(k, _)| **k != upper)
+            .map(|(k, (_, v))| k.len().saturating_add(v.len()))
+            .sum();
+        let full = held.saturating_add(upper.len()).saturating_add(value.len())
+            > self.ctx.limits.max_variable_memory;
+        if full
+            || (!self.vars.contains_key(&upper) && self.vars.len() >= self.ctx.limits.max_variables)
+        {
             self.ctx.emit(ShellEvent::Anomaly {
                 kind: "variable_limit".into(),
-                detail: name.to_owned(),
+                detail: name.chars().take(64).collect(),
             });
             return;
         }
-        match self.vars.get_mut(&upper) {
+        let vars = Arc::make_mut(&mut self.vars);
+        match vars.get_mut(&upper) {
             Some(e) => e.1 = value,
             None => {
-                self.vars.insert(upper, (name.to_owned(), value));
+                vars.insert(upper, (name.to_owned(), value));
             }
         }
     }
 
+    pub(super) fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            vars: self.vars.clone(),
+            cwds: self.cwds.clone(),
+            drive: self.drive,
+            delayed: self.delayed,
+            echo_on: self.echo_on,
+            pushed: self.pushed.clone(),
+        }
+    }
+
+    pub(super) fn restore(&mut self, s: Snapshot) {
+        self.vars = s.vars;
+        self.cwds = s.cwds;
+        self.drive = s.drive;
+        self.delayed = s.delayed;
+        self.echo_on = s.echo_on;
+        self.pushed = s.pushed;
+    }
+
     fn expand_with(&self, text: &str, delim: char) -> String {
-        let lookup = |n: &str| self.get_var(n);
-        let max = self
-            .ctx
+        // Each use of a variable copies and may rewrite its whole value.
+        let lookup = |n: &str| {
+            let v = self.get_var(n)?;
+            self.ctx.meter.build(v.len()).then_some(v)
+        };
+        let max = self.expansion_max();
+        self.ctx.meter.work(text.len() as u64);
+        let out = parse::expand(text, delim, &lookup, max);
+        if out.len() > text.len() {
+            self.ctx.meter.build(out.len() - text.len());
+        }
+        out
+    }
+
+    /// The longest text an expansion produces.
+    pub(super) fn expansion_max(&self) -> usize {
+        self.ctx
             .limits
             .max_line_bytes
             .saturating_mul(4)
-            .max(self.ctx.limits.max_variable_bytes);
-        parse::expand(text, delim, &lookup, max)
+            .max(self.ctx.limits.max_variable_bytes)
     }
 
     pub(super) fn expand_percent(&self, text: &str) -> String {
@@ -623,6 +882,8 @@ impl CmdEngine {
     }
 
     /// The virtual path of `wp`, with each existing component in its stored case.
+    ///
+    /// Names are looked up without regard to case, so every component lists a directory.
     pub(super) fn locate(&self, wp: &WinPath) -> Result<(VPath, WinPath), FsError> {
         let mut v = self
             .d
@@ -634,7 +895,7 @@ impl CmdEngine {
         for c in &wp.comps {
             let mut name = c.clone();
             if exists {
-                match self.fs.read_dir(&v) {
+                match self.listed(&v) {
                     Ok(entries) => match entries.iter().find(|e| e.name.eq_ignore_ascii_case(c)) {
                         Some(e) => name = e.name.clone(),
                         None => exists = false,
@@ -654,6 +915,16 @@ impl CmdEngine {
         ))
     }
 
+    /// Lists a directory, paid for by the entry. A line that is over lists nothing more.
+    fn listed(&self, dir: &VPath) -> Result<Vec<DirEntry>, FsError> {
+        if self.ctx.meter.exhausted().is_some() {
+            return Err(FsError::NotFound);
+        }
+        let entries = self.fs.read_dir(dir)?;
+        self.ctx.meter.work(16 + entries.len() as u64);
+        Ok(entries)
+    }
+
     /// Parses and locates.
     pub(super) fn resolve(&self, p: &str) -> Result<(VPath, WinPath), FsError> {
         let wp = self.parse_win(p)?;
@@ -667,9 +938,8 @@ impl CmdEngine {
         pattern: &str,
     ) -> Result<Vec<(String, FileMeta)>, FsError> {
         let (vp, _) = self.locate(dir)?;
-        let mut v: Vec<(String, FileMeta)> = self
-            .fs
-            .read_dir(&vp)?
+        let entries = self.listed(&vp)?;
+        let mut v: Vec<(String, FileMeta)> = entries
             .into_iter()
             .filter(|e| wild_match(pattern, &e.name))
             .take(self.ctx.limits.max_glob_matches)
@@ -678,6 +948,8 @@ impl CmdEngine {
                 (e.name, m)
             })
             .collect();
+        // Each match was looked at, and is about to be shown or changed.
+        self.ctx.meter.work(v.len() as u64 * 32);
         v.sort_by_key(|(n, _)| n.to_lowercase());
         Ok(v)
     }
@@ -692,14 +964,13 @@ impl CmdEngine {
         let last = wp.name().unwrap_or_default().to_owned();
         if has_wildcard(&last) {
             let dir = wp.parent();
-            let (_, shown_dir) = self.locate(&dir)?;
-            let mut v = Vec::new();
-            for (name, m) in self.matches_in(&dir, &last)? {
-                let w = shown_dir.join(&name);
-                let (vp, _) = self.locate(&w)?;
-                v.push((w, vp, Some(m)));
-            }
-            return Ok(v);
+            let (dir_vp, shown_dir) = self.locate(&dir)?;
+            // The names are as the directory lists them: no need to look each one up.
+            return Ok(self
+                .matches_in(&dir, &last)?
+                .into_iter()
+                .map(|(name, m)| (shown_dir.join(&name), dir_vp.join(&name), Some(m)))
+                .collect());
         }
         let (vp, shown) = self.locate(&wp)?;
         let m = self.fs.stat(&vp).ok();
@@ -716,7 +987,16 @@ impl CmdEngine {
     }
 
     pub(super) fn read_file(&self, vp: &VPath) -> Result<Vec<u8>, FsError> {
-        let data = self.fs.read(vp, self.ctx.limits.max_file_bytes)?;
+        let max = self.ctx.limits.max_file_bytes;
+        let size = self
+            .fs
+            .stat(vp)
+            .map_or(0, |m| usize::try_from(m.size).map_or(max, |n| n.min(max)));
+        if !self.ctx.meter.build(size) {
+            return Err(FsError::TooLarge);
+        }
+        let data = self.fs.read(vp, max)?;
+        self.ctx.meter.work(data.len() as u64 / 64);
         self.ctx.emit(ShellEvent::FileRead {
             path: vp.to_string(),
             bytes: data.len() as u64,
@@ -731,21 +1011,22 @@ impl CmdEngine {
         append: bool,
         cause: WriteCause,
     ) -> Result<(), FsError> {
-        if data.len() > self.ctx.limits.max_file_bytes {
+        let max = self.ctx.limits.max_file_bytes;
+        if data.len() > max || self.ctx.meter.exhausted().is_some() {
             return Err(FsError::TooLarge);
         }
         let who = self.creator(0o644);
-        self.fs.write(vp, data, append, who)?;
-        let full = self
-            .fs
-            .read(vp, self.ctx.limits.max_file_bytes)
-            .unwrap_or_else(|_| data.to_vec());
-        self.ctx.emit(ShellEvent::FileWritten {
-            path: vp.to_string(),
-            bytes: full.len() as u64,
-            sha256: hex::encode(Sha256::digest(&full)),
-            cause,
-        });
+        self.ctx.meter.work(data.len() as u64 / 64);
+        let written = if append {
+            self.fs.append(vp, data, max, who)?
+        } else {
+            self.fs.write(vp, data, false, who)?;
+            Appended {
+                size: data.len() as u64,
+                sha256: Some(Sha256::digest(data).into()),
+            }
+        };
+        self.ctx.report_write(vp.to_string(), written, cause);
         Ok(())
     }
 
@@ -772,14 +1053,23 @@ impl CmdEngine {
 
     /// Runs one command line.
     pub async fn execute(&mut self, raw: &[u8], io: &mut dyn Interaction) -> Response {
-        let mut resp = Response::default();
+        self.live = Response::default();
+        self.capture = 0;
+        self.level = 0;
+        self.contexts = 0;
+        self.batch.clear();
+        self.flow = None;
         let seq = self.ctx.seq();
         self.line = raw.to_vec();
         self.budget = self.ctx.limits.max_script_commands;
         self.budget_reported = false;
+        self.fetches = 0;
+        self.truncation_reported = false;
         self.stop = false;
         self.source = None;
         self.depth = 0;
+        self.ctx.meter.begin_line();
+        self.ctx.meter.work(raw.len() as u64);
         let text = String::from_utf8_lossy(raw).into_owned();
         let expanded = self.expand_percent(&text);
         let parsed = parse::parse(
@@ -811,16 +1101,12 @@ impl CmdEngine {
             Ok(node) => self.run_node(&node, None, io).await,
             Err(e) => self.syntax_error(&e).await,
         };
-        let max = self.ctx.limits.max_output_bytes;
-        for (s, b, d) in out.chunks {
-            let b = if self.tty { b } else { self.translate(&b) };
-            if !resp.push(s, &b, d, max) {
-                self.ctx.emit(ShellEvent::Anomaly {
-                    kind: "output_truncated".to_owned(),
-                    detail: format!("{max} bytes"),
-                });
-                break;
-            }
+        self.keep(out);
+        let mut resp = std::mem::take(&mut self.live);
+        if let Some(what) = self.ctx.meter.exhausted() {
+            self.end_exhausted(what, &mut resp);
+        } else if self.budget_reported {
+            self.say_exhausted(&mut resp);
         }
         if let Some(s) = self.source {
             resp.degrade_to(s);
@@ -828,6 +1114,87 @@ impl CmdEngine {
         resp.exit_status = self.status;
         resp.logout = self.logout;
         resp
+    }
+
+    /// Ends a line that used up a budget: the dialect's status and text for an exhausted
+    /// shell and one anomaly. The session goes on unless its own total is spent.
+    fn end_exhausted(&mut self, what: Exhausted, resp: &mut Response) {
+        let cost = self.ctx.meter.line_cost();
+        self.anomaly(
+            what.name(),
+            format!("work {}, bytes {}", cost.work, cost.memory),
+        );
+        self.say_exhausted(resp);
+        if what == Exhausted::Session {
+            self.logout = true;
+        }
+    }
+
+    /// The status and text of a line that used up a budget.
+    fn say_exhausted(&mut self, resp: &mut Response) {
+        self.status = self.d.status("", "exhausted").unwrap_or(1);
+        if let Some(t) = self.render_text("", "exhausted", BTreeMap::new()) {
+            let t = if self.tty {
+                t.into_bytes()
+            } else {
+                self.translate(t.as_bytes())
+            };
+            resp.push(Stream::Stderr, &t, 0, self.ctx.limits.max_output_bytes);
+        }
+        self.flow = None;
+    }
+
+    /// Adds console output to the answer.
+    /// One anomaly for a line whose output was cut.
+    pub(super) fn note_cut(&mut self) {
+        if !self.truncation_reported {
+            self.truncation_reported = true;
+            self.ctx.emit(ShellEvent::Anomaly {
+                kind: "output_truncated".to_owned(),
+                detail: format!("{} bytes", self.ctx.limits.max_output_bytes),
+            });
+        }
+    }
+
+    fn keep(&mut self, out: Out) {
+        let max = self.ctx.limits.max_output_bytes;
+        if out.cut {
+            self.note_cut();
+        }
+        for (s, b, d) in out.chunks {
+            let b = if self.tty { b } else { self.translate(&b) };
+            if !self.live.push(s, &b, d, max) {
+                self.note_cut();
+                break;
+            }
+        }
+    }
+
+    /// Sends console output on while the line is still running, so that it precedes later
+    /// prompts and delays, and so that the interrupt key stops the line. Returns what is
+    /// not console output yet (all of it while the output is consumed).
+    pub(super) async fn show(&mut self, out: Out, io: &mut dyn Interaction) -> Out {
+        if self.capture > 0 || out.chunks.is_empty() {
+            return out;
+        }
+        self.keep(out);
+        let pending = self.live.unflushed();
+        if pending.is_empty() {
+            return Out::default();
+        }
+        match io.flush(pending).await {
+            FlushResult::Kept => {}
+            FlushResult::Written => self.live.flushed = self.live.chunks.len(),
+            FlushResult::Interrupted => {
+                self.live.flushed = self.live.chunks.len();
+                self.stop = true;
+                self.status = self.d.status("", "interrupted").unwrap_or(1);
+                self.ctx.emit(ShellEvent::Signal {
+                    kind: SignalKind::Interrupt,
+                });
+            }
+        }
+        Out::default()
     }
 
     /// `\n` → the dialect's line end.
@@ -849,7 +1216,7 @@ impl CmdEngine {
         out
     }
 
-    async fn syntax_error(&mut self, e: &ParseError) -> Out {
+    pub(super) async fn syntax_error(&mut self, e: &ParseError) -> Out {
         let mut r = Res::default();
         match e {
             ParseError::Syntax { key, token } => {
@@ -863,10 +1230,7 @@ impl CmdEngine {
                 }
             }
             ParseError::Limit => {
-                self.ctx.emit(ShellEvent::Anomaly {
-                    kind: "nesting_limit".into(),
-                    detail: "cmd line".into(),
-                });
+                r = self.nesting_refused("cmd line");
                 r.missing = Some(MissReason::UnsupportedSyntax {
                     construct: "limit".into(),
                 });
@@ -913,7 +1277,7 @@ impl CmdEngine {
         self.note_source(a.source);
     }
 
-    fn note_source(&mut self, s: ResponseSource) {
+    pub(super) fn note_source(&mut self, s: ResponseSource) {
         let rank = |s: ResponseSource| match s {
             ResponseSource::Degraded => 3,
             ResponseSource::Synthetic => 2,
@@ -933,22 +1297,17 @@ impl CmdEngine {
         io: &mut dyn Interaction,
     ) -> Out {
         if self.depth >= self.ctx.limits.max_nesting {
-            self.ctx.emit(ShellEvent::Anomaly {
-                kind: "nesting_limit".into(),
-                detail: "cmd".into(),
-            });
-            return Out::default();
+            return self.refused_output("cmd");
         }
-        let saved = (
-            self.vars.clone(),
-            self.cwds.clone(),
-            self.drive,
-            self.delayed,
-        );
+        let saved = self.snapshot();
         if let Some(d) = delayed {
             self.delayed = d;
         }
+        let batch = std::mem::take(&mut self.batch);
+        let flow = self.flow.take();
         self.depth += 1;
+        self.capture += 1;
+        self.charge(64 + text.len() as u64);
         let expanded = self.expand_percent(text);
         let out = match parse::parse(
             &expanded,
@@ -959,7 +1318,10 @@ impl CmdEngine {
             Err(e) => self.syntax_error(&e).await,
         };
         self.depth -= 1;
-        (self.vars, self.cwds, self.drive, self.delayed) = saved;
+        self.capture -= 1;
+        self.batch = batch;
+        self.flow = flow;
+        self.restore(saved);
         self.logout = false;
         self.stop = self.budget == 0;
         out
@@ -978,23 +1340,33 @@ impl CmdEngine {
         Box::pin(async move {
             let max = self.ctx.limits.max_output_bytes;
             let mut out = Out::default();
+            // Parsing bounds the nesting of one line; this bounds it across `call`s.
+            if self.level >= self.ctx.limits.max_call_depth.saturating_mul(2) {
+                return self.refused_output("cmd");
+            }
+            self.level += 1;
             'chains: for chain in &node.0 {
                 for (join, pipe) in chain {
                     let run = match join {
                         Join::First => true,
-                        Join::And => self.status == 0,
-                        Join::Or => self.status != 0,
+                        Join::And => self.succeeded,
+                        Join::Or => !self.succeeded,
                     };
                     if !run {
                         continue;
                     }
-                    let o = self.run_pipeline(pipe, stdin.clone(), io).await;
+                    if !self.charge_bytes(stdin.as_ref().map_or(0, Vec::len)) {
+                        break 'chains;
+                    }
+                    let o = Box::pin(self.run_pipeline(pipe, stdin.clone(), io)).await;
+                    let o = self.show(o, io).await;
                     out.extend(o, max);
-                    if self.logout || self.stop {
+                    if self.halted() || self.flow.is_some() {
                         break 'chains;
                     }
                 }
             }
+            self.level = self.level.saturating_sub(1);
             out
         })
     }
@@ -1009,16 +1381,26 @@ impl CmdEngine {
         let mut out = Out::default();
         let mut data = stdin;
         let last = pipe.len().saturating_sub(1);
+        // Each side of a pipe runs in a child processor: nothing it changes remains.
+        let piped = pipe.len() > 1;
+        self.capture += usize::from(piped);
         for (i, cmd) in pipe.iter().enumerate() {
-            let mut o = self.run_cmd(cmd, data.take(), io).await;
+            let saved = piped.then(|| self.snapshot());
+            let mut o = Box::pin(self.run_cmd(cmd, data.take(), io)).await;
+            if let Some(s) = saved {
+                self.restore(s);
+                self.logout = false;
+                self.flow = None;
+            }
             if i < last {
                 data = Some(o.take_stdout());
             }
             out.extend(o, max);
-            if self.logout || self.stop {
+            if self.halted() || self.flow.is_some() {
                 break;
             }
         }
+        self.capture -= usize::from(piped);
         out
     }
 
@@ -1031,41 +1413,64 @@ impl CmdEngine {
         match cmd {
             Cmd::Empty => Out::default(),
             Cmd::Simple { text, redirs } => {
-                if self.budget == 0 {
-                    if !self.budget_reported {
-                        self.budget_reported = true;
-                        self.ctx.emit(ShellEvent::Anomaly {
-                            kind: "command_budget".into(),
-                            detail: format!("{} commands", self.ctx.limits.max_script_commands),
-                        });
-                    }
-                    self.stop = true;
+                if !self.spend() {
                     return Out::default();
                 }
-                self.budget -= 1;
+                self.ctx.meter.give_turn().await;
                 let text = self.expand_delayed(text);
                 let (stdin, err) = self.input_redirect(redirs, stdin);
                 if let Some(o) = err {
+                    self.succeeded = false;
                     return o;
                 }
+                let sinks = match self.open_redirs(redirs) {
+                    Ok(s) => s,
+                    Err(o) => {
+                        self.succeeded = false;
+                        return o;
+                    }
+                };
+                let redirected = usize::from(sinks.is_some());
+                self.capture += redirected;
+                // Commands run inside (`if`, `for`, `call`) say how they ended.
+                self.succeeded = true;
                 let r = self.run_simple(&text, stdin, io).await;
+                self.capture -= redirected;
+                if !(r.kept && r.status == self.status) {
+                    self.succeeded = r.status == 0;
+                }
                 self.status = r.status;
                 let max = self.ctx.limits.max_output_bytes;
                 let mut out = Out::default();
+                // What a command wrote counts against the line like everything it built.
+                if !self.charge_bytes(r.stdout.len().saturating_add(r.stderr.len())) {
+                    return out;
+                }
                 out.push(Stream::Stdout, r.stdout, r.delay_ms, max);
                 out.push(Stream::Stderr, r.stderr, 0, max);
-                self.apply_redirs(out, redirs)
+                self.apply_redirs(out, sinks)
             }
             Cmd::Group(node, redirs) => {
                 let (stdin, err) = self.input_redirect(redirs, stdin);
                 if let Some(o) = err {
+                    self.succeeded = false;
                     return o;
                 }
+                let sinks = match self.open_redirs(redirs) {
+                    Ok(s) => s,
+                    Err(o) => {
+                        self.succeeded = false;
+                        return o;
+                    }
+                };
+                let redirected = usize::from(sinks.is_some());
+                self.capture += redirected;
                 let o = self.run_node(node, stdin, io).await;
-                self.apply_redirs(o, redirs)
+                self.capture -= redirected;
+                self.apply_redirs(o, sinks)
             }
-            Cmd::If(i) => self.run_if(i, stdin, io).await,
-            Cmd::For(f) => self.run_for(f, io).await,
+            Cmd::If(i) => Box::pin(self.run_if(i, stdin, io)).await,
+            Cmd::For(f) => Box::pin(self.run_for(f, io)).await,
         }
     }
 
@@ -1105,40 +1510,92 @@ impl CmdEngine {
         (stdin, None)
     }
 
-    /// Routes output through `>`, `>>`, `2>`, `2>&1`, `nul`, `con`.
-    fn apply_redirs(&mut self, out: Out, redirs: &[parse::Redir]) -> Out {
+    /// Reads `>`, `>>`, `2>`, `2>&1`, `nul`, `con` and creates or truncates the target
+    /// files, before the command runs: it sees them, and does not run if one cannot be
+    /// opened. `Ok(None)` when no output is redirected.
+    fn open_redirs(&mut self, redirs: &[parse::Redir]) -> Result<Option<Sinks>, Out> {
         if redirs.iter().all(|r| r.fd == 0) {
-            return out;
+            return Ok(None);
         }
-        let mut files: Vec<(String, bool, Vec<u8>)> = Vec::new();
-        let mut dest = [
-            Dest::Console(Stream::Stdout),
-            Dest::Console(Stream::Stdout),
-            Dest::Console(Stream::Stderr),
-        ];
+        let mut sinks = Sinks {
+            dest: [
+                Dest::Console(Stream::Stdout),
+                Dest::Console(Stream::Stdout),
+                Dest::Console(Stream::Stderr),
+            ],
+            files: Vec::new(),
+        };
         for r in redirs.iter().filter(|r| r.fd != 0) {
             let fd = usize::from(r.fd.min(2));
             let d = match &r.target {
-                Target::Fd(n) => dest
+                Target::Fd(n) => sinks
+                    .dest
                     .get(usize::from((*n).min(2)))
                     .cloned()
                     .unwrap_or(Dest::Null),
                 Target::Path(p) if is_nul(p) => Dest::Null,
                 Target::Path(p) if is_con(p) => Dest::Console(Stream::Stdout),
                 Target::Path(p) => {
-                    files.push((p.clone(), r.append, Vec::new()));
-                    Dest::File(files.len() - 1)
+                    let opened = self.resolve(p).and_then(|(vp, _)| {
+                        // Replacing needs a plain file; appending only a writable one.
+                        if let Ok(m) = self.fs.stat(&vp)
+                            && m.kind == FileKind::File
+                            && (self.read_only(&m) || (!r.append && !self.visible(&m)))
+                        {
+                            return Err(FsError::PermissionDenied);
+                        }
+                        let who = self.creator(0o644);
+                        self.fs.write(&vp, &[], r.append, who)?;
+                        Ok(vp)
+                    });
+                    match opened {
+                        Ok(vp) => match sinks.files.iter().position(|(f, _)| *f == vp) {
+                            Some(i) => Dest::File(i),
+                            None => {
+                                sinks.files.push((vp, p.clone()));
+                                Dest::File(sinks.files.len() - 1)
+                            }
+                        },
+                        Err(e) => return Err(self.redirect_error(e, p)),
+                    }
                 }
             };
-            if let Some(slot) = dest.get_mut(fd) {
+            if let Some(slot) = sinks.dest.get_mut(fd) {
                 *slot = d;
             }
         }
+        Ok(Some(sinks))
+    }
+
+    fn redirect_error(&mut self, e: FsError, path: &str) -> Out {
+        let mut res = Res::default();
+        self.fail_path(&mut res, "", Self::err_key(e, false), path, 1);
+        self.status = res.status;
+        let mut out = Out::default();
+        out.push(
+            Stream::Stderr,
+            res.stderr,
+            0,
+            self.ctx.limits.max_output_bytes,
+        );
+        out
+    }
+
+    /// Routes a command's output to the opened redirections.
+    fn apply_redirs(&mut self, out: Out, sinks: Option<Sinks>) -> Out {
+        let Some(sinks) = sinks else {
+            return out;
+        };
         let max = self.ctx.limits.max_output_bytes;
+        let mut data: Vec<Vec<u8>> = vec![Vec::new(); sinks.files.len()];
         let mut console = Out::default();
+        // What goes to a file was bounded on the way too.
+        if out.cut {
+            self.note_cut();
+        }
         for (s, b, delay) in out.chunks {
             let fd = if s == Stream::Stdout { 1 } else { 2 };
-            match dest.get(fd).cloned().unwrap_or(Dest::Null) {
+            match sinks.dest.get(fd).cloned().unwrap_or(Dest::Null) {
                 // `2>&1` makes errors part of standard output (pipes see them).
                 Dest::Console(t) => console.push(t, b, delay, max),
                 Dest::Null => {
@@ -1147,9 +1604,9 @@ impl CmdEngine {
                     }
                 }
                 Dest::File(i) => {
-                    if let Some(f) = files.get_mut(i) {
-                        let room = self.ctx.limits.max_file_bytes.saturating_sub(f.2.len());
-                        f.2.extend(b.into_iter().take(room));
+                    if let Some(f) = data.get_mut(i) {
+                        let room = self.ctx.limits.max_file_bytes.saturating_sub(f.len());
+                        f.extend(b.into_iter().take(room));
                     }
                     if delay > 0 {
                         console.push(s, Vec::new(), delay, max);
@@ -1157,19 +1614,10 @@ impl CmdEngine {
                 }
             }
         }
-        // Every target is created (or truncated) even when nothing was written to it.
-        let mut seen: Vec<VPath> = Vec::new();
-        for (p, append, data) in files {
-            let r = self.resolve(&p).and_then(|(vp, _)| {
-                let again = seen.contains(&vp);
-                seen.push(vp.clone());
-                self.write_file(&vp, &data, append || again, WriteCause::Redirect)
-            });
-            if let Err(e) = r {
-                let mut res = Res::default();
-                self.fail_path(&mut res, "", Self::err_key(e, false), &p, 1);
-                self.status = res.status;
-                console.push(Stream::Stderr, res.stderr, 0, max);
+        for ((vp, p), data) in sinks.files.into_iter().zip(data) {
+            if let Err(e) = self.write_file(&vp, &data, true, WriteCause::Redirect) {
+                let err = self.redirect_error(e, &p);
+                console.extend(err, max);
             }
         }
         console
@@ -1183,6 +1631,9 @@ impl CmdEngine {
         io: &'a mut dyn Interaction,
     ) -> BoxFuture<'a, Res> {
         Box::pin(async move {
+            if text.trim().is_empty() {
+                return Res::keep(self.status);
+            }
             let known = |n: &str| self.command_key(n).is_some();
             let (name, rest) = parse::split_name(text, &known);
             let clean = name.replace('"', "");
@@ -1197,11 +1648,34 @@ impl CmdEngine {
             let words: Vec<String> = std::iter::once(clean.clone())
                 .chain(parse::split_args(&rest, false))
                 .collect();
-            let mut r = match self.command_key(&clean) {
+            let key = self.command_key(&clean);
+            if !key.as_deref().is_some_and(|k| self.is_internal(k)) {
+                // A file in the current directory or at the path given comes before a
+                // command of the table; the files of `PATH` are what that table answers.
+                let program = self
+                    .find_program(&clean, key.is_some())
+                    .filter(|p| key.is_none() || !self.in_path(&p.dir()));
+                if let Some(p) = program {
+                    let mut r = self.run_program(p, &clean, &rest, false, io).await;
+                    if let Some(reason) = r.missing.take() {
+                        self.resolve_miss(&mut r, reason, words, stdin.as_deref())
+                            .await;
+                    }
+                    return r;
+                }
+                if has_path(&clean) {
+                    let dir = self.parse_win(&clean).map(|w| w.parent()).ok();
+                    if !key.is_some() || !dir.as_ref().is_some_and(|d| self.in_path(d)) {
+                        self.report_missing_program(&clean, &rest);
+                        return self.not_runnable(&clean, dir);
+                    }
+                }
+            }
+            let mut r = match key {
                 Some(key) => match self.d.dialect.commands.get(&key).cloned() {
                     Some(CommandSpec::Builtin { implementation }) => {
                         let imp = implementation.unwrap_or_else(|| key.clone());
-                        self.builtin(&imp, &key, &rest, stdin.clone(), io).await
+                        Box::pin(self.builtin(&imp, &key, &rest, stdin.clone(), io)).await
                     }
                     Some(CommandSpec::Template { variants, timing }) => {
                         self.template_cmd(&key, &rest, &variants, timing)
@@ -1209,7 +1683,7 @@ impl CmdEngine {
                     Some(CommandSpec::Alias { to }) => {
                         let line = format!("{}{}", to.join(" "), rest);
                         if self.depth >= self.ctx.limits.max_nesting {
-                            Res::status(self.status)
+                            self.nesting_refused("alias")
                         } else {
                             self.depth += 1;
                             let r = self.run_simple(&line, stdin.clone(), io).await;
@@ -1223,13 +1697,7 @@ impl CmdEngine {
                     },
                 },
                 None => {
-                    let mut r = Res::default();
-                    let mut x = BTreeMap::new();
-                    x.insert("name", Value::from(clean.clone()));
-                    if let Some(t) = self.text("", "not_recognized", x) {
-                        r.stderr = t.into_bytes();
-                    }
-                    r.status = self.d.status("", "not_recognized").unwrap_or(1);
+                    let mut r = self.not_recognized(&clean);
                     if !self.d.dialect.commands_complete {
                         r.missing = Some(MissReason::UnknownCommand);
                     }
@@ -1244,6 +1712,42 @@ impl CmdEngine {
         })
     }
 
+    fn not_recognized(&self, name: &str) -> Res {
+        let mut r = Res::default();
+        let mut x = BTreeMap::new();
+        x.insert("name", Value::from(name.to_owned()));
+        if let Some(t) = self.text("", "not_recognized", x) {
+            r.stderr = t.into_bytes();
+        }
+        r.status = self.d.status("", "not_recognized").unwrap_or(1);
+        r
+    }
+
+    /// A path that leads to no program: its directory may be missing altogether.
+    fn not_runnable(&mut self, name: &str, dir: Option<WinPath>) -> Res {
+        let there = dir.is_some_and(|d| {
+            self.locate(&d)
+                .is_ok_and(|(vp, _)| self.fs.stat(&vp).is_ok_and(|m| m.kind == FileKind::Dir))
+        });
+        if there {
+            return self.not_recognized(name);
+        }
+        let mut r = Res::default();
+        self.fail_path(&mut r, "", "path_not_found", name, 1);
+        r
+    }
+
+    /// Whether a command is part of `cmd` itself: no file can take its place.
+    fn is_internal(&self, key: &str) -> bool {
+        let imp = match self.d.dialect.commands.get(key) {
+            Some(CommandSpec::Builtin { implementation }) => {
+                implementation.as_deref().unwrap_or(key)
+            }
+            _ => return false,
+        };
+        INTERNAL.contains(&imp)
+    }
+
     /// The dialect command a name invokes: lower case; for external commands also with a
     /// directory or an `.exe`/`.com` extension (`C:\Windows\System32\whoami.exe`).
     pub(super) fn command_key(&self, name: &str) -> Option<String> {
@@ -1256,13 +1760,7 @@ impl CmdEngine {
             return Some(n);
         }
         // Commands internal to cmd exist under their bare name only.
-        let external = |k: &str| match cmds.get(k) {
-            Some(CommandSpec::Builtin { implementation }) => {
-                !INTERNAL.contains(&implementation.as_deref().unwrap_or(k))
-            }
-            Some(_) => true,
-            None => false,
-        };
+        let external = |k: &str| cmds.contains_key(k) && !self.is_internal(k);
         let base = n.rsplit(['\\', '/']).next().unwrap_or(&n);
         for ext in [".exe", ".com"] {
             if let Some(stem) = base.strip_suffix(ext)
@@ -1291,7 +1789,7 @@ impl CmdEngine {
             from,
             to: self.cwd(),
         });
-        Res::status(self.status)
+        Res::keep(self.status)
     }
 
     fn template_cmd(
@@ -1324,6 +1822,9 @@ impl CmdEngine {
         let mut x = BTreeMap::new();
         x.insert("args", to_value(&args));
         x.insert("cmd", Value::from(name.to_owned()));
+        if !self.pay_context() {
+            return Res::status(v.status);
+        }
         let ctx = self.context(x);
         match self.d.templates.render_named(&v.template, &ctx) {
             Ok(text) => {
@@ -1384,6 +1885,7 @@ impl CmdEngine {
     async fn run_for(&mut self, f: &ForCmd, io: &mut dyn Interaction) -> Out {
         let max = self.ctx.limits.max_output_bytes;
         let mut out = Out::default();
+        let mut endless = false;
         let set = self.expand_delayed(&f.set);
         let iterations: Vec<Vec<(char, String)>> = match &f.kind {
             ForKind::Plain | ForKind::Dirs => {
@@ -1415,41 +1917,48 @@ impl CmdEngine {
                 let mut v = Vec::new();
                 let mut x = start;
                 let cap = self.budget.max(1);
-                while ((step >= 0 && x <= end) || (step < 0 && x >= end)) && v.len() < cap {
-                    v.push(vec![(f.var, x.to_string())]);
-                    x = x.saturating_add(step);
-                    if step == 0 && v.len() >= cap {
+                while (step >= 0 && x <= end) || (step < 0 && x >= end) {
+                    endless = v.len() >= cap;
+                    if endless || !self.charge(8) {
                         break;
                     }
+                    v.push(vec![(f.var, x.to_string())]);
+                    x = x.saturating_add(step);
                 }
                 v
             }
             ForKind::Lines(opts) => {
                 let (items, err) = self.line_items(opts, &set, f.var, io).await;
+                let err = self.show(err, io).await;
                 out.extend(err, max);
                 items
             }
         };
         for bindings in iterations {
-            if self.logout || self.stop {
+            // Every iteration costs, whether or not its body runs a command.
+            if self.halted() || self.flow.is_some() || !self.charge(64 + f.body.len() as u64 * 2) {
                 break;
             }
-            let body = substitute(&f.body, &bindings);
-            match parse::parse(
-                &body,
-                self.ctx.limits.max_syntax_depth,
-                self.ctx.limits.max_commands_per_line,
-            ) {
-                Ok(node) => {
-                    let o = self.run_node(&node, None, io).await;
-                    out.extend(o, max);
-                }
-                Err(e) => {
-                    let o = self.syntax_error(&e).await;
-                    out.extend(o, max);
-                    break;
-                }
+            // A body of `rem` alone reaches no command that would give the turn.
+            self.ctx.meter.give_turn().await;
+            let (body, made) = {
+                let modify = |v: &str, letters: &str| self.modify(v, letters);
+                let mut fill = Fill {
+                    bindings: &bindings,
+                    modify: &modify,
+                    left: self.expansion_max(),
+                    made: 0,
+                };
+                (fill.node(&f.node), fill.made)
+            };
+            if !self.charge_bytes(made) {
+                break;
             }
+            let o = self.run_node(&body, None, io).await;
+            out.extend(o, max);
+        }
+        if endless && self.flow.is_none() && !self.halted() {
+            self.end_command_budget();
         }
         out
     }
@@ -1468,7 +1977,7 @@ impl CmdEngine {
         match self.matches_in(&wp.parent(), &pattern) {
             Ok(v) => v
                 .into_iter()
-                .filter(|(_, m)| (m.kind == FileKind::Dir) == dirs)
+                .filter(|(_, m)| (m.kind == FileKind::Dir) == dirs && self.visible(m))
                 .map(|(n, _)| format!("{prefix}{n}"))
                 .collect(),
             Err(_) => Vec::new(),
@@ -1503,7 +2012,7 @@ impl CmdEngine {
             if let Ok(v) = self.matches_in(&d, "*") {
                 let mut sub: Vec<WinPath> = v
                     .into_iter()
-                    .filter(|(_, m)| m.kind == FileKind::Dir)
+                    .filter(|(_, m)| m.kind == FileKind::Dir && self.visible(m))
                     .map(|(n, _)| d.join(&n))
                     .collect();
                 let room = cap.saturating_sub(dirs.len());
@@ -1521,7 +2030,7 @@ impl CmdEngine {
                 if has_wildcard(item) {
                     if let Ok(v) = self.matches_in(&d, item.trim_matches('"')) {
                         for (n, m) in v {
-                            if m.kind != FileKind::Dir {
+                            if m.kind != FileKind::Dir && self.visible(&m) {
                                 out.push(vec![(var, d.join(&n).show())]);
                             }
                         }
@@ -1556,6 +2065,9 @@ impl CmdEngine {
             let inner = s.get(1..s.len() - 1).unwrap_or_default().to_owned();
             let mut child = self.run_child(&inner, None, io).await;
             let data = child.take_stdout();
+            if child.cut {
+                self.note_cut();
+            }
             err = child;
             data
         } else if s.len() >= 2 && s.starts_with(str_q) && s.ends_with(str_q) {
@@ -1566,6 +2078,9 @@ impl CmdEngine {
         } else {
             let mut all = Vec::new();
             for f in parse::split_args(s, false) {
+                if self.halted() {
+                    break;
+                }
                 match self.resolve(&f).and_then(|(vp, _)| self.read_file(&vp)) {
                     Ok(d) => {
                         all.extend(d);
@@ -1592,6 +2107,9 @@ impl CmdEngine {
             }
             all
         };
+        if !self.charge_bytes(text.len()) {
+            return (Vec::new(), err);
+        }
         let text = String::from_utf8_lossy(&text).into_owned();
         let mut items = Vec::new();
         let cap = self.ctx.limits.max_tree_entries;
@@ -1599,6 +2117,9 @@ impl CmdEngine {
             let line = line.trim_end_matches('\r');
             if line.is_empty() || o.eol.is_some_and(|c| line.starts_with(c)) {
                 continue;
+            }
+            if !self.charge(line.len() as u64 + 8) || !self.charge_bytes(line.len()) {
+                break;
             }
             let values = o.tokens_of(line);
             if values.is_empty() {
@@ -1667,18 +2188,109 @@ fn split_set(set: &str) -> Vec<String> {
     out
 }
 
-/// Replaces `%v`, `%%v` and `%~v` (quotes removed) in a `for` body.
-fn substitute(body: &str, bindings: &[(char, String)]) -> String {
+/// The variables of one iteration, put into the words of a parsed `for` body. What they
+/// hold is not read again as syntax. The tree is as deep as the parser let it be.
+struct Fill<'a> {
+    bindings: &'a [(char, String)],
+    modify: &'a dyn Fn(&str, &str) -> String,
+    /// How many bytes the words of one iteration may still take.
+    left: usize,
+    /// How many they took.
+    made: usize,
+}
+
+impl Fill<'_> {
+    fn text(&mut self, s: &str) -> String {
+        let out = substitute(s, self.bindings, self.modify, self.left);
+        self.left = self.left.saturating_sub(out.len());
+        self.made = self.made.saturating_add(out.len());
+        out
+    }
+
+    fn redirs(&mut self, redirs: &[parse::Redir]) -> Vec<parse::Redir> {
+        redirs
+            .iter()
+            .map(|r| {
+                let mut r = r.clone();
+                if let Target::Path(p) = &r.target {
+                    r.target = Target::Path(self.text(p));
+                }
+                r
+            })
+            .collect()
+    }
+
+    fn node(&mut self, node: &Node) -> Node {
+        Node(
+            node.0
+                .iter()
+                .map(|chain| {
+                    chain
+                        .iter()
+                        .map(|(join, pipe)| (*join, pipe.iter().map(|c| self.cmd(c)).collect()))
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+
+    fn cmd(&mut self, cmd: &Cmd) -> Cmd {
+        match cmd {
+            Cmd::Simple { text, redirs } => Cmd::Simple {
+                text: self.text(text),
+                redirs: self.redirs(redirs),
+            },
+            Cmd::Group(node, redirs) => Cmd::Group(Box::new(self.node(node)), self.redirs(redirs)),
+            Cmd::If(i) => Cmd::If(Box::new(IfCmd {
+                icase: i.icase,
+                not: i.not,
+                cond: match &i.cond {
+                    Cond::Exist(a) => Cond::Exist(self.text(a)),
+                    Cond::Defined(a) => Cond::Defined(self.text(a)),
+                    Cond::ErrorLevel(a) => Cond::ErrorLevel(self.text(a)),
+                    Cond::Cmp(a, op, b) => Cond::Cmp(self.text(a), *op, self.text(b)),
+                },
+                then: self.node(&i.then),
+                els: i.els.as_ref().map(|e| self.node(e)),
+            })),
+            Cmd::For(f) => Cmd::For(Box::new(ForCmd {
+                kind: match &f.kind {
+                    ForKind::Recursive(Some(root)) => ForKind::Recursive(Some(self.text(root))),
+                    ForKind::Lines(options) => ForKind::Lines(self.text(options)),
+                    k => k.clone(),
+                },
+                var: f.var,
+                set: self.text(&f.set),
+                body: self.text(&f.body),
+                node: self.node(&f.node),
+            })),
+            Cmd::Empty => Cmd::Empty,
+        }
+    }
+}
+
+/// Replaces `%v`, `%%v` and `%~modifiersv` in one word of a `for` body.
+fn substitute(
+    body: &str,
+    bindings: &[(char, String)],
+    modify: &dyn Fn(&str, &str) -> String,
+    max: usize,
+) -> String {
     let chars: Vec<char> = body.chars().collect();
     let mut out = String::with_capacity(body.len());
     let mut i = 0usize;
-    let value = |c: char| {
+    let value = |k: usize| {
+        let c = chars.get(k)?;
         bindings
             .iter()
-            .find(|(v, _)| *v == c)
+            .find(|(v, _)| v == c)
             .map(|(_, s)| s.as_str())
     };
     while let Some(&c) = chars.get(i) {
+        // A value may be long and the body may name it often.
+        if out.len() > max {
+            break;
+        }
         if c != '%' {
             out.push(c);
             i += 1;
@@ -1688,24 +2300,29 @@ fn substitute(body: &str, bindings: &[(char, String)]) -> String {
         if chars.get(j) == Some(&'%') {
             j += 1;
         }
-        let tilde = chars.get(j) == Some(&'~');
-        if tilde {
+        if chars.get(j) == Some(&'~') {
             j += 1;
-        }
-        match chars.get(j).copied().and_then(|v| value(v).map(|s| (v, s))) {
-            Some((_, s)) => {
-                if tilde {
-                    out.push_str(s.trim_matches('"'));
-                } else {
-                    out.push_str(s);
-                }
-                i = j + 1;
+            // The modifiers are as many letters as still leave a variable after them.
+            let mut end = j;
+            while chars
+                .get(end)
+                .is_some_and(|m| parse::MODIFIERS.contains(m.to_ascii_lowercase()))
+            {
+                end += 1;
             }
-            None => {
-                out.push(c);
-                i += 1;
+            if let Some((k, v)) = (j..=end).rev().find_map(|k| value(k).map(|v| (k, v))) {
+                let letters: String = chars.get(j..k).unwrap_or_default().iter().collect();
+                out.push_str(&modify(v, &letters.to_ascii_lowercase()));
+                i = k + 1;
+                continue;
             }
+        } else if let Some(v) = value(j) {
+            out.push_str(v);
+            i = j + 1;
+            continue;
         }
+        out.push(c);
+        i += 1;
     }
     out
 }

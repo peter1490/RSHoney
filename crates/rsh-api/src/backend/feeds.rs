@@ -268,6 +268,43 @@ impl PipelineFeeds for StorePipelineFeeds {
         })
     }
 
+    fn all(
+        &self,
+        feed: FeedId,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Option<Vec<PublishedEntry>>, String>> {
+        Box::pin(async move {
+            let feed_tlp = self.feed(feed).await?.and_then(|f| f.tlp);
+            let page_size = self.state.limits().max_list_rows.clamp(1, 1_000);
+            let mut q = RowQuery::new(page_size);
+            q.filter = Self::by_feed(feed);
+            q.sort = vec![RowSort::new("first_published", true)];
+            q.id_descending = true;
+            let mut out = Vec::new();
+            loop {
+                let page = self
+                    .state
+                    .query_rows(IndicatorRow::TABLE, &q)
+                    .await
+                    .map_err(|e| store_error(e).to_string())?;
+                for r in &page.rows {
+                    if let Some(e) = decode::<IndicatorRow>(r)
+                        .and_then(|i| entry_of(&i, feed, feed_tlp, r.meta.updated_at))
+                    {
+                        if out.len() >= limit {
+                            return Ok(None);
+                        }
+                        out.push(e);
+                    }
+                }
+                match page.next {
+                    Some(next) if !page.rows.is_empty() => q.after = Some(next),
+                    _ => return Ok(Some(out)),
+                }
+            }
+        })
+    }
+
     fn count(&self, feed: FeedId) -> BoxFuture<'_, Result<u64, String>> {
         Box::pin(async move {
             let conds = [

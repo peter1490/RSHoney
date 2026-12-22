@@ -3,6 +3,10 @@
 #
 #   lab/down.sh <ref>|all [--images]
 #
+# Only what this checkout started is removed, `all` included, and each thing removed is
+# named: the project names are the same in every checkout, and another one's stack is left
+# alone.
+#
 # --images also removes the images the project used (pulled and built), which
 # frees disk at the cost of pulling or building them again next time.
 set -euo pipefail
@@ -16,19 +20,41 @@ RMI=()
 lab_require_docker
 
 down_one() {
-  local ref="$1"
+  local ref="$1" project foreign ids
+  project="$(lab_project "$ref")"
+  foreign="$(lab_foreign "$project")"
+  if [[ -n "$foreign" ]]; then
+    lab_log "$ref: left alone, another checkout started $(echo "$foreign" | tr '\n' ' ')"
+    return 1
+  fi
+  ids="$(docker ps -a --filter "label=com.docker.compose.project=$project" --format '{{.Names}}')"
+  [[ -z "$ids" ]] || lab_log "$ref: removing $(echo "$ids" | tr '\n' ' ')"
   lab_log "$ref: down"
   lab_compose "$ref" down --volumes --remove-orphans --timeout 10 ${RMI[@]+"${RMI[@]}"}
 }
 
-if [[ "$TARGET" == "all" ]]; then
-  for r in $(lab_refs); do down_one "$r"; done
-  # Anything left with the lab prefix (for example from a renamed reference).
-  left="$(docker ps -aq --filter 'name=^rshlab-')"
-  # shellcheck disable=SC2086  # one container id per word
-  [[ -n "$left" ]] && docker rm -f $left >/dev/null
-  for n in $(docker network ls -q --filter 'name=^rshlab-'); do docker network rm "$n" >/dev/null || true; done
-  for v in $(docker volume ls -q --filter 'name=^rshlab-'); do docker volume rm "$v" >/dev/null || true; done
-else
+if [[ "$TARGET" != "all" ]]; then
   down_one "$TARGET"
+  exit
 fi
+
+# Only what this checkout started. Every object removed is named.
+for r in $(lab_refs); do
+  project="$(lab_project "$r")"
+  if [[ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$project")" ]]; then
+    down_one "$r" || lab_log "$r: not removed"
+  fi
+done
+# Anything left that is this checkout's: a renamed reference, an interrupted import-misses run.
+for id in $(docker ps -aq --filter 'name=^rshlab-'); do
+  if lab_owned "$id"; then
+    lab_log "removing container $(docker inspect --format '{{.Name}}' "$id" | tr -d /)"
+    docker rm -f -v "$id" >/dev/null
+  else
+    lab_log "left alone: container $(docker inspect --format '{{.Name}}' "$id" | tr -d /) (not this checkout's)"
+  fi
+done
+for n in $(docker network ls --filter "label=rshlab.checkout=$RSHLAB_CHECKOUT" --format '{{.Name}}'); do
+  lab_log "removing network $n"
+  docker network rm "$n" >/dev/null || true
+done

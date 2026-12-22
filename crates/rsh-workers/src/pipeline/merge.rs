@@ -25,7 +25,7 @@ pub(crate) struct BarrierInfo {
 #[derive(Debug)]
 pub(crate) enum Msg {
     Item(Box<WorkItem>),
-    Tick { seq: u64 },
+    Tick { seq: u64, floor: i64 },
     Barrier(BarrierInfo),
 }
 
@@ -33,7 +33,11 @@ pub(crate) enum Msg {
 #[derive(Debug)]
 pub(crate) enum LaneOut {
     Items(Vec<WorkItem>),
-    Tick { seq: u64, items: Vec<WorkItem> },
+    Tick {
+        seq: u64,
+        floor: i64,
+        items: Vec<WorkItem>,
+    },
     Barrier(BarrierInfo),
 }
 
@@ -82,9 +86,11 @@ impl Router {
         Ok(())
     }
 
-    pub async fn tick(&mut self, seq: u64) -> Result<(), Closed> {
+    pub async fn tick(&mut self, seq: u64, floor: i64) -> Result<(), Closed> {
         for tx in &self.lanes {
-            tx.send(Msg::Tick { seq }).await.map_err(|_| Closed)?;
+            tx.send(Msg::Tick { seq, floor })
+                .await
+                .map_err(|_| Closed)?;
         }
         self.log.send(Route::All).await.map_err(|_| Closed)?;
         self.sample_depth();
@@ -127,9 +133,9 @@ impl Downstream {
         }
     }
 
-    async fn tick(&mut self, seq: u64) -> Result<(), Closed> {
+    async fn tick(&mut self, seq: u64, floor: i64) -> Result<(), Closed> {
         match self {
-            Downstream::Segment(r) => r.tick(seq).await,
+            Downstream::Segment(r) => r.tick(seq, floor).await,
             Downstream::Commit(_) => Ok(()),
         }
     }
@@ -168,7 +174,7 @@ pub(crate) async fn run_merger(
                 }
             }
             Route::All => {
-                let mut tick: Option<u64> = None;
+                let mut tick: Option<(u64, i64)> = None;
                 let mut barrier: Option<BarrierInfo> = None;
                 let mut carried: Vec<WorkItem> = Vec::new();
                 for (lane, rx) in outs.iter_mut().enumerate() {
@@ -177,8 +183,8 @@ pub(crate) async fn run_merger(
                         .await
                         .ok_or_else(|| format!("lane {lane} stopped"))?;
                     match out {
-                        LaneOut::Tick { seq, items } => {
-                            tick = Some(seq);
+                        LaneOut::Tick { seq, floor, items } => {
+                            tick = Some((seq, floor));
                             carried.extend(items);
                         }
                         LaneOut::Barrier(b) => barrier = Some(b),
@@ -190,8 +196,10 @@ pub(crate) async fn run_merger(
                 for it in carried {
                     down.item(it).await.map_err(|_| "downstream closed")?;
                 }
-                if let Some(seq) = tick {
-                    down.tick(seq).await.map_err(|_| "downstream closed")?;
+                if let Some((seq, floor)) = tick {
+                    down.tick(seq, floor)
+                        .await
+                        .map_err(|_| "downstream closed")?;
                 }
                 if let Some(b) = barrier {
                     down.barrier(b).await.map_err(|_| "downstream closed")?;

@@ -19,10 +19,10 @@ use rsh_store::jobs::{Buckets, Jobs};
 use rsh_store::objects::{MemoryObjects, ObjectKind, ObjectStoreExt};
 use rsh_store::retention::RetentionPolicy;
 use rsh_store::state::model::{
-    Case, CaseItem, CaseItemKind, CaseStatus, ErasureRequest, ErasureStatus, Honeytoken,
-    ObjectRecord, TokenState, TokenTrip,
+    Alert, AlertStatus, Case, CaseItem, CaseItemKind, CaseStatus, ErasureRequest, ErasureStatus,
+    Honeytoken, ObjectRecord, TokenState, TokenTrip,
 };
-use rsh_store::state::{MemoryStateStore, StateStore, StateStoreExt};
+use rsh_store::state::{AlertDetails, MemoryStateStore, StateStore, StateStoreExt};
 
 const ACTOR: &str = "system:retention";
 
@@ -581,6 +581,110 @@ async fn erasure_by_source_spares_held_evidence() {
     assert_eq!(again.objects_deleted, 0);
     assert_eq!(again.objects_held, 1);
     assert!(w.state.verify_audit().await.unwrap().broken.is_none());
+}
+
+/// Alerts naming an erased address only in an unusual notation are found and rewritten.
+#[tokio::test]
+async fn erasure_finds_addresses_written_in_other_notations() {
+    let w = World::new();
+    let now = w.now();
+    let net = |s: &str| s.parse::<ipnet::IpNet>().unwrap();
+    let texts = [
+        "scan from 203.000.113.005",
+        "callback ::ffff:cb00:7105 seen",
+        "GET /?url=http%3A%2F%2F203%2E0%2E113%2E5%2F",
+        "digits %32%30%33.%30.%31%31%33.%35",
+    ];
+    let unrelated = "from 203.000.113.205 and 198.51.100.113, 50% off";
+    let mut alerts = Vec::new();
+    let mut details = Vec::new();
+    for title in texts.iter().chain([&unrelated]) {
+        let alert = Alert {
+            id: Id::generate(w.env.as_ref()),
+            rule: "r".into(),
+            severity: Severity::Medium,
+            status: AlertStatus::Open,
+            title: (*title).into(),
+            summary: None,
+            source_ip: None,
+            session_id: None,
+            actor_id: None,
+            case_id: None,
+            first_seen: now,
+            last_seen: now,
+            occurrences: 1,
+            assignee: None,
+        };
+        w.state.create(ACTOR, &alert).await.unwrap();
+        alerts.push(alert);
+        let detail = AlertDetails {
+            id: Id::generate(w.env.as_ref()),
+            rule: "r".into(),
+            title: "t".into(),
+            severity: Severity::Medium,
+            status: "open".into(),
+            raised_at: now,
+            last_seen: now,
+            occurrences: 1,
+            sessions: Vec::new(),
+            decoy_id: None,
+            decoys: Vec::new(),
+            source_ip: None,
+            sources: Vec::new(),
+            actor_id: None,
+            actors: Vec::new(),
+            reasons: vec![(*title).into()],
+            dedup_key: None,
+            summary: None,
+            decoy_exposure: None,
+            exposure_correlation: None,
+            assignee: None,
+            acknowledged_by: None,
+            acknowledged_at: None,
+            closed_by: None,
+            closed_at: None,
+            close_reason: None,
+            close_comment: None,
+            case_id: None,
+            suppressed_by: None,
+        };
+        w.state.create(ACTOR, &detail).await.unwrap();
+        details.push(detail);
+    }
+    let request = ErasureRequest {
+        id: Id::generate(w.env.as_ref()),
+        subject: net("203.0.113.0/28"),
+        requested_by: None,
+        reason: "data subject request".into(),
+        status: ErasureStatus::Pending,
+        report: serde_json::json!({}),
+        completed_at: None,
+    };
+    w.state.create(ACTOR, &request).await.unwrap();
+    let report = w.jobs().erase_source(request.id).await.unwrap();
+    assert_eq!(report.alerts_rewritten, 4, "{report:?}");
+    assert_eq!(report.alert_details_rewritten, 4, "{report:?}");
+    for (i, (a, d)) in alerts.iter().zip(&details).enumerate() {
+        let a = w.state.get::<Alert>(a.id).await.unwrap().unwrap().record;
+        let d = w
+            .state
+            .get::<AlertDetails>(d.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .record;
+        if i < texts.len() {
+            for t in [&a.title, &d.reasons[0]] {
+                assert!(t.contains("[erased]"), "{t}");
+                assert!(!t.contains("7105") && !t.contains("113"), "{t}");
+            }
+        } else {
+            assert_eq!(
+                (a.title.as_str(), d.reasons[0].as_str()),
+                (unrelated, unrelated)
+            );
+        }
+    }
 }
 
 #[tokio::test]

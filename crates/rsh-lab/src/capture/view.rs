@@ -18,6 +18,10 @@ pub struct CaptureMeta {
     pub condition: Condition,
     pub target: Arc<TargetDef>,
     pub corpus: CorpusRef,
+    /// When the capture was taken (RFC 3339), as its manifest says.
+    pub created_at: String,
+    /// What Docker said the reference was running.
+    pub running: Option<crate::reference::RunningImage>,
 }
 
 /// A probe run with its application-layer bytes.
@@ -155,6 +159,8 @@ impl Captures {
             target,
             corpus,
             probes,
+            created_at,
+            running,
             ..
         } = cap.manifest.clone();
         if let Some(first) = self.meta.first()
@@ -178,6 +184,8 @@ impl Captures {
             condition,
             target: Arc::new(target),
             corpus,
+            created_at,
+            running,
         });
         for run in &cap.runs {
             let tx = cap.blob(&run.tx)?;

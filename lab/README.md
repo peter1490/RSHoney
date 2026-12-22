@@ -28,11 +28,17 @@ target/agents/rsh-lab/debug/rsh-lab capture --corpus lab/corpus/http-core \
     --target lab/refs/nginx-1.30.9/a/target.yaml --reps 5      # capture (crates/rsh-lab)
 lab/tools/run-probes.sh lab/refs/nginx-1.30.9/a/target.yaml lab/corpus/http-core --skip-slow   # quick smoke run
 lab/tools/nmap.sh nginx-1.30.9 a                               # external tool, from inside the lab network
-lab/down.sh nginx-1.30.9        # containers, networks and volumes; `lab/down.sh all` sweeps every rshlab-* object
+lab/down.sh nginx-1.30.9        # containers, networks and volumes
+lab/down.sh all                 # every stack and run this checkout started, each named; never another's
 ```
 
 The machine is small (8 GB, arm64): run **one reference at a time** and bring it down afterwards.
 `lab/down.sh <ref> --images` also removes the reference's images.
+
+Compose project names are the same in every checkout, so `up.sh` and `down.sh` look at who started
+a stack before touching it: the directory compose records, or the label `rshlab.checkout` that the
+lab's networks and `rsh-lab import-misses` containers carry. A stack of another checkout is left
+alone, and `up.sh` refuses to take over its name.
 
 ## References
 
@@ -77,8 +83,18 @@ lab-only (listed in the reference READMEs).
 
 ### Network design and its artefacts
 
+Every lab container drops `NET_RAW` and runs with `ulimits: core 1:1` (a crash writes no dump on
+the host); `crates/rsh-lab/tests/lab_refs.rs` requires both of every compose file.
+
 Each reference has its own `internal: true` network `10.231.N.0/24`, with no egress (DNS and connect
-attempts fail; checked). Docker does not publish ports of containers that sit only on an internal
+attempts fail; checked) and `gateway_mode_ipv4: isolated`, so the host has no IPv4 address on it
+either (without that, a container on an internal network still reaches what the host listens on;
+Docker 27.1 or later). The host's side of the bridge does keep an IPv6 link-local address. A
+container has no IPv6 of its own and cannot use it, except by writing packets itself: root with
+`NET_RAW`, one of Docker's default capabilities, reaches what the host listens on over IPv6
+(checked). All references therefore run with `cap_drop: [NET_RAW]`. Attacker requests are never
+sent over these networks: `rsh-lab import-misses` starts a reference of its own with no network at
+all (crates/rsh-lab/README.md, "Replaying misses"). Docker does not publish ports of containers that sit only on an internal
 network. A small `alpine/socat` **gateway** (`refs/_shared/gateway/forward.sh`) is therefore the only
 container attached to both that network (as `10.231.N.2`) and a normal bridge. It forwards each
 127.0.0.1 port byte for byte. Consequences that every capture inherits:
@@ -125,6 +141,10 @@ its probes.
 | `http-class` | 233 | 404/403 classes: paths, 66 extensions, scanner paths, encodings (inside the document root), queries, headers |
 | `http-state` | 22 | **format 2**: conditionals with the ETag/Last-Modified the server returned (`recv.extract`), following its `Location`, client half-close (`shutdown`) after complete, pipelined and partial requests, first requests after a server start (`fresh_server`) |
 | `wordpress` | 242 | discovery, user enumeration, REST, login/auth, XML-RPC, content, plugins/themes, plain HTTP |
+| `http-forms` | 340 | request forms: method, version, Connection, Host, Expect and body framing for an existing resource, missing paths, a directory and a malformed target |
+| `wordpress-forms` | 252 | the same forms on the WordPress site |
+| `http-holdout` | 53 | **held out** (FORMAT.md §2.2): requests no compiled set sends, replayed by the gate only |
+| `wordpress-holdout` | 18 | **held out**, for WordPress |
 | `smtp` | 90 | greeting, EHLO/HELO, MAIL/RCPT/DATA/BDAT, VRFY/EXPN, AUTH, STARTTLS, errors, nmap |
 | `ssh` | 61 | identification variants, KEXINIT proposals, malformed packets, nmap |
 | `ftp` | 73 | greeting, USER/PASS (anonymous, wrong, repeated failures), SYST/FEAT/HELP/STAT, commands before login, AUTH TLS/SSL, malformed lines, nmap |
@@ -132,7 +152,7 @@ its probes.
 | `postgres` | 60 | startup variants and protocol versions, SSL/GSS requests, direct TLS, cancel, SCRAM first message, malformed lengths, nmap |
 | `redis` | 85 | RESP and inline commands, HELLO/AUTH, introspection (INFO, CONFIG, CLIENT, ACL, COMMAND), errors, protocol limits, nmap |
 | `ldap` | 72 | rootDSE and searches, anonymous/simple/SASL binds, extended operations, StartTLS and LDAPS, writes refused, malformed BER, nmap |
-| **total** | **1313** | 822 HTTP probes |
+| **total** | **1976** | 1485 HTTP probes |
 
 The `nmap.yaml` files are generated from the nmap 7.98 `nmap-service-probes` of the pinned image
 (TCP probes with rarity ≤ 7) and are tagged `tool:nmap`.
@@ -145,7 +165,7 @@ lab/tools/validate-corpus.sh --self-test
 target/agents/rsh-lab/debug/rsh-lab corpus lint lab/corpus   # the loader's own linter
 ```
 
-Status (2026-12-15):
+Status (2026-12-22):
 - validator: 0 errors, 2 warnings;
 - `rsh-lab corpus lint`: 0 errors, 2 warnings;
 - validator self-test: 18 passed.
@@ -218,9 +238,9 @@ reference images, and `lab/tools/fetch-tools.sh` pulls wpscan.
 ## Known gaps
 
 - Only `http-state` uses format 2. It was captured on nginx 1.30.9 and httpd 2.4.72 (10 runs
-  per probe, `fresh_server` restarts included). `rsh-lab build` serves one in-process replica
-  and does not restart it, so `http-state` is compiled (and checked by the compile
-  self-check) but not part of any published gate. The v1 sets keep their limits (no
+  per probe, `fresh_server` restarts included). `rsh-lab build` restarts its in-process
+  replica before those probes (a fresh runtime, never the reference's restart command);
+  `http-state` is not part of any published gate yet. The v1 sets keep their limits (no
   repetition construct, no values from earlier responses).
 - Restart commands exist for the HTTP references, `mysql-8.4.13` and `openssh-10.0p1` only;
   they are used by `fresh_server` probes alone, so MySQL's host cache and OpenSSH's penalties

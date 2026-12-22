@@ -212,6 +212,256 @@ rpc:
   referents_follow_request: true
   # NetrShareGetInfo 2/502 current_uses was 1 for every share with only IPC$ connected.
   get_info_uses_all_trees: true
+  # svcctl and winreg: captured 2026-12-22 from the reference's smbd package; see
+  # PROVENANCE.md and admin/. The reference's two accounts are not administrators (only
+  # uid 0 is), so none is listed.
+  administrators: []
+  services:
+    max_opnum: 64
+    faults:
+      # RDeleteService, RChangeServiceConfigW, RCreateServiceW, RQueryServiceLockStatus.
+      2: 0x1C010002
+      11: 0x1C010002
+      12: 0x1C010002
+      18: 0x1C010002
+      # RGetServiceDisplayNameW and RGetServiceKeyNameW reject Impacket's stubs.
+      20: 0x000006F7
+      21: 0x000006F7
+    handle_attributes: 0
+    bad_handle_fault: 0x1C00001A
+    max_handles: 64
+    codes:
+      access_denied: 5
+      invalid_handle: 6
+      invalid_parameter: 87
+      insufficient_buffer: 122
+      more_data: 234
+      invalid_level: 124
+      invalid_name: 123
+      no_such_service: 1060
+      service_exists: 1073
+      duplicate_name: 1078
+      marked_for_delete: 1072
+      already_running: 1056
+      stop_inactive: 0
+      invalid_control: 87
+      user_control: 87
+      disabled: 1058
+      no_such_database: 1065
+      request_timeout: 1053
+      no_room: 8
+    manager_access: { administrator: 0x000F003F, user: 0x00020015, anonymous: 0x00020015 }
+    service_access: { administrator: 0x010F01FF, user: 0x0002018D, anonymous: 0x0002018D }
+    databases: []
+    default_account: LocalSystem
+    echo_buffer_size: true
+    enum_ignores_filters: true
+    path_variables: {}
+    start: { foreign_status: 5, running_controls: 1, handler_wait_ms: 5000 }
+    services:
+      - name: Spooler
+        display_name: "Print Spooler"
+        service_type: 0x110
+        config_type: 0x10
+        start_type: 3
+        error_control: 1
+        binary_path: /usr/lib/x86_64-linux-gnu/samba/svcctl/smbd
+        account: LocalSystem
+        state: 1
+        controls_accepted: 1
+        pid: 337
+        description: "Internal service for spooling files to print devices"
+        start_status: 5
+      - name: NETLOGON
+        display_name: "Net Logon"
+        service_type: 0x20
+        config_type: 0x10
+        start_type: 4
+        error_control: 1
+        binary_path: /usr/lib/x86_64-linux-gnu/samba/svcctl/smbd
+        account: LocalSystem
+        state: 1
+        controls_accepted: 0
+        pid: 337
+        description: "File service providing access to policy and profile data (notremotely manageable)"
+        start_status: 5
+      - name: RemoteRegistry
+        display_name: "Remote Registry Service"
+        service_type: 0x20
+        config_type: 0x10
+        start_type: 3
+        error_control: 1
+        binary_path: /usr/lib/x86_64-linux-gnu/samba/svcctl/smbd
+        account: LocalSystem
+        state: 4
+        controls_accepted: 0
+        pid: 337
+        description: "Internal service providing remote access to the Samba registry"
+        start_status: 5
+      - name: WINS
+        display_name: "Windows Internet Name Service (WINS)"
+        service_type: 0x10
+        start_type: 4
+        error_control: 1
+        binary_path: /usr/lib/x86_64-linux-gnu/samba/svcctl/nmbd
+        account: LocalSystem
+        state: 1
+        controls_accepted: 0
+        exit_code: 1077
+        pid: 337
+        description: "Internal service providing a NetBIOS point-to-point name server(not remotely manageable)"
+        start_status: 5
+  registry:
+    max_opnum: 35
+    handle_attributes: 1
+    bad_handle_fault: 0x1C00001A
+    max_handles: 64
+    version: 5
+    max_subkey_length: { unit: 2, terminator: false }
+    max_value_name_length: { unit: 2, terminator: true }
+    security_descriptor_length: 120
+    codes:
+      access_denied: 5
+      invalid_handle: 6
+      invalid_parameter: 87
+      file_not_found: 2
+      more_data: 234
+      no_more_items: 259
+      no_room: 8
+    roots: [HKLM, HKU, HKCR, HKCU, HKPD, HKPT]
+    access: { administrator: 0x000F003F, user: 0x00020019, anonymous: 0x00020019 }
+    save_status: 161
+    keys:
+      - path: "HKLM\\SOFTWARE"
+      - path: "HKLM\\SOFTWARE\\Microsoft"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+        values:
+          - { name: "SystemRoot", type: 1, text: "c:\\Windows" }
+          - { name: "CurrentVersion", type: 1, text: "6.1" }
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Print"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Print\\Printers"
+        values:
+          - { name: "DefaultSpoolDirectory", type: 1, text: "C:\\Windows\\System32\\Spool\\Printers" }
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Print\\PackageInstallation"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Ports"
+        values:
+          - { name: "Samba Printer Port", type: 1, text: "" }
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib"
+        values:
+          - { name: "Base Index", type: 4, dword: 0 }
+          - { name: "Last Counter", type: 4, dword: 0 }
+          - { name: "Last Help", type: 4, dword: 0 }
+          - { name: "Version", type: 4, dword: 65537 }
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009"
+        values:
+          - { name: "Counter", type: 7, binary: "" }
+          - { name: "Help", type: 7, binary: "" }
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Group Policy"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\GPExtensions"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies"
+      - path: "HKLM\\SOFTWARE\\Samba"
+      - path: "HKLM\\SOFTWARE\\Samba\\smbconf"
+      - path: "HKLM\\SOFTWARE\\Samba\\Group Policy"
+      - path: "HKLM\\SOFTWARE\\Policies"
+      - path: "HKLM\\SYSTEM"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Forms"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers"
+        values:
+          - { name: "DefaultSpoolDirectory", type: 1, text: "C:\\Windows\\System32\\Spool\\Printers" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows NT x86"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows NT x86\\Print Processors"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows NT x86\\Print Processors\\winprint"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows x64"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows x64\\Print Processors"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows x64\\Print Processors\\winprint"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Monitors"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\ProductOptions"
+        values:
+          - { name: "ProductType", type: 1, text: "ServerNT" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\DefaultUserConfiguration"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Shares"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Shares\\Security"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Eventlog"
+        values:
+          - { name: "DisplayName", type: 1, text: "Event Log" }
+          - { name: "ErrorControl", type: 4, dword: 1 }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters"
+        values:
+          - { name: "Hostname", type: 1, text: "nwt-fs01" }
+          - { name: "Domain", type: 1, text: "" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Netlogon"
+        values:
+          - { name: "Start", type: 4, dword: 2 }
+          - { name: "Type", type: 4, dword: 16 }
+          - { name: "ErrorControl", type: 4, dword: 1 }
+          - { name: "ObjectName", type: 1, text: "LocalSystem" }
+          - { name: "DisplayName", type: 1, text: "Net Logon" }
+          - { name: "ImagePath", type: 1, text: "/usr/lib/x86_64-linux-gnu/samba/svcctl/smbd" }
+          - { name: "Description", type: 1, text: "File service providing access to policy and profile data (notremotely manageable)" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Netlogon\\Parameters"
+        values:
+          - { name: "RefusePasswordChange", type: 4, dword: 0 }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Netlogon\\Security"
+        values:
+          - { name: "Security", type: 3, binary: "01000480000000000000000000000000140000000200640004000000000014008d01020001010000000000010000000000001800fd0102000102000000000005200000002302000000001800ff010f000102000000000005200000002502000000001800ff010f0001020000000000052000000020020000" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Spooler"
+        values:
+          - { name: "Start", type: 4, dword: 2 }
+          - { name: "Type", type: 4, dword: 16 }
+          - { name: "ErrorControl", type: 4, dword: 1 }
+          - { name: "ObjectName", type: 1, text: "LocalSystem" }
+          - { name: "DisplayName", type: 1, text: "Print Spooler" }
+          - { name: "ImagePath", type: 1, text: "/usr/lib/x86_64-linux-gnu/samba/svcctl/smbd" }
+          - { name: "Description", type: 1, text: "Internal service for spooling files to print devices" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Spooler\\Security"
+        values:
+          - { name: "Security", type: 3, binary: "01000480000000000000000000000000140000000200640004000000000014008d01020001010000000000010000000000001800fd0102000102000000000005200000002302000000001800ff010f000102000000000005200000002502000000001800ff010f0001020000000000052000000020020000" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\RemoteRegistry"
+        values:
+          - { name: "Start", type: 4, dword: 2 }
+          - { name: "Type", type: 4, dword: 16 }
+          - { name: "ErrorControl", type: 4, dword: 1 }
+          - { name: "ObjectName", type: 1, text: "LocalSystem" }
+          - { name: "DisplayName", type: 1, text: "Remote Registry Service" }
+          - { name: "ImagePath", type: 1, text: "/usr/lib/x86_64-linux-gnu/samba/svcctl/smbd" }
+          - { name: "Description", type: 1, text: "Internal service providing remote access to the Samba registry" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\RemoteRegistry\\Security"
+        values:
+          - { name: "Security", type: 3, binary: "01000480000000000000000000000000140000000200640004000000000014008d01020001010000000000010000000000001800fd0102000102000000000005200000002302000000001800ff010f000102000000000005200000002502000000001800ff010f0001020000000000052000000020020000" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\WINS"
+        values:
+          - { name: "Start", type: 4, dword: 2 }
+          - { name: "Type", type: 4, dword: 16 }
+          - { name: "ErrorControl", type: 4, dword: 1 }
+          - { name: "ObjectName", type: 1, text: "LocalSystem" }
+          - { name: "DisplayName", type: 1, text: "Windows Internet Name Service (WINS)" }
+          - { name: "ImagePath", type: 1, text: "/usr/lib/x86_64-linux-gnu/samba/svcctl/nmbd" }
+          - { name: "Description", type: 1, text: "Internal service providing a NetBIOS point-to-point name server(not remotely manageable)" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\WINS\\Security"
+        values:
+          - { name: "Security", type: 3, binary: "01000480000000000000000000000000140000000200640004000000000014008d01020001010000000000010000000000001800fd0102000102000000000005200000002302000000001800ff010f000102000000000005200000002502000000001800ff010f0001020000000000052000000020020000" }
+      - path: "HKCU\\Software"
+      - path: "HKCU\\Software\\Policies"
+      - path: "HKCU\\Software\\Microsoft"
+      - path: "HKCU\\Software\\Microsoft\\Windows"
+      - path: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion"
+      - path: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies"
+      - path: "HKPT"
+        values:
+          - { name: "Counters", type: 7, binary: "" }
+          - { name: "Help", type: 7, binary: "" }
 
 ioctl:
   validate_negotiate: { action: respond }
@@ -291,6 +541,12 @@ pipes:
   - name: wkssvc
     service: wkssvc
     interfaces: [{ uuid: 6bffd098-a112-3610-9833-46c3f87e345a, version_major: 1, version_minor: 0 }]
+  - name: svcctl
+    service: svcctl
+    interfaces: [{ uuid: 367abb81-9844-35f1-ad32-98f038001003, version_major: 2, version_minor: 0 }]
+  - name: winreg
+    service: winreg
+    interfaces: [{ uuid: 338cd001-2244-31f1-aaaa-900038001003, version_major: 1, version_minor: 0 }]
   # --- recorded transcripts (generated by scripts/extract-rpc-transcripts.py) ---
   - name: epmapper
     service: transcript

@@ -34,6 +34,12 @@ for a in &actions {
     for r in a.routes() { /* r.destination, r.reason, r.alert */ }
 }
 
+// The whole editable configuration from one versioned document (see "Reload" below).
+let document = ConfigDocument::parse(&yaml_or_json)?;   // or ConfigDocument::from_config(v, rules, &config)
+engine.check_config(&document)?;                        // validate only
+let report: ReloadReport = engine.reload(&document)?;   // all or nothing (but see report.rejected); deliver report.actions
+engine.active_version();                                // Some("42")
+
 // Operations.
 engine.add_mute(MuteSpec { .. })?;  engine.remove_mute("mute-id");   // -> bool
 engine.add_maintenance(MaintenanceSpec { .. })?;
@@ -95,6 +101,7 @@ max_future_skew: 5m           # timestamps further in the future are clamped to 
 auto_close: 24h               # or never; per-rule `auto_close` overrides
 renotify: [15m, 1h, 4h, 1d]   # escalating intervals, the last repeats; per-rule override
 max_mute: 30d                 # longest mute accepted
+mute_clock_tolerance: 5m      # over max_mute by this much is still accepted (clock lag)
 ignore_datasets: [rshoney.alert]   # never alert on our own alerts
 emit_silent_updates: true     # emit Updated actions that route nowhere (console refresh)
 exclusive_across_events: true # an open lower alert of an exclusive group closes as `superseded`
@@ -118,7 +125,7 @@ suppression_lists:            # defaults: own-tooling and known-scanners, see be
                    { field: rshoney.source.own_tooling, eq: true } ] }
     max_severity: high        # never hides critical (default high)
     except_rules: []
-mutes:                        # reason and expiry mandatory, expiry ≤ max_mute
+mutes:                        # reason and expiry mandatory, expiry ≤ max_mute (+ tolerance)
   - id: noisy-test
     reason: "Load test on dcy_web3, CHG-1234"
     created_by: alice
@@ -147,7 +154,7 @@ limits:
   max_entries_per_group: 1000     # sliding-window entries per group (≥ threshold kept)
   max_events_per_step: 16         # buffered events per sequence step and group
   max_absence_groups: 50000       # watched absence groups per rule (full = refuse new)
-  max_open_alerts: 50000          # open alerts (LRU; evicted ones close as `evicted`)
+  max_open_alerts: 50000          # open alerts (full: least severe first, see below)
   max_evidence: 20                # EventRefs per alert (first half kept, rest rolls)
   max_entities_per_kind: 50
   max_suppressed_samples: 50      # per suppression report
@@ -176,20 +183,47 @@ maintenance:
       days: []                # 1..31 or -1..-31 (from the end); all given selectors must match
       at: "02:00"             # local start time, HH:MM[:SS]
       duration: 3h            # 1m to 7d
-      utc_offset: "+01:00"    # fixed offset, default +00:00 (no time-zone database)
+      time_zone: Europe/Paris # IANA name from the bundled database (not Etc/Unknown or Factory), or
+      # utc_offset: "+01:00"  # a fixed offset; default +00:00; not both
 destinations:
   - name: email
     min_severity: low
-    rate_limit:               # at most `max` notifications per `per` (fixed windows)
+    rate_limit:               # at most `max` notifications per `per`
       max: 20
       per: 1h
+      window: sliding         # in any period of `per` (max ≤ 10000); default fixed
       overflow: digest        # or drop (counted); default digest
-      exempt_min_severity: critical   # optional: never rate limited at or above
+      exempt_min_severity: critical   # never rate limited at or above; default critical, null = none
     digest:                   # hold notifications and release them together
       every: 1h               # ≥ 1m, counted from the first held notification
       immediate_min_severity: high    # optional: delivered at once (still rate limited)
-      max_items: 100          # alerts listed per digest (1..1000); the rest counted
+      max_items: 100          # alerts listed per digest (1..1000), most severe first
 ```
+
+**Time zones.** In a named zone the start of a calendar occurrence follows the wall clock
+through daylight-saving changes, and `duration` is elapsed time. A start the clocks skip
+happens the length of the gap later (02:30 becomes 03:30); a start shown twice happens the
+first time. The database is compiled in (`jiff-tzdb`): updating the dependency updates it.
+
+**Reload.** A `ConfigDocument` holds `version` and five sections, all mandatory: `rules` (a
+rule pack), `destinations`, `suppression_lists`, `mutes` and `maintenance`, in the forms
+above (YAML or JSON, at most 8 MiB). `reload` validates everything first and reports every
+problem; on error the engine keeps what it had, version included. The one exception is an
+invalid mute: it alone is left out, listed in `ReloadReport.rejected` (location and
+message), and the rest applies, because leaving a mute out can only mean more alerts. A
+caller that must not accept a partly valid document uses `check_config`, which fails on it
+too, and every caller should surface `rejected`. On success `reload` swaps all five at once. Open alerts, the state of rules whose id, version and kind are unchanged (bump
+`version` when you change a rule), suppression accounting, rate-limit windows, held digests
+and first-seen memory survive; alerts of removed rules close, and notifications held for
+removed destinations come back, in `ReloadReport.actions`. Expired mutes and finished
+windows in the document are skipped, not errors. Limits, timing and entity fields stay
+those of `EngineConfig`.
+
+The document is authoritative: run-time `add_mute`, `add_maintenance` and
+`set_rule_enabled` last until the next reload. At start, call `reload` **before**
+`restore`: `restore` then keeps the document's mutes, windows and enabled flags, and brings
+back only state and accounting (the other order loses the state of rules that are not in the
+pack the engine was built with).
 
 **Processing order** for each firing: suppression lists → maintenance windows → mutes (a
 firing is recorded under every suppression that matches) → exclusive groups (within one
@@ -215,10 +249,27 @@ assets" alert opens for the same vulnerability.
 
 **Rate limits and digests**: routes that pass the filters above then meet the destination's
 `digest` (held unless at or above `immediate_min_severity`) and `rate_limit` (beyond `max`
-per `per`: held for a digest or dropped). Held notifications are folded one item per alert
+per `per`: held for a digest or dropped). A `fixed` window is opened by the first
+notification after the previous one ended, so up to `2 × max` can pass around a boundary;
+`sliding` never passes more than `max` in any `per`, and releases what it held as one digest
+`per` after the first was held. Held notifications are folded one item per alert
 (latest state, count per reason) and released on `tick` as `AlertAction::Digest` when the
 digest period (or, without a digest schedule, the rate-limit window) ends. Counters per
 destination: `destination_stats()`. `Engine::route` stays pure routing (no throttle).
+
+**What full caps give up**, and where it shows (`EngineStats`, all monotonic and safe to
+export as counters):
+
+| Full table | What is given up | Counter |
+|---|---|---|
+| open alerts (`max_open_alerts`) | lowest severity first, least recently updated within it; an alert less severe than everything open is announced (`opened`) and closed at once (`evicted`) | `open_alerts_evicted` |
+| rule groups (`max_groups_per_rule`, `max_absence_groups`) | threshold and sequence: least recently used group; absence: the new key is refused | `groups_dropped` (per rule: `groups_evicted`, `groups_refused`) |
+| suppression reports (`max_suppression_reports`) | retired suppressions, unused longest first; those in force are kept | `suppression_reports_dropped` |
+| rate limit with `overflow: drop` | the notification | `notifications_dropped` (per destination: `dropped`) |
+| digest (`max_items`) | the least severe listed alert gives way to a more severe one; critical alerts are listed beyond `max_items`, up to 1000 | `digest_alerts_omitted`, `Digest.omitted` |
+
+**Rules removed while a worker was down**: `restore` keeps their open alerts and the next
+`tick` closes them with reason `rule_removed`.
 
 ## Default pack
 
@@ -280,9 +331,11 @@ Field names are configuration, not code: a different producer naming is a rule-p
 * **Hostile input**: no panics on any JSON (property-tested with arbitrary documents and
   arbitrary rule files); every string operation is capped; regexes are linear-time;
   template output strips control and bidi characters; no I/O, no shelling out.
-* **Bounded memory**: every table has a cap (above) with LRU eviction or refusal, and every
+* **Bounded memory**: every table has a cap (above) with eviction or refusal, and every
   eviction, refusal, late event and clamped timestamp is counted (`EngineStats`,
   `RuleStats`, `StateStoreStats`).
+* **Event times**: an instant outside years 0000–9999 in UTC is moved to the nearest end,
+  so no event can make a snapshot unreadable.
 * **Deterministic**: time and alert ids come only from `rsh_base::Env`; under `TestEnv` the
   same input gives the same output. Iteration orders are `BTreeMap`/LRU-ordered.
 * **Snapshot/restore**: windows, sequences, absence clocks, open alerts, closed-key index,
@@ -299,7 +352,9 @@ Field names are configuration, not code: a different producer naming is a rule-p
 
 Nothing in this crate has been verified against a real system: there is no external
 protocol or product to mimic. The rule semantics are tested against hand-written
-expectations derived from docs/05 §6, docs/06 §3–4 and docs/07 §8. The default pack's
+expectations derived from docs/05 §6, docs/06 §3–4 and docs/07 §8. The one outside reference is for time
+zones: 1,776 instants around the offset changes of eleven zones (2026–2029) agree with
+Python's `zoneinfo` over the host's tzdata 2026f (`tests/fixtures/make_zones.py`). The default pack's
 mapping of each §6 bullet to concrete fields is an interpretation (see `references:` in each
 rule); its noise level on real traffic is unknown until a back-test over recorded production
 streams. Default limits and intervals (re-notify, auto-close, lateness) are judgement calls,
@@ -316,8 +371,12 @@ sequences out of order and late, LRU, suppression validation, routing); integrat
 `default_pack` (every default rule positive and negative, exclusive groups, suppression
 lists), `rule_kinds`, `lifecycle` (dedup, re-notify, auto-close timelines under `TestEnv`),
 `suppression` (lists, mutes, maintenance, accounting), `snapshot` (restore mid-window),
-`memory` (caps under floods), `backtest` (two-day generated stream), `properties`
-(proptest: arbitrary events, arbitrary and structured random rule files, bounded time).
+`memory` (caps under floods), `review` (removed rules after a
+restore, lagging clock, invalid mute, report cap, hostile times, digest and eviction order,
+drop counters), `backtest` (two-day generated stream), `properties`
+(proptest: arbitrary events, arbitrary and structured random rule files, bounded time),
+`zones` (named time zones and daylight saving), `rate_limit` (fixed and sliding), `reload`
+(versioned documents).
 
 ## Known gaps
 
@@ -332,8 +391,8 @@ lists), `rule_kinds`, `lifecycle` (dedup, re-notify, auto-close timelines under 
   must `warm_state` from the database or first-seen values can be reported again.
   Enumeration for `export_state` needs `StateStore::scan` (implemented by the memory and
   cached stores, and by a backend that implements `StateBackend::scan`).
-* Calendar maintenance windows use a fixed UTC offset: there is no time-zone database, so a
-  daylight-saving change needs a second window or an updated offset.
-* Rate limits use fixed windows opened by the first notification (not a sliding rate).
+* One-off and `repeat_every` windows are instants; only `calendar` windows know local time.
+* The time-zone database is the one compiled in: a government's late change of rules needs a
+  new build.
 * The rsh-api rule validator mirrors the rule language and does not know the new keys yet
   (`threshold.fire`, `exclusive: {group, by}`).

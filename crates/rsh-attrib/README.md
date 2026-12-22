@@ -41,7 +41,9 @@ The rule language and the other source formats are specified in
 * **Source classification**: research scanner, own tooling, commodity bot, exploit sprayer,
   hands-on operator, targeted, or unknown. It works over session features and CIDR / ASN /
   forward-confirmed reverse-DNS / user-agent lists, and returns the class, the deciding
-  features and a confidence. Every weight and threshold is configuration
+  features and a confidence. A research scanner is recognised by its network, system or
+  verified name only: its user agent, which anyone can send, is recorded and decides
+  nothing. Every weight and threshold is configuration
   (`ClassifierConfig`, `ClassifierWeights`).
 * **Feature extraction**: a `FeatureExtractor` turns the session's observations, their
   attributions and the decoy's responses into the classifier's `SessionFeatures`
@@ -120,7 +122,7 @@ evidence), `notes` and `session_furthest_stage`.
 | combination | `CombineConfig` (`max_uncertain_confidence`, `min_report_confidence`, `pack_route_confidence`) | SIGNATURES.md §8 |
 | attributor | `AttributorConfig` (limits, combine, ids, `tool_min_confidence`, `stage_min_confidence`) | `src/attributor.rs` |
 | classifier | `ClassifierConfig` (lists, thresholds, `weights: ClassifierWeights`, `runner_up_penalty`, `features: FeatureConfig`) | `src/classify.rs` module docs |
-| feature extraction | `FeatureConfig` (`org_terms`, `org_domains`, `org_usernames`, `branded_decoys`, `branded_personas`, `interactive_protocols`, token and set bounds, `follow_up_window_ms`) | `src/features.rs` module docs |
+| feature extraction | `FeatureConfig` (`org_terms`, `org_domains`, `org_usernames`, `own_names`, `branded_decoys`, `branded_personas`, `interactive_protocols`, token and set bounds, `follow_up_window_ms`) | `src/features.rs` module docs |
 | defaults | every default confidence, weight and threshold, by name | `rsh_attrib::defaults` |
 | limits | `Limits` | SIGNATURES.md §9 |
 
@@ -134,9 +136,9 @@ fictional `tests/fixtures/illustrative-*.yaml` (ExampleGate, `CVE-2099-*`,
 
 Verified by tests: the language semantics (every operator, transform and field, error
 messages and locations), obfuscation variants and near misses, sequences, windows, session
-bounds, combination arithmetic, classifier decisions on synthetic sessions, throughput with
-5 000 generated rules, and no-panic / bounded-time properties on arbitrary observations,
-rule files, IDS records and templates.
+bounds, combination arithmetic, classifier decisions on synthetic sessions, and no-panic / bounded-time properties on arbitrary observations,
+rule files, IDS records and templates. A throughput test with 5 000 generated rules
+(`tests/bench.rs`) exists and is left out of the normal run.
 
 **Not verified against a real system:**
 
@@ -164,14 +166,25 @@ rule files, IDS records and templates.
 * Template support covers `http` / `requests` (`path`, `raw`) and `network` / `tcp` inputs.
   DSL matchers, multi-step flows, `headless`, `dns`, `file`, `code` and fuzzing blocks are
   ignored. Wildcards are coarse (`{{…}}` → any bytes).
-* Regex prefilter anchors come from prefix literals only. A regex whose literals are all in
-  the middle (`.*foo`) is verified on every observation of its protocol (counted in
-  `MatcherStats::unfiltered_units`).
+* A regex with no literal that every match must contain (`\d+x?`, or one whose only letters
+  have non-ASCII case forms under `(?i)`) is verified on every observation of its protocol
+  (counted in `MatcherStats::unfiltered_units`).
 * Adaptation needs the decoy's responses (`observe_response`); a caller that does not pass
   them gets no adaptation events. Responses are tokenised, not parsed: a disclosed value
   inside a structure (JSON string with spaces, multi-word file name) is split into tokens.
-* Organisation names are matched as substrings of raw request material (no decoding beyond
-  what the observation carries: URL-encoded terms are not found).
+* Organisation names are matched as substrings of the request, as written and with percent,
+  `+` and `\uXXXX` escapes decoded. A name the client had to send to reach the decoy
+  (`Host`, `:authority`, TLS server name, absolute target) or that the decoy presents
+  (`FeatureConfig::own_names`, and what `observe_response` saw) is not counted. Names a
+  client learns elsewhere (certificate transparency, DNS) and sends in a path or parameter
+  are; list the decoys' names in `own_names`. The same goes for the recipient domain of an
+  SMTP decoy and the domain a Windows decoy announces. Other encodings (base64, compression) are not decoded,
+  and only ASCII letters are compared without regard to case. Features read at most
+  `max_request_bytes` (64 KiB) of an observation, the body last.
+* Body parameters are read from URL-encoded, `multipart/form-data` and JSON bodies only (not
+  XML, serialised objects or compressed bodies), and only when `Content-Type` says so.
+  Parameters past the limits are not matched; `http.params_incomplete` says that there were
+  some (SIGNATURES.md §3.2). The reasons are not checked against what any product accepts.
 * `attribute` with `prior` replays prior observations on every call (bounded by
   `max_prior_observations`). Long sessions should use `attribute_in_session`.
 * HTTP/2 and TLS fingerprints are opaque strings computed elsewhere. This crate does not

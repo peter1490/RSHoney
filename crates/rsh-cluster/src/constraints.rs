@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ActorId, OpId, SourceId, Timestamp};
+use crate::campaign::Apart;
+use crate::ids::{ActorId, CampaignId, OpId, SourceId, Timestamp};
 use crate::link::{ContribKey, PairKey};
 use crate::partition::Tag;
 
@@ -83,6 +84,19 @@ pub enum AnalystAction {
         /// New limit.
         limit: u32,
     },
+    /// Merge campaigns; the first keeps its identifier. They stay merged whatever the
+    /// evidence says.
+    MergeCampaigns {
+        /// Campaigns to merge (at least two).
+        campaigns: Vec<CampaignId>,
+    },
+    /// Move `sources` out of `campaign` into a new campaign and keep the two apart.
+    SplitCampaign {
+        /// The campaign.
+        campaign: CampaignId,
+        /// Participants to move out (a non-empty proper subset).
+        sources: Vec<SourceId>,
+    },
     /// Undo an earlier operation (recorded by `Clusterer::undo`).
     Undo {
         /// The operation undone.
@@ -103,6 +117,8 @@ impl AnalystAction {
             AnalystAction::Name { .. } => "name",
             AnalystAction::Annotate { .. } => "annotate",
             AnalystAction::RaiseReviewLimit { .. } => "raise_review_limit",
+            AnalystAction::MergeCampaigns { .. } => "merge_campaigns",
+            AnalystAction::SplitCampaign { .. } => "split_campaign",
             AnalystAction::Undo { .. } => "undo",
         }
     }
@@ -170,6 +186,28 @@ pub enum Effect {
     Annotate {
         /// The actor.
         actor: ActorId,
+    },
+    /// Campaigns were merged.
+    CampaignMerge {
+        /// The campaign that absorbed the others.
+        survivor: CampaignId,
+        /// What it was made of before.
+        strands: Vec<CampaignId>,
+        /// Each campaign absorbed, with what it was made of.
+        parts: Vec<(CampaignId, Vec<CampaignId>)>,
+    },
+    /// Sources were moved into a campaign of their own.
+    CampaignSplit {
+        /// The campaign they left.
+        campaign: CampaignId,
+        /// The campaign they are in.
+        new_campaign: CampaignId,
+        /// The sources moved.
+        moved: Vec<SourceId>,
+        /// The participants that stayed.
+        stayed: Vec<SourceId>,
+        /// The strand each moved source came from.
+        origins: Vec<(SourceId, CampaignId)>,
     },
     /// These sources may form a larger actor.
     ReviewLimit {
@@ -240,6 +278,9 @@ pub enum OpError {
     /// The actor is unknown or no longer live.
     #[error("unknown or retired actor {0}")]
     UnknownActor(ActorId),
+    /// The campaign is unknown.
+    #[error("unknown campaign {0}")]
+    UnknownCampaign(CampaignId),
     /// The operation is unknown.
     #[error("unknown operation {0}")]
     UnknownOp(OpId),
@@ -280,6 +321,10 @@ pub(crate) struct ConstraintIndex {
     pub rejected: BTreeMap<PairKey, BTreeSet<ContribKey>>,
     pub pair_ops: BTreeMap<PairKey, Vec<OpId>>,
     pub limits: BTreeMap<SourceId, u32>,
+    /// Sources whose campaigns stay apart.
+    pub campaigns_apart: Vec<Apart>,
+    /// Campaigns and former campaigns an analyst holds together.
+    pub campaigns_pinned: BTreeSet<(CampaignId, CampaignId)>,
 }
 
 impl ConstraintIndex {
@@ -330,6 +375,26 @@ impl ConstraintIndex {
                         let e = ix.limits.entry(s.clone()).or_insert(0);
                         *e = (*e).max(*limit);
                     }
+                }
+                Effect::CampaignMerge {
+                    survivor,
+                    strands,
+                    parts,
+                } => {
+                    let all = strands
+                        .iter()
+                        .chain(parts.iter().flat_map(|(id, s)| s.iter().chain([id])));
+                    for other in all.filter(|o| *o != survivor) {
+                        ix.campaigns_pinned
+                            .insert((survivor.clone(), other.clone()));
+                    }
+                }
+                Effect::CampaignSplit { moved, stayed, .. } => {
+                    ix.campaigns_apart.push((
+                        op.id.clone(),
+                        moved.iter().cloned().collect(),
+                        stayed.iter().cloned().collect(),
+                    ));
                 }
                 Effect::None | Effect::Name { .. } | Effect::Annotate { .. } => {}
             }

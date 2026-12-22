@@ -14,11 +14,11 @@ use rsh_store::state::{
 };
 use rsh_workers::harness::TEST_START_UNIX_SECS;
 use rsh_workers::records::{
-    AlertAction, AlertRecord, AlertState, Derived, DerivedRecord, FindingRecord, FindingSubject,
-    LinkRecord, SessionPhase, SessionRecord, VisitSummary,
+    AlertAction, AlertRecord, AlertState, CloseReason, Derived, DerivedRecord, FindingRecord,
+    FindingSubject, LinkRecord, SessionPhase, SessionRecord, VisitSummary,
 };
 use rsh_workers::sinks::DerivedStore;
-use rsh_workers::sinks::store::{StoreBackends, StoreSinkSettings, StoreSinks};
+use rsh_workers::sinks::store::{DocKind, StoreBackends, StoreSinkSettings, StoreSinks};
 use rsh_workers::stages::sessionise::summary::new_summary;
 use serde_json::json;
 
@@ -340,4 +340,63 @@ async fn findings_visits_and_links_are_idempotent() {
     let rows = b.state.list_all::<SourceLinkRow>(vec![], 10).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].record.strength, 0.0);
+}
+
+#[tokio::test]
+async fn a_visit_row_follows_its_key_and_a_retraction_only_closes_what_is_there() {
+    let env = env(34);
+    let (b, sinks) = direct(&env);
+    let visit = |id: &str, version: u64, first: i64| VisitSummary {
+        visit_id: format!("vis_{id}"),
+        version,
+        closed: false,
+        close_reason: None,
+        source_ip: "203.0.113.51".into(),
+        first_seen: ts(first),
+        last_seen: ts(200),
+        sessions: vec!["ses_a".into()],
+        session_count: 1,
+        decoys: vec!["dcy_web".into()],
+        decoy_count: 1,
+        protocols: vec!["http".into()],
+    };
+    let retraction = |id: &str, version: u64| VisitSummary {
+        closed: true,
+        close_reason: Some(CloseReason::Superseded),
+        sessions: Vec::new(),
+        session_count: 0,
+        decoys: Vec::new(),
+        decoy_count: 0,
+        protocols: Vec::new(),
+        ..visit(id, version, 150)
+    };
+    let write = async |v: VisitSummary| {
+        let key = format!("visit:{}:v{}", v.visit_id, v.version);
+        let d = [Derived::stored(key, DerivedRecord::Visit(v))];
+        sinks.derived.write(&d).await.unwrap();
+    };
+    // An event older than the visit's first arrives late: the same row, found by its key.
+    write(visit("a", 1, 100)).await;
+    write(visit("a", 2, 50)).await;
+    let rows = b.state.list_all::<VisitRow>(vec![], 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].record.version, 2);
+    assert_eq!(rows[0].record.first_seen, ts(50));
+    // Retractions: of nothing, older than the row, and newer.
+    write(retraction("never-written", 9)).await;
+    write(retraction("a", 1)).await;
+    let rows = b.state.list_all::<VisitRow>(vec![], 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].record.closed);
+    write(retraction("a", 3)).await;
+    let rows = b.state.list_all::<VisitRow>(vec![], 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0].record;
+    assert!(row.closed && row.sessions.is_empty() && row.session_count == 0);
+    assert_eq!(row.close_reason.as_deref(), Some("superseded"));
+    assert_eq!((row.first_seen, row.last_seen), (ts(50), ts(200)));
+    // No document for an identifier that never was a visit.
+    let docs = sinks.docs.list(DocKind::Visit, 10).await.unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].version, Some(3));
 }

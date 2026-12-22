@@ -6,14 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::calendar::{DAY, HOUR, MINUTE};
 use crate::error::WorldError;
 use crate::model::{
-    Department, EntryKind, FileEntry, FileTree, Host, HostRole, Person, SlotContext, SlotLocation,
-    TextOrigin, TokenLedger, TreeId, TreeKind, World,
+    Department, EntryKind, FileEntry, FileTree, Host, HostRole, Person, PersonId, SlotContext,
+    SlotLocation, TextOrigin, TokenLedger, TreeId, TreeKind, World, next_number,
 };
 use crate::packs::{FileTemplate, NoteTemplate};
 use crate::rng::Rng;
 use crate::text::Slots;
 
-use super::{Ctx, active_at, date_slots, hosts_of_role, org_slots, plant_tokens, secs, ts};
+use super::{Ctx, active_at, date_slots, evolve, hosts_of_role, org_slots, plant_tokens, secs, ts};
 
 /// Characters that may not appear in a path component.
 fn clean_component(s: &str) -> String {
@@ -557,6 +557,117 @@ pub(crate) fn files_by_name(w: &World) -> BTreeMap<String, (TreeId, String)> {
         }
     }
     m
+}
+
+/// A home directory for each person hired in the window, when the world has home
+/// directories at all: the usual folders, made with the account, and the first few files
+/// written since the person started.
+pub(crate) fn hire_homes(
+    ctx: &mut Ctx<'_>,
+    hired: &[PersonId],
+    to: i64,
+    label: &str,
+) -> Result<(), WorldError> {
+    let w = ctx.w()?;
+    if ctx.spec.content.home_directories == 0 {
+        return Ok(());
+    }
+    // The server that holds the other home directories.
+    let host = w
+        .content
+        .file_trees
+        .iter()
+        .find(|t| t.kind == TreeKind::Home)
+        .and_then(|t| w.hosts.iter().find(|h| h.id == t.host))
+        .or_else(|| {
+            hosts_of_role(w, HostRole::FileServer)
+                .first()
+                .and_then(|&i| w.hosts.get(i))
+        });
+    let Some(host) = host else {
+        return Ok(());
+    };
+    let max_files = usize::try_from(ctx.spec.limits.max_files).unwrap_or(usize::MAX);
+    let mut total: usize = w.content.file_trees.iter().map(|t| t.entries.len()).sum();
+    let docs = &ctx.lang.documents;
+    let mut next_id = next_number(w.content.file_trees.iter().map(|t| t.id.number()));
+    let mut trees = Vec::new();
+    let owners: std::collections::BTreeSet<&PersonId> = w
+        .content
+        .file_trees
+        .iter()
+        .filter(|t| t.kind == TreeKind::Home)
+        .filter_map(|t| t.owner.as_ref())
+        .collect();
+    let key = |p: &Person| p.privileges.server_admin || p.privileges.network_admin;
+    let share = evolve::Share::among_veterans(w, hired, |p| owners.contains(&p.id), key);
+    for pid in hired {
+        let Some(person) = w.people.iter().find(|x| &x.id == pid) else {
+            continue;
+        };
+        let Some(dept) = w.departments.iter().find(|d| d.id == person.department) else {
+            continue;
+        };
+        let mut rng = ctx.stream(&format!("{label}:home:{pid}"));
+        if !share.draw(&mut rng, key(person)) {
+            continue;
+        }
+        let earliest = secs(person.account_created).max(secs(host.installed));
+        let from = (earliest + rng.range_i64(1, 240) * MINUTE)
+            .min(to - MINUTE)
+            .max(earliest);
+        if from >= to {
+            continue;
+        }
+        let mut tb = TreeBuilder::new(from);
+        for f in &docs.home_folders {
+            tb.add_dir(&clean_folder(f), from, Some(&person.id));
+        }
+        let city = w
+            .sites
+            .iter()
+            .find(|s| s.id == person.site)
+            .map(|s| s.city.clone())
+            .unwrap_or_default();
+        let lo = from.max(secs(person.hired));
+        let hi = to - HOUR;
+        if lo < hi {
+            for _ in 0..rng.range_u32(1, 4) {
+                if total >= max_files {
+                    return Err(WorldError::Limit(format!(
+                        "files exceed max_files {max_files}"
+                    )));
+                }
+                let Some(tpl): Option<&FileTemplate> = rng.pick(&docs.home_files) else {
+                    break;
+                };
+                let Some((created, modified)) = doc_times(w, &mut rng, lo, hi) else {
+                    continue;
+                };
+                let slots = name_slots(ctx, w, &mut rng, created, &city, dept);
+                let folder = rng
+                    .pick(&docs.home_folders)
+                    .map(|f| clean_folder(f))
+                    .unwrap_or_default();
+                let name = ctx.render("home_file", &tpl.name, &slots, &mut rng)?;
+                let entry = file_entry(ctx, &mut rng, &tpl.ext, created, modified, Some(person));
+                tb.add_file(&folder, &name, &tpl.ext, entry);
+                total += 1;
+            }
+        }
+        trees.push(FileTree {
+            id: TreeId::new(next_id),
+            kind: TreeKind::Home,
+            name: person.account.clone(),
+            host: host.id.clone(),
+            owner: Some(person.id.clone()),
+            department: Some(person.department.clone()),
+            entries: tb.finish(),
+        });
+        next_id += 1;
+    }
+    ctx.wm()?.content.file_trees.extend(trees);
+    Ok(())
 }
 
 /// Adds the documents a department writes between `from` and `to` to its existing share, at

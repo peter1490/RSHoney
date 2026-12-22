@@ -18,7 +18,7 @@ use rsh_core::event::{
     ArtifactDetail, ArtifactOrigin, Event, File, FileArtifact, Hashes, Payload, SmbDetail,
 };
 use rsh_core::ids::ArtifactId;
-use rsh_proto_smb::{SessionPrincipal, SmbEvent, SmbFilesystem, SmbHandler, SmbSummary};
+use rsh_proto_smb::{SessionPrincipal, SmbEvent, SmbFilesystem, SmbHandler, SmbSummary, Upload};
 use rsh_recorder::BodyRole;
 use rsh_vfs::{Actor, FileHandle, VPath};
 use serde_json::{Map, Value, json};
@@ -46,6 +46,10 @@ const MAX_SEEN: usize = 4096;
 const WRITE_EXCERPT: usize = 64;
 /// Bytes of the negotiate request copied into its event as hex (all of it is stored).
 const NEGOTIATE_EXCERPT: usize = 1024;
+/// Bytes of a registry value copied into its event as hex.
+const DATA_EXCERPT: usize = 256;
+/// Uploaded files listed in one service event.
+const MAX_LINKED: usize = 8;
 
 /// The shares of an instance, by upper-cased name.
 pub type Shares = BTreeMap<String, Arc<ShareWorld>>;
@@ -182,6 +186,34 @@ fn split_path(path: &str) -> (Option<String>, Option<String>, Option<String>) {
     )
 }
 
+/// The files a command line names that the client had written.
+fn uploads(list: &[Upload]) -> Value {
+    Value::Array(
+        list.iter()
+            .take(MAX_LINKED)
+            .map(|u| {
+                json!({
+                    "share": capped_str(&u.share),
+                    "path": capped_str(&u.path),
+                    "size": u.size,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The start of registry data read as UTF-16.
+fn utf16_text(data: &[u8]) -> String {
+    let units: Vec<u16> = data
+        .chunks_exact(2)
+        .take(4096)
+        .filter_map(|c| c.try_into().ok().map(u16::from_le_bytes))
+        .collect();
+    String::from_utf16_lossy(&units)
+        .trim_end_matches('\0')
+        .to_owned()
+}
+
 /// The task publishing one session's events.
 pub struct Telemetry {
     ctx: SessionCtx,
@@ -306,6 +338,33 @@ impl Telemetry {
             dialect: self.dialect.map(dialect_name),
             client_guid: self.client_guid.clone(),
             ..SmbDetail::default()
+        }
+    }
+
+    /// Client text for an event field: no account's password, capped.
+    fn shown(&self, text: &str) -> String {
+        capped_str(&self.auth.redacted(text))
+    }
+
+    /// Puts a command line into `d`; one too long for a field is also stored whole.
+    async fn command_line(&self, d: &mut SmbDetail, command_line: &str) {
+        if command_line.is_empty() {
+            return;
+        }
+        let whole = self.auth.redacted(command_line);
+        d.extra
+            .insert("command_line".into(), json!(capped_str(&whole)));
+        if whole.chars().count() > crate::shared::windows::MAX_EVENT_TEXT
+            && let Some(o) = store_object(
+                &self.ctx,
+                BodyRole::Other,
+                "service-command-line",
+                "text/plain",
+                whole.as_bytes(),
+            )
+            .await
+        {
+            d.extra.insert("command_line_object".into(), json!(o));
         }
     }
 
@@ -725,6 +784,132 @@ impl Telemetry {
                         .insert("ctl_code".into(), json!(format!("0x{ctl_code:08X}")));
                     self.emit_smb(d).await;
                 }
+            }
+            SmbEvent::ServiceConfig {
+                session_id,
+                operation,
+                name,
+                display_name,
+                service_type,
+                start_type,
+                account,
+                command_line,
+                uploaded,
+                status,
+            } => {
+                let mut d = self.detail("SERVICE_CONFIG");
+                d.pipe = Some("svcctl".into());
+                d.status = Some(status_hex(status));
+                d.extra.insert("smb_session_id".into(), json!(session_id));
+                d.extra
+                    .insert("operation".into(), json!(capped_str(&operation)));
+                d.extra.insert("service".into(), json!(self.shown(&name)));
+                d.extra
+                    .insert("display_name".into(), json!(self.shown(&display_name)));
+                d.extra.insert("service_type".into(), json!(service_type));
+                d.extra.insert("start_type".into(), json!(start_type));
+                d.extra
+                    .insert("account".into(), json!(self.shown(&account)));
+                self.command_line(&mut d, &command_line).await;
+                d.extra.insert("uploaded".into(), uploads(&uploaded));
+                self.emit_smb(d).await;
+            }
+            SmbEvent::ServiceControl {
+                session_id,
+                operation,
+                name,
+                control,
+                command_line,
+                arguments,
+                uploaded,
+                status,
+            } => {
+                let mut d = self.detail("SERVICE_CONTROL");
+                d.pipe = Some("svcctl".into());
+                d.status = Some(status_hex(status));
+                d.extra.insert("smb_session_id".into(), json!(session_id));
+                d.extra
+                    .insert("operation".into(), json!(capped_str(&operation)));
+                d.extra.insert("service".into(), json!(self.shown(&name)));
+                if let Some(c) = control {
+                    d.extra.insert("control".into(), json!(c));
+                }
+                self.command_line(&mut d, &command_line).await;
+                if !arguments.is_empty() {
+                    let shown: Vec<String> =
+                        arguments.iter().take(64).map(|a| self.shown(a)).collect();
+                    d.extra.insert("arguments".into(), json!(shown));
+                }
+                d.extra.insert("uploaded".into(), uploads(&uploaded));
+                self.emit_smb(d).await;
+            }
+            SmbEvent::ServiceCredential {
+                session_id,
+                service,
+                credential,
+            } => {
+                let mut extra = Map::new();
+                extra.insert("smb_session_id".into(), json!(session_id));
+                extra.insert("service_name".into(), json!(self.shown(&service)));
+                // A password handed to a service, not an attempt to log on: no verdict.
+                let e = credential_event(&self.ctx, &self.auth, SERVICE, &credential, None, extra);
+                self.emit(e).await;
+            }
+            SmbEvent::RegistryChange {
+                session_id,
+                operation,
+                key,
+                value,
+                value_type,
+                data,
+                data_length,
+                status,
+            } => {
+                let mut d = self.detail("REGISTRY_CHANGE");
+                d.pipe = Some("winreg".into());
+                d.status = Some(status_hex(status));
+                d.extra.insert("smb_session_id".into(), json!(session_id));
+                d.extra
+                    .insert("operation".into(), json!(capped_str(&operation)));
+                d.extra.insert("key".into(), json!(self.shown(&key)));
+                if let Some(v) = value {
+                    d.extra.insert("value".into(), json!(self.shown(&v)));
+                }
+                if let Some(t) = value_type {
+                    d.extra.insert("value_type".into(), json!(t));
+                }
+                if !data.is_empty() {
+                    d.extra.insert("data_length".into(), json!(data_length));
+                    let text = utf16_text(&data);
+                    // A password in the data, narrow or wide, keeps all of it out.
+                    if self.auth.contains_password(&data)
+                        || self.auth.contains_password(text.as_bytes())
+                    {
+                        d.extra.insert("data_redacted".into(), json!(true));
+                    } else {
+                        d.extra
+                            .insert("data_hex".into(), json!(hex_capped(&data, DATA_EXCERPT)));
+                        // REG_SZ, REG_EXPAND_SZ, REG_LINK and REG_MULTI_SZ.
+                        if matches!(value_type, Some(1 | 2 | 6 | 7)) {
+                            d.extra.insert("data_text".into(), json!(capped_str(&text)));
+                        }
+                    }
+                }
+                self.emit_smb(d).await;
+            }
+            SmbEvent::RegistrySave {
+                session_id,
+                key,
+                target,
+                status,
+            } => {
+                let mut d = self.detail("REGISTRY_SAVE");
+                d.pipe = Some("winreg".into());
+                d.status = Some(status_hex(status));
+                d.extra.insert("smb_session_id".into(), json!(session_id));
+                d.extra.insert("key".into(), json!(self.shown(&key)));
+                d.extra.insert("target".into(), json!(self.shown(&target)));
+                self.emit_smb(d).await;
             }
             SmbEvent::Anomaly {
                 kind,

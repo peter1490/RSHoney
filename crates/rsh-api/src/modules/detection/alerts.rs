@@ -22,6 +22,8 @@ use crate::modules::cases::CaseDirectory;
 use crate::modules::shared::{Resource, Stored, repo_source};
 use crate::store::{Repository, Versioned};
 
+use super::live::LiveAlertConfig;
+
 api_enum! {
     /// Triage state of an alert.
     pub enum AlertStatus {
@@ -396,6 +398,10 @@ fn yes() -> bool {
 
 impl Resource for Suppression {
     const KIND: &'static str = "suppression";
+    const MAY_BE_NOT_CONFIGURED: bool = true;
+    fn check_applicable(ctx: &Ctx) -> Result<(), ApiError> {
+        ctx.port::<dyn LiveAlertConfig>().map(drop)
+    }
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()
     }

@@ -64,6 +64,8 @@ fn start_image(stack: &mut Stack, role: &str, sfx: &str, image: &str) -> Option<
         "127.0.0.1::80",
         "--memory",
         "64m",
+        "--ulimit",
+        "core=1:1",
         image,
     ])?;
     stack.containers.push(name.clone());
@@ -185,7 +187,14 @@ probes:
         an.fields
     );
     let candidate = Captures::load(&caps[1..]).unwrap();
-    let d = diff(&an, &candidate, &DiffOptions::default());
+    let options = DiffOptions {
+        timing: common::timing_enabled(),
+        ..DiffOptions::default()
+    };
+    if !options.timing {
+        eprintln!("skip: nginx response times (RSH_LAB_TIMING is not set)");
+    }
+    let d = diff(&an, &candidate, &options);
     for p in &d.probes {
         assert!(p.passed, "{}: {:#?}", p.probe, p.findings);
     }
@@ -393,6 +402,10 @@ async fn nginx_compiled_bundle_passes_the_gate() {
     write_bundle(&c, &out).unwrap();
     let mut bo = BuildOptions::new(vec![set_dir.clone()], root.join("replica"));
     bo.diff.timing_alpha = 0.001;
+    bo.timing = common::timing_enabled();
+    if !bo.timing {
+        eprintln!("skip: the timing gate of the nginx bundle (RSH_LAB_TIMING is not set)");
+    }
     let b = build(&out, std::slice::from_ref(&src), &bo, env)
         .await
         .unwrap();

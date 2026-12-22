@@ -203,7 +203,15 @@ pub(super) fn check(w: &World, options: &CheckOptions, sink: &mut Sink) {
         }
     }
 
-    // Free text.
+    // Free text. A planted secret is random: what looks like template syntax inside one is
+    // the secret's, not a template's.
+    let secrets: Vec<&str> = w
+        .tokens
+        .placements
+        .iter()
+        .map(|p| p.value.as_str())
+        .filter(|v| !v.is_empty())
+        .collect();
     for_each_text(w, |collection, entity, field, text| {
         let at = path(collection, entity, field);
         let (stripped, slots) = strip_markers(text);
@@ -217,7 +225,12 @@ pub(super) fn check(w: &World, options: &CheckOptions, sink: &mut Sink) {
             }
         }
         for seq in &options.placeholder_sequences {
-            if !seq.is_empty() && stripped.contains(seq.as_str()) {
+            let residue = |t: &str| !seq.is_empty() && t.contains(seq.as_str());
+            if residue(&stripped)
+                && residue(&secrets.iter().fold(stripped.clone(), |t, v| {
+                    if t.contains(v) { t.replace(v, " ") } else { t }
+                }))
+            {
                 sink.error(
                     Rule::Placeholder,
                     at.clone(),

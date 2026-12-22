@@ -1,0 +1,419 @@
+--- root: net rpc service list
+Spooler                 "Print Spooler"
+NETLOGON                "Net Logon"
+RemoteRegistry          "Remote Registry Service"
+WINS                    "Windows Internet Name Service (WINS)"
+--- root: net rpc service status spooler
+spooler service is stopped.
+Configuration details:
+	Controls Accepted    = 0x1
+	Service Type         = 0x10
+	Start Type           = 0x3
+	Error Control        = 0x1
+	Tag ID               = 0x0
+	Executable Path      = /usr/lib/x86_64-linux-gnu/samba/svcctl/smbd
+	Start Name           = LocalSystem
+	Display Name         = Print Spooler
+--- root: net rpc service status Spooler
+Spooler service is stopped.
+Configuration details:
+	Controls Accepted    = 0x1
+	Service Type         = 0x10
+	Start Type           = 0x3
+	Error Control        = 0x1
+	Tag ID               = 0x0
+	Executable Path      = /usr/lib/x86_64-linux-gnu/samba/svcctl/smbd
+	Start Name           = LocalSystem
+	Display Name         = Print Spooler
+--- root: net rpc service status RemoteRegistry
+RemoteRegistry service is running.
+Configuration details:
+	Controls Accepted    = 0x0
+	Service Type         = 0x10
+	Start Type           = 0x3
+	Error Control        = 0x1
+	Tag ID               = 0x0
+	Executable Path      = /usr/lib/x86_64-linux-gnu/samba/svcctl/smbd
+	Start Name           = LocalSystem
+	Display Name         = Remote Registry Service
+--- root: net rpc service status NETLOGON
+NETLOGON service is stopped.
+Configuration details:
+	Controls Accepted    = 0x0
+	Service Type         = 0x10
+	Start Type           = 0x4
+	Error Control        = 0x1
+	Tag ID               = 0x0
+	Executable Path      = /usr/lib/x86_64-linux-gnu/samba/svcctl/smbd
+	Start Name           = LocalSystem
+	Display Name         = Net Logon
+--- root: net rpc service status WINS
+WINS service is stopped.
+Configuration details:
+	Controls Accepted    = 0x0
+	Service Type         = 0x10
+	Start Type           = 0x4
+	Error Control        = 0x1
+	Tag ID               = 0x0
+	Executable Path      = /usr/lib/x86_64-linux-gnu/samba/svcctl/nmbd
+	Start Name           = LocalSystem
+	Display Name         = Windows Internet Name Service (WINS)
+--- root: net rpc service status nosuch
+Failed to open service.  [WERR_SERVICE_DOES_NOT_EXIST]
+--- root: net rpc service stop Spooler
+.
+Spooler service is stopped.
+--- root: net rpc service start Spooler
+Query status request failed.  [WERR_ACCESS_DENIED]
+--- root: net rpc service pause Spooler
+Control service request failed.  [WERR_INVALID_PARAMETER]
+--- root: net rpc service resume Spooler
+Control service request failed.  [WERR_INVALID_PARAMETER]
+--- root: net rpc service stop nosuch
+Failed to open service.  [WERR_SERVICE_DOES_NOT_EXIST]
+--- root: net rpc registry enumerate HKLM
+Keyname   = SOFTWARE
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = SYSTEM
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+--- root: net rpc registry enumerate HKLM\SOFTWARE
+Keyname   = Microsoft
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Samba
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Policies
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+--- root: net rpc registry enumerate HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion
+Keyname   = Print
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Ports
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Perflib
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Group Policy
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Winlogon
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Valuename  = SystemRoot
+Type       = REG_SZ
+Value      = "c:\Windows"
+
+Valuename  = CurrentVersion
+Type       = REG_SZ
+Value      = "6.1"
+
+--- root: net rpc registry enumerate HKLM\SYSTEM\CurrentControlSet\Services\Spooler
+Keyname   = Security
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Valuename  = Start
+Type       = REG_DWORD
+Value      = 2
+
+Valuename  = Type
+Type       = REG_DWORD
+Value      = 16
+
+Valuename  = ErrorControl
+Type       = REG_DWORD
+Value      = 1
+
+Valuename  = ObjectName
+Type       = REG_SZ
+Value      = "LocalSystem"
+
+Valuename  = DisplayName
+Type       = REG_SZ
+Value      = "Print Spooler"
+
+Valuename  = ImagePath
+Type       = REG_SZ
+Value      = "/usr/lib/x86_64-linux-gnu/samba/svcctl/smbd"
+
+Valuename  = Description
+Type       = REG_SZ
+Value      = "Internal service for spooling files to print devices"
+
+--- root: net rpc registry enumerate HKLM\SYSTEM\CurrentControlSet\Control
+Keyname   = Print
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = ProductOptions
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Terminal Server
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+--- root: net rpc registry enumerate HKU
+--- root: net rpc registry enumerate HKCU
+Keyname   = Software
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+--- root: net rpc registry enumerate HKCR
+--- root: net rpc registry enumerate HKLM\nosuch
+registry_openkey failed: NT_STATUS_NO_SUCH_DEVICE
+--- root: net rpc registry enumerate HKLM\SAM
+registry_openkey failed: NT_STATUS_NO_SUCH_DEVICE
+--- root: net rpc registry getvalue HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion SystemRoot
+Type       = REG_SZ
+Value      = "c:\Windows"
+--- root: net rpc registry getvalue HKLM\SYSTEM\CurrentControlSet\Control\ProductOptions ProductType
+Type       = REG_SZ
+Value      = "ServerNT"
+--- root: net rpc registry getvalue HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion nosuch
+registry_queryvalue failed: NT_STATUS_NO_SUCH_DEVICE
+--- root: net rpc registry createkey HKLM\SOFTWARE\RshTest
+createkey created HKLM\SOFTWARE\RshTest
+--- root: net rpc registry createkey HKLM\SOFTWARE\RshTest
+createkey opened existing HKLM\SOFTWARE\RshTest
+--- root: net rpc registry setvalue HKLM\SOFTWARE\RshTest v1 sz hello
+--- root: net rpc registry setvalue HKLM\SOFTWARE\RshTest v2 dword 5
+--- root: net rpc registry enumerate HKLM\SOFTWARE\RshTest
+Valuename  = v1
+Type       = REG_SZ
+Value      = "hello"
+
+Valuename  = v2
+Type       = REG_DWORD
+Value      = 5
+
+--- root: net rpc registry getvalue HKLM\SOFTWARE\RshTest v1
+Type       = REG_SZ
+Value      = "hello"
+--- root: net rpc registry deletevalue HKLM\SOFTWARE\RshTest v1
+--- root: net rpc registry deletevalue HKLM\SOFTWARE\RshTest v1
+registry_deletevalue failed: WERR_FILE_NOT_FOUND
+--- root: net rpc registry enumerate HKLM\SOFTWARE\RshTest
+Valuename  = v2
+Type       = REG_DWORD
+Value      = 5
+
+--- root: net rpc registry deletekey HKLM\SOFTWARE\RshTest
+--- root: net rpc registry enumerate HKLM\SOFTWARE
+Keyname   = Microsoft
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Samba
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Policies
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+--- root: net rpc registry save HKLM\SOFTWARE c:\t.hiv
+Unable to save [HKLM\SOFTWARE] to SERVER:c:\t.hiv
+--- honey: net rpc service list
+Spooler                 "Print Spooler"
+NETLOGON                "Net Logon"
+RemoteRegistry          "Remote Registry Service"
+WINS                    "Windows Internet Name Service (WINS)"
+--- honey: net rpc service status spooler
+spooler service is stopped.
+Configuration details:
+	Controls Accepted    = 0x1
+	Service Type         = 0x10
+	Start Type           = 0x3
+	Error Control        = 0x1
+	Tag ID               = 0x0
+	Executable Path      = /usr/lib/x86_64-linux-gnu/samba/svcctl/smbd
+	Start Name           = LocalSystem
+	Display Name         = Print Spooler
+--- honey: net rpc service status Spooler
+Spooler service is stopped.
+Configuration details:
+	Controls Accepted    = 0x1
+	Service Type         = 0x10
+	Start Type           = 0x3
+	Error Control        = 0x1
+	Tag ID               = 0x0
+	Executable Path      = /usr/lib/x86_64-linux-gnu/samba/svcctl/smbd
+	Start Name           = LocalSystem
+	Display Name         = Print Spooler
+--- honey: net rpc service status RemoteRegistry
+RemoteRegistry service is running.
+Configuration details:
+	Controls Accepted    = 0x0
+	Service Type         = 0x10
+	Start Type           = 0x3
+	Error Control        = 0x1
+	Tag ID               = 0x0
+	Executable Path      = /usr/lib/x86_64-linux-gnu/samba/svcctl/smbd
+	Start Name           = LocalSystem
+	Display Name         = Remote Registry Service
+--- honey: net rpc service status NETLOGON
+NETLOGON service is stopped.
+Configuration details:
+	Controls Accepted    = 0x0
+	Service Type         = 0x10
+	Start Type           = 0x4
+	Error Control        = 0x1
+	Tag ID               = 0x0
+	Executable Path      = /usr/lib/x86_64-linux-gnu/samba/svcctl/smbd
+	Start Name           = LocalSystem
+	Display Name         = Net Logon
+--- honey: net rpc service status WINS
+WINS service is stopped.
+Configuration details:
+	Controls Accepted    = 0x0
+	Service Type         = 0x10
+	Start Type           = 0x4
+	Error Control        = 0x1
+	Tag ID               = 0x0
+	Executable Path      = /usr/lib/x86_64-linux-gnu/samba/svcctl/nmbd
+	Start Name           = LocalSystem
+	Display Name         = Windows Internet Name Service (WINS)
+--- honey: net rpc service status nosuch
+Failed to open service.  [WERR_SERVICE_DOES_NOT_EXIST]
+--- honey: net rpc service stop Spooler
+Failed to open service.  [WERR_ACCESS_DENIED]
+--- honey: net rpc service start Spooler
+Failed to open service.  [WERR_ACCESS_DENIED]
+--- honey: net rpc service pause Spooler
+Failed to open service.  [WERR_ACCESS_DENIED]
+--- honey: net rpc service resume Spooler
+Failed to open service.  [WERR_ACCESS_DENIED]
+--- honey: net rpc service stop nosuch
+Failed to open service.  [WERR_SERVICE_DOES_NOT_EXIST]
+--- honey: net rpc registry enumerate HKLM
+Keyname   = SOFTWARE
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = SYSTEM
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+--- honey: net rpc registry enumerate HKLM\SOFTWARE
+Keyname   = Microsoft
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Samba
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Policies
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+--- honey: net rpc registry enumerate HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion
+Keyname   = Print
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Ports
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Perflib
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Group Policy
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Winlogon
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Valuename  = SystemRoot
+Type       = REG_SZ
+Value      = "c:\Windows"
+
+Valuename  = CurrentVersion
+Type       = REG_SZ
+Value      = "6.1"
+
+--- honey: net rpc registry enumerate HKLM\SYSTEM\CurrentControlSet\Services\Spooler
+Keyname   = Security
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Valuename  = Start
+Type       = REG_DWORD
+Value      = 2
+
+Valuename  = Type
+Type       = REG_DWORD
+Value      = 16
+
+Valuename  = ErrorControl
+Type       = REG_DWORD
+Value      = 1
+
+Valuename  = ObjectName
+Type       = REG_SZ
+Value      = "LocalSystem"
+
+Valuename  = DisplayName
+Type       = REG_SZ
+Value      = "Print Spooler"
+
+Valuename  = ImagePath
+Type       = REG_SZ
+Value      = "/usr/lib/x86_64-linux-gnu/samba/svcctl/smbd"
+
+Valuename  = Description
+Type       = REG_SZ
+Value      = "Internal service for spooling files to print devices"
+
+--- honey: net rpc registry enumerate HKLM\SYSTEM\CurrentControlSet\Control
+Keyname   = Print
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = ProductOptions
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Terminal Server
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+--- honey: net rpc registry enumerate HKU
+--- honey: net rpc registry enumerate HKCU
+Keyname   = Software
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+--- honey: net rpc registry enumerate HKCR
+--- honey: net rpc registry enumerate HKLM\nosuch
+registry_openkey failed: NT_STATUS_NO_SUCH_DEVICE
+--- honey: net rpc registry enumerate HKLM\SAM
+registry_openkey failed: NT_STATUS_NO_SUCH_DEVICE
+--- honey: net rpc registry getvalue HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion SystemRoot
+Type       = REG_SZ
+Value      = "c:\Windows"
+--- honey: net rpc registry getvalue HKLM\SYSTEM\CurrentControlSet\Control\ProductOptions ProductType
+Type       = REG_SZ
+Value      = "ServerNT"
+--- honey: net rpc registry getvalue HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion nosuch
+registry_queryvalue failed: NT_STATUS_NO_SUCH_DEVICE
+--- honey: net rpc registry createkey HKLM\SOFTWARE\RshTest
+createkey returned WERR_ACCESS_DENIED
+--- honey: net rpc registry createkey HKLM\SOFTWARE\RshTest
+createkey returned WERR_ACCESS_DENIED
+--- honey: net rpc registry setvalue HKLM\SOFTWARE\RshTest v1 sz hello
+registry_openkey failed: NT_STATUS_NO_SUCH_DEVICE
+--- honey: net rpc registry setvalue HKLM\SOFTWARE\RshTest v2 dword 5
+registry_openkey failed: NT_STATUS_NO_SUCH_DEVICE
+--- honey: net rpc registry enumerate HKLM\SOFTWARE\RshTest
+registry_openkey failed: NT_STATUS_NO_SUCH_DEVICE
+--- honey: net rpc registry getvalue HKLM\SOFTWARE\RshTest v1
+registry_openkey failed: NT_STATUS_NO_SUCH_DEVICE
+Freed frame source3/utils/net.c:971, expected source3/utils/net_rpc_registry.c:740.
+--- honey: net rpc registry deletevalue HKLM\SOFTWARE\RshTest v1
+registry_openkey failed: NT_STATUS_NO_SUCH_DEVICE
+--- honey: net rpc registry deletevalue HKLM\SOFTWARE\RshTest v1
+registry_openkey failed: NT_STATUS_NO_SUCH_DEVICE
+--- honey: net rpc registry enumerate HKLM\SOFTWARE\RshTest
+registry_openkey failed: NT_STATUS_NO_SUCH_DEVICE
+--- honey: net rpc registry deletekey HKLM\SOFTWARE\RshTest
+deletekey returned WERR_FILE_NOT_FOUND
+--- honey: net rpc registry enumerate HKLM\SOFTWARE
+Keyname   = Microsoft
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Samba
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+Keyname   = Policies
+Modtime   = Thu, 01 Jan 1970 00:00:00 UTC
+
+--- honey: net rpc registry save HKLM\SOFTWARE c:\t.hiv
+registry_openkey failed: NT_STATUS_ACCESS_DENIED

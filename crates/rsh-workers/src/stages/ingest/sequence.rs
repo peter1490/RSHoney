@@ -149,7 +149,12 @@ mod tests {
         assert_eq!(p.observe(3, 30, 100), SeqVerdict::Filled);
         assert_eq!(p.observe(3, 30, 100), SeqVerdict::Duplicate);
         assert_eq!(p.observe(3, 31, 100), SeqVerdict::Reused);
-        assert_eq!(p.observe(u64::MAX, 1, 100), SeqVerdict::Gap { missing: u64::MAX - 6 });
+        assert_eq!(
+            p.observe(u64::MAX, 1, 100),
+            SeqVerdict::Gap {
+                missing: u64::MAX - 6
+            }
+        );
         assert!(p.missing.len() <= 100);
     }
 }

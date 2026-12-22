@@ -1,11 +1,14 @@
 //! The sandbox host.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use rsh_base::Env;
 use rsh_handler_sdk::abi::{self, DeterministicInputs, HandlerResult, Invocation};
 use serde::{Deserialize, Serialize};
@@ -52,6 +55,8 @@ pub struct ScriptHost {
     metrics: Metrics,
     /// Memory of a pool slot, when instances come from a pool: no limit may exceed it.
     pool_memory: Option<u64>,
+    /// Free pool instances, when calls wait for one.
+    slots: Option<(Slots, Duration)>,
     _ticker: EpochTicker,
 }
 
@@ -144,6 +149,186 @@ enum GuestOp<'a> {
     Invoke(&'a [u8]),
 }
 
+/// A count of free instances that callers wait on.
+struct Slots {
+    free: Mutex<u32>,
+    released: Condvar,
+}
+
+impl Slots {
+    fn new(count: u32) -> Self {
+        Self {
+            free: Mutex::new(count),
+            released: Condvar::new(),
+        }
+    }
+
+    /// Takes a slot, waiting at most `wait`; `None` when none became free.
+    fn take(&self, wait: Duration) -> Option<Slot<'_>> {
+        let deadline = std::time::Instant::now().checked_add(wait)?;
+        let mut free = self.free.lock();
+        while *free == 0 {
+            if self.released.wait_until(&mut free, deadline).timed_out() && *free == 0 {
+                return None;
+            }
+        }
+        *free -= 1;
+        Some(Slot(self))
+    }
+}
+
+/// A taken slot, given back when dropped.
+struct Slot<'a>(&'a Slots);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut free = self.0.free.lock();
+        *free = free.saturating_add(1);
+        self.0.released.notify_one();
+    }
+}
+
+/// What the cache check needs to know of a file.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+struct Stat {
+    mode: u32,
+    uid: u32,
+    dir: bool,
+    file: bool,
+}
+
+#[cfg(unix)]
+impl Stat {
+    /// Of the path itself: a symbolic link is neither a directory nor a file.
+    fn of(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path)?;
+        Ok(Self {
+            mode: m.mode(),
+            uid: m.uid(),
+            dir: m.is_dir(),
+            file: m.is_file(),
+        })
+    }
+}
+
+/// Most entries looked at in a cache directory. The compiler keeps far fewer.
+#[cfg(unix)]
+const MAX_CACHE_ENTRIES: usize = 1_000_000;
+
+/// Refuses a cache directory that another account could put code into: by writing it or
+/// anything in it, by owning it or anything in it, or by replacing it or a directory above
+/// it. Returns the directory itself, with no symbolic link in its path left to change
+/// afterwards. A directory above it that its group may write is accepted: many systems give
+/// each account a group of its own.
+#[cfg(unix)]
+fn check_cache_dir(dir: &Path) -> Result<std::path::PathBuf, LoadError> {
+    check_cache_tree(dir, &Stat::of)
+}
+
+#[cfg(unix)]
+fn check_cache_tree(
+    dir: &Path,
+    stat: &dyn Fn(&Path) -> std::io::Result<Stat>,
+) -> Result<std::path::PathBuf, LoadError> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let refused = |why: String| LoadError::Config {
+        message: format!("compilation cache {}: {why}", dir.display()),
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| refused(e.to_string()))?;
+    let dir = std::fs::canonicalize(dir).map_err(|e| refused(e.to_string()))?;
+    let top = stat(&dir).map_err(|e| refused(e.to_string()))?;
+    if top.mode & 0o022 != 0 {
+        return Err(refused(format!(
+            "its group or others may write it (mode {:o})",
+            top.mode & 0o7777
+        )));
+    }
+    // A file made here belongs to this account: the directory's owner must be the same. The
+    // name is unique so that two hosts starting at once do not collide; one left by a
+    // process that died under the same number is removed first.
+    static PROBES: AtomicU64 = AtomicU64::new(0);
+    let probe = dir.join(format!(
+        ".rsh-script-owner-{}-{}",
+        std::process::id(),
+        PROBES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&probe);
+    let ours = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .and_then(|f| f.metadata())
+        .map(|m| std::os::unix::fs::MetadataExt::uid(&m));
+    let _ = std::fs::remove_file(&probe);
+    let ours = ours.map_err(|e| refused(format!("not writable: {e}")))?;
+    if top.uid != ours {
+        return Err(refused(format!("owned by another account (uid {})", top.uid)));
+    }
+    for above in dir.ancestors().skip(1) {
+        let meta = stat(above).map_err(|e| refused(e.to_string()))?;
+        // In a sticky directory (/tmp) others cannot replace what is not theirs.
+        let replaceable = meta.mode & 0o002 != 0 && meta.mode & 0o1000 == 0;
+        if replaceable || (meta.uid != ours && meta.uid != 0) {
+            return Err(refused(format!(
+                "another account could replace it: {} has mode {:o} and owner {}",
+                above.display(),
+                meta.mode & 0o7777,
+                meta.uid
+            )));
+        }
+    }
+    // What is in it already: the compiler reads code from there. A group that cannot enter
+    // the directory cannot write below it, whatever the modes there say.
+    let group_enters = top.mode & 0o010 != 0;
+    let mut entries = 0usize;
+    let mut below = vec![dir.clone()];
+    while let Some(at) = below.pop() {
+        let listed = match std::fs::read_dir(&at) {
+            Ok(l) => l,
+            // Pruned by another host since it was seen.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(refused(format!("{}: {e}", at.display()))),
+        };
+        for entry in listed {
+            let path = entry.map_err(|e| refused(e.to_string()))?.path();
+            entries += 1;
+            if entries > MAX_CACHE_ENTRIES {
+                return Err(refused("holds too many files to be checked".into()));
+            }
+            let meta = match stat(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(refused(format!("{}: {e}", path.display()))),
+            };
+            let writable = meta.mode & 0o002 != 0 || (group_enters && meta.mode & 0o020 != 0);
+            if !(meta.dir || meta.file) || writable || (meta.uid != ours && meta.uid != 0) {
+                return Err(refused(format!(
+                    "another account could put code in it: {} has mode {:o} and owner {}",
+                    path.display(),
+                    meta.mode,
+                    meta.uid
+                )));
+            }
+            if meta.dir {
+                below.push(path);
+            }
+        }
+    }
+    Ok(dir)
+}
+
+#[cfg(not(unix))]
+fn check_cache_dir(dir: &Path) -> Result<std::path::PathBuf, LoadError> {
+    Ok(dir.to_owned())
+}
+
 /// Increments the engine epoch on a background thread; the thread ends when the host drops.
 struct EpochTicker {
     stop: Arc<AtomicBool>,
@@ -197,6 +382,7 @@ fn engine_config(cfg: &HostConfig) -> Result<Config, LoadError> {
     c.wasm_backtrace_details(WasmBacktraceDetails::Disable);
     c.max_wasm_stack(usize::try_from(cfg.max_wasm_stack_bytes).unwrap_or(512 * 1024));
     if let Some(dir) = &cfg.cache_dir {
+        let dir = check_cache_dir(dir)?;
         let mut cache = CacheConfig::new();
         cache
             .with_directory(dir.clone())
@@ -280,6 +466,10 @@ fn to_usize(v: u64) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
 }
 
+fn to_u64(v: usize) -> u64 {
+    u64::try_from(v).unwrap_or(u64::MAX)
+}
+
 impl ScriptHost {
     /// Creates a host with no module loaded.
     pub fn new(config: HostConfig, env: Arc<dyn Env>) -> Result<Self, LoadError> {
@@ -303,6 +493,16 @@ impl ScriptHost {
             admin: Mutex::new(()),
             metrics: Metrics::default(),
             pool_memory: config.pooling.as_ref().map(|_| pool_memory(&config)),
+            slots: config
+                .pooling
+                .as_ref()
+                .filter(|p| p.max_wait_ms > 0)
+                .map(|p| {
+                    (
+                        Slots::new(p.max_instances),
+                        Duration::from_millis(u64::from(p.max_wait_ms)),
+                    )
+                }),
             config,
             _ticker: ticker,
         })
@@ -644,7 +844,8 @@ impl ScriptHost {
                 message: e.to_string(),
             })?,
         };
-        module::validate_shape(&id, &compiled, &self.config)?;
+        let at_load = self.limits_for(&id, None, limits.as_ref());
+        let initial_memory = module::validate_shape(&id, &compiled, at_load.max_memory)?;
         let pre = Linker::<CallState>::new(&self.engine)
             .instantiate_pre(&compiled)
             .map_err(|e| LoadError::Compile {
@@ -652,11 +853,7 @@ impl ScriptHost {
                 message: e.to_string(),
             })?;
 
-        let (described, _fuel) = self.run_guest(
-            &pre,
-            GuestOp::Describe,
-            self.limits_for(&id, None, limits.as_ref()),
-        );
+        let (described, _fuel) = self.run_guest(&pre, GuestOp::Describe, at_load);
         let manifest = described
             .and_then(|bytes| {
                 abi::decode_manifest(&bytes).map_err(|e| ScriptError::MalformedOutput {
@@ -668,6 +865,19 @@ impl ScriptHost {
                 error,
             })?;
         module::validate_manifest(&id, &manifest, &self.config)?;
+        // A handler limited below the module's initial memory could never run.
+        for handler in &manifest.handlers {
+            let max = self
+                .limits_for(&id, Some(handler), limits.as_ref())
+                .max_memory;
+            if initial_memory > to_u64(max) {
+                return Err(LoadError::MemoryTooLarge {
+                    module: id,
+                    declared: initial_memory,
+                    max: to_u64(max),
+                });
+            }
+        }
 
         self.cache.lock().insert(digest, compiled);
         let info = ModuleInfo {
@@ -711,6 +921,21 @@ impl ScriptHost {
         limits: Effective,
     ) -> (Result<Vec<u8>, ScriptError>, u64) {
         let fuel = limits.fuel;
+        // Held until the instance is gone (declared before the store, so dropped after it).
+        let _slot = match &self.slots {
+            None => None,
+            Some((slots, wait)) => match slots.take(*wait) {
+                Some(slot) => Some(slot),
+                None => {
+                    return (
+                        Err(ScriptError::Instantiation {
+                            message: format!("no free instance within {} ms", wait.as_millis()),
+                        }),
+                        0,
+                    );
+                }
+            },
+        };
         let mut store = Store::new(
             &self.engine,
             CallState {
@@ -846,4 +1071,47 @@ fn truncate(mut text: String, max: usize) -> String {
         text.truncate(cut);
     }
     text
+}
+
+#[cfg(all(test, unix))]
+mod cache_tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use super::{Stat, check_cache_tree};
+
+    /// The owner checks, with another account's ownership put where the file system of a
+    /// test cannot.
+    #[test]
+    fn a_cache_another_account_owns_any_part_of_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap().join("cache");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/compiled"), b"code").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ours = std::fs::metadata(&dir).unwrap().uid();
+        let with_owner = |path: std::path::PathBuf, uid: u32| {
+            check_cache_tree(&dir, &move |p| {
+                let mut s = Stat::of(p)?;
+                if p == path {
+                    s.uid = uid;
+                }
+                Ok(s)
+            })
+            .map_err(|e| e.to_string())
+        };
+        assert!(with_owner(dir.clone(), ours).is_ok());
+        let other = ours.wrapping_add(1).max(1);
+        for (path, why) in [
+            (dir.clone(), "owned by another account"),
+            (dir.parent().unwrap().to_owned(), "could replace it"),
+            (dir.join("sub"), "could put code in it"),
+            (dir.join("sub/compiled"), "could put code in it"),
+        ] {
+            let e = with_owner(path.clone(), other).unwrap_err();
+            assert!(e.contains(why), "{}: {e}", path.display());
+        }
+        // Root can write anything anyway: what it owns is accepted above and inside.
+        assert!(with_owner(dir.parent().unwrap().to_owned(), 0).is_ok());
+        assert!(with_owner(dir.join("sub/compiled"), 0).is_ok());
+    }
 }

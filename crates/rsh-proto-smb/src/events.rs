@@ -4,10 +4,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use rsh_base::{AuthDecision, CapturedCredential, ConnInfo, TokenExchangeFactory};
+use rsh_base::{AuthDecision, BoxFuture, CapturedCredential, ConnInfo, TokenExchangeFactory};
 use serde::{Deserialize, Serialize};
 
 use crate::fs::{OpenId, SmbFilesystem};
+use crate::host::{ServiceStart, SmbHost, Upload};
 use crate::scope::CachingScope;
 
 /// How a session was established.
@@ -277,6 +278,64 @@ pub enum SmbEvent {
         /// `WERROR` or fault status.
         result: u32,
     },
+    /// A service a client created or reconfigured through `svcctl`, or tried to.
+    ServiceConfig {
+        session_id: u64,
+        /// `create` or `change`.
+        operation: String,
+        name: String,
+        display_name: String,
+        service_type: u32,
+        start_type: u32,
+        account: String,
+        /// The whole command line.
+        command_line: String,
+        /// Files clients uploaded that the command line names.
+        uploaded: Vec<Upload>,
+        /// Win32 error.
+        status: u32,
+    },
+    /// A service a client started, stopped, otherwise controlled or deleted, or tried to.
+    ServiceControl {
+        session_id: u64,
+        /// `start`, `stop`, `control` or `delete`.
+        operation: String,
+        name: String,
+        /// `SERVICE_CONTROL_*` of `stop` and `control`.
+        control: Option<u32>,
+        command_line: String,
+        /// Arguments of a start.
+        arguments: Vec<String>,
+        uploaded: Vec<Upload>,
+        status: u32,
+    },
+    /// A password given with a service, decrypted with the session key when it can be.
+    ServiceCredential {
+        session_id: u64,
+        service: String,
+        credential: CapturedCredential,
+    },
+    /// A key or value a client created, set or deleted through `winreg`, or tried to.
+    RegistryChange {
+        session_id: u64,
+        /// `create_key`, `delete_key`, `set_value` or `delete_value`.
+        operation: String,
+        key: String,
+        /// Value name of `set_value` and `delete_value`.
+        value: Option<String>,
+        value_type: Option<u32>,
+        /// The first bytes of the data set, up to `limits.max_event_bytes`.
+        data: Vec<u8>,
+        data_length: u32,
+        status: u32,
+    },
+    /// `BaseRegSaveKey`: a client asked for a key to be saved to a file. Nothing is written.
+    RegistrySave {
+        session_id: u64,
+        key: String,
+        target: String,
+        status: u32,
+    },
     Ioctl {
         session_id: u64,
         ctl_code: u32,
@@ -374,6 +433,24 @@ pub trait SmbHandler: Send + Sync + 'static {
     fn caching_scope(&self, _conn: &ConnInfo) -> Option<Arc<CachingScope>> {
         None
     }
+
+    /// The services and registry the `svcctl` and `winreg` pipes of this connection answer
+    /// for. Asked once, when the connection starts; the default gives each connection its own
+    /// [`MemHost`](crate::MemHost) seeded from the persona.
+    fn host(&self, _conn: &ConnInfo) -> Option<Arc<dyn SmbHost>> {
+        None
+    }
+
+    /// A client starts a service. `Some(status)` answers it (0: the service runs), so that a
+    /// system behind the decoy can take over; `None` leaves it to the persona. Nothing here
+    /// may run the command on the host.
+    fn start_service<'a>(
+        &'a self,
+        _conn: &'a ConnInfo,
+        _start: &'a ServiceStart,
+    ) -> BoxFuture<'a, Option<u32>> {
+        Box::pin(async { None })
+    }
 }
 
 /// Event sink of a [`BasicHandler`].
@@ -387,6 +464,7 @@ pub struct BasicHandler {
     sink: EventSink,
     accounts: Option<Vec<String>>,
     scope: Option<Arc<CachingScope>>,
+    host: Option<Arc<dyn SmbHost>>,
 }
 
 impl fmt::Debug for BasicHandler {
@@ -406,6 +484,7 @@ impl BasicHandler {
             sink: Arc::new(|_, _| {}),
             accounts: None,
             scope: None,
+            host: None,
         }
     }
 
@@ -424,6 +503,12 @@ impl BasicHandler {
     /// Lets the oplocks and leases of all connections conflict within `scope`.
     pub fn with_caching_scope(mut self, scope: Arc<CachingScope>) -> Self {
         self.scope = Some(scope);
+        self
+    }
+
+    /// Lets all connections read and change the same services and registry.
+    pub fn with_host(mut self, host: Arc<dyn SmbHost>) -> Self {
+        self.host = Some(host);
         self
     }
 
@@ -457,6 +542,10 @@ impl SmbHandler for BasicHandler {
 
     fn caching_scope(&self, _conn: &ConnInfo) -> Option<Arc<CachingScope>> {
         self.scope.clone()
+    }
+
+    fn host(&self, _conn: &ConnInfo) -> Option<Arc<dyn SmbHost>> {
+        self.host.clone()
     }
 
     fn account_exists(&self, username: &str, _domain: Option<&str>) -> Option<bool> {

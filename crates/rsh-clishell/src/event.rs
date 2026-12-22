@@ -185,7 +185,9 @@ pub enum ShellEvent {
     },
     FileWritten {
         path: String,
+        /// Length of the whole file after the write.
         bytes: u64,
+        /// Hex SHA-256 of the whole file; empty when it could not be read back.
         sha256: String,
         cause: WriteCause,
     },

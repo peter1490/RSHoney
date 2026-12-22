@@ -95,7 +95,13 @@ pub(crate) fn destination(
 #[cfg(target_os = "linux")]
 fn netfilter_destination(stream: &TcpStream, local: SocketAddr) -> Option<SocketAddr> {
     let sock = socket2::SockRef::from(stream);
-    let original = if local.is_ipv4() {
+    // A dual-stack listener reports an IPv4 client with a mapped address, but the NAT
+    // entry is an IPv4 one.
+    let v4 = match local.ip() {
+        std::net::IpAddr::V4(_) => true,
+        std::net::IpAddr::V6(a) => a.to_ipv4_mapped().is_some(),
+    };
+    let original = if v4 {
         sock.original_dst_v4()
     } else {
         sock.original_dst_v6()

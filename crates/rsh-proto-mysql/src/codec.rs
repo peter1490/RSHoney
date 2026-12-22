@@ -943,6 +943,10 @@ pub fn parse_bulk_execute(
         }
         rows.push(row);
     }
+    // A command without a row is malformed (captured-mariadb-11.8, maria-bulk).
+    if rows.is_empty() {
+        return Err(CodecError::InvalidFormat);
+    }
     Ok(BulkExecute {
         stmt,
         flags,

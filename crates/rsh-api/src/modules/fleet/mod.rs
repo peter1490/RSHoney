@@ -211,13 +211,13 @@ pub fn register(r: &mut Registrar) {
     r.add(
         Op::get("/api/v1/fleet/templates", "listCampaignTemplates", READ)
             .summary("List campaign templates")
-            .describe("Templates are declared with the infrastructure, not through the API.")
             .list::<templates::CampaignTemplate, NoParams>(ListSpec {
                 fields: templates::template_fields,
                 default_sort: "name",
             }),
         templates::list,
     );
+    campaign_template_routes(r);
     r.add(
         Op::post(
             "/api/v1/fleet/templates/{id}/apply",
@@ -286,6 +286,68 @@ pub fn register(r: &mut Registrar) {
                 ErrorCode::PolicyViolation,
             ]),
         exposure::rotate,
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Campaign templates
+
+fn campaign_template_routes(r: &mut Registrar) {
+    let tid = "Template name.";
+    r.add(
+        Op::post("/api/v1/fleet/templates", "createCampaignTemplate", DEPLOY)
+            .summary("Create a campaign template")
+            .describe(
+                "Nothing is deployed until the template is applied. Internet exposure in a \
+                 template is an intention: applying it still needs one two-person \
+                 `decoy.exposure` request per decoy.",
+            )
+            .body::<templates::CampaignTemplate>()
+            .ok::<templates::CampaignTemplate>(201, "Created.")
+            .etag()
+            .errors(&[ErrorCode::AlreadyExists, ErrorCode::PolicyViolation]),
+        templates::create,
+    );
+    r.add(
+        Op::get(
+            "/api/v1/fleet/templates/{id}",
+            "getCampaignTemplate",
+            READ,
+        )
+        .summary("Get a campaign template")
+        .path_param::<String>("id", tid)
+        .ok::<templates::CampaignTemplate>(200, "The template.")
+        .etag(),
+        templates::get,
+    );
+    r.add(
+        Op::put(
+            "/api/v1/fleet/templates/{id}",
+            "replaceCampaignTemplate",
+            DEPLOY,
+        )
+        .summary("Replace a campaign template")
+        .describe("The name stays. Decoys already created from the template do not change.")
+        .path_param::<String>("id", tid)
+        .if_match()
+        .body::<templates::CampaignTemplate>()
+        .ok::<templates::CampaignTemplate>(200, "Replaced.")
+        .etag()
+        .error(ErrorCode::PolicyViolation),
+        templates::replace,
+    );
+    r.add(
+        Op::delete(
+            "/api/v1/fleet/templates/{id}",
+            "deleteCampaignTemplate",
+            DEPLOY,
+        )
+        .summary("Delete a campaign template")
+        .describe("Decoys already created from the template do not change.")
+        .path_param::<String>("id", tid)
+        .if_match()
+        .no_content("Deleted."),
+        templates::delete,
     );
 }
 

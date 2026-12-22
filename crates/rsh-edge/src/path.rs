@@ -130,10 +130,21 @@ pub struct PathConfig {
     /// Skip the probe entirely and assume this verdict (for paths known out of band).
     pub assume: Option<PathVerdict>,
     /// Probe the path again this many seconds after each verdict, while the tunnel is up
-    /// (0: never; the first verdict holds). The previous verdict stays in force while the
-    /// new probe runs. Ignored with `assume`.
+    /// (0: no periodic probe). A new probe also runs when a tunnel reconnects, when the hub
+    /// reports that the sensor roamed, and [`INSUFFICIENT_RETRY`] after a node is found
+    /// insufficient, whatever this says. The previous verdict stays in
+    /// force while a new probe runs. Ignored with `assume`.
     pub reprobe_interval_s: u32,
 }
+
+/// Least time between the start of a probe and a new one asked for because the path changed
+/// (a roam reported by the hub). A request inside this time is kept and served at its end.
+pub const EVENT_REPROBE_SPACING: Duration = Duration::from_secs(30);
+
+/// A node found insufficient is probed again this long after the verdict, whatever
+/// `reprobe_interval_s` says: packets lost while a probe ran look like a path too small, and
+/// the node would otherwise stay refused until the sensor restarts.
+pub const INSUFFICIENT_RETRY: Duration = Duration::from_secs(300);
 
 /// Bounds of `reprobe_interval_s` when it is not 0: one minute to one week.
 pub const REPROBE_INTERVAL_RANGE: std::ops::RangeInclusive<u32> = 60..=604_800;

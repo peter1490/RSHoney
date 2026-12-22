@@ -235,10 +235,16 @@ pub(crate) fn apply_chain<'a>(
     chain: &[Transform],
     limits: &Limits,
 ) -> Vec<Val<'a>> {
+    // Room for transforms that yield several values, and never less than came in.
+    let most = limits
+        .max_values_per_field
+        .saturating_mul(4)
+        .max(values.len())
+        .max(1);
     for t in chain {
         let mut next = Vec::with_capacity(values.len());
         for v in values {
-            if next.len() >= limits.max_values_per_field.saturating_mul(4).max(1) {
+            if next.len() >= most {
                 break;
             }
             apply_one(v, t, limits, &mut next);

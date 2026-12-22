@@ -153,8 +153,10 @@ async fn capture_analyse_and_diff_local_servers() {
     assert_eq!(pm.outcome.by, Party::Server);
     assert!(pm.outcome.consistent);
 
+    let timing = common::timing_enabled();
     let opts = DiffOptions {
         timing_alpha: 0.001,
+        timing,
         ..DiffOptions::default()
     };
 
@@ -177,6 +179,11 @@ async fn capture_analyse_and_diff_local_servers() {
     }
     assert_eq!(good.byte_parity.ratio, 1.0);
     assert_ne!(good.timing_passed, Some(false), "{:#?}", good.timing);
+    assert_eq!(good.timing_skipped, !timing);
+    if !timing {
+        eprintln!("skip: the timing family of both candidates (RSH_LAB_TIMING is not set)");
+        assert_eq!(good.timing_passed, None, "{:#?}", good.timing);
+    }
     let gate = GateConfig {
         waive: vec![
             "tools".into(),
@@ -198,7 +205,7 @@ async fn capture_analyse_and_diff_local_servers() {
             lower_served_by: true,
             upper_cookie: true,
             rst: true,
-            extra_delay_ms: 30,
+            extra_delay_ms: if timing { 30 } else { 0 },
         },
     )
     .await;
@@ -232,7 +239,12 @@ async fn capture_analyse_and_diff_local_servers() {
         outcome.actual.as_deref().unwrap_or("").starts_with("rst"),
         "{outcome:?}"
     );
-    assert_eq!(bad.timing_passed, Some(false), "{:#?}", bad.timing);
+    assert_eq!(
+        bad.timing_passed,
+        timing.then_some(false),
+        "{:#?}",
+        bad.timing
+    );
     let s = score(&bad, None, &gate);
     assert_eq!(s.verdict, GateVerdict::Fail);
     let md = rsh_lab::report::diff_markdown(&bad);

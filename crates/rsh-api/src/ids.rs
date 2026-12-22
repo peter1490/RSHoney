@@ -67,6 +67,8 @@ api_kinds! {
     KnownScanner / KnownScannerId => "ksc",
     /// An intelligence feed (`fed_`).
     Feed / FeedId => "fed",
+    /// A key that reads the list of one feed (`fky_`).
+    FeedKey / FeedKeyId => "fky",
     /// An entry of a feed (`fde_`).
     FeedEntry / FeedEntryId => "fde",
     /// An allow-list entry (`alw_`).

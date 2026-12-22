@@ -9,15 +9,23 @@
 //! (read back, bounded by `max_file_bytes`), and written atomically (temporary file, then
 //! rename); a retry of a batch whose package exists does nothing. Paths come from the
 //! destination's configuration and the validated batch id only.
+//!
+//! A batch whose export would be larger than `max_file_bytes` is written as several exports,
+//! `{prefix}-{batch}-1of3`, `-2of3`, …, each with its package. The number and the total are in
+//! the signed names of the package (case and export file), so a receiver sees which part is
+//! missing, also after a delivery that stopped half way: its retry may be another batch, with
+//! parts of its own. When one item alone is over the limit the delivery fails for good and
+//! nothing is written. An export whose package could not be made is removed, so that a later
+//! batch of the same items does not leave unsigned copies.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rsh_base::{BoxFuture, Env};
 use rsh_publish::package::{EvidencePackageBuilder, PackageSigner};
-use rsh_publish::sink::ResponseClass;
-use rsh_publish::sink::file::{FileConfig, FileFormat};
-use rsh_publish::{Batch, DeliveryError, Receipt, SecretString, Sink, Timestamp};
+use rsh_publish::sink::file::{FileConfig, FileFormat, FileSink};
+use rsh_publish::sink::{ResponseClass, SinkConfigError};
+use rsh_publish::{Batch, DeliveryError, DeliveryItem, Receipt, SecretString, Sink, Timestamp};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use zeroize::Zeroizing;
@@ -92,6 +100,8 @@ pub fn load_signer(path: &Path, key_id: &str) -> Result<PackageSigner, String> {
 /// A file sink that also writes a signed package of every export file.
 pub(super) struct PackagedFileSink {
     inner: Arc<dyn Sink>,
+    /// Renders a batch as the file sink does, to size its export before anything is written.
+    render: FileSink,
     directory: PathBuf,
     prefix: String,
     ext: &'static str,
@@ -130,13 +140,14 @@ impl PackagedFileSink {
         cfg: &PackageConfig,
         signer: PackageSigner,
         env: Arc<dyn Env>,
-    ) -> Self {
+    ) -> Result<Self, SinkConfigError> {
         let (ext, media_type) = match file.format {
             FileFormat::JsonLines => ("jsonl", "application/x-ndjson"),
             FileFormat::Template { .. } => ("txt", "text/plain; charset=utf-8"),
         };
-        Self {
+        Ok(Self {
             inner,
+            render: FileSink::new(file.clone())?,
             directory: file.directory.clone(),
             prefix: file.prefix.clone(),
             ext,
@@ -146,6 +157,71 @@ impl PackagedFileSink {
             created_by: cfg.created_by.clone(),
             max_file_bytes: cfg.max_file_bytes,
             env,
+        })
+    }
+
+    fn fits(&self, batch: &Batch) -> bool {
+        u64::try_from(self.render.content(batch).len()).unwrap_or(u64::MAX) <= self.max_file_bytes
+    }
+
+    /// `batch` itself, or, when its export would be larger than `max_file_bytes`, its items in
+    /// smaller batches (`{id}-1of{n}`, `{id}-2of{n}`, …) whose exports are each within the
+    /// limit. The split depends on the items alone, so a retry finds the files it wrote.
+    fn parts(&self, batch: &Batch) -> Result<Vec<Batch>, DeliveryError> {
+        if self.fits(batch) {
+            return Ok(vec![batch.clone()]);
+        }
+        let part = |id: String, items: &[DeliveryItem]| Batch {
+            id,
+            destination: batch.destination.clone(),
+            attempt: batch.attempt,
+            items: items.to_vec(),
+        };
+        let mut parts: Vec<&[DeliveryItem]> = Vec::new();
+        let mut todo = vec![batch.items.as_slice()];
+        while let Some(items) = todo.pop() {
+            // A template may name the batch id: size with the longest numbers a part can get.
+            let most = batch.items.len();
+            if self.fits(&part(format!("{}-{most}of{most}", batch.id), items)) {
+                parts.push(items);
+            } else if items.len() > 1 {
+                let (first, second) = items.split_at(items.len() / 2);
+                todo.push(second);
+                todo.push(first);
+            } else {
+                return Err(local("an item alone exceeds packages.max_file_bytes"));
+            }
+        }
+        let total = parts.len();
+        Ok((1..)
+            .zip(parts)
+            .map(|(n, items): (usize, _)| part(format!("{}-{n}of{total}", batch.id), items))
+            .collect())
+    }
+
+    /// Removes what a batch without a package left: its export and a half-written package.
+    async fn discard(&self, batch: &Batch) {
+        let Some(id) = file_id(batch) else {
+            return;
+        };
+        let name = format!("{}-{id}.package.tar", self.prefix);
+        if tokio::fs::try_exists(self.directory.join(&name))
+            .await
+            .unwrap_or(true)
+        {
+            return;
+        }
+        for file in [
+            format!("{}-{id}.{}", self.prefix, self.ext),
+            format!(".{name}.tmp"),
+        ] {
+            let path = self.directory.join(file);
+            if let Err(e) = tokio::fs::remove_file(&path).await
+                && e.kind() != std::io::ErrorKind::NotFound
+                && tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file())
+            {
+                tracing::warn!(error = %e.kind(), "an export without its package could not be removed");
+            }
         }
     }
 
@@ -203,9 +279,22 @@ impl Sink for PackagedFileSink {
 
     fn deliver<'a>(&'a self, batch: &'a Batch) -> BoxFuture<'a, Result<Receipt, DeliveryError>> {
         Box::pin(async move {
-            let receipt = self.inner.deliver(batch).await?;
-            self.package(batch).await?;
-            Ok(receipt)
+            let mut total = Receipt::new(None, 0, 0, 0);
+            for part in self.parts(batch)? {
+                let receipt = self.inner.deliver(&part).await?;
+                if let Err(e) = self.package(&part).await {
+                    self.discard(&part).await;
+                    return Err(e);
+                }
+                total.requests = total.requests.saturating_add(receipt.requests);
+                total.items = total.items.saturating_add(receipt.items);
+                total.filtered = total.filtered.saturating_add(receipt.filtered);
+                total.bytes = total.bytes.saturating_add(receipt.bytes);
+            }
+            Ok(total)
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

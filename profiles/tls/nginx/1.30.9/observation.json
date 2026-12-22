@@ -1,0 +1,269 @@
+{
+  "schema": "rsh-lab/tls-observation@1",
+  "tool": "rsh-lab 0.1.0",
+  "observed_at": "2026-12-22T00:40:43Z",
+  "sni": "www.northwind-trading.example",
+  "versions": [
+    "tls1.3",
+    "tls1.2"
+  ],
+  "tls13_suites": {
+    "values": [
+      "TLS_AES_128_GCM_SHA256",
+      "TLS_AES_256_GCM_SHA384",
+      "TLS_CHACHA20_POLY1305_SHA256"
+    ],
+    "preference": "client"
+  },
+  "legacy_suites": {
+    "values": [
+      "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+      "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+      "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+      "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+      "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+      "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
+      "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384",
+      "TLS_RSA_WITH_AES_128_GCM_SHA256",
+      "TLS_RSA_WITH_AES_256_GCM_SHA384",
+      "TLS_RSA_WITH_AES_128_CBC_SHA",
+      "TLS_RSA_WITH_AES_256_CBC_SHA",
+      "TLS_RSA_WITH_AES_128_CBC_SHA256",
+      "TLS_RSA_WITH_AES_256_CBC_SHA256",
+      "0xc09c",
+      "0xc09d",
+      "TLS_RSA_WITH_CAMELLIA_128_CBC_SHA",
+      "TLS_RSA_WITH_CAMELLIA_256_CBC_SHA",
+      "0xc050",
+      "0xc051",
+      "0xc060",
+      "0xc061",
+      "0xc076",
+      "0xc077"
+    ],
+    "preference": "client"
+  },
+  "tls13_without_suite_falls_back": false,
+  "groups": {
+    "values": [
+      "X25519MLKEM768",
+      "x25519",
+      "secp256r1",
+      "secp384r1",
+      "secp521r1",
+      "x448",
+      "ffdhe2048",
+      "ffdhe3072"
+    ],
+    "preference": "server"
+  },
+  "signature_schemes": {
+    "values": [
+      "rsa_pss_rsae_sha256",
+      "rsa_pss_rsae_sha384",
+      "rsa_pss_rsae_sha512",
+      "rsa_pkcs1_sha256",
+      "rsa_pkcs1_sha384",
+      "rsa_pkcs1_sha512"
+    ],
+    "preference": "client"
+  },
+  "missing_signature_algorithms": "refuse",
+  "legacy_hello": {
+    "extensions": [
+      {
+        "type": 65281
+      },
+      {
+        "type": 0
+      },
+      {
+        "type": 11,
+        "data": "03000102"
+      },
+      {
+        "type": 35
+      },
+      {
+        "type": 16,
+        "data": "0003026832"
+      },
+      {
+        "type": 23
+      }
+    ],
+    "session_id": {
+      "mode": "empty"
+    },
+    "session_id_without_ticket": {
+      "mode": "random",
+      "length": 32
+    },
+    "unix_time_random": false,
+    "bare_hello": {
+      "kind": "alert",
+      "level": 2,
+      "description": 40
+    },
+    "unoffered_extensions": null,
+    "empty_extensions_block": null
+  },
+  "tls13_hello": [
+    {
+      "type": 43
+    },
+    {
+      "type": 51
+    }
+  ],
+  "retry": {
+    "extensions": [
+      {
+        "type": 43
+      },
+      {
+        "type": 51
+      }
+    ],
+    "cookie_len": 0,
+    "prefer_server_group": true
+  },
+  "encrypted_extensions": [
+    {
+      "type": 0
+    },
+    {
+      "type": 10,
+      "data": "001011ec001d0017001e0018001901000101"
+    },
+    {
+      "type": 16,
+      "data": "0003026832"
+    }
+  ],
+  "alpn": {
+    "protocols": [
+      "h2",
+      "http/1.1",
+      "http/1.0"
+    ],
+    "preference": "server",
+    "no_overlap": {
+      "kind": "alert",
+      "level": 2,
+      "description": 120
+    }
+  },
+  "names": {
+    "unknown": {
+      "kind": "hello",
+      "version": "tls1.2"
+    },
+    "acked": true,
+    "acked_unknown": true
+  },
+  "downgrade_sentinel": true,
+  "honors_fallback_scsv": true,
+  "reactions": {
+    "unsupported_version": {
+      "kind": "alert",
+      "level": 2,
+      "description": 70
+    },
+    "inappropriate_fallback": {
+      "kind": "alert",
+      "level": 2,
+      "description": 86
+    },
+    "not_tls": {
+      "kind": "other",
+      "start": "HTTP/1.1 400 Bad Request\\r\\nServer: nginx/1.30.9\\r\\nDate: Tue, 22 De"
+    },
+    "sslv2_hello": {
+      "kind": "alert",
+      "level": 2,
+      "description": 70
+    },
+    "malformed_hello": {
+      "kind": "alert",
+      "level": 2,
+      "description": 50
+    },
+    "no_common_cipher": {
+      "kind": "alert",
+      "level": 2,
+      "description": 40
+    },
+    "no_common_group": {
+      "kind": "alert",
+      "level": 2,
+      "description": 40
+    },
+    "no_common_signature": {
+      "kind": "alert",
+      "level": 2,
+      "description": 40
+    },
+    "no_null_compression": {
+      "kind": "alert",
+      "level": 2,
+      "description": 47
+    },
+    "unexpected_message": {
+      "kind": "alert",
+      "level": 2,
+      "description": 10
+    },
+    "record_overflow": {
+      "kind": "alert",
+      "level": 2,
+      "description": 22
+    },
+    "bad_record": {
+      "kind": "other",
+      "start": "HTTP/1.1 400 Bad Request\\r\\nServer: nginx/1.30.9\\r\\nDate: Tue, 22 De"
+    },
+    "missing_extension": {
+      "kind": "alert",
+      "level": 2,
+      "description": 109
+    }
+  },
+  "sessions": {
+    "tls12_ticket_lifetime_hint": 300,
+    "tls12_ticket_len": 224,
+    "tls12_ticket_resumption": true,
+    "tls12_session_id_resumption": false,
+    "tls12_renews_ticket": false,
+    "tls12_other_name": true,
+    "tls13_tickets": 2,
+    "tls13_ticket_lifetime": 300,
+    "tls13_ticket_nonce_len": 8,
+    "tls13_ticket_len": 256,
+    "tls13_resumption": true,
+    "tls13_tickets_on_resumption": 1,
+    "tls13_other_name": true,
+    "tls13_chain_bounded": null
+  },
+  "framing": {
+    "tls12_coalesced": false,
+    "tls13_coalesced": false,
+    "tls12_one_read": true,
+    "tls13_one_read": true,
+    "compat_ccs": "always"
+  },
+  "certificates": [
+    "MIID9DCCAtygAwIBAgITApH/GBzGkHaKyUlFWMatEJUtWjANBgkqhkiG9w0BAQsFADBmMQswCQYDVQQGEwJHQjEPMA0GA1UEBwwGTG9uZG9uMR4wHAYDVQQKDBVOb3J0aHdpbmQgVHJhZGluZyBMdGQxJjAkBgNVBAMMHXd3dy5ub3J0aHdpbmQtdHJhZGluZy5leGFtcGxlMB4XDTI2MTIyMjAwMzU0OFoXDTI5MDMyNjAwMzU0OFowZjELMAkGA1UEBhMCR0IxDzANBgNVBAcMBkxvbmRvbjEeMBwGA1UECgwVTm9ydGh3aW5kIFRyYWRpbmcgTHRkMSYwJAYDVQQDDB13d3cubm9ydGh3aW5kLXRyYWRpbmcuZXhhbXBsZTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALfGmLIIWrOQdbGzONvX/vvrYNycxmnYyZIJHqZJvBK/YrWZ52IABBwD2I4BFEc1vk8H7R+zZvd3s9b72yVQ0U7nde5BiH6uuKxu4M2GdTrJN7K0juUxlPFwMRLHBK/b6I016Vt2vvXIMI/pMskQHYQveuIsP59JH3fRys7XZjPcMCOd1i88RTbBXnaD14gcpHlG3hyUS7s751t8QT93Dx1ipS/An+3nr3zoQYizvufTcQF1A+JKW1kpjJaJ7ZzGeVGj2jGAP8D7SPvFInoaTwZD5WcucubuqSaxwh3XkBaOJxIBZV/fvZlQYFgSVqMI/Ww6HawfGp7grdr30QaA5+ECAwEAAaOBmjCBlzBDBgNVHREEPDA6gh13d3cubm9ydGh3aW5kLXRyYWRpbmcuZXhhbXBsZYIZbm9ydGh3aW5kLXRyYWRpbmcuZXhhbXBsZTAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIFoDATBgNVHSUEDDAKBggrBgEFBQcDATAdBgNVHQ4EFgQUFl6m6kZFdC+uMLzZwLKrLbsxhDYwDQYJKoZIhvcNAQELBQADggEBADt5PRJ97/l6cCh1TZgz0hWMOG2ULrGJrTpMQDobzMXlXL+fpVA7e65lGNYgwSmWFrX4ZL/nKIO6MI7hl55Bk0bToK4LxA4wRTY7iFcP0WqMbts+XB8OrXQtovp5QKaXTKtG6NjFLvOn/tlCB0GuRxpl6vvEr91iIqbbdl0GNQ4e8e3uI8w8/mxjsguAqdwDoViSpjRxTh/OdL8czxckkNcC03Si3q5ETzSPBYy7XYcvi3YmFYgNnGQNGiBCb/kyaxkOaXkuXSu5Pl+S7X6Uzb6bA+7UsNFgWefFoGEzzcsstjcbe2nY1o5Cb1lCfyp9hzkJiEdI7uljbc9A5fYNTBQ="
+  ],
+  "unknown": [
+    "reactions.bad_record_mac: not probed",
+    "reactions.bad_key_exchange: not probed",
+    "reactions.bad_finished: not probed",
+    "reactions.timeout: not probed",
+    "sessions.tls13_ticket_use: a ticket was not offered twice",
+    "sessions.tls13_ticket_age_tolerance_ms: not probed",
+    "sessions.tls13_session_lifetime: learning it takes 1.5 ticket lifetimes (lifetime_wait)",
+    "records.max_fragment: the flights seen were too small to show it",
+    "post_handshake: renegotiation and heartbeats are not probed"
+  ]
+}

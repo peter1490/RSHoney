@@ -492,11 +492,27 @@ pub fn ttl_statements(o: &EventsSchemaOptions) -> Vec<DdlStatement> {
             None => format!("ALTER TABLE {} REMOVE TTL", ident(&spec.table(&o.table))),
         };
         out.push(DdlStatement {
-            label: format!("rollup.{}.ttl", spec.suffix),
+            label: rollup_ttl_label(spec),
             sql,
         });
     }
     out
+}
+
+fn rollup_ttl_label(spec: &RollupSpec) -> String {
+    format!("rollup.{}.ttl", spec.suffix)
+}
+
+/// The table of a [`ttl_statements`] entry that removes a TTL, `None` when the entry sets one.
+/// Removing the TTL of a table that has none is an error on the server.
+pub(crate) fn removed_ttl_table(o: &EventsSchemaOptions, st: &DdlStatement) -> Option<String> {
+    Rollup::ALL
+        .into_iter()
+        .map(Rollup::spec)
+        .find(|spec| {
+            spec.retention.days(&o.retention).is_none() && rollup_ttl_label(spec) == st.label
+        })
+        .map(|spec| spec.table(&o.table))
 }
 
 /// SHA-256 over the generated statements: identifies the schema in `rsh_schema_version`.

@@ -1,0 +1,169 @@
+//! Passwords written in statements go out as credentials and appear nowhere else in the
+//! events.
+
+mod common;
+
+use common::*;
+use rsh_base::{AuthDecision, CapturedSecret};
+use rsh_proto_mysql::{MyEvent, MyEventKind, PasswordPath};
+use serde_json::Value;
+
+/// Every text an event carries, byte arrays (statement and parameter bytes) included.
+fn texts(v: &Value, out: &mut Vec<Vec<u8>>) {
+    match v {
+        Value::String(s) => out.push(s.clone().into_bytes()),
+        Value::Array(a) => {
+            let bytes: Option<Vec<u8>> = a
+                .iter()
+                .map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect();
+            match bytes {
+                Some(b) => out.push(b),
+                None => a.iter().for_each(|x| texts(x, out)),
+            }
+        }
+        Value::Object(o) => o.values().for_each(|x| texts(x, out)),
+        _ => {}
+    }
+}
+
+/// (account, password) of the credentials a statement produced.
+fn captured(events: &[MyEvent]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            MyEventKind::Credential {
+                credential,
+                decision,
+                verified,
+                path: Some(PasswordPath::Statement),
+            } => {
+                assert_eq!(credential.mechanism, "mysql_statement");
+                assert_eq!(*decision, AuthDecision::Reject);
+                assert_eq!(*verified, None);
+                let secret = match &credential.secret {
+                    CapturedSecret::Plaintext { password } => password.clone(),
+                    other => panic!("{other:?}"),
+                };
+                Some((credential.username.clone().unwrap_or_default(), secret))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_only_in_credentials(events: &[MyEvent], passwords: &[&str]) {
+    for e in events {
+        if matches!(e.kind, MyEventKind::Credential { .. }) {
+            continue;
+        }
+        let mut found = Vec::new();
+        texts(&serde_json::to_value(&e.kind).unwrap(), &mut found);
+        for t in &found {
+            for pw in passwords {
+                assert!(
+                    !t.windows(pw.len()).any(|w| w == pw.as_bytes()),
+                    "{pw} in {:?}",
+                    e.kind
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn text_statements() {
+    let caps = cap::BASE | cap::DEPRECATE_EOF | cap::MULTI_STATEMENTS;
+    let h = start(Opts::new(alpha()));
+    let Harness {
+        client, task, log, ..
+    } = h;
+    let mut raw = Raw::new(client);
+    let (_, last) = login(&mut raw, caps, "admin", "s3cret", Some("app")).await;
+    assert_eq!(last[0], 0);
+    for sql in [
+        "ALTER USER 'bob'@'%' IDENTIFIED BY 'Pw-alter-1'",
+        // The second statement is never reached if the first one fails; its password is
+        // still taken.
+        "SET PASSWORD = 'Pw-set-2'; SET PASSWORD FOR 'carol' = 'Pw-set-3'",
+        "CHANGE REPLICATION SOURCE TO SOURCE_USER='repl', SOURCE_PASSWORD='Pw-repl-4'",
+        "SELECT sys_exec('id') INTO OUTFILE 'x' ; CREATE USER e IDENTIFIED BY 'Pw-tgt-5'",
+        "PREPARE s FROM 'CREATE USER deep IDENTIFIED BY ''Pw-deep-6'''",
+    ] {
+        raw.query1(caps, sql).await;
+    }
+    let (_, events) = finish_parts(raw.s, task, log).await;
+    let got = captured(&events);
+    let want: Vec<(String, String)> = [
+        ("bob", "Pw-alter-1"),
+        ("admin", "Pw-set-2"),
+        ("carol", "Pw-set-3"),
+        ("repl", "Pw-repl-4"),
+        ("e", "Pw-tgt-5"),
+        ("deep", "Pw-deep-6"),
+    ]
+    .iter()
+    .map(|(a, p)| ((*a).to_owned(), (*p).to_owned()))
+    .collect();
+    assert_eq!(got, want);
+    // The statements are still recorded, with the password's place marked.
+    let shown = events.iter().any(|e| {
+        matches!(&e.kind, MyEventKind::Statement { raw, .. }
+            if raw == b"ALTER USER 'bob'@'%' IDENTIFIED BY '<redacted>'")
+    });
+    assert!(shown, "{events:?}");
+    assert_only_in_credentials(
+        &events,
+        &[
+            "Pw-alter-1",
+            "Pw-set-2",
+            "Pw-set-3",
+            "Pw-repl-4",
+            "Pw-tgt-5",
+            "Pw-deep-6",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn prepared_statements_and_bound_values() {
+    let caps = cap::BASE | cap::MULTI_STATEMENTS;
+    let h = start(Opts::new(beta()));
+    let Harness {
+        client, task, log, ..
+    } = h;
+    let mut raw = Raw::new(client);
+    let (_, last) = login(&mut raw, caps, "legacy", "oldpass", Some("inventory")).await;
+    assert_eq!(last[0], 0);
+
+    let mut p = vec![0x16];
+    p.extend_from_slice(b"UPDATE accounts SET password='Pw-lit-7' WHERE password=?");
+    raw.command(&p).await;
+    let ok = raw.read_payload().await;
+    assert_eq!(ok[0], 0, "prepare refused: {:?}", parse_err(&ok));
+    let id = u32::from_le_bytes([ok[1], ok[2], ok[3], ok[4]]);
+    // One parameter definition and its terminator.
+    raw.read_payload().await;
+    raw.read_payload().await;
+
+    let mut p = vec![0x17];
+    p.extend_from_slice(&id.to_le_bytes());
+    p.push(0);
+    p.extend_from_slice(&1u32.to_le_bytes());
+    p.push(0); // NULL bitmap
+    p.push(1); // types follow
+    p.extend_from_slice(&[0xfd, 0]); // VAR_STRING
+    lenenc_str(&mut p, b"Pw-bound-8");
+    raw.command(&p).await;
+    raw.read_payload().await;
+
+    let (_, events) = finish_parts(raw.s, task, log).await;
+    assert_eq!(
+        captured(&events),
+        [
+            ("legacy".to_owned(), "Pw-lit-7".to_owned()),
+            ("legacy".to_owned(), "Pw-bound-8".to_owned()),
+        ]
+    );
+    assert_only_in_credentials(&events, &["Pw-lit-7", "Pw-bound-8"]);
+}

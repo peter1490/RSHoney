@@ -25,7 +25,11 @@ SecureBits=noroot-locked
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadOnlyPaths={{ sensor_config_dir }} {{ sensor_state_dir }}
+ReadOnlyPaths={{ sensor_config_dir }}
+# The last signed desired state and kill list are kept in the state directory;
+# the tunnel key in it is not the service's to change.
+ReadWritePaths={{ sensor_state_dir }}
+ReadOnlyPaths=-{{ sensor_key_file }}
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
@@ -35,7 +39,8 @@ ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
-ProcSubset=pid
+# No ProcSubset=pid: rsh-edge reads /proc/net/route and /proc/net/ipv6_route so
+# that its own gateway is never treated as a decoy.
 RestrictAddressFamilies=AF_PACKET AF_NETLINK AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 RestrictRealtime=yes
@@ -50,6 +55,9 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@mount @debug @reboot @swap @cpu-emulation @obsolete @raw-io @module @clock
 MemoryMax={{ sensor_memory_max }}
 TasksMax={{ sensor_tasks_max }}
+# No core dump: the process holds the tunnel key and captured packets.
+# 1, not 0: with 0 the kernel still pipes a dump to a core_pattern program.
+LimitCORE=1
 
 [Install]
 WantedBy=multi-user.target

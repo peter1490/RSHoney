@@ -15,6 +15,10 @@ pub(crate) struct Declare {
     pub hold: bool,
     /// Byte offset of the query in the tokenised text.
     pub query_start: usize,
+    /// Byte offset just past the first token of the query.
+    pub query_token_end: usize,
+    /// The text after `FOR` starts like a query, the only thing the grammar takes there.
+    pub is_query: bool,
 }
 
 /// How many rows.
@@ -195,13 +199,19 @@ fn parse_declare(toks: &[Token]) -> Option<Declare> {
     if !toks.get(i)?.is_word("for") {
         return None;
     }
-    let query_start = toks.get(i + 1)?.span.start;
+    let first = toks.get(i + 1)?;
+    let is_query = first.is_punct("(")
+        || ["select", "values", "with", "table"]
+            .iter()
+            .any(|w| first.is_word(w));
     Some(Declare {
         name,
         binary,
         scroll,
         hold,
-        query_start,
+        query_start: first.span.start,
+        query_token_end: first.span.end,
+        is_query,
     })
 }
 
@@ -212,8 +222,49 @@ pub(crate) struct Motion {
     pub rows: Vec<usize>,
     /// New position (0 before the first row, `n + 1` after the last).
     pub position: usize,
-    /// The motion goes backwards at some point.
-    pub backward: bool,
+}
+
+/// Why a cursor declared without `SCROLL` refuses a motion. The reference has two places
+/// that refuse: the executor, when rows would be read backwards, and the portal rewind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Violation {
+    Backward,
+    Rewind,
+}
+
+/// Whether a forward-only cursor at `pos` over `n` rows refuses `direction`
+/// (`fetch`: `FETCH` rather than `MOVE`).
+pub(crate) fn scroll_violation(
+    direction: Direction,
+    pos: usize,
+    n: usize,
+    fetch: bool,
+) -> Option<Violation> {
+    let pos = pos.min(n.saturating_add(1));
+    let on_row = (1..=n).contains(&pos);
+    match direction {
+        // Re-reading the current row steps back and forth.
+        Direction::Forward(Count::N(0)) | Direction::Relative(0) => {
+            (fetch && on_row).then_some(Violation::Backward)
+        }
+        Direction::Forward(Count::N(k)) if k < 0 => Some(Violation::Backward),
+        Direction::Forward(_) => None,
+        Direction::Backward(Count::N(0)) => fetch.then_some(Violation::Backward),
+        Direction::Backward(Count::N(k)) if k < 0 => None,
+        Direction::Backward(_) => Some(Violation::Backward),
+        Direction::Absolute(k) if k > 0 => {
+            let k = clamp(k);
+            // The reference rewinds to the start when that is nearer than the position.
+            if k - 1 <= pos.min(n) / 2 {
+                (pos > 0).then_some(Violation::Rewind)
+            } else {
+                (k <= pos).then_some(Violation::Backward)
+            }
+        }
+        Direction::Absolute(0) => (pos > 0).then_some(Violation::Rewind),
+        Direction::Absolute(_) => Some(Violation::Backward),
+        Direction::Relative(k) => (k < 0).then_some(Violation::Backward),
+    }
 }
 
 fn clamp(v: i64) -> usize {
@@ -243,7 +294,6 @@ pub(crate) fn motion(direction: Direction, pos: usize, n: usize) -> Motion {
         | Direction::Relative(0) => Motion {
             rows: current(pos),
             position: pos,
-            backward: false,
         },
         Direction::Forward(c) => {
             let k = match c {
@@ -253,10 +303,11 @@ pub(crate) fn motion(direction: Direction, pos: usize, n: usize) -> Motion {
             let target = pos.saturating_add(k);
             let last = target.min(n);
             let rows = ((pos + 1)..=last).collect();
+            // `ALL` runs off the end even when the count is exact.
+            let past = target > n || c == Count::All;
             Motion {
                 rows,
-                position: if target > n { end } else { target },
-                backward: false,
+                position: if past { end } else { target },
             }
         }
         Direction::Backward(c) => {
@@ -270,7 +321,6 @@ pub(crate) fn motion(direction: Direction, pos: usize, n: usize) -> Motion {
             Motion {
                 rows,
                 position: target,
-                backward: true,
             }
         }
         Direction::Absolute(k) if k > 0 => {
@@ -279,20 +329,17 @@ pub(crate) fn motion(direction: Direction, pos: usize, n: usize) -> Motion {
                 Motion {
                     rows: Vec::new(),
                     position: end,
-                    backward: false,
                 }
             } else {
                 Motion {
                     rows: vec![target],
                     position: target,
-                    backward: target <= pos,
                 }
             }
         }
         Direction::Absolute(0) => Motion {
             rows: Vec::new(),
             position: 0,
-            backward: pos > 0,
         },
         Direction::Absolute(k) => {
             let back = clamp(k.saturating_neg());
@@ -300,14 +347,12 @@ pub(crate) fn motion(direction: Direction, pos: usize, n: usize) -> Motion {
                 Motion {
                     rows: Vec::new(),
                     position: 0,
-                    backward: true,
                 }
             } else {
                 let target = end - back;
                 Motion {
                     rows: vec![target],
                     position: target,
-                    backward: true,
                 }
             }
         }
@@ -317,13 +362,11 @@ pub(crate) fn motion(direction: Direction, pos: usize, n: usize) -> Motion {
                 Motion {
                     rows: Vec::new(),
                     position: end,
-                    backward: false,
                 }
             } else {
                 Motion {
                     rows: vec![target],
                     position: target,
-                    backward: false,
                 }
             }
         }
@@ -333,14 +376,12 @@ pub(crate) fn motion(direction: Direction, pos: usize, n: usize) -> Motion {
                 Motion {
                     rows: Vec::new(),
                     position: 0,
-                    backward: true,
                 }
             } else {
                 let target = pos - back;
                 Motion {
                     rows: current(target),
                     position: target,
-                    backward: true,
                 }
             }
         }

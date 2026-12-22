@@ -1,0 +1,7 @@
+# Where the observation in this directory was taken.
+reference: lab/refs/nginx-1.30.9
+variant: a
+image: "nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce"
+address: "127.0.0.1:18001"   # the lab gateway, byte for byte
+observed_at: "2026-12-22T00:40:43Z"
+tool: "rsh-lab 0.1.0"

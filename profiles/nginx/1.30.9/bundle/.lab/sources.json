@@ -25,7 +25,22 @@
       "detector_hits": 0,
       "consistency_contradictions": 0,
       "fingerprints_equal": true,
-      "timing_test": true
+      "timing_test": true,
+      "held_out_parity": 1.0
+    },
+    "forms": {
+      "enabled": true,
+      "body_classes": [
+        0,
+        1024,
+        65536,
+        1048576,
+        16777216,
+        1073741824
+      ]
+    },
+    "miss": {
+      "answer": "http-core/get-404-fixed"
     },
     "leftover_min_len": 4,
     "idle_close_ms": 1000
@@ -35,9 +50,18 @@
       "set": "http-core",
       "version": 1,
       "sha256": "e9d00f8e0e516b20b534524bf859933f95af908299ccb4a59e207f114c40e624",
-      "analysis": "lab/out/work/analysis.json",
+      "analysis": "lab/out/work/nginx-1.30.9/analysis-http-core.json",
       "captures": [
-        "lab/out/captures/nginx-1.30.9-A-immediate-20261215T152831Z-7284"
+        "lab/out/captures/nginx-1.30.9-A-immediate-20261222T043725Z-91cd"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "version": 1,
+      "sha256": "89250795b0d3683cae2c4403fa6c2abc5adfbbbdcdfae64143fb0da1d01956cb",
+      "analysis": "lab/out/work/nginx-1.30.9/analysis-http-forms.json",
+      "captures": [
+        "lab/out/captures/nginx-1.30.9-A-immediate-20261222T050107Z-0e03"
       ]
     }
   ]

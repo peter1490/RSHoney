@@ -7,7 +7,7 @@ use rsh_base::Env;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
-use crate::codes::{AlertDescription, content, level};
+use crate::codes::{AlertDescription, alert, content, level};
 use crate::error::TlsErrorKind;
 use crate::hello::ClientHelloInfo;
 use crate::persona::{Reaction, RecordVersionRule, TlsPersona};
@@ -83,6 +83,8 @@ pub(crate) struct Conn<'a, S> {
     pub version: Option<u16>,
     /// Version of the client's first record header.
     pub client_record_version: Option<u16>,
+    /// `legacy_version` of the client's first hello, once read.
+    pub hello_version: Option<u16>,
     /// Plaintext handshake bytes awaiting reassembly.
     pub hs_buf: Vec<u8>,
     /// Handshake transcript (messages with headers).
@@ -115,6 +117,7 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             write: DirState::default(),
             version: None,
             client_record_version: None,
+            hello_version: None,
             hs_buf: Vec::new(),
             transcript: Vec::new(),
             records_read: 0,
@@ -142,6 +145,19 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             },
             &self.reactions().bad_record,
         )
+    }
+
+    /// Fails as `rule` says, when the persona has one that does not say to carry on.
+    fn rule(&self, rule: &Option<Reaction>, reason: &str) -> Result<(), Fail> {
+        match rule {
+            Some(r) if *r != Reaction::Continue => Err(Fail::react(
+                TlsErrorKind::BadRecord {
+                    reason: reason.to_owned(),
+                },
+                r,
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn record_overflow(&self, reason: &str) -> Fail {
@@ -196,6 +212,23 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
         Ok(())
     }
 
+    /// Reads an SSL 2.0-compatible ClientHello, whose first two bytes are already buffered:
+    /// the whole record, its two-byte header included.
+    pub(crate) async fn sslv2_record(&mut self) -> Result<Vec<u8>, Fail> {
+        self.need(2).await?;
+        let len = match self.rbuf.get(..2) {
+            Some(&[high, low]) => usize::from(u16::from_be_bytes([high & 0x7f, low])),
+            _ => return Err(self.bad_record("short header")),
+        };
+        if len > usize::from(self.persona.limits.max_record_len) {
+            return Err(self.record_overflow("record too long"));
+        }
+        let total = len.saturating_add(2);
+        self.need(total).await?;
+        self.records_read = self.records_read.saturating_add(1);
+        Ok(self.rbuf.drain(..total.min(self.rbuf.len())).collect())
+    }
+
     /// Reads and unprotects one record.
     async fn read_record(&mut self) -> Result<Rec, Fail> {
         loop {
@@ -207,7 +240,11 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             let [ctype, vmaj, vmin, l0, l1] = hdr;
             let version = u16::from_be_bytes([vmaj, vmin]);
             let len = usize::from(u16::from_be_bytes([l0, l1]));
-            if !(content::CHANGE_CIPHER_SPEC..=content::HEARTBEAT).contains(&ctype) || vmaj != 3 {
+            let known = (content::CHANGE_CIPHER_SPEC..=content::HEARTBEAT).contains(&ctype);
+            if !known || vmaj != 3 {
+                if vmaj == 3 {
+                    self.rule(&self.reactions().unknown_record_type, "unknown record type")?;
+                }
                 return Err(self.bad_record("invalid record header"));
             }
             if len > usize::from(self.persona.limits.max_record_len) {
@@ -234,7 +271,21 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             }
             // TLS 1.3 allows an unprotected ChangeCipherSpec at any point of the handshake.
             let unprotected_ccs = ctype == content::CHANGE_CIPHER_SPEC && self.read.is_tls13();
-            let (inner, data) = if unprotected_ccs {
+            let mut plain_alert = false;
+            if self.read.is_tls13()
+                && ctype != content::APPLICATION_DATA
+                && ctype != content::CHANGE_CIPHER_SPEC
+            {
+                let reactions = self.reactions();
+                match &reactions.tls13_plaintext_alert {
+                    Some(Reaction::Continue) if ctype == content::ALERT => plain_alert = true,
+                    Some(r) if ctype == content::ALERT => {
+                        self.rule(&Some(r.clone()), "unprotected alert")?;
+                    }
+                    _ => self.rule(&reactions.tls13_plaintext_record, "unprotected record")?,
+                }
+            }
+            let (inner, data) = if unprotected_ccs || plain_alert {
                 (ctype, body)
             } else {
                 match self.read.open_record(ctype, version, &body) {
@@ -258,7 +309,18 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
                     }
                 }
             };
-            if data.is_empty() && inner != content::APPLICATION_DATA {
+            let tls13 = self.version == Some(0x0304);
+            // A persona with a rule for the body of a ChangeCipherSpec sees an empty one too.
+            let judged_ccs = tls13
+                && inner == content::CHANGE_CIPHER_SPEC
+                && self.reactions().tls13_bad_ccs.is_some();
+            if data.is_empty() && inner != content::APPLICATION_DATA && !judged_ccs {
+                if tls13 && inner == content::HANDSHAKE {
+                    self.rule(
+                        &self.reactions().tls13_empty_handshake_record,
+                        "empty handshake record",
+                    )?;
+                }
                 self.empty_records = self.empty_records.saturating_add(1);
                 if self.empty_records > self.persona.limits.max_empty_records {
                     return Err(self.bad_record("too many empty records"));
@@ -320,14 +382,32 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
                     self.hs_buf.extend_from_slice(&rec.data);
                 }
                 content::CHANGE_CIPHER_SPEC => {
+                    if self.version == Some(0x0304)
+                        && rec.data != [1]
+                        && let Some(reaction) = &self.reactions().tls13_bad_ccs
+                    {
+                        self.rule(&Some(reaction.clone()), "bad ChangeCipherSpec")?;
+                        continue;
+                    }
                     if !self.hs_buf.is_empty() || rec.data != [1] {
                         return Err(self.unexpected(rec.ctype, None));
                     }
                     return Ok(Msg::Ccs);
                 }
-                content::ALERT => self.on_alert(&rec.data)?,
+                content::ALERT => {
+                    // With no version yet the ClientHello is still due, also between its
+                    // fragments.
+                    if self.version.is_none() {
+                        self.rule(&self.reactions().alert_before_hello, "alert before hello")?;
+                    }
+                    self.on_alert(&rec.data)?;
+                }
                 content::HEARTBEAT => {
                     // Never answered during the handshake.
+                    self.rule(
+                        &self.reactions().unanswered_heartbeat,
+                        "heartbeat during the handshake",
+                    )?;
                     self.warnings = self.warnings.saturating_add(1);
                     if self.warnings > self.persona.limits.max_warning_alerts {
                         return Err(self.bad_record("too many heartbeat records"));
@@ -344,7 +424,15 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             _ => return Err(self.bad_record("malformed alert")),
         };
         let tls13 = self.version == Some(0x0304);
-        if lvl == level::WARNING && desc != 0 && !tls13 {
+        let mut ignored = lvl == level::WARNING && desc != 0 && !tls13;
+        if tls13
+            && desc == alert::USER_CANCELED
+            && let Some(reaction) = &self.reactions().tls13_user_canceled
+        {
+            self.rule(&Some(reaction.clone()), "user_canceled")?;
+            ignored = true;
+        }
+        if ignored {
             self.warnings = self.warnings.saturating_add(1);
             if self.warnings > self.persona.limits.max_warning_alerts {
                 return Err(self.bad_record("too many warning alerts"));
@@ -381,6 +469,9 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             RecordVersionRule::Negotiated => negotiated.unwrap_or(client),
             RecordVersionRule::ClientRecord => client,
             RecordVersionRule::Fixed(v) => v.0,
+            RecordVersionRule::ClientHello => negotiated
+                .or(self.hello_version.filter(|v| (0x0300..=0x0303).contains(v)))
+                .unwrap_or(client),
         }
     }
 
@@ -503,9 +594,48 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
                 self.drain_for((*linger_ms).min(max_hang)).await;
             }
             Reaction::Hang { max_ms } => self.drain_for((*max_ms).min(max_hang)).await,
+            Reaction::Respond {
+                data,
+                text,
+                linger_ms,
+            } => {
+                self.pending_hs.clear();
+                self.out.clear();
+                let body = data
+                    .as_deref()
+                    .or(text.as_deref().map(str::as_bytes))
+                    .unwrap_or(&[]);
+                let response = render_response(body, rsh_base::unix_seconds(self.env));
+                let fut = async {
+                    let _ = self.io.write_all(&response).await;
+                    let _ = self.io.flush().await;
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(5), fut).await;
+                // Closing with input unread resets the connection, which can cost the peer the
+                // answer: take what has already arrived.
+                self.discard_arrived().await;
+                self.drain_for((*linger_ms).min(max_hang)).await;
+            }
             Reaction::Close | Reaction::Continue => {}
         }
         let _ = tokio::time::timeout(Duration::from_secs(2), self.io.shutdown()).await;
+    }
+
+    /// Reads and discards the input that is already there, without waiting for more.
+    async fn discard_arrived(&mut self) {
+        let mut tmp = [0u8; 4096];
+        for _ in 0..16 {
+            match tokio::time::timeout(Duration::ZERO, self.io.read(&mut tmp)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    let cap = usize::try_from(self.persona.limits.max_captured_bytes)
+                        .unwrap_or(usize::MAX);
+                    let room = cap.saturating_sub(self.captured.len());
+                    self.captured
+                        .extend_from_slice(tmp.get(..n.min(room)).unwrap_or(&[]));
+                }
+                _ => return,
+            }
+        }
     }
 
     /// Reads and discards input until EOF or `ms` elapse.
@@ -532,5 +662,66 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
     /// Hash of the transcript so far.
     pub(crate) fn transcript_hash(&self, alg: crate::crypto::HashAlg) -> Vec<u8> {
         alg.hash(&self.transcript)
+    }
+}
+
+/// Placeholder of [`Reaction::Respond`] for the current time.
+const HTTP_DATE: &[u8] = b"{http_date}";
+
+/// `body` with every [`HTTP_DATE`] replaced by the time `unix` seconds after the epoch.
+fn render_response(body: &[u8], unix: u64) -> Vec<u8> {
+    let date = http_date(unix);
+    let mut out = Vec::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(&first) = rest.first() {
+        if let Some(after) = rest.strip_prefix(HTTP_DATE) {
+            out.extend_from_slice(date.as_bytes());
+            rest = after;
+        } else {
+            out.push(first);
+            rest = rest.get(1..).unwrap_or(&[]);
+        }
+    }
+    out
+}
+
+/// IMF-fixdate (RFC 9110 §5.6.7): `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn http_date(unix: u64) -> String {
+    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let t = i64::try_from(unix)
+        .ok()
+        .and_then(|s| time::OffsetDateTime::from_unix_timestamp(s).ok())
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    let day = DAYS
+        .get(usize::from(t.weekday().number_days_from_monday()))
+        .unwrap_or(&"Mon");
+    let month = MONTHS
+        .get(usize::from(u8::from(t.month()).saturating_sub(1)))
+        .unwrap_or(&"Jan");
+    format!(
+        "{day}, {:02} {month} {:04} {:02}:{:02}:{:02} GMT",
+        t.day(),
+        t.year(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{http_date, render_response};
+
+    /// The date of RFC 9110 §5.6.7's example.
+    #[test]
+    fn http_date_is_imf_fixdate() {
+        assert_eq!(http_date(784_111_777), "Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(
+            render_response(b"a{http_date}b{http_date{}", 0),
+            b"aThu, 01 Jan 1970 00:00:00 GMTb{http_date{}"
+        );
     }
 }

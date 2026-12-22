@@ -8,8 +8,9 @@
 //!   identifiers of RFC 7427 Appendix A.
 //! * IKEv1 main mode, method 3 (and the XAUTH RSA variants the crate already treats as
 //!   signatures, 65005 and 65006): RSA "private key encryption in PKCS #1 format", without
-//!   the hash OID, of `HASH_I` (RFC 2409 §5.1); methods 9 to 11: ECDSA as above, over `HASH_I`
-//!   (RFC 4754 defines the IKEv1 use "in the same way").
+//!   the hash OID, of `HASH_I` (RFC 2409 §5.1); methods 9 to 11: ECDSA as `r ‖ s` with `HASH_I`
+//!   itself as the digest, `HASH_I` being computed with the curve's hash as PRF
+//!   ([`v1_hash_i_prf`]).
 //!
 //! The first certificate (X.509, CERT encoding 4) carries the verifying key; the others are
 //! searched for issuers up to the persona's trust anchors. Only public-key operations run;
@@ -26,7 +27,9 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use spki::{AlgorithmIdentifierOwned, DecodePublicKey};
 use x509_cert::Certificate;
+use x509_cert::ext::pkix::{BasicConstraints, KeyUsage};
 
+use crate::crypto::HashAlg;
 use crate::event::{CertificateInfo, SignatureCheck, SignatureVerdict};
 use crate::persona::{SignatureAnswer, SignatureAuth};
 
@@ -104,6 +107,25 @@ enum Curve {
     P521,
 }
 
+impl Curve {
+    fn name(self) -> &'static str {
+        match self {
+            Curve::P256 => "p256",
+            Curve::P384 => "p384",
+            Curve::P521 => "p521",
+        }
+    }
+
+    /// The hash RFC 4754 pairs with the curve.
+    fn hash(self) -> Hash {
+        match self {
+            Curve::P256 => Hash::Sha256,
+            Curve::P384 => Hash::Sha384,
+            Curve::P521 => Hash::Sha512,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Scheme {
     /// RSASSA-PKCS1-v1_5 with the hash's `DigestInfo`.
@@ -121,6 +143,11 @@ enum Scheme {
         der: bool,
         curve: Option<Curve>,
     },
+    /// IKEv1: ECDSA with `HASH_I` itself as the message digest (`r ‖ s`); `HASH_I` is then
+    /// computed with the curve's hash as PRF ([`v1_hash_i_prf`]).
+    EcdsaPrehashed {
+        curve: Curve,
+    },
 }
 
 impl Scheme {
@@ -135,6 +162,9 @@ impl Scheme {
                 Some(Curve::P521) => format!("ecdsa-p521-{}", hash.name()),
                 None => format!("ecdsa-{}", hash.name()),
             },
+            Scheme::EcdsaPrehashed { curve } => {
+                format!("ecdsa-{}-{}", curve.name(), curve.hash().name())
+            }
         }
     }
 }
@@ -188,7 +218,7 @@ impl Key {
 type Unverified = (SignatureVerdict, String);
 
 macro_rules! ec_verify {
-    ($key:expr, $curve:ident, $hash:expr, $der:expr, $msg:expr, $sig:expr) => {{
+    ($key:expr, $curve:ident, $digest:expr, $der:expr, $sig:expr) => {{
         use $curve::ecdsa::Signature;
         use $curve::ecdsa::signature::hazmat::PrehashVerifier;
         let parsed = if $der {
@@ -197,7 +227,7 @@ macro_rules! ec_verify {
             Signature::from_slice($sig)
         };
         match parsed {
-            Ok(s) => Ok($key.verify_prehash(&$hash.digest($msg), &s).is_ok()),
+            Ok(s) => Ok($key.verify_prehash($digest, &s).is_ok()),
             Err(_) => Err((
                 SignatureVerdict::Malformed,
                 "undecodable ECDSA signature".to_owned(),
@@ -236,11 +266,38 @@ fn verify(key: &Key, scheme: Scheme, msg: &[u8], sig: &[u8]) -> Result<bool, Unv
             };
             Ok(r.is_ok())
         }
-        (_, Scheme::Ecdsa { curve: Some(c), .. }) if key.curve() != Some(c) => mismatch(),
-        (Key::P256(k), Scheme::Ecdsa { hash, der, .. }) => ec_verify!(k, p256, hash, der, msg, sig),
-        (Key::P384(k), Scheme::Ecdsa { hash, der, .. }) => ec_verify!(k, p384, hash, der, msg, sig),
-        (Key::P521(k), Scheme::Ecdsa { hash, der, .. }) => ec_verify!(k, p521, hash, der, msg, sig),
+        (_, Scheme::Ecdsa { curve: Some(c), .. } | Scheme::EcdsaPrehashed { curve: c })
+            if key.curve() != Some(c) =>
+        {
+            mismatch()
+        }
+        (key, Scheme::Ecdsa { hash, der, .. }) => ecdsa_digest(key, &hash.digest(msg), der, sig),
+        (key, Scheme::EcdsaPrehashed { .. }) => ecdsa_digest(key, msg, false, sig),
         _ => mismatch(),
+    }
+}
+
+fn ecdsa_digest(key: &Key, digest: &[u8], der: bool, sig: &[u8]) -> Result<bool, Unverified> {
+    match key {
+        Key::P256(k) => ec_verify!(k, p256, digest, der, sig),
+        Key::P384(k) => ec_verify!(k, p384, digest, der, sig),
+        Key::P521(k) => ec_verify!(k, p521, digest, der, sig),
+        Key::Rsa(_) => Err((
+            SignatureVerdict::BadSignature,
+            "the key type does not match the signature algorithm".to_owned(),
+        )),
+    }
+}
+
+/// The PRF hash of `HASH_I` for an IKEv1 ECDSA method: the curve's, whatever hash the
+/// proposal negotiated (strongSwan, checked in `tests/interop.rs`). `None`: the negotiated
+/// one.
+pub(crate) fn v1_hash_i_prf(method: u64) -> Option<HashAlg> {
+    match method {
+        9 => Some(HashAlg::Sha256),
+        10 => Some(HashAlg::Sha384),
+        11 => Some(HashAlg::Sha512),
+        _ => None,
     }
 }
 
@@ -302,9 +359,13 @@ fn scheme_for(proto: Proto, method: u64, data: &[u8]) -> Result<(Scheme, &[u8]),
         der: false,
         curve: Some(curve),
     };
+    let prehashed = |curve| Scheme::EcdsaPrehashed { curve };
     match (proto, method) {
         (Proto::V2, 1) => Ok((Scheme::RsaPkcs1(Hash::Sha1), data)),
         (Proto::V1, 3 | 65005 | 65006) => Ok((Scheme::RsaRaw, data)),
+        (Proto::V1, 9) => Ok((prehashed(Curve::P256), data)),
+        (Proto::V1, 10) => Ok((prehashed(Curve::P384), data)),
+        (Proto::V1, 11) => Ok((prehashed(Curve::P521), data)),
         (_, 9) => Ok((ecdsa(Hash::Sha256, Curve::P256), data)),
         (_, 10) => Ok((ecdsa(Hash::Sha384, Curve::P384), data)),
         (_, 11) => Ok((ecdsa(Hash::Sha512, Curve::P521), data)),
@@ -365,6 +426,29 @@ fn in_period(c: &Certificate, now_unix: u64) -> bool {
         && now_unix <= v.not_after.to_unix_duration().as_secs()
 }
 
+/// Whether `cert` may have signed a certificate of the path, with `below` intermediate
+/// certificates between it and the end entity (RFC 5280 §6.1.4: a CA by basic constraints,
+/// within its path length, and allowed to sign certificates by its key usage, if it has one).
+/// Trust anchors are the operator's choice and are not held to this.
+fn may_issue(cert: &Certificate, below: usize) -> bool {
+    let tbs = cert.tbs_certificate();
+    let Ok(Some((_, constraints))) = tbs.get_extension::<BasicConstraints>() else {
+        return false;
+    };
+    if !constraints.ca
+        || constraints
+            .path_len_constraint
+            .is_some_and(|n| usize::from(n) < below)
+    {
+        return false;
+    }
+    match tbs.get_extension::<KeyUsage>() {
+        Ok(None) => true,
+        Ok(Some((_, usage))) => usage.key_cert_sign(),
+        Err(_) => false,
+    }
+}
+
 /// The trust anchors of `cfg`: PEM entries (several blocks allowed) or hex DER.
 pub(crate) fn anchors(cfg: &SignatureAuth) -> Result<Vec<Certificate>, String> {
     let mut out = Vec::new();
@@ -409,8 +493,11 @@ fn anchored<'a>(
             }
             return (true, path);
         }
+        let below = path.len().saturating_sub(1);
         let next = rest.iter().enumerate().find(|(i, c)| {
-            !used.get(*i).copied().unwrap_or(true) && signed_by(cur, c, &mut budget)
+            !used.get(*i).copied().unwrap_or(true)
+                && may_issue(c, below)
+                && signed_by(cur, c, &mut budget)
         });
         match next {
             Some((i, c)) => {

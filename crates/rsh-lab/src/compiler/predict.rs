@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rsh_base::{ConnInfo, Env, Transport};
 use rsh_http::ConnPolicy;
-use rsh_profile::{ConnectionDisposition, RequestContext, Runtime};
+use rsh_profile::{ConnectionDisposition, HeadOutcome, Outcome, RequestContext, Runtime};
 
 use crate::capture::model::{BlobRef, ChunkEvent, Dir, OutcomeKind, Party};
 use crate::capture::view::{CaptureMeta, Captures, RunView};
@@ -187,6 +187,8 @@ pub async fn predict(
             condition: m.condition.clone(),
             target: cand_target.clone(),
             corpus: m.corpus.clone(),
+            created_at: m.created_at.clone(),
+            running: m.running.clone(),
         })
         .collect();
     let mut runs: Vec<&RunView> = caps.runs.iter().collect();
@@ -234,18 +236,28 @@ pub async fn predict(
                 conn: &conn,
                 actor: None,
             };
-            // As the engine does: a request that announces a body is first offered on its
-            // head; a route compiled `before_body` that the head selects answers it there.
-            let early = if asks_before_body(&e.view) {
-                runtime.respond_before_body(&head_view(&e.view), &ctx).await
+            // As the engine does: a request that announces a body is checked on its head
+            // first; a route compiled `before_body` that the head selects answers it there,
+            // any other has its `before: body` interim responses written and reads the body.
+            let mut answered_on_head = false;
+            let mut on_head: Vec<u8> = Vec::new();
+            let outcome = if asks_before_body(&e.view) {
+                match runtime.check_head(&head_view(&e.view), &ctx).await {
+                    HeadOutcome::Answer(a) => {
+                        answered_on_head = true;
+                        Outcome::Answer(a.plan)
+                    }
+                    HeadOutcome::Continue(check) => {
+                        for i in check.interim() {
+                            on_head.extend_from_slice(&i.message.wire_bytes());
+                        }
+                        runtime.respond_after_head(&e.view, &ctx, check).await
+                    }
+                }
             } else {
-                None
+                runtime.respond(&e.view, &ctx).await
             };
-            let outcome = match early {
-                Some(a) => rsh_profile::Outcome::Answer(a.plan),
-                None => runtime.respond(&e.view, &ctx).await,
-            };
-            if let rsh_profile::Outcome::Miss(m) = &outcome {
+            if let Outcome::Miss(m) = &outcome {
                 out.misses.push(PredictedMiss {
                     run: r.run.run.clone(),
                     probe: probe.clone(),
@@ -257,8 +269,14 @@ pub async fn predict(
                 end = Some(ConnectionDisposition::Close);
                 break;
             };
-            // The engine's own interim responses, written once the head is read.
-            if let Some(interim) = engine_interim(policy, &e.view) {
+            // Interim responses written once the head is read: the profile's, else the
+            // engine's own (not when the request was answered on its head).
+            let interim = match on_head.is_empty() {
+                false => Some(on_head),
+                true if answered_on_head => None,
+                true => engine_interim(policy, &e.view),
+            };
+            if let Some(interim) = interim {
                 let at = interim_step(r, e).filter(|&s| step.is_none_or(|f| s <= f));
                 if let Some(s) = at.or(step) {
                     per_step.entry(s).or_default().extend_from_slice(&interim);

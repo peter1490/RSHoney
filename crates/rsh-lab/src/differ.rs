@@ -46,6 +46,8 @@ pub struct DiffOptions {
     pub timing_min_samples: usize,
     /// Allowed relative entropy deficit of a random field.
     pub entropy_slack: f64,
+    /// Compare response times. When false no timing test runs and the report says so.
+    pub timing: bool,
 }
 
 impl Default for DiffOptions {
@@ -55,6 +57,7 @@ impl Default for DiffOptions {
             timing_alpha: 0.05,
             timing_min_samples: 3,
             entropy_slack: 0.25,
+            timing: true,
         }
     }
 }
@@ -229,6 +232,9 @@ pub struct DiffReport {
     pub timing_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing_procedure: Option<TimingProcedure>,
+    /// Response times were not compared at all ([`DiffOptions::timing`] off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timing_skipped: bool,
 }
 
 /// Renders a template for humans: literals escaped, fields as `⟨description⟩`.
@@ -1251,7 +1257,11 @@ pub fn diff(an: &Analysis, cand: &Captures, opts: &DiffOptions) -> DiffReport {
                 .extend(r.response_us.iter().copied());
         }
     }
-    let (timing, timing_passed, timing_procedure) = timing_family(&ref_timing, &cand_timing, opts);
+    let (timing, timing_passed, timing_procedure) = if opts.timing {
+        timing_family(&ref_timing, &cand_timing, opts)
+    } else {
+        (Vec::new(), None, None)
+    };
     DiffReport {
         schema: DIFF_SCHEMA.to_owned(),
         tool: format!("rsh-lab {}", env!("CARGO_PKG_VERSION")),
@@ -1283,6 +1293,7 @@ pub fn diff(an: &Analysis, cand: &Captures, opts: &DiffOptions) -> DiffReport {
         timing,
         timing_passed,
         timing_procedure,
+        timing_skipped: !opts.timing,
     }
 }
 

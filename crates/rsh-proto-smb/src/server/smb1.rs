@@ -832,7 +832,8 @@ impl Conn {
                 if outcome != AuthOutcome::Rejected {
                     self.legacy_close_all(None);
                     if l.files.is_some() {
-                        self.legacy_register_session(l.uid, &principal);
+                        let key = session_key.as_deref().map(crate::crypto::session_key16);
+                        self.legacy_register_session(l.uid, &principal, key);
                     }
                 }
                 if outcome != AuthOutcome::Rejected

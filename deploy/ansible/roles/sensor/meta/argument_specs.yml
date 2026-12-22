@@ -55,8 +55,42 @@ argument_specs:
       sensor_key_file:
         type: path
         description: Path of the private key (mode 0600, owned by the service account).
-      sensor_config:
+      sensor_control_url:
+        type: str
+        default: ""
+        description: "Signed desired-state URL (https). Empty: no control plane, and no signed kill switch."
+      sensor_trusted_keys:
         type: dict
+        default: {}
+        description: "Desired-state signing keys {key id: hex public key}."
+      sensor_node_token_ref:
+        type: str
+        description: Secret store reference of this sensor's control-plane token.
+      sensor_control_ca_ref:
+        type: str
+        description: Secret store reference of the CA of the control URL.
+      sensor_control_extra:
+        type: dict
+        default: {}
+        description: Other keys of rsh-edge's `control` section (kill_max_age_secs and so on).
+      sensor_control_section:
+        type: raw
+        description: The control section, derived from sensor_control_url.
+      sensor_decoys:
+        type: list
+        elements: str
+        default: []
+        description: Decoy addresses and prefixes of this sensor (CIDR).
+      sensor_farm_nodes:
+        type: list
+        elements: dict
+        default: []
+        description: "Farm nodes: name, public_key (rsh-edge pubkey of the hub key), endpoint."
+      sensor_config_base:
+        type: dict
+        description: Local SensorConfig (decoys, farm_nodes, capture); override sensor_config for other settings.
+      sensor_config:
+        type: raw
         description: rsh-edge SensorConfig rendered as YAML in host mode (see crates/rsh-edge/src/config.rs).
       sensor_network:
         type: dict

@@ -181,7 +181,7 @@ impl Responder {
         let persona = Arc::clone(&self.persona);
         let natt = sa.v1.as_ref().is_some_and(|s| s.natt_variant.is_some());
         if persona.nat_traversal.port_float && natt && req.peer.ip() == sa.peer.ip() {
-            self.sas.repoint(&sa.key, sa.peer, req.peer);
+            self.sas.repoint(sa.peer, req.peer);
             sa.peer = req.peer;
             sa.local = req.local;
             sa.nat_t_port = req.nat_t_port;
@@ -387,18 +387,19 @@ impl Responder {
         let persona = Arc::clone(&self.persona);
         let rx = &persona.reactions.v1;
         let h = &req.msg.header;
-        let ik = Self::init_key(req.peer, V1, h.initiator_spi);
+        let ik = Self::init_key(req, V1);
         if let Some(k) = self.sas.by_init(&ik)
             && let Some(mut sa) = self.take_sa(&k)
         {
             if sa.last_request == req.ike {
                 self.duplicate(req, out, &mut sa);
-                self.restore_sa(sa);
-                return;
+            } else {
+                // The exchange has gone on since this message: a late repeat of it.
+                self.counters.drop(DropReason::Duplicate);
+                out.outcome = "duplicate:late".into();
             }
-            // A different first message with the same initiator SPI replaces the exchange.
-            self.close(&sa, CloseReason::Deleted);
-            self.discard_sa(sa);
+            self.restore_sa(sa);
+            return;
         }
         let enabled = match h.exchange_type {
             EXCH_MAIN => p1.main_mode,
@@ -501,7 +502,10 @@ impl Responder {
         vids: &[Vec<u8>],
     ) {
         let h = &req.msg.header;
-        let r_spi = self.gen_spi(req.peer, req.local, &h.initiator_spi);
+        let Some(r_spi) = self.fresh_spi(req, V1) else {
+            out.outcome = "dropped:spi_in_use".into();
+            return;
+        };
         let Some(resp_sa) = select::v1_response_sa(p1, client_sa, choice) else {
             return;
         };
@@ -551,6 +555,7 @@ impl Responder {
             frags: None,
             next_frag_id: p1.fragmentation.as_ref().and_then(|f| f.first_fragment_id),
             xauth: None,
+            proved: false,
         }));
         if let Some((wires, delay)) = self.v1_send(req, out, &mut sa, bytes, ResponseKind::V1MainSa)
         {
@@ -658,7 +663,10 @@ impl Responder {
             }
         };
         let nr_b = self.random(p1.nonce_len);
-        let r_spi = self.gen_spi(req.peer, req.local, &h.initiator_spi);
+        let Some(r_spi) = self.fresh_spi(req, V1) else {
+            out.outcome = "dropped:spi_in_use".into();
+            return;
+        };
         let idir = IdV1 {
             id_type: p1.identity.id_type,
             protocol: p1.identity.protocol,
@@ -758,6 +766,7 @@ impl Responder {
             frags: None,
             next_frag_id: p1.fragmentation.as_ref().and_then(|f| f.first_fragment_id),
             xauth: None,
+            proved: false,
         }));
         if let Some((wire, delay)) =
             self.v1_send(req, out, &mut sa, bytes, ResponseKind::V1Aggressive)
@@ -1143,9 +1152,10 @@ impl Responder {
         let identity = self.emit_identity(&conn, IdentitySource::V1Main, idii.id_type, &idii.data);
         let certs = certs_of(&payloads);
         let mut direct: Option<bool> = None;
+        let hash_i_prf = sigauth::v1_hash_i_prf(suite.auth_method).unwrap_or(suite.hash);
         let expected = skeyid
             .as_ref()
-            .map(|s| ikev1::hash_i(suite.hash, s, &phase1_of(sa, &st), &idii_b));
+            .map(|s| ikev1::hash_i(hash_i_prf, s, &phase1_of(sa, &st), &idii_b));
         let credential = if is_v1_psk(suite.auth_method) {
             let hash_i = find_data(&payloads, pt::V1_HASH).unwrap_or_default();
             let fields: [&[u8]; 9] = [
@@ -1160,6 +1170,7 @@ impl Responder {
                 &hash_i,
             ];
             let matches = expected.as_ref().map(|e| *e == hash_i);
+            st.proved = matches == Some(true);
             let c = CapturedCredential {
                 mechanism: "ike-main-psk".into(),
                 username: Some(identity.clone()),
@@ -1193,6 +1204,7 @@ impl Responder {
                 _ => None,
             };
             let matches = check.as_ref().and_then(|c| sigauth::matches(c.verdict));
+            st.proved = matches == Some(true);
             if let (Some(cfg), Some(c)) = (cfg, check.as_ref()) {
                 direct = match sigauth::answer(cfg, c.verdict) {
                     SignatureAnswer::Policy => None,
@@ -1312,12 +1324,9 @@ impl Responder {
                 crackable: Some(ikev1::psk_crack_line(fields)),
             },
         };
-        self.emit_credential(
-            &conn,
-            &credential,
-            expected.map(|e| e == hash_i),
-            Vec::new(),
-        );
+        let matches = expected.map(|e| e == hash_i);
+        st.proved = matches == Some(true);
+        self.emit_credential(&conn, &credential, matches, Vec::new());
         sa.v1 = Some(st);
         self.disarm_retransmit(sa);
         sa.stage = Stage::V1AwaitAuth;
@@ -1326,39 +1335,66 @@ impl Responder {
         true
     }
 
+    /// An informational exchange. Once phase 1 has keys, a DELETE counts only when it is
+    /// encrypted under them and carries a right HASH(1); before that nothing can be, and it
+    /// is taken as it comes.
     fn v1_informational(&mut self, req: &Req<'_>, out: &mut Out, sa: &mut Sa) -> bool {
-        let payloads = match (&req.msg.encrypted_v1, sa.v1.as_ref()) {
-            (None, _) => Some(req.msg.payloads.clone()),
-            (Some(ct), Some(st)) => st.keys.as_ref().and_then(|k| {
-                let iv = ikev1::informational_iv(
-                    st.suite.hash,
-                    &st.last_block,
-                    req.msg.header.message_id,
-                    st.suite.encr.block_len(),
-                );
-                let mut buf = ct.clone();
-                cipher::cbc_decrypt(st.suite.encr, &k.enc_key, &iv, &mut buf).ok()?;
-                let chain = codec::parse_chain(
-                    V1,
-                    req.msg.header.next_payload,
-                    &buf,
-                    codec::HEADER_LEN,
-                    &self.config.limits.codec,
-                );
-                Some(chain.payloads)
-            }),
-            (Some(_), None) => None,
+        let keyed = sa.v1.as_ref().is_some_and(|s| s.keys.is_some());
+        let payloads = match &req.msg.encrypted_v1 {
+            None => Some(req.msg.payloads.clone()),
+            Some(_) => sa.v1.as_ref().and_then(|st| self.v1_protected(req, st)),
         };
         let delete = payloads
             .as_ref()
             .is_some_and(|p| p.iter().any(|x| matches!(x.body, Body::Delete(_))));
-        if delete {
+        // Anyone who saw the cookies can send one in the clear.
+        let trusted = !keyed || req.msg.encrypted_v1.is_some();
+        if delete && trusted {
             out.outcome = "informational:delete".into();
             self.close(sa, CloseReason::Deleted);
             return false;
         }
-        out.outcome = "informational".into();
+        out.outcome = if delete {
+            "informational:unprotected_delete".into()
+        } else {
+            "informational".into()
+        };
         true
+    }
+
+    /// The payloads of an encrypted informational or phase-2 message whose HASH(1) is right:
+    /// only a peer that derived the keys of phase 1 can have made it.
+    pub(crate) fn v1_protected(&self, req: &Req<'_>, st: &V1State) -> Option<Vec<Payload>> {
+        let ct = req.msg.encrypted_v1.as_ref()?;
+        let keys = st.keys.as_ref()?;
+        let msg_id = req.msg.header.message_id;
+        if msg_id == 0 || ct.is_empty() {
+            return None;
+        }
+        let iv = ikev1::informational_iv(
+            st.suite.hash,
+            &st.last_block,
+            msg_id,
+            st.suite.encr.block_len(),
+        );
+        let mut buf = ct.clone();
+        cipher::cbc_decrypt(st.suite.encr, &keys.enc_key, &iv, &mut buf).ok()?;
+        let chain = codec::parse_chain(
+            V1,
+            req.msg.header.next_payload,
+            &buf,
+            codec::HEADER_LEN,
+            &self.config.limits.codec,
+        );
+        let first = chain.payloads.first()?;
+        let (Body::Hash { data }, pt::V1_HASH) = (&first.body, first.payload_type) else {
+            return None;
+        };
+        // HASH(1) covers the payloads after it, without the padding.
+        let end = buf.len().saturating_sub(chain.rest.len());
+        let covered = buf.get(data.len().saturating_add(4)..end)?;
+        let right = ikev1::informational_hash(st.suite.hash, &keys.skeyid_a, msg_id, covered);
+        (right == *data).then_some(chain.payloads)
     }
 
     /// Candidate main-mode keys, per [`MainModePsk`]: the key chosen by address (if any),
@@ -1415,7 +1451,15 @@ impl Responder {
             out.outcome = "xauth:stale_decision".into();
             return true;
         }
-        if accepted && self.v1_xauth_applies(sa) {
+        let harvest = self
+            .persona
+            .ikev1
+            .as_ref()
+            .and_then(|p| p.xauth.as_ref())
+            .is_some_and(|x| x.after_rejected_phase_1)
+            // Without the key the initiator could not read the request, and no gateway sends it.
+            && sa.v1.as_ref().is_some_and(|st| st.proved);
+        if (accepted || harvest) && self.v1_xauth_applies(sa) {
             return self.v1_xauth_start(now, sa, out);
         }
         let persona = Arc::clone(&self.persona);

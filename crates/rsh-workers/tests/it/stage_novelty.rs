@@ -7,6 +7,7 @@ use crate::support;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use attr_support::{attribute_config, findings_of, fixture, http, services, ssh_exec};
 use proptest::prelude::*;
@@ -14,9 +15,11 @@ use rsh_core::{Event, Fidelity, ResponseSource, Severity};
 use rsh_novelty::features::length::LengthBaselines;
 use rsh_novelty::state::{Record, SourceView, StateCounters, StateSnapshot, TemplateView};
 use rsh_novelty::{Millis, NoveltyState};
+use rsh_store::actor_state::{CasActorStateStore, MemoryCasActorStateStore};
 use rsh_workers::harness::{Harness, HarnessBuilder};
 use rsh_workers::sinks::{MemoryDerivedStore, MemoryEventStore, MemoryPublisher};
 use rsh_workers::stage::Services;
+use rsh_workers::stages::novelty::{NoveltyVerdictStore, VERDICTS_NAMESPACE};
 use rsh_workers::state::MemoryStateBackend;
 use serde_json::json;
 
@@ -334,6 +337,97 @@ async fn without_a_section_events_pass_through_unchanged() {
             .keys()
             .all(|k| k.first().map(String::as_str) != Some("novelty"))
     );
+    h.finish().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analyst_verdicts_are_applied_once_and_every_document_is_reached() {
+    let env = support::test_env(29);
+    let docs: Arc<dyn CasActorStateStore> = Arc::new(MemoryCasActorStateStore::new(env.clone()));
+    let state = MemoryStateBackend::new();
+    let mut config = novelty_config();
+    config["verdicts"] = json!({
+        // Two documents a poll, so that the verdict sorts behind the first page.
+        "max_keys_per_poll": 2,
+        "poll_interval_ms": 1000,
+        "unknown_retry_secs": 30,
+    });
+    let harness = || {
+        builder(config.clone())
+            .env(env.clone())
+            .state(state.clone())
+            .services(services().with(NoveltyVerdictStore(docs.clone())))
+            .configure(|c| c.lanes = 1)
+    };
+    let mut h = harness().start().await.unwrap();
+    let sid = support::session_id(&env);
+    let decoy = support::decoy_id(&env);
+    h.send_event(
+        &answered("/remote/login", &sid, "203.0.113.40", &decoy, 1, 1),
+        "farm-1",
+    )
+    .await
+    .unwrap();
+    h.send_event(&missed(PROBE, &sid, "203.0.113.40", &decoy, 2, 2), "farm-1")
+        .await
+        .unwrap();
+    h.settle().await.unwrap();
+    let findings = findings_of(&h.derived(), "novelty");
+    let candidate = findings[0].2["candidate"].as_str().unwrap().to_owned();
+
+    let verdict = |id: &str, candidate: &str| {
+        serde_json::to_vec(&json!({
+            "id": id, "candidate": candidate, "analyst": "analyst-1",
+            "at": 1_797_218_400_000_u64, "label": "dismissed",
+        }))
+        .unwrap()
+    };
+    for (key, value) in [
+        ("a-junk", b"\xff{not json".to_vec()),
+        ("b-misfiled", verdict("another-id", &candidate)),
+        ("c-unknown", verdict("c-unknown", "no-such-candidate")),
+        ("d-verdict", verdict("d-verdict", &candidate)),
+    ] {
+        docs.put(VERDICTS_NAMESPACE, key, value.into(), None)
+            .await
+            .unwrap();
+    }
+    let poll = async |h: &Harness| {
+        env.advance(Duration::from_secs(2));
+        h.tick().await.unwrap();
+        h.checkpoint().await.unwrap();
+    };
+    for _ in 0..6 {
+        poll(&h).await;
+    }
+    assert_eq!(counter(&h, "verdicts_applied"), 1);
+    assert_eq!(counter(&h, "verdicts_malformed"), 2);
+    assert_eq!(counter(&h, "verdicts_skipped"), 2);
+    assert_eq!(counter(&h, "verdicts_not_held"), 0, "still waiting");
+    env.advance(Duration::from_secs(30));
+    for _ in 0..4 {
+        poll(&h).await;
+    }
+    assert_eq!(counter(&h, "verdicts_not_held"), 1);
+    assert_eq!(counter(&h, "verdicts_applied"), 1);
+    assert_eq!(counter(&h, "verdicts_duplicate"), 0);
+    h.finish().await.unwrap();
+
+    // The settled keys come back with the engine that holds their effect: nothing is read,
+    // applied or counted again.
+    let h = harness().start().await.unwrap();
+    for _ in 0..6 {
+        poll(&h).await;
+    }
+    for name in [
+        "verdicts_applied",
+        "verdicts_skipped",
+        "verdicts_duplicate",
+        "verdicts_not_held",
+        "verdicts_store_errors",
+    ] {
+        assert_eq!(counter(&h, name), 0, "{name}");
+    }
     h.finish().await.unwrap();
 }
 

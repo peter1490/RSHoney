@@ -475,6 +475,7 @@ impl Conn {
                         domain: None,
                     },
                     signing_key: None,
+                    app_key: None,
                     cipher: None,
                     encrypt_data: false,
                     signing_required: false,
@@ -655,6 +656,7 @@ impl Conn {
                     // A session keeps the keys of its first authentication (MS-SMB2 3.3.5.5.3).
                     if !s.valid {
                         s.signing_key = None;
+                        s.app_key = None;
                         s.signing_required = false;
                         s.cipher = None;
                         s.encrypt_data = false;
@@ -682,6 +684,12 @@ impl Conn {
                     .get(&sid)
                     .filter(|s| s.valid)
                     .and_then(|s| s.signing_key.clone().map(|k| (k, s.cipher.clone())));
+                let app_key = match previous {
+                    Some(_) => self.sessions.get(&sid).and_then(|s| s.app_key),
+                    None => session_key
+                        .as_deref()
+                        .map(|k| crypto::derive_application_key(neg.dialect, k, preauth.as_ref())),
+                };
                 let (key, cipher) = match previous {
                     Some((k, c)) => (Some(k), c),
                     None => {
@@ -715,6 +723,7 @@ impl Conn {
                     s.kind = SessionKind::Authenticated;
                     s.exchange = None;
                     s.signing_key = key.clone();
+                    s.app_key = app_key;
                     s.cipher = cipher;
                     s.encrypt_data = encrypt;
                     s.signing_required = signing_required && key.is_some();

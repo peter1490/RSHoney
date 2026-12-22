@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 hex = { workspace = true }
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 regex = { workspace = true }
 rsh-base = { workspace = true }
 serde = { workspace = true }

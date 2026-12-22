@@ -20,6 +20,12 @@ name: rshoney
 x-hardening: &hardening
   security_opt:
     - no-new-privileges:true
+  # No core dumps: these processes hold keys, passwords and captured
+  # credentials, and the host's crash handler would write them to its disk.
+  # 1, not 0: with 0 the kernel still pipes a dump to the handler.
+  # (A service with `ulimits` of its own repeats this.)
+  ulimits:
+    core: 1
   logging:
     driver: json-file
     options:
@@ -63,7 +69,6 @@ x-stores: &stores
   RSH_S3_REGION: us-east-1
   RSH_S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?run setup.sh}
   RSH_S3_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?run setup.sh}
-  RSH_LOG_FORMAT: json
   RUST_LOG: ${RUST_LOG:-info}
 
 services:
@@ -96,6 +101,7 @@ services:
       - farm-config:/run/rsh/farm
       - farm-state:/var/lib/rsh-farm
       - cli-home:/home/rsh-cli
+      - rule-export:/var/lib/rsh-api/rules
 
   # Store schemas and buckets (`rsh-api --migrate`), retried while the stores settle.
   migrate:
@@ -119,6 +125,7 @@ services:
         done
     environment:
       <<: *stores
+      RSH_LOG_FORMAT: json
       RSH_OIDC_ISSUER: ${RSH_OIDC_ISSUER:?run setup.sh}
     volumes:
       - ./config/api.toml:/etc/rsh/api.toml:ro
@@ -198,6 +205,7 @@ services:
     networks: [platform, farm]
     volumes:
       - ./config/nats.conf:/etc/nats/nats.conf:ro
+      - ./config/nats-accounts.conf:/etc/nats/nats-accounts.conf:ro
       - nats-data:/data
     read_only: true
     cap_drop: [ALL]
@@ -228,6 +236,7 @@ services:
       - ../dev/clickhouse/config.d/rsh-dev.xml:/etc/clickhouse-server/config.d/rsh-dev.xml:ro
       - ../dev/init/clickhouse:/docker-entrypoint-initdb.d:ro
     ulimits:
+      core: 1
       nofile:
         soft: 262144
         hard: 262144
@@ -413,11 +422,13 @@ services:
       oidc: { condition: service_healthy }
     environment:
       <<: *stores
+      RSH_LOG_FORMAT: json
       RSH_OIDC_ISSUER: ${RSH_OIDC_ISSUER:?run setup.sh}
     volumes:
       - ./config/api.toml:/etc/rsh/api.toml:ro
       - control-keys:/run/rsh/control:ro
       - bootstrap-key:/run/rsh/bootstrap
+      - rule-export:/var/lib/rsh-api/rules
       - ../dev/demo/honeytokens:/etc/rsh/demo/honeytokens:ro
     restart: unless-stopped
     deploy:
@@ -513,6 +524,9 @@ services:
     depends_on:
       seed: { condition: service_completed_successfully }
       storage: { condition: service_completed_successfully }
+      # The workers provision the farm's state bucket; the farm restarts until
+      # it exists.
+      workers: { condition: service_started }
       farm-guard: { condition: service_healthy }
       nats: { condition: service_healthy }
       s3: { condition: service_healthy }
@@ -565,6 +579,44 @@ services:
         limits:
           memory: 1g
 
+  # === Monitoring (profile `monitoring`) ======================================================
+
+  # Evaluates the platform's alert rules (k8s/base/monitoring) over the farm's and
+  # the workers' metrics. Nothing is notified: add an Alertmanager for that.
+  # On the farm's network to scrape it, and listening on loopback only, so that
+  # the farm cannot reach it:
+  #   docker compose -f deploy/compose/compose.yaml --profile monitoring exec prometheus \
+  #     promtool query instant http://127.0.0.1:9090 'ALERTS{alertstate="firing"}'
+  prometheus:
+    <<: *hardening
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+    profiles: [monitoring]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.listen-address=127.0.0.1:9090
+    networks: [platform, farm]
+    volumes:
+      - ./config/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - ../k8s/base/monitoring/rsh-alerts.rules.yaml:/etc/prometheus/rsh-alerts.rules.yaml:ro
+      - ./config/targets.rules.yaml:/etc/prometheus/targets.rules.yaml:ro
+      - prometheus-data:/prometheus
+    read_only: true
+    cap_drop: [ALL]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 30s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
+      start_interval: 2s
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
   # === Operator tools (profile `tools`) =======================================================
 
   # The rsh CLI against the API, signed in through Dex (device flow):
@@ -610,3 +662,5 @@ volumes:
   farm-config:
   farm-state:
   cli-home:
+  prometheus-data:
+  rule-export:

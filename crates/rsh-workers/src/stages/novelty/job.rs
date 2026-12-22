@@ -264,10 +264,26 @@ impl BaselineJob {
         for (name, help, v) in [
             ("flushes_total", "Baseline merges written.", &s.flushes),
             ("merged_total", "Lane deltas merged.", &s.merged),
-            ("duplicates_total", "Lane deltas skipped as already merged.", &s.duplicates),
-            ("rejected_total", "Lane deltas the baseline refused.", &s.rejected),
-            ("failures_total", "Baseline merges that failed.", &s.failures),
-            ("queue_full_total", "Submissions refused: queue full.", &s.queue_full),
+            (
+                "duplicates_total",
+                "Lane deltas skipped as already merged.",
+                &s.duplicates,
+            ),
+            (
+                "rejected_total",
+                "Lane deltas the baseline refused.",
+                &s.rejected,
+            ),
+            (
+                "failures_total",
+                "Baseline merges that failed.",
+                &s.failures,
+            ),
+            (
+                "queue_full_total",
+                "Submissions refused: queue full.",
+                &s.queue_full,
+            ),
         ] {
             o.push_str(&format!(
                 "# HELP rsh_workers_novelty_baseline_{name} {help}\n# TYPE rsh_workers_novelty_baseline_{name} counter\nrsh_workers_novelty_baseline_{name} {}\n",
@@ -593,7 +609,9 @@ impl DeltaSink for BaselineJob {
                     self.slot.set(Some(baseline.clone()));
                 }
             }
-            Err(e) => tracing::warn!(error = %e, "novelty: the configured baseline cannot seed the shared one"),
+            Err(e) => {
+                tracing::warn!(error = %e, "novelty: the configured baseline cannot seed the shared one")
+            }
         }
     }
 }

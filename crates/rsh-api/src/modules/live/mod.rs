@@ -253,6 +253,9 @@ pub fn register(r: &mut Registrar) {
         Permission::Read,
         "-created_at",
     );
+    for id in ["pinForNotification", "replacePin"] {
+        r.also_answers(id, crate::error::ErrorCode::NotConfigured);
+    }
 }
 
 fn events(

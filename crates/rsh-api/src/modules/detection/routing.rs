@@ -18,6 +18,7 @@ use crate::list::FieldSet;
 use crate::macros::api_enum;
 use crate::modules::shared::Resource;
 
+use super::live::LiveAlertConfig;
 use super::rules::parse_duration;
 
 /// A network: address and prefix length.
@@ -293,6 +294,10 @@ impl NotificationRoute {
 
 impl Resource for NotificationRoute {
     const KIND: &'static str = "notification_route";
+    const MAY_BE_NOT_CONFIGURED: bool = true;
+    fn check_applicable(ctx: &Ctx) -> Result<(), ApiError> {
+        ctx.port::<dyn LiveAlertConfig>().map(drop)
+    }
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()
     }
@@ -484,6 +489,10 @@ impl MaintenanceWindow {
 
 impl Resource for MaintenanceWindow {
     const KIND: &'static str = "maintenance_window";
+    const MAY_BE_NOT_CONFIGURED: bool = true;
+    fn check_applicable(ctx: &Ctx) -> Result<(), ApiError> {
+        ctx.port::<dyn LiveAlertConfig>().map(drop)
+    }
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()
     }
@@ -652,6 +661,9 @@ impl KnownScanner {
 }
 
 impl Resource for KnownScanner {
+    const WRITE_NOTE: &'static str = "Read by this server only: `block_source` refuses the \
+        source. The pipeline takes its scanners from its own files, so an entry here neither \
+        labels a session nor silences an alert.";
     const KIND: &'static str = "known_scanner";
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()

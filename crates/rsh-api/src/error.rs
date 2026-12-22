@@ -12,11 +12,19 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::authz::Permission;
+use crate::inventory::Capability;
 use crate::macros::api_enum;
 
 tokio::task_local! {
     /// Request identifier of the request being served (set by the request-id middleware).
     pub static REQUEST_ID: String;
+    /// Set while a request of a partner-facing route is served: its problem documents do not
+    /// name the product (set by the request-id middleware).
+    pub static NEUTRAL_PROBLEM: bool;
+}
+
+fn neutral_problem() -> bool {
+    NEUTRAL_PROBLEM.try_with(|n| *n).unwrap_or(false)
 }
 
 /// The current request identifier, if called inside a request.
@@ -107,6 +115,8 @@ api_enum! {
         AuditMissing => "audit_missing",
         /// The operation is part of the contract but its module is not implemented yet.
         NotImplemented => "not_implemented",
+        /// The server has nothing configured that could do this; nothing was done.
+        NotConfigured => "not_configured",
         /// A backend the operation needs is unavailable.
         Unavailable => "unavailable",
         /// The audit log cannot be written, so the action was not performed.
@@ -157,7 +167,7 @@ impl ErrorCode {
             C::PreconditionRequired => StatusCode::PRECONDITION_REQUIRED,
             C::RateLimited | C::TooManyStreams => StatusCode::TOO_MANY_REQUESTS,
             C::Internal | C::AuditMissing => StatusCode::INTERNAL_SERVER_ERROR,
-            C::NotImplemented => StatusCode::NOT_IMPLEMENTED,
+            C::NotImplemented | C::NotConfigured => StatusCode::NOT_IMPLEMENTED,
             C::Unavailable | C::AuditUnavailable | C::Overloaded | C::Timeout => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -223,7 +233,8 @@ impl FieldProblem {
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 #[schemars(example = example_problem())]
 pub struct Problem {
-    /// `urn:rshoney:problem:<code>`.
+    /// `urn:rshoney:problem:<code>`; `about:blank` on the routes feed consumers use
+    /// (`/api/v1/feeds/{id}/list` and `/taxii2/`), where `code` still says what happened.
     #[serde(rename = "type")]
     pub type_uri: String,
     /// Fixed title of the code.
@@ -244,6 +255,9 @@ pub struct Problem {
     /// Module that owns a not-implemented operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub module: Option<String>,
+    /// What this server has not configured (`not_configured`), such as `backups`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capability: Option<String>,
     /// Permission the route requires (403).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required_permission: Option<Permission>,
@@ -265,6 +279,7 @@ fn example_problem() -> Problem {
         request_id: Some("req_01kc2v4m5d8y7q3w9e6r2t1y0u".into()),
         errors: Vec::new(),
         module: None,
+        capability: None,
         required_permission: Some(Permission::DeployInternal),
         approval_id: None,
         retry_after_seconds: None,
@@ -285,6 +300,7 @@ struct Extra {
     detail: Option<String>,
     errors: Vec<FieldProblem>,
     module: Option<String>,
+    capability: Option<&'static str>,
     permission: Option<Permission>,
     approval_id: Option<String>,
     retry_after: Option<u64>,
@@ -298,6 +314,13 @@ impl ApiError {
             code,
             x: Box::default(),
         }
+    }
+
+    /// 501 `not_configured` for a capability without an adapter.
+    pub fn not_configured(capability: Capability) -> Self {
+        let mut e = Self::new(ErrorCode::NotConfigured).detail(capability.detail);
+        e.x.capability = Some(capability.name);
+        e
     }
 
     /// 403 for a missing permission.
@@ -396,7 +419,11 @@ impl ApiError {
     /// The problem document.
     pub fn problem(&self) -> Problem {
         Problem {
-            type_uri: self.code.type_uri(),
+            type_uri: if neutral_problem() {
+                "about:blank".to_owned()
+            } else {
+                self.code.type_uri()
+            },
             title: self.code.title().to_owned(),
             status: self.code.status().as_u16(),
             code: self.code,
@@ -404,6 +431,7 @@ impl ApiError {
             request_id: current_request_id(),
             errors: self.x.errors.clone(),
             module: self.x.module.clone(),
+            capability: self.x.capability.map(str::to_owned),
             required_permission: self.x.permission,
             approval_id: self.x.approval_id.clone(),
             retry_after_seconds: self.x.retry_after,

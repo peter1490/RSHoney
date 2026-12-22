@@ -756,3 +756,150 @@ async fn every_operation_emits_a_typed_event() {
     assert!(json.contains("\"event\":\"op\""));
     assert!(json.contains("\"error\":\"not_found\""));
 }
+
+/// Each upload event as (actor, session, path, size).
+fn uploaders(fx: &Fx) -> Vec<(String, Option<String>, String, u64)> {
+    fx.obs
+        .events()
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            VfsEventKind::Upload { path, size, .. } => Some((e.actor, e.session_id, path, size)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn upload(
+    actor: &str,
+    session: &str,
+    path: &str,
+    size: u64,
+) -> (String, Option<String>, String, u64) {
+    (actor.into(), Some(session.into()), path.into(), size)
+}
+
+/// A write whose upload is still owed afterwards.
+async fn leave_pending(fx: &Fx, actor: &Actor, path: &str, data: &[u8]) {
+    fx.vfs
+        .write(actor, &fx.cwd(), path, 0, data, true)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn in_a_shared_world_an_upload_is_reported_as_its_writers() {
+    let fx = Fx::unix(WorldMode::Shared);
+    let a = Actor::new("a").with_session("sa");
+    let b = Actor::new("b").with_session("sb");
+    leave_pending(&fx, &a, "/tmp/from-a", b"aaaa").await;
+    leave_pending(&fx, &b, "/tmp/from-b", b"bb").await;
+    // The end of b's session reports what b wrote, and nothing of a's.
+    fx.vfs.end_session(&b).await.unwrap();
+    assert_eq!(uploaders(&fx), [upload("b", "sb", "/tmp/from-b", 2)]);
+    fx.vfs.end_session(&a).await.unwrap();
+    assert_eq!(uploaders(&fx)[1..], [upload("a", "sa", "/tmp/from-a", 4)]);
+}
+
+#[tokio::test]
+async fn a_version_another_actor_overwrites_is_reported_first() {
+    let fx = Fx::unix(WorldMode::Shared);
+    let a = Actor::new("a").with_session("sa");
+    let b = Actor::new("b").with_session("sb");
+    leave_pending(&fx, &a, "/tmp/x", b"dropper").await;
+    leave_pending(&fx, &b, "/tmp/x", b"no").await;
+    assert_eq!(uploaders(&fx), [upload("a", "sa", "/tmp/x", 7)]);
+    // Writers taking turns do not cause a report for every write.
+    for _ in 0..50 {
+        leave_pending(&fx, &a, "/tmp/x", b"a").await;
+        leave_pending(&fx, &b, "/tmp/x", b"b").await;
+    }
+    assert_eq!(uploaders(&fx).len(), 2, "one early report for each");
+    fx.vfs.end_session(&a).await.unwrap();
+    assert_eq!(uploaders(&fx).len(), 2, "the pending change is b's");
+    fx.vfs.end_session(&b).await.unwrap();
+    assert_eq!(uploaders(&fx)[2..], [upload("b", "sb", "/tmp/x", 7)]);
+}
+
+#[tokio::test]
+async fn touching_a_file_does_not_make_its_content_the_touchers() {
+    let fx = Fx::unix(WorldMode::Shared);
+    let a = Actor::new("a").with_session("sa");
+    let b = Actor::new("b").with_session("sb");
+    let cwd = fx.cwd();
+    leave_pending(&fx, &a, "/tmp/x", b"dropper").await;
+    // Bytes not written, at the end, before it and through a handle; a length already so.
+    fx.vfs.append(&b, &cwd, "/tmp/x", b"", true).await.unwrap();
+    fx.vfs
+        .write(&b, &cwd, "/tmp/x", 3, b"", true)
+        .await
+        .unwrap();
+    fx.vfs.truncate(&b, &cwd, "/tmp/x", 7).await.unwrap();
+    let o = OpenOptions {
+        read: true,
+        write: true,
+        ..OpenOptions::default()
+    };
+    let (h, _) = fx.vfs.open(&b, &cwd, "/tmp/x", o).await.unwrap();
+    fx.vfs.write_at(&b, &h, Some(3), b"").await.unwrap();
+    fx.vfs.close(&b, &h).await.unwrap();
+    // The same on a file of the base layer.
+    fx.vfs
+        .append(&b, &cwd, "/etc/hostname", b"", true)
+        .await
+        .unwrap();
+    fx.vfs.end_session(&b).await.unwrap();
+    assert!(
+        !uploaders(&fx).iter().any(|u| u.0 == "b"),
+        "{:?}",
+        uploaders(&fx)
+    );
+    fx.vfs.end_session(&a).await.unwrap();
+    assert_eq!(uploaders(&fx), [upload("a", "sa", "/tmp/x", 7)]);
+    assert_eq!(fx.read_str(&a, "/tmp/x").await.unwrap(), "dropper");
+}
+
+#[tokio::test]
+async fn the_writer_of_a_pending_upload_survives_a_restart_and_eviction() {
+    let fx = Fx::unix(WorldMode::Shared);
+    let a = Actor::new("a").with_session("sa");
+    let b = Actor::new("b").with_session("sb");
+    leave_pending(&fx, &a, "/tmp/kept", b"abc").await;
+    fx.vfs.persist(&a).await.unwrap();
+    let node2 = fx.restart();
+    node2.vfs.end_session(&b).await.unwrap();
+    assert_eq!(uploaders(&node2), []);
+    node2.vfs.evict(&b).await.unwrap();
+    assert_eq!(uploaders(&node2), [upload("a", "sa", "/tmp/kept", 3)]);
+}
+
+/// A write of no bytes changes no content, wherever it points: it does not extend the
+/// file up to its offset.
+#[tokio::test]
+async fn a_write_of_no_bytes_extends_nothing() {
+    let fx = Fx::unix(WorldMode::Private);
+    let a = actor("a");
+    let cwd = fx.cwd();
+    let v = &fx.vfs;
+    v.write_file(&a, &cwd, "/tmp/f", b"abc").await.unwrap();
+    let far = 1 << 40;
+    assert_eq!(
+        v.write(&a, &cwd, "/tmp/f", far, b"", false).await.unwrap(),
+        3
+    );
+    // A new file made this way is empty.
+    assert_eq!(
+        v.write(&a, &cwd, "/tmp/new", far, b"", true).await.unwrap(),
+        0
+    );
+    let o = OpenOptions {
+        read: true,
+        write: true,
+        ..OpenOptions::default()
+    };
+    let (h, _) = v.open(&a, &cwd, "/tmp/f", o).await.unwrap();
+    assert_eq!(v.write_at(&a, &h, Some(far), b"").await.unwrap(), 3);
+    v.close(&a, &h).await.unwrap();
+    assert_eq!(fx.read_all(&a, "/tmp/f").await.unwrap(), b"abc");
+    assert_eq!(fx.read_all(&a, "/tmp/new").await.unwrap(), b"");
+    v.check_invariants(&a).await.unwrap();
+}

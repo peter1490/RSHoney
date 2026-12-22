@@ -1,16 +1,23 @@
 //! `build`: load a compiled bundle with the real loader, serve it with the real runtime behind
 //! the real HTTP engine on an ephemeral loopback port, replay the corpus with the capture rig,
-//! then run the differ and the gate. HTTP over TCP only: TLS, fingerprints, tool parity,
-//! detectors and cross-protocol consistency are reported as not measured.
+//! run the differ and the gate, and record in the bundle what was measured
+//! (`fidelity_gate.measured`, see [`rsh_profile::record_gate`]). HTTP over TCP only: tool
+//! parity, detectors and TLS are not measured; cross-protocol consistency needs two services.
+//! Response times are compared only on request ([`BuildOptions::timing`]); otherwise timing is
+//! recorded as not measured.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rsh_base::Env;
-use rsh_profile::{Bundle, LoadOptions};
+use rsh_profile::{
+    Bundle, CheckRecord, CheckState, GateCheck, GateMeasurement, GatePolicy, LoadOptions,
+    MeasuredCorpus, MeasuredReference, record_gate,
+};
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::{AnalyzeOptions, analyze};
 use crate::capture::model::{Condition, ConditionKind};
 use crate::capture::view::Captures;
 use crate::capture::{CaptureOptions, capture};
@@ -21,6 +28,7 @@ use crate::compiler::{
 use crate::corpus::{Probe, ProbeSet, RecvSpec, Step, TransportKind, Until, load_set};
 use crate::differ::{DiffOptions, DiffReport, diff};
 use crate::error::LabError;
+use crate::fingerprints::{Observed, compare_consistency};
 use crate::replica;
 use crate::score::{ComponentState, GateConfig, GateVerdict, ScoreReport, score};
 use crate::target::TargetDef;
@@ -38,7 +46,9 @@ pub const RIG_CALIBRATION_EXCHANGES: u32 = 32;
 /// without `.`).
 pub const CALIBRATION_PROBE: &str = "rsh-lab.calibration";
 
-/// Gate components `build` cannot measure; waived and listed as not measured.
+/// Gate components `build` never measures (tools, fingerprints, detectors) or measures only
+/// with two services (consistency): waived for the build verdict and listed as not measured.
+/// They stay not measured in the bundle.
 pub const NOT_MEASURED: [&str; 4] = ["tools", "fingerprints", "detectors", "consistency"];
 
 /// Build options.
@@ -62,6 +72,15 @@ pub struct BuildOptions {
     pub class_floors: bool,
     /// Fewest floor samples a class needs for a floor of its own.
     pub class_floor_min_samples: usize,
+    /// Compare response times (the timing part of the gate). Off: no floor calibration, no
+    /// timing test, and timing is recorded as not measured.
+    pub timing: bool,
+    /// Write the measurement into the bundle. Off: the bundle is left as it is.
+    pub record: bool,
+    /// Capture directories of held-out sets (`held_out: true`), taken from the reference. The
+    /// compiler refuses such captures; only the gate replays them (`generalisation`). Their
+    /// sets are looked up in `corpora`.
+    pub held_out: Vec<PathBuf>,
 }
 
 impl BuildOptions {
@@ -76,6 +95,9 @@ impl BuildOptions {
             gate: GateConfig::default(),
             class_floors: true,
             class_floor_min_samples: DEFAULT_CLASS_FLOOR_MIN_SAMPLES,
+            timing: false,
+            record: true,
+            held_out: Vec::new(),
         }
     }
 }
@@ -148,6 +170,11 @@ pub struct BuildReport {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub class_floors_us: BTreeMap<String, (usize, i64)>,
     pub sets: Vec<SetOutcome>,
+    /// The held-out sets (the `generalisation` check); not part of `verdict` or `probes`.
+    #[serde(default)]
+    pub held_out: Vec<SetOutcome>,
+    #[serde(default)]
+    pub held_out_probes: Vec<ProbeOutcome>,
     pub probes: Vec<ProbeOutcome>,
     /// Probes not replayed (non-TCP transports): not measured.
     pub skipped: Vec<String>,
@@ -155,6 +182,21 @@ pub struct BuildReport {
     pub answers: u64,
     pub misses: u64,
     pub verdict: GateVerdict,
+    /// Whether response times were compared.
+    #[serde(default)]
+    pub timing: bool,
+    /// What was recorded in the bundle for each check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<(GateCheck, CheckState, String)>,
+    /// The release gate (every check) on the recorded measurement: `passed`, `not measured` or
+    /// `failed`, with one line per check that is not passed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_gate: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release_reasons: Vec<String>,
+    /// A signature over the previous manifest was removed when the measurement was recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signature_removed: bool,
 }
 
 impl BuildReport {
@@ -226,6 +268,74 @@ fn find_set(corpora: &[PathBuf], set: &str) -> Result<ProbeSet, LabError> {
     )))
 }
 
+/// The held-out captures of [`BuildOptions::held_out`], one source per set, analysed here:
+/// the compiler never reads them.
+fn held_out_sources(dirs: &[PathBuf]) -> Result<Vec<Source>, CompileError> {
+    let mut by_set: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for dir in dirs {
+        let caps = Captures::load(std::slice::from_ref(dir))?;
+        for m in &caps.meta {
+            if !m.corpus.held_out {
+                return Err(CompileError::Invalid(format!(
+                    "{}: probe set {} is not held out (`held_out: true`)",
+                    dir.display(),
+                    m.corpus.set
+                )));
+            }
+            by_set
+                .entry(m.corpus.set.clone())
+                .or_default()
+                .push(dir.clone());
+        }
+    }
+    by_set
+        .into_values()
+        .map(|dirs| {
+            let captures = Captures::load(&dirs)?;
+            let analysis = analyze(&captures, &AnalyzeOptions::default())?;
+            Ok(Source {
+                analysis,
+                captures,
+                analysis_path: None,
+                capture_dirs: dirs,
+            })
+        })
+        .collect()
+}
+
+/// A held-out probe that sends what a probe of a compiled set sends would measure what the
+/// compiler remembers, not what it generalises.
+fn refuse_repeats(held: &ProbeSet, compiled: &[ProbeSet]) -> Result<(), CompileError> {
+    let sent = |p: &Probe| -> Vec<Step> {
+        p.steps
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    Step::Send(_) | Step::SendBytes(_) | Step::StartTls { .. }
+                )
+            })
+            .cloned()
+            .collect()
+    };
+    for p in &held.probes {
+        let mine = sent(p);
+        for set in compiled {
+            if let Some(q) = set
+                .probes
+                .iter()
+                .find(|q| q.transport == p.transport && sent(q) == mine)
+            {
+                return Err(CompileError::Invalid(format!(
+                    "held-out probe {}/{} sends what {}/{} sends: it is not held out",
+                    held.set, p.id, set.set, q.id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Builds `bundle` (a compiled bundle directory) and gates it against `sources`.
 pub async fn build(
     bundle_dir: &Path,
@@ -233,6 +343,17 @@ pub async fn build(
     opts: &BuildOptions,
     env: Arc<dyn Env>,
 ) -> Result<BuildOutcome, CompileError> {
+    if let Some(s) = sources.iter().find(|s| s.analysis.corpus.held_out) {
+        return Err(CompileError::Invalid(format!(
+            "probe set {} is held out: it cannot be a source of the profile",
+            s.analysis.corpus.set
+        )));
+    }
+    let held = held_out_sources(&opts.held_out)?;
+    let compiled_sets: Vec<ProbeSet> = sources
+        .iter()
+        .map(|s| find_set(&opts.corpora, &s.analysis.corpus.set))
+        .collect::<Result<_, _>>()?;
     let bundle = Bundle::load_dir(bundle_dir, &LoadOptions::default())
         .map_err(|e| CompileError::Bundle(e.to_string()))?;
     let digest = crate::util::sha256_hex(
@@ -244,15 +365,28 @@ pub async fn build(
         None => illustrative_persona(bundle_dir).unwrap_or_else(|_| serde_json::json!({})),
     };
     let policy = replica::policy_of(&bundle).map_err(CompileError::Bundle)?;
-    let runtime = Arc::new(lab_runtime(Arc::new(bundle), persona.clone(), env.clone())?);
+    let bundle = Arc::new(bundle);
+    let runtime = Arc::new(lab_runtime(bundle.clone(), persona.clone(), env.clone())?);
     let rep = replica::start(runtime, policy, "rsh-lab", env.clone())
         .await
         .map_err(|e| CompileError::Lab(LabError::Invalid(format!("replica: {e}"))))?;
-    let floor = rep
-        .calibrate(CALIBRATION_EXCHANGES)
-        .await
-        .map_err(|e| CompileError::Lab(LabError::Invalid(format!("replica calibration: {e}"))))?;
+    let floor = if opts.timing {
+        rep.calibrate(CALIBRATION_EXCHANGES).await.map_err(|e| {
+            CompileError::Lab(LabError::Invalid(format!("replica calibration: {e}")))
+        })?
+    } else {
+        std::time::Duration::ZERO
+    };
+    let mut diff_opts = opts.diff.clone();
+    diff_opts.timing = opts.timing && opts.diff.timing;
     let addr = rep.addr();
+    // A probe that needs a fresh server restarts the replica, never the reference.
+    let fresh = {
+        let (bundle, persona, env) = (bundle.clone(), persona.clone(), env.clone());
+        rep.fresh_server(move || {
+            lab_runtime(bundle.clone(), persona.clone(), env.clone()).map_err(|e| e.to_string())
+        })
+    };
     let compiled = compile_report(bundle_dir);
     let tier_of = |set: &str, probe: &str| -> String {
         compiled
@@ -277,7 +411,20 @@ pub async fn build(
     let mut skipped = Vec::new();
     let mut diffs = Vec::new();
     let mut scores = Vec::new();
-    for s in sources {
+    let mut evidence = Evidence::default();
+    let mut held_sets = Vec::new();
+    let mut held_probes = Vec::new();
+    // Answers and misses of the compiled sets, before the held-out ones are replayed.
+    let mut counted = None;
+    for (s, held_out) in sources
+        .iter()
+        .map(|s| (s, false))
+        .chain(held.iter().map(|s| (s, true)))
+    {
+        if held_out {
+            counted.get_or_insert_with(|| rep.counts());
+        }
+        let timing = opts.timing && !held_out;
         let an = &s.analysis;
         let set = find_set(&opts.corpora, &an.corpus.set)?;
         if set.sha256 != an.corpus.sha256 {
@@ -285,6 +432,9 @@ pub async fn build(
                 "probe set {} has sha256 {}, the analysis was built from {}",
                 set.set, set.sha256, an.corpus.sha256
             )));
+        }
+        if held_out {
+            refuse_repeats(&set, &compiled_sets)?;
         }
         let Some(m0) = s.captures.meta.first() else {
             continue;
@@ -306,12 +456,40 @@ pub async fn build(
             let tier = tier_of(&an.corpus.set, &p.probe);
             if tier == "skipped" || p.transport != crate::corpus::TransportKind::Tcp {
                 skipped.push(format!("{}/{}", an.corpus.set, p.probe));
+                let why = if p.transport == TransportKind::Tcp {
+                    "not compiled (no request with a response)".to_owned()
+                } else {
+                    format!("over {}", p.transport)
+                };
+                let why = if held_out {
+                    format!("{why} (held out)")
+                } else {
+                    why
+                };
+                *evidence.skipped.entry(why).or_insert(0) += 1;
             } else {
                 selected.push(p.probe.clone());
             }
         }
+        // What was captured must be what its target definition declares.
+        for m in &s.captures.meta {
+            if let Some(running) = &m.running {
+                crate::reference::confirm(&m.target, running).map_err(CompileError::Lab)?;
+            }
+        }
+        evidence.reference(s);
         if selected.is_empty() {
+            evidence.corpus(held_out, &set, 0, 0, 0);
             continue;
+        }
+        if !held_out {
+            evidence.services.extend(
+                an.probes
+                    .iter()
+                    .filter(|p| selected.contains(&p.probe))
+                    .filter_map(|p| set.probes.iter().find(|q| q.id == p.probe))
+                    .map(|q| q.service.clone()),
+            );
         }
         let mut copts = CaptureOptions::new(Condition {
             kind: ConditionKind::Immediate,
@@ -321,6 +499,7 @@ pub async fn build(
         copts.reps = 1;
         copts.interval_ms = opts.interval_ms;
         copts.probes = selected.clone();
+        copts.fresh = Some(fresh.clone());
         // One capture per repetition. The floor (overhead the rig sees on top of a padded
         // answer) is measured on the replica's real answers: after each repetition, every
         // answer's first byte seen by the rig minus its target delay, plus the floor then in
@@ -329,75 +508,81 @@ pub async fn build(
         // samples; it runs on the floor measured through the rig on a fixed reply, which is
         // measured before every repetition and reported.
         let mut dirs = Vec::new();
-        let mut insitu: Vec<i64> = Vec::new();
-        // Per timing class: floor samples; per route: how many answers of each class it gave.
-        let mut insitu_by_class: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-        let mut route_classes: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
-        let class_of = |probe: &str| -> Option<String> {
-            an.probes
-                .iter()
-                .find(|p| p.probe == probe)
-                .map(|p| p.route_class.clone())
-        };
-        let warmup_root = opts.captures_out.join(".warmup");
-        for k in 0..=opts.reps.max(1) {
-            let warmup = k == 0;
-            let f =
-                calibrate_with_rig(&rep, &set, &target, env.clone(), &opts.captures_out).await?;
-            let f_us = i64::try_from(f.as_micros()).unwrap_or(i64::MAX);
-            let used_us = median_i64(&insitu).unwrap_or(f_us).max(0);
-            let corr = used_us.saturating_sub(f_us);
-            rep.set_floor(std::time::Duration::from_micros(
-                u64::try_from(used_us).unwrap_or(0),
-            ));
-            let floors_now = if opts.class_floors {
-                class_floor_corrections(
-                    &insitu_by_class,
-                    used_us,
-                    opts.class_floor_min_samples.max(1),
-                )
-            } else {
-                BTreeMap::new()
+        if timing {
+            let mut insitu: Vec<i64> = Vec::new();
+            // Per timing class: floor samples; per route: how many answers of each class it gave.
+            let mut insitu_by_class: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+            let mut route_classes: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+            let class_of = |probe: &str| -> Option<String> {
+                an.probes
+                    .iter()
+                    .find(|p| p.probe == probe)
+                    .map(|p| p.route_class.clone())
             };
-            rep.set_route_floors(route_corrections(&route_classes, &floors_now));
-            let _ = rep.take_first_answers();
-            let root = if warmup {
-                warmup_root.as_path()
-            } else {
-                opts.captures_out.as_path()
-            };
-            let dir = capture(&set, &target, &copts, env.clone(), root).await?;
-            let paired = answer_residuals(&dir, &rep.take_first_answers())?;
-            let res: Vec<i64> = paired.iter().map(|a| a.residual_us).collect();
-            // Floor each answer actually had: its residual plus the floor it was padded with.
-            for a in &paired {
-                let had = a
-                    .residual_us
-                    .saturating_add(i64::try_from(a.floor_us).unwrap_or(i64::MAX));
-                insitu.push(had);
-                if let Some(c) = class_of(&a.probe) {
-                    insitu_by_class.entry(c.clone()).or_default().push(had);
-                    *route_classes
-                        .entry(a.route.clone())
-                        .or_default()
-                        .entry(c)
-                        .or_default() += 1;
+            let warmup_root = opts.captures_out.join(".warmup");
+            for k in 0..=opts.reps.max(1) {
+                let warmup = k == 0;
+                let f = calibrate_with_rig(&rep, &set, &target, env.clone(), &opts.captures_out)
+                    .await?;
+                let f_us = i64::try_from(f.as_micros()).unwrap_or(i64::MAX);
+                let used_us = median_i64(&insitu).unwrap_or(f_us).max(0);
+                let corr = used_us.saturating_sub(f_us);
+                rep.set_floor(std::time::Duration::from_micros(
+                    u64::try_from(used_us).unwrap_or(0),
+                ));
+                let floors_now = if opts.class_floors {
+                    class_floor_corrections(
+                        &insitu_by_class,
+                        used_us,
+                        opts.class_floor_min_samples.max(1),
+                    )
+                } else {
+                    BTreeMap::new()
+                };
+                rep.set_route_floors(route_corrections(&route_classes, &floors_now));
+                let _ = rep.take_first_answers();
+                let root = if warmup {
+                    warmup_root.as_path()
+                } else {
+                    opts.captures_out.as_path()
+                };
+                let dir = capture(&set, &target, &copts, env.clone(), root).await?;
+                let paired = answer_residuals(&dir, &rep.take_first_answers())?;
+                let res: Vec<i64> = paired.iter().map(|a| a.residual_us).collect();
+                // Floor each answer actually had: its residual plus the floor it was padded with.
+                for a in &paired {
+                    let had = a
+                        .residual_us
+                        .saturating_add(i64::try_from(a.floor_us).unwrap_or(i64::MAX));
+                    insitu.push(had);
+                    if let Some(c) = class_of(&a.probe) {
+                        insitu_by_class.entry(c.clone()).or_default().push(had);
+                        *route_classes
+                            .entry(a.route.clone())
+                            .or_default()
+                            .entry(c)
+                            .or_default() += 1;
+                    }
                 }
-            }
-            if warmup {
-                let _ = std::fs::remove_dir_all(&warmup_root);
-                continue;
-            }
-            class_floors_out = floors_now;
-            for a in &paired {
-                if let Some(c) = class_of(&a.probe) {
-                    by_class.entry(c).or_default().push(a.residual_us);
+                if warmup {
+                    let _ = std::fs::remove_dir_all(&warmup_root);
+                    continue;
                 }
+                class_floors_out = floors_now;
+                for a in &paired {
+                    if let Some(c) = class_of(&a.probe) {
+                        by_class.entry(c).or_default().push(a.residual_us);
+                    }
+                }
+                floors.push(u64::try_from(f_us).unwrap_or(0));
+                corrections.push(corr);
+                residuals.push(median_i64(&res).unwrap_or(0));
+                dirs.push(dir);
             }
-            floors.push(u64::try_from(f_us).unwrap_or(0));
-            corrections.push(corr);
-            residuals.push(median_i64(&res).unwrap_or(0));
-            dirs.push(dir);
+        } else {
+            for _ in 0..opts.reps.max(1) {
+                dirs.push(capture(&set, &target, &copts, env.clone(), &opts.captures_out).await?);
+            }
         }
         let Some(dir) = dirs.first().cloned() else {
             continue;
@@ -408,7 +593,9 @@ pub async fn build(
         let mut replayed = an.clone();
         replayed.probes.retain(|p| selected.contains(&p.probe));
         replayed.fields.retain(|f| selected.contains(&f.probe));
-        let d = diff(&replayed, &caps, &opts.diff);
+        let mut set_diff_opts = diff_opts.clone();
+        set_diff_opts.timing &= !held_out;
+        let d = diff(&replayed, &caps, &set_diff_opts);
         let sc = score(&d, None, &gate);
         for p in &d.probes {
             if !selected.contains(&p.probe) {
@@ -424,7 +611,22 @@ pub async fn build(
             } else {
                 "failed".to_owned()
             };
-            probes_out.push(ProbeOutcome {
+            let compiled_tier = if held_out {
+                "held-out".to_owned()
+            } else {
+                compiled_tier
+            };
+            let tier = if held_out && p.passed {
+                "held-out".to_owned()
+            } else {
+                tier
+            };
+            if held_out {
+                &mut held_probes
+            } else {
+                &mut probes_out
+            }
+            .push(ProbeOutcome {
                 set: an.corpus.set.clone(),
                 probe: p.probe.clone(),
                 tier,
@@ -432,7 +634,23 @@ pub async fn build(
                 first_difference: (!p.passed).then(|| first_difference(p)),
             });
         }
-        sets.push(SetOutcome {
+        let replayed_ok = d
+            .probes
+            .iter()
+            .filter(|p| p.passed && selected.contains(&p.probe))
+            .count();
+        evidence.corpus(held_out, &set, selected.len(), replayed_ok, dirs.len());
+        if held_out {
+            evidence.held_out_reference_ok &= d.reference_ok;
+        } else {
+            evidence.reference_ok &= d.reference_ok;
+            evidence.timing.push(d.timing_passed);
+            evidence
+                .reference_captures
+                .extend(s.capture_dirs.iter().cloned());
+            evidence.replica_captures.extend(dirs.iter().cloned());
+        }
+        let outcome = SetOutcome {
             set: an.corpus.set.clone(),
             captures: dir,
             rep_captures: dirs,
@@ -460,11 +678,16 @@ pub async fn build(
                     )
                 })
                 .collect(),
-        });
-        diffs.push(d);
-        scores.push(sc);
+        };
+        if held_out {
+            held_sets.push(outcome);
+        } else {
+            sets.push(outcome);
+            diffs.push(d);
+            scores.push(sc);
+        }
     }
-    let (answers, misses) = rep.counts();
+    let (answers, misses) = counted.unwrap_or_else(|| rep.counts());
     rep.stop();
     let verdict = if sets.is_empty() {
         GateVerdict::Incomplete
@@ -475,8 +698,43 @@ pub async fn build(
     } else {
         GateVerdict::Incomplete
     };
-    let mut not_measured: Vec<String> = NOT_MEASURED.iter().map(|s| (*s).to_owned()).collect();
-    not_measured.push("tls".into());
+    let mut measurement = evidence.measure(opts, env.as_ref(), answers, misses)?;
+    // What was replayed, not what the directory holds by now.
+    bundle
+        .content_sha256()
+        .clone_into(&mut measurement.content_sha256);
+    let checks: Vec<(GateCheck, CheckState, String)> = GateCheck::ALL
+        .into_iter()
+        .filter_map(|c| {
+            measurement
+                .checks
+                .get(&c)
+                .map(|r| (c, r.state, r.detail.clone()))
+        })
+        .collect();
+    let not_measured: Vec<String> = measurement.not_measured.clone();
+    let mut digest = digest;
+    let mut release_gate = String::new();
+    let mut release_reasons = Vec::new();
+    let mut signature_removed = false;
+    if opts.record {
+        let recorded = record_gate(bundle_dir, measurement)
+            .map_err(|e| CompileError::Bundle(e.to_string()))?;
+        signature_removed = recorded.signature_removed;
+        digest = recorded.digest;
+        let bundle = Bundle::load_dir(bundle_dir, &LoadOptions::default())
+            .map_err(|e| CompileError::Bundle(e.to_string()))?;
+        let release = bundle.gate_verdict(&GatePolicy::default());
+        release_gate = match release.status {
+            rsh_profile::GateStatus::Passed => "passed",
+            rsh_profile::GateStatus::NotMeasured => "not measured",
+            rsh_profile::GateStatus::Incomplete => "incomplete",
+            rsh_profile::GateStatus::Failed(_) => "failed",
+        }
+        .to_owned();
+        release_reasons = release.reasons();
+        update_provenance_digest(bundle_dir, &digest)?;
+    }
     Ok(BuildOutcome {
         report: BuildReport {
             schema: BUILD_SCHEMA.into(),
@@ -497,23 +755,352 @@ pub async fn build(
                 .iter()
                 .map(|(c, v)| (c.clone(), (v.len(), median_i64(v).unwrap_or(0))))
                 .collect(),
-            floor_mode: if opts.class_floors {
+            floor_mode: if !opts.timing {
+                String::new()
+            } else if opts.class_floors {
                 "per-class".into()
             } else {
                 "global".into()
             },
             class_floors_us: class_floors_out,
             sets,
+            held_out: held_sets,
+            held_out_probes: held_probes,
             probes: probes_out,
             skipped,
             not_measured,
             answers,
             misses,
             verdict,
+            timing: opts.timing,
+            checks,
+            release_gate,
+            release_reasons,
+            signature_removed,
         },
         diffs,
         scores,
     })
+}
+
+/// The provenance sidecar names the bundle it explains: keep it naming this one.
+fn update_provenance_digest(bundle_dir: &Path, digest: &str) -> Result<(), CompileError> {
+    let Ok(mut prov) = crate::compiler::load_provenance(bundle_dir) else {
+        return Ok(());
+    };
+    prov.bundle_digest = digest.to_owned();
+    let path = bundle_dir.join(SIDECAR_DIR).join("provenance.json");
+    let text = serde_json::to_vec_pretty(&prov).map_err(LabError::from)?;
+    std::fs::write(&path, text).map_err(|e| LabError::io(&path, e))?;
+    Ok(())
+}
+
+/// What the replay of every source showed, turned into the measurement recorded in the bundle.
+struct Evidence {
+    references: Vec<MeasuredReference>,
+    corpus: Vec<MeasuredCorpus>,
+    held_out: Vec<MeasuredCorpus>,
+    held_out_reference_ok: bool,
+    skipped: BTreeMap<String, usize>,
+    services: BTreeSet<String>,
+    reference_ok: bool,
+    /// `timing_passed` of each replayed set.
+    timing: Vec<Option<bool>>,
+    reference_captures: Vec<PathBuf>,
+    replica_captures: Vec<PathBuf>,
+}
+
+impl Default for Evidence {
+    fn default() -> Self {
+        Self {
+            references: Vec::new(),
+            corpus: Vec::new(),
+            held_out: Vec::new(),
+            held_out_reference_ok: true,
+            skipped: BTreeMap::new(),
+            services: BTreeSet::new(),
+            reference_ok: true,
+            timing: Vec::new(),
+            reference_captures: Vec::new(),
+            replica_captures: Vec::new(),
+        }
+    }
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn check(state: CheckState, value: Option<f64>, detail: impl Into<String>) -> CheckRecord {
+    CheckRecord {
+        state,
+        value,
+        detail: detail.into(),
+    }
+}
+
+fn passed_if(ok: bool) -> CheckState {
+    if ok {
+        CheckState::Passed
+    } else {
+        CheckState::Failed
+    }
+}
+
+/// The reference installations a set of captures was taken from, one entry per
+/// (reference, variant, image), appended to `into`. An image is named only when Docker said,
+/// while capturing, that it was what answered.
+pub(crate) fn add_references(into: &mut Vec<MeasuredReference>, captures: &Captures) {
+    for m in &captures.meta {
+        let product = m.target.product.as_ref();
+        let text = |key: &str| {
+            product
+                .and_then(|p| p.get(key))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        };
+        let r = MeasuredReference {
+            id: m.target.ref_id.clone(),
+            variant: Some(m.target.variant.clone()),
+            version: text("version"),
+            image: m
+                .running
+                .as_ref()
+                .map(|r| match crate::reference::declared_image(&m.target) {
+                    Some(d) if d.contains('@') => d.to_owned(),
+                    _ => format!("{}@{}", r.name, r.id),
+                }),
+            captured: Some(m.created_at.clone()),
+        };
+        if !into
+            .iter()
+            .any(|x| x.id == r.id && x.variant == r.variant && x.image == r.image)
+        {
+            into.push(r);
+        }
+    }
+}
+
+impl Evidence {
+    fn reference(&mut self, s: &Source) {
+        add_references(&mut self.references, &s.captures);
+    }
+
+    fn corpus(
+        &mut self,
+        held_out: bool,
+        set: &ProbeSet,
+        replayed: usize,
+        passed: usize,
+        reps: usize,
+    ) {
+        let into = if held_out {
+            &mut self.held_out
+        } else {
+            &mut self.corpus
+        };
+        into.push(MeasuredCorpus {
+            set: set.set.clone(),
+            version: set.version,
+            sha256: set.sha256.clone(),
+            probes: count(set.probes.len()),
+            replayed: count(replayed),
+            passed: count(passed),
+            repetitions: count(reps),
+        });
+    }
+
+    fn measure(
+        &self,
+        opts: &BuildOptions,
+        env: &dyn Env,
+        answers: u64,
+        misses: u64,
+    ) -> Result<GateMeasurement, CompileError> {
+        let mut checks = indexmap::IndexMap::new();
+        let left_out: usize = self.skipped.values().sum();
+        checks.insert(
+            GateCheck::Bytes,
+            parity(
+                &self.corpus,
+                self.reference_ok,
+                "no probe was replayed",
+                |passed, replayed| {
+                    let mut detail = format!(
+                        "{passed}/{replayed} probes byte-identical after normalisation; replica \
+                         answers {answers}, misses {misses}"
+                    );
+                    if left_out > 0 {
+                        detail.push_str(&format!("; {left_out} more probes were not replayed"));
+                    }
+                    detail
+                },
+            ),
+        );
+        checks.insert(
+            GateCheck::Generalisation,
+            parity(
+                &self.held_out,
+                self.held_out_reference_ok,
+                "no held-out probe set was replayed",
+                |passed, replayed| {
+                    format!(
+                        "{passed}/{replayed} held-out probes, which the compiler never saw, \
+                         byte-identical after normalisation"
+                    )
+                },
+            ),
+        );
+        checks.insert(
+            GateCheck::Tools,
+            check(CheckState::NotMeasured, None, "build runs no external tool"),
+        );
+        checks.insert(
+            GateCheck::Fingerprints,
+            check(
+                CheckState::NotMeasured,
+                None,
+                "no TLS or SSH surface was replayed; TCP/IP and HTTP/2 fingerprints are not \
+                 compared",
+            ),
+        );
+        checks.insert(
+            GateCheck::Detectors,
+            check(
+                CheckState::NotMeasured,
+                None,
+                "rsh-lab runs no honeypot detector",
+            ),
+        );
+        let consistency = if self.services.len() < 2 {
+            check(
+                CheckState::NotMeasured,
+                None,
+                "one service was replayed: no cross-service relation to compare",
+            )
+        } else {
+            let reference = Observed::load(&self.reference_captures)?;
+            let replica = Observed::load(&self.replica_captures)?;
+            let c = compare_consistency(&reference, &replica);
+            if c.checked == 0 {
+                check(
+                    CheckState::NotMeasured,
+                    None,
+                    "the services of the reference share no fact",
+                )
+            } else {
+                check(
+                    passed_if(c.passed == c.checked),
+                    Some((c.checked - c.passed) as f64),
+                    format!(
+                        "{}/{} relations between {} services kept",
+                        c.passed,
+                        c.checked,
+                        self.services.len()
+                    ),
+                )
+            }
+        };
+        checks.insert(GateCheck::Consistency, consistency);
+        let timing = if !opts.timing || !opts.diff.timing {
+            check(
+                CheckState::NotMeasured,
+                None,
+                "response times were not measured",
+            )
+        } else if self.timing.contains(&Some(false)) {
+            check(CheckState::Failed, None, "a timing family failed")
+        } else if self.timing.is_empty() || self.timing.iter().any(Option::is_none) {
+            check(
+                CheckState::NotMeasured,
+                None,
+                "not enough samples in every replayed set",
+            )
+        } else {
+            check(
+                CheckState::Passed,
+                None,
+                format!(
+                    "timing families of {} set(s) passed at family-wise level {}",
+                    self.timing.len(),
+                    opts.diff.timing_alpha
+                ),
+            )
+        };
+        checks.insert(GateCheck::Timing, timing);
+        // What was compared over the replayed corpus covers only what was replayed.
+        let incomplete = self.corpus.iter().any(|c| c.replayed < c.probes);
+        for c in [GateCheck::Consistency, GateCheck::Timing] {
+            if incomplete
+                && let Some(r) = checks.get_mut(&c)
+                && r.state == CheckState::Passed
+            {
+                r.state = CheckState::Incomplete;
+                r.detail.push_str("; over part of the corpus only");
+            }
+        }
+        let mut not_measured: Vec<String> = GateCheck::ALL
+            .into_iter()
+            .filter_map(|c| {
+                checks
+                    .get(&c)
+                    .filter(|r| r.state == CheckState::NotMeasured)
+                    .map(|r| format!("{c}: {}", r.detail))
+            })
+            .collect();
+        for (why, n) in &self.skipped {
+            not_measured.push(format!("{n} probe(s) {why} not replayed"));
+        }
+        for r in self.references.iter().filter(|r| r.image.is_none()) {
+            not_measured.push(format!(
+                "reference {} {}: its image was not confirmed with Docker",
+                r.id,
+                r.variant.as_deref().unwrap_or("")
+            ));
+        }
+        Ok(GateMeasurement {
+            at: crate::capture::rfc3339(env),
+            by: format!("rsh-lab {}", env!("CARGO_PKG_VERSION")),
+            // Filled by the caller, which holds the bundle.
+            content_sha256: String::new(),
+            references: self.references.clone(),
+            corpus: self.corpus.clone(),
+            held_out: self.held_out.clone(),
+            checks,
+            not_measured,
+        })
+    }
+}
+
+/// The record of a byte-parity check over `sets`: passed only when every probe of every set was
+/// replayed and matched.
+fn parity(
+    sets: &[MeasuredCorpus],
+    reference_ok: bool,
+    none: &str,
+    detail: impl Fn(u64, u64) -> String,
+) -> CheckRecord {
+    let replayed: u64 = sets.iter().map(|c| u64::from(c.replayed)).sum();
+    let passed: u64 = sets.iter().map(|c| u64::from(c.passed)).sum();
+    if replayed == 0 {
+        return check(CheckState::NotMeasured, None, none);
+    }
+    let mut detail = detail(passed, replayed);
+    if !reference_ok {
+        detail.push_str("; the reference analysis has unexplained issues");
+    }
+    let state = if passed != replayed || !reference_ok {
+        CheckState::Failed
+    } else if let Some(c) = sets.iter().find(|c| c.replayed < c.probes) {
+        detail.push_str(&format!(
+            "; only {} of the {} probes of set {} were replayed",
+            c.replayed, c.probes, c.set
+        ));
+        CheckState::Incomplete
+    } else {
+        CheckState::Passed
+    };
+    check(state, Some(passed as f64 / replayed as f64), detail)
 }
 
 /// Median of signed values (upper median), `None` when empty.
@@ -656,6 +1243,7 @@ async fn calibrate_with_rig(
         version: 1,
         format: 1,
         description: None,
+        held_out: false,
         probes: vec![probe],
         files: Vec::new(),
         sha256: String::new(),
@@ -691,16 +1279,38 @@ async fn calibrate_with_rig(
 /// Markdown rendering of a build report.
 pub fn markdown(r: &BuildReport) -> String {
     let mut s = String::from("# Build\n\n");
+    let floor = if r.timing {
+        format!(" (floor {} µs)", r.floor_us)
+    } else {
+        String::new()
+    };
     s.push_str(&format!(
-        "Bundle `{}` (manifest {}), replica {} (floor {} µs): **{:?}**. Runtime answers {}, misses {}.\n\n",
+        "Bundle `{}` (manifest {}), replica {}{floor}: **{:?}**. Runtime answers {}, misses {}.\n\n",
         r.bundle.display(),
         r.bundle_digest.get(..12).unwrap_or("-"),
         r.replica,
-        r.floor_us,
         r.verdict,
         r.answers,
         r.misses
     ));
+    if !r.timing {
+        s.push_str(
+            "Timing: not measured (response times were not compared; run with `--timing`).\n\n",
+        );
+    }
+    if !r.checks.is_empty() {
+        s.push_str("| check | recorded in the bundle | detail |\n|---|---|---|\n");
+        for (c, state, detail) in &r.checks {
+            s.push_str(&format!(
+                "| {c} | {state} | {} |\n",
+                detail.replace('|', "\\|")
+            ));
+        }
+        s.push('\n');
+    }
+    if !r.release_gate.is_empty() {
+        s.push_str(&format!("Release gate: **{}**.\n\n", r.release_gate));
+    }
     if !r.floors_us.is_empty() {
         s.push_str(&format!(
             "Floor measured through the capture rig before each repetition (µs): {}.\n\n",
@@ -794,13 +1404,123 @@ pub fn markdown(r: &BuildReport) -> String {
             r.skipped.len()
         ));
     }
-    s.push_str(&format!("\nNot measured: {}.\n", r.not_measured.join(", ")));
+    if !r.held_out.is_empty() {
+        s.push_str("\n## Held-out probes\n\nProbes the compiler never saw.\n\n");
+        for set in &r.held_out {
+            s.push_str(&format!("- {}: byte parity {}\n", set.set, set.byte_parity));
+        }
+        let differing: Vec<&ProbeOutcome> = r
+            .held_out_probes
+            .iter()
+            .filter(|p| p.first_difference.is_some())
+            .collect();
+        if !differing.is_empty() {
+            s.push_str("\n| probe | first difference |\n|---|---|\n");
+            for p in differing {
+                s.push_str(&format!(
+                    "| {}/{} | {} |\n",
+                    p.set,
+                    p.probe,
+                    p.first_difference
+                        .as_deref()
+                        .unwrap_or("-")
+                        .replace('|', "\\|")
+                ));
+            }
+        }
+    }
+    s.push_str(&format!("\nNot measured: {}.\n", r.not_measured.join("; ")));
     s
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_not_replayed_is_said_and_is_not_a_pass() {
+        let mut e = Evidence::default();
+        e.corpus.push(MeasuredCorpus {
+            set: "s".into(),
+            version: 1,
+            sha256: "0".repeat(64),
+            probes: 3,
+            replayed: 2,
+            passed: 2,
+            repetitions: 1,
+        });
+        e.skipped.insert("over tls".into(), 1);
+        let opts = BuildOptions::new(Vec::new(), PathBuf::new());
+        let m = e.measure(&opts, &rsh_base::SystemEnv::new(), 2, 0).unwrap();
+        let named = "1 probe(s) over tls not replayed";
+        assert!(
+            m.not_measured.iter().any(|n| n == named),
+            "{:?}",
+            m.not_measured
+        );
+        for (check, record) in &m.checks {
+            // Two of the three probes matched: over part of a set that is no pass.
+            if *check == GateCheck::Bytes {
+                assert_eq!(record.state, CheckState::Incomplete);
+                assert!(record.detail.contains("1 more probes were not replayed"));
+                assert!(record.detail.contains("only 2 of the 3 probes"));
+            } else {
+                assert_eq!(record.state, CheckState::NotMeasured, "{check}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_passes_only_over_every_probe_of_its_sets() {
+        let set = |probes, replayed, passed| MeasuredCorpus {
+            set: "s".into(),
+            version: 1,
+            sha256: "0".repeat(64),
+            probes,
+            replayed,
+            passed,
+            repetitions: 1,
+        };
+        let state =
+            |sets: &[MeasuredCorpus], ok| parity(sets, ok, "none", |_, _| String::new()).state;
+        assert_eq!(state(&[set(3, 3, 3)], true), CheckState::Passed);
+        assert_eq!(state(&[set(100, 1, 1)], true), CheckState::Incomplete);
+        assert_eq!(
+            state(&[set(3, 3, 3), set(2, 0, 0)], true),
+            CheckState::Incomplete
+        );
+        assert_eq!(state(&[set(3, 2, 1)], true), CheckState::Failed);
+        assert_eq!(state(&[set(3, 3, 3)], false), CheckState::Failed);
+        assert_eq!(state(&[set(3, 0, 0)], true), CheckState::NotMeasured);
+        assert_eq!(state(&[], true), CheckState::NotMeasured);
+    }
+
+    #[test]
+    fn a_held_out_probe_must_not_send_what_a_compiled_probe_sends() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |name: &str, path: &str, held: bool| {
+            let file = dir.path().join(format!("{name}.yaml"));
+            std::fs::write(
+                &file,
+                format!(
+                    "set: {name}\nversion: 1\nheld_out: {held}\nprobes:\n  - id: p-{name}\n    \
+                     service: http\n    steps:\n      - send: \"GET {path} HTTP/1.1\\r\\n\\r\\n\"\n      \
+                     - recv: {{ until: idle }}\n"
+                ),
+            )
+            .unwrap();
+            load_set(&file).unwrap()
+        };
+        let compiled = load("seen", "/", false);
+        let fresh = load("held-new", "/other", true);
+        assert!(fresh.held_out && !compiled.held_out);
+        assert!(refuse_repeats(&fresh, std::slice::from_ref(&compiled)).is_ok());
+        let repeat = load("held-same", "/", true);
+        let err = refuse_repeats(&repeat, std::slice::from_ref(&compiled))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not held out"), "{err}");
+    }
 
     #[test]
     fn signed_median_is_the_upper_median() {

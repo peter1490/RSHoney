@@ -30,6 +30,17 @@ session:
         variables: [admin_address, admin_ssl_ca, admin_ssl_capath, admin_ssl_cert, admin_ssl_cipher, admin_ssl_crl, admin_ssl_crlpath, admin_ssl_key, admin_tls_ciphersuites, external_user, init_file, innodb_data_home_dir, innodb_directories, innodb_doublewrite_dir, innodb_ft_aux_table, innodb_ft_server_stopword_table, innodb_ft_user_stopword_table, innodb_monitor_disable, innodb_monitor_enable, innodb_monitor_reset, innodb_monitor_reset_all, innodb_redo_log_archive_dirs, innodb_tmpdir, mysqlx_ssl_ca, mysqlx_ssl_capath, mysqlx_ssl_cert, mysqlx_ssl_cipher, mysqlx_ssl_crl, mysqlx_ssl_crlpath, mysqlx_ssl_key, proxy_user, report_host, report_password, report_user, ssl_capath, ssl_cipher, ssl_crl, ssl_crlpath, tls_ciphersuites]
     deprecated: [binlog_format, binlog_max_flush_queue_time, delayed_insert_limit, delayed_insert_timeout, delayed_queue_size, have_profiling, have_query_cache, init_slave, log_bin_trust_function_creators, log_slave_updates, log_slow_slave_statements, log_statements_unsafe_for_binlog, master_verify_checksum, max_delayed_threads, max_insert_delayed_threads, max_length_for_sort_data, profiling, profiling_history_size, pseudo_slave_mode, query_prealloc_size, replica_parallel_type, rpl_stop_slave_timeout, skip_slave_start, slave_allow_batching, slave_checkpoint_group, slave_checkpoint_period, slave_compressed_protocol, slave_exec_mode, slave_load_tmpdir, slave_max_allowed_packet, slave_net_timeout, slave_parallel_type, slave_parallel_workers, slave_pending_jobs_size_max, slave_preserve_commit_order, slave_skip_errors, slave_sql_verify_checksum, slave_transaction_retries, slave_type_conversions, sql_slave_skip_counter, ssl_fips_mode, sync_master_info, sync_relay_log_info, terminology_use_previous, transaction_prealloc_size]
     # END derived
+  # SELECT @x [AS y]: the column follows the kind of the value last given (uservar-types,
+  # uservar-numbers).
+  select_user_variables:
+    string: { charset: 255, length: 268435440, type: long_blob, decimals: 31 }
+    integer: { charset: 63, length: 21, type: longlong, flags: 128 }
+    unsigned: { charset: 63, length: 21, type: longlong, flags: 160 }
+    decimal: { charset: 63, length: 67, type: newdecimal, flags: 128, decimals: 30 }
+    real: { charset: 63, length: 23, type: double, flags: 128, decimals: 31 }
+    null: { charset: 63, length: 16777215, type: medium_blob, flags: 128, decimals: 31 }
+    binary: { charset: 63, length: 16777215, type: medium_blob, flags: 128, decimals: 31 }
+    unset: { charset: 63, length: 65532, type: var_string, flags: 128, decimals: 31 }
   # SHOW VARIABLES [LIKE 'p']: show-variables-erp, recon-erp.
   show_variables:
     name_column: { schema: performance_schema, table: session_variables, org_table: session_variables, name: Variable_name, org_name: Variable_name, charset: 255, length: 256, type: var_string, flags: 4097 }
@@ -37,6 +48,28 @@ session:
     status_add: 32
 exchanges:
   # ---------------------------------------------------------------- recon-erp, recon-root
+  # metadata-results-null: with character_set_results NULL a column keeps its own character
+  # set (utf8mb3 for functions and variables, the column's own for a table).
+  - id: version-function-no-conversion
+    match: { normalized: "SELECT VERSION()" }
+    when: { variables: { character_set_results: "" } }
+    results:
+      - columns: [{ name: "VERSION()", charset: 33, length: 18, type: var_string, flags: 1, decimals: 31 }]
+        rows: [[{ template: "{fact.version}" }]]
+  - id: version-comment-no-conversion
+    match: { normalized: "SELECT @@version_comment" }
+    when: { variables: { character_set_results: "" } }
+    results:
+      - columns: [{ name: "@@version_comment", charset: 33, length: 65535, type: var_string, decimals: 31 }]
+        rows: [[{ template: "{var.version_comment}" }]]
+  - id: port-and-results-charset-no-conversion
+    match: { normalized: "SELECT @@port, @@character_set_results" }
+    when: { variables: { character_set_results: "" } }
+    results:
+      - columns:
+          - { name: "@@port", charset: 63, length: 21, type: longlong, flags: 160 }
+          - { name: "@@character_set_results", charset: 33, length: 65535, type: var_string, decimals: 31 }
+        rows: [[{ template: "{var.port}" }, null]]
   - id: version-function
     match: { normalized: "SELECT VERSION()" }
     results:
@@ -104,6 +137,13 @@ exchanges:
     results:
       - columns: [{ name: "CURRENT_USER()", charset: 255, length: 1152, type: var_string, decimals: 31 }]
         rows: [[{ template: "{session.user}@%" }]]
+  - id: show-databases-root-no-conversion
+    match: { normalized: "SHOW DATABASES" }
+    when: { user: [root], variables: { character_set_results: "" } }
+    results:
+      - columns: [{ table: SCHEMATA, org_table: schemata, name: Database, org_name: Database, charset: 83, length: 192, type: var_string, flags: 4225 }]
+        rows: [[information_schema], [mysql], [northwind_erp], [performance_schema], [sys]]
+        status_add: 32
   - id: show-databases-root
     match: { normalized: "SHOW DATABASES" }
     when: { user: [root] }
@@ -134,12 +174,12 @@ exchanges:
           - ["GRANT USAGE ON *.* TO `erp_app`@`%`"]
           - ["GRANT ALL PRIVILEGES ON `northwind\\_erp`.* TO `erp_app`@`%`"]
   - id: select-one
-    match: { exact: "SELECT 1" }
+    match: { normalized: "SELECT 1" }
     results:
       - columns: [{ name: "1", charset: 63, length: 2, type: longlong, flags: 129 }]
         rows: [["1"]]
   - id: select-two
-    match: { exact: "SELECT 2" }
+    match: { normalized: "SELECT 2" }
     results:
       - columns: [{ name: "2", charset: 63, length: 2, type: longlong, flags: 129 }]
         rows: [["2"]]
@@ -168,6 +208,14 @@ exchanges:
       - columns: [{ name: "@@character_set_results", charset: 33, length: 65535, type: var_string, decimals: 31 }]
         rows: [[null]]
   # recon-root-more
+  - id: mysql-user-root-no-conversion
+    match: { normalized: "SELECT user, host FROM mysql.user" }
+    when: { user: [root], variables: { character_set_results: "" } }
+    results:
+      - columns:
+          - { schema: mysql, table: user, org_table: user, name: user, org_name: User, charset: 83, length: 96, type: string, flags: 16515 }
+          - { schema: mysql, table: user, org_table: user, name: host, org_name: Host, charset: 11, length: 255, type: string, flags: 16387 }
+        rows: [[erp_app, "%"], [root, "%"], [mysql.infoschema, localhost], [mysql.session, localhost], [mysql.sys, localhost], [root, localhost]]
   - id: mysql-user-root
     match: { normalized: "SELECT user, host FROM mysql.user" }
     when: { user: [root] }
@@ -214,6 +262,12 @@ exchanges:
     match: { pattern: "^load (?:data|xml) (?:low_priority |concurrent )?infile " }
     results:
       - error: { code: 1045, state: "28000", message: "Access denied for user '{session.user}'@'%' (using password: YES)" }
+  # A library name with a slash (soname-path-root).
+  - id: create-function-soname-path-root
+    match: { pattern: "^create (?:aggregate )?function .* soname '[^']*/[^']*'$" }
+    when: { user: [root] }
+    results:
+      - error: { code: 1124, state: HY000, message: "No paths allowed for shared library" }
   - id: create-function-soname-root
     match: { pattern: "^create (?:aggregate )?function .* soname '((?:[^'\\\\]|\\\\.)*)'$" }
     when: { user: [root] }
@@ -223,6 +277,11 @@ exchanges:
     match: { pattern: "^create (?:aggregate )?function .* soname " }
     results:
       - error: { code: 1044, state: "42000", message: "Access denied for user '{session.user}'@'%' to database 'mysql'" }
+  - id: install-plugin-path-root
+    match: { pattern: "^install plugin \\S+ soname '[^']*/[^']*'$" }
+    when: { user: [root] }
+    results:
+      - error: { code: 1124, state: HY000, message: "No paths allowed for shared library" }
   - id: install-plugin-root
     match: { pattern: "^install plugin \\S+ soname '((?:[^'\\\\]|\\\\.)*)'$" }
     when: { user: [root] }

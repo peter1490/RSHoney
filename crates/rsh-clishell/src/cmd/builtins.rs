@@ -5,14 +5,14 @@ use std::collections::BTreeMap;
 
 use minijinja::value::Value;
 
-use super::engine::{CmdEngine, Res, WinPath, has_wildcard, parse_int};
+use super::engine::{CmdEngine, Flow, Res, WinPath, has_wildcard, parse_int};
 use super::parse::split_args;
 use crate::engine::{InputLine, Interaction};
 use crate::event::{MissReason, ShellEvent, WriteCause};
-use crate::shell::{FileKind, FileMeta, FsError};
+use crate::shell::{FileKind, FileMeta, FsError, attribute};
 use crate::template::to_value;
 
-fn x1(k: &'static str, v: impl Into<Value>) -> BTreeMap<&'static str, Value> {
+pub(super) fn x1(k: &'static str, v: impl Into<Value>) -> BTreeMap<&'static str, Value> {
     let mut m = BTreeMap::new();
     m.insert(k, v.into());
     m
@@ -26,7 +26,7 @@ fn unsupported() -> Res {
 }
 
 /// Switches (`/x`, also glued: `/b/s`) and operands of an argument list.
-fn switches(args: &[String]) -> (Vec<String>, Vec<String>) {
+pub(super) fn switches(args: &[String]) -> (Vec<String>, Vec<String>) {
     let mut sw = Vec::new();
     let mut ops = Vec::new();
     for a in args {
@@ -41,6 +41,14 @@ fn switches(args: &[String]) -> (Vec<String>, Vec<String>) {
         }
     }
     (sw, ops)
+}
+
+/// `"text"` → `text`; anything after the last quote goes too.
+fn unquoted(s: &str) -> &str {
+    match s.strip_prefix('"') {
+        Some(q) => q.rfind('"').map_or(q, |e| q.get(..e).unwrap_or_default()),
+        None => s,
+    }
 }
 
 /// The argument text after the delimiter that ended the command name.
@@ -67,29 +75,47 @@ impl CmdEngine {
             "cd" => self.b_cd(name, rest),
             "dir" => self.b_dir(name, rest),
             "type" => self.b_type(name, rest),
-            "copy" => self.b_copy(name, rest),
-            "del" => self.b_del(name, rest, io).await,
+            "copy" => Box::pin(self.b_copy(name, rest, io)).await,
+            "del" => Box::pin(self.b_del(name, rest, io)).await,
             "mkdir" => self.b_mkdir(name, rest),
             "more" => self.b_more(name, rest, stdin),
             "findstr" => self.b_findstr(name, rest, stdin),
+            "find" => self.b_find(name, rest, stdin),
+            "sort" => self.b_sort(name, rest, stdin),
+            "reg" | "sc" | "schtasks" | "wmic" => self.b_admin(imp, name, after_delim(rest)),
             "where" => self.b_where(name, rest),
-            "set" => self.b_set(name, rest, stdin, io).await,
+            "set" => Box::pin(self.b_set(name, rest, stdin, io)).await,
             "net" => self.b_net(name, rest),
             "whoami" | "hostname" | "ipconfig" | "systeminfo" | "tasklist" | "ver" => {
                 self.b_info(name, rest)
             }
             "cls" => {
-                let mut r = Res::status(self.status);
+                let mut r = Res::keep(self.status);
                 if let Some(t) = self.text(name, "output", BTreeMap::new()) {
                     r.stdout = t.into_bytes();
                 }
                 r
             }
             "exit" => self.b_exit(rest),
-            "cmd" => self.b_cmd(name, rest, io).await,
-            // `rem` with a `/?`-like tail, `setlocal`/`endlocal` outside a batch file: no
-            // effect.
-            _ => Res::status(self.status),
+            "cmd" => Box::pin(self.b_cmd(name, rest, io)).await,
+            "call" => Box::pin(self.b_call(rest, io)).await,
+            "start" => Box::pin(self.b_start(rest, io)).await,
+            "goto" => self.b_goto(rest),
+            "shift" => self.b_shift(rest),
+            "setlocal" => self.b_setlocal(rest),
+            "endlocal" => self.b_endlocal(),
+            "pushd" => self.b_pushd(name, rest),
+            "popd" => self.b_popd(),
+            "ren" => self.b_ren(name, rest),
+            "move" => Box::pin(self.b_move(name, rest, io)).await,
+            "rmdir" => Box::pin(self.b_rmdir(name, rest, io)).await,
+            "attrib" => self.b_attrib(name, rest),
+            "xcopy" => Box::pin(self.b_xcopy(name, rest, io)).await,
+            "certutil" => Box::pin(self.b_certutil(name, rest)).await,
+            "bitsadmin" => Box::pin(self.b_bitsadmin(name, rest)).await,
+            "powershell" => Box::pin(self.b_powershell(name, rest)).await,
+            // `rem` with a `/?`-like tail: no effect.
+            _ => Res::keep(self.status),
         }
     }
 
@@ -97,7 +123,7 @@ impl CmdEngine {
         let first = rest.chars().next();
         let body = after_delim(rest);
         if first.is_none() || (first.is_some_and(char::is_whitespace) && body.trim().is_empty()) {
-            let mut r = Res::status(self.status);
+            let mut r = Res::keep(self.status);
             self.say(&mut r, name, "state", x1("on", self.echo_on));
             return r;
         }
@@ -105,10 +131,10 @@ impl CmdEngine {
             let t = body.trim();
             if t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("off") {
                 self.echo_on = t.eq_ignore_ascii_case("on");
-                return Res::status(self.status);
+                return Res::keep(self.status);
             }
         }
-        let mut r = Res::status(self.status);
+        let mut r = Res::keep(self.status);
         r.stdout = format!("{body}\n").into_bytes();
         r
     }
@@ -221,11 +247,36 @@ impl CmdEngine {
         let args = split_args(rest, false);
         let (sw, ops) = switches(&args);
         let (mut bare, mut recursive) = (false, false);
+        // Without `/a`, hidden and system entries stay out; `/a` alone shows them all.
+        let mut attributes: Option<Vec<(u32, bool)>> = None;
         for s in &sw {
             match s.chars().next() {
                 Some('b') if s == "b" => bare = true,
                 Some('s') if s == "s" => recursive = true,
-                Some('a' | 'o' | 'p' | '-') => {}
+                Some('a') => {
+                    let mut wanted = Vec::new();
+                    let mut on = true;
+                    for c in s.chars().skip(1) {
+                        let bit = match c {
+                            '-' => {
+                                on = false;
+                                continue;
+                            }
+                            ':' => continue,
+                            'r' => attribute::READONLY,
+                            'h' => attribute::HIDDEN,
+                            's' => attribute::SYSTEM,
+                            'a' => attribute::ARCHIVE,
+                            // Directories are told by their kind.
+                            'd' => 0,
+                            _ => return unsupported(),
+                        };
+                        wanted.push((bit, on));
+                        on = true;
+                    }
+                    attributes = Some(wanted);
+                }
+                Some('o' | 'p' | '-') => {}
                 _ => return unsupported(),
             }
         }
@@ -270,11 +321,23 @@ impl CmdEngine {
                 if seen > cap {
                     break;
                 }
-                let entries = self.matches_in(&d, &pattern).unwrap_or_default();
+                let mut entries = self.matches_in(&d, &pattern).unwrap_or_default();
+                entries.retain(|(_, m)| match &attributes {
+                    None => self.visible(m),
+                    Some(wanted) => wanted.iter().all(|(bit, on)| {
+                        let has = match bit {
+                            0 => m.kind == FileKind::Dir,
+                            bit => self.attributes_of(m) & bit != 0,
+                        };
+                        has == *on
+                    }),
+                });
                 if recursive && let Ok(all) = self.matches_in(&d, "*") {
                     let mut subs: Vec<WinPath> = all
                         .into_iter()
-                        .filter(|(_, m)| m.kind == FileKind::Dir)
+                        .filter(|(_, m)| {
+                            m.kind == FileKind::Dir && (attributes.is_some() || self.visible(m))
+                        })
                         .map(|(n, _)| d.join(&n))
                         .collect();
                     subs.reverse();
@@ -310,6 +373,10 @@ impl CmdEngine {
                         let mut x = x;
                         x.insert("recursive", Value::from(recursive));
                         self.say(&mut r, name, "bare_entry", x);
+                        if r.missing.is_some() || r.stdout.len() > self.ctx.limits.max_output_bytes
+                        {
+                            return r;
+                        }
                     }
                     continue;
                 }
@@ -359,7 +426,7 @@ impl CmdEngine {
             return r;
         }
         for op in &ops {
-            let items = match self.expand_operand(op) {
+            let items = match self.items(op, false) {
                 Ok(v) => v,
                 Err(e) => {
                     self.fail_path(&mut r, name, Self::err_key(e, true), op, 1);
@@ -368,8 +435,7 @@ impl CmdEngine {
             };
             let many = items.len() > 1 || has_wildcard(op);
             let mut any = false;
-            for (shown, vp, m) in items {
-                let Some(m) = m else { continue };
+            for super::files::Item { shown, vp, meta: m } in items {
                 any = true;
                 if m.kind == FileKind::Dir {
                     self.fail_path(&mut r, name, "access_denied", &shown.show(), 1);
@@ -395,15 +461,18 @@ impl CmdEngine {
         r
     }
 
-    fn b_copy(&mut self, name: &str, rest: &str) -> Res {
+    async fn b_copy(&mut self, name: &str, rest: &str, io: &mut dyn Interaction) -> Res {
         let args = split_args(rest, false);
         let (sw, ops) = switches(&args);
         if sw
             .iter()
             .any(|s| !matches!(s.as_str(), "y" | "-y" | "b" | "a" | "v" | "z" | "d"))
-            || ops.iter().any(|o| o.contains('+'))
         {
             return unsupported();
+        }
+        if ops.iter().any(|o| o.contains('+')) {
+            let yes = sw.iter().any(|s| s == "y");
+            return Box::pin(self.copy_joined(name, &ops, yes, io)).await;
         }
         let mut r = Res::default();
         let (src, dst) = match ops.as_slice() {
@@ -414,14 +483,19 @@ impl CmdEngine {
                 return r;
             }
         };
+        // Hidden and system files are not copied, whether a wildcard or a name leads to them.
         let srcs: Vec<(WinPath, crate::shell::VPath)> = match self.expand_operand(&src) {
             Ok(v) => v
                 .into_iter()
-                .filter(|(_, _, m)| m.as_ref().is_some_and(|m| m.kind != FileKind::Dir))
+                .filter(|(_, _, m)| {
+                    m.as_ref()
+                        .is_some_and(|m| m.kind != FileKind::Dir && self.visible(m))
+                })
                 .map(|(w, vp, _)| (w, vp))
                 .collect(),
             Err(_) => Vec::new(),
         };
+        let yes = sw.iter().any(|s| s == "y");
         if srcs.is_empty() {
             self.fail_path(&mut r, name, "file_not_found", &src, 1);
             return r;
@@ -446,13 +520,22 @@ impl CmdEngine {
             };
             if to_dir {
                 let fname = shown.name().unwrap_or_default().to_owned();
-                let (tvp, _) = match self.locate(&dshown.join(&fname)) {
+                let (tvp, tshown) = match self.locate(&dshown.join(&fname)) {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
                 if tvp == *vp {
                     self.fail(&mut r, name, "same_file", BTreeMap::new(), 1);
                     return r;
+                }
+                if let Ok(m) = self.fs.stat(&tvp) {
+                    if !self.visible(&m) || self.read_only(&m) {
+                        self.fail_path(&mut r, name, "access_denied", &tshown.show(), 1);
+                        continue;
+                    }
+                    if !yes && !self.may_overwrite(name, &tshown, io, &mut r).await {
+                        continue;
+                    }
                 }
                 match self.write_file(&tvp, &data, false, WriteCause::Copy) {
                     Ok(()) => count += 1,
@@ -471,6 +554,16 @@ impl CmdEngine {
             }
         }
         if !to_dir && count > 0 {
+            if let Ok(m) = self.fs.stat(&dvp) {
+                if !self.visible(&m) || self.read_only(&m) {
+                    self.fail_path(&mut r, name, "access_denied", &dshown.show(), 1);
+                    return r;
+                }
+                if !yes && !self.may_overwrite(name, &dshown, io, &mut r).await {
+                    self.say(&mut r, name, "copied", x1("count", 0u64));
+                    return r;
+                }
+            }
             if let Err(e) = self.write_file(&dvp, &concat, false, WriteCause::Copy) {
                 self.fail_path(&mut r, name, Self::err_key(e, false), &dst, 1);
                 return r;
@@ -484,15 +577,118 @@ impl CmdEngine {
         r
     }
 
+    /// `copy a+b[+…] [destination]`: the sources one after the other, byte for byte, into the
+    /// destination, or into the first source when none is named.
+    async fn copy_joined(
+        &mut self,
+        name: &str,
+        ops: &[String],
+        yes: bool,
+        io: &mut dyn Interaction,
+    ) -> Res {
+        // Blanks may stand around the `+`.
+        let mut groups: Vec<Vec<&str>> = Vec::new();
+        let mut join = false;
+        for op in ops {
+            let trimmed = op.trim_matches('+');
+            let joins = join || op.starts_with('+');
+            join = op.ends_with('+');
+            let parts = trimmed.split('+').filter(|p| !p.is_empty());
+            if joins && let Some(last) = groups.last_mut() {
+                last.extend(parts);
+            } else if !trimmed.is_empty() {
+                groups.push(parts.collect());
+            }
+        }
+        let mut r = Res::default();
+        let (sources, dst) = match groups.as_slice() {
+            [s] => (s, s.first().copied().unwrap_or_default()),
+            [s, d] if d.len() == 1 => (s, d.first().copied().unwrap_or_default()),
+            _ => {
+                self.fail(&mut r, name, "syntax_incorrect", BTreeMap::new(), 1);
+                return r;
+            }
+        };
+        let mut joined: Vec<u8> = Vec::new();
+        let mut first = None;
+        for src in sources {
+            let items: Vec<(WinPath, crate::shell::VPath)> = self
+                .expand_operand(src)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(_, _, m)| {
+                    m.as_ref()
+                        .is_some_and(|m| m.kind != FileKind::Dir && self.visible(m))
+                })
+                .map(|(w, vp, _)| (w, vp))
+                .collect();
+            if items.is_empty() {
+                self.fail_path(&mut r, name, "file_not_found", src, 1);
+                return r;
+            }
+            for (shown, vp) in items {
+                let data = match self.read_file(&vp) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.fail_path(&mut r, name, Self::err_key(e, true), &shown.show(), 1);
+                        return r;
+                    }
+                };
+                if let Some(t) = self.text(name, "source", x1("path", shown.show())) {
+                    r.stdout.extend_from_slice(t.as_bytes());
+                }
+                if joined.len().saturating_add(data.len()) > self.ctx.limits.max_file_bytes
+                    || !self.ctx.meter.build(data.len())
+                {
+                    self.fail_path(&mut r, name, "disk_full", dst, 1);
+                    return r;
+                }
+                first.get_or_insert_with(|| shown.name().unwrap_or_default().to_owned());
+                joined.extend(data);
+            }
+        }
+        let target = self.resolve(dst).and_then(|(vp, shown)| {
+            if self.fs.stat(&vp).is_ok_and(|m| m.kind == FileKind::Dir) {
+                self.locate(&shown.join(first.as_deref().unwrap_or_default()))
+            } else {
+                Ok((vp, shown))
+            }
+        });
+        let (vp, shown) = match target {
+            Ok(v) => v,
+            Err(e) => {
+                self.fail_path(&mut r, name, Self::err_key(e, false), dst, 1);
+                return r;
+            }
+        };
+        if let Ok(m) = self.fs.stat(&vp) {
+            if !self.visible(&m) || self.read_only(&m) {
+                self.fail_path(&mut r, name, "access_denied", &shown.show(), 1);
+                return r;
+            }
+            // Writing over the first source, as without a destination, asks nothing.
+            if groups.len() > 1 && !yes && !self.may_overwrite(name, &shown, io, &mut r).await {
+                self.say(&mut r, name, "copied", x1("count", 0u64));
+                return r;
+            }
+        }
+        match self.write_file(&vp, &joined, false, WriteCause::Copy) {
+            Ok(()) => self.say(&mut r, name, "copied", x1("count", 1u64)),
+            Err(e) => self.fail_path(&mut r, name, Self::err_key(e, false), dst, 1),
+        }
+        r
+    }
+
     async fn b_del(&mut self, name: &str, rest: &str, io: &mut dyn Interaction) -> Res {
         let args = split_args(rest, false);
         let (sw, ops) = switches(&args);
-        let mut quiet = false;
+        let (mut quiet, mut force, mut all, mut below) = (false, false, false, false);
         for s in &sw {
             match s.as_str() {
                 "q" => quiet = true,
-                "f" => {}
-                s if s.starts_with('a') => {}
+                "f" => force = true,
+                "s" => below = true,
+                s if s.starts_with('a') => all = true,
                 _ => return unsupported(),
             }
         }
@@ -502,6 +698,11 @@ impl CmdEngine {
             return r;
         }
         for op in &ops {
+            if below {
+                self.del_below(&mut r, name, op, (quiet, force, all), io)
+                    .await;
+                continue;
+            }
             let items = match self.expand_operand(op) {
                 Ok(v) => v,
                 Err(e) => {
@@ -509,7 +710,13 @@ impl CmdEngine {
                     continue;
                 }
             };
-            let existing: Vec<_> = items.into_iter().filter(|(_, _, m)| m.is_some()).collect();
+            let existing: Vec<_> = items
+                .into_iter()
+                .filter(|(_, _, m)| {
+                    m.as_ref()
+                        .is_some_and(|m| all || m.kind == FileKind::Dir || self.visible(m))
+                })
+                .collect();
             if existing.is_empty() {
                 let shown = self
                     .parse_win(op)
@@ -526,8 +733,10 @@ impl CmdEngine {
                         else {
                             return unsupported();
                         };
-                        let before = vec![];
-                        let answer = io.ask(before, prompt.into_bytes(), true).await;
+                        if !io.shows_prompts() {
+                            r.stdout.extend_from_slice(prompt.as_bytes());
+                        }
+                        let answer = io.ask(Vec::new(), prompt.into_bytes(), true).await;
                         let yes = answer
                             .as_deref()
                             .and_then(|a| a.iter().find(|c| !c.is_ascii_whitespace()))
@@ -539,7 +748,9 @@ impl CmdEngine {
                     match self.fs.read_dir(&vp) {
                         Ok(v) => v
                             .into_iter()
-                            .filter(|e| e.meta.kind != FileKind::Dir)
+                            .filter(|e| {
+                                e.meta.kind != FileKind::Dir && (all || self.visible(&e.meta))
+                            })
                             .map(|e| vp.join(&e.name))
                             .collect(),
                         Err(_) => Vec::new(),
@@ -548,6 +759,10 @@ impl CmdEngine {
                     vec![vp]
                 };
                 for t in targets {
+                    if !force && self.fs.stat(&t).is_ok_and(|m| self.read_only(&m)) {
+                        self.fail_path(&mut r, name, "access_denied", &shown.show(), 1);
+                        continue;
+                    }
                     match self.fs.remove(&t, false) {
                         Ok(()) => self.ctx.emit(ShellEvent::FileDeleted {
                             path: t.to_string(),
@@ -560,6 +775,84 @@ impl CmdEngine {
             }
         }
         r
+    }
+
+    /// Where `/s` starts and what it looks for: a directory stands for everything in it.
+    pub(super) fn below(&self, op: &str) -> Result<(WinPath, String), FsError> {
+        let wp = self.parse_win(op)?;
+        let (_, shown) = self.locate(&wp.parent())?;
+        let last = wp.name().unwrap_or_default().to_owned();
+        if !has_wildcard(&last)
+            && let Ok((vp, dir)) = self.locate(&wp)
+            && self.fs.stat(&vp).is_ok_and(|m| m.kind == FileKind::Dir)
+        {
+            return Ok((dir, "*".to_owned()));
+        }
+        Ok((shown, last))
+    }
+
+    /// `del /s`: the matching files of a directory and of those below it, each named.
+    async fn del_below(
+        &mut self,
+        r: &mut Res,
+        name: &str,
+        op: &str,
+        (quiet, force, all): (bool, bool, bool),
+        io: &mut dyn Interaction,
+    ) {
+        let (dir, pattern) = match self.below(op) {
+            Ok(v) => v,
+            Err(e) => {
+                self.fail_path(r, name, Self::err_key(e, true), op, 1);
+                return;
+            }
+        };
+        let found: Vec<super::files::Item> = self
+            .walk(&dir, &pattern, true)
+            .into_iter()
+            .filter(|i| i.meta.kind != FileKind::Dir && (all || self.visible(&i.meta)))
+            .collect();
+        if found.is_empty() {
+            self.fail_path(r, name, "could_not_find", &dir.join(&pattern).show(), 0);
+            return;
+        }
+        if pattern == "*" && !quiet {
+            let Some(prompt) = self.text(name, "confirm", x1("path", dir.show())) else {
+                r.missing = Some(MissReason::UnsupportedArguments);
+                return;
+            };
+            if !io.shows_prompts() {
+                r.stdout.extend_from_slice(prompt.as_bytes());
+            }
+            let answer = io.ask(Vec::new(), prompt.into_bytes(), true).await;
+            let yes = answer
+                .as_deref()
+                .and_then(|a| a.iter().find(|c| !c.is_ascii_whitespace()))
+                .is_some_and(|c| c.eq_ignore_ascii_case(&b'y'));
+            if !yes {
+                return;
+            }
+        }
+        for super::files::Item { shown, vp, meta } in found {
+            if !force && self.read_only(&meta) {
+                self.fail_path(r, name, "access_denied", &shown.show(), 1);
+                continue;
+            }
+            match self.fs.remove(&vp, false) {
+                Ok(()) => {
+                    self.ctx.emit(ShellEvent::FileDeleted {
+                        path: vp.to_string(),
+                    });
+                    self.say(r, name, "deleted", x1("path", shown.show()));
+                }
+                Err(e) => self.fail_path(r, name, Self::err_key(e, true), &shown.show(), 1),
+            }
+            if r.stdout.len() > self.ctx.limits.max_output_bytes
+                || self.ctx.meter.exhausted().is_some()
+            {
+                return;
+            }
+        }
     }
 
     fn b_mkdir(&mut self, name: &str, rest: &str) -> Res {
@@ -635,6 +928,7 @@ impl CmdEngine {
         let (mut invert, mut number, mut only_files) = (false, false, false);
         let (mut regex_mode, mut literal) = (false, false);
         let (mut begin, mut end) = (false, false);
+        let mut below = false;
         let mut strings: Vec<String> = Vec::new();
         let mut ops = Vec::new();
         for a in &args {
@@ -659,6 +953,7 @@ impl CmdEngine {
                             begin = true;
                             end = true;
                         }
+                        's' => below = true,
                         'o' | 'p' => {}
                         _ => return unsupported(),
                     }
@@ -683,6 +978,7 @@ impl CmdEngine {
             }
         }
         let mut res = Vec::new();
+        let mut bodies = Vec::new();
         for s in &strings {
             let body = if regex_mode && !literal {
                 findstr_regex(s)
@@ -703,6 +999,7 @@ impl CmdEngine {
                 Ok(re) => res.push(re),
                 Err(_) => return unsupported(),
             }
+            bodies.push(pat);
         }
         let mut r = Res::default();
         let mut inputs: Vec<(String, Vec<u8>)> = Vec::new();
@@ -710,9 +1007,19 @@ impl CmdEngine {
         if files.is_empty() {
             inputs.push((String::new(), stdin.unwrap_or_default()));
         } else {
-            show_file = files.len() > 1 || files.iter().any(|f| has_wildcard(f));
+            show_file = below || files.len() > 1 || files.iter().any(|f| has_wildcard(f));
             for f in &files {
-                let items = self.expand_operand(f).unwrap_or_default();
+                let items = if below {
+                    // Names are shown from where the search started.
+                    self.below(f)
+                        .map(|(dir, pattern)| self.walk(&dir, &pattern, true))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|i| (i.shown, i.vp, Some(i.meta)))
+                        .collect()
+                } else {
+                    self.expand_operand(f).unwrap_or_default()
+                };
                 let mut any = false;
                 for (shown, vp, m) in items {
                     if m.is_none_or(|m| m.kind == FileKind::Dir) {
@@ -723,6 +1030,12 @@ impl CmdEngine {
                         Ok(d) => {
                             let label = if f.contains(['\\', ':']) {
                                 shown.show()
+                            } else if below {
+                                let cwd = self.parse_win(".").map(|w| w.show()).unwrap_or_default();
+                                let full = shown.show();
+                                full.strip_prefix(&cwd)
+                                    .map(|s| s.trim_start_matches('\\').to_owned())
+                                    .unwrap_or(full)
                             } else {
                                 shown.name().unwrap_or_default().to_owned()
                             };
@@ -738,17 +1051,19 @@ impl CmdEngine {
         }
         let mut matched = false;
         for (label, data) in inputs {
+            // Every pattern may be tried on every line.
+            let work = bodies.iter().fold(data.len() as u64 / 16, |sum, p| {
+                sum.saturating_add(crate::shell::text::match_cost(p, data.len()))
+            });
+            if !self.charge(work) || !self.charge_bytes(data.len()) {
+                return r;
+            }
             let text = String::from_utf8_lossy(&data).into_owned();
             let mut file_matched = false;
-            for (i, line) in text.split('\n').enumerate() {
+            // Nothing follows the last terminator.
+            let body = text.strip_suffix('\n').unwrap_or(&text);
+            for (i, line) in body.split('\n').enumerate() {
                 let line = line.strip_suffix('\r').unwrap_or(line);
-                if line.is_empty()
-                    && i > 0
-                    && text.ends_with('\n')
-                    && i == text.split('\n').count() - 1
-                {
-                    continue;
-                }
                 let hit = res.iter().any(|re| re.is_match(line)) != invert;
                 if !hit {
                     continue;
@@ -880,14 +1195,7 @@ impl CmdEngine {
             return r;
         }
         // `set "name=value"`: the outer quotes go, and anything after the last one.
-        let assignment = if let Some(q) = t.strip_prefix('"') {
-            match q.rfind('"') {
-                Some(e) => q.get(..e).unwrap_or_default().to_owned(),
-                None => q.to_owned(),
-            }
-        } else {
-            t.to_owned()
-        };
+        let assignment = unquoted(t).to_owned();
         if let Some((k, v)) = assignment.split_once('=') {
             if k.is_empty() {
                 self.fail(&mut r, name, "syntax_incorrect", BTreeMap::new(), 1);
@@ -929,6 +1237,9 @@ impl CmdEngine {
             self.fail(&mut r, name, "missing_operand", BTreeMap::new(), 1);
             return r;
         }
+        if !self.charge(expr.len() as u64 + 16) {
+            return r;
+        }
         let mut a = Arith {
             s: expr.chars().collect(),
             pos: 0,
@@ -944,7 +1255,10 @@ impl CmdEngine {
                 for (k, val) in assigns {
                     self.set_var(&k, &val.to_string());
                 }
-                r.stdout = v.to_string().into_bytes();
+                // A batch file does not show the result.
+                if self.batch.is_empty() {
+                    r.stdout = v.to_string().into_bytes();
+                }
             }
             Err(key) => self.fail(&mut r, name, key, BTreeMap::new(), 1),
         }
@@ -959,14 +1273,14 @@ impl CmdEngine {
         io: &mut dyn Interaction,
     ) -> Res {
         let mut r = Res::default();
-        let spec = spec.trim();
-        let spec = spec
-            .strip_prefix('"')
-            .map_or(spec, |s| s.strip_suffix('"').unwrap_or(s));
+        // The prompt is everything after `=`, trailing blanks included; quotes around it
+        // (or around the whole assignment) go.
+        let spec = unquoted(spec.trim_start());
         let Some((var, prompt)) = spec.split_once('=') else {
             self.fail(&mut r, name, "syntax_incorrect", BTreeMap::new(), 1);
             return r;
         };
+        let prompt = unquoted(prompt);
         let value = match stdin {
             Some(d) => {
                 r.stdout = prompt.as_bytes().to_vec();
@@ -977,10 +1291,15 @@ impl CmdEngine {
                         .to_owned(),
                 )
             }
-            None => match io.read_input(prompt.as_bytes().to_vec(), true).await {
-                InputLine::Line(l) => Some(String::from_utf8_lossy(&l).into_owned()),
-                _ => None,
-            },
+            None => {
+                if !io.shows_prompts() {
+                    r.stdout = prompt.as_bytes().to_vec();
+                }
+                match io.read_input(prompt.as_bytes().to_vec(), true).await {
+                    InputLine::Line(l) => Some(String::from_utf8_lossy(&l).into_owned()),
+                    _ => None,
+                }
+            }
         };
         match value {
             Some(v) if !v.is_empty() => self.set_var(var.trim(), &v),
@@ -1051,10 +1370,70 @@ impl CmdEngine {
             .and_then(|a| parse_int(a))
             .map(|v| v as i32);
         let status = code.unwrap_or(self.status);
-        if !batch {
+        // `/b` leaves the batch context; where there is none it ends the processor.
+        if batch && !self.batch.is_empty() {
+            self.flow = Some(Flow::Return);
+        } else {
             self.logout = true;
         }
         Res::status(status)
+    }
+
+    /// `start ["title"] [/b] [/d dir] [switches] program args`. Without `/b` the program
+    /// gets a window of its own: nothing of its output is seen here.
+    async fn b_start(&mut self, rest: &str, io: &mut dyn Interaction) -> Res {
+        let mut t = after_delim(rest).trim_start();
+        let mut shared = false;
+        let mut titled = false;
+        loop {
+            if !titled && let Some(q) = t.strip_prefix('"') {
+                titled = true;
+                t = q
+                    .find('"')
+                    .and_then(|i| q.get(i + 1..))
+                    .unwrap_or_default()
+                    .trim_start();
+                continue;
+            }
+            if !t.starts_with('/') {
+                break;
+            }
+            let end = t.find(char::is_whitespace).unwrap_or(t.len());
+            let switch = t.get(1..end).unwrap_or_default().to_ascii_lowercase();
+            t = t.get(end..).unwrap_or_default().trim_start();
+            match switch.as_str() {
+                "b" => shared = true,
+                // The directory of `/d` is its own word.
+                "d" => {
+                    let end = t.find(char::is_whitespace).unwrap_or(t.len());
+                    t = t.get(end..).unwrap_or_default().trim_start();
+                }
+                _ => {}
+            }
+        }
+        if t.is_empty() {
+            return Res::keep(self.status);
+        }
+        if self.depth >= self.ctx.limits.max_nesting {
+            return self.nesting_refused("start");
+        }
+        let saved = self.snapshot();
+        let logout = self.logout;
+        let flow = self.flow.take();
+        self.depth += 1;
+        self.capture += 1;
+        let mut r = self.run_simple(t, None, io).await;
+        self.capture -= 1;
+        self.depth -= 1;
+        self.restore(saved);
+        self.logout = logout;
+        self.flow = flow;
+        if !shared {
+            r.stdout.clear();
+            r.stderr.clear();
+        }
+        r.status = 0;
+        r
     }
 
     async fn b_cmd(&mut self, name: &str, rest: &str, io: &mut dyn Interaction) -> Res {
@@ -1099,7 +1478,10 @@ impl CmdEngine {
                 .to_owned();
         }
         let mut out = self.run_child(&command, delayed, io).await;
-        let mut r = Res::status(self.status);
+        if out.cut {
+            self.note_cut();
+        }
+        let mut r = Res::keep(self.status);
         r.stdout = out.take_stdout();
         for (_, b, _) in out.chunks {
             r.stderr.extend(b);

@@ -205,6 +205,19 @@ impl Default for DevSection {
 }
 
 impl DevSection {
+    /// What the server does about ports that only have an in-memory stand-in
+    /// ([`crate::inventory`]).
+    pub fn stand_ins(&self) -> crate::inventory::StandInPolicy {
+        use crate::inventory::StandInPolicy as P;
+        if self.memory_stores {
+            P::Keep
+        } else if self.development {
+            P::Development
+        } else {
+            P::Production
+        }
+    }
+
     /// Whether this is a development deployment (in-memory stores or the development flag).
     pub fn is_development(&self) -> bool {
         self.memory_stores || self.development
@@ -337,6 +350,12 @@ pub struct DeployConfig {
     pub validity: ValiditySection,
     /// The key that signs the documents nodes pull (desired state, kill switches).
     pub signing: SigningSection,
+    /// The keys that seal stored secrets.
+    pub sealing: SealingSection,
+    /// Outbound webhooks and notifications.
+    pub delivery: DeliverySection,
+    /// Detection content.
+    pub detection: DetectionSection,
     /// How honeytoken values are minted.
     pub honeytokens: HoneytokensSection,
     /// The world builder (`rsh-world`): product catalogue and the operator's policy.
@@ -383,7 +402,7 @@ impl Default for TaxiiSection {
 }
 
 impl TaxiiSection {
-    /// The mounted server over an in-memory store (`None` without `[taxii.server]`).
+    /// The mounted server (`None` without `[taxii.server]`).
     pub fn mount(
         &self,
         max_body_bytes: usize,
@@ -395,7 +414,6 @@ impl TaxiiSection {
             server.clone(),
             self.write.clone(),
             self.collections.clone(),
-            Box::new(rsh_publish::taxii::MemoryStore::new()),
             max_body_bytes,
         )
         .map(Some)
@@ -537,6 +555,188 @@ impl SigningSection {
     }
 }
 
+/// `[sealing]`: the keys that seal what the API stores and must read back (honeytoken values,
+/// webhook and integration secrets). Required outside development; without it, a development
+/// server draws a key at start-up and what it sealed cannot be read after a restart.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SealingSection {
+    /// The key file (`RSH_API_SEALING_KEY_FILE`); see [`crate::secrets`] for its format. Read
+    /// at start; never printed.
+    pub key_file: Option<PathBuf>,
+}
+
+impl SealingSection {
+    /// The secret box of `key_file`, or `None` without one.
+    pub fn secret_box(
+        &self,
+        env: Arc<dyn Env>,
+    ) -> Result<Option<crate::secrets::KeyFileSecretBox>, DeployError> {
+        let Some(path) = &self.key_file else {
+            return Ok(None);
+        };
+        crate::secrets::KeyFileSecretBox::load(path, env)
+            .map(Some)
+            .map_err(|e| invalid("sealing.key_file", e.to_string()))
+    }
+}
+
+/// `[detection]`: where exported rules go.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DetectionSection {
+    /// An existing, writable directory that exported rules are written to
+    /// (`RSH_API_RULE_EXPORT_DIR`). Without one, exporting a rule answers `not_configured`.
+    pub rule_export_dir: Option<PathBuf>,
+}
+
+impl DetectionSection {
+    /// The rule repository in `rule_export_dir`, or `None` without one.
+    pub fn repository(
+        &self,
+    ) -> Result<Option<crate::modules::detection::export::DirectoryRuleRepository>, DeployError>
+    {
+        let Some(path) = &self.rule_export_dir else {
+            return Ok(None);
+        };
+        crate::modules::detection::export::DirectoryRuleRepository::open(path)
+            .map(Some)
+            .map_err(|e| invalid("detection.rule_export_dir", e))
+    }
+}
+
+/// `[delivery]`: webhooks and notifications ([`crate::outbound`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeliverySection {
+    /// Send webhooks (on by default). Off, subscriptions answer `not_configured`.
+    pub enabled: bool,
+    /// Internal networks receivers may be in. Every private, loopback, link-local and other
+    /// special-purpose address is refused unless listed here.
+    pub allow_networks: Vec<String>,
+    /// Networks refused as well (the organisation's own, decoy addresses), also inside
+    /// `allow_networks`.
+    pub deny_networks: Vec<String>,
+    /// `User-Agent` of deliveries. Receivers may belong to others: it does not name the
+    /// platform unless told to.
+    pub user_agent: String,
+    /// Certificate authorities trusted besides the public ones (PEM), for internal receivers.
+    pub ca_file: Option<PathBuf>,
+    /// How often the queue and the stores are looked at, seconds.
+    pub poll_seconds: u64,
+    /// New unanswered request shapes within an hour that make a `miss_surge` event.
+    pub miss_surge: u64,
+    /// HTTPS receiver of live-pin and kill-switch notifications; without it they notify
+    /// nobody, and pins that ask to notify are refused.
+    pub notification_url: Option<String>,
+    /// File holding the secret notifications are signed with (at least 16 bytes).
+    pub notification_secret_file: Option<PathBuf>,
+}
+
+impl Default for DeliverySection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_networks: Vec::new(),
+            deny_networks: Vec::new(),
+            user_agent: "webhook-delivery".to_owned(),
+            ca_file: None,
+            poll_seconds: 2,
+            miss_surge: 20,
+            notification_url: None,
+            notification_secret_file: None,
+        }
+    }
+}
+
+impl DeliverySection {
+    /// How often to look.
+    pub fn poll(&self) -> Duration {
+        Duration::from_secs(self.poll_seconds.clamp(1, 3600))
+    }
+
+    /// The delivery wiring, or `None` when switched off. Fails on a network, file or URL
+    /// that cannot be used.
+    pub fn delivery(
+        &self,
+        env: Arc<dyn Env>,
+    ) -> Result<Option<crate::outbound::DeliveryConfig>, DeployError> {
+        use rsh_publish::destination::{DestinationUrl, UrlPolicy};
+        use rsh_publish::egress::{EgressPolicy, GuardedHttps, SystemResolver};
+        use rsh_publish::net::Cidr;
+        use rsh_publish::sink::http::HttpConfig;
+        if !self.enabled {
+            return Ok(None);
+        }
+        let network =
+            |name: &str, s: &str| Cidr::parse(s).map_err(|e| invalid(name, format!("`{s}`: {e}")));
+        let mut policy = EgressPolicy::default();
+        for n in &self.allow_networks {
+            let net = network("delivery.allow_networks", n)?;
+            // Wider than any internal network: it would open loopback and link-local too.
+            let shortest = if net.net().addr().is_ipv4() { 8 } else { 7 };
+            if net.net().prefix_len() < shortest {
+                return Err(invalid(
+                    "delivery.allow_networks",
+                    format!("`{n}` is too wide: list the receivers' networks"),
+                ));
+            }
+            policy = policy.allow(net);
+        }
+        for n in &self.deny_networks {
+            policy = policy.deny(network("delivery.deny_networks", n)?);
+        }
+        let mut http = HttpConfig {
+            user_agent: self.user_agent.clone(),
+            ..HttpConfig::default()
+        };
+        if let Some(path) = &self.ca_file {
+            let pem = read_bounded(path)
+                .map_err(|m| invalid("delivery.ca_file", format!("{}: {m}", path.display())))?;
+            http.tls.extra_root_pems.push(pem);
+        }
+        let client = GuardedHttps::new(policy, Arc::new(SystemResolver), http, env)
+            .map_err(|e| invalid("delivery", e.to_string()))?;
+        let notifications = match (&self.notification_url, &self.notification_secret_file) {
+            (None, None) => None,
+            (Some(url), Some(path)) => {
+                let parsed = DestinationUrl::parse(url, &UrlPolicy::default())
+                    .map_err(|e| invalid("delivery.notification_url", e.to_string()))?;
+                if client.refuses_literal(parsed.as_url()) {
+                    return Err(invalid(
+                        "delivery.notification_url",
+                        "nothing is sent to that address unless delivery.allow_networks opens it",
+                    ));
+                }
+                let secret = secret_file("delivery.notification_secret_file", path)?;
+                let bytes = secret.expose().as_bytes().to_vec();
+                if bytes.len() < 16 {
+                    return Err(invalid(
+                        "delivery.notification_secret_file",
+                        "the secret is shorter than 16 bytes",
+                    ));
+                }
+                Some(crate::outbound::NotificationTarget {
+                    url: url.clone(),
+                    secret: zeroize::Zeroizing::new(bytes),
+                })
+            }
+            _ => {
+                return Err(invalid(
+                    "delivery.notification_url",
+                    "notification_url and notification_secret_file go together",
+                ));
+            }
+        };
+        Ok(Some(crate::outbound::DeliveryConfig {
+            client: Arc::new(client),
+            notifications,
+            policy: rsh_publish::delivery::outbox::OutboxPolicy::default(),
+            miss_surge: self.miss_surge,
+        }))
+    }
+}
+
 /// Environment variables read (besides `RSH_*_FILE` for the three secrets).
 pub const ENV_VARS: &[&str] = &[
     "RSH_API_LISTEN",
@@ -553,6 +753,8 @@ pub const ENV_VARS: &[&str] = &[
     "RSH_API_DEV",
     "RSH_API_DEV_API_KEY_FILE",
     "RSH_API_SIGNING_KEY_FILE",
+    "RSH_API_SEALING_KEY_FILE",
+    "RSH_API_RULE_EXPORT_DIR",
     "RSH_API_HONEYTOKEN_KEYRING_FILE",
     "RSH_API_HONEYTOKEN_KINDS_FILE",
     "RSH_API_CREDENTIAL_KEYS_FILE",
@@ -679,6 +881,14 @@ impl DeployConfig {
         if let Some(v) = get("RSH_API_SIGNING_KEY_FILE") {
             let v = v.trim();
             self.signing.key_file = (!v.is_empty()).then(|| PathBuf::from(v));
+        }
+        if let Some(v) = get("RSH_API_SEALING_KEY_FILE") {
+            let v = v.trim();
+            self.sealing.key_file = (!v.is_empty()).then(|| PathBuf::from(v));
+        }
+        if let Some(v) = get("RSH_API_RULE_EXPORT_DIR") {
+            let v = v.trim();
+            self.detection.rule_export_dir = (!v.is_empty()).then(|| PathBuf::from(v));
         }
         if let Some(v) = get("RSH_API_HONEYTOKEN_KEYRING_FILE") {
             let v = v.trim();
@@ -1044,6 +1254,38 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
+    }
+
+    /// An opened network wide enough to hold loopback and link-local is a mistake, not a list
+    /// of receivers; and deliveries do not say what sends them.
+    #[test]
+    fn delivery_opens_only_networks_of_receivers_and_stays_unnamed() {
+        let env: Arc<dyn Env> = Arc::new(rsh_base::TestEnv::new(0, 1));
+        let opening = |net: &str| DeliverySection {
+            allow_networks: vec![net.to_owned()],
+            ..DeliverySection::default()
+        };
+        for wide in ["0.0.0.0/0", "0.0.0.0/7", "::/0", "fc00::/6"] {
+            let e = opening(wide)
+                .delivery(env.clone())
+                .err()
+                .map(|e| e.to_string());
+            assert!(
+                e.as_ref().is_some_and(|e| e.contains("too wide")),
+                "{wide}: {e:?}"
+            );
+        }
+        for internal in ["10.0.0.0/8", "fc00::/7"] {
+            assert!(
+                opening(internal).delivery(env.clone()).is_ok(),
+                "{internal}"
+            );
+        }
+        let sent_as = DeliverySection::default().user_agent.to_ascii_lowercase();
+        assert!(
+            !sent_as.contains("rsh") && !sent_as.contains("honey"),
+            "{sent_as}"
+        );
     }
 
     #[test]

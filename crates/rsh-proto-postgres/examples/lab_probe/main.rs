@@ -207,6 +207,13 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
             let superuser = arg(&args, "--superuser").unwrap_or_else(|| "postgres".into());
             let defaults = arg(&args, "--defaults").unwrap_or_else(|| "login-default-db".into());
             let mut d = derive::Derived::default();
+            let persona: serde_yaml_ng::Value =
+                serde_yaml_ng::from_str(&std::fs::read_to_string(&persona_path)?)?;
+            d.engine_roles = persona
+                .get("roles")
+                .and_then(|r| r.get("switching"))
+                .is_some();
+            d.engine_cursors = persona.get("cursors").is_some();
             for sc in &file.scenarios {
                 if let Some(t) = input.iter().find(|t| t.scenario == sc.id) {
                     d.add(sc, &derive::unmask(sc, &normalize(sc, t)));

@@ -11,7 +11,7 @@ use crate::hello::ClientHelloInfo;
 use crate::identity::ServerIdentity;
 use crate::kx;
 use crate::negotiate as neg;
-use crate::persona::{CompatCcs, ExtensionRule, Preference, SniAck, TlsPersona, When};
+use crate::persona::{CompatCcs, ExtensionRule, Preference, Reaction, SniAck, TlsPersona, When};
 use crate::psk;
 use crate::record::{AeadKey, Cipher, DirState};
 use crate::server::{Established, Tls13Keys};
@@ -613,11 +613,23 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
     if ch.has_extension(ext::EARLY_DATA) {
         conn.early_data_budget = persona.limits.max_early_data;
     }
-    let mut ccs_seen = 0u8;
+    let mut ccs_seen = 0u32;
     let fin = loop {
         match conn.next_message().await? {
-            Msg::Ccs if ccs_seen == 0 => ccs_seen = 1,
-            Msg::Ccs => return Err(conn.unexpected(content::CHANGE_CIPHER_SPEC, None)),
+            Msg::Ccs => {
+                ccs_seen = ccs_seen.saturating_add(1);
+                if ccs_seen > 1 {
+                    let unexpected = || conn.unexpected(content::CHANGE_CIPHER_SPEC, None);
+                    match &persona.reactions.tls13_repeated_ccs {
+                        Some(Reaction::Continue)
+                            if ccs_seen <= persona.limits.max_empty_records => {}
+                        Some(Reaction::Continue) | None => return Err(unexpected()),
+                        Some(reaction) => {
+                            return Err(Fail::react(unexpected().kind, reaction));
+                        }
+                    }
+                }
+            }
             Msg::Handshake {
                 typ: hs::FINISHED,
                 raw,
@@ -631,10 +643,11 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
     // The application keys follow the Finished: nothing else may share its record.
     ends_its_record(conn)?;
     let c_verify = finished_verify_data(hash, &c_hs, &th_sf);
-    if !ct_eq(fin.get(4..).unwrap_or(&[]), &c_verify) {
+    let sent = fin.get(4..).unwrap_or(&[]);
+    if !ct_eq(sent, &c_verify) {
         return Err(Fail::react(
             TlsErrorKind::BadFinished,
-            &persona.reactions.bad_finished,
+            persona.reactions.for_finished(sent.len(), c_verify.len()),
         ));
     }
     conn.transcript.extend_from_slice(&fin);
@@ -657,8 +670,11 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
     for i in 0..ticket_count {
         let mut age_add = [0u8; 4];
         env.fill_random(&mut age_add);
-        let mut ticket = vec![0u8; usize::from(persona.sessions.ticket_len)];
-        env.fill_random(&mut ticket);
+        let ticket = identity.new_ticket(
+            persona.sessions.ticket_len,
+            persona.sessions.ticket_key_name_len,
+            env,
+        );
         let nonce_len = usize::from(persona.sessions.tls13_ticket_nonce_len);
         let counter = u64::from(i).to_be_bytes();
         let mut nonce = vec![0u8; nonce_len];

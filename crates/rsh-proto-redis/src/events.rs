@@ -111,6 +111,8 @@ pub enum Outcome {
     },
     /// No reply (monitor mode, connection closed).
     Silent,
+    /// A blocking command that found nothing: its reply follows later, if at all.
+    Blocked,
 }
 
 /// Why a connection ended.
@@ -181,6 +183,8 @@ pub enum AnomalyKind {
     StateFull,
     /// A replica fell behind the replication stream: commands were skipped.
     ReplicaLagged,
+    /// A key has `limits.max_blocked_per_key` blocked commands: the next one is not queued.
+    BlockedQueueFull,
 }
 
 /// Event payloads.

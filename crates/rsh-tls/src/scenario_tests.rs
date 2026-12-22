@@ -27,27 +27,27 @@ use crate::session::SessionCache;
 use crate::stream::{RenegotiationEvent, RenegotiationOutcome};
 use crate::testclient::*;
 
-const T0: u64 = 1_767_225_600;
+pub(crate) const T0: u64 = 1_767_225_600;
 /// TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-const SUITE: u16 = 0xc02b;
+pub(crate) const SUITE: u16 = 0xc02b;
 /// TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA (usable from TLS 1.0 on)
-const CBC_SUITE: u16 = 0xc009;
+pub(crate) const CBC_SUITE: u16 = 0xc009;
 /// TLS_DHE_RSA_WITH_AES_128_GCM_SHA256
-const DHE_SUITE: u16 = 0x009e;
+pub(crate) const DHE_SUITE: u16 = 0x009e;
 /// TLS_AES_128_GCM_SHA256
-const SUITE13: u16 = 0x1301;
+pub(crate) const SUITE13: u16 = 0x1301;
 
 // ----- Server side -----
 
-fn yaml<T: serde::de::DeserializeOwned>(text: &str) -> T {
+pub(crate) fn yaml<T: serde::de::DeserializeOwned>(text: &str) -> T {
     serde_yaml_ng::from_str(text).expect("fixture")
 }
 
-fn interop() -> TlsPersona {
+pub(crate) fn interop() -> TlsPersona {
     yaml(include_str!("../tests/fixtures/illustrative-interop.yaml"))
 }
 
-fn identity() -> Arc<ServerIdentity> {
+pub(crate) fn identity() -> Arc<ServerIdentity> {
     static ID: OnceLock<Arc<ServerIdentity>> = OnceLock::new();
     ID.get_or_init(|| {
         let env = TestEnv::new(T0, 1);
@@ -69,20 +69,20 @@ fn identity() -> Arc<ServerIdentity> {
 }
 
 /// What the server saw of one connection.
-struct Served {
-    handshake: Result<HandshakeInfo, TlsError>,
-    received: Vec<u8>,
-    renegotiations: Vec<RenegotiationEvent>,
+pub(crate) struct Served {
+    pub(crate) handshake: Result<HandshakeInfo, TlsError>,
+    pub(crate) received: Vec<u8>,
+    pub(crate) renegotiations: Vec<RenegotiationEvent>,
 }
 
 impl Served {
-    fn info(&self) -> &HandshakeInfo {
+    pub(crate) fn info(&self) -> &HandshakeInfo {
         self.handshake.as_ref().expect("handshake succeeded")
     }
 }
 
 /// An echo server connection.
-async fn echo<T: rsh_base::Io>(
+pub(crate) async fn echo<T: rsh_base::Io>(
     io: T,
     persona: Arc<TlsPersona>,
     env: Arc<TestEnv>,
@@ -118,14 +118,14 @@ async fn echo<T: rsh_base::Io>(
     }
 }
 
-struct Server {
-    persona: Arc<TlsPersona>,
-    env: Arc<TestEnv>,
-    cache: Arc<SessionCache>,
+pub(crate) struct Server {
+    pub(crate) persona: Arc<TlsPersona>,
+    pub(crate) env: Arc<TestEnv>,
+    pub(crate) cache: Arc<SessionCache>,
 }
 
 impl Server {
-    fn new(persona: TlsPersona) -> Self {
+    pub(crate) fn new(persona: TlsPersona) -> Self {
         persona.validate().expect("valid persona");
         Self {
             persona: Arc::new(persona),
@@ -134,7 +134,7 @@ impl Server {
         }
     }
 
-    fn start<T: rsh_base::Io>(&self, io: T) -> JoinHandle<Served> {
+    pub(crate) fn start<T: rsh_base::Io>(&self, io: T) -> JoinHandle<Served> {
         tokio::spawn(echo(
             io,
             self.persona.clone(),
@@ -143,14 +143,14 @@ impl Server {
         ))
     }
 
-    fn connect(&self) -> (Peer<DuplexStream>, JoinHandle<Served>) {
+    pub(crate) fn connect(&self) -> (Peer<DuplexStream>, JoinHandle<Served>) {
         let (ours, theirs) = tokio::io::duplex(64 * 1024);
         (Peer::new(ours), self.start(theirs))
     }
 }
 
 /// Bounds a step so that a hang fails the test instead of stalling it.
-async fn within<T>(what: &str, f: impl Future<Output = T>) -> T {
+pub(crate) async fn within<T>(what: &str, f: impl Future<Output = T>) -> T {
     match tokio::time::timeout(Duration::from_secs(20), f).await {
         Ok(v) => v,
         Err(_) => panic!("{what}: timed out"),
@@ -158,13 +158,13 @@ async fn within<T>(what: &str, f: impl Future<Output = T>) -> T {
 }
 
 /// Closes the client and waits for the server.
-async fn finish<S>(peer: Peer<S>, task: JoinHandle<Served>) -> Served {
+pub(crate) async fn finish<S>(peer: Peer<S>, task: JoinHandle<Served>) -> Served {
     drop(peer);
     within("server", task).await.expect("server task")
 }
 
 /// The alert or end the server answers with, skipping whatever comes before it.
-async fn end_of<S: AsyncRead + AsyncWrite + Unpin>(peer: &mut Peer<S>) -> End {
+pub(crate) async fn end_of<S: AsyncRead + AsyncWrite + Unpin>(peer: &mut Peer<S>) -> End {
     within("end", async {
         loop {
             if let Err(end) = peer.next().await {
@@ -175,20 +175,20 @@ async fn end_of<S: AsyncRead + AsyncWrite + Unpin>(peer: &mut Peer<S>) -> End {
     .await
 }
 
-fn fatal(description: u8) -> End {
+pub(crate) fn fatal(description: u8) -> End {
     End::Alert(2, description)
 }
 
-const HANDSHAKE_FAILURE: u8 = 40;
-const ILLEGAL_PARAMETER: u8 = 47;
-const PROTOCOL_VERSION: u8 = 70;
-const UNEXPECTED_MESSAGE: u8 = 10;
-const BAD_RECORD_MAC: u8 = 20;
-const DECODE_ERROR: u8 = 50;
+pub(crate) const HANDSHAKE_FAILURE: u8 = 40;
+pub(crate) const ILLEGAL_PARAMETER: u8 = 47;
+pub(crate) const PROTOCOL_VERSION: u8 = 70;
+pub(crate) const UNEXPECTED_MESSAGE: u8 = 10;
+pub(crate) const BAD_RECORD_MAC: u8 = 20;
+pub(crate) const DECODE_ERROR: u8 = 50;
 
 // ----- TLS ≤ 1.2 resumption -----
 
-fn resumable(tickets: bool, ids: bool) -> TlsPersona {
+pub(crate) fn resumable(tickets: bool, ids: bool) -> TlsPersona {
     let mut p = interop();
     p.sessions.tls12_tickets = tickets;
     p.sessions.tls12_ticket_resumption = tickets;
@@ -199,7 +199,11 @@ fn resumable(tickets: bool, ids: bool) -> TlsPersona {
 }
 
 /// One handshake with `hello`, offering `session`, and one echo.
-async fn exchange(server: &Server, hello: Hello, session: Option<&Session12>) -> (Done12, Served) {
+pub(crate) async fn exchange(
+    server: &Server,
+    hello: Hello,
+    session: Option<&Session12>,
+) -> (Done12, Served) {
     let (mut peer, task) = server.connect();
     let done = within("handshake", peer.handshake12(&hello, session))
         .await
@@ -210,7 +214,7 @@ async fn exchange(server: &Server, hello: Hello, session: Option<&Session12>) ->
     (done, served)
 }
 
-fn with_ticket(mut hello: Hello, ticket: &[u8]) -> Hello {
+pub(crate) fn with_ticket(mut hello: Hello, ticket: &[u8]) -> Hello {
     hello.session_id = vec![7; 32];
     hello.set((ext::SESSION_TICKET, ticket.to_vec()))
 }
@@ -405,14 +409,14 @@ async fn triple_des_suites_negotiate_and_carry_data() {
 
 // ----- Renegotiation -----
 
-fn renegotiating(policy: RenegotiationPolicy) -> TlsPersona {
+pub(crate) fn renegotiating(policy: RenegotiationPolicy) -> TlsPersona {
     let mut p = interop();
     p.post_handshake.client_renegotiation = policy;
     p
 }
 
 /// The second hello of a renegotiation, bound to `first`.
-fn second_hello(first: &Done12) -> Hello {
+pub(crate) fn second_hello(first: &Done12) -> Hello {
     Hello::tls12(&[SUITE])
         .set((ext::RENEGOTIATION_INFO, vec8(&first.client_verify)))
         .without(ext::SESSION_TICKET)
@@ -423,7 +427,7 @@ fn server_binding(done: &Done12) -> Option<&[u8]> {
 }
 
 /// Handshake, echo, then a renegotiation with the hello `second` builds.
-async fn renegotiate(
+pub(crate) async fn renegotiate(
     server: &Server,
     initial: Hello,
     second: impl FnOnce(&Done12) -> Hello,
@@ -441,7 +445,7 @@ async fn renegotiate(
     (first, result, finish(peer, task).await)
 }
 
-fn refused_for(served: &Served) -> Option<&str> {
+pub(crate) fn refused_for(served: &Served) -> Option<&str> {
     match served.renegotiations.first()?.outcome {
         RenegotiationOutcome::Refused { ref reason } => Some(reason),
         _ => None,
@@ -724,7 +728,7 @@ fn reply_len(len: u16) -> usize {
     5 + 8 + 3 + usize::from(len) + 16 + 16
 }
 
-async fn tls13_connect<S: AsyncRead + AsyncWrite + Unpin>(peer: &mut Peer<S>) -> Done13 {
+pub(crate) async fn tls13_connect<S: AsyncRead + AsyncWrite + Unpin>(peer: &mut Peer<S>) -> Done13 {
     let env = TestEnv::new(T0, 99);
     let key = Ephemeral::generate(29, &env).expect("x25519");
     let offer = Offer13 {
@@ -942,7 +946,7 @@ fn extension_rule(name: &str) -> ExtensionRule {
     yaml(&format!("{{ type: {name} }}"))
 }
 
-fn psk_persona() -> TlsPersona {
+pub(crate) fn psk_persona() -> TlsPersona {
     let mut p = interop();
     p.sessions.tls13_psk_resumption = true;
     p.server_hello
@@ -952,23 +956,23 @@ fn psk_persona() -> TlsPersona {
 }
 
 /// The group key and hello of a TLS 1.3 client.
-struct Client13 {
-    key: Ephemeral,
+pub(crate) struct Client13 {
+    pub(crate) key: Ephemeral,
 }
 
 impl Client13 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let env = TestEnv::new(T0, 99);
         Self {
             key: Ephemeral::generate(29, &env).expect("x25519"),
         }
     }
 
-    fn hello(&self) -> Hello {
+    pub(crate) fn hello(&self) -> Hello {
         Hello::tls13(&[SUITE13], &[(29, &self.key.public)])
     }
 
-    fn offer(&self, hello: Hello, psk: Option<PskOffer>) -> Offer13<'_> {
+    pub(crate) fn offer(&self, hello: Hello, psk: Option<PskOffer>) -> Offer13<'_> {
         Offer13 {
             hello,
             retry: None,
@@ -980,14 +984,14 @@ impl Client13 {
 }
 
 /// What one TLS 1.3 connection showed both ends.
-struct Run13 {
-    done: Result<Done13, End>,
-    tickets: Vec<Ticket13>,
-    served: Served,
+pub(crate) struct Run13 {
+    pub(crate) done: Result<Done13, End>,
+    pub(crate) tickets: Vec<Ticket13>,
+    pub(crate) served: Served,
 }
 
 impl Run13 {
-    fn done(&self) -> &Done13 {
+    pub(crate) fn done(&self) -> &Done13 {
         match &self.done {
             Ok(done) => done,
             Err(e) => panic!(
@@ -997,7 +1001,7 @@ impl Run13 {
         }
     }
 
-    fn resumed(&self) -> bool {
+    pub(crate) fn resumed(&self) -> bool {
         let resumed = self.done().resumed;
         assert_eq!(self.served.info().resumed, resumed);
         assert_eq!(self.done().certificate_sent, !resumed);
@@ -1006,7 +1010,7 @@ impl Run13 {
 }
 
 /// Handshake, echo, collect the tickets and close.
-async fn run13(server: &Server, offer: &Offer13<'_>) -> Run13 {
+pub(crate) async fn run13(server: &Server, offer: &Offer13<'_>) -> Run13 {
     let (mut peer, task) = server.connect();
     let done = within("handshake", peer.handshake13(offer)).await;
     let mut tickets = Vec::new();
@@ -1024,14 +1028,14 @@ async fn run13(server: &Server, offer: &Offer13<'_>) -> Run13 {
 }
 
 /// A full handshake that yields tickets.
-async fn first_ticket(server: &Server, client: &Client13) -> Ticket13 {
+pub(crate) async fn first_ticket(server: &Server, client: &Client13) -> Ticket13 {
     let run = run13(server, &client.offer(client.hello(), None)).await;
     assert!(!run.resumed());
     run.tickets.first().cloned().expect("a ticket")
 }
 
 /// Offers `ticket` in `hello`, claiming `age_ms`.
-async fn offer13(
+pub(crate) async fn offer13(
     server: &Server,
     client: &Client13,
     hello: Hello,
@@ -1042,7 +1046,7 @@ async fn offer13(
     run13(server, &client.offer(hello, Some(psk))).await
 }
 
-fn selected_identity(done: &Done13) -> Option<&[u8]> {
+pub(crate) fn selected_identity(done: &Done13) -> Option<&[u8]> {
     done.server_hello.extension(ext::PRE_SHARED_KEY)
 }
 

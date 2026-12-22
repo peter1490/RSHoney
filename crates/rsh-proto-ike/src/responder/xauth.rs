@@ -401,7 +401,8 @@ impl Responder {
     }
 
     /// Any request other than a transaction message once phase 1 is complete (quick mode,
-    /// typically): the end of the flow.
+    /// typically): the end of the flow, when it comes from the peer of phase 1 (see
+    /// [`Responder::v1_protected`]).
     pub(crate) fn v1_xauth_other(&mut self, req: &Req<'_>, out: &mut Out, sa: &mut Sa) -> bool {
         self.protocol_anomaly(
             req,
@@ -410,6 +411,17 @@ impl Responder {
                 exchange_type: req.msg.header.exchange_type,
             },
         );
+        self.v1_xauth_last(req, out, sa)
+    }
+
+    /// Ends the flow on a message only the peer of phase 1 can have made; another is left
+    /// unanswered and changes nothing.
+    fn v1_xauth_last(&mut self, req: &Req<'_>, out: &mut Out, sa: &mut Sa) -> bool {
+        let protected = sa.v1.as_ref().and_then(|st| self.v1_protected(req, st));
+        if protected.is_none() {
+            out.outcome = "dropped:unprotected".into();
+            return true;
+        }
         self.v1_xauth_end(req, out, sa)
     }
 
@@ -435,7 +447,7 @@ impl Responder {
         };
         if phase == XauthPhase::Done {
             sa.v1 = Some(st);
-            return self.v1_xauth_end(req, out, sa);
+            return self.v1_xauth_last(req, out, sa);
         }
         let msg_id = req.msg.header.message_id;
         let block = st.suite.encr.block_len();

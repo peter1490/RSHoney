@@ -137,6 +137,14 @@ pairs behind the link stop counting; new evidence still counts), `name`, `annota
 and undo restores the prior state exactly (tested). Contradictions are refused with
 `OpError::Conflict(op)` naming the operation in the way.
 
+Campaigns have two operations of their own. `merge_campaigns` (the first keeps its identifier)
+holds whatever the evidence says. `split_campaign` moves the named sources into a new campaign
+(its identifier is in the operation's `Effect::CampaignSplit`); the two are then never merged
+again, neither automatically nor by `merge_campaigns`, and activity of either side does not
+join the other. Undoing a merge gives back each campaign with what it had, plus what its
+sources did since; undoing a split returns the sources, with their later activity, and the new
+identifier resolves to the original.
+
 For an API layer: every `ActorRecord` has a `revision` raised by any change of membership,
 status, name, notes or review flag; `apply_expecting(op, actor, revision)` refuses with
 `OpError::Stale` when the actor moved on. `split` takes an optional `name` for the actor that
@@ -173,6 +181,47 @@ identifying tool) merge, after a multi-campaign join and at every `tick` (at mos
 `max_merge_checks` pairs): the earlier campaign survives, the other emits `campaign_ended`,
 its actors are announced in the survivor (`campaign_actor_joined`), it is listed in
 `merged_from`, and `campaign(id)` / `resolve_campaign(id)` follow the old identifier.
+
+**Undoing merges.** A merged campaign keeps what each original had (its *strands*). After an
+analyst operation or its undo, and at every `tick`, a campaign whose strands no longer have
+`merge_min_evidence` kinds of evidence in common (an actor was split, a tool turned out to be
+common) is taken apart: the parts get their old identifiers back and `campaign_split` is
+emitted. Activity since the merge stays with its source's strand. What an analyst merged
+stays together whatever the evidence says, also after a split has taken every source of the
+survivor's own strand. A campaign with a forgotten (expired) source is left as it is. Each
+participant records what it contributed (at most `campaign.max_participant_entries` = 16 of
+each kind), from which the parts are recomputed. `campaign.max_participants` holds in every
+recomputed record; what it leaves out is counted.
+
+### `campaign_split`: what a consumer must do
+
+```json
+{"seq":97,"at":1767225601000,"type":"campaign_split","campaign":"cmp_000001","split_off":["cmp_000002"],"cause":{"by":"settle"}}
+```
+
+* `campaign`: the campaign that was divided. It keeps its identifier.
+* `split_off`: the campaigns taken out of it (one or more). Each is either an identifier that
+  ended earlier with `campaign_ended` because it had been merged into another campaign (it
+  is revived, and `resolve_campaign` returns it again), or an identifier no earlier event has
+  named (`split_campaign`, for which no `campaign_started` is emitted).
+* `cause`: `{"by":"settle"}` at a tick, when the evidence no longer ties the parts;
+  `{"by":"analyst","op":…}` for `split_campaign`, or for another operation (an actor split,
+  say) that removed the tie; `{"by":"undo","op":…}` for an undo.
+
+For `campaign` and for every entry of `split_off`, a consumer must:
+
+1. Create the campaign if it does not know it, and reopen it if it had recorded it as ended
+   or absorbed. `Clusterer::campaign(id)` gives its state now (`ongoing`, `start`, `end`,
+   `last_seen`, themes, actors with roles, `merged_from`). A revived campaign that was quiet
+   before the merge is reported ongoing until a tick ends it again.
+2. Replace its stored membership with `campaign(id).actors`: actors that moved are no longer
+   in `campaign`. No `campaign_actor_joined` is emitted for a split.
+3. Forget any alias it keeps from a `split_off` identifier to another campaign.
+
+`campaign_ended` for an identifier whose `resolve_campaign` is another identifier means "now
+part of that one": a merge, or the undo of a `split_campaign`. Re-read the campaign it
+resolves to (no other event announces the returned sources). Apply events in `seq` order: an
+identifier can end, return with `campaign_split` and end again.
 
 ## Source expiry
 
@@ -211,6 +260,7 @@ snake_case). Those caused by clustering carry `cause: {"by": "evidence" | "settl
 | `campaign_actor_joined` | campaign, actor, role |
 | `campaign_resumed` | campaign, quiet_secs, actors, resumed_at |
 | `campaign_ended` | campaign, last_seen |
+| `campaign_split` | campaign, split_off, cause |
 | `analyst_operation` | op, action, author, reason |
 | `analyst_undo` | op, undone, author, reason |
 | `capacity_limit` | limit, source, detail |
@@ -253,6 +303,12 @@ arbitrary bytes, invalid UTF-8, empty values, NaN priors, internal kinds and ran
 operations, and check the invariants after every step. A 20 000-value spray from one source
 and an 800-source crowd sharing everything stay within the caps (tests/caps.rs).
 
+What campaign limits drop is counted in `stats().counters`: `campaign_facts_dropped` (values
+refused by `campaign.max_entries` or `max_participant_entries`),
+`campaign_participants_dropped` (sources turned away by `max_participants`, also when parts
+are recombined) and `campaigns_evicted` (`max_campaigns`). Nothing is logged: the caller
+exports the counters.
+
 ## Performance (tests/benchmark.rs)
 
 The synthetic population has 1 500 background scanners on public tooling, common scripts
@@ -287,9 +343,12 @@ Nothing here is calibrated on real traffic.
   historical), and campaign participants keep forgotten sources. An expired source that comes
   back starts from scratch. Expiry emits no new event kind: consumers see `actor_split` with
   no children.
-* Campaign merges are not undone if later evidence contradicts them, and analysts cannot
-  merge or split campaigns. Activity tools count toward "same hands" by their
-  `tool_identity` population; send the tool as evidence too.
+* Activity tools count toward "same hands" by their `tool_identity` population; send the tool
+  as evidence too.
+* Only merges are undone: an activity that *joined* a campaign on evidence later withdrawn
+  stays in it (an analyst can split it off). Merges made by a version that kept no strands
+  cannot be taken apart. A campaign keeps at most 65 strands; what it absorbs beyond that
+  stays. Resumption records are divided by time, so both parts may list one.
 * Nothing here calls `expire` on a schedule: the worker stage must (after `maintain`).
 * Evicted weak evidence stops creating new links, but links already stored keep their
   evidence pairs as history.
@@ -300,13 +359,22 @@ Nothing here is calibrated on real traffic.
   priors would help.
 * Count-Min sizing is the operator's job (width ≥ 10× the distinct values expected). The
   store is snapshot plus journal, not a random-access state store; one engine per process.
-* `rsh-base` is untouched; no cross-crate changes were needed.
+* Consumers: `campaign_split` is not handled by rsh-workers, rsh-store, rsh-api or the console
+  yet (see "`campaign_split`: what a consumer must do").
+* `rsh-base` is untouched.
 
 ## Tests
 
-`cargo test` runs: unit tests (29); `links` (17: each evidence kind links correctly and not
+`cargo test` runs: unit tests (31); `links` (17: each evidence kind links correctly and not
 incorrectly, a public fingerprint across 1 000 sources links nobody, discounting, priors,
 infrastructure never alone); `clustering` (8: chain vs clique, ID stability, lineage, drift,
-order permutation proptest); `analyst` (10); `campaigns` (4); `caps` (11); `snapshot` (4);
-`benchmark` (1); `props` (7, one a replay of a case CI found, whose seed is kept in
-`tests/props.proptest-regressions`); plus the doctest.
+order permutation proptest); `analyst` (10); `campaigns` (4); `caps` (11); `campaign_caps`
+(2: `max_participants` and the drop counters through splits and undo); `merge_evidence_caps`
+(3: a merge resting on many payloads, tools or artifacts survives the next tick);
+`merge_pins` (2: what an analyst merged stays together); `undo_exact` (5: undoing operations
+in any order gives back the earlier campaigns, as properties and fixed cases); `snapshot`
+(4); `campaign_ops` (8: merges undone by evidence and by an analyst, nested merges, splits,
+conflicts, snapshot and journal, and random operations checking that no activity is lost or
+counted twice); `benchmark` (1: precision and recall on the synthetic population); `props`
+(7, one a replay of a case CI found, whose seed is kept in `tests/props.proptest-regressions`);
+plus the doctest.

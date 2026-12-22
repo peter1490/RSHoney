@@ -371,7 +371,12 @@ impl Conn {
 
     /// Makes the SMB1 session known to the shared open and pipe code (its principal decides
     /// RPC access and the home share). It is never valid for SMB2 requests.
-    pub(super) fn legacy_register_session(&mut self, uid: u16, principal: &SessionPrincipal) {
+    pub(super) fn legacy_register_session(
+        &mut self,
+        uid: u16,
+        principal: &SessionPrincipal,
+        app_key: Option<[u8; 16]>,
+    ) {
         self.sessions.insert(
             u64::from(uid),
             Session {
@@ -379,6 +384,7 @@ impl Conn {
                 kind: principal.kind,
                 principal: principal.clone(),
                 signing_key: None,
+                app_key,
                 signing_required: false,
                 cipher: None,
                 encrypt_data: false,
@@ -873,7 +879,7 @@ impl Conn {
         let length = u32::try_from(data.len()).unwrap_or(u32::MAX);
         let available = match &o.target {
             Target::Pipe { .. } => {
-                self.pipe_write(v, data);
+                self.pipe_write(v, data).await;
                 0
             }
             Target::File {

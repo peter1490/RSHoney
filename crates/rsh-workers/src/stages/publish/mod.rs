@@ -35,9 +35,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rsh_base::{BoxFuture, Env};
 use rsh_publish::delivery::{
-    DeadLetterStore, DeliveryEngine, DeliveryLog, DestinationSpec, FileDeadLetterConfig,
-    FileDeadLetters, FileDeliveryLog, FileLogConfig, MemoryDeadLetters, MemoryDeliveryLog,
-    Outcome,
+    DeadLetterStore, DeliveryEngine, DeliveryLog, DeliveryRecord, DestinationSpec,
+    FileDeadLetterConfig, FileDeadLetters, FileDeliveryLog, FileLogConfig, MemoryDeadLetters,
+    MemoryDeliveryLog, Outcome,
 };
 use rsh_publish::opsec::OpsecPolicy;
 use rsh_publish::sink::ItemKind;
@@ -117,6 +117,15 @@ struct Shared {
     env: Arc<dyn Env>,
     /// Destinations exist and this is not a configuration check.
     live: bool,
+}
+
+/// The publication ids `records` show delivered.
+fn delivered_items(records: Vec<DeliveryRecord>) -> BTreeSet<String> {
+    records
+        .into_iter()
+        .filter(|r| r.outcome == Outcome::Delivered)
+        .flat_map(|r| r.items)
+        .collect()
 }
 
 /// Resolves `SecretRef("name")` from the environment variable `<prefix><NAME>`.
@@ -221,13 +230,16 @@ pub fn registration() -> StageRegistration {
             if let (true, config::SinkConfig::File(file), Some(pk), Some(signer)) =
                 (p.cfg.package, &p.cfg.sink, &cfg.packages, &signer)
             {
-                sink = Arc::new(package::PackagedFileSink::new(
+                let packaged = package::PackagedFileSink::new(
                     sink,
                     file,
                     pk,
                     signer.clone(),
                     setup.env.clone(),
-                ));
+                );
+                sink = Arc::new(
+                    packaged.map_err(|e| WorkerError::setup(NAME, format!("{}: {e}", p.name)))?,
+                );
             }
             let mut opsec = p.cfg.opsec.clone();
             opsec.sensor_networks.extend(
@@ -337,7 +349,8 @@ struct Publish {
     /// Lane time: the latest event or session time seen, ms.
     clock_ms: i64,
     delivery: Option<Delivery>,
-    /// Restored publications wait for the durable ledger before any is submitted.
+    /// Restored publications wait for the delivery records that outlive a checkpoint (the
+    /// durable ledger, the delivery log on disk) before any is submitted.
     ledger_check: bool,
 }
 
@@ -765,34 +778,57 @@ impl Publish {
         }
     }
 
-    /// After a restore: drops the restored publications the durable ledger shows delivered.
-    /// Until the ledger answers, nothing restored is submitted.
+    /// After a restore: drops the restored publications that the delivery log on disk or the
+    /// durable ledger shows delivered. Until the ledger answers, nothing restored is
+    /// submitted.
     async fn check_ledger(&mut self) {
         if !self.ledger_check {
             return;
         }
-        let Some(ledger) = self.shared.durable.clone() else {
+        if let Some(log) = self.shared.file_log.clone() {
+            // What the log cannot tell is sent again, under the same publication id.
+            let read =
+                tokio::task::spawn_blocking(move || log.read_records(ledger::MAX_LOOKUP)).await;
+            match read {
+                Ok(Ok(records)) => {
+                    let done = delivered_items(records);
+                    self.drop_delivered(&done);
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(stage = NAME, error = %e.kind(), "delivery log could not be read back");
+                }
+                Err(e) => {
+                    tracing::warn!(stage = NAME, error = %e, "delivery log could not be read back");
+                }
+            }
+        }
+        let Some(durable) = self.shared.durable.clone() else {
             self.ledger_check = false;
             return;
         };
         let ids: Vec<String> = self.outbox.committed.iter().map(|e| e.id.clone()).collect();
-        match ledger.lookup(&ids).await {
+        match durable.lookup(&ids).await {
             Ok(done) => {
-                let mut keep = std::collections::VecDeque::new();
-                for e in std::mem::take(&mut self.outbox.committed) {
-                    if done.contains(&e.id) {
-                        self.outbox.delivered.insert(e.id, ());
-                    } else {
-                        keep.push_back(e);
-                    }
-                }
-                self.outbox.committed = keep;
+                self.drop_delivered(&done);
                 self.ledger_check = false;
             }
             Err(e) => {
                 tracing::warn!(stage = NAME, error = %e, "delivery ledger unavailable; restored publications wait");
             }
         }
+    }
+
+    /// Takes the restored publications in `done` as delivered.
+    fn drop_delivered(&mut self, done: &BTreeSet<String>) {
+        let mut keep = std::collections::VecDeque::new();
+        for e in std::mem::take(&mut self.outbox.committed) {
+            if done.contains(&e.id) {
+                self.outbox.delivered.insert(e.id, ());
+            } else {
+                keep.push_back(e);
+            }
+        }
+        self.outbox.committed = keep;
     }
 
     fn settle(&mut self, cx: &mut StageContext<'_>) {
@@ -1064,20 +1100,14 @@ impl Stage for Publish {
         self.awaiting.set_cap(limits.max_awaiting);
         // A ledger shared with the previous run closes the window between a delivery and
         // the next checkpoint: what it shows delivered is not sent again.
-        let delivered_elsewhere: BTreeSet<String> = self
+        let delivered_elsewhere = self
             .shared
             .ledger
             .as_ref()
-            .map(|l| {
-                l.records()
-                    .into_iter()
-                    .filter(|r| r.outcome == Outcome::Delivered)
-                    .flat_map(|r| r.items)
-                    .collect()
-            })
+            .map(|l| delivered_items(l.records()))
             .unwrap_or_default();
         self.outbox.restored(&delivered_elsewhere);
-        self.ledger_check = self.shared.durable.is_some();
+        self.ledger_check = self.shared.durable.is_some() || self.shared.file_log.is_some();
         Ok(())
     }
 

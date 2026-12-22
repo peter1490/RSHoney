@@ -14,6 +14,12 @@ Allow {{ a }}
 {% for p in fetch_proxy_connect_ports %}
 ConnectPort {{ p }}
 {% endfor %}
+# CONNECT only: the filter sees "host:port" of a CONNECT and the whole URL of
+# any other request, which always has a slash. Everything else is refused.
+FilterDefaultDeny Yes
+FilterURLs On
+FilterType ere
+Filter "/etc/tinyproxy/filter"
 {% if fetch_proxy_disable_via %}
 DisableViaHeader Yes
 {% endif %}

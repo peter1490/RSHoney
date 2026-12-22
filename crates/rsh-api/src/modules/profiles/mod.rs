@@ -107,7 +107,8 @@ pub fn register(r: &mut Registrar) {
         )
         .path_param::<String>("name", "Profile name.")
         .query::<ScorecardQuery>()
-        .ok::<ProfileScorecard>(200, "The scorecard."),
+        .ok::<ProfileScorecard>(200, "The scorecard.")
+        .error(crate::error::ErrorCode::NotConfigured),
         scorecard,
     );
     r.add(
@@ -120,7 +121,8 @@ pub fn register(r: &mut Registrar) {
             )
             .path_param::<String>("name", "Profile name.")
             .query::<DiffQuery>()
-            .ok::<ProfileDiff>(200, "The diff."),
+            .ok::<ProfileDiff>(200, "The diff.")
+        .error(crate::error::ErrorCode::NotConfigured),
         diff,
     );
     r.add(
@@ -155,7 +157,8 @@ pub fn register(r: &mut Registrar) {
             .body::<ReplayMiss>()
             .body_example(json!({"reference": "unpatched"}))
             .ok::<ReplayAccepted>(202, "The queued job and the miss.")
-            .errors(&[ErrorCode::Conflict, ErrorCode::PolicyViolation]),
+            .errors(&[ErrorCode::Conflict, ErrorCode::PolicyViolation])
+        .error(crate::error::ErrorCode::NotConfigured),
         replay_miss,
     );
     r.add(
@@ -630,6 +633,7 @@ async fn replay_miss(
     next.replays.push(job.clone());
     let excess = next.replays.len().saturating_sub(MAX_REPLAYS);
     next.replays.drain(..excess);
+    let lab = ctx.port::<dyn FidelityLab>()?;
     ctx.audit(
         AuditEvent::object("miss", &key)
             .before(m)
@@ -648,7 +652,7 @@ async fn replay_miss(
             }
             e => e.into(),
         })?;
-    let job = match ctx.port::<dyn FidelityLab>()?.enqueue_replay(job).await {
+    let job = match lab.enqueue_replay(job).await {
         Ok(j) => j,
         Err(e) => {
             // The job never reached the lab: record it as failed so the miss can be replayed again.

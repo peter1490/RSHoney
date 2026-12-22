@@ -3,9 +3,11 @@
 //! A field yields zero or more values; a condition on a field holds when any value matches.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use rsh_base::CapturedSecret;
 
+use crate::body::{self, Params, Problems, Sink};
 use crate::limits::Limits;
 use crate::observation::{HttpObservation, Observation};
 use crate::transform::{Val, url_decode};
@@ -35,6 +37,10 @@ pub enum Field {
     HttpParam(String),
     /// `http.args`: every query and form parameter value (form-decoded once).
     HttpArgs,
+    /// `http.params_incomplete`: why `http.param.*` and `http.args` may not show all that a
+    /// server would see: `limit`, `body_limit`, `malformed`, `irregular`, `value_cut`. No
+    /// value when they do.
+    HttpParamsIncomplete,
     /// `http.body`: the body prefix.
     HttpBody,
     /// `http.body_len`: full body length (number), else the prefix length.
@@ -106,6 +112,7 @@ pub const FIELD_NAMES: &[&str] = &[
     "http.header_order",
     "http.param.<name>",
     "http.args",
+    "http.params_incomplete",
     "http.body",
     "http.body_len",
     "http.body_sha256",
@@ -166,6 +173,7 @@ impl Field {
             "http.header_values" => Field::HttpHeaderValues,
             "http.header_order" => Field::HttpHeaderOrder,
             "http.args" => Field::HttpArgs,
+            "http.params_incomplete" => Field::HttpParamsIncomplete,
             "http.body" => Field::HttpBody,
             "http.body_len" => Field::HttpBodyLen,
             "http.body_sha256" => Field::HttpBodySha256,
@@ -219,6 +227,7 @@ impl Field {
                     Field::HttpHeaderValues => "http.header_values",
                     Field::HttpHeaderOrder => "http.header_order",
                     Field::HttpArgs => "http.args",
+                    Field::HttpParamsIncomplete => "http.params_incomplete",
                     Field::HttpBody => "http.body",
                     Field::HttpBodyLen => "http.body_len",
                     Field::HttpBodySha256 => "http.body_sha256",
@@ -254,7 +263,17 @@ impl Field {
     }
 
     /// Extracts the field's values from an observation, bounded by `limits`.
-    pub(crate) fn extract<'o>(&self, obs: &'o Observation, limits: &Limits) -> Vec<Val<'o>> {
+    ///
+    /// `parsed` holds the request parameters of this observation once they are needed, so
+    /// that a library with many `http.param.<name>` views parses a body only once. Parameter
+    /// fields are bounded by `max_params`, not by `max_values_per_field`, which would hide
+    /// all but the first ones.
+    pub(crate) fn extract<'o>(
+        &self,
+        obs: &'o Observation,
+        limits: &Limits,
+        parsed: &mut Option<Parsed>,
+    ) -> Vec<Val<'o>> {
         let cap = limits.max_value_len;
         let max = limits.max_values_per_field;
         let b = |s: &'o [u8]| Val::Bytes(Cow::Borrowed(s.get(..s.len().min(cap)).unwrap_or(&[])));
@@ -320,19 +339,21 @@ impl Field {
             }
             Field::HttpParam(name) => {
                 if let Some(h) = http {
-                    for (k, v) in params(h, limits) {
-                        if k == name.as_bytes() {
-                            out.push(o(v));
-                        }
-                        if out.len() >= max {
-                            break;
-                        }
-                    }
+                    let all = parsed.get_or_insert_with(|| params(h, limits, &self.wanted()));
+                    let named = all.pairs.iter().filter(|(k, _)| k == name.as_bytes());
+                    out.extend(named.map(|(_, v)| o(v.clone())));
                 }
             }
             Field::HttpArgs => {
                 if let Some(h) = http {
-                    out.extend(params(h, limits).into_iter().map(|(_, v)| o(v)));
+                    let all = parsed.get_or_insert_with(|| params(h, limits, &self.wanted()));
+                    out.extend(all.pairs.iter().map(|(_, v)| o(v.clone())));
+                }
+            }
+            Field::HttpParamsIncomplete => {
+                if let Some(h) = http {
+                    let all = parsed.get_or_insert_with(|| params(h, limits, &self.wanted()));
+                    out.extend(all.problems.names().map(|n| b(n.as_bytes())));
                 }
             }
             Field::HttpBody => out.extend(http.map(|h| b(&h.body_prefix))),
@@ -437,8 +458,19 @@ impl Field {
                     .map(|s| b(s.as_str().as_bytes())),
             ),
         }
-        out.truncate(max);
+        out.truncate(match self {
+            Field::HttpParam(_) | Field::HttpArgs => limits.max_params.saturating_mul(2),
+            _ => max,
+        });
         out
+    }
+
+    /// The parameter name this field asks for, if any.
+    fn wanted(&self) -> BTreeSet<Vec<u8>> {
+        match self {
+            Field::HttpParam(name) => BTreeSet::from([name.as_bytes().to_vec()]),
+            _ => BTreeSet::new(),
+        }
     }
 }
 
@@ -479,41 +511,86 @@ fn form_decode(input: &[u8], cap: usize) -> Vec<u8> {
     url_decode(&plus, cap)
 }
 
-/// Query parameters, then form parameters when the body is URL-encoded.
-fn params(h: &HttpObservation, limits: &Limits) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let cap = limits.max_value_len;
-    let mut out = Vec::new();
-    let add = |s: &[u8], out: &mut Vec<(Vec<u8>, Vec<u8>)>| {
-        for pair in s.split(|b| *b == b'&') {
-            if out.len() >= limits.max_params {
-                return;
-            }
-            if pair.is_empty() {
-                continue;
-            }
-            let (k, v) = match pair.iter().position(|b| *b == b'=') {
-                Some(e) => (
-                    pair.get(..e).unwrap_or(&[]),
-                    pair.get(e + 1..).unwrap_or(&[]),
-                ),
-                None => (pair, &[][..]),
-            };
-            out.push((form_decode(k, cap), form_decode(v, cap)));
+/// The parameters of one request.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Parsed {
+    pub pairs: Params,
+    /// Why `pairs` may not be all there is.
+    pub problems: Problems,
+}
+
+/// The pairs of a query or URL-encoded body.
+fn form_pairs(s: &[u8], sink: &mut Sink<'_>) {
+    for pair in s.split(|b| *b == b'&') {
+        if pair.is_empty() {
+            continue;
         }
+        let (k, v) = match pair.iter().position(|b| *b == b'=') {
+            Some(e) => (
+                pair.get(..e).unwrap_or(&[]),
+                pair.get(e + 1..).unwrap_or(&[]),
+            ),
+            None => (pair, &[][..]),
+        };
+        // One byte more than is kept, so that the sink sees a cut.
+        let room = sink.cap.saturating_add(1);
+        sink.push(&form_decode(k, room), &form_decode(v, room));
+    }
+}
+
+/// Query parameters, then body parameters: URL-encoded form, `multipart/form-data` or JSON,
+/// as the `Content-Type` says. Names in `wanted` are kept past `max_params`.
+pub(crate) fn params(h: &HttpObservation, limits: &Limits, wanted: &BTreeSet<Vec<u8>>) -> Parsed {
+    let mut pairs = Params::new();
+    let mut sink = Sink {
+        out: &mut pairs,
+        cap: limits.max_value_len,
+        max: limits.max_params,
+        wanted,
+        problems: Problems::default(),
     };
     if let Some(q) = split_target(&h.target).1 {
-        add(q, &mut out);
+        form_pairs(q, &mut sink);
     }
-    let form = h.headers.iter().any(|x| {
-        x.name.eq_ignore_ascii_case("content-type")
-            && x.value
-                .to_ascii_lowercase()
-                .starts_with(b"application/x-www-form-urlencoded")
-    });
-    if form {
-        add(&h.body_prefix, &mut out);
+    let body = h
+        .body_prefix
+        .get(..h.body_prefix.len().min(limits.max_body_bytes))
+        .unwrap_or_default();
+    let cut = h.body_prefix.len() > body.len() || h.body_len.is_some_and(|n| n > body.len() as u64);
+    let content_types = h
+        .headers
+        .iter()
+        .filter(|x| x.name.eq_ignore_ascii_case("content-type"));
+    for header in content_types {
+        let value = header.value.trim_ascii();
+        let media = value
+            .split(|b| *b == b';')
+            .next()
+            .unwrap_or_default()
+            .trim_ascii()
+            .to_ascii_lowercase();
+        if media.starts_with(b"application/x-www-form-urlencoded") {
+            form_pairs(body, &mut sink);
+        } else if media == b"multipart/form-data" {
+            let Some(boundary) = body::boundary(value) else {
+                if !body.is_empty() {
+                    sink.problems.add(Problems::MALFORMED);
+                }
+                continue;
+            };
+            body::multipart(body, &boundary, &mut sink);
+        } else if media.ends_with(b"/json") || media.ends_with(b"+json") {
+            body::json(body, &mut sink);
+        } else {
+            continue;
+        }
+        if cut {
+            sink.problems.add(Problems::BODY_LIMIT);
+        }
+        break;
     }
-    out
+    let problems = sink.problems;
+    Parsed { pairs, problems }
 }
 
 #[cfg(test)]
@@ -524,7 +601,7 @@ mod tests {
     fn values(f: &str, obs: &Observation) -> Vec<Vec<u8>> {
         Field::parse(f)
             .unwrap()
-            .extract(obs, &Limits::default())
+            .extract(obs, &Limits::default(), &mut None)
             .iter()
             .map(|v| v.bytes().into_owned())
             .collect()

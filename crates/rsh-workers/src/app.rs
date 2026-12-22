@@ -152,8 +152,9 @@ pub fn store_services(
         .get::<crate::stages::cluster::ClusterOpsStore>()
         .is_none()
     {
-        let docs: Arc<dyn rsh_core::ports::ActorStateStore> = store.backends.docs.clone();
-        services.insert(crate::stages::cluster::ClusterOpsStore(docs));
+        services.insert(crate::stages::cluster::ClusterOpsStore(
+            store.backends.docs.clone(),
+        ));
     }
     if services
         .get::<crate::stages::alert::AlertStateStore>()
@@ -166,8 +167,9 @@ pub fn store_services(
         .get::<crate::stages::novelty::NoveltyVerdictStore>()
         .is_none()
     {
-        let docs: Arc<dyn rsh_core::ports::ActorStateStore> = store.backends.docs.clone();
-        services.insert(crate::stages::novelty::NoveltyVerdictStore(docs));
+        services.insert(crate::stages::novelty::NoveltyVerdictStore(
+            store.backends.docs.clone(),
+        ));
     }
     services
 }
@@ -521,6 +523,33 @@ pub async fn check_reachability(cfg: &WorkersConfig, env: Arc<dyn Env>) -> Vec<R
     out
 }
 
+/// The configured consumers the workers read.
+fn consumers_read(cfg: &WorkersConfig) -> impl Iterator<Item = &rsh_bus::ConsumerSpec> {
+    let read = &cfg.source.consumers;
+    let consumers = cfg.bus.topology.iter().flat_map(|t| &t.consumers);
+    consumers.filter(|c| {
+        read.iter()
+            .any(|r| r.stream == c.stream && r.name == c.name)
+    })
+}
+
+/// The configured wait, raised to the longest acknowledgement wait of the consumers read.
+fn redelivery_wait_ms(cfg: &WorkersConfig) -> u64 {
+    let longest = consumers_read(cfg).map(|c| c.ack_wait_ms).max();
+    cfg.pipeline.redelivery_wait_ms.max(longest.unwrap_or(0))
+}
+
+/// The configured limit, lowered below `max_ack_pending` of every consumer read. A bus hands
+/// out nothing while that many messages are unacknowledged, which must not look as if it had
+/// no more: with a lower limit here, some of them then wait at admission.
+fn in_flight_max(cfg: &WorkersConfig) -> usize {
+    let window = consumers_read(cfg).map(|c| c.max_ack_pending).min();
+    let below = window.map_or(usize::MAX, |w| {
+        usize::try_from(w.saturating_sub(1)).unwrap_or(usize::MAX)
+    });
+    cfg.pipeline.in_flight_max.min(below.max(1))
+}
+
 async fn bind_consumers(
     cfg: &WorkersConfig,
     bus: &BusHandles,
@@ -543,6 +572,9 @@ pub async fn run(
 ) -> Result<(), WorkerError> {
     cfg.validate()?;
     cfg.production_guard()?;
+    let mut cfg = cfg;
+    cfg.pipeline.redelivery_wait_ms = redelivery_wait_ms(&cfg);
+    cfg.pipeline.in_flight_max = in_flight_max(&cfg);
     let bus = BusHandles::connect(&cfg.bus, env.clone()).await?;
     if cfg.bus.provision
         && let Some(t) = &cfg.bus.topology
@@ -827,4 +859,58 @@ pub async fn replay(
         committed: st.committed,
         quarantined: st.quarantined,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ConsumerRef;
+    use rsh_bus::{ConsumerSpec, Topology};
+
+    /// The pipeline takes less than any consumer it reads lets stay unacknowledged.
+    #[test]
+    fn the_in_flight_limit_stays_below_every_acknowledgement_window_read() {
+        let consumer = |name: &str, max_ack_pending| ConsumerSpec {
+            stream: "EVENTS".into(),
+            name: name.into(),
+            filter_subjects: Vec::new(),
+            ack_wait_ms: 30_000,
+            max_deliveries: 5,
+            dead_letter_subject: None,
+            max_ack_pending,
+        };
+        let mut cfg = WorkersConfig::default();
+        cfg.pipeline.in_flight_max = 1024;
+        // No topology: nothing known, the configured limit.
+        cfg.bus.topology = None;
+        assert_eq!(in_flight_max(&cfg), 1024);
+        cfg.bus.topology = Some(Topology {
+            consumers: vec![
+                consumer("ingest", 100),
+                consumer("other", 3),
+                consumer("replay", 50),
+            ],
+            ..Default::default()
+        });
+        // Only the consumers read count, the smallest window of them.
+        assert_eq!(in_flight_max(&cfg), 99);
+        cfg.source.consumers = vec![
+            ConsumerRef {
+                stream: "EVENTS".into(),
+                name: "ingest".into(),
+            },
+            ConsumerRef {
+                stream: "EVENTS".into(),
+                name: "replay".into(),
+            },
+        ];
+        assert_eq!(in_flight_max(&cfg), 49);
+        // A lower configured limit stands, and a window of one still lets one through.
+        cfg.pipeline.in_flight_max = 10;
+        assert_eq!(in_flight_max(&cfg), 10);
+        if let Some(t) = cfg.bus.topology.as_mut() {
+            t.consumers = vec![consumer("ingest", 1)];
+        }
+        assert_eq!(in_flight_max(&cfg), 1);
+    }
 }

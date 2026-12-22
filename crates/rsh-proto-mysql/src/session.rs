@@ -13,9 +13,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 use crate::auth::{
-    ED25519_NONCE_LEN, ED25519_SIGNATURE_LEN, caching_sha2_response, ct_eq, ed25519_verify,
-    native_crackable, native_response, rsa_password,
+    ED25519_NONCE_LEN, ED25519_SIGNATURE_LEN, PARSEC_NONCE_LEN, caching_sha2_response, ct_eq,
+    ed25519_verify, native_crackable, native_response, parsec_salt, parsec_verify, rsa_password,
 };
+use crate::budget::Charge;
 use crate::classify::{Classification, truncate_str};
 use crate::codec::{
     BinParam, ChangeUser, ClientHello, CodecError, ColumnDef, Command, HandshakeResponse,
@@ -30,14 +31,16 @@ use crate::events::{
 use crate::handler::{Admission, MyHandler};
 use crate::io::PrefixedIo;
 use crate::persona::{
-    AccountMatch, AdmissionPoint, BulkInsertId, ChangeUserAuth, CommandReply, ConnType, EarlyData,
-    FactorAnswer, FastAuth, Field, Item, LimitAction, MalformedScramble, MyPersona, OutOfOrderSeq,
-    Plugin, PrepareMiss, SetOptionReply, SwitchScramble, TlsResponseCaps, UnitValue,
+    AccountMatch, AdmissionPoint, BulkConfig, BulkInsertId, ChangeUserAuth, CommandReply, ConnType,
+    EarlyData, FactorAnswer, FastAuth, Field, Item, LimitAction, MalformedScramble, MyPersona,
+    OutOfOrderSeq, Plugin, PrepareMiss, SetOptionReply, SwitchScramble, TlsResponseCaps, UnitValue,
+    Variable,
 };
 use crate::responder::{
     Answer, Cell, Effect, ErrorOut, PreparedInfo, QueryPath, QueryRequest, SessionState, Statement,
     StatementResult,
 };
+use crate::secrets;
 use crate::sqltok::{Dialect, TokenKind, normalize, split_statements, tokenize};
 use crate::upload::{UploadMeta, UploadOrigin, UploadStream};
 use crate::{MySummary, SERVICE};
@@ -121,6 +124,8 @@ struct Track {
 }
 
 pub(crate) struct Session {
+    /// Packet bytes held before login, against the shared budget.
+    pre_auth: Charge,
     io: Option<BoxedIo>,
     rbuf: BytesMut,
     plain: BytesMut,
@@ -235,6 +240,37 @@ fn default_of(e: &Effect) -> bool {
     matches!(e, Effect::SetVariable { value: None, .. })
 }
 
+/// Passwords reported from one statement; all of them are cut out of its events.
+const MAX_STATEMENT_SECRETS: usize = 32;
+
+/// A statement as events show it.
+struct Shown {
+    raw: String,
+    normalized: String,
+    normalized_literals: String,
+    params: Vec<BinParam>,
+    found: secrets::Found,
+}
+
+/// A command body as events show it: a replica's registration carries its password.
+fn shown_body(code: u8, body: &[u8]) -> Vec<u8> {
+    let password = crate::codec::parse_replication(code, body)
+        .and_then(|c| c.password)
+        .filter(|p| !p.is_empty());
+    let Some(password) = password else {
+        return body.to_vec();
+    };
+    match body.windows(password.len()).rposition(|w| w == password) {
+        Some(at) => {
+            let mut out = body.get(..at).unwrap_or_default().to_vec();
+            out.extend_from_slice(secrets::REDACTED.as_bytes());
+            out.extend_from_slice(body.get(at + password.len()..).unwrap_or_default());
+            out
+        }
+        None => body.to_vec(),
+    }
+}
+
 fn secret_of(pw: Vec<u8>) -> CapturedSecret {
     match String::from_utf8(pw) {
         Ok(password) => CapturedSecret::Plaintext { password },
@@ -299,6 +335,7 @@ impl Session {
             zstd: false,
             conn,
             persona,
+            pre_auth: Charge::new(handler.pre_auth_budget()),
             handler,
             env,
             start_mono,
@@ -678,6 +715,14 @@ impl Session {
             if total > max {
                 self.anomaly(AnomalyKind::Oversized {
                     length: total as u64,
+                });
+                return Err(self.oversized().await);
+            }
+            if !self.logged_in && !self.pre_auth.hold(total) {
+                let limit = self.pre_auth.limit() as u64;
+                self.anomaly(AnomalyKind::PreAuthBudget {
+                    length: total as u64,
+                    limit,
                 });
                 return Err(self.oversized().await);
             }
@@ -1321,6 +1366,7 @@ impl Session {
         self.put_ok();
         self.flush().await?;
         self.logged_in = true;
+        self.pre_auth.release();
         if self.caps & caps::COMPRESS != 0 {
             self.compressed = true;
             self.rbuf = self.plain.split();
@@ -1624,10 +1670,11 @@ impl Session {
             switch_scramble
         };
         let can_switch = self.client_caps & caps::PLUGIN_AUTH != 0;
-        // The ed25519 plugin writes its nonce first, which is always an authentication
-        // switch after the greeting (MariaDB sql_acl.cc, server_mpvio_write_packet).
+        // The ed25519 and parsec plugins write a nonce first, which is always an
+        // authentication switch after the greeting (MariaDB sql_acl.cc,
+        // server_mpvio_write_packet; captured-mariadb-11.8, parsec-salt-again).
         let mismatch = force_switch
-            || plugin == Plugin::Ed25519
+            || matches!(plugin, Plugin::Ed25519 | Plugin::Parsec)
             || client_plugin.as_deref() != Some(plugin.name());
         self.emit(MyEventKind::AuthPlugin {
             plugin,
@@ -1653,7 +1700,8 @@ impl Session {
         }
         let (data, scramble) = if mismatch {
             let scr = match (plugin, switch_scramble) {
-                (Plugin::Ed25519, _) => {
+                (Plugin::Ed25519 | Plugin::Parsec, _) => {
+                    // Both nonces are 32 bytes.
                     let mut n = vec![0u8; ED25519_NONCE_LEN];
                     self.env.fill_random(&mut n);
                     n
@@ -1671,7 +1719,7 @@ impl Session {
             match plugin {
                 Plugin::Clear => {}
                 // The plugin's data as written: the nonce, without a terminator.
-                Plugin::Ed25519 => p.extend_from_slice(&scr),
+                Plugin::Ed25519 | Plugin::Parsec => p.extend_from_slice(&scr),
                 _ => {
                     p.extend_from_slice(&scr);
                     p.push(0);
@@ -1691,6 +1739,7 @@ impl Session {
             Plugin::CachingSha2 => self.auth_caching_sha2(&scramble, data).await?,
             Plugin::Sha256 => self.auth_sha256(&scramble, data).await?,
             Plugin::Clear => self.auth_clear(data).await,
+            Plugin::Parsec => self.auth_parsec(&scramble, data).await?,
             Plugin::Reject => None,
         };
         match outcome {
@@ -1832,6 +1881,69 @@ impl Session {
         }
     }
 
+    /// `parsec`: `data` is the request for the account's salt (empty); the salt is sent and
+    /// the client's nonce and signature are read, verified against the honey password when
+    /// one is known. Anything else is refused.
+    async fn auth_parsec(&mut self, nonce: &[u8], data: Vec<u8>) -> Flow<Option<String>> {
+        let persona = self.persona.clone();
+        let Some(cfg) = persona.auth.parsec.as_ref() else {
+            return Ok(None);
+        };
+        if !data.is_empty() {
+            self.refuse_parsec(&data);
+            return Ok(None);
+        }
+        let seed = hex::decode(&cfg.salt_seed_hex).unwrap_or_default();
+        let salt = parsec_salt(&seed, &self.state.user);
+        // 0x01, `P` for PBKDF2-HMAC-SHA512, the iteration factor, the salt.
+        let mut p = vec![0x01, b'P', cfg.iteration_factor];
+        p.extend_from_slice(&salt);
+        self.put(&p);
+        self.flush().await?;
+        let answer = self.read_auth().await?;
+        if answer.len() != PARSEC_NONCE_LEN + ED25519_SIGNATURE_LEN {
+            self.refuse_parsec(&answer);
+            return Ok(None);
+        }
+        let (client, signature) = answer.split_at(PARSEC_NONCE_LEN);
+        let verified = self
+            .known_password()
+            .map(|pw| parsec_verify(pw.as_bytes(), &salt, cfg.iteration_factor, nonce, &answer));
+        let cred = self.credential(
+            Plugin::Parsec.name(),
+            CapturedSecret::ChallengeResponse {
+                scheme: Plugin::Parsec.name().to_owned(),
+                // What was signed.
+                challenge: [nonce, client].concat(),
+                response: signature.to_vec(),
+                crackable: None,
+            },
+        );
+        let mut decision = self.decide(&cred).await;
+        if verified != Some(true) {
+            decision = AuthDecision::Reject;
+        }
+        self.record_credential(cred, decision.clone(), verified, None);
+        Ok(match decision {
+            AuthDecision::Accept { principal } => Some(principal),
+            AuthDecision::Reject => None,
+        })
+    }
+
+    /// Records a `parsec` message of the wrong shape.
+    fn refuse_parsec(&mut self, data: &[u8]) {
+        self.anomaly(AnomalyKind::MalformedAuthResponse {
+            plugin: Plugin::Parsec,
+        });
+        let cred = self.credential(
+            Plugin::Parsec.name(),
+            CapturedSecret::PlaintextBytes {
+                password: self.truncate(data),
+            },
+        );
+        self.record_credential(cred, AuthDecision::Reject, None, None);
+    }
+
     /// Clear-text password with the policy's verdict; a known honey password must match.
     async fn plaintext_verdict(
         &mut self,
@@ -1950,16 +2062,28 @@ impl Session {
         }
         self.put(&[MORE_DATA, PERFORM_FULL_AUTH]);
         self.flush().await?;
-        let reply = self.read_auth().await?;
-        match self
-            .full_password(
-                Plugin::CachingSha2,
-                scramble,
-                reply,
-                CACHING_SHA2_KEY_REQUEST,
-            )
-            .await?
-        {
+        let full = match self.read_auth().await {
+            Ok(reply) => {
+                self.full_password(
+                    Plugin::CachingSha2,
+                    scramble,
+                    reply,
+                    CACHING_SHA2_KEY_REQUEST,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        let full = match full {
+            Ok(full) => full,
+            Err(e) => {
+                // A client without TLS that may not ask for the public key leaves here: its
+                // scramble response is all it gives, and it can be cracked.
+                self.record_credential(cred, AuthDecision::Reject, verified, None);
+                return Err(e);
+            }
+        };
+        match full {
             Some((pw, path)) => {
                 let principal = self.plaintext_verdict(Plugin::CachingSha2, pw, path).await;
                 if principal.is_some() && self.persona.auth.fast_auth == FastAuth::Cached {
@@ -2037,7 +2161,7 @@ impl Session {
                     }
                     .name(),
                 };
-                let raw = self.truncate(p.get(1..).unwrap_or_default());
+                let raw = self.truncate(&shown_body(code, p.get(1..).unwrap_or_default()));
                 self.emit(MyEventKind::Command {
                     command: name.clone(),
                     raw,
@@ -2125,7 +2249,10 @@ impl Session {
     }
 
     fn command_event(&mut self, cmd: &Command, body: &[u8]) {
-        let raw = self.truncate(body);
+        let raw = match cmd {
+            Command::Other { code, body: rest } => self.truncate(&shown_body(*code, rest)),
+            _ => self.truncate(body),
+        };
         self.emit(MyEventKind::Command {
             command: cmd.name(),
             raw,
@@ -2254,6 +2381,15 @@ impl Session {
                 });
                 self.bulk_execute(bulk).await?;
             }
+            Command::Other {
+                code: COM_STMT_BULK_EXECUTE,
+                ..
+            } if self.not_negotiated_bulk().is_some() => {
+                self.command_event(&cmd, body);
+                if let Some(key) = self.not_negotiated_bulk() {
+                    self.put_error(&key, &[("op", "stmt_bulk_execute".into())]);
+                }
+            }
             Command::Other { code, .. } => {
                 self.command_event(&cmd, body);
                 let reply = self
@@ -2333,6 +2469,9 @@ impl Session {
         let Some(principal) = self.authenticate(client_plugin, c.auth, force).await? else {
             return Ok(Some(EndReason::AuthFailed));
         };
+        if !self.further_factors().await? {
+            return Ok(Some(EndReason::AuthFailed));
+        }
         if let Some(db) = self.state.database.clone()
             && let Some(key) = self.database_refusal(&db)
         {
@@ -2355,10 +2494,60 @@ impl Session {
     }
 
     fn unknown_statement(&mut self, id: u32, command: &str) {
+        // `{op}` is the command without the `mysql_` of its usual name.
+        let op = command.strip_prefix("mysql_").unwrap_or(command);
         self.put_error(
             "unknown_statement",
-            &[("name", id.to_string()), ("command", command.to_owned())],
+            &[
+                ("name", id.to_string()),
+                ("command", command.to_owned()),
+                ("op", op.to_owned()),
+            ],
         );
+    }
+
+    /// The error key for a bulk command the client did not negotiate, when the persona has
+    /// bulk and names one.
+    fn not_negotiated_bulk(&self) -> Option<String> {
+        if self.ext_caps & ext_caps::STMT_BULK_OPERATIONS != 0 {
+            return None;
+        }
+        self.persona
+            .mariadb
+            .bulk
+            .as_ref()?
+            .not_negotiated_error
+            .clone()
+    }
+
+    /// The message of a combined bulk OK.
+    fn bulk_info(
+        &self,
+        cfg: &BulkConfig,
+        st: &Statement,
+        rows: usize,
+        affected: u64,
+        warnings: u16,
+        last: String,
+    ) -> String {
+        let word = st.normalized.split_whitespace().next().unwrap_or_default();
+        let mut mine = cfg
+            .info
+            .iter()
+            .filter(|i| i.statement.eq_ignore_ascii_case(word))
+            .peekable();
+        if mine.peek().is_none() {
+            return last;
+        }
+        let Some(found) = mine.find(|i| rows >= i.min_rows) else {
+            return String::new();
+        };
+        let vars = [
+            ("rows", rows.to_string()),
+            ("affected", affected.to_string()),
+            ("warnings", warnings.to_string()),
+        ];
+        found.message.render(&|n, a| self.var(n, a, &vars))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2380,6 +2569,103 @@ impl Session {
             },
             partial,
         )
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Passwords in statements
+    // -----------------------------------------------------------------------------------------
+
+    fn secrets_in(&self, text: &[u8]) -> secrets::Found {
+        secrets::find(text, &D, self.persona.limits.max_tokens)
+    }
+
+    /// `text` as events show it.
+    fn hidden(&self, text: &str) -> String {
+        let found = self.secrets_in(text.as_bytes());
+        if found.is_empty() {
+            return text.to_owned();
+        }
+        lossy(&found.redact(text.as_bytes()))
+    }
+
+    /// Reports the passwords written in a statement's text.
+    fn report_secrets(&mut self, text: &[u8]) {
+        let found = self.secrets_in(text);
+        for s in found
+            .secrets
+            .into_iter()
+            .filter(|s| s.param.is_none())
+            .take(MAX_STATEMENT_SECRETS)
+        {
+            let value = s.value.clone();
+            self.report_secret(&s, &value);
+        }
+    }
+
+    /// Reports the passwords bound to a prepared statement's placeholders.
+    fn report_bound_secrets(&mut self, st: &Statement, params: &[BinParam]) {
+        let found = self.secrets_in(st.raw.as_bytes());
+        for s in found.secrets.into_iter().take(MAX_STATEMENT_SECRETS) {
+            if let Some(value) = s
+                .param
+                .and_then(|i| params.get(i))
+                .and_then(|p| p.value.as_deref())
+            {
+                self.report_secret(&s, value);
+            }
+        }
+    }
+
+    fn report_secret(&mut self, s: &secrets::Secret, value: &[u8]) {
+        let value = self.truncate(value);
+        let secret = match &s.scheme {
+            Some(scheme) => CapturedSecret::Hash {
+                scheme: scheme.clone(),
+                value: lossy(&value),
+            },
+            None => secret_of(value),
+        };
+        let mut cred = self.credential("mysql_statement", secret);
+        if let Some(account) = &s.account {
+            cred.username = Some(self.truncate_text(account));
+        }
+        self.record_credential(
+            cred,
+            AuthDecision::Reject,
+            None,
+            Some(PasswordPath::Statement),
+        );
+    }
+
+    /// A statement's text forms and bound values with passwords cut out, and what was cut.
+    fn shown(&self, st: &Statement, params: &[BinParam]) -> Shown {
+        let found = self.secrets_in(st.raw.as_bytes());
+        let mut params = params.to_vec();
+        for i in found.secrets.iter().filter_map(|s| s.param) {
+            if let Some(p) = params.get_mut(i)
+                && p.value.is_some()
+            {
+                p.value = Some(secrets::REDACTED.into());
+                p.display = Some(secrets::REDACTED.into());
+            }
+        }
+        let (raw, normalized, normalized_literals) = if found.is_empty() {
+            (
+                st.raw.clone(),
+                st.normalized.clone(),
+                st.normalized_literals.clone(),
+            )
+        } else {
+            let (clean, _) = self.statement(&found.redact(st.raw.as_bytes()));
+            (clean.raw, clean.normalized, clean.normalized_literals)
+        };
+        Shown {
+            raw,
+            normalized,
+            normalized_literals,
+            params,
+            found,
+        }
     }
 
     fn classify(&self, st: &Statement) -> Classification {
@@ -2413,7 +2699,7 @@ impl Session {
         let meta = UploadMeta {
             origin,
             index: self.upload_index,
-            statement: statement.map(|s| truncate_str(s, 1024).to_owned()),
+            statement: statement.map(|s| truncate_str(&self.hidden(s), 1024).to_owned()),
             label,
         };
         self.upload_index = self.upload_index.saturating_add(1);
@@ -2448,7 +2734,7 @@ impl Session {
         &mut self,
         path: QueryPath,
         st: &Statement,
-        c: Classification,
+        mut c: Classification,
         params: &[BinParam],
         outcome: StatementOutcome,
     ) {
@@ -2457,29 +2743,36 @@ impl Session {
         for cl in &c.classes {
             self.state.history.insert(*cl);
         }
-        let raw = self.truncate(st.raw.as_bytes());
-        let normalized = self.truncate_text(&st.normalized);
+        let shown = self.shown(st, params);
+        for value in c.targets.iter_mut().chain(c.paths.iter_mut()) {
+            if shown.found.hides(value) {
+                *value = secrets::REDACTED.into();
+            }
+        }
+        let raw = self.truncate(shown.raw.as_bytes());
+        let normalized = self.truncate_text(&shown.normalized);
         self.emit(MyEventKind::Statement {
             path,
             raw,
             normalized,
             classification: c,
-            params: params.to_vec(),
+            params: shown.params,
             outcome,
         });
     }
 
     fn record_miss(&mut self, path: QueryPath, st: &Statement, params: &[BinParam]) {
         self.stats.misses += 1;
-        let raw = self.truncate(st.raw.as_bytes());
-        let normalized = self.truncate_text(&st.normalized);
-        let normalized_literals = self.truncate_text(&st.normalized_literals);
+        let shown = self.shown(st, params);
+        let raw = self.truncate(shown.raw.as_bytes());
+        let normalized = self.truncate_text(&shown.normalized);
+        let normalized_literals = self.truncate_text(&shown.normalized_literals);
         self.emit(MyEventKind::Miss {
             path,
             raw,
             normalized,
             normalized_literals,
-            params: params.to_vec(),
+            params: shown.params,
             session: Box::new(self.state.clone()),
         });
     }
@@ -2530,6 +2823,8 @@ impl Session {
 
     /// `COM_QUERY` (and the commands answered as statements).
     async fn query(&mut self, text: &[u8], attrs: Vec<BinParam>, path: QueryPath) -> Flow {
+        // Before anything is answered: statements after a failing one are never reached.
+        self.report_secrets(text);
         let persona = self.persona.clone();
         let toks = tokenize(text, &D, persona.limits.max_tokens);
         let spans = split_statements(text, &toks, &D);
@@ -2761,6 +3056,14 @@ impl Session {
                     self.put_error("miss", &[]);
                     return true;
                 };
+                let bytes = rows
+                    .iter()
+                    .map(Vec::len)
+                    .fold(0usize, usize::saturating_add);
+                let open = cursor.filter(|id| self.prepared.contains_key(id));
+                let open = open.filter(|_| self.cursor_room(bytes));
+                let materialised = open.map(|_| self.materialised(cols));
+                let cols = materialised.as_ref().unwrap_or(cols);
                 let mut cnt = Vec::new();
                 put_lenenc(&mut cnt, cols.len() as u64);
                 let (meta, eof_if_skipped) = match self.metadata_follows() {
@@ -2777,14 +3080,7 @@ impl Session {
                         self.put(&p);
                     }
                 }
-                let bytes = rows
-                    .iter()
-                    .map(Vec::len)
-                    .fold(0usize, usize::saturating_add);
-                if let Some(id) = cursor
-                    && self.prepared.contains_key(&id)
-                    && self.cursor_room(bytes)
-                {
+                if let Some(id) = open {
                     // The column definitions end with the EOF (or its OK form) that says
                     // a cursor is open; the rows wait for COM_STMT_FETCH.
                     let track = self.take_track();
@@ -2846,11 +3142,19 @@ impl Session {
                             !global_of(e) && !v.set_error_exempt.contains(&self.state.user)
                         });
                         let no_default = v.default_error.as_ref().filter(|_| default_of(e));
-                        if let Some(key) = refused.or(no_default) {
+                        let only_session = v.global_error.as_ref().filter(|_| global_of(e));
+                        if let Some(key) = only_session.or(refused).or(no_default) {
                             return Some(ErrorOut::Persona {
                                 key: key.clone(),
                                 vars: vec![("name".into(), v.name.clone())],
                             });
+                        }
+                        if let Effect::SetVariable {
+                            value: Some(value), ..
+                        } = e
+                            && let Some(error) = self.value_refusal(v, value)
+                        {
+                            return Some(error);
                         }
                     }
                 },
@@ -2858,6 +3162,40 @@ impl Session {
             }
         }
         None
+    }
+
+    /// Why `SET` may not give `v` the value written as `value`: not a value of the
+    /// variable, or one the client did not announce it can receive.
+    fn value_refusal(&self, v: &Variable, value: &str) -> Option<ErrorOut> {
+        let written = value.trim().to_ascii_lowercase();
+        let stored = v.values.get(&written);
+        let refuse = |key: &str| ErrorOut::Persona {
+            key: key.to_owned(),
+            vars: vec![
+                ("name".into(), v.name.clone()),
+                ("value".into(), self.truncate_text(value.trim())),
+            ],
+        };
+        // Only a literal can be judged: `@saved` or an expression is stored as written.
+        let literal = value
+            .trim()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if let (Some(key), None, true) = (&v.invalid_error, stored, literal) {
+            return Some(refuse(key));
+        }
+        let spec = self.persona.session.optional_metadata.as_ref()?;
+        let key = spec.unsupported_error.as_ref()?;
+        if self.caps & caps::OPTIONAL_RESULTSET_METADATA != 0
+            || !spec.variable.eq_ignore_ascii_case(&v.name)
+        {
+            return None;
+        }
+        let new = stored.map_or(value.trim(), String::as_str);
+        spec.none
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(new))
+            .then(|| refuse(key))
     }
 
     fn apply_effects(&mut self, effects: &[Effect]) {
@@ -3022,6 +3360,12 @@ impl Session {
         let path = QueryPath::Prepare;
         // Any outcome but success leaves statement id -1 unknown (MariaDB pipelining).
         self.last_prepared = None;
+        // A server-wide number is taken whether or not the prepare succeeds.
+        let shared = if persona.mariadb.server_statement_ids {
+            self.handler.statement_id(&self.conn)
+        } else {
+            None
+        };
         if self.prepared.len() >= persona.limits.max_prepared {
             self.anomaly(AnomalyKind::TooManyPrepared);
             self.put_error(
@@ -3040,6 +3384,7 @@ impl Session {
             }
             _ => text,
         };
+        self.report_secrets(text);
         let (st, partial) = self.statement(body);
         if partial {
             self.anomaly(AnomalyKind::PartialTokenisation);
@@ -3100,8 +3445,15 @@ impl Session {
                 (first.columns.clone(), first.source.clone())
             }
         };
-        let id = self.next_stmt;
-        self.next_stmt = self.next_stmt.wrapping_add(1).max(1);
+        // 0 and 0xFFFFFFFF are never ids: the latter names the last one prepared.
+        let id = match shared {
+            Some(n) if n != 0 && n != u32::MAX && !self.prepared.contains_key(&n) => n,
+            _ => {
+                let n = self.next_stmt;
+                self.next_stmt = self.next_stmt.wrapping_add(1).max(1);
+                n
+            }
+        };
         let ncols = columns.as_ref().map_or(0, Vec::len);
         let (nc, np) = (
             u16::try_from(ncols).unwrap_or(u16::MAX),
@@ -3143,7 +3495,7 @@ impl Session {
         self.state.prepared.insert(
             id,
             PreparedInfo {
-                query: self.truncate_text(&st.raw),
+                query: self.truncate_text(&self.hidden(&st.raw)),
                 params,
                 columns: ncols,
             },
@@ -3248,6 +3600,24 @@ impl Session {
         }
     }
 
+    /// The column definitions of a cursor's result, as the persona says a server changes
+    /// them when it materialises the rows.
+    fn materialised(&self, cols: &[ColumnDef]) -> Vec<ColumnDef> {
+        let spec = self.persona.session.cursors.as_ref();
+        let clear = spec.map_or(0, |c| c.clear_column_flags);
+        let from_alias = spec.is_some_and(|c| c.original_name_from_alias);
+        cols.iter()
+            .map(|c| {
+                let mut c = c.clone();
+                c.flags &= !clear;
+                if from_alias && !c.org_name.is_empty() {
+                    c.org_name.clone_from(&c.name);
+                }
+                c
+            })
+            .collect()
+    }
+
     /// `COM_STMT_FETCH` on an open cursor: up to `n` rows, then the end packet. Reading past
     /// the last row closes the cursor and says so (`LAST_ROW_SENT`); a fetch that ends
     /// exactly on the last row does not yet.
@@ -3273,10 +3643,13 @@ impl Session {
         for row in rows {
             self.put(&row);
         }
-        let mut extra = status::CURSOR_EXISTS;
-        if last {
-            extra |= status::LAST_ROW_SENT;
-        }
+        // `LAST_ROW_SENT` replaces `CURSOR_EXISTS`: the cursor is closed (captured-mysql-8.4.13,
+        // cursor-fetch).
+        let extra = if last {
+            status::LAST_ROW_SENT
+        } else {
+            status::CURSOR_EXISTS
+        };
         self.put_end(0, extra, None);
     }
 
@@ -3366,6 +3739,7 @@ impl Session {
                     .await;
             }
         }
+        self.report_bound_secrets(&st, &params);
         let cursor = ex.flags & 0x07 != 0;
         if cursor {
             self.anomaly(AnomalyKind::CursorRequested { flags: ex.flags });
@@ -3380,6 +3754,14 @@ impl Session {
             Answer::Results(rs) => {
                 let source = rs.first().map(|r| r.source.clone()).unwrap_or_default();
                 let has_rows = rs.first().is_some_and(|r| r.columns.is_some());
+                // A server that refuses a cursor on a statement without a result set does
+                // so before running it: nothing takes effect.
+                let refused = cursor
+                    && persona.session.cursors.is_some()
+                    && persona.errors.contains_key("cursor_without_result")
+                    && rs
+                        .first()
+                        .is_some_and(|r| r.columns.is_none() && r.error.is_none());
                 self.current_stmt = Some(stmt);
                 let error = match &persona.session.cursors {
                     Some(_) if cursor && has_rows && rs.len() == 1 => {
@@ -3391,6 +3773,10 @@ impl Session {
                     }
                     None if cursor && has_rows => {
                         self.put_error("cursor_unsupported", &[("name", stmt.to_string())]);
+                        true
+                    }
+                    Some(_) if refused => {
+                        self.put_error("cursor_without_result", &[("name", stmt.to_string())]);
                         true
                     }
                     _ => self.send_results(rs, false, true).await?,
@@ -3468,8 +3854,10 @@ impl Session {
         {
             pre.types = Some(bulk.types.clone());
         }
-        let unit = bulk.flags & bulk_flags::SEND_UNIT_RESULTS != 0
-            && self.ext_caps & ext_caps::BULK_UNIT_RESULTS != 0;
+        // The flag counts whether or not `bulk_unit_results` was negotiated
+        // (captured-mariadb-11.8, maria-bulk-unit-without-extension).
+        let unit = bulk.flags & bulk_flags::SEND_UNIT_RESULTS != 0;
+        let row_count = bulk.rows.len();
         let c = self.classify(&st);
         let mut per_row: Vec<(u64, u64)> = Vec::with_capacity(bulk.rows.len());
         let (mut affected, mut warnings) = (0u64, 0u16);
@@ -3477,6 +3865,7 @@ impl Session {
         let mut info = String::new();
         for mut params in bulk.rows {
             self.truncate_params(&mut params);
+            self.report_bound_secrets(&st, &params);
             for p in &params {
                 if let Some(v) = &p.value
                     && v.len() >= self.handler.classifier().min_embedded_binary()
@@ -3571,6 +3960,7 @@ impl Session {
                 self.send_result_to(r, false, true, None);
             }
             None => {
+                let info = self.bulk_info(cfg, &st, row_count, affected, warnings, info);
                 let track = self.take_track();
                 self.put_ok_full(
                     0x00,

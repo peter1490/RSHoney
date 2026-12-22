@@ -21,7 +21,7 @@ use super::credintel::{FindingsDirectoryIndex, StoreHoneyCredentials, StorePatte
 use super::exploits::StoreExploitStats;
 use super::feeds::StorePipelineFeeds;
 use super::novelty::StoreNoveltyQueue;
-use super::objects::{BucketObjects, Buckets, ObjectIndex};
+use super::objects::{BUILT_OBJECTS, BucketObjects, Buckets, BuiltObject, ObjectIndex};
 use super::overview::{StoreActivity, StoreSignals};
 use super::sessions::EventSessionStore;
 use super::summaries::SummarySessionStore;
@@ -37,6 +37,7 @@ use crate::modules::credentials::directory::DirectoryIndex;
 use crate::modules::credentials::honey::HoneyCredentialStore;
 use crate::modules::credentials::patterns::PatternStore;
 use crate::modules::detection::alerts::Alert;
+use crate::modules::detection::drafts::DraftRecord;
 use crate::modules::exploits::novelty::NoveltyQueue;
 use crate::modules::exploits::stats::ExploitStats;
 use crate::modules::honeytokens::model::TripStore;
@@ -44,6 +45,7 @@ use crate::modules::overview::ports::{ActivityStats, PlatformSignals};
 use crate::modules::sessions::model::SessionStore;
 use crate::modules::sharing::ports::PipelineFeeds;
 use crate::modules::system::{Check, ReadinessProbe};
+use crate::outbound::feed::ChangeFeed;
 use crate::store::Repository;
 
 /// Rows the in-memory events double keeps (development and tests).
@@ -260,6 +262,12 @@ impl StoreBackend {
         let sessions: Arc<dyn SessionStore> = self.summaries();
         let alerts: Arc<dyn Repository<Alert>> = self.alerts();
         let actors: Arc<dyn ClusterPort> = self.actors();
+        // The rule drafts, read by the detection module and by the vulnerability pages.
+        let drafts: Arc<dyn Repository<DraftRecord>> = Arc::new(super::docs::DocRepository::new(
+            self.shared.clone(),
+            "draft_record",
+            self.limits.max_collection_scan,
+        ));
         let credentials: Arc<dyn CredentialStore> = self.credentials();
         let artifacts: Arc<dyn ArtifactCatalog> = self.artifacts();
         let trip_rows = self.trips();
@@ -276,11 +284,14 @@ impl StoreBackend {
         ));
         let objects: Arc<dyn ObjectStore> = Arc::new(BucketObjects::new(self.buckets.clone()));
         // The sessions module layers its session catalogue under this index.
-        let index = Arc::new(ObjectIndex::new(
-            self.shared.state.clone(),
-            self.buckets.clone(),
-        ));
+        let index = Arc::new(
+            ObjectIndex::new(self.shared.state.clone(), self.buckets.clone())
+                .with_built(self.built_objects()),
+        );
         builder
+            .with_port::<dyn ChangeFeed>(Arc::new(super::changes::StoreChangeFeed::new(
+                self.shared.clone(),
+            )))
             .with_repositories(RepoBackend::State(self.shared.clone()))
             .with_port::<dyn AuditLog>(self.audit.clone())
             .with_port::<dyn SessionStore>(sessions)
@@ -296,10 +307,11 @@ impl StoreBackend {
                 self.shared.state.clone(),
                 super::feeds::MAX_SCAN,
             )))
-            .with_port::<dyn ExploitStats>(Arc::new(StoreExploitStats::new(
-                self.shared.state.clone(),
-                super::exploits::MAX_SCAN,
-            )))
+            .with_port::<dyn Repository<DraftRecord>>(drafts.clone())
+            .with_port::<dyn ExploitStats>(Arc::new(
+                StoreExploitStats::new(self.shared.state.clone(), super::exploits::MAX_SCAN)
+                    .with_drafts(drafts),
+            ))
             .with_port::<dyn NoveltyQueue>(Arc::new(self.novelty()))
             .with_port::<dyn ActivityStats>(Arc::new(StoreActivity::new(self.shared.state.clone())))
             .with_port::<dyn PlatformSignals>(Arc::new(StoreSignals::new(
@@ -318,17 +330,35 @@ impl StoreBackend {
 }
 
 impl StoreBackend {
+    /// The registry of the archives the platform built, on the state store.
+    fn built_objects(&self) -> Arc<dyn Repository<BuiltObject>> {
+        Arc::new(super::docs::DocRepository::new(
+            self.shared.clone(),
+            BUILT_OBJECTS,
+            self.limits.max_collection_scan,
+        ))
+    }
+
     /// Injects the library engines a deployment runs, over these stores: `rsh-malware`'s
     /// archive writer (AES-256 by default, its custody record inside) reading samples from the
     /// artifacts bucket, `rsh-publish`'s disclosure packager (tar archives in the captures
-    /// bucket, indexed by reference on the state store) and the report renderer writing its
-    /// output to the captures bucket (served by `downloadObject`). Call it after
+    /// bucket, indexed by reference on the state store), the evidence packager of cases (the
+    /// same bucket, registered as packages) and the report renderer writing its
+    /// output to the captures bucket (served by `downloadObject`); back-tests are queued for a
+    /// [`BacktestScheduler`](crate::modules::detection::backtest::BacktestScheduler) over the
+    /// events store. Call it after
     /// [`StoreBackend::install`]; the test suites keep the development ports instead (ZipCrypto
     /// archives, an in-memory vault, in-memory packages and reports).
     pub fn install_engines(&self, builder: ApiBuilder) -> ApiBuilder {
         use crate::modules::artifacts::MAX_ARCHIVE_BYTES;
         use crate::modules::artifacts::malware::{BucketSampleVault, MalwareArchiveBuilder};
         use crate::modules::artifacts::model::{ArchiveBuilder, SampleVault};
+        use crate::modules::cases::archive::StoreEvidencePackager;
+        use crate::modules::cases::ports::EvidencePackager;
+        use crate::modules::detection::backtest::{
+            BacktestSource, EventStoreSource, QueuedRuleTester,
+        };
+        use crate::modules::detection::jobs::{MemoryRuleTester, RuleTester};
         use crate::modules::reports::render::{ReportRenderer, StoredReportRenderer};
         use crate::modules::sharing::ports::DisclosurePackager;
         use crate::modules::sharing::publish::PublishDisclosurePackager;
@@ -341,6 +371,10 @@ impl StoreBackend {
             self.limits.max_collection_scan,
         ));
         builder
+            .with_port::<dyn RuleTester>(Arc::new(QueuedRuleTester::new(MemoryRuleTester::new(
+                self.summaries(),
+            ))))
+            .with_port::<dyn BacktestSource>(Arc::new(EventStoreSource::new(self.events.clone())))
             .with_port::<dyn SampleVault>(Arc::new(BucketSampleVault::new(
                 bucket,
                 MAX_ARCHIVE_BYTES,
@@ -352,6 +386,15 @@ impl StoreBackend {
             .with_port::<dyn DisclosurePackager>(Arc::new(PublishDisclosurePackager::new(
                 built.clone(),
                 index,
+            )))
+            .with_port::<dyn EvidencePackager>(Arc::new(StoreEvidencePackager::new(
+                built.clone(),
+                Arc::new(super::docs::DocRepository::new(
+                    self.shared.clone(),
+                    "evidence_package",
+                    self.limits.max_collection_scan,
+                )),
+                self.built_objects(),
             )))
             .with_port::<dyn ReportRenderer>(Arc::new(StoredReportRenderer::new(
                 built,

@@ -498,10 +498,13 @@ pub fn session_matches(spec: &DraftSpec, rec: &SessionRecord) -> bool {
                     // Bodies and files are not in events; the in-memory tester cannot see them.
                     _ => return false,
                 };
+                // The exported Suricata rule reads hosts without regard to case.
+                let nocase = c.nocase
+                    || (spec.format == DraftFormat::Suricata && f == DraftField::HttpHost);
                 docs.iter().any(|d| {
                     d.pointer(pointer)
                         .and_then(Value::as_str)
-                        .is_some_and(|s| bytes_match(s.as_bytes(), &needle, c.op, c.nocase))
+                        .is_some_and(|s| bytes_match(s.as_bytes(), &needle, c.op, nocase))
                 })
             }
         }
@@ -771,6 +774,7 @@ pub(super) async fn export(
         sha256: sha,
         receipt: None,
     });
+    let repository = ctx.port::<dyn RuleRepository>()?;
     ctx.audit(
         AuditEvent::object(KIND, id)
             .before(&cur.value)
@@ -779,8 +783,7 @@ pub(super) async fn export(
             .detail(json!({"job": job.id, "sha256": sha.to_hex(), "path": req.path})),
     )
     .await?;
-    let progress = ctx
-        .port::<dyn RuleRepository>()?
+    let progress = repository
         .export(&req)
         .await
         .map_err(|e| unavailable("rule repository", &e))?;

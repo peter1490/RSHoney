@@ -60,6 +60,8 @@ let rev = kv.compare_and_set("actor.42", state, None, Some(Duration::from_secs(3
   `duplicate: true` and the original sequence. No stream for the subject → `BusError::NoStream`.
 * `fetch(max, max_wait)` returns up to `max` messages in stream order (redeliveries first), as
   soon as one is available, or an empty batch after `max_wait`.
+  A JetStream pull still unanswered 30 s after `max_wait` fails with `Backend` (a restarted
+  server forgets the request), so a fetch always returns.
 * `ack` stops redelivery. `nak(delay)` redelivers after `delay`, with `delivery_count + 1`.
   An unsettled delivery comes back after the consumer's `ack_wait`. `in_progress` resets it.
 * A message is delivered at most `max_deliveries` times. A `nak` at the limit, or a fetch
@@ -124,6 +126,8 @@ nats:
   retry_on_initial_connect: false
   jetstream_domain: hub            # optional: API prefix $JS.hub.API (leaf nodes)
   jetstream_api_prefix: null       # optional, exclusive with the domain: e.g. JS.acc-a.API
+                                   # (the server must map or import `<prefix>.>` onto `$JS.API.>`
+                                   # and, for KV writes, `<prefix>.$KV.>` onto `$KV.>`)
 
 spooling:
   producer_id: farm-01             # header Rsh-Producer-Id, prefix of generated idempotency keys
@@ -253,17 +257,21 @@ credential test also runs against that server.
 * The server-side consumer redelivers without limit (`max_deliver: -1`). The delivery limit is
   enforced by this crate when a consumer runs, using the policy stored in consumer metadata
   (`rsh.max_deliveries`, `rsh.dead_letter_subject`).
-* JetStream domains, API prefixes and the start-time consumer were not run against a real
-  server in this round (leaf-node domain setups in particular).
+* A JetStream domain was run against one server that has that domain (NATS 2.12), and an
+  API prefix through account-level subject mappings of that server. A leaf-node setup and a
+  cross-account import were not run.
 * `BusError::TooLarge { limit: 0 }` remains possible only when the client has no server info
   yet (not connected).
 * No OpenTelemetry exporter, and no HTTP endpoint: `prometheus_text` renders, the caller
   serves (rsh-workers serves it as `rsh_workers_bus_*` on its operations endpoint).
-* `KvStore::keys(prefix, limit)` (added this round, default `Unsupported` for other
-  implementations): the memory bucket filters its live keys; JetStream reads every key of
+* `KvStore::keys(prefix, limit)` (default `Unsupported` for other implementations): the memory bucket filters its live keys; JetStream reads every key of
   the bucket (`Store::keys`, headers only, last value per subject) and filters by prefix
   client-side, so its cost grows with the bucket, not the prefix. Callers bound it with a
-  timeout. Not run against a real server this round, and no test covers it yet.
+  timeout.
+* `KvStore::keys_after(prefix, after, limit)`: the smallest `limit` live keys above `after`, in
+  byte order, for a caller that must reach every key of a large bucket (the workers' orphan
+  sweep). The server has no cursor, so JetStream still reads every key on each call and keeps
+  at most `limit + 1` of them in memory.
 
 ## Tests
 
@@ -272,6 +280,10 @@ cargo test                  # unit + memory suite + spool + property tests + Jet
 cargo test --test jetstream_suite -- --nocapture   # prints a skip notice without Docker/image
 ```
 
-The JetStream test starts container `rsh-bus-test-<pid>-<n>` from a local `nats:2.12-alpine` or
-`nats:alpine` image (override with `RSH_BUS_NATS_IMAGE`; never pulled), binds `127.0.0.1` on an
-ephemeral port, and removes it on drop.
+The shared suite (memory and JetStream) includes key listing (prefix, limit, cursor, deleted
+and expired keys, an empty bucket) and the start-time consumer. A second JetStream test covers a
+domain and an API prefix, and that a prefix nothing serves fails.
+
+The JetStream tests start containers `rsh-bus-test-<pid>-<n>` from a local `nats:2.12-alpine` or
+`nats:alpine` image (override with `RSH_BUS_NATS_IMAGE`; never pulled), bind `127.0.0.1` on an
+ephemeral port, and remove them on drop.

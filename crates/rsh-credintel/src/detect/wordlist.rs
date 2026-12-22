@@ -4,6 +4,7 @@
 //! Each source keeps a fixed-size sketch (`num_hashes` minima) and a capped set used only
 //! to count distinct secrets, so memory per source is bounded whatever it sends.
 
+use super::source_of;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
@@ -90,6 +91,7 @@ impl Sketch {
 pub(crate) struct WordlistTracker {
     seeds: Vec<u64>,
     sources: HashMap<IpAddr, Sketch>,
+    evicted: u64,
 }
 
 impl WordlistTracker {
@@ -105,11 +107,17 @@ impl WordlistTracker {
         Self {
             seeds,
             sources: HashMap::new(),
+            evicted: 0,
         }
     }
 
     pub fn len(&self) -> usize {
         self.sources.len()
+    }
+
+    /// Sketches forgotten to make room.
+    pub fn evicted(&self) -> u64 {
+        self.evicted
     }
 
     /// Number of MinHash functions (sketches are comparable only at equal seeds).
@@ -131,7 +139,20 @@ impl WordlistTracker {
         let n = self.seeds.len();
         sketches.retain(|(_, s)| s.mins.len() == n);
         sketches.sort_by(|a, b| b.1.last_seen.cmp(&a.1.last_seen).then(a.0.cmp(&b.0)));
-        for (ip, mut sk) in sketches.into_iter().take(cfg.max_sources) {
+        for (ip, mut sk) in sketches {
+            // Sketches written before sources were grouped by IPv6 /64 are merged: the
+            // minimum of two minima is the sketch of both secret sets.
+            let ip = source_of(ip);
+            if let Some(kept) = self.sources.remove(&ip) {
+                for (m, other) in sk.mins.iter_mut().zip(&kept.mins) {
+                    *m = (*m).min(*other);
+                }
+                sk.counted.extend(kept.counted);
+                sk.saturated |= kept.saturated;
+                sk.last_seen = sk.last_seen.max(kept.last_seen);
+            } else if self.sources.len() >= cfg.max_sources {
+                continue;
+            }
             if sk.counted.len() > cfg.max_counted_per_source {
                 let keep: HashSet<u64> = sk
                     .counted
@@ -157,10 +178,11 @@ impl WordlistTracker {
             if let Some(old) = self
                 .sources
                 .iter()
-                .min_by_key(|(_, s)| s.last_seen)
+                .min_by_key(|(ip, s)| (s.last_seen, **ip))
                 .map(|(ip, _)| *ip)
             {
                 self.sources.remove(&old);
+                self.evicted = self.evicted.saturating_add(1);
             }
         }
         let n = self.seeds.len();

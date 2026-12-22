@@ -1,9 +1,10 @@
 # rsh-clishell
 
-This crate answers when an attacker reaches a command line on a decoy: an SSH or telnet login, or commands sent to a webshell. It has two engines behind one terminal front end:
+This crate answers when an attacker reaches a command line on a decoy: an SSH or telnet login, or commands sent to a webshell. It has three engines behind one terminal front end:
 
 - **Network-OS CLI emulator** (`cli`): closed appliances such as routers, firewalls and VPN concentrators.
 - **Unix-like shell emulator** (`shell`): generic hosts and embedded Linux, over a virtual filesystem.
+- **Windows `cmd.exe` emulator** (`cmd`): webshells and remote shells on Windows hosts, over the same filesystem.
 
 The engines are *mechanisms*. Everything an attacker can see is dialect data (YAML) or persona facts (JSON):
 
@@ -15,7 +16,7 @@ Product dialects are compiled from lab captures elsewhere. This crate ships only
 
 Nothing an attacker types is ever executed on the host:
 
-- The shell works on a `ShellFs`, an in-memory tree.
+- The shells work on a `ShellFs`, an in-memory tree.
 - Downloads go through a `FetchHook`, so the caller's policy decides.
 - "Running" a dropped file is an event answered by an `ExecHook` or the dialect.
 
@@ -25,12 +26,14 @@ Nothing an attacker types is ever executed on the host:
 |---|---|
 | `term` | Line discipline: `TerminalSpec` (keymap, echo texts, history, EOF rules, pager); `LineEditor` (byte-at-a-time state machine: echo, erase, kill, cursor keys, history, completion, inline help, secret input); `Pager` (`--More--`). |
 | `cli` | `CliDialect` (YAML) → `CompiledCli`, and `CliEngine` with its `CliPersona` (facts, configuration model). Also JSON path helpers. |
-| `shell` | `syntax` (tokenizer/parser), `ShellDialect` → `CompiledShell`, `ShellEngine` and `ShellPersona`, `fs` (`ShellFs` trait, `VPath`, `MemFs`, `FsSpec`), and `builtins`. Helpers: `text` (head, tail, wc, grep, sort, uniq, cut, tr, awk-print), `printf`, `ls`, `net` (URL and wget/curl/tftp arguments). |
+| `shell` | `syntax` (tokenizer/parser), `ShellDialect` → `CompiledShell`, `ShellEngine` and `ShellPersona`, `fs` (`ShellFs` trait, `VPath`, `MemFs`, `FsSpec`), and `builtins`. Helpers: `text` (head, tail, wc, grep, sort, uniq, cut, tr, awk-print), `awk` (the interpreter), `printf`, `ls`, `net` (URL and wget/curl/tftp arguments). |
+| `cmd` | `CmdDialect` → `CompiledCmd`, `CmdEngine` and `CmdPersona`: parser and expansion (`parse`), built-ins, batch files and programs, file commands, download commands. |
 | `session` | `ShellSession`: binds a terminal to an engine over async byte streams (PTY or line mode), plus `exec` for single commands. |
 | `hooks` | `MissHook`, `FetchHook`, `ExecHook`, `HoneytokenHook` with default implementations, and `Hooks` (which also carries the `rsh_base::AuthPolicy` and the observer). |
 | `event` | Typed, serde events (`ShellEvent`, `EventRecord`) and `ShellObserver`. |
 | `template` | minijinja environment (fuel-bounded) with the `ljust`, `rjust`, `octal`, `hexstr` and `strftime` filters and the `secret()` callable. |
 | `limits` | `Limits`: every memory, time and size bound, serde-configurable. |
+| `meter` | The work and memory budgets of one line and of one session. |
 | `timefmt` | `strftime` with a data-driven `Locale`. |
 
 ## Public API sketch
@@ -47,6 +50,9 @@ let opts = SessionOptions { pty: Some(TermSize { cols, rows }), skip_delays: fal
 let mut s = ShellSession::cli(cli, CliPersona { facts, config }, "admin", params, opts);
 let mut s = ShellSession::shell(sh, ShellPersona { facts, login, cwd, umask, pid },
                                 Box::new(fs) /* impl ShellFs */, params, opts)?;
+let cmd: Arc<CompiledCmd> = CmdDialect::from_yaml(&yaml)?.compile(limits.template_fuel)?;
+let mut s = ShellSession::cmd(cmd, CmdPersona { facts, user, cwd, uid, gid },
+                              Box::new(fs), params, opts)?;
 
 s.run(reader, writer).await -> SessionSummary      // interactive (PTY) or line mode
 s.serve(io: impl rsh_base::Io).await -> SessionSummary
@@ -60,7 +66,13 @@ trait ExecHook  { fn on_exec(&self, &ExecRequest) -> BoxFuture<ExecOutcome> }   
 trait HoneytokenHook { fn secret(&self, &SecretRequest) -> Option<String> }
 trait ShellObserver { fn on_event(&self, &EventRecord) }
 trait ShellFs: Send + Sync { stat, lstat, canonicalize, read, read_dir, write, mkdir, remove,
-                             remove_dir, rename, set_mode, set_owner, set_mtime, symlink }
+                             remove_dir, rename, set_mode, set_owner, set_mtime, symlink,
+                             // with defaults: supports_links, link, set_attributes, append
+                             }
+// FileMeta.attributes: Option<u32> (`shell::attribute::{READONLY, HIDDEN, SYSTEM, ARCHIVE}`);
+// FsSpec entries take `attributes: "rhsa"`.
+trait Interaction { ask, flush, read_input, shows_prompts }  // false: prompts stay in the answer
+CompletionResult { erase, insert, listing, bell }
 ```
 
 `Hooks::default()` is safe:
@@ -152,6 +164,9 @@ trait ShellFs: Send + Sync { stat, lstat, canonicalize, read, read_dir, write, m
   - `ls cat head tail wc grep sort uniq cut tr awk base64`
   - `touch mkdir rm rmdir cp mv chmod ln`
   - `wget curl tftp ftpget sh source busybox nohup`
+  - `test read local return shift set break continue eval let jobs wait seq expr stat`
+  - `trap kill exec declare fg bg readonly getopts mapfile readarray` (`[`, `typeset` and `.` are dialect names with `impl:`)
+  - `dd tee xargs sed md5sum sha1sum sha256sum od hexdump umask ulimit alias unalias date` (see [Utilities](#utilities))
 - `template`: `variants: [{args | args_regex, template, status, stderr, timing}]`. Arguments that match no variant are a miss.
 - `alias: {to: [...]}`.
 - `miss`: the command exists but its output was not captured.
@@ -168,20 +183,82 @@ trait ShellFs: Send + Sync { stat, lstat, canonicalize, read, read_dir, write, m
     - `ls.cannot_open_dir`, `head.file_header`, `<cmd>.stdin_name`, `<cmd>.invalid_number`, `wc.line`, `grep.bad_regex`, `cut.invalid_list`, `base64.invalid_input|invalid_wrap`;
     - `rm.preserve_root|is_a_directory`, `cp.omitting_directory`, `chmod.invalid_mode|not_permitted`, `mkdir.invalid_mode`;
     - `wget.missing_url|bad_url|default_name|fetched|http_error|<fetch outcome>`, `curl.progress|http_error|no_remote_name|<fetch outcome>`, `tftp.<outcome>|put_<outcome>`, `ftpget.<outcome>`;
-    - `sh.c_requires_arg`, `busybox.usage|applet_not_found`, `nohup.notice`.
+    - `sh.c_requires_arg`, `busybox.usage|applet_not_found`, `nohup.notice`;
+    - `getopts.illegal_option|missing_argument` (`option`), `select.item` (`n`, `word`), `select.prompt` (when `PS3` is unset), `select.eof`, `bad_descriptor` (`fd`), `printf.invalid_number`;
+    - `readonly_variable` and `<cmd>.readonly_variable`, `readonly.line`;
+    - `dd.records` (`in_full`, `in_partial`, `out_full`, `out_partial`), `dd.summary` (`bytes`, `si`, `iec`, `short`, `seconds`, `seconds_fixed`, `rate`, `rate_short`), `dd.invalid_number|invalid_conversion|unrecognized|no_space`, `xargs.unmatched_single|unmatched_double|not_found`, `sed.*`, `<digest>.no_such_file|is_a_directory`, `umask.value|symbolic|invalid`, `ulimit.all|not_permitted|invalid_number`, `alias.line|not_found`, `unalias.not_found`, `type.alias`, `command.alias` (the fixture lists every key);
+    - `nesting_limit` (with status `nesting_limit`, default 2): a script, `eval` or `$(…)` nested past `max_nesting`;
+    - `exhausted` (with status `exhausted`, default 137): what a line that used up a budget ends with.
 - **`statuses`**: exit codes, with the same keys.
 - **`options`**:
   - `type.builtins` (names reported as shell built-ins);
   - `base64.wrap`, `uniq.count_format` (a printf format);
   - `wget.existing` (`overwrite|suffix|error`);
   - `busybox.applets`, `nohup.file`, `head.default_lines`, `history.base`;
-  - `<cmd>.delay_ms` and `<cmd>.jitter_ms`.
+  - `<cmd>.delay_ms` and `<cmd>.jitter_ms`;
+  - `printf.assign` (bash's `printf -v`), `readonly_exits` (whether a refused assignment ends the shell; default true);
+  - `getopts.early_optind`, `getopts.optarg_empty` (what `dash` does and `bash` does not);
+  - `date.format`, `dd.bytes_per_second` (the speed `dd` claims), `ulimit.values` (letter to value), `ulimit.max` (letter to the highest value it may be set to), `alias.in_scripts` (default true, as `ash`; `bash` scripts do not expand aliases).
 
 **Other settings**
 
 - `ls`: `long_template` (context `entries[]` with `mode`, `nlink`, `owner`, `group`, `size`, `size_h`, `major`, `minor`, `date`, `name`, `display`, `target`, `kind`, `mtime`, `inode`, `blocks`; plus `widths`, `total`, `total_h`, `is_dir`, `flags`), `date_recent`, `date_old`, `recent_secs`, `sort: bytewise|folded`, `column_gap`, `dir_header`, `blank_between`.
-- `echo`: `escapes_by_default`, `options`, `hex_escapes`.
+- `echo`: `escapes_by_default`, `options`, `hex_escapes`, `octal_without_zero` (`\NNN` besides `\0NNN`: BusyBox yes, bash no).
+- `variables` (templated, set and not exported), `readonly_variables`, and `computed: {random, random_max, pipeline_status}`: the names a shell has of its own (`RANDOM`, `UID`, `BASH_VERSION`, `PIPESTATUS`). Without them those names are ordinary variables.
 - `exec`: `script: interpret|outcome`, `shells` (`#!` interpreters the emulator interprets).
+
+**Options that change language behaviour** (defaults are what `dash` does)
+
+| Option | Default | `bash` |
+|---|---|---|
+| `set.errexit_in_substitution` | true | false |
+| `set.nounset_in_arithmetic` | false | true |
+| `set.substitution_sets_status` | false | true |
+| `trap.err` (whether `trap … ERR` exists) | false | true |
+| `local.inherit` (a new local keeps the outer value) | true | false |
+| `printf.hex_escapes` | true | true (`dash`: false) |
+| `procsubst.first_fd` | 63 | 63 |
+
+Grammar flags (`grammar:`) switch language families on: `posix`, `brace_expansion`, `here_strings`, `arith_command`, `function_keyword`, `bash_parameter_ops`, `case_fallthrough`, `ansi_c_quotes`, `background_jobs`, `double_bracket`, `arrays`, `process_substitution`, `amp_redirect` (`&>`, `&>>`, `|&`; without it `&>` is `&` then `>`), `select`.
+
+**How a script is read and held**
+
+- A shell reads one complete command at a time: what comes before a syntax error runs. After a construct the emulator does not support, the downloads written in the rest are still reported (`DownloadAttempt` with outcome `unsupported`), and so are those quoted inside an `awk` program it refuses.
+- Variables and output are bytes: what is not UTF-8 is carried losslessly, and a command substitution drops NUL bytes.
+- Descriptors 0 to 9 can be opened, duplicated, closed, read and written.
+- A `PATH` that leads nowhere, or an unset one in a shell that had one, finds no program.
+- `exec` runs programs, not the shell's own words (`exec exec x` says `exec` was not found).
+
+### Utilities
+
+Built in, over the virtual filesystem and within the line's budgets. None runs anything on the host.
+
+- `dd`: `if of bs ibs obs count skip seek`, `conv=notrunc,sync` (`noerror`, `fsync`, `fdatasync` accepted), `status=none|noxfer`; `/dev/zero`, `/dev/urandom` (bounded by `max_file_bytes`), `/dev/null`, and `/proc/self/exe` (the file of `dd` on `PATH` when the filesystem has no such entry, so an ELF header read needs `/bin/dd` there). The report's speed is `dd.bytes_per_second`, not measured. `iflag`/`oflag` are accepted and ignored.
+- `tee` (`-a`), `xargs` (`-0 -r -t -n -I -i -d`; runs the dialect's commands only).
+- `sed`: `-n -E -r -e -i[SUF]`; addresses (line, `$`, `/re/`, ranges, `!`); `s` (flags `g p i N`), `d p q = a i c`.
+- `md5sum sha1sum sha256sum`, `od` (`-A -t x1|x2|o1|o2|c -N -j -v -c -x -b`), `hexdump` (`-C -n -s -v`), `date` (`-u -R -I +FORMAT`, from `Env` and the facts `tz_offset`, `tz_name`).
+- `umask` (`-S`, octal and symbolic), `ulimit` (`-a` and one limit at a time; held for the session, nothing is limited by it), `alias`/`unalias` (bounded by `max_functions` and `max_variable_memory`; as `ash`, a line does not use the aliases it defines itself).
+
+Arguments outside these lists answer as other unsupported options do (the dialect's text, marked as a miss); so do `sed` commands and `dd` conversions that real ones have and these do not.
+
+### Windows `cmd` (`CmdDialect`)
+
+- `prompt`, `banner`, `logout_text`, `newline`, `env` (templates), `drives` (`C: /c`), `delayed_expansion`.
+- `for` variables are put into the words of the body after it has been parsed for redirections and `&`, so a value adds neither (the documented order of `cmd`'s phases, see [dostips](https://www.dostips.com/forum/viewtopic.php?t=3587); UNVERIFIED against a real `cmd`).
+- `commands.<name>.kind` as for the shell; the built-ins are `CMD_BUILTINS`: `dir type cd echo set whoami hostname ipconfig systeminfo tasklist net ver copy del mkdir more findstr where cls exit rem cmd setlocal endlocal call goto shift start pushd popd ren move rmdir attrib xcopy certutil bitsadmin powershell find sort reg sc schtasks wmic`.
+- `pathext`: the extensions tried for a program while `PATHEXT` is unset.
+- `texts`, `statuses`, `options` are looked up as `<command>.<key>`, then `<key>`. A text a command needs and the dialect lacks makes the answer a miss. The illustrative fixture lists every key; the ones with a behaviour of their own:
+  - `copy.overwrite`, `move.overwrite`: the question before replacing a file (not asked with `/y`, in batch files, or without the text);
+  - `batch.echo_line` (`prompt`, `line`): a batch line echoed while `echo` is on;
+  - `program.run` (a file starting `MZ`), `program.invalid` (another `.exe`/`.com`), `program.open` (any other file);
+  - `param.attributes`, option `param.time_format`: what `%~a` and `%~t` print;
+  - `certutil.encode_header|encode_footer`: the lines around `-encode` output;
+  - `copy.source` (`path`, each file of `copy a+b`), `del.deleted` (`path`, each file of `del /s`);
+  - `find.header|line|count|count_header|bad_format`; option `sort.ignore_case`;
+  - `reg`, `sc`, `schtasks`, `wmic`: `<tool>.<action>` (`reg.add`, `sc.query`, `schtasks.create`, `wmic.os_get`, `wmic.process_call_create`) with `target`, `verb`, `args`, `params`, and `<tool>.usage`. Nothing is changed on the emulated host: what was asked to change is reported as `ConfigChanged` (`path` is the tool and its target), and `wmic process call create` also as `ExecutionAttempt`. A later query does not show the change;
+  - `nesting_limit` (else `exhausted`): `cmd /c`, `call`, `start`, aliases or batch files nested past `max_nesting`;
+  - statuses `not_recognized`, `interrupted`, `exhausted`, `nesting_limit`.
+- Identity and inventory commands render `<command>.<argument-key>` texts and miss on arguments without one.
 
 ### Persona
 
@@ -207,7 +284,7 @@ Every event is wrapped in an `EventRecord {decoy_id, session_id, seq, at_ms, eve
 - **Commands**: `CommandLine {seq, raw (lossless; base64 when not UTF-8), parsed, context}`, `Output {seq, chunk, delay_ms, source, stream, text}` (the logical transcript; the caller records raw bytes by wrapping `io`).
 - **CLI state**: `ModeChanged`, `ConfigChanged {path, op, old, new}`, `Credential` (`rsh_base::CapturedCredential`, `accepted`).
 - **Files**: `FileRead`, `FileWritten {path, bytes, sha256, cause}`, `FileDeleted`, `FileModeChanged`, `DirectoryChanged`.
-- **Downloads and execution**: `DownloadAttempt {tool, argv, url, outcome, status, bytes, sha256, saved_as}`, `ExecutionAttempt {path, argv, sha256, kind, detail, outcome}`.
+- **Downloads and execution**: `DownloadAttempt {tool, argv, url, outcome, status, bytes, sha256, saved_as}`, `ExecutionAttempt {path, argv, sha256, kind, detail, outcome}` (`kind`: `script`, `elf`, `batch`, `pe`, `other`; a `powershell -EncodedCommand` is reported with the decoded script as its last argument).
 - **Fidelity**: `Miss {reason, answered}`, `Degraded`, `HoneytokenServed`, `Anomaly`.
 
 Every answer carries a `ResponseSource`:
@@ -217,17 +294,30 @@ Every answer carries a `ResponseSource`:
 - `synthetic`: generated by a hook;
 - `degraded`: the default answer to a miss.
 
+## Unfinished input
+
+A Unix shell session keeps reading while a typed command is unfinished (open quote, compound command, here-document), as every shell does, up to `max_pending_input` (`max_plain_line_bytes` for a here-document being typed); past that, what was typed is read as it stands. The prompt meanwhile is the dialect's `continuation_prompt`. Without it the prompt is empty, which no shell does: `ShellDialect::warnings()` says so, and compiling logs it. Set it in every Unix shell dialect (the illustrative fixture's `"> "` is UNVERIFIED).
+
+At the end of input, and at `^D` typed at a continuation prompt, the command is read as it stands (a syntax error, or a here-document ended early); `^D` leaves the session open. A session that ends any other way (dropped connection, idle timeout, a limit) runs nothing: the text is reported as a `CommandLine` with the error `unfinished`, with the downloads written in it.
+
 ## Limits and hostile input
 
 `Limits` bounds:
 
-- line length, pending input and history;
-- output per response;
-- tokens and commands per line, nesting of `$(…)` and scripts, and commands per script;
+- line length (`max_line_bytes` at a terminal, `max_plain_line_bytes` without one, where nothing cuts a line on a real system; the rest of a longer line is dropped with a `line_truncated` anomaly), pending input (`max_pending_input`; a here-document being typed may reach `max_plain_line_bytes`) and history;
+- output per response, and what a command substitution, a pipe or a redirection collects (cut with an `output_truncated` anomaly);
+- tokens and commands per line (`max_tokens`, `max_commands_per_line`; scripts, here-documents given to a shell and commands without a terminal have `max_script_tokens` and `max_script_commands`), nesting of `$(…)`, scripts and commands that run commands, and commands one line runs (`max_script_commands`);
+- downloads one line may ask the fetch hook for (`max_fetches_per_line`);
+- work and bytes built, per line (`max_line_work`, `max_line_memory`) and per session (`max_session_work`, `max_session_memory`);
+- variables (count, size of one, `max_variable_memory` for all, keys included; `cmd` too), array elements, batch file size (`max_batch_bytes`), run-time nesting (`max_call_depth`) and the stack it may take (`max_stack_bytes`);
 - template fuel;
 - file and fetch sizes, glob matches and configuration size;
 - commands per session, delay length, path depth and name length;
-- idle timeout, and variable count and size.
+- idle timeout.
+
+The interpreters are synchronous inside an asynchronous task, so no timeout can stop them in the middle of a command: they account for themselves. An execution gives the scheduler a turn between commands and between loop rounds, every 200,000 units of work (`meter::TURN_WORK`); one command (an `awk` program, a pattern over a large file) holds its worker until it ends, so `max_line_work` is also the bound on how long a worker is held. A farm that sizes its workers should know it. Every loop, recursion, expansion, join, pattern match and comparison charges the line's work, and everything a line builds charges its memory. When either runs out, the line ends with the dialect's `exhausted` text and status, one `Anomaly` names the budget (`work_budget`, `memory_budget`, `session_budget`, and `command_budget` or `fetch_budget` for a line that ran or fetched too much) and the session goes on (a spent session budget ends it). A background job may run an eighth of the commands its line has left, and waits `max_line_delay_ms` at most: one that never ends counts as still running and the rest of the line goes on. The defaults (32 million units of work, 65,536 commands) let a mebibyte written by `echo`, 32 bytes a command, arrive as one command line. The bounds are counts, not times; `tests/budgets.rs` checks hostile lines against them, `tests/restored.rs` what a line leaves to the next one, `tests/refusals.rs` that what is cut or refused is said, and `tests/depth.rs` deep nesting on a 2 MiB stack. A regular expression is charged by the bytes it reads times the instructions its repetition counts expand to (an estimate, so a large legitimate pattern over a large file can be cut), and utilities that list the lines of their input (`sort`, `uniq`) pay for the list.
+
+A thread that runs sessions needs a quarter more stack than `max_stack_bytes`; tokio's default of 2 MiB is enough for the default 1.5 MiB.
 
 There are no panics on input. `unwrap`/`expect` appear only in tests. Paths are resolved lexically against the virtual root: `..` at `/` stays at `/`, and symbolic links resolve inside the tree with a hop limit.
 
@@ -235,19 +325,22 @@ The property tests feed arbitrary and adversarial bytes to:
 
 - the editor, the pager and the parser;
 - the text helpers;
-- complete CLI and shell sessions, with and without a PTY.
+- complete CLI, shell and `cmd` sessions, with and without a PTY;
+- the shell grammar with every flag on, and the `cmd` parser and percent expansion.
 
-They assert no panic, bounded output, and termination within a time bound.
+They assert no panic, bounded output, and termination within a time bound. Runaway recursion (functions, substitutions, `eval`, `awk` functions, `call`, `cmd /c`, nested groups) is tested to stay within a test thread's stack in a debug build.
 
 ## Verified against a real system vs not
 
-**Nothing in this crate is verified against a reference system.**
+**No product dialect in this crate is verified against a reference system.** The Unix shell language is compared with real shells: `tests/differential.rs` runs about 500 fixed scripts (written for the test; never attacker text) through the host's `/bin/sh` (dash) and `bash` 5.2 in a temporary directory and through the emulator, and compares output and exit status. It skips when `bash` is missing. It covers the language, not any product's error texts: those come from the dialect. The `cmd` flavour has **no** such comparison: no Windows system was available.
+
+The utilities were compared once, offline in containers, with BusyBox 1.37.0 (alpine:3.22) and with coreutils 9.7, findutils 4.10.0 and GNU sed 4.9 (debian:trixie-slim; `hexdump` with BusyBox only). What `tests/tools.rs` marks "as BusyBox" or "as GNU" comes from those runs: `dd`'s record and summary lines and its errors, the errors of `xargs`, `sed`, `md5sum`, `umask`, `ulimit` and `unalias`, `alias`, `type` and `command -v` of an alias, and the dumps of `od` and `hexdump -C`. The other texts in the fixture are written from memory. Where BusyBox and GNU differ, the mechanism follows one and the rest is dialect data: `sed s/a/b/2g` replaces from the second match on (GNU; BusyBox replaces all).
 
 The fixtures are written from general knowledge, are UNVERIFIED, and must not be deployed:
 
 - `tests/fixtures/illustrative-netos.yaml` (+ `-persona.json`);
-- `illustrative-busybox.yaml`;
-- `illustrative-fs.yaml`.
+- `illustrative-busybox.yaml`, `illustrative-cmd.yaml`;
+- `illustrative-fs.yaml`, `illustrative-windows-fs.yaml`.
 
 Mechanisms whose real-world behaviour is assumed rather than captured:
 
@@ -255,16 +348,25 @@ Mechanisms whose real-world behaviour is assumed rather than captured:
 - **Pager.** Rows counted with wrapping at the terminal width; one row reserved for the prompt.
 - **Abbreviation and the caret column.** Two rules are provided (`token_start`, `divergence`). Which one a product uses must be captured.
 - **`ls` layout.** Column-major multi-column layout; `human_size` rounding; the "recent" date window.
-- **Shell expansion order and field splitting.** Simplified (no `IFS`, no `${…}` operators).
+- **`cmd` behaviour** (all of it): percent expansion on the command line and in batch files, pipe sides running apart, redirections opened before the command, which files are hidden from wildcards, `%~` modifiers, `ren` patterns, `exit /b` outside a batch file ending the processor, program lookup (current directory, then `PATH`, with `PATHEXT`), and what `start` without `/b` shows.
+- **`cmd` `&&` and `||`** test the status of the command just run, also after one that leaves `ERRORLEVEL` alone.
+- **`copy a+b`** joins byte for byte; the end-of-file mark of the text mode (`/a`) is not reproduced, and a missing source stops the copy.
+- **`find`, `sort`, `reg`, `sc`, `schtasks`, `wmic`**: every text, status and listing order.
+  An empty `find` string is taken to be in no line, so that `find /c /v ""` counts them all.
+- **`awk`** follows GNU and BusyBox where the host's `mawk` differs (`next` inside a function).
 - **Text utilities.** POSIX defaults where a default is unavoidable: `head`/`tail` 10 lines and `cut`'s tab delimiter. BRE→ERE conversion is approximate.
 - **ELF classification.** By `e_machine`, and `#!` interpreter detection.
 
 ## Known gaps and follow-ups
 
-- **Windows `cmd` flavour** (`cmd` module, `ShellSession::cmd`, `EngineKind::Cmd`, fixture `tests/fixtures/illustrative-cmd.yaml`, UNVERIFIED): `%VAR%` (with `:~s,n` and `:a=b`) and delayed `!VAR!`, `^` and quotes, `&` `&&` `||`, pipes, `<` `>` `>>` `2>` `2>&1` `nul`, groups, one-line `if` and `for` (`/d` `/r` `/l` `/f` over files, strings and `'command'`), `cmd /c` child shells (environment and directories restored), drive letters mapped onto virtual directories with case-insensitive lookup; built-ins `dir` (`/b` `/s`), `type`, `cd` (`/d`), `echo`, `set` (`/a` `/p`), `whoami`, `hostname`, `ipconfig`, `systeminfo`, `tasklist`, `net user`, `ver`, `copy`, `del` (`/q`), `mkdir`, `more`, `findstr`, `where`, `cls`, `exit`, `rem`, `setlocal`/`endlocal` (no-ops outside batch files). Identity and inventory commands render `<command>.<args-key>` texts and miss on arguments without one. Not done: `goto`, labels, batch files, `call`, `pushd`/`popd`, `ren`/`move`/`rmdir`/`attrib`/`xcopy`, `copy a+b`, `dir /w /q /t`, `findstr /s`, `del /s` and `/p`, alternate data streams, hidden and system attributes, tab completion, `%~` modifiers other than `%~v`, downloads (`certutil`, `bitsadmin`, `powershell`: misses), execution of dropped `.exe`/`.bat` files (a miss, no `ExecutionAttempt` event). No tests exercise it yet.
-- **Shell language.** Interpreted when the dialect's `grammar` enables it (all flags off keeps the old behaviour: misses): here-documents and here-strings, `$((…))` and `((…))`, `if`/`while`/`until`/`for`/C-style `for`/`case` (with `;&`/`;;&` under `case_fallthrough`), functions (`name()` and `function`), `{ …; }` groups and `( … )` subshells, the `${…}` operator family, brace expansion, `$'…'`, `IFS` splitting, `set -e/-u/-x/-f/-o pipefail`, and background jobs with `[n] pid` / `Done` reports at the end of an interactive line (`jobs`, `wait`, `$!`). Fuel: every simple command, compound command and loop iteration spends the line's command budget; nesting is bounded by `max_syntax_depth` (parse) and `max_call_depth` (run time), functions by `max_functions`, jobs by `max_jobs`, brace expansion by `max_brace_expansion`. Still misses (not started this round): arrays, `[[ … ]]`, `select`, process substitution, `coproc`, `trap`, real concurrency of background jobs (their output appears at once, their delays only push back their `Done` time), job control (`fg`, `bg`, `^Z` on a running job).
+- **Windows `cmd`, not done:** `dir /w /q /t /o` (order switches are accepted and ignored), `del /p`, `pause`, `net user /add` and other state changes (misses), alternate data streams, wildcards in the middle of a path, `if exist` on device names, Shift-Tab. `powershell` is not interpreted: only download idioms are recognised (`DownloadFile`, `DownloadString`, `DownloadData`, `OpenRead`, `Invoke-WebRequest`/`iwr`/`wget`/`curl`, `Invoke-RestMethod`/`irm`, `Start-BitsTransfer`, `-EncodedCommand`); a URL built at run time is not seen. `certutil -hashfile` knows SHA256 only. A `ShellFs` that does not implement `set_attributes` refuses `attrib`.
+- **Shell language.** Interpreted when the dialect's `grammar` enables it (all flags off: misses). Not done: `coproc`, real concurrency of background jobs (a job runs when it is started, so its output comes first), `^Z` on a running job, namerefs, `declare -i`, `${x@Q}`, `{fd}>`, `set -C`, locale-dependent collation and ranges. `${#x}` counts characters, and one for each byte that is not UTF-8.
+- **Known differences from real shells:** `cat < f >> f` doubles the file (GNU `cat` refuses); a descriptor opened for reading keeps what the file held then; inside `$(…)`, output sent to a saved copy of the standard output comes after the substitution; `.` of a missing file, `shift` past the end and `return` outside a function do not end a POSIX shell.
+- **Not built in:** `times`, `time`, `shopt`: a dialect answers them with templates, or they are misses.
+- **`printf %q`** (and other conversions the emulator does not know) is shown as written; `bash` quotes the argument.
+- **Utilities, not done:** `sed` `y w r n N D P G H g h x b t : {}` and the addresses `first~step`, `addr,+N`; `dd` `iflag`/`oflag` (so `skip_bytes` is not honoured) and other conversions; `xargs -L -P -E`; `date -d -s -r`; `od` formats of other sizes; `hexdump -e` and its default layout without `-C`; `ulimit` hard and soft limits apart.
 - **Interruption** works while a command's delays elapse and while a command reads the terminal, only through the session's `TermIo` (`Interaction::flush`/`read_input`); other `Interaction` implementations keep the old buffered behaviour. Type-ahead typed during a delay is buffered (bounded by `max_pending_input`) and discarded on `^C`.
-- **Missing options.** `ln` without `-s` makes hard links only through a `ShellFs` whose `supports_links()` is true (`MemFs` does: names share content and metadata, `nlink` follows `ln`, `rm` and rename-over, directories are refused; other implementations keep the miss until they implement `link`); `ls -l` and `stat` show link counts. `stat` (`-L`, `-c`, `--printf`, `-t` via option `stat.terse_format`, default layout from text `stat.default`, times through option `stat.time_format`) has no `%C`, `%m`, `%W` birth times or file-system mode (`-f`). awk is a bounded interpreter (`shell::awk`: patterns and ranges, `BEGIN`/`END`, fields and `NF`/`NR`/`FNR`/`FS`/`OFS`/`ORS`/`RS`, scalars and arrays, `if`/`while`/`do`/`for`/`for-in`, `printf`, `length` `substr` `index` `split` `sub` `gsub` `match` `sprintf` `tolower` `toupper` and the math functions) under `max_awk_steps`, `max_awk_entries` and `max_awk_memory`; still misses: user functions, `getline`, output redirection and pipes, `system`, `close`; regexes are Rust syntax (`\<`, intervals on `{` edge cases differ), strings are bytes (C locale), `rand` is a fixed sequence. `cp` copies symbolic links inside trees as links and does not support `-L`/`-H`.
+- **Missing options.** `ln` without `-s` makes hard links only through a `ShellFs` whose `supports_links()` is true (`MemFs` does: names share content and metadata, `nlink` follows `ln`, `rm` and rename-over, directories are refused; other implementations keep the miss until they implement `link`); `ls -l` and `stat` show link counts. `stat` (`-L`, `-c`, `--printf`, `-t` via option `stat.terse_format`, default layout from text `stat.default`, times through option `stat.time_format`) has no `%C`, `%m`, `%W` birth times or file-system mode (`-f`). awk is a bounded interpreter (`shell::awk`: patterns and ranges, `BEGIN`/`END`, fields and `NF`/`NR`/`FNR`/`FS`/`OFS`/`ORS`/`RS`, scalars and arrays, `if`/`while`/`do`/`for`/`for-in`, `printf`, `length` `substr` `index` `split` `sub` `gsub` `match` `sprintf` `tolower` `toupper` and the math functions) under `max_awk_steps`, `max_awk_entries` and `max_awk_memory`; user functions, `getline` from the input or a file, and `close` work; still misses: output redirection and pipes (`cmd | getline` too), `system`, `nextfile`; regexes are Rust syntax (`\<`, intervals on `{` edge cases differ), strings are bytes (C locale), `rand` is a fixed sequence. `cp` copies symbolic links inside trees as links and does not support `-L`/`-H`.
 - **Uploads.** `curl -F` (multipart forms) carries no body; `-d @-`, `-T -` and `--post-file=-` read the command's standard input only when it is piped.
 - **CLI.** Multi-word abbreviation tables (`sh ip int br` style shortcuts) depend on the tree being captured with those keywords. Per-mode history (`terminal.history.per_mode`) has no `show history` command.
 - **The engine's `ShellFs` is synchronous.** The `rsh-vfs` adapter must load the actor's overlay before the session and persist it after (`ShellSession::into_fs`).

@@ -1,8 +1,8 @@
 //! Advancing a world in time without contradicting anything an attacker may have seen.
 //!
 //! A refresh moves the reference time forward and applies what the elapsed time produced:
-//! departures and hires (with the new hires' workstations and group memberships), logons and
-//! password changes, patches and reboots (with the rebooted hosts' process lists), new
+//! departures and hires (with the new hires' workstations, mailboxes, home directories and
+//! group memberships), logons and password changes, patches and reboots (with the rebooted hosts' process lists), new
 //! documents on the department shares, new mail threads, new log segments, renewed
 //! certificates (each renewal is a new certificate pointing at its predecessor), and the
 //! directory entries that mirror those changes.
@@ -10,9 +10,11 @@
 //! Every change happens after the previous reference time. The result is verified with
 //! [`verify_refresh`]: entities are only added, except for the fields listed in
 //! [`REFRESH_MUTABLE_FIELDS`], which only move forward in time (a departure is never undone,
-//! a boot never goes back, a share only gains files).
+//! a boot never goes back, a share only gains files), and except for log rotation: once the
+//! logs reach `max_log_entries`, the oldest segments are dropped (those past their stream's
+//! retention first), never the newest of a stream.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rsh_core::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,7 @@ use crate::calendar::{DAY, MINUTE};
 use crate::catalog::Catalog;
 use crate::error::WorldError;
 use crate::freeze::{ChangeKind, Diff, EntityChange, content_hash, diff};
-use crate::generate::{Ctx, evolve, files, hosts as host_gen, mail, shell};
+use crate::generate::{Ctx, dns, evolve, files, hosts as host_gen, mail, shell};
 use crate::model::{Certificate, EntryKind, HostRole, RefreshRecord, World};
 use crate::packs::Packs;
 
@@ -70,6 +72,7 @@ pub const REFRESH_MUTABLE_FIELDS: &[(&str, &[&str])] = &[
     ("content.file_trees", &["entries"]),
     ("content.shells", &["processes"]),
     ("content.directory", &["attributes"]),
+    ("content.dns_zones", &["records"]),
 ];
 
 fn field_change_allowed(c: &EntityChange) -> bool {
@@ -86,10 +89,16 @@ fn field_change_allowed(c: &EntityChange) -> bool {
 /// [`REFRESH_MUTABLE_FIELDS`], and that those fields only moved forward: returns the diff.
 pub fn verify_refresh(old: &World, new: &World) -> Result<Diff, WorldError> {
     let d = diff(old, new)?;
+    let rotated = rotated_out(old, new);
     let bad: Vec<&EntityChange> = d
         .non_additive(REFRESH_MUTABLE)
         .into_iter()
         .filter(|c| !field_change_allowed(c))
+        .filter(|c| {
+            !(c.kind == ChangeKind::Removed
+                && c.collection == "content.log_segments"
+                && rotated.contains(c.id.as_str()))
+        })
         .collect();
     if let Some(first) = bad.first() {
         return Err(WorldError::Refresh(format!(
@@ -103,6 +112,33 @@ pub fn verify_refresh(old: &World, new: &World) -> Result<Diff, WorldError> {
     }
     forward_only(old, new)?;
     Ok(d)
+}
+
+/// The log segments of `old` that log rotation may have taken: those missing from `new`
+/// while their stream goes on there, with nothing older than them left.
+fn rotated_out<'o>(old: &'o World, new: &World) -> BTreeSet<&'o str> {
+    let present: BTreeSet<&str> = new
+        .content
+        .log_segments
+        .iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    let mut oldest_left: BTreeMap<&str, Timestamp> = BTreeMap::new();
+    for s in &new.content.log_segments {
+        let at = oldest_left.entry(s.stream.as_str()).or_insert(s.start);
+        *at = (*at).min(s.start);
+    }
+    old.content
+        .log_segments
+        .iter()
+        .filter(|s| !present.contains(s.id.as_str()))
+        .filter(|s| {
+            oldest_left
+                .get(s.stream.as_str())
+                .is_some_and(|left| s.end <= *left)
+        })
+        .map(|s| s.id.as_str())
+        .collect()
 }
 
 /// The mutable fields only move forward, and only after the old reference time.
@@ -171,6 +207,20 @@ fn forward_only(old: &World, new: &World) -> Result<(), WorldError> {
                 "shell {}: processes changed without a reboot",
                 s.id
             ));
+        }
+    }
+    let zones: BTreeMap<&str, &crate::model::DnsZone> = new
+        .content
+        .dns_zones
+        .iter()
+        .map(|z| (z.id.as_str(), z))
+        .collect();
+    for z in &old.content.dns_zones {
+        let Some(y) = zones.get(z.id.as_str()) else {
+            continue;
+        };
+        if !y.records.starts_with(&z.records) {
+            return fail(format!("zone {}: a record was removed or rewritten", z.id));
         }
     }
     let trees: BTreeMap<&str, &crate::model::FileTree> = new
@@ -243,6 +293,9 @@ pub fn refresh(
     let patched = evolve::maintain_hosts(&mut ctx, from_s, to_s, &label)?;
     shell::restart_processes(&mut ctx, from_s, &label)?;
     let documents = files::add_documents(&mut ctx, from_s, to_s, &label)?;
+    // Mailboxes before the threads, so new hires take part; home directories after, so no
+    // attachment can point at a file written later than the message.
+    evolve::hire_mailboxes(&mut ctx, &staff.hired, to_s, &label)?;
     mail::add_threads(
         &mut ctx,
         from_s,
@@ -250,9 +303,14 @@ pub fn refresh(
         spec.content.threads_per_mailbox,
         &label,
     )?;
-    shell::extend_logs(&mut ctx, from_s, to_s, &label)?;
+    files::hire_homes(&mut ctx, &staff.hired, to_s, &label)?;
+    shell::extend_logs(&mut ctx, from_s, to_s, &label, true)?;
     renew_certificates(&mut ctx, from_s, to_s, &label)?;
     evolve::rebuild_directory(&mut ctx)?;
+    if ctx.spec.content.dns_zones {
+        let zones = dns::zones(ctx.w()?, &ctx.packs.naming.dns);
+        ctx.wm()?.content.dns_zones = zones;
+    }
     let mut new = ctx.into_world()?;
 
     // Count additions and changes, record the refresh.

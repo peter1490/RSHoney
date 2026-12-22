@@ -527,7 +527,7 @@ impl Conn {
         t: &TreeRef,
     ) -> Vec<u8> {
         match kind {
-            Kind::Trans => self.legacy_trans(p, tr, l, f, t),
+            Kind::Trans => self.legacy_trans(p, tr, l, f, t).await,
             Kind::Trans2 => self.legacy_trans2(p, tr, l, f, t).await,
             Kind::Nt => self.legacy_nt_transact(p, tr, l, f, t),
         }
@@ -535,7 +535,7 @@ impl Conn {
 
     /// `TRANSACTION` with `TRANS_TRANSACT_NMPIPE` (MS-CIFS 2.2.5.6, 3.3.5.57.7): the data is
     /// written to the pipe and the reply read back, up to `MaxDataCount`.
-    fn legacy_trans(
+    async fn legacy_trans(
         &mut self,
         p: &[u8],
         tr: &TransReq<'_>,
@@ -565,7 +565,7 @@ impl Conn {
         ) {
             return err(st.invalid_parameter);
         }
-        self.pipe_write(v, tr.data);
+        self.pipe_write(v, tr.data).await;
         let budget = (l.max_buffer_size as usize)
             .saturating_sub(RESPONSE_OVERHEAD)
             .min(tr.max_data);

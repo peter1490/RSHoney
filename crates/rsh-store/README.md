@@ -51,6 +51,8 @@ trait StateStoreExt { create, get, get_any, update(expected_revision), delete, r
 // (source_links), AlertDetails (alert_details, same id as the alerts row, with history).
 // Intake tables (migration 0004, model::all_tables()): CredentialRow (credential_records),
 // EnrichmentRow (enrichment_updates), QuarantineRow (quarantines).
+// Migration 0005 indexes (created_at, id) on alert_details, honeytoken_trips and objects, for
+// readers that follow new rows (`ORDER BY created_at, id`).
 // Typed sorted reads: StateStoreExt::query_records::<E>(&RowQuery) -> SortedRecords<E>.
 // Op::RewriteHistory { table, id, revision, snapshot }: rewrites one history snapshot
 // (erasure only; audited by the caller).
@@ -66,7 +68,7 @@ trait ObjectStoreExt: ObjectStore { put_with(PutOptions{expected, expirable}), p
 // Actor state
 let actors = PgActorStateStore::from_state_store(&state);
 trait CasActorStateStore: ActorStateStore { get_entry, compare_and_set, compare_and_delete,
-                                            purge_expired, limits }
+    keys_after(namespace, after: Option<&str>, limit), purge_expired, limits }
 
 // Retention / privacy jobs (each returns a serialisable report, audits, is re-runnable)
 let jobs = Jobs { events: events.as_ref(), state: &state, objects: Buckets::new().with(ObjectKind::Capture, &captures),
@@ -82,14 +84,28 @@ Doubles: `MemoryEventStore`, `MemoryStateStore`, `MemoryObjects`, `MemoryCasActo
 Operations: every backend has `health() -> HealthReport` (reachability, schema version and
 checksum, latency). A `StoreObserver` gets operation timings, rows, retries and the ingest
 queue depth. Errors are classed as `Retryable` or `Permanent` (`StoreError::class`).
+PostgreSQL's answers of a failover or a shutdown (a read-only or recovering server, 25006 and
+its class, a terminated or refused connection, serialisation and deadlock aborts, resource
+errors) are `Unavailable`; through the port, so are a missing or changed schema and refused
+permissions, which a migration or a grant cures. A caller gives up on a write only when the
+store says the write itself is wrong (`Invalid`, `LimitExceeded`).
 
 ## Design and its justification
 
 ### Events (ClickHouse)
-- **DDL generated** from `rsh_core::event::columns()` (138 columns) plus three store columns
-  (`store_event_key`, `store_inserted_at`, `store_text`). `tests/ddl_fresh.rs` fails if
+- **DDL generated** from `rsh_core::event::columns()` (138 columns), three store columns
+  (`store_event_key`, `store_inserted_at`, `store_text`) and the derived columns of the client
+  SYN. `tests/ddl_fresh.rs` fails if
   `deploy/dev/init/*/*.sql` drifts. Run `RSH_UPDATE_SQL=1 cargo test --test ddl_fresh` to
   regenerate.
+- **Client SYN columns** (`rshoney_connection_client_syn_*`, 26, all nullable): headers, port
+  state, IP fields, TCP window, sequence numbers, flags, layout, MSS, window scale,
+  SACK-permitted, timestamp pair and the parser's flags, taken from
+  `rshoney.connection.client_syn` of the event document (the option list itself stays in
+  `event_json`). `PreparedEvent::derived` carries them; queries filter, aggregate and select
+  them by name, and the default projection leaves them out. An existing table gains them
+  through the `ADD COLUMN IF NOT EXISTS` statements of `ensure_schema` or the init SQL; rows
+  written before read as null.
 - **`ReplacingMergeTree` ordered by `(timestamp, store_event_key)`.** The event key is
   `event.id`, or `h:` + the SHA-256 of the document when the event has no id. A re-delivered
   event collapses on merge and reads as one row with `FINAL`. Every query is time-bounded, so a
@@ -228,13 +244,27 @@ These are the interpretations, and they are assumptions:
   intake rows (sessions, visits, findings, source and actor links, credential records,
   enrichment updates, quarantines). It spares held case evidence: event ids, content keys
   (`h:…`), sessions and objects. Alert rows, alert details and their history snapshots are
-  rewritten with the addresses replaced by `[erased]` (`ERASED`). A run stops after a bounded
-  number of rows and reports `more`; the request is completed only when nothing is left.
+  rewritten with the addresses replaced by `[erased]` (`ERASED`). Text is matched after
+  reading zero-padded IPv4 numbers as decimal and undoing up to two rounds of
+  percent-encoding; IPv4-mapped spellings are the same address, also as the subject. An IPv6
+  address is found behind a label that reads like hexadecimal (`source:…`, `added:…`). Keys of
+  JSON objects are redacted as their values are. Rows are found by parts every notation of a
+  known address has (any `%`, for encoded characters), then matched exactly. A run stops after
+  a bounded number of rows and reports `more` with the place it reached
+  (`ErasureReport.resume`), where the next run of the request goes on; the request is completed
+  only when nothing is left. That place covers the passes over `sessions`, `visits`,
+  `findings`, `credential_records` and `enrichment_updates` too (`RowPosition`): rows a legal
+  hold keeps are passed once, however many there are, and counted over all the runs
+  (`sessions_held` and the like). Objects and honeytoken trips are still listed whole, so a
+  network with more of them than one run takes (100,000) ends in an error.
 
 ## Verified against real systems (in throwaway containers, same images as compose.yaml)
 - **ClickHouse 26.8.**
   - The init SQL applies twice.
   - Schema, health, and wrong credentials → `Forbidden`.
+  - Retention changed on an existing schema, both ways.
+  - A table without the client SYN columns gains them; old rows read as null, new ones read
+    and filter as in the double.
   - Byte-for-value round trip of every dataset's sample event.
   - Idempotent re-insert and roll-ups.
   - Differential queries against the memory store (4000 events, every filter and
@@ -249,9 +279,11 @@ These are the interpretations, and they are assumptions:
     console queries 4–46 ms, and no failed background merge.
 - **PostgreSQL 18.7.**
   - The init SQL applies twice and the migrator recognises it.
-  - Migrations from empty, run twice.
+  - Migrations from empty, run twice; a database at migration 4 gains the three indexes of
+    migration 5. (That the planner uses them was not looked at: no measurements.)
   - Checksum-mismatch and unknown-version detection.
-  - State and actor-state conformance.
+  - State and actor-state conformance, the keyed-document cursor (`keys_after`: byte order,
+    expired keys) and the port's revision methods included.
   - Sorted-query conformance, identical to the double: Unicode folding (É, final sigma),
     literal glob metacharacters, quote, comment, separator and dollar-quote sequences as
     data, ranked, inet, array and case-insensitive orders, nulls last, every page size from 1
@@ -259,10 +291,17 @@ These are the interpretations, and they are assumptions:
   - Audit permissions (`rsh_app` gets 42501, the owner is blocked by the trigger).
   - Concurrent updates: one winner, nine `Conflict`.
   - Audit tamper detection.
+  - A read-only database and a missing table answer `Unavailable` through the port. A real
+    failover between two servers was not staged.
 - **RustFS 1.0.7.**
   - Buckets and health.
   - Conformance on a plain bucket and on an object-lock bucket (legal hold).
   - Multipart: 13 MiB goes up as 3 parts, and the staging object is cleaned up.
+  - `UploadPartCopy`: a 12 MiB object copied in three 5 MiB parts keeps its bytes; a missing
+    source leaves nothing. (The request sequence for objects above 5 GiB, and its failures,
+    are tested against an in-process double.)
+  - A versioned bucket: `delete` leaves a marker, `purge_versions` removes every version and
+    marker, and refuses under a legal hold or a governance retention.
   - Hash mismatch detected after tampering behind the store's back (single and multipart
     objects).
   - Lifecycle applies and reads back.
@@ -280,29 +319,31 @@ test window is shorter than the merge interval).
   about 500 MiB, just above the memory held in the allocator, and dropping their tables did not
   raise it. That is why the load step runs on its own server. A long-running 1 GB node may hit
   the same ceiling, so this needs watching under real traffic.
-- Erasure rewrites addresses in alerts by text match (canonical forms of the addresses
-  found, plus the subject network); an address written in another notation (zero-padded,
-  IPv4-mapped, inside a URL-encoded string) is not recognised. Other documents (case notes,
-  approvals, reports in JSON settings) are not rewritten.
+- Erasure rewrites addresses in alerts by text match (the addresses found, plus the subject
+  network's when it has at most 4096). For a larger network every alert, alert detail, source
+  link and actor link is read once (in runs of bounded size). Other notations (octal or integer IPv4, `[::]`-style
+  compression of an IPv4 address into a longer IPv6 one) are not recognised; a zero-padded
+  number is read as decimal, not octal. Text rows the probes list but do not change count
+  towards a run's row limit. A row written behind a run's cursor while the request is being
+  carried out is not read again by it. Other documents (case notes, approvals, reports in JSON settings)
+  are not rewritten.
 - The memory double cannot delete a roll-up network without enumerating it (at most 4096
   addresses); larger networks fall back to the addresses found in the events.
 - `_session_daily` gives the session lists at scale, but the console reads the PostgreSQL
   `sessions` rows (one per session) for the detail and lists today; moving the lists is the
   API's change. A session spanning midnight has one row per day; the query merges them.
-- The generated init SQL in `deploy/dev/init/` was regenerated for migration 0004 and the
-  roll-up (`RSH_UPDATE_SQL=1 cargo test --test ddl_fresh`); regenerate it after any new
+- The generated init SQL in `deploy/dev/init/` was regenerated for migrations 0004 and 0005
+  and the roll-up (`RSH_UPDATE_SQL=1 cargo test --test ddl_fresh`); regenerate it after any new
   migration.
 - Both keyed-document stores implement rsh-core's `ActorStateStore` revision methods
   (`supports_revisions`, `get_revisioned`, `compare_and_swap`, `delete_if_revision`) over
   `CasActorStateStore`, atomically (PostgreSQL: advisory lock and `FOR UPDATE` in one
   transaction). Port revisions are the store's revisions as `u64`; an expected revision
-  above `i64::MAX` never matches. No new test covers the port methods this round (only
-  `cargo check --all-targets`).
-- `keys(namespace, limit)` has no cursor: callers that page through a large namespace
-  (the workers' cluster operation queue, the checkpoint orphan sweep) see the first `limit`
-  keys in key order only.
+  above `i64::MAX` never matches.
+- `keys_after(namespace, after, limit)` pages in byte order; a key written behind the cursor is
+  seen on the next pass.
 - Outbox sequence numbers can have gaps in PostgreSQL (rolled-back transactions). Consumers
   must not assume they are contiguous.
-- `delete` in a versioned bucket still only adds a delete marker (the lifecycle rule expires
-  the old versions); erasure uses `purge_versions`. Neither was run against a real versioned
-  bucket in this round (`UploadPartCopy` neither).
+- `delete` in a versioned bucket only adds a delete marker (the lifecycle rule expires the old
+  versions); erasure uses `purge_versions`, which handles at most 10 000 versions of one object
+  per call.

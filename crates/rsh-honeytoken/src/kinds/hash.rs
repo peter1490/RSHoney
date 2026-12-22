@@ -534,85 +534,88 @@ impl TokenKind for PasswordHashKind {
             .text("password")
             .ok_or_else(|| fail("missing password".into()))?;
         let salt = ctx.text("salt").unwrap_or_default();
-        let value = match &self.spec.hash {
-            HashScheme::Sha512Crypt { rounds, .. } => {
-                crypt::sha512_crypt(pw.as_bytes(), salt.as_bytes(), *rounds)
-            }
-            HashScheme::Sha256Crypt { rounds, .. } => {
-                crypt::sha256_crypt(pw.as_bytes(), salt.as_bytes(), *rounds)
-            }
-            HashScheme::Md5Crypt => crypt::md5_crypt(pw.as_bytes(), salt.as_bytes()),
-            HashScheme::Yescrypt { n_log2, r, p, .. } => {
-                let params = yescrypt_params(*n_log2, *r, *p)
-                    .ok_or_else(|| fail("yescrypt parameters".into()))?;
-                let raw = crypt::decode64_le(salt.as_bytes())
-                    .ok_or_else(|| fail("yescrypt salt encoding".into()))?;
-                let mut out = Zeroizing::new([0u8; 32]);
-                yescrypt::yescrypt(pw.as_bytes(), &raw, &params, out.as_mut())
-                    .map_err(|e| fail(format!("yescrypt: {e}")))?;
-                format!("$y${params}${salt}${}", crypt::encode64_le(out.as_ref()))
-            }
-            HashScheme::Argon2 {
-                variant,
-                m_cost,
-                t_cost,
-                p_cost,
-                output_len,
-                ..
-            } => {
-                let raw = STANDARD_NO_PAD
-                    .decode(salt)
-                    .map_err(|e| fail(format!("argon2 salt: {e}")))?;
-                let params = argon2::Params::new(*m_cost, *t_cost, *p_cost, Some(*output_len))
-                    .map_err(|e| fail(format!("argon2 parameters: {e}")))?;
-                let algorithm = match variant {
-                    Argon2Variant::Argon2id => argon2::Algorithm::Argon2id,
-                    Argon2Variant::Argon2i => argon2::Algorithm::Argon2i,
-                    Argon2Variant::Argon2d => argon2::Algorithm::Argon2d,
-                };
-                let engine = argon2::Argon2::new(algorithm, argon2::Version::V0x13, params);
-                let mut out = Zeroizing::new(vec![0u8; *output_len]);
-                engine
-                    .hash_password_into(pw.as_bytes(), &raw, out.as_mut())
-                    .map_err(|e| fail(format!("argon2: {e}")))?;
-                format!(
-                    "{}v=19$m={m_cost},t={t_cost},p={p_cost}${salt}${}",
-                    variant.prefix(),
-                    STANDARD_NO_PAD.encode(out.as_slice())
-                )
-            }
-            HashScheme::Bcrypt { cost, variant } => {
-                let engine = GeneralPurpose::new(&BCRYPT, NO_PAD);
-                let raw = engine
-                    .decode(salt)
-                    .map_err(|e| fail(format!("bcrypt salt: {e}")))?;
-                let raw: [u8; 16] = raw
-                    .try_into()
-                    .map_err(|_| fail("bcrypt salt is not 16 bytes".into()))?;
-                let parts = bcrypt::hash_with_salt(pw.as_bytes(), *cost, raw)
-                    .map_err(|e| fail(e.to_string()))?;
-                let v = match variant {
-                    BcryptVariant::TwoA => bcrypt::Version::TwoA,
-                    BcryptVariant::TwoB => bcrypt::Version::TwoB,
-                    BcryptVariant::TwoY => bcrypt::Version::TwoY,
-                };
-                parts.format_for_version(v)
-            }
-            HashScheme::Pbkdf2Sha256 { iterations, .. } => {
-                let dk = crypt::pbkdf2_sha256(pw.as_bytes(), salt.as_bytes(), *iterations)?;
-                format!("pbkdf2_sha256${iterations}${salt}${}", STANDARD.encode(dk))
-            }
-            HashScheme::Ntlm => crypt::ntlm(pw),
-            HashScheme::MysqlNative => crypt::mysql_native(pw.as_bytes()),
-            HashScheme::Md5Hex => crypt::md5_hex(pw.as_bytes()),
-            HashScheme::Sha1Hex => crypt::sha1_hex(pw.as_bytes()),
-            HashScheme::Sha256Hex => crypt::sha256_hex(pw.as_bytes()),
-        };
+        let value = render(&self.spec.hash, pw, salt).map_err(fail)?;
         Ok(Assembled {
             value,
             extra_exact: Vec::new(),
         })
     }
+}
+
+/// The hash string of password `pw` under `scheme`; `salt` is the scheme's salt field as it
+/// is written (unused by the unsalted schemes).
+fn render(scheme: &HashScheme, pw: &str, salt: &str) -> std::result::Result<String, String> {
+    Ok(match scheme {
+        HashScheme::Sha512Crypt { rounds, .. } => {
+            crypt::sha512_crypt(pw.as_bytes(), salt.as_bytes(), *rounds)
+        }
+        HashScheme::Sha256Crypt { rounds, .. } => {
+            crypt::sha256_crypt(pw.as_bytes(), salt.as_bytes(), *rounds)
+        }
+        HashScheme::Md5Crypt => crypt::md5_crypt(pw.as_bytes(), salt.as_bytes()),
+        HashScheme::Yescrypt { n_log2, r, p, .. } => {
+            let params = yescrypt_params(*n_log2, *r, *p).ok_or("yescrypt parameters")?;
+            let raw = crypt::decode64_le(salt.as_bytes()).ok_or("yescrypt salt encoding")?;
+            let mut out = Zeroizing::new([0u8; 32]);
+            yescrypt::yescrypt(pw.as_bytes(), &raw, &params, out.as_mut())
+                .map_err(|e| format!("yescrypt: {e}"))?;
+            format!("$y${params}${salt}${}", crypt::encode64_le(out.as_ref()))
+        }
+        HashScheme::Argon2 {
+            variant,
+            m_cost,
+            t_cost,
+            p_cost,
+            output_len,
+            ..
+        } => {
+            let raw = STANDARD_NO_PAD
+                .decode(salt)
+                .map_err(|e| format!("argon2 salt: {e}"))?;
+            let params = argon2::Params::new(*m_cost, *t_cost, *p_cost, Some(*output_len))
+                .map_err(|e| format!("argon2 parameters: {e}"))?;
+            let algorithm = match variant {
+                Argon2Variant::Argon2id => argon2::Algorithm::Argon2id,
+                Argon2Variant::Argon2i => argon2::Algorithm::Argon2i,
+                Argon2Variant::Argon2d => argon2::Algorithm::Argon2d,
+            };
+            let engine = argon2::Argon2::new(algorithm, argon2::Version::V0x13, params);
+            let mut out = Zeroizing::new(vec![0u8; *output_len]);
+            engine
+                .hash_password_into(pw.as_bytes(), &raw, out.as_mut())
+                .map_err(|e| format!("argon2: {e}"))?;
+            format!(
+                "{}v=19$m={m_cost},t={t_cost},p={p_cost}${salt}${}",
+                variant.prefix(),
+                STANDARD_NO_PAD.encode(out.as_slice())
+            )
+        }
+        HashScheme::Bcrypt { cost, variant } => {
+            let engine = GeneralPurpose::new(&BCRYPT, NO_PAD);
+            let raw = engine
+                .decode(salt)
+                .map_err(|e| format!("bcrypt salt: {e}"))?;
+            let raw: [u8; 16] = raw.try_into().map_err(|_| "bcrypt salt is not 16 bytes")?;
+            let parts =
+                bcrypt::hash_with_salt(pw.as_bytes(), *cost, raw).map_err(|e| e.to_string())?;
+            let v = match variant {
+                BcryptVariant::TwoA => bcrypt::Version::TwoA,
+                BcryptVariant::TwoB => bcrypt::Version::TwoB,
+                BcryptVariant::TwoY => bcrypt::Version::TwoY,
+            };
+            parts.format_for_version(v)
+        }
+        HashScheme::Pbkdf2Sha256 { iterations, .. } => {
+            let dk = crypt::pbkdf2_sha256(pw.as_bytes(), salt.as_bytes(), *iterations)
+                .map_err(|e| e.to_string())?;
+            format!("pbkdf2_sha256${iterations}${salt}${}", STANDARD.encode(dk))
+        }
+        HashScheme::Ntlm => crypt::ntlm(pw),
+        HashScheme::MysqlNative => crypt::mysql_native(pw.as_bytes()),
+        HashScheme::Md5Hex => crypt::md5_hex(pw.as_bytes()),
+        HashScheme::Sha1Hex => crypt::sha1_hex(pw.as_bytes()),
+        HashScheme::Sha256Hex => crypt::sha256_hex(pw.as_bytes()),
+    })
 }
 
 /// Where the significant bits of a partial last character sit.
@@ -676,4 +679,123 @@ fn span(bytes: &[u8], from: usize, max: usize, pred: impl Fn(u8) -> bool) -> usi
 /// Re-exported so callers can build hash kinds without going through [`crate::spec::KindSpec`].
 pub fn build(spec: &PasswordHashSpec) -> Result<Arc<dyn TokenKind>> {
     Ok(Arc::new(PasswordHashKind::new(spec)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One hash of `tests/fixtures/vectors.json` (`make_vectors.py`).
+    #[derive(Deserialize)]
+    struct Vector {
+        scheme: String,
+        password: String,
+        value: String,
+        #[serde(default)]
+        salt: String,
+        rounds: Option<u32>,
+        #[serde(default)]
+        m_cost: u32,
+        #[serde(default)]
+        t_cost: u32,
+        #[serde(default)]
+        p_cost: u32,
+        #[serde(default)]
+        output_len: usize,
+    }
+
+    #[derive(Deserialize)]
+    struct File {
+        hashes: Vec<Vector>,
+    }
+
+    fn candidates(v: &Vector) -> Vec<HashScheme> {
+        let argon = |variant| {
+            vec![HashScheme::Argon2 {
+                variant,
+                m_cost: v.m_cost,
+                t_cost: v.t_cost,
+                p_cost: v.p_cost,
+                salt_bytes: 16,
+                output_len: v.output_len,
+            }]
+        };
+        let salt_len = v.salt.len();
+        match v.scheme.as_str() {
+            "sha256_crypt" => vec![HashScheme::Sha256Crypt {
+                rounds: v.rounds,
+                salt_len,
+            }],
+            "sha512_crypt" => vec![HashScheme::Sha512Crypt {
+                rounds: v.rounds,
+                salt_len,
+            }],
+            "md5_crypt" => vec![HashScheme::Md5Crypt],
+            // The parameter string is libxcrypt's choice; one of these must reproduce it.
+            "yescrypt" => [
+                (10, 8),
+                (11, 8),
+                (12, 8),
+                (10, 32),
+                (11, 32),
+                (12, 32),
+                (13, 32),
+            ]
+            .into_iter()
+            .map(|(n_log2, r)| HashScheme::Yescrypt {
+                n_log2,
+                r,
+                p: 1,
+                salt_bytes: 16,
+            })
+            .collect(),
+            "argon2id" => argon(Argon2Variant::Argon2id),
+            "argon2i" => argon(Argon2Variant::Argon2i),
+            "argon2d" => argon(Argon2Variant::Argon2d),
+            "bcrypt" => vec![HashScheme::Bcrypt {
+                cost: 4,
+                variant: BcryptVariant::TwoB,
+            }],
+            "pbkdf2_sha256" => vec![HashScheme::Pbkdf2Sha256 {
+                iterations: v.rounds.unwrap_or_default(),
+                salt_len,
+            }],
+            "ntlm" => vec![HashScheme::Ntlm],
+            "mysql_native" => vec![HashScheme::MysqlNative],
+            other => panic!("unknown scheme {other}"),
+        }
+    }
+
+    /// libxcrypt, argon2-cffi, python-bcrypt, passlib and impacket agree with `render`.
+    #[test]
+    fn hashes_agree_with_reference_implementations() {
+        let file: File = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/vectors.json"
+        )))
+        .expect("vectors");
+        assert!(file.hashes.len() >= 100);
+        let mut wrong = Vec::new();
+        for v in &file.hashes {
+            let got: Vec<String> = candidates(v)
+                .iter()
+                .filter_map(|s| render(s, &v.password, &v.salt).ok())
+                .collect();
+            if !got.contains(&v.value) {
+                wrong.push(format!(
+                    "{} {:?}: want {}, got {:?}",
+                    v.scheme,
+                    v.password,
+                    v.value,
+                    got.first()
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{}: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(6)]
+        );
+    }
 }

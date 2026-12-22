@@ -14,11 +14,13 @@ use rsh_profile::spec::{
     BeforeBodySpec, BytesMatchSpec, ClassMatchSpec, ConditionSpec, MatchSpec, ParametricMatchSpec,
     RouteSpec,
 };
-use rsh_profile::{ByteLit, HttpRequestView, RequestContext};
+use rsh_profile::{ByteLit, FormSpec, HttpRequestView, RequestContext};
 use serde::{Deserialize, Serialize};
 
 use crate::compiler::emit::{Emitted, FieldExpr, emit};
+use crate::compiler::forms;
 use crate::compiler::generate::split_target;
+use crate::compiler::interim;
 use crate::compiler::ir::{MsgIr, PartIr};
 use crate::compiler::plan::{Cand, KeyPlan, ProbeIr};
 use crate::compiler::predict::Layout;
@@ -369,14 +371,33 @@ async fn try_family(
             }
         }
     }
-    let route = make_route(&em0, &cands[first.ci]);
+    let mut route = make_route(&em0, &cands[first.ci]);
+    let trained: Vec<(usize, usize)> = train
+        .iter()
+        .map(|&i| (members[i].pi, cands[members[i].ci].exchange))
+        .collect();
+    route.forms = forms::forms_of(&trained, probes, &cfg.forms);
     report.route = route.id.clone();
+    let route_interim = if asm.per_route_interim {
+        match interim::route_interim(&route.id, &trained, probes) {
+            Ok(i) => i,
+            Err(why) => {
+                report.reason = why;
+                return Ok(report);
+            }
+        }
+    } else {
+        None
+    };
     // Trial bundle: family routes out, the proposal in.
     let fam: HashSet<(usize, usize)> = members
         .iter()
         .map(|m| (m.pi, cands[m.ci].exchange))
         .collect();
     let mut trial = asm.clone();
+    if let Some(i) = route_interim {
+        trial.interim.insert(route.id.clone(), i);
+    }
     let mut trial_members = route_members.clone();
     let mut removed: Vec<String> = Vec::new();
     trial_members.retain(|(rid, ms, _)| {
@@ -786,8 +807,8 @@ fn specificity(r: &RouteSpec) -> (bool, usize) {
 type FamilyKey = (usize, String);
 /// Members of a family: (probe, candidate) indices.
 type FamilyMembers = Vec<(usize, usize)>;
-/// Members of a family by request (method, version).
-type FamilyParts = BTreeMap<(Vec<u8>, Vec<u8>), FamilyMembers>;
+/// Members of a family by request (method, version, form).
+type FamilyParts = BTreeMap<(Vec<u8>, Vec<u8>, Option<FormSpec>), FamilyMembers>;
 
 /// Name of the part of family `class` with one request method and version: `class@METHOD`,
 /// with the version appended when it is not HTTP/1.1. Bytes outside `[A-Za-z0-9._-]` become
@@ -931,6 +952,13 @@ pub(crate) async fn generalise(
         // members' shared method and version, so a family that mixes them (a HEAD among GETs)
         // is several rules, each validated on its own held-out members.
         let mut by_class: BTreeMap<FamilyKey, FamilyParts> = BTreeMap::new();
+        let form_of_probe = |pi: usize| {
+            probes
+                .get(pi)
+                .and_then(|p| p.exchanges.first())
+                .and_then(|e| e.first())
+                .and_then(|e| forms::form_of(e, &cfg.forms))
+        };
         for &(pi, ci) in &single {
             let p = &probes[pi];
             if let Some(class) = p.model.tags.iter().find_map(|t| t.strip_prefix("class:")) {
@@ -943,7 +971,7 @@ pub(crate) async fn generalise(
                 by_class
                     .entry((p.src, class.to_owned()))
                     .or_default()
-                    .entry((method, version))
+                    .entry((method, version, form_of_probe(pi)))
                     .or_default()
                     .push((pi, ci));
             }
@@ -951,12 +979,27 @@ pub(crate) async fn generalise(
         let mut families: Vec<(FamilyKey, FamilyMembers)> = Vec::new();
         for ((src, class), parts) in by_class {
             let split = parts.len() > 1;
-            for ((method, version), ms) in parts {
-                let name = if split {
+            let lines: Vec<(Vec<u8>, Vec<u8>)> =
+                parts.keys().map(|k| (k.0.clone(), k.1.clone())).collect();
+            for ((method, version, form), ms) in parts {
+                let mut name = if split {
                     family_part(&class, &method, &version)
                 } else {
                     class.clone()
                 };
+                let forms_of_line = lines
+                    .iter()
+                    .filter(|l| l.0 == method && l.1 == version)
+                    .count();
+                if let Some(form) = form.as_ref().filter(|_| forms_of_line > 1) {
+                    name = format!("{name}.{}", forms::form_name(form));
+                    // Forms the short name does not tell apart.
+                    let mut n = 1;
+                    while families.iter().any(|((s, f), _)| *s == src && *f == name) {
+                        n += 1;
+                        name = format!("{name}.{n}");
+                    }
+                }
                 families.push(((src, name), ms));
             }
         }
@@ -1025,6 +1068,7 @@ pub(crate) async fn generalise(
                 handoff: false,
                 evidence: Some(format!("class:{class}")),
                 before_body: c.before_body.map(|body| BeforeBodySpec { body }),
+                forms: Vec::new(),
             };
             let r = try_family(
                 "class",
@@ -1090,9 +1134,14 @@ pub(crate) async fn generalise(
                 .and_then(|e| e.first())
                 .map(|e| e.view.version.to_vec())
                 .unwrap_or_default();
+            let form = probes[pi]
+                .exchanges
+                .first()
+                .and_then(|e| e.first())
+                .and_then(|e| forms::form_of(e, &cfg.forms));
             groups
                 .entry(format!(
-                    "{} {} {} {}",
+                    "{} {} {} {} {form:?}",
                     probes[pi].src,
                     hex::encode(method),
                     hex::encode(&version),
@@ -1218,6 +1267,7 @@ pub(crate) async fn generalise(
                 handoff: false,
                 evidence: Some(format!("parametric {pattern}")),
                 before_body: c.before_body.map(|body| BeforeBodySpec { body }),
+                forms: Vec::new(),
             };
             let r = try_family(
                 "parametric",
@@ -1365,6 +1415,7 @@ mod tests {
             handoff: false,
             evidence: None,
             before_body: None,
+            forms: Vec::new(),
         };
         let not = |a: &str| ConditionSpec::Not(Box::new(ConditionSpec::Anomaly(a.into())));
         let broad = rule(vec![

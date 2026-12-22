@@ -1,0 +1,31 @@
+---
+# Settings that cannot work, refused before anything is changed on the node.
+- name: Check the preconditions of a farm node
+  ansible.builtin.assert:
+    that:
+      - farm_hub_port | int > 0
+      - farm_trusted_keys | length > 0
+      - farm_control_url is match('https://')
+    fail_msg: >-
+      Set farm_trusted_keys (`rsh-api --print-signing-key`) and an https
+      farm_control_url.
+    quiet: true
+
+- name: Refuse a fetch proxy without the fake internet that would use it
+  ansible.builtin.assert:
+    that:
+      - farm_fetch_proxy | length == 0 or farm_fakenet | length > 0
+    fail_msg: >-
+      farm_fetch_proxy is set but farm_fakenet is empty: only the fake
+      internet's fetch path uses the proxy. Set farm_fakenet, or remove
+      farm_fetch_proxy.
+    quiet: true
+
+# rsh-farm --check accepts an unreadable or empty seed; the node then fails at start.
+- name: Refuse a recording signing seed that is not one
+  no_log: true
+  ansible.builtin.assert:
+    that:
+      - lookup('rsh_secret', farm_recorder_key_ref) is match('^\\s*[0-9a-fA-F]{64}\\s*$')
+    fail_msg: "The secret of farm_recorder_key_ref is not 64 hex digits."
+    quiet: true

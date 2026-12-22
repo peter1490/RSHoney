@@ -357,6 +357,8 @@ pub struct CampaignRule {
     pub max_campaigns: u32,
     /// Themes, targets, techniques and tools kept per campaign (each).
     pub max_entries: u32,
+    /// The same, kept per participant, so that a campaign can be taken apart again.
+    pub max_participant_entries: u32,
     /// Most campaigns one activity joins. Beyond its best match, an activity joins another
     /// candidate campaign only with at least `extra_join_min_evidence` kinds of same-hands
     /// evidence. 1 keeps an activity in one campaign.
@@ -384,6 +386,7 @@ impl Default for CampaignRule {
             max_participants: 1000,
             max_campaigns: 10_000,
             max_entries: 256,
+            max_participant_entries: 16,
             max_campaigns_per_activity: 3,
             extra_join_min_evidence: 2,
             merge_min_evidence: 2,

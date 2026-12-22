@@ -1,7 +1,8 @@
 # Provenance: `captured-openssh-10.0p1`
 
-`persona.yaml`, `probe-views.json` and `corpus-replay.json` were all read from captures of a
-single reference system. None of them was written from memory.
+`persona.yaml`, `probe-views.json`, `corpus-replay.json`, `sftp-exchanges.json` and
+`scp-transcripts.json` were all read from captures of one reference, built twice from the same
+pinned inputs (see "SFTP and SCP" for the second time). None of them was written from memory.
 
 ## Reference
 
@@ -120,8 +121,108 @@ Evidence names refer to `probe-views.json` scenarios (S:) and `corpus-replay.jso
 | `violations.strict_kex`, `strict_kex_not_first`, `strict_kex_covers_sequence` | DISCONNECT 2 texts as captured | S: strict-kex-ignore-first, strict-kex-ignore-during; C: kexinit-twice; raw (inkex.py) |
 | `violations.unknown_service` | DISCONNECT 2 "bad service request {detail}" | S: service-unknown |
 | `violations.unknown_channel`, `unknown_channel_by_message` | texts per message, others ignored | S: channel-unknown-id, -extended, -eof, -close, -request, -window, -success |
-| `violations.bad_padding`, `mac_error`, `bad_kex_value`, `malformed_message`, `compression_error`, `resource_limit`, `window_exceeded` | close (window: ignore) | **Not captured**: from the source (`sshpkt_fatal` closes without a message after the key exchange; the window overflow is tolerated) |
+| `violations.short_padding`, `trailing_bytes`, `refused_messages`; `rekey.before_auth`; `identification.refused_client_software` | see "Raw probes of 2026-12-22" | that section |
+| `violations.window_exceeded` | ignore | raw probes: 200000 bytes beyond the window are taken without a word; 269715 are not (see "not modelled" below) |
+| `violations.bad_padding` (longer than the packet), `mac_error`, `bad_kex_value`, `malformed_message`, `compression_error`, `resource_limit` | close | **Not captured**: from the source (`sshpkt_fatal` closes without a message after the key exchange) |
 | `limits.max_identification_line`, `max_pre_identification_lines` | 8194, 0 | client lines before the identification are rejected (C: pre-banner-lines); the length is from the source |
+
+## SFTP and SCP (`sftp:` and `scp:` of the persona)
+
+Captured on 2026-12-22 on a second build of the same reference: same `Dockerfile`, pinned base
+image and apt snapshot, image `rshlab/openssh:10.0p1-7-deb13u4`, ID
+`sha256:e3f36d94c10ab6e434bc35a503d368ea5e14411252823922b5c4fe9accce69bc`, x86_64, Docker
+Engine on Linux, the same `openssh-server 1:10.0p1-7+deb13u4` (`OpenSSH_10.0p2
+Debian-7+deb13u4, OpenSSL 3.5.9`), account `jsmith`.
+
+```sh
+lab/up.sh openssh-10.0p1
+python3 -I crates/rsh-proto-ssh/tests/fixtures/captured-openssh-10.0p1/capture_files.py \
+    crates/rsh-proto-ssh/tests/fixtures/captured-openssh-10.0p1
+lab/down.sh openssh-10.0p1
+```
+
+`capture_files.py` creates the files, sends each SFTP request over `ssh -s sftp` and each SCP
+record over `ssh ... 'scp ...'`, and writes every packet and line with what came back.
+`tests/captured_files.rs` replays all of it against this persona. It compares byte for byte
+except for times taken during the capture (5 s of slack) and the order of directory entries,
+which the reference's file system decides.
+
+| Field | Evidence (labels of the two files) |
+|---|---|
+| `sftp.version`, `extensions` | init; "init 2" (an older client is answered 3 as well) |
+| `sftp.status_messages`, `error_status` | stat missing (2), open forbidden (3), mkdir existing (4), readlink file and stat name too long (5), unknown extension (8), readdir end (1); "stat through a file" (`ENOTDIR` is 2) |
+| `sftp.bad_descriptor_status`, `fstat_needs_file_handle` | close again, close garbage handle, write a handle opened for reading (2); read, write, fstat on a closed or directory handle (4) |
+| `sftp.empty_read_is_data` | read nothing |
+| `sftp.ignore_unknown_requests` | unknown type (no reply; the next request is answered) |
+| `sftp.close_on_malformed`, `malformed_exit_status`, `exit_status` | truncated request (exit 255); the older client's session (exit 0) |
+| `sftp.symlink_target_first` | symlink, readlink new link |
+| `sftp.realpath_longname` | realpath dot, expand-path, home-directory |
+| `sftp.readdir_batch`, `readdir_dot_entries` | readdir many (100), second (22), end |
+| `sftp.handles` | open a … f: u32 from 0, the last one closed is the first reused |
+| `sftp.longname` | the listings of `cap2` and `age`. The reference shows a time of day within about half a year and the year otherwise or for the future; 15768000 s (half of 365 days) lies inside the 600 s the `age/inside` and `age/outside` files bracket |
+| `sftp.limits_reply` | limits |
+| `scp.reasons`, `not_regular_file`, `report_paths_as_given` | source missing, source forbidden, source a device, sink below missing |
+| `scp.protocol_error_lines`, `protocol_errors_are_warnings` | unrecognised first record … "time: atime microseconds" |
+| `scp.end_without_directory_ends`, `four_digit_modes` | sink end without a directory, mode not delimited |
+| `scp.usage` | no mode (stderr) |
+
+Where the engine still differs from the reference:
+
+- it holds 256 open handles, not the 1019 it announces;
+- the reference's `scp` runs under the account's shell, which expands wildcards in every
+  component of an unquoted path; the engine expands those of the last component (with `~/`,
+  `{a,b}` and `[…]`; not `~user`, variables or `{1..3}`);
+- a file name that is not UTF-8 is refused by the engine's SCP sink; the reference takes any
+  bytes;
+- a file being written can be seen with `stat` from the moment it is opened only if the
+  caller's `SshFileSystem::create` makes it then; what is written shows through other handles
+  and paths only after the close, and a file removed or renamed while open is no longer read;
+- `CREAT` or `TRUNC` without `WRITE` opens a file for reading only (the reference creates or
+  empties it);
+- `..` is resolved by name: after a symbolic link to a directory, or a missing component, the
+  reference goes by the file system;
+- `lsetstat` changes the link's target; `expand-path ~user` and `home-directory` of another
+  account are not answered;
+- a packet length of 0 or above 256 KiB ends the subsystem with status 255 (reference: silence
+  for 0 and 2^32 - 1, status 11 for 262145); a second INIT is not answered (reference: VERSION).
+
+## Raw probes of 2026-12-22 (transport, authentication, channels)
+
+Made during a review, on the image of "SFTP and SCP", with a raw client (Python) that sent the
+same bytes to the reference and to the engine. The scripts are not in the repository.
+
+| Persona field | What the reference did |
+|---|---|
+| `identification.refused_client_software` | `Probe-1`, `Probe-` and any version with `SSH_Version_Mapper` in it: closed after the identification, no KEXINIT. `PROBE-x`, `probe-x`, `xProbe-1` and `Probe` are served |
+| `violations.refused_messages` | message 0, before or after authentication and during the key exchange: DISCONNECT 2 "Invalid ssh2 packet type: 0"; 255: closed; 17 other numbers without a meaning: UNIMPLEMENTED |
+| `violations.short_padding` | padding of 0 and 3: DISCONNECT 2 "Corrupted padlen 0 on input." (3 likewise) |
+| `violations.trailing_bytes` | one byte after KEXINIT, the ECDH value, SERVICE_REQUEST, a `none` or `password` request, or INFO_RESPONSE: closed |
+| `rekey.before_auth` | KEXINIT between the first key exchange and the login: UNIMPLEMENTED |
+| `sftp.posix_paths`, `offset_overflow_status` | NUL in a path: subsystem ends with status 255; empty path: status 2 (REALPATH: the home); `file/`: status 2, or 4 when it is opened to be created; READ, WRITE or size reaching 2^63: status 5 |
+| `scp.posix_paths`, `shell_expansion` | `scp -O` of `[ab]1.log`, `[!b]*.log`, `{a1,b1}.log`, `~/w/ten`; upload to `ten/`: "Is a directory" |
+
+Seen on the reference and not modelled:
+
+- Transport: a malformed EXT_INFO closes the connection, one with a huge count or after the
+  login is UNIMPLEMENTED; a re-key without a common algorithm closes without the server's
+  KEXINIT; a channel opened during a client's re-key is not answered (engine: UNIMPLEMENTED).
+- Authentication: a password followed by NUL and `user:style` are accepted; a user name with
+  NUL, a short password change, a wrong host key in `publickey-hostbound`, a malformed GSSAPI
+  token and a second token after a refused one close the connection (engine: FAILURE or
+  UNIMPLEMENTED); GSSAPI for an unknown user is refused at once; with PAM,
+  keyboard-interactive ends with an INFO_REQUEST without prompts.
+- Channels: after the program has started, `signal`, `break`, `pty-req` and `env` fail; a second
+  `pty-req` is DISCONNECT 2 "Protocol error: you already have a pty."; a second agent request
+  fails; malformed pty modes, trailing bytes after `exec`, data or a session open, and a short
+  `x11-req` close the connection; 269715 bytes of data beyond the window are
+  DISCONNECT 2 "channel 0: peer ignored channel window", a window above 2^32 - 1 closes; the
+  server's CLOSE waits for the program to end.
+- Forwarding: a host that does not resolve is "Name or service not known", port 70000 code 1;
+  a forward asked twice or on a port in use (22) fails; `streamlocal-forward@openssh.com` and
+  `no-more-sessions@openssh.com` with a reply wanted succeed; a confirmation or refusal of a
+  channel nobody opened is a DISCONNECT 2.
+- With a pty and the real client the reference sent EOF before `exit-status` in 10 of 10 runs,
+  the engine the other way round: the weights of `session.close_orders` come from probes only.
 
 ## Known reference variability
 

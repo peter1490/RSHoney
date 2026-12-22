@@ -238,8 +238,7 @@ pub fn redact_auth_value(v: &str) -> String {
 
 /// Minimal standard base64 (with padding), to avoid a dependency for a few calls.
 mod base64_lite {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     /// Encodes `input`.
     pub fn encode(input: &[u8]) -> String {

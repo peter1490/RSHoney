@@ -21,7 +21,7 @@ const HANDLELESS: [u32; 5] = [
 const IOCTL_IS_FSCTL: u32 = 0x0000_0001;
 
 impl Conn {
-    pub(crate) fn ioctl(&mut self, req: &Request<'_>) -> Reply {
+    pub(crate) async fn ioctl(&mut self, req: &Request<'_>) -> Reply {
         let st = self.persona.status;
         let Some(io) = msg::parse_ioctl(req.msg) else {
             self.anomaly(
@@ -40,7 +40,10 @@ impl Conn {
                 FSCTL_VALIDATE_NEGOTIATE_INFO => {
                     (self.validate_negotiate(&io.input, io.file_id), None)
                 }
-                FSCTL_PIPE_TRANSCEIVE => self.transceive(req, file_id, &io.input, io.max_output),
+                FSCTL_PIPE_TRANSCEIVE => {
+                    self.transceive(req, file_id, &io.input, io.max_output)
+                        .await
+                }
                 code => {
                     // A code that acts on a file fails on its handle before anything else.
                     let status =
@@ -151,7 +154,7 @@ impl Conn {
         ))
     }
 
-    fn transceive(
+    async fn transceive(
         &mut self,
         req: &Request<'_>,
         file_id: FileId,
@@ -169,7 +172,7 @@ impl Conn {
         if input.len() > self.persona.limits.max_pipe_buffer as usize {
             return (Reply::err(st.invalid_parameter), Some(name));
         }
-        self.pipe_write(v, input);
+        self.pipe_write(v, input).await;
         let reply = match self.pipe_read(v, max_output as usize) {
             Some((data, more)) => Reply::with_status(
                 if more {

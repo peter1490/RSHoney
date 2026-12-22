@@ -42,6 +42,7 @@ pub(crate) struct Hello {
     pub random: [u8; 32],
     pub session_id: Vec<u8>,
     pub suites: Vec<u16>,
+    pub compression: Vec<u8>,
     pub extensions: Vec<(u16, Vec<u8>)>,
 }
 
@@ -104,6 +105,7 @@ impl Hello {
             random: rand(),
             session_id: Vec::new(),
             suites: suites.to_vec(),
+            compression: vec![0],
             extensions: vec![
                 sni("localhost"),
                 supported_groups(&[29, 23]),
@@ -123,6 +125,7 @@ impl Hello {
             random: rand(),
             session_id: rand().to_vec(),
             suites: suites.to_vec(),
+            compression: vec![0],
             extensions: vec![
                 sni("localhost"),
                 supported_groups(&[29, 23]),
@@ -157,7 +160,9 @@ impl Hello {
         w.vec16(|w| {
             w.bytes(&u16s(&self.suites));
         });
-        w.u8(1).u8(0);
+        w.vec8(|w| {
+            w.bytes(&self.compression);
+        });
         w.vec16(|w| {
             for (t, body) in &self.extensions {
                 w.u16(*t).vec16(|w| {
@@ -297,6 +302,11 @@ pub(crate) struct Peer<S> {
     pub rsa_key: Option<rsa::PublicKey>,
     /// Faults for the next TLS 1.3 handshake.
     pub faults: Faults13,
+    /// Faults for the next TLS ≤ 1.2 handshake.
+    pub faults12: Faults12,
+    /// An SSL 2.0-compatible ClientHello message to send instead of the next hello's
+    /// encoding; the hello passed with it must describe the same offer.
+    pub sslv2: Option<Vec<u8>>,
 }
 
 /// What a TLS 1.3 handshake does wrong, for the record-boundary and key tests.
@@ -310,8 +320,33 @@ pub(crate) struct Faults13 {
     pub after_finished: Vec<u8>,
     /// Flip a bit of the Finished.
     pub bad_finished: bool,
+    /// Raw records sent right before the flight with the Finished.
+    pub raw_before_finished: Vec<Vec<u8>>,
+    /// Records under the handshake keys right before the Finished: (content type, body).
+    pub sealed_before_finished: Vec<(u8, Vec<u8>)>,
+    /// Bytes added to (positive) or cut off (negative) the Finished's verify_data.
+    pub finished_len_delta: i8,
     /// Send the Finished in two records, with one of this type and content between them.
     pub split_finished: Option<(u8, Vec<u8>)>,
+}
+
+/// What a TLS ≤ 1.2 handshake does wrong around its ChangeCipherSpec and Finished.
+#[derive(Default)]
+pub(crate) struct Faults12 {
+    /// Send the ClientKeyExchange in two records with this record between them.
+    pub split_cke: Option<(u8, Vec<u8>)>,
+    /// Raw records sent after the ClientKeyExchange, before the ChangeCipherSpec.
+    pub before_ccs: Vec<Vec<u8>>,
+    /// Body of the ChangeCipherSpec (unset: `01`).
+    pub ccs_body: Option<Vec<u8>>,
+    /// Send the ChangeCipherSpec twice.
+    pub ccs_twice: bool,
+    /// Raw (plaintext) records between the ChangeCipherSpec and the Finished.
+    pub plain_after_ccs: Vec<Vec<u8>>,
+    /// Records under the new keys before the Finished: (content type, body).
+    pub sealed_before_finished: Vec<(u8, Vec<u8>)>,
+    /// Bytes added to (positive) or cut off (negative) the Finished's verify_data.
+    pub finished_len_delta: i8,
 }
 
 /// The next thing of interest on a connection.
@@ -336,7 +371,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
             tickets: VecDeque::new(),
             rsa_key: None,
             faults: Faults13::default(),
+            faults12: Faults12::default(),
+            sslv2: None,
         }
+    }
+
+    /// Ends this side's output; what the server still writes can be read.
+    pub(crate) async fn close_write(&mut self) {
+        let _ = self.io.shutdown().await;
     }
 
     /// Bytes received and not yet processed.
@@ -357,9 +399,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         self.raw(&record).await
     }
 
+    /// Writes `bytes`. A server that has answered and closed may refuse them: that is not an
+    /// error here, since what it sent is still to be read and says why.
     pub(crate) async fn raw(&mut self, bytes: &[u8]) -> Result<(), End> {
-        self.io.write_all(bytes).await.map_err(|_| End::Eof)?;
-        self.io.flush().await.map_err(|_| End::Eof)
+        let _ = self.io.write_all(bytes).await;
+        let _ = self.io.flush().await;
+        Ok(())
     }
 
     async fn record(&mut self) -> Result<(u8, Vec<u8>), End> {
@@ -457,8 +502,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         resume: Option<&Session12>,
     ) -> Result<Done12, End> {
         let renegotiating = self.read.is_protected();
-        let ch = hello.encode();
-        self.send(content::HANDSHAKE, &ch).await?;
+        let ch = match self.sslv2.take() {
+            Some(message) => {
+                let length = u16::try_from(message.len()).expect("short") | 0x8000;
+                let record = [&length.to_be_bytes()[..], &message].concat();
+                self.raw(&record).await?;
+                message
+            }
+            None => {
+                let ch = hello.encode();
+                self.send(content::HANDSHAKE, &ch).await?;
+                ch
+            }
+        };
         let sh_raw = self.expect(hs::SERVER_HELLO).await?;
         let sh = ServerHello::parse(&sh_raw[4..]).ok_or_else(|| broken("ServerHello"))?;
         if !renegotiating {
@@ -497,10 +553,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         // What follows the ServerHello tells a full handshake from an abbreviated one.
         let mut new_ticket = None;
         let mut prime = None;
+        let mut certified = None;
         let mut server_key_exchange = None;
         let resumed = loop {
             match self.next().await? {
                 Item::Handshake(hs::CERTIFICATE, raw) => {
+                    certified = rsa_key_in(&raw);
                     transcript.extend(raw);
                     break false;
                 }
@@ -527,10 +585,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
             }
             transcript.extend(fin);
             client_verify = finished(&master, b"client finished", &transcript);
-            let fin = handshake_message(hs::FINISHED, &client_verify).expect("fits");
-            self.send(content::CHANGE_CIPHER_SPEC, &[1]).await?;
-            self.write = write;
-            self.send(content::HANDSHAKE, &fin).await?;
+            self.finish12(write, &client_verify).await?;
         } else {
             loop {
                 match self.next().await? {
@@ -572,7 +627,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
                     (kx::strip_premaster(&z), vec16(&ours.public))
                 }
                 Kx::Rsa => {
-                    let key = self.rsa_key.as_ref().ok_or_else(|| broken("no RSA key"))?;
+                    let key = self
+                        .rsa_key
+                        .as_ref()
+                        .or(certified.as_ref())
+                        .ok_or_else(|| broken("no RSA key"))?;
                     // The offered version, then 46 bytes (RFC 5246 §7.4.7.1).
                     let mut premaster = hello.legacy_version.to_be_bytes().to_vec();
                     premaster.resize(48, 0x42);
@@ -585,7 +644,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
                 Kx::Tls13 => return Err(broken("key exchange not scripted")),
             };
             let cke = handshake_message(hs::CLIENT_KEY_EXCHANGE, &cke).expect("fits");
-            self.send(content::HANDSHAKE, &cke).await?;
+            match self.faults12.split_cke.take() {
+                Some((ctype, body)) => {
+                    let (head, tail) = cke.split_at(cke.len() / 2);
+                    self.send(content::HANDSHAKE, head).await?;
+                    self.send(ctype, &body).await?;
+                    self.send(content::HANDSHAKE, tail).await?;
+                }
+                None => self.send(content::HANDSHAKE, &cke).await?,
+            }
             transcript.extend(&cke);
             master = if ems {
                 let hash = alg.hash(&transcript);
@@ -610,10 +677,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
             };
             let (write, read) = keys(&master)?;
             client_verify = finished(&master, b"client finished", &transcript);
-            let fin = handshake_message(hs::FINISHED, &client_verify).expect("fits");
-            self.send(content::CHANGE_CIPHER_SPEC, &[1]).await?;
-            self.write = write;
-            self.send(content::HANDSHAKE, &fin).await?;
+            let fin = self.finish12(write, &client_verify).await?;
             transcript.extend(fin);
             loop {
                 match self.next().await? {
@@ -651,6 +715,55 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
             server_hello: sh,
         })
     }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
+    /// ChangeCipherSpec and Finished, as [`Peer::faults12`] would have them. Returns the
+    /// Finished a well-behaved client would have sent.
+    async fn finish12(&mut self, write: DirState, verify: &[u8]) -> Result<Vec<u8>, End> {
+        let faults = std::mem::take(&mut self.faults12);
+        for record in &faults.before_ccs {
+            self.raw(record).await?;
+        }
+        let ccs = faults.ccs_body.unwrap_or_else(|| vec![1]);
+        self.send(content::CHANGE_CIPHER_SPEC, &ccs).await?;
+        if faults.ccs_twice {
+            self.send(content::CHANGE_CIPHER_SPEC, &ccs).await?;
+        }
+        for record in &faults.plain_after_ccs {
+            self.raw(record).await?;
+        }
+        self.write = write;
+        for (ctype, body) in &faults.sealed_before_finished {
+            self.send(*ctype, body).await?;
+        }
+        let fin = handshake_message(hs::FINISHED, verify).expect("fits");
+        let wire = resized(verify, faults.finished_len_delta);
+        let wire = handshake_message(hs::FINISHED, &wire).expect("fits");
+        self.send(content::HANDSHAKE, &wire).await?;
+        Ok(fin)
+    }
+}
+
+/// The RSA public key of the first certificate in a Certificate message, found by trying
+/// every SEQUENCE in it as a SubjectPublicKeyInfo.
+fn rsa_key_in(message: &[u8]) -> Option<rsa::PublicKey> {
+    use rsa::pkcs8::DecodePublicKey;
+    (0..message.len().min(4096)).find_map(|at| {
+        let [0x30, 0x82, high, low, ..] = message.get(at..)? else {
+            return None;
+        };
+        let end = at + 4 + usize::from(u16::from_be_bytes([*high, *low]));
+        rsa::PublicKey::from_public_key_der(message.get(at..end)?).ok()
+    })
+}
+
+/// `verify` with `delta` bytes added or removed.
+fn resized(verify: &[u8], delta: i8) -> Vec<u8> {
+    let len = verify.len().saturating_add_signed(isize::from(delta));
+    let mut out = verify.to_vec();
+    out.resize(len, 0x77);
+    out
 }
 
 // ----- TLS 1.3 -----
@@ -819,8 +932,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         let app = app_secrets(hash, &hs_secret, &hash.hash(&transcript));
         let verify = finished_verify_data(hash, &c_hs, &hash.hash(&transcript));
         let fin = handshake_message(hs::FINISHED, &verify).expect("fits");
+        for record in std::mem::take(&mut self.faults.raw_before_finished) {
+            self.raw(&record).await?;
+        }
         self.write = state(&c_hs)?;
-        let mut flight = fin.clone();
+        for (ctype, body) in std::mem::take(&mut self.faults.sealed_before_finished) {
+            self.send(ctype, &body).await?;
+        }
+        let wire = resized(&verify, self.faults.finished_len_delta);
+        let mut flight = handshake_message(hs::FINISHED, &wire).expect("fits");
         if self.faults.bad_finished {
             flight[4] ^= 1;
         }

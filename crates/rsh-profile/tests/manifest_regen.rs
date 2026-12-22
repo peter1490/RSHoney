@@ -3,7 +3,7 @@
 
 mod common;
 
-use rsh_profile::{LoadOptions, build_manifest, manifest_yaml, read_dir_files};
+use rsh_profile::{LoadOptions, build_manifest, content_digest, manifest_yaml, read_dir_files};
 
 const HEADER: &str = "# UNVERIFIED — not captured from a reference system\n";
 
@@ -11,7 +11,19 @@ const HEADER: &str = "# UNVERIFIED — not captured from a reference system\n";
 #[ignore = "writes the fixture; run by hand after editing it"]
 fn regenerate_fixture_manifest() {
     let dir = common::fixture_dir();
-    let files = read_dir_files(&dir, &LoadOptions::default()).expect("readable");
+    // The fixture's measurement is bound to its content: bind it to what the files are now.
+    let mut files = read_dir_files(&dir, &LoadOptions::default()).expect("readable");
+    let content = content_digest(&files).expect("digest");
+    let profile = String::from_utf8(files["profile.yaml"].to_vec()).expect("utf-8");
+    let bound: String = profile
+        .lines()
+        .map(|l| match l.split_once("content_sha256:") {
+            Some((indent, _)) => format!("{indent}content_sha256: \"{content}\"\n"),
+            None => format!("{l}\n"),
+        })
+        .collect();
+    std::fs::write(dir.join("profile.yaml"), &bound).expect("writable");
+    files.insert("profile.yaml".into(), bound.into());
     let yaml = format!("{HEADER}{}", manifest_yaml(&build_manifest(&files)));
     std::fs::write(dir.join("manifest.yaml"), yaml).expect("writable");
 }

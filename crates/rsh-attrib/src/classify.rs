@@ -100,7 +100,9 @@ pub struct SourceList {
     pub asns: Vec<u32>,
     /// Reverse DNS suffixes (`scanner.example.net` matches that name and its subdomains).
     pub rdns_suffixes: Vec<String>,
-    /// User-agent substrings, case-insensitive (weak: spoofable).
+    /// User-agent substrings, case-insensitive. Spoofable: in `research_scanners` they only
+    /// add to the record of a source already recognised by network, system or verified
+    /// name.
     pub user_agents: Vec<String>,
 }
 
@@ -116,7 +118,8 @@ pub struct ClassifierConfig {
     pub own_list_confidence: f64,
     /// Confidence of a research decision from CIDR, ASN or confirmed reverse DNS.
     pub research_list_confidence: f64,
-    /// Score a research user agent adds while the session stayed at the check stage.
+    /// Weight recorded for a listed research user agent among the deciding features of a
+    /// research decision. It decides nothing.
     pub research_user_agent_score: f64,
     /// Requests counting as high volume.
     pub high_volume_requests: u64,
@@ -492,10 +495,18 @@ impl Classifier {
             || f.org_specific_names > 0;
         if let Some(d) = self.research.strong(f) {
             if !contradicts_research {
+                let mut deciding = vec![d];
+                if let Some(ua) = self.research.user_agent(f) {
+                    deciding.push(DecidingFeature {
+                        feature: "user_agent".into(),
+                        value: ua,
+                        weight: c.research_user_agent_score,
+                    });
+                }
                 return Classification {
                     class: SourceClass::ResearchScanner,
                     confidence: c.research_list_confidence.clamp(0.0, 1.0),
-                    deciding: vec![d],
+                    deciding,
                     scores: Vec::new(),
                     notes,
                 };
@@ -518,15 +529,17 @@ impl Classifier {
             .is_some_and(|cv| cv >= c.irregular_timing_min_cv);
         let cv_text = || f.timing_cv.map(|v| format!("{v:.2}")).unwrap_or_default();
 
-        // Research (weak: user agent only).
-        let mut research = Vec::new();
+        // A user agent anyone can send. It never makes a research scanner by itself: that
+        // takes the scanner's address range, system or verified name, decided above.
         if let Some(ua) = self.research.user_agent(f)
-            && stage.is_none_or(|s| s <= Stage::Check)
-            && !contradicts_research
+            && self.research.strong(f).is_none()
         {
-            research.push(feat("user_agent", ua, c.research_user_agent_score));
+            notes.push(format!(
+                "user agent `{ua}` names a research scanner, without its address or a verified \
+                 name; not counted"
+            ));
         }
-        scored.push((SourceClass::ResearchScanner, research));
+        scored.push((SourceClass::ResearchScanner, Vec::new()));
 
         // Targeted.
         let w = &c.weights;

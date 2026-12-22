@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::codec::{self, Anomaly, Body, CodecLimits, IkeVersion, Message, Port4500};
+use crate::crypto::HashAlg;
 use crate::event::{
     AmplificationEvent, AnomalyDetail, AnomalyEvent, ClientOffer, CloseReason, Counters,
     CredentialEvent, DropReason, ExchangeEvent, HexBytes, IdentityEvent, IdentitySource, IkeEvent,
@@ -768,6 +769,34 @@ impl Responder {
         )
     }
 
+    /// A responder SPI for a new exchange: the persona's rule, unless that gives one an
+    /// exchange already holds (a rule over the peer and its SPI alone gives two first
+    /// messages the same one), then random bytes after the fixed prefix. `None`: none is
+    /// free.
+    pub(crate) fn fresh_spi(&self, req: &Req<'_>, version: IkeVersion) -> Option<[u8; 8]> {
+        let i_spi = req.msg.header.initiator_spi;
+        let mut r_spi = self.gen_spi(req.peer, req.local, &i_spi);
+        for _ in 0..16 {
+            let key = SaKey {
+                version,
+                i_spi,
+                r_spi,
+            };
+            if self.sas.get(&key).is_none() {
+                return Some(r_spi);
+            }
+            self.env.fill_random(&mut r_spi);
+            let prefix = &self.persona.responder_spi.fixed_prefix;
+            for (dst, src) in r_spi.iter_mut().zip(prefix.iter()) {
+                *dst = *src;
+            }
+            if r_spi == [0u8; 8] {
+                r_spi[7] = 1;
+            }
+        }
+        None
+    }
+
     pub(crate) fn random(&self, n: usize) -> Vec<u8> {
         let mut v = vec![0u8; n];
         self.env.fill_random(&mut v);
@@ -1011,6 +1040,10 @@ impl Responder {
 
     /// Makes room for a new exchange and inserts it, with its expiry timer.
     pub(crate) fn insert_sa(&mut self, sa: Sa) {
+        if let Some(old) = self.sas.remove(&sa.key) {
+            // The same exchange opened again (its first message came from another port).
+            self.close(&old, CloseReason::Evicted);
+        }
         if let Some(victim) = self
             .sas
             .oldest_if_full(self.config.limits.max_half_open.max(1))
@@ -1089,7 +1122,9 @@ impl Responder {
     ) {
         let limit_of = |s: &Self, len| s.amp_limit(len);
         let Some(sa) = self.sas.get(&key) else { return };
-        if sa.generation != generation || sa.expires <= now {
+        // The due time tells an exchange that replaced one with the same key from it.
+        let current = sa.generation == generation && sa.retransmit_due == Some(scheduled);
+        if !current || sa.expires <= now {
             return;
         }
         let all = sa.last_responses();
@@ -1255,6 +1290,7 @@ impl Responder {
     ) -> Sa {
         Sa {
             key,
+            init: Self::init_key(req, key.version),
             peer: req.peer,
             local: req.local,
             nat_t_port: req.nat_t_port,
@@ -1360,11 +1396,16 @@ impl Responder {
         self.sas.remove(&key);
     }
 
-    pub(crate) fn init_key(peer: SocketAddr, version: IkeVersion, i_spi: [u8; 8]) -> InitKey {
+    pub(crate) fn init_key(req: &Req<'_>, version: IkeVersion) -> InitKey {
+        let mut message = [0u8; 32];
+        for (dst, src) in message.iter_mut().zip(HashAlg::Sha256.digest(&[req.ike])) {
+            *dst = src;
+        }
         InitKey {
-            peer,
+            peer: req.peer,
             version,
-            i_spi,
+            i_spi: req.msg.header.initiator_spi,
+            message,
         }
     }
 }

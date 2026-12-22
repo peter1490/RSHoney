@@ -176,3 +176,29 @@ pub fn show(b: &[u8]) -> String {
 pub fn events_of(obs: &CollectingObserver) -> Vec<ShellEvent> {
     obs.events()
 }
+
+/// The busybox fixture with every grammar switch on.
+pub fn bash_like() -> Arc<CompiledShell> {
+    let mut d = ShellDialect::from_yaml(&fixture("illustrative-busybox.yaml")).expect("parse");
+    let g = &mut d.grammar;
+    g.posix = true;
+    g.ansi_c_quotes = true;
+    g.background_jobs = true;
+    g.bash_parameter_ops = true;
+    g.brace_expansion = true;
+    g.here_strings = true;
+    g.arith_command = true;
+    g.function_keyword = true;
+    g.case_fallthrough = true;
+    g.double_bracket = true;
+    g.arrays = true;
+    g.process_substitution = true;
+    g.amp_redirect = true;
+    g.select = true;
+    // bash's `echo` wants the leading 0.
+    d.echo.octal_without_zero = false;
+    // bash goes on after a read-only variable refused a change, with status 1.
+    d.options.insert("readonly_exits".into(), false.into());
+    d.statuses.insert("readonly_variable".into(), 1);
+    d.compile(Limits::default().template_fuel).expect("compile")
+}

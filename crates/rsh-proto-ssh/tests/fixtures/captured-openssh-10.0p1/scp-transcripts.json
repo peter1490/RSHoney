@@ -1,0 +1,833 @@
+{
+ "captured_at": 1797902127,
+ "cases": [
+  {
+   "label": "source a file",
+   "command": "scp -f cap/notes.txt",
+   "steps": [
+    {
+     "send": "00"
+    },
+    {
+     "recv": "4330363434203233206e6f7465732e7478740a"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "6669727374206c696e650a7365636f6e64206c696e650a00"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": ""
+    }
+   ],
+   "exit": 0,
+   "stderr": ""
+  },
+  {
+   "label": "source with times",
+   "command": "scp -p -f cap/notes.txt",
+   "steps": [
+    {
+     "send": "00"
+    },
+    {
+     "recv": "54313736373232353630302030203137393739303231323920300a"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "4330363434203233206e6f7465732e7478740a"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "6669727374206c696e650a7365636f6e64206c696e650a00"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": ""
+    }
+   ],
+   "exit": 0,
+   "stderr": ""
+  },
+  {
+   "label": "source a tree",
+   "command": "scp -r -f cap/docs",
+   "steps": [
+    {
+     "send": "00"
+    },
+    {
+     "recv": "4430373535203020646f63730a"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "4330363434203120612e7478740a"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "4100"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "450a"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": ""
+    }
+   ],
+   "exit": 0,
+   "stderr": ""
+  },
+  {
+   "label": "source missing",
+   "command": "scp -f nope",
+   "steps": [
+    {
+     "send": "00"
+    },
+    {
+     "recv": "017363703a206e6f70653a204e6f20737563682066696c65206f72206469726563746f72790a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "source forbidden",
+   "command": "scp -f /etc/shadow",
+   "steps": [
+    {
+     "send": "00"
+    },
+    {
+     "recv": "017363703a202f6574632f736861646f773a205065726d697373696f6e2064656e6965640a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "source a directory without -r",
+   "command": "scp -f cap/docs",
+   "steps": [
+    {
+     "send": "00"
+    },
+    {
+     "recv": "017363703a206361702f646f63733a206e6f74206120726567756c61722066696c650a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "source a device",
+   "command": "scp -f /dev/null",
+   "steps": [
+    {
+     "send": "00"
+    },
+    {
+     "recv": "017363703a202f6465762f6e756c6c3a206e6f74206120726567756c61722066696c650a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "source two, one missing",
+   "command": "scp -f nope cap/docs/a.txt",
+   "steps": [
+    {
+     "send": "00"
+    },
+    {
+     "recv": "017363703a206e6f70653a204e6f20737563682066696c65206f72206469726563746f72790a4330363434203120612e7478740a"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "4100"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": ""
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "source a quoted wildcard",
+   "command": "scp -f 'cap/*.none'",
+   "steps": [
+    {
+     "send": "00"
+    },
+    {
+     "recv": "017363703a206361702f2a2e6e6f6e653a204e6f20737563682066696c65206f72206469726563746f72790a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "source refused by the client",
+   "command": "scp -f cap/notes.txt",
+   "steps": [
+    {
+     "send": "00"
+    },
+    {
+     "recv": "4330363434203233206e6f7465732e7478740a"
+    },
+    {
+     "send": "016e6f207468616e6b730a"
+    },
+    {
+     "recv": ""
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "sink a file",
+   "command": "scp -t cap/put",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "43303630302033207075740a"
+    },
+    {
+     "recv": "00"
+    },
+    {
+     "send": "68690a"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "00"
+    }
+   ],
+   "exit": 0,
+   "stderr": ""
+  },
+  {
+   "label": "sink into forbidden",
+   "command": "scp -t /etc/nope",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "43303634342031206e6f70650a"
+    },
+    {
+     "recv": "017363703a202f6574632f6e6f70653a205065726d697373696f6e2064656e6965640a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "sink below missing",
+   "command": "scp -t nope/nope",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "43303634342031206e6f70650a"
+    },
+    {
+     "recv": "017363703a206e6f70652f6e6f70653a204e6f20737563682066696c65206f72206469726563746f72790a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "sink needs a directory",
+   "command": "scp -d -t cap/notes.txt",
+   "steps": [
+    {
+     "recv": "017363703a206361702f6e6f7465732e7478743a204e6f742061206469726563746f72790a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "sink needs a directory that is missing",
+   "command": "scp -d -t nope",
+   "steps": [
+    {
+     "recv": "017363703a206e6f70653a204e6f20737563682066696c65206f72206469726563746f72790a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "sink two targets",
+   "command": "scp -t cap other",
+   "steps": [
+    {
+     "recv": "017363703a20616d626967756f7573207461726765740a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "sink a directory without -r",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "4430373535203020640a"
+    },
+    {
+     "recv": "017363703a2070726f746f636f6c206572726f723a207265636569766564206469726563746f727920776974686f7574202d720a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "sink a directory below missing",
+   "command": "scp -r -t nope/dir",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "4430373535203020640a"
+    },
+    {
+     "recv": "017363703a206e6f70652f6469723a204e6f20737563682066696c65206f72206469726563746f72790a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "sink a directory onto a file",
+   "command": "scp -r -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "44303735352030206e6f7465732e7478740a"
+    },
+    {
+     "recv": "017363703a206361702f6e6f7465732e7478743a204e6f742061206469726563746f72790a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "sink onto a directory",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "4330363434203120646f63730a"
+    },
+    {
+     "recv": "017363703a206361702f646f63733a2049732061206469726563746f72790a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "sink a tree",
+   "command": "scp -r -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "4430373535203020747265650a"
+    },
+    {
+     "recv": "00"
+    },
+    {
+     "send": "4330363434203120660a"
+    },
+    {
+     "recv": "00"
+    },
+    {
+     "send": "7a"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "00"
+    },
+    {
+     "send": "450a"
+    },
+    {
+     "recv": "00"
+    }
+   ],
+   "exit": 0,
+   "stderr": ""
+  },
+  {
+   "label": "sink end without a directory",
+   "command": "scp -r -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "450a"
+    },
+    {
+     "recv": "00"
+    }
+   ],
+   "exit": 0,
+   "stderr": ""
+  },
+  {
+   "label": "sink with times",
+   "command": "scp -p -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "54313030303030303030302030203130303030303030303120300a"
+    },
+    {
+     "recv": "00"
+    },
+    {
+     "send": "433036343420312074696d65640a"
+    },
+    {
+     "recv": "00"
+    },
+    {
+     "send": "74"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "00"
+    }
+   ],
+   "exit": 0,
+   "stderr": ""
+  },
+  {
+   "label": "sink a warning from the client",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "017363703a20736f6d657468696e670a"
+    },
+    {
+     "recv": ""
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "sink a fatal error from the client",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "027363703a20666174616c0a"
+    },
+    {
+     "recv": ""
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "sink nothing",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    }
+   ],
+   "exit": 0,
+   "stderr": ""
+  },
+  {
+   "label": "unrecognised first record",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "580a"
+    },
+    {
+     "recv": "017363703a20580a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "garbage after a record",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "54313030303030303030302030203130303030303030303120300a"
+    },
+    {
+     "recv": "00"
+    },
+    {
+     "send": "580a"
+    },
+    {
+     "recv": "017363703a2070726f746f636f6c206572726f723a20657870656374656420636f6e74726f6c207265636f72640a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "empty line",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "0a"
+    },
+    {
+     "recv": "017363703a2070726f746f636f6c206572726f723a20756e6578706563746564203c6e65776c696e653e0a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "bad mode",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "4339393939203120780a"
+    },
+    {
+     "recv": "017363703a2070726f746f636f6c206572726f723a20626164206d6f64650a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "mode not delimited",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "433036343430203120780a"
+    },
+    {
+     "recv": "017363703a2070726f746f636f6c206572726f723a206d6f6465206e6f742064656c696d697465640a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "size not present",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "4330363434207820780a"
+    },
+    {
+     "recv": "017363703a2070726f746f636f6c206572726f723a2073697a65206e6f742070726573656e740a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "size not delimited",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "43303634342031780a"
+    },
+    {
+     "recv": "017363703a2070726f746f636f6c206572726f723a2073697a65206e6f742064656c696d697465640a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "size out of range",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "43303634342039393939393939393939393939393939393939393920780a"
+    },
+    {
+     "recv": "017363703a2070726f746f636f6c206572726f723a2073697a65206f7574206f662072616e67650a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "name with a slash",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "43303634342031202e2e2f780a"
+    },
+    {
+     "recv": "017363703a206572726f723a20756e65787065637465642066696c656e616d653a202e2e2f780a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "name dot-dot",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "43303634342031202e2e0a"
+    },
+    {
+     "recv": "017363703a206572726f723a20756e65787065637465642066696c656e616d653a202e2e0a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "name dot",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "43303634342031202e0a"
+    },
+    {
+     "recv": "017363703a206572726f723a20756e65787065637465642066696c656e616d653a202e0a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "name empty",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "43303634342031200a"
+    },
+    {
+     "recv": "017363703a206572726f723a20756e65787065637465642066696c656e616d653a200a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "time: no mtime",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "54780a"
+    },
+    {
+     "recv": "017363703a2070726f746f636f6c206572726f723a206d74696d652e736563206e6f742070726573656e740a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "time: mtime not delimited",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "5431780a"
+    },
+    {
+     "recv": "017363703a2070726f746f636f6c206572726f723a206d74696d652e736563206e6f742064656c696d697465640a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "time: no mtime microseconds",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "543120780a"
+    },
+    {
+     "recv": "017363703a2070726f746f636f6c206572726f723a206d74696d652e75736563206e6f742064656c696d697465640a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "time: no atime",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "5431203020780a"
+    },
+    {
+     "recv": "017363703a2070726f746f636f6c206572726f723a206174696d652e736563206e6f742070726573656e740a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "time: atime not delimited",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "543120302031780a"
+    },
+    {
+     "recv": "017363703a2070726f746f636f6c206572726f723a206174696d652e736563206e6f742064656c696d697465640a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "time: atime microseconds",
+   "command": "scp -t cap",
+   "steps": [
+    {
+     "recv": "00"
+    },
+    {
+     "send": "54312030203120780a"
+    },
+    {
+     "recv": "017363703a2070726f746f636f6c206572726f723a206174696d652e75736563206e6f742064656c696d697465640a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "no mode",
+   "command": "scp cap/notes.txt",
+   "steps": [
+    {
+     "recv": ""
+    }
+   ],
+   "exit": 1,
+   "stderr": "usage: scp [-346ABCOpqRrsTv] [-c cipher] [-D sftp_server_path] [-F ssh_config]\n           [-i identity_file] [-J destination] [-l limit] [-o ssh_option]\n           [-P port] [-S program] [-X sftp_option] source ... target\n"
+  }
+ ]
+}

@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256, Sha512};
 use tokio::time::{Duration, Instant};
 
 use super::{Flow, Session, msg, pause};
-use crate::events::{AnomalyKind, AuthAttempt, SshEvent};
+use crate::events::{AnomalyKind, AuthAttempt, GssapiOffer, HostbasedClient, SshEvent};
 use crate::hostkey::fingerprint_sha256;
 use crate::persona::BannerTiming;
 use crate::userkey::{self, SignatureCheck};
@@ -16,6 +16,102 @@ use crate::wire::{Reader, Writer};
 pub(crate) struct KbdPending {
     username: String,
     service: String,
+}
+
+/// A GSSAPI exchange waiting for the client's first token.
+pub(crate) struct GssPending {
+    username: String,
+    service: String,
+    mechanisms: Vec<Vec<u8>>,
+}
+
+/// Most mechanisms, and longest object identifier, kept from a GSSAPI request.
+const MAX_MECHANISMS: u32 = 32;
+const MAX_OID: usize = 256;
+/// Most keyboard-interactive responses kept when the client sends more than were asked for.
+const MAX_RESPONSES: usize = 16;
+
+/// A `gssapi-with-mic` attempt with the token the client sent.
+fn gssapi_attempt(pending: GssPending, token: Vec<u8>) -> Attempt {
+    Attempt {
+        method: "gssapi-with-mic".into(),
+        service: pending.service,
+        credential: CapturedCredential {
+            mechanism: "gssapi-with-mic".into(),
+            username: Some(pending.username),
+            domain: None,
+            workstation: None,
+            secret: CapturedSecret::ChallengeResponse {
+                scheme: "gssapi-with-mic".into(),
+                challenge: Vec::new(),
+                response: token.clone(),
+                crackable: None,
+            },
+        },
+        persona_ok: false,
+        with_signature: None,
+        signature: None,
+        new_password: None,
+        responses: Vec::new(),
+        query: None,
+        work: true,
+        invalid_service: false,
+        certificate: None,
+        security_key: None,
+        hostbased: None,
+        gssapi: Some(GssapiOffer {
+            mechanisms: pending.mechanisms,
+            token,
+        }),
+    }
+}
+
+/// A keyboard-interactive attempt with the responses the client sent.
+fn keyboard_attempt(pending: KbdPending, raw: &[Vec<u8>], secret_prompt: usize) -> Attempt {
+    Attempt {
+        method: "keyboard-interactive".into(),
+        service: pending.service,
+        credential: CapturedCredential {
+            mechanism: "keyboard-interactive".into(),
+            username: Some(pending.username),
+            domain: None,
+            workstation: None,
+            secret: raw
+                .get(secret_prompt)
+                .map_or(CapturedSecret::None, |s| secret_from_bytes(s)),
+        },
+        persona_ok: true,
+        with_signature: None,
+        signature: None,
+        new_password: None,
+        responses: raw
+            .iter()
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect(),
+        query: None,
+        work: true,
+        invalid_service: false,
+        certificate: None,
+        security_key: None,
+        hostbased: None,
+        gssapi: None,
+    }
+}
+
+/// The mechanisms of a `gssapi-with-mic` request, as far as they can be read.
+fn gssapi_mechanisms(r: &mut Reader<'_>) -> Vec<Vec<u8>> {
+    let count = r.u32().unwrap_or(0).min(MAX_MECHANISMS);
+    (0..count)
+        .map_while(|_| r.string().ok())
+        .filter(|oid| oid.len() <= MAX_OID)
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// Whether `oid` is one of the persona's hexadecimal identifiers.
+fn mechanism_listed(listed: &[String], oid: &[u8]) -> bool {
+    let hex: String = oid.iter().map(|b| format!("{b:02x}")).collect();
+    listed.iter().any(|m| m.eq_ignore_ascii_case(&hex))
 }
 
 /// What `decide` needs beyond the credential.
@@ -40,6 +136,10 @@ struct Attempt {
     certificate: Option<userkey::Certificate>,
     /// Public key: security-key signature details.
     security_key: Option<userkey::SecurityKeySignature>,
+    /// Host-based: what the client claims about itself.
+    hostbased: Option<HostbasedClient>,
+    /// GSSAPI: the mechanisms and token.
+    gssapi: Option<GssapiOffer>,
 }
 
 fn secret_from_bytes(b: &[u8]) -> CapturedSecret {
@@ -115,7 +215,10 @@ impl Session {
     ) -> bool {
         let pol = &self.persona.auth.publickey.certificates;
         if c.kind != 1
+            || c.over_limit
             || c.ca_signature != SignatureCheck::Valid
+            || !(pol.ca_signature_algorithms.is_empty()
+                || pol.ca_signature_algorithms.contains(&c.signature_algorithm))
             || !pol
                 .trusted_ca_fingerprints
                 .contains(&c.ca_fingerprint_sha256)
@@ -198,11 +301,15 @@ impl Session {
                 )
                 .await;
         };
-        let name = name.to_vec();
+        let mut bad = false;
+        let name = self.c_string("the service name", name, &mut bad).to_vec();
         let service = String::from_utf8_lossy(&name).into_owned();
         self.emit(SshEvent::ServiceRequest {
             service: service.clone(),
         });
+        self.no_embedded_nul(bad, "SERVICE_REQUEST").await?;
+        self.no_trailing_bytes("SERVICE_REQUEST", r.remaining())
+            .await?;
         if self.auth.authenticated.is_some()
             && let Some(reaction) = self.persona.auth.after_success.clone()
         {
@@ -261,12 +368,21 @@ impl Session {
                 )
                 .await;
         };
+        // Set when a string holds a NUL where the reference could not read it: the attempt
+        // is recorded with the bytes as they came, then the reaction applies.
+        let mut bad_nul = false;
+        let user = self.c_string("the user name", user, &mut bad_nul);
+        let service = self.c_string("the service name", service, &mut bad_nul);
+        let method = self.c_string("the method name", method, &mut bad_nul);
         let (user_raw, service_raw) = (user.to_vec(), service.to_vec());
         let username = String::from_utf8_lossy(user).into_owned();
         let service = String::from_utf8_lossy(service).into_owned();
         let method = String::from_utf8_lossy(method).into_owned();
         self.auth.last_user = Some(username.clone());
         self.auth.last_service = Some(service.clone());
+        // A new request abandons the one still open: it is reported first, under its own
+        // number.
+        self.report_unfinished_auth();
         self.auth.requests = self.auth.requests.saturating_add(1);
         self.summary.auth_attempts = self.auth.requests;
         if self.auth.requests > self.persona.limits.max_auth_requests {
@@ -281,7 +397,6 @@ impl Session {
                     reason: "too many authentication requests".into(),
                 })));
         }
-        self.auth.kbd_pending = None;
         let first_request = self.auth.first.is_none();
         match &self.auth.first {
             None => self.auth.first = Some((user_raw.clone(), service_raw.clone())),
@@ -320,6 +435,7 @@ impl Session {
             workstation: None,
             secret,
         };
+        let mut publickey_readable = false;
         let attempt = match method.as_str() {
             "none" => Attempt {
                 method: method.clone(),
@@ -335,6 +451,8 @@ impl Session {
                 invalid_service,
                 certificate: None,
                 security_key: None,
+                hostbased: None,
+                gssapi: None,
             },
             "password" => {
                 let change = r.bool().unwrap_or(false);
@@ -347,10 +465,12 @@ impl Session {
                         )
                         .await;
                 };
+                let password = self.c_string("the password", password, &mut bad_nul);
                 let new_password = if change {
-                    r.string()
-                        .ok()
-                        .map(|p| String::from_utf8_lossy(p).into_owned())
+                    r.string().ok().map(|p| {
+                        let p = self.c_string("the new password", p, &mut bad_nul);
+                        String::from_utf8_lossy(p).into_owned()
+                    })
                 } else {
                     None
                 };
@@ -369,6 +489,8 @@ impl Session {
                     invalid_service,
                     certificate: None,
                     security_key: None,
+                    hostbased: None,
+                    gssapi: None,
                 }
             }
             "publickey" | "publickey-hostbound-v00@openssh.com" => {
@@ -382,6 +504,7 @@ impl Session {
                         )
                         .await;
                 };
+                let alg = self.c_string("the algorithm name", alg, &mut bad_nul);
                 let host_blob = if hostbound { r.string().ok() } else { None };
                 let sig = if has_sig { r.string().ok() } else { None };
                 let alg_s = String::from_utf8_lossy(alg).into_owned();
@@ -404,6 +527,10 @@ impl Session {
                 let key_type = userkey::blob_key_type(blob).unwrap_or_default();
                 let parsed_cert = userkey::certificate_base_type(&key_type)
                     .map(|_| userkey::parse_certificate(blob));
+                publickey_readable = !key_type.is_empty()
+                    && !matches!(parsed_cert, Some(None))
+                    && (userkey::VERIFIABLE.contains(&alg_s.as_str())
+                        || accepted_algs.contains(&alg_s));
                 if !has_sig {
                     let cert_ok = match &parsed_cert {
                         None => true,
@@ -424,6 +551,8 @@ impl Session {
                         invalid_service,
                         certificate: parsed_cert.flatten(),
                         security_key: None,
+                        hostbased: None,
+                        gssapi: None,
                     }
                 } else {
                     let verification = match (sig, &self.session_id) {
@@ -482,6 +611,8 @@ impl Session {
                         invalid_service,
                         certificate: verification.certificate,
                         security_key: verification.security_key,
+                        hostbased: None,
+                        gssapi: None,
                     }
                 }
             }
@@ -496,8 +627,120 @@ impl Session {
                     w.str(&p.text).bool(p.echo);
                 }
                 self.auth.kbd_pending = Some(KbdPending { username, service });
+                // RFC 4256 §3.1: a language tag and the submethods end the request.
+                let (Ok(_), Ok(submethods)) = (r.string(), r.string()) else {
+                    return self
+                        .violation(
+                            AnomalyKind::MalformedMessage,
+                            |v| &v.malformed_message,
+                            "keyboard-interactive request",
+                        )
+                        .await;
+                };
+                self.c_string("the submethods", submethods, &mut bad_nul);
+                self.no_embedded_nul(bad_nul, "USERAUTH_REQUEST").await?;
+                self.no_trailing_bytes("USERAUTH_REQUEST", r.remaining())
+                    .await?;
                 pause(self.user_delay_remaining("keyboard-interactive", started)).await;
                 return self.send(w.into_vec());
+            }
+            "hostbased" => {
+                // RFC 4252 §9. A request that cannot be read is refused all the same.
+                let fields = (|| {
+                    Some((
+                        r.string().ok()?,
+                        r.string().ok()?,
+                        r.string().ok()?,
+                        r.string().ok()?,
+                        r.string().ok()?,
+                    ))
+                })();
+                let mut credential = base("hostbased", CapturedSecret::None);
+                let mut claim = None;
+                let mut signature = None;
+                if let Some((alg, blob, host, user, sig)) = fields {
+                    let algorithm = String::from_utf8_lossy(alg).into_owned();
+                    credential.secret = CapturedSecret::PublicKey {
+                        algorithm: algorithm.clone(),
+                        fingerprint_sha256: fingerprint_sha256(blob),
+                        blob: blob.to_vec(),
+                    };
+                    claim = Some(HostbasedClient {
+                        host_name: String::from_utf8_lossy(host).into_owned(),
+                        user_name: String::from_utf8_lossy(user).into_owned(),
+                    });
+                    signature = Some(match &self.session_id {
+                        Some(sid) => {
+                            let mut data = Writer::new();
+                            data.string(sid)
+                                .u8(msg::USERAUTH_REQUEST)
+                                .string(&user_raw)
+                                .string(&service_raw)
+                                .str(&method)
+                                .string(alg)
+                                .string(blob)
+                                .string(host)
+                                .string(user);
+                            userkey::verify_signature_ex(blob, &algorithm, sig, data.as_slice())
+                                .check
+                        }
+                        None => SignatureCheck::Invalid,
+                    });
+                }
+                Attempt {
+                    method: method.clone(),
+                    service,
+                    credential,
+                    persona_ok: false,
+                    with_signature: signature.map(|_| true),
+                    signature,
+                    new_password: None,
+                    responses: Vec::new(),
+                    query: None,
+                    work: true,
+                    invalid_service,
+                    certificate: None,
+                    security_key: None,
+                    hostbased: claim,
+                    gssapi: None,
+                }
+            }
+            "gssapi-with-mic" => {
+                let mechanisms = gssapi_mechanisms(&mut r);
+                let taken = mechanisms
+                    .iter()
+                    .find(|oid| mechanism_listed(&persona.auth.gssapi_mechanisms, oid))
+                    .filter(|_| offered("gssapi-with-mic"));
+                if let Some(oid) = taken {
+                    let mut w = Writer::message(msg::USERAUTH_GSSAPI_RESPONSE);
+                    w.string(oid);
+                    self.auth.gss_pending = Some(GssPending {
+                        username,
+                        service,
+                        mechanisms,
+                    });
+                    return self.send(w.into_vec());
+                }
+                Attempt {
+                    method: method.clone(),
+                    service,
+                    credential: base("gssapi-with-mic", CapturedSecret::None),
+                    persona_ok: false,
+                    with_signature: None,
+                    signature: None,
+                    new_password: None,
+                    responses: Vec::new(),
+                    query: None,
+                    work: true,
+                    invalid_service,
+                    certificate: None,
+                    security_key: None,
+                    hostbased: None,
+                    gssapi: Some(GssapiOffer {
+                        mechanisms,
+                        token: Vec::new(),
+                    }),
+                }
             }
             other => Attempt {
                 method: other.to_owned(),
@@ -513,12 +756,94 @@ impl Session {
                 invalid_service,
                 certificate: None,
                 security_key: None,
+                hostbased: None,
+                gssapi: None,
             },
         };
+        if let Err(stop) = self.no_embedded_nul(bad_nul, "USERAUTH_REQUEST").await {
+            self.report_undecided(attempt);
+            return Err(stop);
+        }
+        // What the reference reads to the end. For a public key it does so only once it knows
+        // the algorithm and can read the key; host-based and GSSAPI requests are not checked.
+        let read_to_the_end = match attempt.method.as_str() {
+            "none" | "password" => true,
+            "publickey" | "publickey-hostbound-v00@openssh.com" => publickey_readable,
+            _ => false,
+        };
+        if read_to_the_end {
+            let left = r.remaining();
+            if let Err(stop) = self.no_trailing_bytes("USERAUTH_REQUEST", left).await {
+                // The connection ends here: the credential is still reported.
+                self.report_undecided(attempt);
+                return Err(stop);
+            }
+        }
         self.decide(attempt, started).await
     }
 
+    /// The token that follows our choice of a GSSAPI mechanism. It is captured and the
+    /// attempt refused: there is no key to verify it with.
+    pub(crate) async fn on_gssapi_token(&mut self, payload: Vec<u8>) -> Flow {
+        let Some(pending) = self.auth.gss_pending.take() else {
+            return Ok(());
+        };
+        let mut r = Reader::new(&payload);
+        let _ = r.u8();
+        let token = r.string().map(<[u8]>::to_vec).unwrap_or_default();
+        self.decide(gssapi_attempt(pending, token), Instant::now())
+            .await
+    }
+
+    /// The error token of a client that could not go on. It is captured; nothing is answered,
+    /// and the client goes on with its next request.
+    pub(crate) fn on_gssapi_error_token(&mut self, payload: &[u8]) {
+        if let Some(pending) = self.auth.gss_pending.take() {
+            let mut r = Reader::new(payload);
+            let _ = r.u8();
+            let token = r.string().map(<[u8]>::to_vec).unwrap_or_default();
+            self.report_undecided(gssapi_attempt(pending, token));
+        }
+    }
+
+    /// Reports attempts the client opened (GSSAPI, keyboard-interactive) and never finished.
+    pub(crate) fn report_unfinished_auth(&mut self) {
+        if let Some(pending) = self.auth.gss_pending.take() {
+            self.report_undecided(gssapi_attempt(pending, Vec::new()));
+        }
+        if let Some(pending) = self.auth.kbd_pending.take() {
+            self.report_undecided(keyboard_attempt(pending, &[], 0));
+        }
+    }
+
+    /// Reports an attempt that ends without a verdict.
+    fn report_undecided(&mut self, attempt: Attempt) {
+        self.report_attempt(&attempt, AuthDecision::Reject, false);
+    }
+
+    fn report_attempt(&self, attempt: &Attempt, policy: AuthDecision, accepted: bool) {
+        self.emit(SshEvent::Auth(Box::new(AuthAttempt {
+            index: self.auth.requests,
+            method: attempt.method.clone(),
+            service: attempt.service.clone(),
+            credential: attempt.credential.clone(),
+            policy_decision: policy,
+            accepted,
+            with_signature: attempt.with_signature,
+            signature: attempt.signature,
+            new_password: attempt.new_password.clone(),
+            responses: attempt.responses.clone(),
+            certificate: attempt.certificate.clone(),
+            security_key: attempt.security_key.clone(),
+            hostbased: attempt.hostbased.clone(),
+            gssapi: attempt.gssapi.clone(),
+        })));
+    }
+
     pub(crate) async fn on_info_response(&mut self, payload: Vec<u8>) -> Flow {
+        if self.auth.gss_pending.is_some() {
+            return self.on_gssapi_token(payload).await;
+        }
         let Some(pending) = self.auth.kbd_pending.take() else {
             return self
                 .violation(
@@ -532,24 +857,14 @@ impl Session {
         let mut r = Reader::new(&payload);
         let _ = r.u8();
         let count = r.u32().ok().and_then(|c| usize::try_from(c).ok());
-        let mut raw: Vec<Vec<u8>> = Vec::new();
-        let well_formed = match count {
-            Some(c) if c == kbd.prompts.len() => {
-                let mut ok = true;
-                for _ in 0..c {
-                    match r.string() {
-                        Ok(s) => raw.push(s.to_vec()),
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                ok
-            }
-            _ => false,
-        };
-        if !well_formed {
+        // What can be read is kept even when the count is wrong: it may be a password.
+        let expected = kbd.prompts.len();
+        let most = count.unwrap_or(0).min(expected.max(MAX_RESPONSES));
+        let raw: Vec<Vec<u8>> = (0..most)
+            .map_while(|_| r.string().ok().map(<[u8]>::to_vec))
+            .collect();
+        if count != Some(expected) || raw.len() != expected {
+            self.report_undecided(keyboard_attempt(pending, &raw, kbd.secret_prompt));
             return self
                 .violation(
                     AnomalyKind::MalformedMessage,
@@ -558,34 +873,20 @@ impl Session {
                 )
                 .await;
         }
-        let secret = raw
-            .get(kbd.secret_prompt)
-            .map_or(CapturedSecret::None, |s| secret_from_bytes(s));
-        let responses = raw
+        let mut bad_nul = false;
+        let raw: Vec<Vec<u8>> = raw
             .iter()
-            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .map(|a| self.c_string("a response", a, &mut bad_nul).to_vec())
             .collect();
-        let attempt = Attempt {
-            method: "keyboard-interactive".into(),
-            service: pending.service,
-            credential: CapturedCredential {
-                mechanism: "keyboard-interactive".into(),
-                username: Some(pending.username),
-                domain: None,
-                workstation: None,
-                secret,
-            },
-            persona_ok: true,
-            with_signature: None,
-            signature: None,
-            new_password: None,
-            responses,
-            query: None,
-            work: true,
-            invalid_service: false,
-            certificate: None,
-            security_key: None,
-        };
+        let attempt = keyboard_attempt(pending, &raw, kbd.secret_prompt);
+        if let Err(stop) = self.no_embedded_nul(bad_nul, "INFO_RESPONSE").await {
+            self.report_undecided(attempt);
+            return Err(stop);
+        }
+        if let Err(stop) = self.no_trailing_bytes("INFO_RESPONSE", r.remaining()).await {
+            self.report_undecided(attempt);
+            return Err(stop);
+        }
         self.decide(attempt, Instant::now()).await
     }
 
@@ -605,20 +906,7 @@ impl Session {
             _ => None,
         };
         let username = attempt.credential.username.clone().unwrap_or_default();
-        self.emit(SshEvent::Auth(Box::new(AuthAttempt {
-            index: self.auth.requests,
-            method: attempt.method.clone(),
-            service: attempt.service.clone(),
-            credential: attempt.credential.clone(),
-            policy_decision: policy,
-            accepted: principal.is_some(),
-            with_signature: attempt.with_signature,
-            signature: attempt.signature,
-            new_password: attempt.new_password.clone(),
-            responses: attempt.responses.clone(),
-            certificate: attempt.certificate.clone(),
-            security_key: attempt.security_key.clone(),
-        })));
+        self.report_attempt(&attempt, policy, principal.is_some());
         if attempt.invalid_service && would_accept && attempt.query.is_none() {
             // The credential is right but the service is not: the reference gives up.
             pause(self.pick_duration(self.persona.auth.success_delay)).await;
@@ -644,7 +932,19 @@ impl Session {
                 .await;
         }
         match principal {
-            Some(principal) => self.succeed(username, principal, attempt.method).await,
+            Some(principal) => {
+                let policy = &self.persona.auth.publickey.certificates;
+                if policy.apply_force_command {
+                    self.auth.forced_command =
+                        attempt.certificate.as_ref().and_then(forced_command);
+                }
+                if policy.permissions.is_some() {
+                    self.auth.permits = attempt.certificate.as_ref().map(|c| c.permits);
+                }
+                let options = attempt.certificate.as_ref().map(granted_options);
+                self.succeed(username, principal, attempt.method).await?;
+                self.send_options_debug(options)
+            }
             None => {
                 let a = &self.persona.auth;
                 let free_none = a.none_free_on_first_request && self.auth.requests == 1;
@@ -653,6 +953,18 @@ impl Session {
                     .await
             }
         }
+    }
+
+    /// The persona's DEBUG message that tells a certificate's holder what it may do.
+    fn send_options_debug(&mut self, options: Option<String>) -> Flow {
+        let policy = &self.persona.auth.publickey.certificates.permissions;
+        let text = policy.as_ref().and_then(|p| p.options_debug.as_ref());
+        let (Some(text), Some(options)) = (text, options) else {
+            return Ok(());
+        };
+        let mut w = Writer::message(msg::DEBUG);
+        w.bool(false).str(&text.replace("{options}", &options)).str("");
+        self.send(w.into_vec())
     }
 
     async fn succeed(&mut self, username: String, principal: String, method: String) -> Flow {
@@ -740,6 +1052,15 @@ impl Session {
     }
 }
 
+/// The command a certificate forces, if it carries a `force-command` option.
+fn forced_command(c: &userkey::Certificate) -> Option<Vec<u8>> {
+    let (_, data) = c
+        .critical_options
+        .iter()
+        .find(|(name, _)| name == "force-command")?;
+    Reader::new(data).string().ok().map(<[u8]>::to_vec)
+}
+
 /// Whether `ip` is in a certificate's `source-address` list (comma-separated addresses and
 /// CIDR blocks). A malformed entry matches nothing.
 fn source_address_matches(list: &str, ip: std::net::IpAddr) -> bool {
@@ -776,4 +1097,23 @@ fn source_address_matches(list: &str, ip: std::net::IpAddr) -> bool {
             _ => false,
         }
     })
+}
+
+/// The options a certificate grants, as `{options}` of the persona's DEBUG message.
+fn granted_options(c: &userkey::Certificate) -> String {
+    let p = c.permits;
+    let forced = c.critical_options.iter().any(|(n, _)| n == "force-command");
+    [
+        (p.agent_forwarding, "agent-forwarding"),
+        (forced, "command"),
+        (p.no_touch_required, "no-touch-required"),
+        (p.port_forwarding, "port-forwarding"),
+        (p.pty, "pty"),
+        (p.user_rc, "user-rc"),
+        (p.x11_forwarding, "x11-forwarding"),
+    ]
+    .iter()
+    .filter(|(granted, _)| *granted)
+    .map(|(_, name)| format!(" {name}"))
+    .collect()
 }

@@ -21,6 +21,19 @@ justify them; the allow-list; disclosure packages for vendors and CERTs. Status:
 | `getDisclosure` *(new)* | `GET /api/v1/disclosures/{id}` | `read` | `DisclosureView`, ETag |
 | `decideDisclosure` *(new)* | `POST /api/v1/disclosures/{id}/decision` | `intel.write`, `If-Match` | the second person approves (then the channel delivers) or rejects |
 
+## Publishing feeds (`serve.rs`, `keys.rs`, `edit.rs`)
+
+| Operation | Route | Access | Notes |
+|---|---|---|---|
+| `getFeedList` | `GET /api/v1/feeds/{id}/list` | feed key (Bearer or Basic) | the live entries as the feed's format; an internal or approved feed only |
+| `listFeedKeys` `createFeedKey` `revokeFeedKey` | `/api/v1/feeds/{id}/keys…` | `feeds.publish` | the secret is shown once, stored hashed; a revoked or expired key answers 401 |
+| `updateFeed` `deleteFeed` | `/api/v1/feeds/{id}` | `feeds.publish`, `If-Match` | a deleted feed's list reads empty |
+| `getFeedEntry` `updateFeedEntry` `withdrawFeedEntries` | `/api/v1/feeds/{id}/entries…` | `read` / `feeds.publish` | a withdrawn entry leaves the list at once; TAXII consumers get a revoked indicator |
+| `updateAllowEntry` `deleteAllowEntry` | `/api/v1/allow-list/{id}` | `feeds.publish`, `If-Match` | published lists and TAXII leave out (or serve as revoked) what the allow-list, the protected ranges and the decoys cover at the time of the request |
+
+STIX feeds are also collections of the TAXII server when `[taxii.server]` is set; its objects are
+kept on the state store.
+
 ## Safety rules
 
 - **Guard rails** (`guard.rs`, mirroring `rsh-publish::policy`): canonical value; protected
@@ -64,6 +77,6 @@ justify them; the allow-list; disclosure packages for vendors and CERTs. Status:
 
 ## Gaps
 
-- No update or delete of feeds, entries, allow-list entries or disclosures; no feed export
-  rendering (STIX, MISP, CSV) in the in-memory engine.
-- Allow-list changes do not retract entries already published.
+- No update or delete of disclosures. MISP and CSV feed formats are not rendered by
+  `getFeedList`.
+- No firewall or SIEM product was tried as a consumer of the list, and no TAXII client.

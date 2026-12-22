@@ -23,6 +23,15 @@ kinds_file = "${DEMO}/honeytokens/illustrative-kinds.yaml"
 [signing]
 key_file = "${RUN}/api/fleet-signing.key"
 
+[sealing]
+key_file = "${RUN}/api/sealing.key"
+
+[detection]
+rule_export_dir = "${RUN}/api/rules"
+
+[evidence]
+recorder_keys_file = "${RUN}/api/recorder-keys.yaml"
+
 [dev]
 development = true
 api_key_file = "${RUN}/api-key"

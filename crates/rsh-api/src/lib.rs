@@ -21,9 +21,12 @@ pub mod error;
 pub mod etag;
 pub mod http;
 pub mod ids;
+pub mod inventory;
 pub mod list;
 pub mod metrics;
 pub mod modules;
+pub mod outbound;
+pub mod secrets;
 pub mod server;
 pub mod store;
 

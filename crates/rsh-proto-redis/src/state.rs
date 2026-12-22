@@ -39,6 +39,21 @@ pub struct AclUser {
     pub channels: Vec<String>,
     /// Command rules (`+@all`, `-flushall`).
     pub commands: Vec<String>,
+    /// Selectors (`(~k +get)`), in the order added.
+    #[serde(default)]
+    pub selectors: Vec<AclSelector>,
+}
+
+/// One selector of an [`AclUser`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AclSelector {
+    /// Command rules.
+    pub commands: Vec<String>,
+    /// Key patterns.
+    pub keys: Vec<String>,
+    /// Channel patterns.
+    pub channels: Vec<String>,
 }
 
 impl AclUser {
@@ -75,6 +90,30 @@ pub struct AclLogEntry {
     pub entry_id: u64,
 }
 
+/// A function of a `FUNCTION LOAD`ed library. Only functions that return a constant are kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryFunction {
+    /// Name, as registered.
+    pub name: String,
+    /// `description`, when given.
+    pub description: Option<String>,
+    /// `flags`, as given.
+    pub flags: Vec<String>,
+    /// The returned literal, as written.
+    pub returns: String,
+}
+
+/// A library of `FUNCTION LOAD`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionLibrary {
+    /// Name from the shebang line.
+    pub name: String,
+    /// The code as sent.
+    pub code: String,
+    /// Registered functions.
+    pub functions: Vec<LibraryFunction>,
+}
+
 /// The state of one scope.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -85,6 +124,9 @@ pub struct ServerState {
     pub replica_of: Option<(String, String)>,
     /// Users created or changed by `ACL SETUSER`.
     pub acl_users: Vec<AclUser>,
+    /// `FUNCTION LOAD`ed libraries, oldest first.
+    #[serde(default)]
+    pub functions: Vec<FunctionLibrary>,
     /// Persona users removed by `ACL DELUSER`.
     pub acl_deleted: Vec<String>,
     /// `ACL LOG`, newest first.
@@ -113,6 +155,23 @@ pub struct ServerState {
     pub repl_offset: u64,
     /// Database of the last command of the replication stream.
     pub stream_db: Option<u32>,
+    /// Replicas attached now; connections, so never saved.
+    #[serde(default, skip)]
+    pub(crate) replicas: Vec<Replica>,
+}
+
+/// An attached replica, as `INFO` and `ROLE` list it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Replica {
+    /// Client ID of its connection.
+    pub(crate) id: u64,
+    pub(crate) ip: String,
+    /// The port it announced.
+    pub(crate) port: u16,
+    /// The offset it last acknowledged.
+    pub(crate) ack: u64,
+    /// When, Unix milliseconds.
+    pub(crate) ack_ms: u64,
 }
 
 impl ServerState {

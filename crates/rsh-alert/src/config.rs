@@ -129,6 +129,9 @@ pub struct EngineConfig {
     pub renotify: Vec<Millis>,
     /// Longest mute accepted.
     pub max_mute: Millis,
+    /// How far the engine clock may be behind the clock of whoever wrote a mute: a mute that
+    /// starts "now" may run this much longer than `max_mute` by the engine's clock.
+    pub mute_clock_tolerance: Millis,
     /// Events whose `event.dataset` is listed are ignored (the engine's own alerts).
     pub ignore_datasets: Vec<String>,
     /// Where entities are read from.
@@ -167,6 +170,7 @@ impl Default for EngineConfig {
                 Millis::days(1),
             ],
             max_mute: Millis::days(30),
+            mute_clock_tolerance: Millis::mins(5),
             ignore_datasets: vec!["rshoney.alert".into()],
             entity_fields: EntityFields::default(),
             scope_fields: ScopeFields::default(),
@@ -232,6 +236,30 @@ impl EngineConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::suppress::MuteScope;
+
+    #[test]
+    fn a_mute_scope_reads_as_the_readme_writes_it() {
+        for (scope, expected) in [
+            ("global", MuteScope::Global),
+            (
+                "{ rules: [a, b] }",
+                MuteScope::Rules(vec!["a".into(), "b".into()]),
+            ),
+        ] {
+            let yaml = format!(
+                "mutes: [{{ id: m, reason: r, scope: {scope}, expires_at: '2027-01-01T00:00:00Z' }}]"
+            );
+            let config = EngineConfig::from_yaml(&yaml).unwrap();
+            assert_eq!(config.mutes[0].scope, expected);
+            let round = serde_yaml_ng::to_string(&config).unwrap();
+            assert_eq!(EngineConfig::from_yaml(&round).unwrap(), config);
+            // The JSON form is what it was.
+            let json = serde_json::to_value(&config.mutes[0]).unwrap();
+            let read: MuteSpec = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(read, config.mutes[0], "{json}");
+        }
+    }
 
     #[test]
     fn yaml_overrides_and_rejects_unknown() {

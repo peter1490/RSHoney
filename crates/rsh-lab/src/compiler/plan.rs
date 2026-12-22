@@ -21,7 +21,7 @@ use crate::compiler::generate::{
     CANONICAL_HOST_FACT, FactNeed, GenInput, Generated, Namer, Place, RunReq, generate,
 };
 use crate::compiler::ir::{MsgIr, instantiate};
-use crate::compiler::request::{ExchangeView, Tail, split_run};
+use crate::compiler::request::{ExchangeView, Tail, header_rule, split_run};
 use crate::corpus::TransportKind;
 
 /// Prefix of the reason a probe is skipped (not measured) rather than failed.
@@ -37,11 +37,12 @@ pub const LIMIT_VALIDATION: &str =
     "captured exactly: requests beyond a head size limit, answered alike in every run";
 
 /// Head size limit anomalies (kebab case, as in request views).
-pub const LIMIT_ANOMALIES: [&str; 4] = [
+pub const LIMIT_ANOMALIES: [&str; 5] = [
     "request-line-too-long",
     "header-line-too-long",
     "too-many-headers",
     "head-too-large",
+    "too-many-leading-empty-lines",
 ];
 
 /// Name of the flow that carries connection state.
@@ -1337,7 +1338,7 @@ fn policy_only(
         }
         let (rule, start, state) = match (first_tx, tail) {
             (None, _) => (
-                policy.timeouts.initial_idle.as_ref(),
+                policy.timeouts.initial_idle.clone(),
                 connect,
                 "initial idle",
             ),
@@ -1346,7 +1347,8 @@ fn policy_only(
                     rsh_http::HeaderTimerStart::FirstByte => t,
                     _ => connect,
                 };
-                (policy.timeouts.header.as_ref(), start, "header")
+                let sent = r.tx.get(tail.tx.clone()).unwrap_or(&[]);
+                (header_rule(policy, sent), start, "header")
             }
             _ => {
                 return Err(format!(

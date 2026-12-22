@@ -97,6 +97,9 @@ pub enum Kind {
     /// Heartbeat acknowledgement, hub → sensor: sequence number (u64 BE). Gives the sensor a
     /// positive liveness signal from each node.
     HeartbeatAck = 5,
+    /// The sensor's datagrams now arrive from another address (a roam, a NAT rebinding),
+    /// hub → sensor, empty body: the path the sensor probed may not be the path in use.
+    PathChanged = 6,
 }
 
 impl Kind {
@@ -107,6 +110,7 @@ impl Kind {
             3 => Some(Kind::ProbeRequest),
             4 => Some(Kind::ProbeReply),
             5 => Some(Kind::HeartbeatAck),
+            6 => Some(Kind::PathChanged),
             _ => None,
         }
     }
@@ -130,6 +134,7 @@ pub enum Control<'a> {
     HeartbeatAck {
         seq: u64,
     },
+    PathChanged,
     /// An envelope of a version or kind this build does not know.
     Unknown {
         version: u8,
@@ -239,6 +244,7 @@ pub fn decode(packet: &[u8], expected: Origin) -> Option<Control<'_>> {
                 total_len,
             }
         }
+        Some(Kind::PathChanged) => Control::PathChanged,
         Some(Kind::HeartbeatAck) => Control::HeartbeatAck {
             seq: u64::from_be_bytes(rest.get(0..8)?.try_into().ok()?),
         },

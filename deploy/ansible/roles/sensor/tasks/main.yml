@@ -11,31 +11,6 @@
       forwards, and takes its key from generate, secret_store or delivered.
     quiet: true
 
-- name: Create the rsh-edge account
-  ansible.builtin.user:
-    name: "{{ sensor_user }}"
-    uid: "{{ sensor_uid }}"
-    system: true
-    shell: /usr/sbin/nologin
-    create_home: false
-    password: "!"
-
-- name: Create the configuration directory
-  ansible.builtin.file:
-    path: "{{ sensor_config_dir }}"
-    state: directory
-    owner: root
-    group: "{{ sensor_user }}"
-    mode: "0750"
-
-- name: Create the state directory
-  ansible.builtin.file:
-    path: "{{ sensor_state_dir }}"
-    state: directory
-    owner: "{{ sensor_user }}"
-    group: "{{ sensor_user }}"
-    mode: "0700"
-
 - name: Install rsh-edge
   when: sensor_install_binary
   block:
@@ -65,16 +40,8 @@
         checksum: "{{ sensor_edge_sha256 }}"
       notify: Restart rsh-edge
 
-- name: Install the tunnel key from the secret store
-  when: sensor_key_source == 'secret_store'
-  no_log: true
-  ansible.builtin.copy:
-    dest: "{{ sensor_key_file }}"
-    content: "{{ lookup('rsh_secret', sensor_key_ref) }}\n"
-    owner: "{{ sensor_user }}"
-    group: "{{ sensor_user }}"
-    mode: "0600"
-  notify: Restart rsh-edge
+- name: Account, directories, secrets and configuration
+  ansible.builtin.import_tasks: files.yml
 
 - name: Install the first-boot key generator (private key never leaves the host)
   ansible.builtin.template:
@@ -90,17 +57,6 @@
     name: rsh-edge-keygen.service
     enabled: "{{ sensor_key_source == 'generate' }}"
     daemon_reload: true
-
-- name: Write the sensor configuration (host mode)
-  when: sensor_mode == 'host'
-  ansible.builtin.copy:
-    dest: "{{ sensor_config_file }}"
-    content: "{{ sensor_config | to_nice_yaml(indent=2, sort_keys=false) }}"
-    owner: root
-    group: "{{ sensor_user }}"
-    mode: "0640"
-    validate: "{{ sensor_install_binary | ternary('/usr/local/bin/rsh-edge check-config --config %s', omit) }}"
-  notify: Restart rsh-edge
 
 - name: Install the rsh-edge unit
   ansible.builtin.template:

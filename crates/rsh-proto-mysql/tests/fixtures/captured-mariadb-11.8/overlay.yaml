@@ -1,0 +1,65 @@
+# Values read from MariaDB 11.8.10 (PROVENANCE.md), laid over the illustrative persona
+# `illustrative-mysql-alpha.yaml` by tests/captured_mariadb_11_8.rs: only what the scenarios
+# show is replaced; the rest of the base persona stays invented and is not exercised.
+facts:
+  version: "11.8.10-MariaDB-ubu2404"
+greeting:
+  layout:
+    - u8: 10
+    - cstr: "{fact.version}"
+    - conn_id
+    - scramble: [0, 8]
+    - u8: 0
+    - caps_low
+    - charset
+    - status
+    - caps_high
+    - scramble_len_plus_one
+    - zeros: 6
+    - caps_ext
+    - scramble: [8, 20]
+    - u8: 0
+    - default_plugin
+  # Every flag but CLIENT_MYSQL (`long_password`).
+  capabilities: [found_rows, long_flag, connect_with_db, no_schema, compress, odbc, local_files, ignore_space, protocol_41, interactive, ssl, ignore_sigpipe, transactions, reserved, secure_connection, multi_statements, multi_results, ps_multi_results, plugin_auth, connect_attrs, plugin_auth_lenenc_client_data, can_handle_expired_passwords, session_track, deprecate_eof, remember_options]
+  # progress, stmt_bulk_operations, extended_metadata, cache_metadata, bulk_unit_results.
+  extended_capabilities: 61
+  charset: 45
+  status: 2
+auth:
+  default_plugin: mysql_native_password
+  rules:
+    - plugin: mysql_native_password
+mariadb:
+  bulk:
+    max_rows: 1000
+    error: bulk_invalid
+    result_set_error: statement_not_preparable
+    not_negotiated_error: statement_not_preparable
+    insert_id: first
+    unit_results:
+      - { column: { catalog: def, name: Id, charset: 63, length: 21, type: longlong, flags: 129 }, value: insert_id }
+      - { column: { catalog: def, name: Affected_rows, charset: 63, length: 21, type: longlong, flags: 129 }, value: affected_rows }
+    info:
+      - { statement: insert, min_rows: 2, message: "Records: {rows}  Duplicates: 0  Warnings: {warnings}" }
+      # Matched rows are taken to be the changed ones.
+      - { statement: update, message: "Rows matched: {affected}  Changed: {affected}  Warnings: {warnings}" }
+  extended_metadata: true
+  cache_metadata:
+    skip_unchanged: true
+    eof_without_metadata: true
+  last_statement_id: true
+  # Statement ids count up across connections (8 and 9, then 11 after a failed prepare…).
+  server_statement_ids: true
+session:
+  # A MariaDB cursor's definitions lose PRI_KEY, UNIQUE_KEY, AUTO_INCREMENT and PART_KEY.
+  cursors:
+    clear_column_flags: 16902
+  param_column: { catalog: def, name: "?", charset: 63, length: 0, type: "null", flags: 128, decimals: 0 }
+errors:
+  access_denied: { code: 1045, state: "28000", message: "Access denied for user '{user}'@'{host}' (using password: {using_password})" }
+  bulk_invalid: { code: 1210, state: "HY000", message: "Incorrect arguments to mysqld_stmt_bulk_execute" }
+  statement_not_preparable: { code: 1295, state: "HY000", message: "This command is not supported in the prepared statement protocol yet" }
+  cursor_unsupported: { code: 1421, state: "HY000", message: "The statement ({name}) has no open cursor" }
+  unknown_statement: { code: 1243, state: "HY000", message: "Unknown prepared statement handler ({name}) given to mysqld_{op}" }
+  unknown_command: { code: 1047, state: "08S01", message: "Unknown command" }

@@ -3,8 +3,9 @@
 //! Each subscription has a secret (shown once, stored sealed through the `SecretBox` port).
 //! Every delivery carries `RSH-Signature: v1=<hex HMAC-SHA256(secret, "{timestamp}.{body}")>`
 //! with `RSH-Timestamp`, `RSH-Webhook-Id`, `RSH-Delivery-Id` and `RSH-Event`; receivers verify
-//! the signature and reject old timestamps. Sending is done by a [`WebhookSender`] port (the
-//! outbound worker), never by the API process from a request.
+//! the signature and reject old timestamps. A request only queues: sending is done through the
+//! [`WebhookSender`] port by the outbound queue ([`crate::outbound`]), which signs again at
+//! the time of each attempt.
 
 use std::sync::{Arc, LazyLock};
 
@@ -21,20 +22,25 @@ use rsh_core::vocab::Severity;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
 use crate::auth::secret::new_secret;
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::{DeliveryId, WebhookId};
 use crate::list::FieldSet;
 use crate::macros::api_enum;
-use crate::store::{Repository, Versioned};
+use crate::store::{Repository, StoreError, Versioned};
 
 /// Sealing context of webhook secrets.
-pub const WEBHOOK_SECRET_CONTEXT: &str = "rshoney.webhook.secret";
+const WEBHOOK_SECRET_CONTEXT: &str = "rshoney.webhook.secret";
+
+/// The context the signing secret of `id` is sealed under: it opens for that subscription only.
+pub fn webhook_secret_context(id: WebhookId) -> String {
+    format!("{WEBHOOK_SECRET_CONTEXT}/{id}")
+}
 
 api_enum! {
     /// Events a subscription receives.
@@ -49,6 +55,8 @@ api_enum! {
         ArtifactCaptured => "artifact.captured",
         /// A fidelity event (miss surge, drift).
         Fidelity => "fidelity.event",
+        /// A scheduled report is ready.
+        ReportReady => "report.ready",
         /// Test delivery.
         Ping => "ping",
     }
@@ -142,12 +150,22 @@ pub struct Delivery {
     pub headers: Vec<(String, String)>,
     /// Body to send, exactly.
     pub body: String,
+    /// About something critical: sent before the others, given up after them.
+    #[serde(skip)]
+    pub critical: bool,
 }
 
 /// Sends deliveries (the outbound worker, with retries and its own egress policy).
 pub trait WebhookSender: Send + Sync + 'static {
     /// Queues a delivery.
     fn enqueue(&self, delivery: Delivery) -> BoxFuture<'_, Result<(), String>>;
+
+    /// Whether `url` names outright an address this sender never sends to, so that a
+    /// subscription to it could only fail for ever. A sender that reaches no network refuses
+    /// none.
+    fn refuses_destination(&self, _url: &reqwest::Url) -> bool {
+        false
+    }
 }
 
 /// [`WebhookSender`] that records deliveries (tests, development).
@@ -182,6 +200,29 @@ pub fn signature(secret: &[u8], timestamp: i64, body: &str) -> String {
     format!("v1={}", hex::encode(mac.finalize().into_bytes()))
 }
 
+/// The headers of one delivery, signed at `at`.
+pub fn signed_headers(
+    id: &str,
+    webhook: Option<WebhookId>,
+    event: &str,
+    at: Timestamp,
+    secret: &[u8],
+    body: &str,
+) -> Vec<(String, String)> {
+    let ts = at.unix_seconds();
+    let mut h = vec![("Content-Type".to_owned(), "application/json".to_owned())];
+    if let Some(w) = webhook {
+        h.push(("RSH-Webhook-Id".to_owned(), w.to_string()));
+    }
+    h.extend([
+        ("RSH-Delivery-Id".to_owned(), id.to_owned()),
+        ("RSH-Event".to_owned(), event.to_owned()),
+        ("RSH-Timestamp".to_owned(), ts.to_string()),
+        ("RSH-Signature".to_owned(), signature(secret, ts, body)),
+    ]);
+    h
+}
+
 /// Builds a signed delivery.
 pub fn sign_delivery(
     id: DeliveryId,
@@ -192,22 +233,46 @@ pub fn sign_delivery(
     payload: &Value,
 ) -> Delivery {
     let body = serde_json::to_string(payload).unwrap_or_default();
-    let ts = at.unix_seconds();
     Delivery {
         id,
         webhook: hook.id,
         url: hook.url.clone(),
         event,
-        headers: vec![
-            ("Content-Type".into(), "application/json".into()),
-            ("RSH-Webhook-Id".into(), hook.id.to_string()),
-            ("RSH-Delivery-Id".into(), id.to_string()),
-            ("RSH-Event".into(), event.as_str().into()),
-            ("RSH-Timestamp".into(), ts.to_string()),
-            ("RSH-Signature".into(), signature(secret, ts, &body)),
-        ],
+        headers: signed_headers(
+            &id.to_string(),
+            Some(hook.id),
+            event.as_str(),
+            at,
+            secret,
+            &body,
+        ),
         body,
+        critical: false,
     }
+}
+
+/// The delivery identifier of an event announced at most once: derived from the event, the
+/// object and the subscription.
+fn once_id(event: WebhookEvent, object: &str, hook: WebhookId) -> Option<DeliveryId> {
+    derived_id(&[event.as_str(), object, &hook.to_string()])
+}
+
+/// A delivery identifier that is the same for the same `parts`.
+pub(crate) fn derived_id(parts: &[&str]) -> Option<DeliveryId> {
+    let mut h = Sha256::new();
+    for part in parts {
+        h.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    let digest = h.finalize();
+    let mut b = [0u8; 16];
+    for (dst, src) in b.iter_mut().zip(digest.iter()) {
+        *dst = *src;
+    }
+    // The version and variant bits of a UUIDv7, which the identifier type requires.
+    b[6] = (b[6] & 0x0f) | 0x70;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    DeliveryId::from_uuid(uuid::Uuid::from_bytes(b)).ok()
 }
 
 /// Filterable fields of subscriptions.
@@ -256,6 +321,18 @@ fn check_spec(spec: &WebhookSpec) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Refuses a receiver deliveries are never sent to ([`check_spec`] has parsed the URL).
+fn check_destination(sender: &dyn WebhookSender, url: &str) -> Result<(), ApiError> {
+    match reqwest::Url::parse(url) {
+        Ok(url) if sender.refuses_destination(&url) => Err(ApiError::invalid_field(
+            "url",
+            "deliveries are not sent to this address: it is loopback, private, link-local, \
+             otherwise not public, or denied, and `[delivery] allow_networks` does not open it",
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn repo(ctx: &Ctx) -> Result<Arc<dyn Repository<WebhookRecord>>, ApiError> {
     ctx.port::<dyn Repository<WebhookRecord>>()
 }
@@ -267,9 +344,9 @@ fn view(v: &Versioned<WebhookRecord>) -> WebhookView {
     }
 }
 
-async fn seal(ctx: &Ctx, secret: &str) -> Result<SealedSecret, ApiError> {
+async fn seal(ctx: &Ctx, id: WebhookId, secret: &str) -> Result<SealedSecret, ApiError> {
     ctx.port::<dyn SecretBox>()?
-        .seal(WEBHOOK_SECRET_CONTEXT, secret.as_bytes())
+        .seal(&webhook_secret_context(id), secret.as_bytes())
         .await
         .map_err(|_| ApiError::unavailable().detail("the secret service is unavailable"))
 }
@@ -284,6 +361,7 @@ pub(super) async fn create(
     ApiJson(spec): ApiJson<WebhookSpec>,
 ) -> Result<Response, ApiError> {
     check_spec(&spec)?;
+    check_destination(ctx.port::<dyn WebhookSender>()?.as_ref(), &spec.url)?;
     let id = WebhookId::generate(ctx.env());
     let secret = new_secret(ctx.env());
     let hook = Webhook {
@@ -297,7 +375,7 @@ pub(super) async fn create(
         created_by: ctx.principal().id.clone(),
     };
     let record = WebhookRecord {
-        secret: seal(&ctx, &secret).await?,
+        secret: seal(&ctx, id, &secret).await?,
         hook: hook.clone(),
     };
     ctx.audit_write(AuditEvent::object("webhook", id).after(&hook))
@@ -330,6 +408,7 @@ pub(super) async fn replace(
     ApiJson(spec): ApiJson<WebhookSpec>,
 ) -> Result<Response, ApiError> {
     check_spec(&spec)?;
+    let sender = ctx.port::<dyn WebhookSender>()?;
     let cur = load(&ctx, id).await?;
     if_match.check(&etag("webhook", &id.to_string(), cur.revision))?;
     let mut next = cur.value.clone();
@@ -338,6 +417,10 @@ pub(super) async fn replace(
     next.hook.events = spec.events;
     next.hook.min_severity = spec.min_severity;
     next.hook.enabled = spec.enabled.unwrap_or(cur.value.hook.enabled);
+    // A subscription stored before its address was refused can still be switched off.
+    if next.hook.enabled || next.hook.url != cur.value.hook.url {
+        check_destination(sender.as_ref(), &next.hook.url)?;
+    }
     ctx.audit_write(
         AuditEvent::object("webhook", id)
             .before(&cur.value.hook)
@@ -373,7 +456,7 @@ pub(super) async fn rotate(
     if_match.check(&etag("webhook", &id.to_string(), cur.revision))?;
     let secret = new_secret(ctx.env());
     let mut next = cur.value.clone();
-    next.secret = seal(&ctx, &secret).await?;
+    next.secret = seal(&ctx, id, &secret).await?;
     ctx.audit_write(AuditEvent::object("webhook", id).action("detection.webhook.rotate_secret"))
         .await?;
     let v = repo(&ctx)?
@@ -396,11 +479,15 @@ pub struct Queued {
 
 pub(super) async fn test(ctx: Ctx, ApiPath(id): ApiPath<WebhookId>) -> Result<Response, ApiError> {
     let cur = load(&ctx, id).await?;
+    // The queue drops what is for a subscription that is switched off.
+    if !cur.value.hook.enabled {
+        return Err(ApiError::new(ErrorCode::Conflict).detail("the subscription is disabled"));
+    }
     let secret = ctx
         .port::<dyn SecretBox>()?
-        .open(WEBHOOK_SECRET_CONTEXT, &cur.value.secret)
+        .open(&webhook_secret_context(id), &cur.value.secret)
         .await
-        .map_err(|_| ApiError::unavailable().detail("the secret service is unavailable"))?;
+        .map_err(|e| crate::secrets::open_problem(&e))?;
     let now = ctx.now();
     let delivery = sign_delivery(
         DeliveryId::generate(ctx.env()),
@@ -410,13 +497,14 @@ pub(super) async fn test(ctx: Ctx, ApiPath(id): ApiPath<WebhookId>) -> Result<Re
         now,
         &json!({"event": "ping", "webhook": id, "at": now}),
     );
+    let sender = ctx.port::<dyn WebhookSender>()?;
     ctx.audit(
         AuditEvent::object("webhook", id)
             .action("detection.webhook.test")
             .detail(json!({"delivery": delivery.id})),
     )
     .await?;
-    ctx.port::<dyn WebhookSender>()?
+    sender
         .enqueue(delivery.clone())
         .await
         .map_err(|_| ApiError::unavailable().detail("the delivery queue is unavailable"))?;
@@ -437,68 +525,108 @@ pub struct AlertEventPayload {
 /// Most webhooks notified for one event.
 const MAX_HOOKS: usize = 1000;
 
-/// Queues `event` about `alert` for every enabled webhook subscribed to it, above its severity
-/// threshold. Best effort: the change it reports is already committed and audited, so a hook
-/// whose secret cannot be opened, or a full queue, is logged rather than failing the request.
-/// Returns the number of deliveries queued. The detection pipeline calls this with
-/// [`WebhookEvent::AlertRaised`] when it stores a new alert.
-pub async fn notify_alert(
+/// What [`notify`] did.
+#[derive(Debug, Default)]
+pub struct Notified {
+    /// Deliveries queued.
+    pub queued: usize,
+    /// The subscriptions they are for.
+    pub to: Vec<WebhookId>,
+    /// Set when some subscription's delivery could not be queued.
+    pub failed: Option<StoreError>,
+}
+
+/// Queues `payload` as `event` for every enabled subscription that asks for it (and, when the
+/// record has a severity, whose threshold it reaches), except those in `done`. With `once`, the
+/// deliveries' identifiers are derived from it, so that two processes announcing the same
+/// object queue it once; a delivery already sent is no longer in the queue, so a caller that
+/// tries again passes what [`Notified::to`] said. An error when the subscriptions could not be
+/// read.
+pub async fn notify(
     state: &crate::app::AppState,
     event: WebhookEvent,
-    alert: &super::alerts::Alert,
-) -> usize {
+    severity: Option<Severity>,
+    payload: &Value,
+    once: Option<&str>,
+    done: &[WebhookId],
+) -> Result<Notified, StoreError> {
     let (Some(repo), Some(secrets), Some(sender)) = (
         state.port::<dyn Repository<WebhookRecord>>(),
         state.port::<dyn SecretBox>(),
         state.port::<dyn WebhookSender>(),
     ) else {
-        return 0;
+        return Ok(Notified::default());
     };
     let query = crate::list::ListQuery::all(webhook_fields(), MAX_HOOKS);
-    let hooks = match repo.list(&query).await {
-        Ok(p) => p.items,
-        Err(e) => {
-            tracing::warn!(error = %e, "webhooks unavailable; alert notification skipped");
-            return 0;
-        }
-    };
+    let hooks = repo.list(&query).await?.items;
     let now = state.now();
-    let payload = match serde_json::to_value(AlertEventPayload {
-        event,
-        at: now,
-        alert: alert.clone(),
-    }) {
-        Ok(v) => v,
-        Err(_) => return 0,
-    };
-    let mut queued = 0;
+    let mut out = Notified::default();
     for (_, v) in hooks {
         let hook = &v.value.hook;
-        if !hook.enabled || !hook.events.contains(&event) {
+        if !hook.enabled || !hook.events.contains(&event) || done.contains(&hook.id) {
             continue;
         }
-        if hook.min_severity.is_some_and(|min| alert.severity < min) {
+        if let (Some(min), Some(severity)) = (hook.min_severity, severity)
+            && severity < min
+        {
             continue;
         }
-        let secret = match secrets.open(WEBHOOK_SECRET_CONTEXT, &v.value.secret).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, webhook = %hook.id, "webhook secret cannot be opened");
-                continue;
-            }
-        };
-        let d = sign_delivery(
-            DeliveryId::generate(state.env().as_ref()),
+        // The queue signs when it sends. A secret that cannot be opened now is its business:
+        // the delivery waits, then becomes a dead letter somebody sees.
+        let context = webhook_secret_context(hook.id);
+        let secret = secrets.open(&context, &v.value.secret).await;
+        let id = match once {
+            Some(object) => once_id(event, object, hook.id),
+            None => None,
+        }
+        .unwrap_or_else(|| DeliveryId::generate(state.env().as_ref()));
+        let mut d = sign_delivery(
+            id,
             hook,
-            &secret,
+            secret.as_deref().unwrap_or_default(),
             event,
             now,
-            &payload,
+            payload,
         );
+        d.critical = severity == Some(Severity::Critical);
+        if let Err(e) = &secret {
+            tracing::warn!(error = %e, webhook = %hook.id, "webhook secret cannot be opened");
+            d.headers.clear();
+        }
         match sender.enqueue(d).await {
-            Ok(()) => queued += 1,
-            Err(e) => tracing::warn!(error = %e, webhook = %hook.id, "webhook delivery not queued"),
+            Ok(()) => {
+                out.queued = out.queued.saturating_add(1);
+                out.to.push(hook.id);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, webhook = %hook.id, "webhook delivery not queued");
+                out.failed = Some(StoreError::Unavailable("the delivery queue".into()));
+            }
         }
     }
-    queued
+    Ok(out)
+}
+
+/// Queues `event` about `alert` for every enabled webhook subscribed to it, above its severity
+/// threshold. Best effort: the change it reports is already committed and audited, so a
+/// failure is logged rather than failing the request. Returns the number of deliveries queued.
+pub async fn notify_alert(
+    state: &crate::app::AppState,
+    event: WebhookEvent,
+    alert: &super::alerts::Alert,
+) -> usize {
+    let Ok(payload) = serde_json::to_value(AlertEventPayload {
+        event,
+        at: state.now(),
+        alert: alert.clone(),
+    }) else {
+        return 0;
+    };
+    notify(state, event, Some(alert.severity), &payload, None, &[])
+        .await
+        .map(|n| n.queued)
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "alert notification not queued");
+            0
+        })
 }

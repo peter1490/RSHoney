@@ -18,6 +18,9 @@
 //! stage, and at most `max_codings` content codings are undone, so a nested "zip bomb" stops
 //! at the cap.
 
+use std::io::Read;
+use std::ops::Range;
+
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 use serde::{Deserialize, Serialize};
@@ -40,6 +43,10 @@ pub enum BodyCoding {
     RawDeflate,
     /// gzip found by its magic bytes, with no coding declared.
     SniffedGzip,
+    /// Brotli (`br`, RFC 7932) decoded.
+    Brotli,
+    /// Zstandard (RFC 8878) decoded.
+    Zstd,
 }
 
 impl BodyCoding {
@@ -51,6 +58,8 @@ impl BodyCoding {
             BodyCoding::Deflate => "deflate",
             BodyCoding::RawDeflate => "raw_deflate",
             BodyCoding::SniffedGzip => "sniffed_gzip",
+            BodyCoding::Brotli => "brotli",
+            BodyCoding::Zstd => "zstd",
         }
     }
 }
@@ -73,6 +82,8 @@ pub struct DecodedBody {
 const GZIP_MAGIC: [u8; 3] = [0x1f, 0x8b, 0x08];
 /// Longest chunk-size line (size, extensions) accepted.
 const MAX_CHUNK_LINE: usize = 4096;
+/// Coding names read from one of the two encoding headers.
+const MAX_CODING_TOKENS: usize = 16;
 const INFLATE_CHUNK: usize = 32 * 1024;
 
 /// Lower-case, trimmed, comma-separated tokens of every header named `name`.
@@ -116,7 +127,9 @@ pub fn decode_body(
         ..DecodedBody::default()
     };
     // Transfer codings: `chunked` must be the last one applied.
-    let mut te = tokens(raw, http, &headers.transfer_encoding, 16);
+    let mut te = tokens(raw, http, &headers.transfer_encoding, MAX_CODING_TOKENS + 1);
+    out.truncated |= te.len() > MAX_CODING_TOKENS;
+    te.truncate(MAX_CODING_TOKENS);
     if te.last().is_some_and(|t| t == &headers.chunked) {
         te.pop();
         let d = dechunk(raw, span.start, field_end, body.max_output, body.max_chunks);
@@ -128,7 +141,9 @@ pub fn decode_body(
         }
     }
     // Remaining transfer codings were applied after the content codings: undo them first.
-    let mut chain = tokens(raw, http, &body.content_encoding, 16);
+    let mut chain = tokens(raw, http, &body.content_encoding, MAX_CODING_TOKENS + 1);
+    out.truncated |= chain.len() > MAX_CODING_TOKENS;
+    chain.truncate(MAX_CODING_TOKENS);
     chain.extend(te);
     let mut undone = 0usize;
     for t in chain.iter().rev() {
@@ -137,7 +152,9 @@ pub fn decode_body(
         }
         let gzip = body.gzip.iter().any(|g| g == t);
         let deflate = body.deflate.iter().any(|d| d == t);
-        if !gzip && !deflate {
+        let brotli = body.brotli.iter().any(|b| b == t);
+        let zstd = body.zstd.iter().any(|z| z == t);
+        if !gzip && !deflate && !brotli && !zstd {
             // An unknown coding: what is underneath cannot be reached.
             break;
         }
@@ -148,8 +165,12 @@ pub fn decode_body(
         undone += 1;
         let step = if gzip {
             gunzip(&out.view, body.max_output).map(|r| (r, BodyCoding::Gzip))
-        } else {
+        } else if deflate {
             undeflate(&out.view, body.max_output)
+        } else if brotli {
+            unbrotli(&out.view, body.max_output).map(|r| (r, BodyCoding::Brotli))
+        } else {
+            unzstd(&out.view, body.max_output, body.zstd_max_window).map(|r| (r, BodyCoding::Zstd))
         };
         match step {
             Some((r, coding)) => {
@@ -174,7 +195,8 @@ pub fn decode_body(
         out.view = r.view;
         out.codings.push(BodyCoding::SniffedGzip);
     }
-    (!out.codings.is_empty()).then_some(out)
+    // Also when nothing was undone but coding names were left unread, so that the caller sees it.
+    (!out.codings.is_empty() || out.truncated).then_some(out)
 }
 
 /// Result of [`dechunk`].
@@ -435,4 +457,388 @@ pub fn undeflate(input: &View, cap: usize) -> Option<(Inflated, BodyCoding)> {
         },
         coding,
     ))
+}
+
+/// Reads `source` to its end into `out`, up to `cap` bytes in all. Returns whether the cap cut
+/// it and whether the data was corrupt or incomplete (what came before is kept).
+fn read_bounded(source: &mut impl Read, cap: usize, out: &mut Vec<u8>) -> (bool, bool) {
+    let mut buf = vec![0u8; INFLATE_CHUNK];
+    loop {
+        match source.read(&mut buf) {
+            Ok(0) => return (false, false),
+            Ok(n) => {
+                let written = buf.get(..n).unwrap_or_default();
+                let room = cap.saturating_sub(out.len());
+                out.extend_from_slice(written.get(..room).unwrap_or(written));
+                if written.len() > room {
+                    return (true, false);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return (false, true),
+        }
+    }
+}
+
+/// Decodes a Brotli body (`None` when nothing could be decoded). The window is at most the
+/// 16 MiB of RFC 7932; the large-window extension is not enabled.
+pub fn unbrotli(input: &View, cap: usize) -> Option<Inflated> {
+    let mut source = brotli_decompressor::Decompressor::new(input.bytes.as_slice(), 4096);
+    let mut bytes = Vec::new();
+    let (truncated, malformed) = read_bounded(&mut source, cap, &mut bytes);
+    if bytes.is_empty() && malformed {
+        return None;
+    }
+    Some(Inflated {
+        view: proportional(input, 0, input.bytes.len(), bytes),
+        truncated,
+        malformed,
+    })
+}
+
+const ZSTD_MAGIC: u32 = 0xFD2F_B528;
+/// Skippable frames use the sixteen magic numbers from this one.
+const ZSTD_SKIPPABLE: u32 = 0x184D_2A50;
+/// Most frames read from one body.
+const MAX_ZSTD_FRAMES: usize = 64;
+
+/// Decodes a Zstandard body, frame after frame (`None` when nothing could be decoded). A
+/// frame asking for a window above `max_window` is refused; dictionaries are not supported.
+pub fn unzstd(input: &View, cap: usize, max_window: u64) -> Option<Inflated> {
+    let data = input.bytes.as_slice();
+    let word = |at: usize| {
+        let bytes = data.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let mut bytes = Vec::new();
+    let mut at = 0usize;
+    let mut frames = 0usize;
+    let (mut truncated, mut malformed) = (false, false);
+    while at < data.len() && !truncated && !malformed {
+        if frames >= MAX_ZSTD_FRAMES {
+            truncated = true;
+            break;
+        }
+        match word(at) {
+            Some(m) if m & 0xFFFF_FFF0 == ZSTD_SKIPPABLE => {
+                let next = word(at.saturating_add(4))
+                    .and_then(|n| usize::try_from(n).ok())
+                    .and_then(|n| at.checked_add(8)?.checked_add(n));
+                match next {
+                    Some(next) if next <= data.len() => at = next,
+                    _ => malformed = true,
+                }
+            }
+            Some(ZSTD_MAGIC) => {
+                let mut rest = data.get(at..).unwrap_or_default();
+                match ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+                    &mut rest, max_window,
+                ) {
+                    Ok(mut frame) => {
+                        (truncated, malformed) = read_bounded(&mut frame, cap, &mut bytes);
+                    }
+                    Err(_) => malformed = true,
+                }
+                at = data
+                    .len()
+                    .saturating_sub(rest.len())
+                    .max(at.saturating_add(4));
+            }
+            _ => malformed = true,
+        }
+        frames += 1;
+    }
+    if bytes.is_empty() && (malformed || frames == 0) {
+        return None;
+    }
+    Some(Inflated {
+        view: proportional(input, 0, at.min(data.len()), bytes),
+        truncated,
+        malformed,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// multipart
+// ---------------------------------------------------------------------------------------------
+
+/// Longest boundary accepted (RFC 2046 allows 70).
+const MAX_BOUNDARY: usize = 200;
+/// Header lines of one part that are read as headers.
+const MAX_PART_HEADERS: usize = 16;
+
+/// One header line of a part, other than its disposition: ranges into the body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PartHeader {
+    /// The name (empty for a line without a colon).
+    pub name: Range<usize>,
+    /// The value without surrounding spaces.
+    pub value: Range<usize>,
+}
+
+/// One part of a multipart body, as ranges into the body.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Part {
+    pub headers: Vec<PartHeader>,
+    /// `name` of the disposition (inside the quotes).
+    pub name: Option<Range<usize>>,
+    /// `filename` or `filename*` of the disposition; there may be several.
+    pub filenames: Vec<Range<usize>>,
+    pub content: Range<usize>,
+}
+
+/// A multipart body taken apart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Multipart {
+    pub parts: Vec<Part>,
+    /// What is in no part: preamble, epilogue, and whatever follows the last part split.
+    pub outside: Vec<Range<usize>>,
+    /// Not every part was taken apart: more parts than the cap, or a part with more header
+    /// lines than are read as headers.
+    pub overflow: bool,
+}
+
+/// The boundary a `multipart/*` content type declares.
+pub(crate) fn multipart_boundary(content_type: &[u8]) -> Option<Vec<u8>> {
+    let media = content_type.trim_ascii_start();
+    if !media
+        .get(..10)
+        .is_some_and(|m| m.eq_ignore_ascii_case(b"multipart/"))
+    {
+        return None;
+    }
+    let (_, value) = params(media).into_iter().find(|(k, _)| {
+        media
+            .get(k.clone())
+            .unwrap_or_default()
+            .eq_ignore_ascii_case(b"boundary")
+    })?;
+    let boundary = media.get(value)?;
+    (!boundary.is_empty() && boundary.len() <= MAX_BOUNDARY).then(|| boundary.to_vec())
+}
+
+/// Splits `body` at the delimiter lines of `boundary`; `None` when there is none.
+pub(crate) fn split_multipart(body: &[u8], boundary: &[u8], max_parts: usize) -> Option<Multipart> {
+    let mut delimiter = b"--".to_vec();
+    delimiter.extend_from_slice(boundary);
+    // (start of the delimiter line, start of the next line, closing delimiter)
+    let mut marks: Vec<(usize, usize, bool)> = Vec::new();
+    let mut at = 0usize;
+    while at < body.len() {
+        let rest = body.get(at..).unwrap_or_default();
+        let next = rest
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(body.len(), |p| at + p + 1);
+        if let Some(tail) = rest.strip_prefix(delimiter.as_slice()) {
+            let closing = tail.starts_with(b"--");
+            marks.push((at, next, closing));
+            if closing || marks.len() > max_parts {
+                break;
+            }
+        }
+        at = next;
+    }
+    let first = marks.first()?;
+    let mut out = Multipart::default();
+    if first.0 > 0 {
+        out.outside.push(0..first.0);
+    }
+    for (i, &(start, from, closing)) in marks.iter().enumerate() {
+        if closing {
+            if from < body.len() {
+                out.outside.push(from..body.len());
+            }
+            break;
+        }
+        if out.parts.len() >= max_parts {
+            out.outside.push(start..body.len());
+            out.overflow = true;
+            break;
+        }
+        let mut to = marks.get(i + 1).map_or(body.len(), |m| m.0).max(from);
+        if marks.get(i + 1).is_some() {
+            // The line break before a delimiter belongs to the delimiter.
+            for end in *b"\n\r" {
+                if to > from && body.get(to - 1) == Some(&end) {
+                    to -= 1;
+                }
+            }
+        }
+        let (part, headers_cut) = one_part(body, from..to);
+        out.overflow |= headers_cut;
+        out.parts.push(part);
+    }
+    Some(out)
+}
+
+/// The part, and whether header lines were left among its content.
+fn one_part(body: &[u8], span: Range<usize>) -> (Part, bool) {
+    let mut part = Part::default();
+    let mut at = span.start;
+    let mut ended = false;
+    for _ in 0..MAX_PART_HEADERS {
+        let rest = body.get(at..span.end).unwrap_or_default();
+        if rest.is_empty() {
+            ended = true;
+            break;
+        }
+        let (mut len, used) = rest
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or((rest.len(), rest.len()), |p| (p, p + 1));
+        if len > 0 && rest.get(len - 1) == Some(&b'\r') {
+            len -= 1;
+        }
+        let line = at..at + len;
+        at += used;
+        if len == 0 {
+            ended = true;
+            break;
+        }
+        let text = body.get(line.clone()).unwrap_or_default();
+        let Some(colon) = text.iter().position(|&b| b == b':') else {
+            part.headers.push(PartHeader {
+                name: line.start..line.start,
+                value: line,
+            });
+            continue;
+        };
+        let name = line.start..line.start + colon;
+        let value = text.get(colon + 1..).unwrap_or_default();
+        let base = line.start + colon + 1 + (value.len() - value.trim_ascii_start().len());
+        let value = value.trim_ascii();
+        let is_disposition = body
+            .get(name.clone())
+            .unwrap_or_default()
+            .trim_ascii()
+            .eq_ignore_ascii_case(b"content-disposition");
+        if !is_disposition {
+            part.headers.push(PartHeader {
+                name,
+                value: base..base + value.len(),
+            });
+            continue;
+        }
+        for (k, v) in params(value) {
+            let key = value.get(k).unwrap_or_default();
+            let v = base + v.start..base + v.end;
+            if key.eq_ignore_ascii_case(b"name") {
+                part.name.get_or_insert(v);
+            } else if key.eq_ignore_ascii_case(b"filename")
+                || key.eq_ignore_ascii_case(b"filename*")
+            {
+                part.filenames.push(v);
+            }
+        }
+    }
+    part.content = at..span.end;
+    let cut = !ended && at < span.end;
+    (part, cut)
+}
+
+/// The `;key=value` parameters of a header value as `(key, value)` ranges; a quoted value's
+/// range is what stands between the quotes.
+fn params(value: &[u8]) -> Vec<(Range<usize>, Range<usize>)> {
+    const MOST: usize = 16;
+    let mut out = Vec::new();
+    let find = |from: usize, stop: &[u8]| {
+        value
+            .get(from..)
+            .and_then(|r| r.iter().position(|b| stop.contains(b)))
+            .map_or(value.len(), |p| from + p)
+    };
+    let skip_space = |mut i: usize| {
+        while value.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    let trimmed = |from: usize, to: usize| {
+        let piece = value.get(from..to).unwrap_or_default();
+        from..from + piece.trim_ascii_end().len()
+    };
+    let mut i = find(0, b";");
+    while i < value.len() && out.len() < MOST {
+        let key_start = skip_space(i + 1);
+        let key_end = find(key_start, b";=");
+        if value.get(key_end) != Some(&b'=') {
+            i = key_end;
+            continue;
+        }
+        let mut start = skip_space(key_end + 1);
+        let range = if value.get(start) == Some(&b'"') {
+            start += 1;
+            let mut j = start;
+            while j < value.len() && value.get(j) != Some(&b'"') {
+                // An escaped quote does not end the value.
+                j += if value.get(j) == Some(&b'\\') && value.get(j + 1) == Some(&b'"') {
+                    2
+                } else {
+                    1
+                };
+            }
+            let j = j.min(value.len());
+            i = find(j, b";");
+            start..j
+        } else {
+            i = find(start, b";");
+            trimmed(start, i)
+        };
+        out.push((trimmed(key_start, key_end), range));
+    }
+    out
+}
+
+/// Undoes base64 transfer encoding (white space ignored, padding optional). `None` when the
+/// data is not base64.
+pub(crate) fn unbase64(input: &View) -> Option<View> {
+    use base64::Engine as _;
+    use base64::engine::DecodePaddingMode;
+    use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+
+    let engine = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let packed: Vec<u8> = input
+        .bytes
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let bytes = engine.decode(packed).ok()?;
+    Some(proportional(input, 0, input.bytes.len(), bytes))
+}
+
+/// Undoes quoted-printable transfer encoding (RFC 2045): `=XX` and soft line breaks.
+pub(crate) fn unquote_printable(input: &View) -> View {
+    let data = input.bytes.as_slice();
+    let hex = |i: usize| data.get(i).and_then(|&b| hex_val(b));
+    let mut out = View::default();
+    let mut i = 0usize;
+    while i < data.len() {
+        let mut byte = data.get(i).copied();
+        let mut used = 1;
+        if byte == Some(b'=') {
+            match (hex(i + 1), hex(i + 2)) {
+                (Some(h), Some(l)) => {
+                    byte = u8::try_from(h * 16 + l).ok();
+                    used = 3;
+                }
+                _ if data.get(i + 1) == Some(&b'\n') => (byte, used) = (None, 2),
+                _ if data.get(i + 1..i + 3) == Some(b"\r\n") => (byte, used) = (None, 3),
+                _ => {}
+            }
+        }
+        if let Some(b) = byte {
+            out.bytes.push(b);
+            out.origin
+                .push(input.origin.get(i).copied().unwrap_or(u32::MAX));
+        }
+        i += used;
+    }
+    out
 }

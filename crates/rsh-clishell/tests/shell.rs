@@ -373,7 +373,7 @@ async fn downloads_are_captured_saved_and_executions_reported() {
             "Connecting to 198.51.100.7\nx                    100% |*******************************| 64  0:00:00 ETA\n",
             "Segmentation fault\n139\n",
             "-sh: ./y.mips: not found\n",
-            "stage2\n",
+            "stage2 arg\n",
             "done\n",
             "Connecting to 198.51.100.7\nwget: server returned error: HTTP/1.1 404 Not Found\n1\n",
             "wget: y.mips: File exists\n",

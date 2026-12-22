@@ -478,7 +478,9 @@ impl Op {
         if matches!(s.access, Access::Permission(p) if crate::authz::needs_grant_somewhere(p)) {
             always.push(ErrorCode::GrantRequired);
         }
-        if s.audit != AuditPolicy::None || !matches!(s.access, Access::Public | Access::Node) {
+        if s.audit != AuditPolicy::None
+            || !matches!(s.access, Access::Public | Access::Node | Access::FeedKey)
+        {
             always.push(ErrorCode::AuditUnavailable);
         }
         if s.audit != AuditPolicy::None {

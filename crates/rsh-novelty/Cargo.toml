@@ -13,6 +13,9 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 # Bounded inflate of gzip/deflate request bodies before scanning (pure Rust; MIT OR Zlib OR Apache-2.0).
 miniz_oxide = "0.9.1"
+# Bounded decoding of `br` and `zstd` request bodies (pure Rust; BSD-3-Clause/MIT and MIT).
+brotli-decompressor = "6.4.2"
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 regex = { workspace = true }
 serde = { workspace = true }
 # Exact float parsing: restored snapshots must rescore bit-for-bit like the original.

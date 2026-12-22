@@ -2,6 +2,10 @@
 rsh_zone: z1_farm
 base_ssh_listen_addresses: ["{{ ansible_host }}"]
 base_auto_reboot: false
-farm_decoy_prefixes: ["198.51.100.128/25", "192.0.2.128/27", "2001:db8:100:d::/64"]
 farm_storage_device: /dev/disk/by-id/scsi-0EXAMPLE_farm_data
 farm_version: "0.0.0-placeholder"
+# Required before the first run (public values, not secrets):
+# `rsh-api --print-signing-key` on the control plane.
+# farm_trusted_keys: {"<key id>": "<64 hex digits>"}
+# farm_control_url: "https://<node routes of the control plane>:8443"
+# farm_s3_endpoint / farm_s3_region: the object store of the captures bucket.

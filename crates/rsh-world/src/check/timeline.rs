@@ -503,7 +503,7 @@ pub(super) fn check(w: &World, sink: &mut Sink) {
     for d in &c.device_configs {
         let installed = hosts.get(d.host.as_str()).map(|h| h.installed);
         let at = |f: &str| path("device_configs", &d.id, f);
-        for p in &d.policies {
+        for p in d.policies.iter().chain(&d.policies6) {
             clock.future(sink, at("policies"), p.created);
             if let Some(i) = installed {
                 order(

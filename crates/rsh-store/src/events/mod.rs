@@ -52,6 +52,8 @@ pub struct PreparedEvent {
     pub timestamp: Timestamp,
     /// Flat row in `columns()` order, IP columns canonical.
     pub row: FlatRow,
+    /// Values of the derived columns, in [`ColumnRef::derived_columns`] order.
+    pub derived: Vec<FlatValue>,
     /// Full-text haystack.
     pub text: String,
     /// Length of `event_json`.
@@ -126,10 +128,15 @@ impl PreparedEvent {
             return Err(format!("event.id longer than {MAX_KEY_BYTES} bytes"));
         }
         let text = columns::text_haystack(&row);
+        let derived = columns::derived_values(match row.get("event_json") {
+            Some(FlatValue::String(s)) => s,
+            _ => "",
+        });
         Ok(Self {
             key,
             timestamp,
             row,
+            derived,
             text,
             json_len,
             json_sha256,

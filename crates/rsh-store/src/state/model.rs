@@ -599,6 +599,7 @@ entity! {
         references: [("token_id", "honeytokens")],
         checks: [],
         indexes: [["tripped_at"]],
+        later_indexes: [["created_at", "id"]],
         soft_delete: false,
         history: false,
     }
@@ -1015,6 +1016,7 @@ entity! {
         references: [],
         checks: [],
         indexes: [["sha256"], ["session_id"], ["source_ip"]],
+        later_indexes: [["created_at", "id"]],
         soft_delete: true,
         history: false,
     }
@@ -1137,6 +1139,11 @@ mod tests {
                     t.name
                 );
                 assert!(t.column_index(col).is_some(), "{}.{col}", t.name);
+            }
+            for cols in t.later_indexes {
+                for c in *cols {
+                    assert!(t.column_type(c).is_some(), "{}.{c}", t.name);
+                }
             }
             for u in t.unique.iter().chain(t.indexes.iter()) {
                 for c in *u {

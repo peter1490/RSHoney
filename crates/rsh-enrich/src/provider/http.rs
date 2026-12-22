@@ -422,8 +422,14 @@ fn text(v: &Value) -> Option<String> {
 }
 
 /// Parses a provider timestamp: RFC 3339, `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`, or Unix
-/// seconds (milliseconds when larger than 10^11), as number or numeric text.
+/// seconds (milliseconds when larger than 10^11), as number or numeric text. A year before 0
+/// (which the date forms accept with a sign) is refused: RFC 3339 cannot write it, and every
+/// document holding one would fail to serialise.
 pub fn parse_timestamp(v: &Value) -> Option<OffsetDateTime> {
+    any_timestamp(v).filter(|t| (0..=9999).contains(&t.year()))
+}
+
+fn any_timestamp(v: &Value) -> Option<OffsetDateTime> {
     use time::format_description::well_known::Rfc3339;
     use time::macros::format_description;
     let from_number = |f: f64| -> Option<OffsetDateTime> {
@@ -617,6 +623,23 @@ mod tests {
             Some(1_797_217_964)
         );
         assert!(parse_timestamp(&json!(f64::MAX)).is_some());
+        // Whatever is accepted can be written out again.
+        for text in [
+            "-0001-01-01",
+            "-9999-12-31 23:59:59",
+            "+9999-12-31",
+            "0000-01-01",
+            "0000-01-01T00:00:00+23:59",
+            "9999-12-31T23:59:59-23:59",
+        ] {
+            let facts = ProviderFacts {
+                first_seen: parse_timestamp(&json!(text)),
+                ..ProviderFacts::default()
+            };
+            let written = serde_json::to_string(&facts).expect(text);
+            let back: ProviderFacts = serde_json::from_str(&written).expect(text);
+            assert_eq!(back.first_seen, facts.first_seen, "{text}");
+        }
         assert!(parse_timestamp(&json!({"a": 1})).is_none());
     }
 

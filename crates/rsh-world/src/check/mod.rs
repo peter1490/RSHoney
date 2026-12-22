@@ -6,6 +6,7 @@
 //! own output must pass at error level, which the crate's property tests assert.
 
 mod content;
+mod dns;
 mod names;
 mod network;
 mod refs;
@@ -99,6 +100,8 @@ pub enum Rule {
     DisabledActivity,
     /// A collection exceeds the specification's limits.
     LimitExceeded,
+    /// A DNS zone contradicts itself or the hosts.
+    Dns,
 }
 
 /// One finding.
@@ -281,6 +284,7 @@ pub fn check(world: &World, options: &CheckOptions) -> Vec<Finding> {
     timeline::check(world, &mut sink);
     names::check(world, options, &mut sink);
     network::check(world, options, &mut sink);
+    dns::check(world, &mut sink);
     content::check(world, options, &mut sink);
     let mut findings = sink.findings;
     findings.sort_by(|a, b| {

@@ -1,0 +1,19 @@
+# One rule per job of prometheus.yaml: a target that is not there at all has no
+# `up` series, so RshTargetDown (rsh-alerts.rules.yaml) says nothing about it.
+groups:
+  - name: rsh-targets
+    rules:
+      - alert: RshTargetMissing
+        expr: 'absent(up{job="rsh-farm"})'
+        for: 5m
+        labels: { severity: critical, job: rsh-farm }
+        annotations:
+          summary: "Prometheus has no rsh-farm target: nothing of it is scraped"
+          runbook: deploy/runbooks/missing-signal.md
+      - alert: RshTargetMissing
+        expr: 'absent(up{job="rsh-workers"})'
+        for: 5m
+        labels: { severity: critical, job: rsh-workers }
+        annotations:
+          summary: "Prometheus has no rsh-workers target: nothing of it is scraped"
+          runbook: deploy/runbooks/missing-signal.md

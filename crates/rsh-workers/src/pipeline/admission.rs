@@ -6,7 +6,7 @@
 //! bus is asked to redeliver it later (negative acknowledgement with delay). On its last allowed
 //! delivery a message is admitted anyway — fairness never dead-letters anything.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -59,6 +59,10 @@ pub(crate) struct Queued {
     pub payload: Bytes,
     pub origin: Origin,
     pub producer: String,
+    /// When the bus stored it, Unix milliseconds.
+    pub stamp_ms: Option<i64>,
+    /// See [`WorkItem::replayed`](crate::item::WorkItem::replayed).
+    pub replayed: bool,
 }
 
 struct Bucket {
@@ -92,6 +96,8 @@ pub(crate) struct Admission {
     rr: VecDeque<String>,
     total: usize,
     total_bytes: usize,
+    /// (bus stamp, ticket) of everything queued.
+    stamps: BTreeSet<(i64, u64)>,
     buckets: HashMap<String, Bucket>,
 }
 
@@ -103,6 +109,7 @@ impl Admission {
             rr: VecDeque::new(),
             total: 0,
             total_bytes: 0,
+            stamps: BTreeSet::new(),
             buckets: HashMap::new(),
         }
     }
@@ -113,6 +120,12 @@ impl Admission {
 
     pub fn room(&self) -> usize {
         self.cfg.max_queued.max(1).saturating_sub(self.total)
+    }
+
+    /// The oldest bus stamp queued. Producers are served in turn, so it can be much older than
+    /// what [`Admission::pop`] returns next.
+    pub fn oldest_ms(&self) -> Option<i64> {
+        self.stamps.first().map(|(ms, _)| *ms)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -195,6 +208,9 @@ impl Admission {
     pub fn push(&mut self, q: Queued) {
         self.total = self.total.saturating_add(1);
         self.total_bytes = self.total_bytes.saturating_add(q.payload.len());
+        if let Some(ms) = q.stamp_ms {
+            self.stamps.insert((ms, q.ticket));
+        }
         let producer = q.producer.clone();
         let queue = self.queues.entry(producer.clone()).or_default();
         if queue.is_empty() {
@@ -224,6 +240,9 @@ impl Admission {
         }
         self.total = self.total.saturating_sub(1);
         self.total_bytes = self.total_bytes.saturating_sub(q.payload.len());
+        if let Some(ms) = q.stamp_ms {
+            self.stamps.remove(&(ms, q.ticket));
+        }
         Some(q)
     }
 
@@ -247,6 +266,8 @@ mod tests {
             payload: Bytes::from_static(b"x"),
             origin: Origin::default(),
             producer: p.to_owned(),
+            stamp_ms: i64::try_from(t).ok(),
+            replayed: false,
         }
     }
 
@@ -264,7 +285,9 @@ mod tests {
         // Last delivery: admitted anyway.
         assert_eq!(a.check("flood", 4), None);
         a.push(q(10, "quiet"));
+        assert_eq!(a.oldest_ms(), Some(0));
         let order: Vec<u64> = std::iter::from_fn(|| a.pop().map(|q| q.ticket)).collect();
         assert_eq!(order, vec![0, 10, 1]);
+        assert_eq!(a.oldest_ms(), None);
     }
 }

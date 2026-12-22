@@ -181,6 +181,13 @@ pub struct WorkItem {
     pub derived: Vec<Derived>,
     /// Pipeline clock (monotonic) when the item was admitted.
     pub admitted_at: Duration,
+    /// Bus time (Unix milliseconds) that this item and all behind it have reached: at most the
+    /// item's own stamp, less while older messages wait at admission or for redelivery.
+    /// `None` without a bus stamp; `i64::MIN` while not known.
+    pub bus_floor_ms: Option<i64>,
+    /// An earlier run of the pipeline may have processed this message already: it came from
+    /// the bus again, and not because this process put it off.
+    pub replayed: bool,
 }
 
 impl WorkItem {
@@ -209,6 +216,8 @@ impl WorkItem {
             annotations: Annotations::default(),
             derived: Vec::new(),
             admitted_at,
+            bus_floor_ms: None,
+            replayed: false,
         }
     }
 
@@ -226,6 +235,8 @@ impl WorkItem {
             annotations: Annotations::default(),
             derived,
             admitted_at: Duration::ZERO,
+            bus_floor_ms: None,
+            replayed: false,
         }
     }
 

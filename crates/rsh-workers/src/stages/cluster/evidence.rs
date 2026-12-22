@@ -405,6 +405,10 @@ pub struct Window {
     pub first_ms: u64,
     /// Last event time.
     pub last_ms: u64,
+    /// Latest arrival (bus time): the window waits for its close from then on. Absent in
+    /// snapshots written before it was kept.
+    #[serde(default)]
+    pub arrived_ms: u64,
     /// Evidence values (deduplicated, bounded).
     pub pieces: Vec<Piece>,
     /// Activity.

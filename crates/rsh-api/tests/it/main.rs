@@ -14,11 +14,15 @@
 
 mod admin;
 mod auth;
+mod binary;
 mod common;
 mod contract;
+mod delivery;
 mod detection;
 mod dev_key;
+mod feeds;
 mod fleet;
+mod inventory;
 mod limits;
 mod matrix;
 mod mod_actors;
@@ -39,6 +43,8 @@ mod mod_sharing;
 mod mod_world;
 mod pipeline;
 mod props;
+mod rules_lint;
+mod sealing;
 mod sessions;
 mod smoke;
 
@@ -50,10 +56,14 @@ mod store {
     mod auth;
     #[path = "../common/mod.rs"]
     mod common;
+    #[path = "../delivery.rs"]
+    pub(crate) mod delivery;
     #[path = "../detection.rs"]
     mod detection;
     #[path = "../dev_key.rs"]
     mod dev_key;
+    #[path = "../feeds.rs"]
+    pub(crate) mod feeds;
     #[path = "../fleet.rs"]
     mod fleet;
     #[path = "../limits.rs"]
@@ -71,11 +81,11 @@ mod store {
     #[path = "../mod_credentials.rs"]
     mod mod_credentials;
     #[path = "../mod_detection.rs"]
-    mod mod_detection;
+    pub(crate) mod mod_detection;
     #[path = "../mod_exploits.rs"]
     mod mod_exploits;
     #[path = "../mod_fleet.rs"]
-    mod mod_fleet;
+    pub(crate) mod mod_fleet;
     #[path = "../mod_honeytokens.rs"]
     mod mod_honeytokens;
     #[path = "../mod_live.rs"]
@@ -99,4 +109,5 @@ mod store {
 
     mod adapters;
     pub(crate) mod docker;
+    mod evidence;
 }

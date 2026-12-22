@@ -33,10 +33,21 @@ fidelity_gate:
   detector_hits: 0
   consistency_contradictions: 0
   measured:
-    tool_parity: 0.97
-    byte_parity: 0.93
-    detector_hits: 0
-    run: diff-illustrative-1
+    at: "2026-01-20T00:00:00Z"
+    by: hand-written
+    content_sha256: "4f5e132ce43123241dcb6a5a4e96d11f730e511992d53301b1b1485d81cf048f"
+    references:
+      - { id: lab/illustrative-gateway-4.2.1, captured: "2026-01-15T00:00:00Z" }
+    corpus:
+      - { set: corpus-illustrative, version: 1, sha256: "1111111111111111111111111111111111111111111111111111111111111111", probes: 100, replayed: 100, passed: 93, repetitions: 5 }
+    checks:
+      bytes: { state: passed, value: 0.93, detail: "93/100 probes byte-identical" }
+      tools: { state: passed, value: 0.97 }
+      detectors: { state: passed, value: 0 }
+      consistency: { state: passed, value: 0 }
+      fingerprints: { state: not_measured }
+      timing: { state: not_measured }
+    not_measured: [fingerprints, timing]
 
 encoders:
   xml_attr:

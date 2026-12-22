@@ -50,6 +50,7 @@ pub(super) fn check(w: &World, sink: &mut Sink) {
     let trees = ids(sink, "file_trees", &c.file_trees, |t| t.id.as_str());
     ids(sink, "cms_sites", &c.cms_sites, |s| s.id.as_str());
     ids(sink, "device_configs", &c.device_configs, |d| d.id.as_str());
+    ids(sink, "dns_zones", &c.dns_zones, |z| z.id.as_str());
     ids(sink, "directory", &c.directory, |d| d.dn.as_str());
     ids(sink, "shells", &c.shells, |s| s.id.as_str());
     let streams = ids(sink, "log_streams", &c.log_streams, |l| l.id.as_str());
@@ -491,6 +492,17 @@ pub(super) fn check(w: &World, sink: &mut Sink) {
             );
         }
     }
+    for z in &c.dns_zones {
+        if let Some(h) = &z.host {
+            dangling(
+                sink,
+                &hosts,
+                "host",
+                h.as_str(),
+                path("dns_zones", &z.id, "host"),
+            );
+        }
+    }
     for d in &c.device_configs {
         let at = |f: &str| path("device_configs", &d.id, f);
         dangling(sink, &hosts, "host", d.host.as_str(), at("host"));
@@ -552,6 +564,37 @@ pub(super) fn check(w: &World, sink: &mut Sink) {
         for p in &d.policies {
             if let Some(by) = &p.created_by {
                 dangling(sink, &people, "person", by.as_str(), at("policies"));
+            }
+        }
+        for v in &d.vlans {
+            dangling(sink, &subnets, "subnet", v.subnet.as_str(), at("vlans"));
+        }
+        for a in &d.addresses6 {
+            if let Some(h) = &a.host {
+                dangling(sink, &hosts, "host", h.as_str(), at("addresses6"));
+            }
+            if let Some(s) = &a.subnet {
+                dangling(sink, &subnets, "subnet", s.as_str(), at("addresses6"));
+            }
+        }
+        let objects6: BTreeSet<&str> = d
+            .addresses6
+            .iter()
+            .map(|a| a.name.as_str())
+            .chain(d.address_groups6.iter().map(|g| g.name.as_str()))
+            .chain(std::iter::once("all"))
+            .collect();
+        for g in &d.address_groups6 {
+            for m in &g.members {
+                dangling(sink, &objects6, "address object", m, at("address_groups6"));
+            }
+        }
+        for p in &d.policies6 {
+            for name in p.src.iter().chain(&p.dst) {
+                dangling(sink, &objects6, "address object", name, at("policies6"));
+            }
+            if let Some(by) = &p.created_by {
+                dangling(sink, &people, "person", by.as_str(), at("policies6"));
             }
         }
         if let Some(s) = &d.snmp {

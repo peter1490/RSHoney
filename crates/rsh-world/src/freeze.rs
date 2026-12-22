@@ -182,6 +182,7 @@ const COLLECTIONS: &[(&str, &str)] = &[
     ("content.shells", "id"),
     ("content.log_streams", "id"),
     ("content.log_segments", "id"),
+    ("content.dns_zones", "id"),
     ("tokens.slots", "id"),
     ("tokens.placements", "slot"),
     ("imported", "id"),

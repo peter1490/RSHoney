@@ -102,9 +102,10 @@ impl Lane {
             };
             let out = match msg {
                 Msg::Item(item) => LaneOut::Items(self.process(*item).await),
-                Msg::Tick { seq } => LaneOut::Tick {
+                Msg::Tick { seq, floor } => LaneOut::Tick {
                     seq,
-                    items: self.tick(seq).await,
+                    floor,
+                    items: self.tick(seq, floor).await,
                 },
                 Msg::Barrier(b) => {
                     self.before_snapshot(b.id);
@@ -194,7 +195,7 @@ impl Lane {
         list.into_iter().map(|(i, _)| i).collect()
     }
 
-    async fn tick(&mut self, seq: u64) -> Vec<WorkItem> {
+    async fn tick(&mut self, seq: u64, floor: i64) -> Vec<WorkItem> {
         let mut list: Vec<(WorkItem, usize)> = Vec::new();
         for s in 0..self.stages.len() {
             let mut next = Vec::with_capacity(list.len());
@@ -212,18 +213,19 @@ impl Lane {
                 next.extend(emitted.into_iter().map(|c| (c, s + 1)));
             }
             list = next;
-            let emitted = self.call_tick(s, seq).await;
+            let emitted = self.call_tick(s, seq, floor).await;
             list.extend(emitted.into_iter().map(|c| (c, s + 1)));
         }
         list.into_iter().map(|(i, _)| i).collect()
     }
 
-    async fn call_tick(&mut self, s: usize, seq: u64) -> Vec<WorkItem> {
+    async fn call_tick(&mut self, s: usize, seq: u64, floor: i64) -> Vec<WorkItem> {
         let Some(st) = self.stages.get_mut(s) else {
             return Vec::new();
         };
         st.stats.ticks.fetch_add(1, Ordering::Relaxed);
         let mut cx = StageContext::new(st.spec.name, self.info, &self.env, &self.metrics, seq);
+        cx.tick_floor_ms = floor;
         let res = tokio::time::timeout(
             st.spec.budget.saturating_mul(4),
             AssertUnwindSafe(st.inst.on_tick(&mut cx)).catch_unwind(),

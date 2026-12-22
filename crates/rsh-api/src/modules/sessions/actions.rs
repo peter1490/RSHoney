@@ -46,7 +46,7 @@ use crate::ids::{FeedEntryId, LabReplayId, PinId, RuleDraftId};
 use crate::macros::api_enum;
 use crate::modules::detection::drafts::{DraftFormat, DraftSource, DraftSpec, create_draft};
 use crate::modules::detection::routing::{Cidr, KnownScanner, cidr_contains, parse_cidr};
-use crate::modules::live::pins::{Pin, PinTargetKind, create_pin};
+use crate::modules::live::pins::{Pin, PinNotifier, PinTargetKind, create_pin};
 use crate::modules::shared::Stored;
 use crate::modules::sharing::model::{AllowEntry, AllowKind};
 use crate::store::Repository;
@@ -940,6 +940,7 @@ async fn replay_in_lab(
         requested_at: ctx.now(),
         reason,
     };
+    let queue = ctx.port::<dyn LabReplayQueue>()?;
     ctx.audit(audit_for(
         action,
         id,
@@ -947,7 +948,7 @@ async fn replay_in_lab(
     ))
     .await?;
     let rid = req.id;
-    ctx.port::<dyn LabReplayQueue>()?
+    queue
         .enqueue(req)
         .await
         .map_err(port_down)?;
@@ -1101,6 +1102,7 @@ async fn watch(
     text("reason", body.reason.as_ref(), 500, false)?;
     let note = text("note", body.note.as_ref(), 500, false)?;
     session(ctx, id).await?;
+    ctx.port::<dyn PinNotifier>()?;
     ctx.audit(audit_for(action, id, json!({}))).await?;
     let pin = create_pin(
         ctx,
@@ -1156,13 +1158,13 @@ async fn control(
         cmd.twin_pool = policy.pool.clone();
         cmd.max_session_seconds = Some(policy.max_session_seconds);
     }
+    let port = ctx.port::<dyn SessionControl>()?;
     ctx.audit(audit_for(
         action,
         id,
         json!({ "decoy": cmd.decoy_id, "twin_pool": cmd.twin_pool }),
     ))
     .await?;
-    let port = ctx.port::<dyn SessionControl>()?;
     let outcome = if action == SessionAction::EndSession {
         port.end(cmd).await
     } else {

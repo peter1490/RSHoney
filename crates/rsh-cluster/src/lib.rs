@@ -56,10 +56,13 @@ mod profile;
 mod sketch;
 mod source;
 mod store;
+mod strands;
 
 pub use actors::{ActorRecord, ActorStatus, LineageKind, LineageRecord, Note};
 pub use behaviour::{BehaviourSketch, SketchParams, TIMING_BUCKETS};
-pub use campaign::{CampaignActor, CampaignRole, CampaignView, Participation, Resumption, Theme};
+pub use campaign::{
+    CampaignActor, CampaignRole, CampaignView, Facts, Participation, Resumption, Theme,
+};
 pub use config::{
     ArtifactRule, BehaviourRule, CONFIG_SCHEMA, CampaignRule, ClusterConfig, ClusteringRule,
     ConfigError, FingerprintRule, FrequencySketchConfig, HoneytokenRule, InfrastructureRule,

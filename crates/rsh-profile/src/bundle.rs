@@ -11,12 +11,13 @@ use serde::de::DeserializeOwned;
 
 use crate::compile::{CompileInput, PackInput, compile, valid_id};
 use crate::error::{BundleError, Diagnostic, Location, Severity};
+use crate::gate::{GatePolicy, GateReport};
 use crate::generators::{GeneratorRegistry, sha256_hex};
 use crate::hooks::SignatureVerifier;
 use crate::model::CompiledProfile;
 use crate::spec::{
-    FidelityGateSpec, FlowSpec, InterimFileSpec, MANIFEST_FORMAT, ManifestEntry, ManifestSpec,
-    PackSpec, ProfileSpec, RouteFileSpec, SignatureSpec, SurfaceSpec,
+    FlowSpec, InterimFileSpec, MANIFEST_FORMAT, ManifestEntry, ManifestSpec, PackSpec, ProfileSpec,
+    RouteFileSpec, SignatureSpec, SurfaceSpec,
 };
 
 /// Options of [`Bundle::load_dir`] and [`Bundle::from_files`].
@@ -89,6 +90,8 @@ pub enum SignatureStatus {
 pub enum GateStatus {
     /// The bundle carries no measurement.
     NotMeasured,
+    /// A required check ran over only part of its probes.
+    Incomplete,
     Passed,
     /// The measurement misses these thresholds.
     Failed(Vec<String>),
@@ -107,6 +110,7 @@ pub struct HandlerModule {
 pub struct Bundle {
     spec: ProfileSpec,
     digest: String,
+    content_sha256: String,
     signature: SignatureStatus,
     blobs: BTreeMap<String, Bytes>,
     handlers: BTreeMap<String, HandlerModule>,
@@ -355,42 +359,6 @@ pub fn write_manifest(root: &Path) -> Result<ManifestSpec, BundleError> {
         )
     })?;
     Ok(manifest)
-}
-
-fn gate_status(g: &FidelityGateSpec) -> GateStatus {
-    let Some(m) = &g.measured else {
-        return GateStatus::NotMeasured;
-    };
-    let mut failed = Vec::new();
-    if m.tool_parity < g.tool_parity {
-        failed.push(format!("tool_parity {} < {}", m.tool_parity, g.tool_parity));
-    }
-    if m.byte_parity < g.byte_parity {
-        failed.push(format!("byte_parity {} < {}", m.byte_parity, g.byte_parity));
-    }
-    if m.detector_hits > g.detector_hits {
-        failed.push(format!(
-            "detector_hits {} > {}",
-            m.detector_hits, g.detector_hits
-        ));
-    }
-    if m.consistency_contradictions > g.consistency_contradictions {
-        failed.push(format!(
-            "consistency_contradictions {} > {}",
-            m.consistency_contradictions, g.consistency_contradictions
-        ));
-    }
-    if g.fingerprints_equal && !m.fingerprints_equal {
-        failed.push("fingerprints differ".into());
-    }
-    if g.timing_test && !m.timing_test {
-        failed.push("timing test failed".into());
-    }
-    if failed.is_empty() {
-        GateStatus::Passed
-    } else {
-        GateStatus::Failed(failed)
-    }
 }
 
 impl Bundle {
@@ -702,11 +670,21 @@ impl Bundle {
             });
         }
 
-        let gate = gate_status(&profile.fidelity_gate);
-        if opts.require_gate_pass && gate != GateStatus::Passed {
+        let content_sha256 = crate::gate::content_digest_of(&files, &profile)
+            .map_err(|e| BundleError::single(Location::new("profile.yaml", ""), e))?;
+        let gate = crate::gate::evaluate(
+            &profile.fidelity_gate,
+            &content_sha256,
+            &GatePolicy::of_profile(&profile.fidelity_gate),
+        );
+        if opts.require_gate_pass && !gate.passed() {
             return Err(BundleError::single(
                 Location::new("profile.yaml", "fidelity_gate"),
-                format!("fidelity gate not passed: {gate:?}"),
+                format!(
+                    "fidelity gate not passed: {:?}: {}",
+                    gate.status,
+                    gate.reasons().join("; ")
+                ),
             ));
         }
 
@@ -729,6 +707,7 @@ impl Bundle {
         Ok(Bundle {
             spec: profile,
             digest,
+            content_sha256,
             signature,
             blobs,
             handlers,
@@ -758,9 +737,22 @@ impl Bundle {
         &self.signature
     }
 
-    /// Fidelity gate state.
+    /// The digest of the content a gate measurement applies to (see
+    /// [`crate::content_digest`]).
+    pub fn content_sha256(&self) -> &str {
+        &self.content_sha256
+    }
+
+    /// Fidelity gate state under the bundle's own thresholds.
     pub fn gate_status(&self) -> GateStatus {
-        gate_status(&self.spec.fidelity_gate)
+        self.gate_verdict(&GatePolicy::of_profile(&self.spec.fidelity_gate))
+            .status
+    }
+
+    /// The verdict of the bundle for a caller that names the checks it requires (and their
+    /// thresholds): a check that did not run, or ran over other content, is not passed.
+    pub fn gate_verdict(&self, policy: &GatePolicy) -> GateReport {
+        crate::gate::evaluate(&self.spec.fidelity_gate, &self.content_sha256, policy)
     }
 
     /// Surfaces.

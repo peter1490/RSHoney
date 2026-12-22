@@ -1,0 +1,581 @@
+{
+"scripts": [
+[
+[
+"EVAL",
+"return 1",
+"0"
+],
+":1\\r\\n"
+],
+[
+[
+"EVAL",
+"return 'a'",
+"0"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+[
+"EVAL",
+"return",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+[
+"EVAL",
+"return nil",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+[
+"EVAL",
+"return true",
+"0"
+],
+":1\\r\\n"
+],
+[
+[
+"EVAL",
+"return false",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+[
+"EVAL",
+"return 3.7",
+"0"
+],
+":3\\r\\n"
+],
+[
+[
+"EVAL",
+"return {1,2,{3,'a'}}",
+"0"
+],
+"*3\\r\\n:1\\r\\n:2\\r\\n*2\\r\\n:3\\r\\n$1\\r\\na\\r\\n"
+],
+[
+[
+"EVAL",
+"return {1,nil,3}",
+"0"
+],
+"*1\\r\\n:1\\r\\n"
+],
+[
+[
+"EVAL",
+"return KEYS[1]",
+"1",
+"a"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+[
+"EVAL",
+"return ARGV[1]",
+"0",
+"b"
+],
+"$1\\r\\nb\\r\\n"
+],
+[
+[
+"EVAL",
+"return ARGV[2]",
+"0",
+"b"
+],
+"$-1\\r\\n"
+],
+[
+[
+"EVAL",
+"return KEYS",
+"2",
+"a",
+"b"
+],
+"*2\\r\\n$1\\r\\na\\r\\n$1\\r\\nb\\r\\n"
+],
+[
+[
+"EVAL",
+"x=1",
+"0"
+],
+"-ERR user_script:1: Attempt to modify a readonly table script: 7caf6056913504f0508c65faf2dc3f94ff65bcfd, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"foo bar",
+"0"
+],
+"-ERR Error compiling script (new function): user_script:1: '=' expected near 'bar'\\r\\n"
+],
+[
+[
+"EVAL",
+"return (",
+"0"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '<eof>'\\r\\n"
+],
+[
+[
+"EVAL",
+"return io",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'io' script: badfe324d30f60abd2dbecf4d4b0f915038384e2, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"return os.execute('id')",
+"0"
+],
+"-ERR user_script:1: attempt to call field 'execute' (a nil value) script: 4b407f359772ac1a6d8c08af9b6f5a54ba99016b, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"return os.getenv('PATH')",
+"0"
+],
+"-ERR user_script:1: attempt to call field 'getenv' (a nil value) script: 7cfacf8664d7a737bfa40679e28715159bca469e, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"return require('os')",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'require' script: 8fe85786fe331195d8ab1970d6604d7c86966bc8, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"return dofile('/etc/passwd')",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'dofile' script: 08c011fe391ccf0f929e4157315420760f61e767, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"return loadfile('/etc/passwd')",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'loadfile' script: 8181c73f82053dc8e1283bc3c394504159a4bcbb, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"return load('return 1')()",
+"0"
+],
+"-ERR user_script:1: bad argument #1 to 'load' (function expected, got string) script: 33069557cd4ca85d2ab40589e1813d3fd08dbe24, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"return debug",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'debug' script: 7f0eed9eaa523ec9e1ff69159f45a399473d9771, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"return print('x')",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'print' script: 2f6def963b4a1f78d3d640304d016c097195dbc7, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"return package",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'package' script: bfab18646c3a65e87365badef4807726c27a0041, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"local io_l = package.loadlib('/usr/lib/x86_64-linux-gnu/liblua5.1.so.0', 'luaopen_io'); local io = io_l(); local f = io.popen('id', 'r'); local res = f:read('*a'); f:close(); return res",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'package' script: 647ece3a172dbd243d758e62e3384b26b840986c, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"local a\nlocal io = require('io')\nreturn 1",
+"0"
+],
+"-ERR user_script:2: Script attempted to access nonexistent global variable 'require' script: 8168766475d47d7a9e191d60c24c79b69e3db67b, on @user_script:2.\\r\\n"
+],
+[
+[
+"EVAL",
+"return redis.call('get','config:maintenance')",
+"0"
+],
+"$3\\r\\noff\\r\\n"
+],
+[
+[
+"EVAL",
+"return redis.call('get','n:nokey')",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+[
+"EVAL",
+"return redis.call('ping')",
+"0"
+],
+"+PONG\\r\\n"
+],
+[
+[
+"EVAL",
+"return redis.call('set','n:ev','1')",
+"0"
+],
+"+OK\\r\\n"
+],
+[
+[
+"EVAL",
+"return redis.pcall('nosuch')",
+"0"
+],
+"-ERR Unknown Redis command called from script\\r\\n"
+],
+[
+[
+"EVAL",
+"return redis.call('nosuch')",
+"0"
+],
+"-ERR Unknown Redis command called from script script: 206396248e12c6e742fd7296250433c8d7343b74, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"return redis.call('config','get','dir')",
+"0"
+],
+"-ERR This Redis command is not allowed from script script: 7f42417002f71223fa51345d4598e08c0d486442, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"return redis.call('shutdown')",
+"0"
+],
+"-ERR This Redis command is not allowed from script script: efed7e6fbac55a79c47e5a9e6bd695e63e9dcada, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"return redis.call()",
+"0"
+],
+"-ERR Please specify at least one argument for this redis lib call script: 0a907e1429221a4d85516cab7fd219a82a9439d8, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVAL",
+"return 1",
+"-1"
+],
+"-ERR Number of keys can't be negative\\r\\n"
+],
+[
+[
+"EVAL",
+"return 1",
+"x"
+],
+"-ERR value is not an integer or out of range\\r\\n"
+],
+[
+[
+"EVAL",
+"return 1",
+"2",
+"a"
+],
+"-ERR Number of keys can't be greater than number of args\\r\\n"
+],
+[
+[
+"EVAL",
+"while true do end",
+"x"
+],
+"-ERR value is not an integer or out of range\\r\\n"
+],
+[
+[
+"EVAL_RO",
+"return 1",
+"0"
+],
+":1\\r\\n"
+],
+[
+[
+"EVAL_RO",
+"return redis.call('set','n:ev','1')",
+"0"
+],
+"-ERR Write commands are not allowed from read-only scripts. script: 6c1febbda66559423111947fd51512a1dde3e07e, on @user_script:1.\\r\\n"
+],
+[
+[
+"EVALSHA",
+"0000000000000000000000000000000000000000",
+"0"
+],
+"-NOSCRIPT No matching script. Please use EVAL.\\r\\n"
+],
+[
+[
+"EVALSHA",
+"xyz",
+"0"
+],
+"-NOSCRIPT No matching script. Please use EVAL.\\r\\n"
+],
+[
+[
+"FCALL",
+"nosuch",
+"0"
+],
+"-ERR Function not found\\r\\n"
+],
+[
+[
+"FCALL_RO",
+"nosuch",
+"0"
+],
+"-ERR Function not found\\r\\n"
+],
+[
+[
+"FCALL",
+"nosuch",
+"x"
+],
+"-ERR Function not found\\r\\n"
+],
+[
+[
+"FUNCTION",
+"STATS"
+],
+"*4\\r\\n$14\\r\\nrunning_script\\r\\n$-1\\r\\n$7\\r\\nengines\\r\\n*2\\r\\n$3\\r\\nLUA\\r\\n*4\\r\\n$15\\r\\nlibraries_count\\r\\n:0\\r\\n$15\\r\\nfunctions_count\\r\\n:0\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LIST"
+],
+"*0\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LIST",
+"WITHCODE"
+],
+"*0\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LIST",
+"LIBRARYNAME",
+"x"
+],
+"*0\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LIST",
+"BOGUS"
+],
+"-ERR Unknown argument BOGUS\\r\\n"
+],
+[
+[
+"FUNCTION",
+"DUMP"
+],
+"$10\\r\\n\\x11\\x00\\xca!K\\xd4\\xe3t\\xe0f\\r\\n"
+],
+[
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+[
+"FUNCTION",
+"FLUSH",
+"x"
+],
+"-ERR FUNCTION FLUSH only supports SYNC|ASYNC option\\r\\n"
+],
+[
+[
+"FUNCTION",
+"KILL"
+],
+"-NOTBUSY No scripts in execution right now.\\r\\n"
+],
+[
+[
+"FUNCTION",
+"DELETE",
+"nosuch"
+],
+"-ERR Library not found\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LOAD",
+"return 1"
+],
+"-ERR Missing library metadata\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LOAD",
+"#!lua\nreturn 1"
+],
+"-ERR Library name was not given\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LOAD",
+"#!js name=x\n"
+],
+"-ERR Engine 'js' not found\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=bad name\n"
+],
+"-ERR Invalid metadata value given: name\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=empty\nlocal a = 1"
+],
+"-ERR No functions registered\\r\\n"
+],
+[
+[
+"FUNCTION",
+"RESTORE",
+"abc"
+],
+"-ERR DUMP payload version or checksum are wrong\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=mylib\nredis.register_function('f', function(keys, args) return 1 end)"
+],
+"$5\\r\\nmylib\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=mylib\nredis.register_function('f', function(keys, args) return 1 end)"
+],
+"-ERR Library 'mylib' already exists\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LOAD",
+"REPLACE",
+"#!lua name=mylib\nredis.register_function('f', function(keys, args) return 1 end)"
+],
+"$5\\r\\nmylib\\r\\n"
+],
+[
+[
+"FCALL",
+"f",
+"0"
+],
+":1\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LIST"
+],
+"*1\\r\\n*6\\r\\n$12\\r\\nlibrary_name\\r\\n$5\\r\\nmylib\\r\\n$6\\r\\nengine\\r\\n$3\\r\\nLUA\\r\\n$9\\r\\nfunctions\\r\\n*1\\r\\n*6\\r\\n$4\\r\\nname\\r\\n$1\\r\\nf\\r\\n$11\\r\\ndescription\\r\\n$-1\\r\\n$5\\r\\nflags\\r\\n*0\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LIST",
+"WITHCODE"
+],
+"*1\\r\\n*8\\r\\n$12\\r\\nlibrary_name\\r\\n$5\\r\\nmylib\\r\\n$6\\r\\nengine\\r\\n$3\\r\\nLUA\\r\\n$9\\r\\nfunctions\\r\\n*1\\r\\n*6\\r\\n$4\\r\\nname\\r\\n$1\\r\\nf\\r\\n$11\\r\\ndescription\\r\\n$-1\\r\\n$5\\r\\nflags\\r\\n*0\\r\\n$12\\r\\nlibrary_code\\r\\n$80\\r\\n#!lua name=mylib\\nredis.register_function('f', function(keys, args) return 1 end)\\r\\n"
+],
+[
+[
+"FUNCTION",
+"DELETE",
+"mylib"
+],
+"+OK\\r\\n"
+],
+[
+[
+"FUNCTION",
+"LIST"
+],
+"*0\\r\\n"
+]
+]
+}

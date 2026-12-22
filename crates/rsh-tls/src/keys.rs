@@ -123,6 +123,14 @@ impl PrivateKey {
         Ok(doc.as_bytes().to_vec())
     }
 
+    /// 32 bytes that only the holder of this key can compute, the same for the same key and
+    /// `label`. For values that look public but must not be predictable from the certificate
+    /// and must survive a restart (ticket key names).
+    pub(crate) fn derived(&self, label: &[u8]) -> Vec<u8> {
+        let secret = self.to_pkcs8_der().unwrap_or_default();
+        crate::crypto::hmac(HashAlg::Sha256, &secret, &[label])
+    }
+
     /// The `SubjectPublicKeyInfo` DER of the public key.
     pub fn public_key_spki_der(&self) -> Result<Vec<u8>, KeyError> {
         let doc = match self {
@@ -167,6 +175,15 @@ impl PrivateKey {
             PrivateKey::Rsa(k) => k.size().saturating_mul(8),
             PrivateKey::EcdsaP256(_) => 256,
             PrivateKey::EcdsaP384(_) => 384,
+        }
+    }
+
+    /// The named group an ECDSA key lies on.
+    pub(crate) fn curve(&self) -> Option<u16> {
+        match self {
+            PrivateKey::Rsa(_) => None,
+            PrivateKey::EcdsaP256(_) => Some(crate::kx::GROUP_P256),
+            PrivateKey::EcdsaP384(_) => Some(crate::kx::GROUP_P384),
         }
     }
 

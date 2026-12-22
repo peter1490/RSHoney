@@ -1,14 +1,20 @@
 #!/bin/sh
-# Writes the swanctl configuration given in $SWANCTL_CONF, starts charon, loads the
-# configuration and initiates connection "rsh" once. Everything goes to stdout.
+# Runs one initiation of connection "rsh" and prints everything, charon's log included.
+# The test passes this script as the container's command (tests/swan/mod.rs), so an image built
+# earlier needs only to hold strongSwan. Environment:
+#   SWANCTL_CONF  contents of swanctl.conf.d/rsh.conf
+#   CHARON_EXTRA  extra lines of the charon {} section of strongswan.conf
+#   SETUP         shell commands that write certificates and keys under /etc/swanctl
 set -u
+eval "${SETUP:-}"
 printf '%s\n' "$SWANCTL_CONF" > /etc/swanctl/conf.d/rsh.conf
-cat > /etc/strongswan.d/rsh.conf <<'CONF'
+cat > /etc/strongswan.d/rsh.conf <<CONF
 charon {
   # The initiator side of the aggressive-mode test only; this image is a test tool.
   i_dont_care_about_security_and_use_aggressive_mode_psk = yes
   retransmit_tries = 1
   retransmit_timeout = 2.0
+  ${CHARON_EXTRA:-}
   filelog {
     stdout {
       path = /dev/stdout

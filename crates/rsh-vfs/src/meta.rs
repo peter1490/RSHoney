@@ -183,6 +183,10 @@ pub struct Metadata {
     /// security descriptor, a POSIX ACL); permission checks use `mode` and `attributes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security: Option<SecurityDescriptor>,
+    /// The actor that stored `security`: in a shared world it counts against that actor's
+    /// share ([`crate::Limits::max_security_bytes_per_actor`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_by: Option<String>,
 }
 
 impl Metadata {

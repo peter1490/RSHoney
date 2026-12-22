@@ -150,6 +150,7 @@ mod tests {
             target: None,
             rdev: None,
             inode: 1,
+            attributes: None,
         }
     }
 

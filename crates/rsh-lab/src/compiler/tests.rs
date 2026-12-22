@@ -120,6 +120,7 @@ fn route(id: &str, target: &str, status: &str) -> RouteSpec {
         handoff: false,
         evidence: None,
         before_body: None,
+        forms: Vec::new(),
     }
 }
 

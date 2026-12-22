@@ -61,7 +61,10 @@ pub use backtest::{
 pub use calendar::{CalendarSpec, DayOfWeek};
 pub use condition::{Condition, EvalCtx};
 pub use config::{EngineConfig, Limits, Quiet};
-pub use engine::{Engine, EngineSnapshot, EngineStats, RestoreReport, RuleStats};
+pub use engine::{
+    ConfigDocument, Engine, EngineSnapshot, EngineStats, MAX_DOCUMENT_BYTES, ReloadReport,
+    RestoreReport, RuleStats,
+};
 pub use error::{ConfigError, LoadError, LoadIssue, SnapshotError, StateError};
 pub use route::DestinationSpec;
 pub use rule::{FireMode, Rule, RuleKind, RulePack};
@@ -75,6 +78,7 @@ pub use suppress::{
     SuppressionReport,
 };
 pub use throttle::{
-    DestinationStats, Digest, DigestItem, DigestReason, DigestSpec, Overflow, RateLimitSpec,
+    DestinationStats, Digest, DigestItem, DigestReason, DigestSpec, MAX_SLIDING, Overflow,
+    RateLimitSpec, RateWindow,
 };
 pub use time::{Millis, Timestamp};

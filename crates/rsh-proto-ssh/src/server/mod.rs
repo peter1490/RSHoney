@@ -48,6 +48,8 @@ pub(crate) mod msg {
     pub const USERAUTH_PK_OK: u8 = 60;
     pub const USERAUTH_INFO_REQUEST: u8 = 60;
     pub const USERAUTH_INFO_RESPONSE: u8 = 61;
+    pub const USERAUTH_GSSAPI_RESPONSE: u8 = 60;
+    pub const USERAUTH_GSSAPI_ERRTOK: u8 = 65;
     pub const GLOBAL_REQUEST: u8 = 80;
     pub const REQUEST_SUCCESS: u8 = 81;
     pub const REQUEST_FAILURE: u8 = 82;
@@ -88,8 +90,15 @@ pub(crate) struct AuthState {
     pub failures: u32,
     pub first: Option<(Vec<u8>, Vec<u8>)>,
     pub kbd_pending: Option<auth::KbdPending>,
+    pub gss_pending: Option<auth::GssPending>,
     /// `(username, principal)` once authenticated.
     pub authenticated: Option<(String, String)>,
+    /// The `force-command` of a certificate that authenticated, when the persona applies it.
+    pub forced_command: Option<Vec<u8>>,
+    /// What the certificate that logged in permits, when the persona holds sessions to it.
+    pub permits: Option<crate::userkey::CertificatePermits>,
+    /// Agent forwarding has been granted on a channel of this connection.
+    pub agent_granted: bool,
     pub last_user: Option<String>,
     pub last_service: Option<String>,
 }
@@ -132,6 +141,8 @@ pub(crate) struct Session {
     pub(crate) forwards: Vec<(String, u32)>,
     /// Remote forwards granted with a supply of connections from the caller.
     pub(crate) listeners: Vec<channels::RemoteListener>,
+    /// What the connection's uploads may hold in memory, all together.
+    pub(crate) uploads: crate::UploadBudget,
     // Key exchange.
     pub(crate) kex: KexState,
     pub(crate) our_kexinit: Option<Vec<u8>>,
@@ -186,6 +197,7 @@ impl Session {
             .then(|| activity::Activity::for_persona(&persona));
         let idle_at_start = activity.as_ref().and_then(|a| a.touch(now));
         let (out_tx, out_rx) = mpsc::channel(64);
+        let uploads = crate::UploadBudget::new(persona.limits.max_buffered_uploads);
         let dec = Decoder::new(persona.packet.max_incoming_packet_length);
         let enc = Encoder::new(
             persona.packet.padding_fill,
@@ -212,6 +224,7 @@ impl Session {
             client_extensions: Vec::new(),
             forwards: Vec::new(),
             listeners: Vec::new(),
+            uploads,
             kex: KexState::Idle,
             our_kexinit: None,
             session_id: None,
@@ -259,6 +272,7 @@ impl Session {
             Ok(()) => EndReason::ClientClosed,
             Err(Stop(r)) => r,
         };
+        self.report_unfinished_auth();
         // Best effort: whatever is queued (a DISCONNECT, a line) goes out before closing.
         let _ = self.flush().await;
         let stall = Duration::from_millis(self.persona.limits.write_stall_ms.min(5_000));
@@ -496,6 +510,52 @@ impl Session {
         }
     }
 
+    /// A string as the reference reads it (`violations.embedded_nul`): one NUL at the end is
+    /// not part of it, and a NUL anywhere else makes it unreadable, which `bad` remembers
+    /// (the bytes then come back whole). `what` names the string in the anomaly that records a
+    /// dropped NUL.
+    pub(crate) fn c_string<'a>(&self, what: &str, raw: &'a [u8], bad: &mut bool) -> &'a [u8] {
+        if self.persona.violations.embedded_nul.is_none() {
+            return raw;
+        }
+        let text = raw.strip_suffix(&[0]).unwrap_or(raw);
+        if text.contains(&0) {
+            *bad = true;
+            return raw;
+        }
+        if text.len() < raw.len() {
+            self.emit(SshEvent::Anomaly {
+                kind: AnomalyKind::MalformedMessage,
+                detail: format!("NUL at the end of {what}"),
+            });
+        }
+        text
+    }
+
+    /// Applies `violations.embedded_nul` after [`Session::c_string`] found one.
+    pub(crate) async fn no_embedded_nul(&mut self, bad: bool, what: &str) -> Flow {
+        match self.persona.violations.embedded_nul.clone() {
+            Some(reaction) if bad => {
+                let detail = format!("NUL inside {what}");
+                self.react(AnomalyKind::MalformedMessage, reaction, detail)
+                    .await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Applies `violations.trailing_bytes` when a message goes on after its last field.
+    pub(crate) async fn no_trailing_bytes(&mut self, what: &str, left: usize) -> Flow {
+        match self.persona.violations.trailing_bytes.clone() {
+            Some(reaction) if left > 0 => {
+                let detail = format!("{left} bytes after {what}");
+                self.react(AnomalyKind::MalformedMessage, reaction, detail)
+                    .await
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Shorthand for `react` with a reaction from `persona.violations`.
     pub(crate) async fn violation(
         &mut self,
@@ -646,6 +706,21 @@ impl Session {
                     .and(Err(Stop(EndReason::ServerClosed {
                         reason: "unsupported version".into(),
                     })));
+            }
+            if self
+                .persona
+                .identification
+                .refused_client_software
+                .iter()
+                .any(|p| wildcard_match(p, &self.client_software))
+            {
+                return self
+                    .react(
+                        AnomalyKind::BadIdentification,
+                        Reaction::Close,
+                        format!("refused client software {}", self.client_software),
+                    )
+                    .await;
             }
             self.client_id = text;
             break;
@@ -822,11 +897,14 @@ impl Session {
                             |v| &v.bad_packet_length,
                             format!("packet length {l}"),
                         ),
-                        DecodeError::BadPadding => (
+                        DecodeError::BadPadding(n) if n < 4 => (
                             AnomalyKind::BadPadding,
-                            |v| &v.bad_padding,
-                            "padding".into(),
+                            |v| v.short_padding.as_ref().unwrap_or(&v.bad_padding),
+                            n.to_string(),
                         ),
+                        DecodeError::BadPadding(n) => {
+                            (AnomalyKind::BadPadding, |v| &v.bad_padding, n.to_string())
+                        }
                         DecodeError::Mac => (AnomalyKind::MacError, |v| &v.mac_error, "MAC".into()),
                         DecodeError::Compression => (
                             AnomalyKind::CompressionError,
@@ -892,12 +970,14 @@ impl Session {
                 .await;
         };
         self.current_msg = m;
-        if m != msg::DISCONNECT
-            && let KexState::Negotiated(ctx) = &mut self.kex
-            && ctx.take_ignore_next()
-        {
-            // The client's wrong guess (RFC 4253 §7), whatever its message number.
-            return Ok(());
+        if let Some(reaction) = self.persona.violations.refused_messages.get(&m).cloned() {
+            return self
+                .react(
+                    AnomalyKind::UnknownMessage,
+                    reaction,
+                    format!("message {m}"),
+                )
+                .await;
         }
         let is_kex_msg = m == msg::KEXINIT || m == msg::NEWKEYS || (30..=49).contains(&m);
         if !self.seen_first_kexinit && m != msg::KEXINIT {
@@ -921,6 +1001,19 @@ impl Session {
                     format!("message {m} before key exchange"),
                 )
                 .await;
+        }
+        // The client's wrong guess (RFC 4253 §7). DISCONNECT, IGNORE, UNIMPLEMENTED and DEBUG may
+        // come at any time and are not the guess, except where strict key exchange forbids them.
+        let any_time = if strict_initial {
+            msg::DISCONNECT..=msg::DISCONNECT
+        } else {
+            msg::DISCONNECT..=msg::DEBUG
+        };
+        if !any_time.contains(&m)
+            && let KexState::Negotiated(ctx) = &mut self.kex
+            && ctx.take_ignore_next()
+        {
+            return Ok(());
         }
         if strict_initial && !is_kex_msg && m != msg::DISCONNECT {
             return self
@@ -977,6 +1070,11 @@ impl Session {
             }
             msg::USERAUTH_REQUEST => self.on_userauth_request(payload).await,
             msg::USERAUTH_INFO_RESPONSE => self.on_info_response(payload).await,
+            msg::USERAUTH_GSSAPI_ERRTOK if self.auth.gss_pending.is_some() => {
+                // RFC 4462 §3.9: the client's last word on the attempt, never answered.
+                self.on_gssapi_error_token(&payload);
+                Ok(())
+            }
             msg::GLOBAL_REQUEST..=msg::CHANNEL_FAILURE => {
                 if self.auth.authenticated.is_none() {
                     return self

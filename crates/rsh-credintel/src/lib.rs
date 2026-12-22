@@ -50,9 +50,9 @@ pub use detect::snapshot::{NextKeysSnapshot, SnapshotError};
 pub use detect::{
     AttemptConfig, DETECTOR_SNAPSHOT_VERSION, DedupEntrySnapshot, DefaultCredentialDescriptor,
     DefaultCredentialList, DetectionConfig, DetectorRestoreReport, DetectorSnapshot, DetectorStats,
-    DistributedConfig, FiredSnapshot, RecentSnapshot, ReuseConfig, ReusePairSnapshot,
-    ScopeSnapshot, SimilarityLink, SourceScopeSnapshot, Thresholds, WindowEventSnapshot,
-    WindowSnapshot, WordlistConfig, WordlistSketchSnapshot,
+    DistributedConfig, FiredSnapshot, KeyLaneSnapshot, PublicKeyConfig, RecentSnapshot,
+    ReuseConfig, ReusePairSnapshot, ScopeSnapshot, SimilarityLink, SourceScopeSnapshot, Thresholds,
+    WindowEventSnapshot, WindowSnapshot, WordlistConfig, WordlistSketchSnapshot,
 };
 pub use directory::{
     AccountFlags, DirectoryAccount, DirectoryError, DirectoryLimits, DirectoryMatch,

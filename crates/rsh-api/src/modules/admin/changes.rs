@@ -22,8 +22,9 @@ use serde_json::json;
 
 use super::integrations::{ForwardingOperation, apply_forwarding, forwarding_state};
 use super::settings::{
-    CURRENT, RETENTION_KIND, RetentionSettings, SSO_KIND, SsoSettings, current_retention,
-    current_sso, validate_retention, validate_sso, write_retention, write_sso,
+    CURRENT, RETENTION_KIND, RetentionApplier, RetentionSettings, SSO_KIND, SsoApplier,
+    SsoSettings, current_retention, current_sso, validate_retention, validate_sso, write_retention,
+    write_sso,
 };
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
@@ -241,10 +242,13 @@ async fn check_change(ctx: &Ctx, change: &AdminChange) -> Result<u64, ApiError> 
     match change {
         AdminChange::SsoSettings { settings } => {
             validate_sso(settings)?;
+            // Before anyone is asked to approve what nothing could apply.
+            ctx.port::<dyn SsoApplier>()?;
             Ok(current_sso(ctx).await?.map_or(0, |v| v.revision))
         }
         AdminChange::Retention { settings } => {
             validate_retention(settings)?;
+            ctx.port::<dyn RetentionApplier>()?;
             Ok(current_retention(ctx).await?.map_or(0, |v| v.revision))
         }
         AdminChange::AuditForwarding { integration, .. } => {

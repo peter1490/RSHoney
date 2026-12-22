@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rsh_base::{BoxFuture, Env};
+use rsh_core::Timestamp;
 use rsh_core::ids::Id;
 use rsh_store::state::model::{Setting, User, UserId, kind as sk};
 use rsh_store::state::value::SqlValue;
@@ -270,6 +271,78 @@ where
         }
     }
 
+    /// The first `limit` records by key. One that does not decode is an error, or with
+    /// `readable` logged and left out.
+    async fn scanned(&self, limit: usize, readable: bool) -> Result<Vec<Keyed<V>>, StoreError> {
+        let rows = self
+            .all_rows(self.shared.limits.max_collection_scan)
+            .await?;
+        let mut out = Vec::new();
+        for row in &rows {
+            if row.meta.deleted_at.is_some() {
+                continue;
+            }
+            if let Some((stored, json)) = row_parts(row)
+                && let Some(k) = self.record_key(stored)
+            {
+                let value = match self.decode(k, json) {
+                    Ok(value) => value,
+                    Err(e) if readable => {
+                        tracing::error!(error = %e, "record cannot be read: passed over");
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                out.push((
+                    k.to_owned(),
+                    Versioned {
+                        revision: rev_out(row.meta.revision),
+                        value,
+                    },
+                ));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    /// Up to `limit` records written at or after `at` (strictly after `row` among those
+    /// written at `at`), oldest first: the row's time and identifier, the record's key and
+    /// value (an error for a value that does not decode).
+    pub(crate) async fn written_after(
+        &self,
+        at: Timestamp,
+        row: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<(Timestamp, Uuid, String, Result<V, StoreError>)>, StoreError> {
+        let rows = super::changes::rows_after(
+            self.shared.state.as_ref(),
+            Setting::TABLE,
+            self.range_conds(),
+            at,
+            row,
+            limit,
+        )
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let Some((stored, json)) = row_parts(&r) else {
+                continue;
+            };
+            let Some(key) = self.record_key(stored) else {
+                continue;
+            };
+            out.push((
+                r.meta.created_at,
+                r.id,
+                key.to_owned(),
+                self.decode(key, json),
+            ));
+        }
+        Ok(out)
+    }
+
     async fn write(&self, key: &str, op: Op, value: Option<&V>) -> Result<i64, StoreError> {
         let unit = AuditUnit::current();
         let staged = unit.as_ref().map(|u| u.take()).unwrap_or_default();
@@ -500,30 +573,13 @@ where
     }
 
     fn scan<'a>(&'a self, limit: usize) -> BoxFuture<'a, Result<Vec<Keyed<V>>, StoreError>> {
-        Box::pin(async move {
-            let rows = self
-                .all_rows(self.shared.limits.max_collection_scan)
-                .await?;
-            let mut out = Vec::new();
-            for row in &rows {
-                if row.meta.deleted_at.is_some() {
-                    continue;
-                }
-                if let Some((stored, json)) = row_parts(row)
-                    && let Some(k) = self.record_key(stored)
-                {
-                    out.push((
-                        k.to_owned(),
-                        Versioned {
-                            revision: rev_out(row.meta.revision),
-                            value: self.decode(k, json)?,
-                        },
-                    ));
-                }
-            }
-            out.sort_by(|a, b| a.0.cmp(&b.0));
-            out.truncate(limit);
-            Ok(out)
-        })
+        Box::pin(self.scanned(limit, false))
+    }
+
+    fn scan_readable<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<Keyed<V>>, StoreError>> {
+        Box::pin(self.scanned(limit, true))
     }
 }

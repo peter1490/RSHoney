@@ -7,6 +7,8 @@ mod common;
 #[path = "../../rsh-core/tests/common/mod.rs"]
 #[allow(dead_code, clippy::all)]
 mod core_samples;
+#[path = "common/syn.rs"]
+mod syn;
 
 use std::collections::BTreeSet;
 use std::process::{Command, Stdio};
@@ -16,13 +18,15 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use rsh_base::{Env, TestEnv};
 use rsh_core::Timestamp;
-use rsh_core::event::Event;
+use rsh_core::event::{Event, FlatValue};
 use rsh_store::config::{ClickHouseConfig, QueryLimits};
+use rsh_store::events::schema::{EventsSchemaOptions, events_ddl};
 use rsh_store::events::{
     AggregateQuery, AggregateResult, Aggregation, ClickHouseEventStore, DeleteRequest, DimFilter,
     EventBatch, EventStore, ExportQuery, Filter, MemoryEventStore, Order, Rollup, RollupQuery,
     SearchQuery, StoredEvent, TailQuery, TimeRange,
 };
+use rsh_store::retention::RetentionPolicy;
 use rsh_store::{Secret, StoreError, StoreResult};
 
 use common::docker::{self, CLICKHOUSE_IMAGE, Container};
@@ -487,6 +491,8 @@ async fn clickhouse_backend() {
     }
     step!("init_sql_file_applies_twice", init_sql_file(&container));
     step!("schema_and_health", schema_and_health(port));
+    step!("retention_changes", retention_changes(&container));
+    step!("client_syn_columns", client_syn_columns(&container));
     step!("round_trip_every_dataset", round_trip(port));
     step!("idempotent_reinsert_and_rollups", idempotent(port));
     step!("differential_queries", differential(port));
@@ -573,12 +579,27 @@ async fn init_sql_file(c: &Container) -> R<()> {
     let mut q = client.to_vec();
     q.extend([
         "--query",
-        "SELECT count() FROM system.tables WHERE database = 'init_check'",
+        "SELECT name FROM system.tables WHERE database = 'init_check' ORDER BY name",
     ]);
-    let n: u32 = run(&q, None)?.trim().parse().map_err(err("count"))?;
-    // events + version table + 5 roll-ups + 5 views.
-    if n != 12 {
-        return Err(format!("expected 12 tables in init_check, found {n}"));
+    let got: Vec<String> = run(&q, None)?.lines().map(str::to_owned).collect();
+    // Every table and view the schema's statements create, so that a new one is expected
+    // here without anybody changing this step.
+    let mut want: Vec<String> = events_ddl(&EventsSchemaOptions::default())
+        .iter()
+        .filter_map(|s| {
+            let rest = s
+                .sql
+                .strip_prefix("CREATE TABLE IF NOT EXISTS ")
+                .or_else(|| {
+                    s.sql
+                        .strip_prefix("CREATE MATERIALIZED VIEW IF NOT EXISTS ")
+                })?;
+            rest.split('`').nth(1).map(str::to_owned)
+        })
+        .collect();
+    want.sort();
+    if !want.iter().any(|t| t == "events") || got != want {
+        return Err(format!("expected {want:?} in init_check, found {got:?}"));
     }
     let mut q = client.to_vec();
     q.extend(["--query", "DROP DATABASE init_check SYNC"]);
@@ -680,17 +701,166 @@ async fn schema_and_health(port: u16) -> R<()> {
     }
 }
 
+/// The server expires rows by event date on its own clock, and these tests write fixed dates:
+/// without this, credential events would be deleted 90 days after them and the server would
+/// disagree with the double from then on.
+fn keep_everything() -> RetentionPolicy {
+    RetentionPolicy {
+        events_hot_days: 20_000,
+        events_total_days: 20_000,
+        credentials_days: 20_000,
+        source_rollup_days: 20_000,
+        aggregates_days: None,
+        ..RetentionPolicy::default()
+    }
+}
+
 async fn fresh(
     port: u16,
     table: &str,
 ) -> R<(ClickHouseEventStore, MemoryEventStore, Arc<TestEnv>)> {
     let env = Arc::new(TestEnv::default());
     let dyn_env: Arc<dyn Env> = env.clone();
-    let ch = ClickHouseEventStore::new(config(port, table), Default::default(), dyn_env.clone())
+    let ch = ClickHouseEventStore::new(config(port, table), keep_everything(), dyn_env.clone())
         .map_err(err("new"))?;
     ch.ensure_schema().await.map_err(err("ensure_schema"))?;
     let mem = MemoryEventStore::new(dyn_env, QueryLimits::default(), 2_000_000);
     Ok((ch, mem, env))
+}
+
+/// Retention changes on an existing schema: aggregates kept indefinitely (no TTL to remove on
+/// a new table), then bounded, then indefinitely again, each applied twice.
+async fn retention_changes(c: &Container) -> R<()> {
+    let bounded = RetentionPolicy::default();
+    let forever = RetentionPolicy {
+        aggregates_days: None,
+        ..RetentionPolicy::default()
+    };
+    for (what, retention, expires) in [
+        ("new, indefinite", &forever, false),
+        ("bounded", &bounded, true),
+        ("indefinite again", &forever, false),
+    ] {
+        let ch = ClickHouseEventStore::new(
+            config(c.host_port, "events_ret"),
+            retention.clone(),
+            Arc::new(TestEnv::default()),
+        )
+        .map_err(err("new"))?;
+        for round in 0..2 {
+            ch.ensure_schema()
+                .await
+                .map_err(|e| format!("{what}, round {round}: {e}"))?;
+        }
+        // The hourly overview is a roll-up `aggregates_days` governs.
+        let create = client(
+            c,
+            "SELECT create_table_query FROM system.tables \
+             WHERE database = 'rsh' AND name = 'events_ret_hourly'",
+        )?;
+        if create.is_empty() || create.contains(" TTL ") != expires {
+            return Err(format!("{what}: expected TTL {expires}: {create}"));
+        }
+    }
+    Ok(())
+}
+
+/// A table made before the client SYN columns gains them from `ensure_schema`; rows written
+/// before read as null, and new ones read and filter as in the double.
+async fn client_syn_columns(c: &Container) -> R<()> {
+    let (ch, mem, _env) = fresh(c.host_port, "events_syn").await?;
+    let names: Vec<&str> = syn::expected().iter().map(|(n, _)| *n).collect();
+    let drops: Vec<String> = names.iter().map(|n| format!("DROP COLUMN `{n}`")).collect();
+    client(
+        c,
+        &format!("ALTER TABLE rsh.events_syn {}", drops.join(", ")),
+    )?;
+    let count = "SELECT count() FROM system.columns WHERE database = 'rsh' \
+                 AND table = 'events_syn' AND name LIKE 'rshoney_connection_client_syn_%'";
+    if client(c, count)? != "0" {
+        return Err("columns not dropped".into());
+    }
+    let mut old = syn::event();
+    old.event.id = Some("syn-old".into());
+    // A row written by the old layout: no value for the new columns.
+    client(
+        c,
+        &format!(
+            "INSERT INTO rsh.events_syn (timestamp, event_id, store_event_key, event_json) \
+             VALUES (fromUnixTimestamp64Milli({}), 'syn-old', 'syn-old', '{{}}')",
+            old.timestamp.unix_millis()
+        ),
+    )?;
+    ch.ensure_schema().await.map_err(err("upgrade"))?;
+    if client(c, count)? != names.len().to_string() {
+        return Err(format!("columns not added: {}", client(c, count)?));
+    }
+
+    let with = syn::event();
+    let mut without = syn::event();
+    without.event.id = Some("syn-none".into());
+    without
+        .rshoney
+        .connection
+        .as_mut()
+        .ok_or("no connection section")?
+        .client_syn = None;
+    insert(&ch, &[with.clone(), without.clone()]).await?;
+    insert(&mem, &[with.clone(), without]).await?;
+    let range = TimeRange::new(
+        core_samples::ts()
+            .checked_sub(Duration::from_secs(60))
+            .ok_or("ts")?,
+        core_samples::ts()
+            .checked_add(Duration::from_secs(60))
+            .ok_or("ts")?,
+    );
+    let columns: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+    for filter in [
+        Filter::eq("rshoney_connection_client_syn_layout", "M,S,T,N,W"),
+        Filter::eq("rshoney_connection_client_syn_ip_ttl", 64u64),
+        Filter::eq("rshoney_connection_client_syn_ip_df", true),
+    ] {
+        let mut q = SearchQuery::new(range, filter, 100);
+        q.columns = Some(columns.clone());
+        let rows = search_all(&ch, q.clone()).await.map_err(err("search"))?;
+        if rows.len() != 1 || rows[0].row.0 != syn::expected() {
+            return Err(format!("{:?}: {rows:?}", q.filter));
+        }
+        let double = search_all(&mem, q).await.map_err(err("double"))?;
+        if strip(&rows) != strip(&double) {
+            return Err(format!("differs from the double: {double:?}"));
+        }
+    }
+    let mut q = SearchQuery::new(
+        range,
+        Filter::IsNull {
+            column: "rshoney_connection_client_syn_window".into(),
+        },
+        100,
+    );
+    q.columns = Some(columns);
+    let rows = search_all(&ch, q).await.map_err(err("search nulls"))?;
+    let all_null = rows
+        .iter()
+        .all(|r| r.row.0.iter().all(|(_, v)| *v == FlatValue::Null));
+    if rows.len() != 2 || !all_null {
+        return Err(format!("rows without a SYN: {rows:?}"));
+    }
+    Ok(())
+}
+
+/// Runs `query` with the server's own client inside the container.
+fn client(c: &Container, query: &str) -> R<String> {
+    let out = Command::new("docker")
+        .args(["exec", &c.name, "clickhouse-client", "--user", "rsh"])
+        .args(["--password", PASSWORD, "--multiquery", "--query", query])
+        .output()
+        .map_err(err("docker exec"))?;
+    if !out.status.success() {
+        return Err(format!("{query}: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 /// The shared events suite, on the real clock (the suite writes two days before now, inside

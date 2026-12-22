@@ -16,6 +16,11 @@
 //! object store; a known request then a novel probe answered by a twin; a session on an
 //! internal decoy. Between two phases an analyst acknowledges an alert through the API, and
 //! the pipeline then updates the same alert.
+//!
+//! The events carry fixed dates, and nothing here depends on the day the tests run: the
+//! in-process bus and the store doubles run on [`ScenarioClock`], and where a real server
+//! stamps the machine's time (JetStream, ClickHouse) the bounds that compare it with the
+//! events' dates are widened.
 
 use crate::common::{self, Harness, relaxed};
 use crate::store::docker as dk;
@@ -62,7 +67,7 @@ use rsh_store::state::{
 };
 use rsh_workers::app::{self, BusHandles, StoreHandles};
 use rsh_workers::config::{StoreKind, WorkersConfig};
-use rsh_workers::harness::TEST_START_UNIX_SECS;
+use rsh_workers::harness::{ScenarioClock, TEST_START_UNIX_SECS};
 use rsh_workers::records::PlacementInfo;
 use rsh_workers::sinks::store::{DocKind, StoreBackends, StoreSinks};
 use rsh_workers::source::BusSource;
@@ -607,10 +612,21 @@ fn topology() -> Topology {
     }
 }
 
-fn memory_bus() -> BusHandles {
+/// The scenario's events lie within its first minutes; the bus and the store doubles run an
+/// hour after its start.
+fn scenario_clock() -> Arc<dyn Env> {
+    Arc::new(ScenarioClock::new(TEST_START_UNIX_SECS + 3600))
+}
+
+/// Longer than any time this test will run after the scenario's dates.
+const CENTURY_SECS: u64 = 100 * 365 * 86_400;
+
+/// The in-process bus and the clock it stamps with.
+fn memory_bus() -> (BusHandles, Arc<dyn Env>) {
     let telemetry = Telemetry::default();
-    let env: Arc<dyn Env> = Arc::new(SystemEnv::default());
-    BusHandles::memory(Arc::new(MemoryBus::new(env, telemetry.clone())), telemetry)
+    let env = scenario_clock();
+    let bus = Arc::new(MemoryBus::new(env.clone(), telemetry.clone()));
+    (BusHandles::memory(bus, telemetry), env)
 }
 
 async fn publish(bus: &BusHandles, msgs: &[Msg]) {
@@ -1031,9 +1047,13 @@ async fn hostile_reads(h: &Harness, seen: &Seen, token: &str, sc: &Scenario, att
 struct Run<'a> {
     label: &'static str,
     cfg: WorkersConfig,
+    /// How far back from the events store's clock the live feed looks.
+    tail_window_secs: u64,
     shared: &'a Shared,
     sinks: StoreSinks,
     bus: BusHandles,
+    /// What the bus stamps its messages with.
+    bus_clock: Arc<dyn Env>,
     /// Extra text to scan for secrets (real run: the backends' own dumps).
     dump: Option<&'a (dyn Fn() -> String + Sync)>,
     /// More values that must appear nowhere (real run: the stores' own credentials).
@@ -1129,7 +1149,7 @@ async fn run(r: Run<'_>, seed: u64) {
         shared.api.events().clone(),
         h.app.port::<dyn SessionStore>().unwrap(),
         TailLimits {
-            window_seconds: 30 * 86_400,
+            window_seconds: r.tail_window_secs,
             ..TailLimits::default()
         },
     );
@@ -1241,8 +1261,14 @@ async fn run(r: Run<'_>, seed: u64) {
     .await;
     assert_eq!(ids_of(&acked_list), vec![attempts_id.clone()]);
 
-    // ---- Four hours of silence: every session closes, the file is analysed.
-    sc.env.advance(Duration::from_secs(4 * 3600));
+    // ---- Four hours of silence: every session closes, the file is analysed. Sessions close
+    // by when their messages reached the bus, so the workers' clock must be past the bus's.
+    let behind = r
+        .bus_clock
+        .now()
+        .duration_since(sc.env.now())
+        .unwrap_or_default();
+    sc.env.advance(behind + Duration::from_secs(4 * 3600));
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         p.tick().await.unwrap();
@@ -1790,7 +1816,18 @@ async fn run(r: Run<'_>, seed: u64) {
     assert_eq!(cur(&o["internal_hits"]), 1, "{o:#}");
     assert_eq!(cur(&o["token_trips"]), 1, "{o:#}");
     let by_sev: u64 = o["alerts"].as_array().into_iter().flatten().map(cur).sum();
-    assert_eq!(by_sev, alerts.len() as u64, "{o:#}");
+    // Alerts are counted by when they were raised. All carry the scenario's dates but the one
+    // about a link: a link has no time of its own, so alerting dates it with how far its lane
+    // has got, which behind a real server can be the machine's time, outside these hours.
+    let raised_later = |a: &&Value| {
+        a["rule"] == "high.cluster-link"
+            && a["raised_at"]
+                .as_str()
+                .and_then(|t| Timestamp::parse(t).ok())
+                .is_some_and(|t| t > to)
+    };
+    let later = alerts.iter().filter(raised_later).count();
+    assert_eq!(by_sev, (alerts.len() - later) as u64, "{o:#}");
     let sev_sessions: u64 = o["by_severity"]
         .as_array()
         .into_iter()
@@ -1907,18 +1944,21 @@ fn logs() -> LogBuf {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn farm_to_api_on_the_doubles() {
     let _logs = logs();
-    let store_env: Arc<dyn Env> = Arc::new(SystemEnv::default());
+    let store_env = scenario_clock();
     let api_env: Arc<dyn Env> = Arc::new(TestEnv::new(TEST_START_UNIX_SECS + 4 * 3600, 3));
     let shared = shared_doubles(store_env.clone(), api_env);
     let cfg = workers_config(StoreKind::Memory);
     let sinks = StoreSinks::build(&shared.workers, store_env, &cfg.store.sinks).unwrap();
+    let (bus, bus_clock) = memory_bus();
     run(
         Run {
             label: "doubles",
             cfg,
+            tail_window_secs: 30 * 86_400,
             shared: &shared,
             sinks,
-            bus: memory_bus(),
+            bus,
+            bus_clock,
             dump: None,
             canaries: vec![],
         },
@@ -2061,15 +2101,34 @@ async fn farm_to_api_on_real_backends() {
     ) else {
         return;
     };
-    let (bus, nats) = match jetstream().await {
-        Some((bus, c)) => (bus, Some(c)),
+    let (bus, bus_clock, nats) = match jetstream().await {
+        Some((bus, c)) => {
+            let clock: Arc<dyn Env> = Arc::new(SystemEnv::default());
+            (bus, clock, Some(c))
+        }
         None => {
             eprintln!("real: no local NATS image; the in-process bus carries the stream");
-            (memory_bus(), None)
+            let (bus, clock) = memory_bus();
+            (bus, clock, None)
         }
     };
 
     let mut cfg = workers_config(StoreKind::Remote);
+    if nats.is_some() {
+        // The server stamps the machine's time on the scenario's fixed dates: ingest must not
+        // take the difference for a farm whose clock is wrong.
+        cfg.stages.insert(
+            "ingest".into(),
+            json!({"clock_past_secs": CENTURY_SECS, "clock_future_secs": CENTURY_SECS}),
+        );
+    }
+    // ClickHouse expires rows by event date (credential events after 90 days by default).
+    let keep = &mut cfg.store.connection.retention;
+    keep.events_total_days = 20_000;
+    keep.events_hot_days = 20_000;
+    keep.credentials_days = 20_000;
+    keep.source_rollup_days = 20_000;
+    keep.aggregates_days = None;
     let c = &mut cfg.store.connection;
     c.clickhouse.url = format!("http://127.0.0.1:{}", ch.port);
     c.clickhouse.database = "rsh".into();
@@ -2173,9 +2232,12 @@ async fn farm_to_api_on_real_backends() {
                 "real (in-process bus)"
             },
             cfg,
+            // The events store is on the machine's clock here (S3 signing needs it).
+            tail_window_secs: CENTURY_SECS,
             shared: &shared,
             sinks,
             bus,
+            bus_clock,
             dump: Some(&dump),
             canaries: [PG_PASSWORD, CH_PASSWORD, S3_SECRET_KEY, NATS_PASSWORD]
                 .map(str::to_owned)

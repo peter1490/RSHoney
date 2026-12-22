@@ -20,6 +20,9 @@ bus:
         max_deliveries: 20
         dead_letter_subject: rsh.dlq.ingest
         max_ack_pending: 1000
+    kv_buckets:
+      # Attacker state of the farm (state.kind bus_kv); 256 MiB at most.
+      - { bucket: rsh-farm-state-local, per_key_ttl: true, storage: file, max_bytes: 268435456 }
 source:
   consumers: [{ stream: EVENTS, name: ingest }]
 pipeline:
@@ -34,8 +37,10 @@ sinks:
 store:
   kind: remote
 ops:
-  # Loopback inside the container: nothing outside it reads the ops endpoint.
-  listen: 127.0.0.1:9102
+  # /metrics, /healthz, /readyz, /status (read-only). Scraped by the `prometheus`
+  # service (profile monitoring) over the platform network; not published.
+  listen: 0.0.0.0:9102
+  allow_non_loopback: true
 stages:
   credentials:
     keys_file: /run/rsh/control/credintel-keys.yaml

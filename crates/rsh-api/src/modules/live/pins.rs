@@ -106,6 +106,8 @@ impl Resource for Pin {
         }
     }
     fn validate(&self, ctx: &Ctx) -> Result<(), ApiError> {
+        // A pin asks to be notified: without a channel it would be a promise nobody keeps.
+        ctx.port::<dyn PinNotifier>()?;
         let ok = match self.target {
             PinTargetKind::Session => self.target_id.parse::<SessionId>().is_ok(),
             PinTargetKind::Actor => self.target_id.parse::<ActorId>().is_ok(),

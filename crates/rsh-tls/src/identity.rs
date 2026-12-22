@@ -85,6 +85,29 @@ impl ServerIdentity {
         }
     }
 
+    /// A new session ticket of `len` random bytes, the first `name_len` of which are this
+    /// server's ticket key name: one value for all its tickets, derived from the default
+    /// entry's first key.
+    pub(crate) fn new_ticket(&self, len: u16, name_len: u8, env: &dyn rsh_base::Env) -> Vec<u8> {
+        let mut ticket = vec![0u8; usize::from(len)];
+        env.fill_random(&mut ticket);
+        if name_len > 0
+            && let Some(key) = self
+                .entries
+                .get(self.default_entry)
+                .and_then(|e| e.keys.first())
+        {
+            let name = key.key.derived(b"rsh-tls ticket key name");
+            for (to, from) in ticket
+                .iter_mut()
+                .zip(name.iter().take(usize::from(name_len)))
+            {
+                *to = *from;
+            }
+        }
+        ticket
+    }
+
     /// Finds the entry for `sni`. Returns the entry and whether the name matched.
     pub(crate) fn select(&self, sni: Option<&str>) -> Option<(&IdentityEntry, bool)> {
         if let Some(name) = sni {

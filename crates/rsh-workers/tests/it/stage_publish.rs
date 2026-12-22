@@ -106,6 +106,14 @@ fn refused(h: &Harness, t: &str, v: &str) -> Vec<String> {
         .collect()
 }
 
+/// A webhook that waits long for an answer: on a loaded machine a request given up on after a
+/// second is sent again although the receiver took it, and the test counts what arrived.
+fn patient(mut hook: Value) -> Value {
+    hook["sink"]["webhook"]["http"]["request_timeout_ms"] = json!(30_000);
+    hook["lane"]["attempt_timeout_ms"] = json!(30_000);
+    hook
+}
+
 /// Ticks and checkpoints (advancing `env` when given) until `done`, or panics after `secs`.
 async fn until(h: &Harness, env: Option<&TestEnv>, secs: u64, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -844,7 +852,11 @@ async fn sample_digests_and_download_urls_wait_for_a_verdict() {
     .await
     .unwrap();
     h.settle().await.unwrap();
-    until(&h, None, 30, || rx.ids().len() >= 3).await;
+    // The benign sample's verdict may come after the three deliveries.
+    until(&h, None, 30, || {
+        rx.ids().len() >= 3 && !refused(&h, "sha256", &benign_sha).is_empty()
+    })
+    .await;
     idle(&h, None, 3).await;
 
     let acc: BTreeMap<String, String> = accepted(&h)
@@ -978,7 +990,11 @@ impl Shared {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_neither_loses_nor_repeats_a_publication() {
     let env = support::test_env(510);
+    // Two receivers. Killing the run does not take back a request already written to the
+    // socket: run 1's, refused while the destination is down, must never be read by a receiver
+    // that accepts it. So the first one stays down, and the runs after the crash send to another.
     let rx = sp::Receiver::start().await;
+    let later = sp::Receiver::start().await;
     let ledger = Arc::new(MemoryDeliveryLog::new(10_000));
     let shared = Shared::new();
     let script = sp::script();
@@ -991,15 +1007,18 @@ async fn a_restart_neither_loses_nor_repeats_a_publication() {
             vec![sp::indicator("ipv4", &ip, 0.9, &[&s[i]])],
         );
     }
-    let cfg = sp::config(
-        vec![sp::webhook("feed", &rx.url(), &["indicators"], "green")],
-        json!({}),
-    );
+    let cfg_for = |url: String| {
+        sp::config(
+            vec![patient(sp::webhook("feed", &url, &["indicators"], "green"))],
+            json!({}),
+        )
+    };
+    let delivered_ids = || [rx.ids(), later.ids()].concat();
     let services = || Services::new().with(ledger.clone());
     // Checkpoints only when the test asks (settle, `until`), never on their own.
-    let start = || {
+    let start = |url: String| {
         shared
-            .apply(builder(&env, &script, cfg.clone(), services()))
+            .apply(builder(&env, &script, cfg_for(url), services()))
             .configure(|c| {
                 // Ticks and checkpoints only when the test asks: a timer tick between the
                 // last checkpoint and the kill would send what the test expects unsent.
@@ -1018,7 +1037,7 @@ async fn a_restart_neither_loses_nor_repeats_a_publication() {
     };
 
     // Run 1: X1 delivered; X2 decided and committed, then a crash before it is sent.
-    let mut h = start().await.unwrap();
+    let mut h = start(rx.url()).await.unwrap();
     h.send_event(&http(&s[1], "198.18.7.1", &decoy, 1, 1), FARM)
         .await
         .unwrap();
@@ -1032,12 +1051,11 @@ async fn a_restart_neither_loses_nor_repeats_a_publication() {
         .unwrap();
     h.settle().await.unwrap();
     h.kill().await;
-    assert_eq!(rx.ids().len(), 1);
-    rx.set_up(true);
+    assert_eq!(delivered_ids().len(), 1);
 
     // Run 2: X2 is sent from the restored outbox; X1 proposed again is already published.
-    let mut h = start().await.unwrap();
-    until(&h, None, 20, || rx.ids().len() == 2).await;
+    let mut h = start(later.url()).await.unwrap();
+    until(&h, None, 20, || delivered_ids().len() == 2).await;
     h.send_event(&http(&s[1], "198.18.7.1", &decoy, 3, 3), FARM)
         .await
         .unwrap();
@@ -1056,12 +1074,12 @@ async fn a_restart_neither_loses_nor_repeats_a_publication() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     h.kill().await;
-    assert_eq!(rx.ids().len(), 3);
+    assert_eq!(delivered_ids().len(), 3);
 
     // Run 3: the ledger shows X3 delivered: it is not sent again.
-    let h = start().await.unwrap();
+    let h = start(later.url()).await.unwrap();
     idle(&h, None, 5).await;
-    let c = counts(&rx.ids());
+    let c = counts(&delivered_ids());
     assert_eq!(c.len(), 3, "{c:?}");
     assert!(c.values().all(|n| *n == 1), "{c:?}");
     let reasons: Vec<String> = decisions(&h)
@@ -1087,7 +1105,12 @@ async fn without_a_ledger_a_send_in_flight_at_a_crash_is_repeated_with_the_same_
         vec![sp::indicator("ipv4", "198.18.8.1", 0.9, &[&sid])],
     );
     let cfg = sp::config(
-        vec![sp::webhook("feed", &rx.url(), &["indicators"], "green")],
+        vec![patient(sp::webhook(
+            "feed",
+            &rx.url(),
+            &["indicators"],
+            "green",
+        ))],
         json!({}),
     );
     // No automatic checkpoint between the send and the kill: only explicit ones.
@@ -1103,16 +1126,20 @@ async fn without_a_ledger_a_send_in_flight_at_a_crash_is_repeated_with_the_same_
             .start()
     };
     let mut h = start().await.unwrap();
+    // Down while the message settles: a delivery then could be recorded by one of the
+    // checkpoints that settling takes.
+    rx.set_up(false);
     h.send_event(&http(&sid, "198.18.8.1", &decoy, 1, 1), FARM)
         .await
         .unwrap();
     h.settle().await.unwrap();
+    rx.set_up(true);
     // Delivered, but killed before a checkpoint saw it: at-least-once, same idempotency key.
-    for _ in 0..100 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while rx.ids().is_empty() {
+        assert!(Instant::now() < deadline, "not delivered");
+        env.advance(Duration::from_millis(100));
         h.tick().await.unwrap();
-        if !rx.ids().is_empty() {
-            break;
-        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     h.kill().await;
@@ -1186,6 +1213,174 @@ async fn with_the_store_ledger_a_delivery_after_the_checkpoint_is_not_repeated()
     assert_eq!(rx.ids().len(), 1, "the ledger stops the repeat");
     h.finish().await.unwrap();
     assert_eq!(rx.ids().len(), 1);
+}
+
+/// A `file` destination with `package: true`, configured and fed through the pipeline: each
+/// export has one package the configured key verifies, and a restart writes nothing again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_packaged_file_destination_writes_signed_exports() {
+    let env = support::test_env(514);
+    let script = sp::script();
+    let decoy = support::decoy_id(&env);
+    let sid = support::session_id(&env);
+    script.lock().insert(
+        sp::event_id(1),
+        vec![sp::indicator("ipv4", "198.18.9.1", 0.9, &[&sid])],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let key = dir.path().join("key");
+    std::fs::write(&key, "22".repeat(32)).unwrap();
+    let mut dest = sp::webhook("airgap", "http://127.0.0.1:1/", &["indicators"], "green");
+    dest["sink"] = json!({ "file": {
+        "name": "airgap", "directory": out, "prefix": "exp", "format": { "type": "json_lines" }
+    }});
+    dest["package"] = json!(true);
+    let cfg = sp::config(
+        vec![dest],
+        json!({ "packages": { "signing_key_file": key, "key_id": "it:1" } }),
+    );
+    let shared = Shared::new();
+    let start = || {
+        shared
+            .apply(builder(&env, &script, cfg.clone(), Services::new()))
+            .start()
+    };
+    let files = || {
+        let mut v: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    };
+    let mut h = start().await.unwrap();
+    h.send_event(&http(&sid, "198.18.9.1", &decoy, 1, 1), FARM)
+        .await
+        .unwrap();
+    h.settle().await.unwrap();
+    until(&h, Some(&env), 20, || delivered_keys(&h).len() == 1).await;
+    h.finish().await.unwrap();
+    let written = files();
+    assert_eq!(written.len(), 2, "{written:?}");
+    let package = written
+        .iter()
+        .find(|n| n.ends_with(".package.tar"))
+        .expect("a package");
+    let signer = rsh_publish::package::PackageSigner::from_seed(&[0x22; 32], "it:1").unwrap();
+    let trusted = rsh_publish::package::PackageVerifier::new()
+        .with_key("it:1", &signer.public_key())
+        .unwrap();
+    let tar = std::fs::read(out.join(package)).unwrap();
+    let (manifest, _) = rsh_publish::package::verify_signed_package(&tar, &trusted).unwrap();
+    assert!(
+        manifest.files.iter().any(|f| written.contains(&f.name)),
+        "the export beside it is the one signed"
+    );
+    let h = start().await.unwrap();
+    idle(&h, Some(&env), 5).await;
+    h.finish().await.unwrap();
+    assert_eq!(files(), written, "nothing is exported twice");
+}
+
+/// Everything `delivery.state_dir` keeps: the delivery log stops a repeat after a crash, and
+/// dead letters are still there after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delivery_state_on_disk_outlives_a_crash() {
+    let env = support::test_env(513);
+    let rx = sp::Receiver::start().await;
+    let script = sp::script();
+    let decoy = support::decoy_id(&env);
+    let sid = support::session_id(&env);
+    for n in 1..=2 {
+        script.lock().insert(
+            sp::event_id(n),
+            vec![sp::indicator(
+                "ipv4",
+                &format!("198.18.9.{n}"),
+                0.9,
+                &[&sid],
+            )],
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let start = |shared: &Shared| {
+        let cfg = sp::config(
+            vec![sp::webhook("feed", &rx.url(), &["indicators"], "green")],
+            json!({ "delivery": {
+                "drain_grace_ms": 2000, "resubmit_after_ms": 50, "max_resubmits": 1,
+                "state_dir": dir.path(), "sync": true
+            }}),
+        );
+        shared
+            .apply(builder(&env, &script, cfg, Services::new()))
+            .configure(|c| {
+                c.checkpoint_interval_ms = 600_000;
+                c.tick_interval_ms = 0;
+            })
+            .start()
+    };
+    let journal = dir.path().join("delivery.jsonl");
+    let logged = || {
+        std::fs::read_to_string(&journal)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("delivered"))
+            .count()
+    };
+
+    let shared = Shared::new();
+    let mut h = start(&shared).await.unwrap();
+    h.send_event(&http(&sid, "198.18.9.1", &decoy, 1, 1), FARM)
+        .await
+        .unwrap();
+    h.settle().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while logged() < 1 {
+        assert!(Instant::now() < deadline, "not delivered");
+        h.tick().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Killed before any checkpoint saw the delivery.
+    h.kill().await;
+    let mut h = start(&shared).await.unwrap();
+    idle(&h, None, 5).await;
+    assert_eq!(rx.ids().len(), 1, "the journal stops the repeat");
+
+    // The destination is down: the next publication ends in the dead letters.
+    rx.set_up(false);
+    h.send_event(&http(&sid, "198.18.9.2", &decoy, 2, 2), FARM)
+        .await
+        .unwrap();
+    h.settle().await.unwrap();
+    let dead = |h: &Harness| {
+        h.metrics()
+            .and_then(|m| m.stage_custom_gauge.get(&["publish", "dead_letters"]))
+            .unwrap_or(0.0)
+    };
+    // One attempt and one resubmission, then the publication is given up.
+    let abandoned = |h: &Harness| {
+        decisions(h)
+            .iter()
+            .any(|(_, b)| b["decision"] == "abandoned")
+    };
+    // The delivery engine reports an outcome just before it stores the dead letter. It holds
+    // an item once per destination: the resubmission's letter replaces the first one.
+    until(&h, Some(&env), 20, || abandoned(&h) && dead(&h) >= 1.0).await;
+    assert_eq!(dead(&h), 1.0);
+    let attempts = rx.attempts();
+    assert_eq!(
+        attempts, 5,
+        "the delivery, then two submissions of two attempts"
+    );
+    h.finish().await.unwrap();
+    let h = start(&shared).await.unwrap();
+    idle(&h, Some(&env), 5).await;
+    assert_eq!(dead(&h), 1.0, "dead letters are kept");
+    assert_eq!(rx.attempts(), attempts, "an abandoned publication stays so");
+    assert_eq!(rx.ids().len(), 1, "nothing was sent twice");
+    h.finish().await.unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------

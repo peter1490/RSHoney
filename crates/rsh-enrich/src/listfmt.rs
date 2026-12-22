@@ -15,8 +15,14 @@
 //!   of `keyword value…` lines; only `ExitAddress <address> <date> <time>` lines carry an
 //!   entry, every other keyword is ignored;
 //! * [`ListFormat::Csv`]: delimited text with the entry in a chosen column (1-based),
-//!   optionally after a header line; fields may be quoted (`"…"`, `""` for a quote), lines
-//!   starting with `#` are comments.
+//!   optionally after a header line; fields may be quoted (`"…"`, `""` for a quote) and a
+//!   quoted field may span lines, lines starting with `#` between records are comments.
+//!   Lines are joined only when the quote that closes the field is followed by the
+//!   delimiter or the end of its line, and the whole record fits
+//!   [`ParseLimits::max_line_len`]; otherwise the line that opened the quote and those after
+//!   it are read one by one, so that a stray quote cannot swallow entries. A line read on its
+//!   own with an open quote keeps its entry when the column comes before the quote, and is
+//!   reported otherwise.
 //!
 //! Parsing never fails as a whole: bad lines are reported in [`ParseReport::issues`] and
 //! skipped, and limits bound memory on hostile or corrupted input.
@@ -120,6 +126,123 @@ fn csv_field(line: &str, delimiter: char, column: usize) -> Result<Option<String
     Ok((index == column).then_some(field))
 }
 
+/// Follows the quoting of a CSV record across its lines, as [`csv_field`] reads it.
+struct QuoteScan {
+    delimiter: char,
+    in_quotes: bool,
+    at_start: bool,
+    /// A quote closed a field and something else followed it.
+    broken: bool,
+}
+
+impl QuoteScan {
+    fn new(delimiter: char) -> Self {
+        Self {
+            delimiter,
+            in_quotes: false,
+            at_start: true,
+            broken: false,
+        }
+    }
+
+    /// Reads one more line of the record (the line break before it is field data).
+    fn line(&mut self, line: &str) {
+        let mut chars = line.chars().peekable();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            if self.in_quotes {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                    } else {
+                        self.in_quotes = false;
+                        closed = true;
+                    }
+                }
+            } else if c == self.delimiter {
+                self.at_start = true;
+                closed = false;
+            } else if c == '"' && self.at_start {
+                self.in_quotes = true;
+                self.at_start = false;
+            } else if !c.is_whitespace() {
+                self.at_start = false;
+                self.broken |= closed;
+            }
+        }
+    }
+}
+
+/// The records of a text: its lines, or for CSV the lines of a quoted field joined.
+struct Records<'t> {
+    lines: std::str::Lines<'t>,
+    /// The CSV delimiter; `None` for line-based formats.
+    quoting: Option<char>,
+    max_len: usize,
+    /// Lines read so far.
+    read: usize,
+    /// Lines up to this one were already scanned by a join that failed: they are not
+    /// joined again, which keeps the work linear in the size of the text.
+    no_join_through: usize,
+    /// Lines looked at ahead of their turn.
+    #[cfg(test)]
+    scanned: usize,
+}
+
+impl<'t> Records<'t> {
+    /// The next record and the number of its first line.
+    fn next_record(&mut self) -> Option<(usize, Cow<'t, str>)> {
+        let line = self.lines.next()?;
+        self.read = self.read.saturating_add(1);
+        let first = self.read;
+        match self.join(line) {
+            Some(record) => Some((first, Cow::Owned(record))),
+            None => Some((first, Cow::Borrowed(line))),
+        }
+    }
+
+    /// `line` with the lines that complete its open quoted field, if they do.
+    fn join(&mut self, line: &'t str) -> Option<String> {
+        let delimiter = self.quoting?;
+        let start = line.trim_start();
+        if self.read <= self.no_join_through || start.starts_with('#') || line.len() > self.max_len
+        {
+            return None;
+        }
+        let mut scan = QuoteScan::new(delimiter);
+        scan.line(line);
+        if !scan.in_quotes {
+            return None;
+        }
+        let mut ahead = self.lines.clone();
+        let mut record = line.to_owned();
+        let mut taken = 0usize;
+        for next in ahead.by_ref() {
+            taken = taken.saturating_add(1);
+            #[cfg(test)]
+            {
+                self.scanned += 1;
+            }
+            if record.len().saturating_add(next.len()).saturating_add(1) > self.max_len {
+                break;
+            }
+            record.push('\n');
+            record.push_str(next);
+            scan.line(next);
+            if scan.broken {
+                break;
+            }
+            if !scan.in_quotes {
+                self.lines = ahead;
+                self.read = self.read.saturating_add(taken);
+                return Some(record);
+            }
+        }
+        self.no_join_through = self.read.saturating_add(taken);
+        None
+    }
+}
+
 /// What one line contributes, before the entry is parsed.
 enum Extract<'a> {
     /// Nothing (comment, blank, ignored keyword, header).
@@ -134,7 +257,7 @@ enum Extract<'a> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ParseLimits {
-    /// Lines longer than this are skipped.
+    /// Lines longer than this are skipped; also the longest CSV record joined over lines.
     pub max_line_len: usize,
     /// Parsing stops after this many entries (prefixes plus ASNs).
     pub max_entries: usize,
@@ -313,9 +436,11 @@ fn parse_token(token: &str, bare_asn: bool, limits: &ParseLimits) -> Option<Pars
 /// Parses a text list. Never panics; see the module documentation for accepted forms.
 pub fn parse_list(text: &str, format: ListFormat, limits: &ParseLimits) -> ParseReport {
     match format {
-        ListFormat::Auto => parse_with(text, limits, false, |l| Extract::Token(first_field(l))),
-        ListFormat::Asn => parse_with(text, limits, true, |l| Extract::Token(first_field(l))),
-        ListFormat::TorExitAddresses => parse_with(text, limits, false, |l| {
+        ListFormat::Auto => parse_with(text, limits, false, None, |l| {
+            Extract::Token(first_field(l))
+        }),
+        ListFormat::Asn => parse_with(text, limits, true, None, |l| Extract::Token(first_field(l))),
+        ListFormat::TorExitAddresses => parse_with(text, limits, false, None, |l| {
             let mut fields = l.split_whitespace();
             match fields.next() {
                 Some("ExitAddress") => match fields.next() {
@@ -328,7 +453,7 @@ pub fn parse_list(text: &str, format: ListFormat, limits: &ParseLimits) -> Parse
         ListFormat::Csv(c) => {
             let column = c.column.saturating_sub(1);
             let mut header_pending = c.header;
-            parse_with(text, limits, c.bare_asn, move |l| {
+            parse_with(text, limits, c.bare_asn, Some(c.delimiter), move |l| {
                 let t = l.trim();
                 if t.is_empty() || t.starts_with('#') {
                     return Extract::Skip;
@@ -356,17 +481,27 @@ pub fn parse_list(text: &str, format: ListFormat, limits: &ParseLimits) -> Parse
     }
 }
 
-fn parse_with<'t>(
-    text: &'t str,
+fn parse_with(
+    text: &str,
     limits: &ParseLimits,
     bare_asn: bool,
-    mut extract: impl FnMut(&'t str) -> Extract<'t>,
+    quoting: Option<char>,
+    mut extract: impl FnMut(&str) -> Extract<'_>,
 ) -> ParseReport {
     let mut report = ParseReport::default();
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    for (i, line) in text.lines().enumerate() {
-        let lineno = i.saturating_add(1);
-        report.lines = lineno;
+    let mut records = Records {
+        lines: text.lines(),
+        quoting,
+        max_len: limits.max_line_len,
+        read: 0,
+        no_join_through: 0,
+        #[cfg(test)]
+        scanned: 0,
+    };
+    while let Some((lineno, record)) = records.next_record() {
+        let line: &str = &record;
+        report.lines = records.read;
         if line.len() > limits.max_line_len {
             report.issue(limits, lineno, IssueKind::LineTooLong, line);
             continue;
@@ -798,6 +933,107 @@ mod tests {
         assert_eq!(all.len(), 3);
         assert_eq!(all[2].relation, OverlapRelation::Equal);
         assert_eq!(all[2].class, ListClass::Cdn);
+    }
+
+    fn csv(text: &str, header: bool, max_line_len: usize) -> (Vec<IpNet>, Vec<usize>) {
+        let format = ListFormat::Csv(CsvFormat {
+            column: 2,
+            header,
+            ..CsvFormat::default()
+        });
+        let limits = ParseLimits {
+            max_line_len,
+            ..ParseLimits::default()
+        };
+        let r = parse_list(text, format, &limits);
+        (r.prefixes, r.issues.iter().map(|i| i.line).collect())
+    }
+
+    #[test]
+    fn quoted_csv_fields_span_lines() {
+        // Line breaks, blank lines, `#` and address-like lines inside a field are data.
+        let text = "\"a comment\nabout columns\",address,\"note\"\n\
+            x,192.0.2.1,\"first line\n\
+            \n\
+            # 10.9.9.9 is not an entry\n\
+            x,10.8.8.8,quoted \"\"twice\"\"\n\
+            last\" ,tail\n\
+            y,192.0.2.2,plain\n\
+            \"multi\nline\",192.0.2.3,\"a\",\"b\n\
+            c\"\n\
+            z,\"192.0.2.4\",end\n";
+        let (prefixes, issues) = csv(text, true, 4096);
+        assert_eq!(
+            prefixes,
+            vec![
+                p("192.0.2.1/32"),
+                p("192.0.2.2/32"),
+                p("192.0.2.3/32"),
+                p("192.0.2.4/32")
+            ]
+        );
+        assert!(issues.is_empty(), "{issues:?}");
+        let windows = text.replace('\n', "\r\n");
+        assert_eq!(csv(&windows, true, 4096).0, prefixes);
+    }
+
+    #[test]
+    fn a_stray_quote_swallows_nothing() {
+        // Never closed: the line with it is reported, the others are read.
+        let text = "a,\"oops,192.0.2.1\nb,192.0.2.2\nc,192.0.2.3\n";
+        assert_eq!(
+            csv(text, false, 4096),
+            (vec![p("192.0.2.2/32"), p("192.0.2.3/32")], vec![1])
+        );
+        // After the column, the entry of the line is kept.
+        let text = "a,192.0.2.1,\"oops\nb,192.0.2.2\n";
+        assert_eq!(
+            csv(text, false, 4096),
+            (vec![p("192.0.2.1/32"), p("192.0.2.2/32")], vec![])
+        );
+        // A second stray quote would \"close\" the first, but not as a field ends.
+        let text = "a,\"oops\nb,192.0.2.2\nc,\"again\nd,192.0.2.4\n";
+        assert_eq!(
+            csv(text, false, 4096),
+            (vec![p("192.0.2.2/32"), p("192.0.2.4/32")], vec![1, 3])
+        );
+        // Too long to be joined.
+        let text = "a,\"0123456789012345\nb,192.0.2.2,0123456789\nc,x\"\n";
+        let (prefixes, issues) = csv(text, false, 30);
+        assert_eq!(prefixes, vec![p("192.0.2.2/32")]);
+        assert_eq!(issues, vec![1, 3]);
+    }
+
+    #[test]
+    fn joining_work_is_linear_in_the_text() {
+        // Every line closes the previous quote properly and opens another: each would start
+        // a scan of `max_len` bytes if a failed join were not remembered.
+        let text = "\",192.0.2.1,\"\n".repeat(5_000);
+        let mut records = Records {
+            lines: text.lines(),
+            quoting: Some(','),
+            max_len: 4096,
+            read: 0,
+            no_join_through: 0,
+            scanned: 0,
+        };
+        let mut n = 0;
+        while records.next_record().is_some() {
+            n += 1;
+        }
+        assert_eq!((n, records.read), (5_000, 5_000));
+        assert!(records.scanned <= 2 * 5_000, "{}", records.scanned);
+    }
+
+    #[test]
+    fn line_formats_take_no_notice_of_quotes() {
+        let r = parse_list(
+            "192.0.2.1 \"note\n192.0.2.2\nx\" \n",
+            ListFormat::Auto,
+            &ParseLimits::default(),
+        );
+        assert_eq!(r.prefixes, vec![p("192.0.2.1/32"), p("192.0.2.2/32")]);
+        assert_eq!(r.lines, 3);
     }
 
     #[test]

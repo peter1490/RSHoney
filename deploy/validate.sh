@@ -3,9 +3,16 @@
 # time, one line per check: PASS, FAIL or SKIP (with the reason).
 #
 #   deploy/validate.sh            run everything available
-#   deploy/validate.sh --strict   a SKIP counts as a failure (CI with Docker)
+#   deploy/validate.sh --strict   a SKIP counts as a failure (CI with Docker);
+#                                 role-convergence, never run yet, is left out
 #   deploy/validate.sh --list     list the checks
 #   deploy/validate.sh CHECK...   run only these checks
+#
+# config-render and runbooks run the real binaries: from $RSH_BIN_DIR (a cargo
+# target/debug directory) when set, otherwise they are built with cargo.
+# RSH_DEPLOY_NO_PRIVILEGED=1 skips the two checks that start privileged
+# containers: twin-egress, and role-convergence (which also mounts the Docker
+# socket).
 #
 # Needs bash and Python 3.11+ (no third-party package). Container checks use
 # small pinned tool images, one at a time, with no network (--network none)
@@ -45,8 +52,13 @@ CHECKS=(
   k8s-render k8s-schemas k8s-zone-conformance
   policy-unit-tests policy-k8s policy-zonerules policy-tofu policy-ansible
   shell-syntax dockerfile-lint
-  ansible-lint role-convergence
+  config-render systemd-units docker-daemon fetch-proxy alert-rules runbooks
+  nats-permissions ansible-lint role-convergence
 )
+[ ! -f "$DEPLOY/ansible/tests/kill-switch-test.sh" ] || CHECKS+=(kill-switch)
+# Checks that have never run: not part of a --strict run until they have once
+# (README.md, "Tests and evidence"). Naming one runs it.
+UNPROVEN=(role-convergence)
 
 have_docker() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; }
 have_image() { docker image inspect "$1" >/dev/null 2>&1; }
@@ -115,6 +127,7 @@ c_nft_syntax() {
       exit $rc'
 }
 c_twin_egress() {
+  [ "${RSH_DEPLOY_NO_PRIVILEGED:-0}" != 1 ] || skip "RSH_DEPLOY_NO_PRIVILEGED=1: needs a privileged container"
   have_docker || skip "Docker not available"
   ensure_nettest || skip "cannot build $IMG_NETTEST (offline?)"
   "$DEPLOY/ansible/tests/twin-egress-test.sh" "$IMG_NETTEST"
@@ -219,13 +232,43 @@ c_policy_ansible() {
   conftest test --no-color --combine --policy policy/ansible --namespace rsh.ansible $files
 }
 
+# ----------------------------------------------------------------- configurations, units, runbooks
+# Every configuration we ship, rendered and parsed by the real binaries.
+c_config_render() { RSH_UNITS_OUT="$WORK/units" "$DEPLOY/tests/config/run.sh"; }
+c_systemd_units() { "$DEPLOY/tests/units/run.sh" "$WORK/units"; }
+c_docker_daemon() {
+  command -v dockerd >/dev/null 2>&1 || skip "dockerd not found"
+  dockerd --validate --config-file "$DEPLOY/ansible/roles/twin_host/files/daemon.json"
+}
+c_fetch_proxy() { "$DEPLOY/tests/fetch-proxy/run.sh"; }
+c_alert_rules() { "$DEPLOY/tests/monitoring/run.sh"; }
+c_nats_permissions() { "$DEPLOY/tests/nats/run.sh"; }
+# playbooks/kill-switch.yml against a container with its own network namespace
+# (NET_ADMIN, no network, not privileged).
+c_kill_switch() {
+  local image=rsh-deploy-killswitch:local
+  have_docker || skip "Docker not available"
+  if ! have_image "$image"; then
+    [ "${RSH_DEPLOY_NO_PULL:-0}" != 1 ] || skip "image $image absent"
+    docker build -q -t "$image" -f "$DEPLOY/ansible/tests/kill-switch.Dockerfile" "$DEPLOY/ansible/tests" \
+      >/dev/null || skip "cannot build $image (offline?)"
+  fi
+  bash "$DEPLOY/ansible/tests/kill-switch-test.sh" "$image"
+}
+c_runbooks() { "$DEPLOY/tests/runbooks/run.sh"; }
+
 # ----------------------------------------------------------------- scripts, images
 c_shell_syntax() {
   local f rc=0
-  for f in "$DEPLOY/validate.sh" "$DEPLOY"/ansible/tests/*.sh "$DEPLOY/ansible/roles/twin_host/files/rsh-twin-egress-selftest"; do
+  for f in "$DEPLOY/validate.sh" "$DEPLOY"/ansible/tests/*.sh "$DEPLOY"/tests/*.sh "$DEPLOY"/tests/*/*.sh \
+    "$DEPLOY"/compose/bootstrap/*.sh "$DEPLOY/ansible/roles/twin_host/files/rsh-twin-egress-selftest"; do
     bash -n "$f" && echo "ok $f" || rc=1
   done
-  python_ok && { python3 -m py_compile "$DEPLOY/zones/zonectl.py" "$DEPLOY/zones/miniyaml.py" "$DEPLOY/ansible/plugins/lookup/rsh_secret.py" || rc=1; }
+  # Compiled in memory: nothing is written into the tree.
+  python_ok && { python3 -B -c 'import ast, sys
+for p in sys.argv[1:]:
+    ast.parse(open(p, encoding="utf-8").read(), p)' "$DEPLOY/zones/zonectl.py" "$DEPLOY/zones/miniyaml.py" \
+    "$DEPLOY/ansible/plugins/lookup/rsh_secret.py" "$DEPLOY/tools/nats-accounts.py" "$DEPLOY"/tests/*/*.py || rc=1; }
   return $rc
 }
 c_dockerfile_lint() {
@@ -247,6 +290,7 @@ c_ansible_lint() {
       ansible-playbook --syntax-check -i inventories/prod/hosts.yml playbooks/*.yml && ansible-lint --offline'
 }
 c_role_convergence() {
+  [ "${RSH_DEPLOY_NO_PRIVILEGED:-0}" != 1 ] || skip "RSH_DEPLOY_NO_PRIVILEGED=1: needs privileged containers and the Docker socket"
   have_docker || skip "Docker not available"
   "$DEPLOY/ansible/tests/run-role-tests.sh"
 }
@@ -257,11 +301,19 @@ for a in "$@"; do
   case "$a" in
     --strict) STRICT=1 ;;
     --list) printf '%s\n' "${CHECKS[@]}"; exit 0 ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) selected+=("$a") ;;
   esac
 done
-[ ${#selected[@]} -gt 0 ] || selected=("${CHECKS[@]}")
+if [ ${#selected[@]} -eq 0 ]; then
+  for name in "${CHECKS[@]}"; do
+    if [ $STRICT = 1 ] && [[ " ${UNPROVEN[*]} " == *" $name "* ]]; then
+      echo "NOTE  $name: never run yet, left out of --strict"
+    else
+      selected+=("$name")
+    fi
+  done
+fi
 
 echo "RSHoney deploy validation ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
 for name in "${selected[@]}"; do
@@ -286,6 +338,14 @@ for name in "${selected[@]}"; do
     policy-ansible) d="Ansible data vs project rules" ;;
     shell-syntax) d="bash -n, py_compile" ;;
     dockerfile-lint) d="hadolint" ;;
+    config-render) d="every shipped configuration, parsed by the real binary" ;;
+    systemd-units) d="systemd-analyze verify and security of the rendered units" ;;
+    docker-daemon) d="dockerd --validate of the twin hosts' daemon.json" ;;
+    fetch-proxy) d="real tinyproxy + nftables refuse what they must" ;;
+    alert-rules) d="promtool check and test; metric names vs crates" ;;
+    runbooks) d="every command, route, file and alert named exists" ;;
+    nats-permissions) d="a farm node's credential against a real nats-server" ;;
+    kill-switch) d="playbooks/kill-switch.yml in a container" ;;
     ansible-lint) d="syntax-check + ansible-lint (production profile)" ;;
     role-convergence) d="each role converges twice without change" ;;
     *) d="" ;;

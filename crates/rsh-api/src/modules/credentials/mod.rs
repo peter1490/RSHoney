@@ -387,7 +387,8 @@ pub fn register(r: &mut Registrar) {
         }))
         .ok::<validity::ValidityCheckView>(202, "The request, waiting for a second person.")
         .etag()
-        .errors(&[ErrorCode::PolicyViolation, ErrorCode::HumanRequired]),
+        .errors(&[ErrorCode::PolicyViolation, ErrorCode::HumanRequired])
+        .error(crate::error::ErrorCode::NotConfigured),
         validity::request,
     );
     r.add(
@@ -442,7 +443,8 @@ pub fn register(r: &mut Registrar) {
             ErrorCode::ApprovalNotPending,
             ErrorCode::ApprovalExpired,
             ErrorCode::PolicyViolation,
-        ]),
+        ])
+        .error(crate::error::ErrorCode::NotConfigured),
         validity::approve,
     );
     r.add(

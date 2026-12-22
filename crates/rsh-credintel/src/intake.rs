@@ -211,7 +211,11 @@ impl Protector {
                     let scheme = clip(scheme, lim.max_label_bytes);
                     (Some(h(&[scheme.as_bytes(), value.as_bytes()])), None)
                 }
-                CapturedSecret::PublicKey { blob, .. } => (Some(h(&[b"publickey", blob])), None),
+                CapturedSecret::PublicKey { blob, .. } => (
+                    Some(h(&[b"publickey", blob])),
+                    canonical
+                        .map(|c| keyed_hash(&pepper, &id, domain::PAIR, &[c, b"publickey", blob])),
+                ),
             };
             out.push(AltHashes {
                 pepper_id: id.clone(),
@@ -417,7 +421,11 @@ impl Protector {
                         domain::SECRET,
                         &[b"publickey", blob],
                     )),
-                    pair_hash: None,
+                    // Three parts, so that it never equals the pair of a password that
+                    // happens to read `publickey` followed by the same bytes.
+                    pair_hash: canonical.as_deref().map(|c| {
+                        keyed_hash(&pepper, &pepper_id, domain::PAIR, &[c, b"publickey", blob])
+                    }),
                     shape: None,
                     sealed: None,
                     public_key_fingerprint: Some(fp),

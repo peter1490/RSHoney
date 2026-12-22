@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::directory::{AccountFlags, MatchClass, MatchStrength};
 use crate::honey::HoneyMatchKind;
 use crate::keys::KeyedHash;
-use crate::observation::RecordId;
+use crate::observation::{RecordId, SecretKind};
 use crate::timestamp::Timestamp;
 
 /// Kind of finding.
@@ -109,6 +109,9 @@ pub struct Entities {
     /// Session identifiers.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<String>,
+    /// Fingerprints of offered public keys (public keys are not secret).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub public_key_fingerprints: Vec<String>,
 }
 
 /// Pointer to a credential record supporting a finding.
@@ -136,6 +139,10 @@ pub enum FindingDetail {
         real_accounts_targeted: bool,
         /// Whether privileged or executive accounts were among them.
         privileged_targeted: bool,
+        /// `public_key` when the pattern is one of offered keys; absent for passwords
+        /// and for the attempt-count detector.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret_kind: Option<SecretKind>,
     },
     /// Directory match.
     Directory {

@@ -11,17 +11,25 @@ use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 
 use super::dialect::{CommandSpec, CompiledShell, ScriptMode};
-use super::fs::{Creator, FileKind, FileMeta, FsError, PathError, ShellFs, VPath};
+use super::expand::ENTRY_COST;
+use super::fds::{Fd, FdChanges, Fds};
+use super::fs::{Appended, Creator, FileKind, FileMeta, FsError, PathError, ShellFs, VPath};
+use super::octets;
+use super::scope::ProcSub;
+use super::stack;
 use super::syntax::{
-    self, AndOr, Compound, ParseError, ParseLimits, ParseOptions, Pipeline, Redir, RedirOp, Script,
-    SimpleCmd, Word,
+    self, AndOr, Assign, AssignValue, Compound, ParseError, ParseLimits, ParseOptions, Pipeline,
+    Program, Redir, RedirOp, Script, SimpleCmd, Word,
 };
+use super::unrun;
+use super::vars::{Key, Saved, Vars};
 use crate::engine::{FlushResult, Interaction, Response, SessionCtx, Stream};
 use crate::error::DialectError;
 use crate::event::{
     EngineKind, MissReason, ParsedCommand, ParsedLine, ResponseSource, ShellEvent, WriteCause,
 };
 use crate::hooks::{ExecKind, ExecOutcome, ExecRequest};
+use crate::meter::{Exhausted, Meter};
 use crate::raw::RawText;
 use crate::template::to_value;
 use crate::term::{CompletionResult, LineAssist, TermSize};
@@ -146,6 +154,8 @@ pub(super) enum Dest {
     Stderr,
     Null,
     File(usize),
+    /// A standard stream past any capture and `exec` redirection.
+    Direct(Stream),
 }
 
 /// Where a command's standard streams go after its redirections.
@@ -155,6 +165,10 @@ pub(super) struct Routing {
     pub d2: Dest,
     pub files: Vec<(String, bool)>,
     pub stdin: Option<Vec<u8>>,
+    /// What the command does to descriptors 3 to 9.
+    pub fds: FdChanges,
+    /// The input descriptor the command reads (`<&3`).
+    pub stdin_fd: Option<u8>,
 }
 
 /// Pending control transfer (`break`, `continue`, `return`).
@@ -176,6 +190,8 @@ pub(super) struct Job {
     /// Monotonic milliseconds at which the job is over.
     pub done_at: u64,
     pub status: i32,
+    /// Ended by `kill`.
+    pub killed: bool,
 }
 
 /// `set` options.
@@ -200,11 +216,16 @@ pub struct ShellEngine {
     pub(super) groups: Vec<GrEntry>,
     pub(super) user: PwEntry,
     pub(super) cwd: VPath,
-    pub(super) vars: IndexMap<String, String>,
+    pub(super) vars: Vars,
     pub(super) status: i32,
     pub(super) history: VecDeque<String>,
     pub(super) pid: u32,
     pub(super) umask: u32,
+    /// What `alias` made, and what the line being run sees of it.
+    pub(super) aliases: Arc<IndexMap<String, String>>,
+    pub(super) alias_view: Option<Arc<IndexMap<String, String>>>,
+    /// Limits `ulimit` set in this shell, by flag.
+    pub(super) ulimits: BTreeMap<char, String>,
     pub(super) positional: Vec<String>,
     pub(super) tty: bool,
     pub(super) size: TermSize,
@@ -215,13 +236,20 @@ pub struct ShellEngine {
     pub(super) logout: bool,
     pub(super) funcs: IndexMap<String, Arc<SimpleCmd>>,
     /// Saved values of `local` variables, one frame per function call.
-    pub(super) locals: Vec<Vec<(String, Option<String>)>>,
+    pub(super) locals: Vec<Vec<(String, Saved)>>,
     pub(super) flow: Flow,
     pub(super) loop_depth: usize,
     pub(super) func_depth: usize,
     pub(super) call_depth: usize,
     /// Standard input inherited by the commands of a compound (data, read position).
-    pub(super) stdin_stack: Vec<(Vec<u8>, usize)>,
+    pub(super) stdin_stack: Vec<(Arc<Vec<u8>>, usize)>,
+    /// Descriptors 3 to 9 that are open.
+    pub(super) fds: Fds,
+    /// Output written past a capture, waiting for the capture to end.
+    pub(super) escaped: Vec<(Stream, Vec<u8>)>,
+    /// Output gathered on the side, for a pipe, a redirection or a substitution, was cut at
+    /// the limit on this line.
+    output_cut: bool,
     pub(super) jobs: Vec<Job>,
     pub(super) last_bg_pid: Option<u32>,
     pub(super) last_pid: u32,
@@ -229,12 +257,41 @@ pub struct ShellEngine {
     pub(super) bg_delay: u64,
     pub(super) line_delay: u64,
     pub(super) interrupted: bool,
+    /// The rest of the line is not run: an assignment on it failed.
+    pub(super) abandoned: bool,
+    /// Where `getopts` is inside a group of option letters: what `OPTIND` shows, the
+    /// argument and the letter.
+    pub(super) getopts_at: Option<(usize, usize, usize)>,
+    /// The options the next child shell starts with (`sh -e`).
+    pub(super) child_opts: ShellOpts,
     pub(super) interactive: bool,
     pub(super) pending: Vec<u8>,
+    /// Delimiter of the here-document `pending` stops in, if it stops in one.
+    pending_doc: Option<String>,
+    /// No more input is coming: an unfinished command is not waited for.
+    ending: bool,
     pub(super) opts: ShellOpts,
     pub(super) cond_depth: usize,
     pub(super) expand_failed: bool,
     pub(super) budget_reported: bool,
+    /// Downloads the line asked for so far.
+    fetches: usize,
+    /// The session began with a `PATH`: an unset one then finds nothing.
+    has_path: bool,
+    /// Trap commands by condition (`EXIT`, `INT`, `ERR`…).
+    pub(super) traps: IndexMap<String, String>,
+    /// Where `exec >…` sent the shell's own standard output and error.
+    pub(super) redirect: Option<Routing>,
+    /// `$0` of a child shell, when it is not the shell's name.
+    pub(super) arg0: Option<String>,
+    pub(super) proc_subs: Vec<ProcSub>,
+    pub(super) in_trap: bool,
+    /// Exit status when a signal ended the shell.
+    pub(super) killed: Option<i32>,
+    /// Status of the last command substitution of the current command.
+    pub(super) subst_status: Option<i32>,
+    /// Whether the running command writes straight to the response.
+    pub(super) direct: bool,
 }
 
 impl std::fmt::Debug for ShellEngine {
@@ -300,11 +357,14 @@ impl ShellEngine {
             groups,
             user,
             cwd,
-            vars: IndexMap::new(),
+            vars: Vars::default(),
             status: 0,
             history: VecDeque::new(),
             pid,
             umask: persona.umask & 0o777,
+            aliases: Arc::default(),
+            alias_view: None,
+            ulimits: BTreeMap::new(),
             positional: Vec::new(),
             tty,
             size,
@@ -320,6 +380,9 @@ impl ShellEngine {
             func_depth: 0,
             call_depth: 0,
             stdin_stack: Vec::new(),
+            fds: Fds::new(),
+            escaped: Vec::new(),
+            output_cut: false,
             jobs: Vec::new(),
             last_bg_pid: None,
             last_pid: pid,
@@ -327,12 +390,27 @@ impl ShellEngine {
             bg_delay: 0,
             line_delay: 0,
             interrupted: false,
+            abandoned: false,
+            getopts_at: None,
+            child_opts: ShellOpts::default(),
             interactive: false,
             pending: Vec::new(),
+            pending_doc: None,
+            ending: false,
             opts: ShellOpts::default(),
             cond_depth: 0,
             expand_failed: false,
             budget_reported: false,
+            fetches: 0,
+            has_path: false,
+            traps: IndexMap::new(),
+            redirect: None,
+            arg0: None,
+            proc_subs: Vec::new(),
+            in_trap: false,
+            killed: None,
+            subst_status: None,
+            direct: false,
         };
         let env = e.d.dialect.env.clone();
         for (k, t) in env {
@@ -341,8 +419,22 @@ impl ShellEngine {
                 e.d.templates
                     .render_inline(&t, &ctx)
                     .map_err(|err| DialectError::new(format!("env.{k}"), err.to_string()))?;
+            e.set_var(k.clone(), v);
+            e.vars.set_exported(&k, true);
+        }
+        let variables = e.d.dialect.variables.clone();
+        for (k, t) in variables {
+            let ctx = e.context(BTreeMap::new());
+            let v =
+                e.d.templates
+                    .render_inline(&t, &ctx)
+                    .map_err(|err| DialectError::new(format!("variables.{k}"), err.to_string()))?;
             e.set_var(k, v);
         }
+        for k in e.d.dialect.readonly_variables.clone() {
+            e.vars.set_readonly(&k);
+        }
+        e.has_path = e.vars.get("PATH").is_some();
         Ok(e)
     }
 
@@ -381,27 +473,6 @@ impl ShellEngine {
         self.tty = tty;
     }
 
-    /// Sets a shell variable within the session's variable limits.
-    pub(super) fn set_var(&mut self, name: String, value: String) {
-        let max = self.ctx.limits.max_variable_bytes;
-        let mut value = value;
-        if value.len() > max {
-            let mut cut = max;
-            while !value.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            value.truncate(cut);
-        }
-        if !self.vars.contains_key(&name) && self.vars.len() >= self.ctx.limits.max_variables {
-            self.ctx.emit(ShellEvent::Anomaly {
-                kind: "variable_limit".into(),
-                detail: name,
-            });
-            return;
-        }
-        self.vars.insert(name, value);
-    }
-
     pub(super) fn hostname(&self) -> String {
         self.facts
             .get("hostname")
@@ -424,7 +495,8 @@ impl ShellEngine {
         let mut m = self.ctx.base_context();
         m.insert("facts", self.facts_v.clone());
         m.insert("data", self.data_v.clone());
-        m.insert("env", to_value(&self.vars));
+        let env: IndexMap<&str, &str> = self.vars.exported().collect();
+        m.insert("env", to_value(&env));
         m.insert("user", Value::from(self.user.name.clone()));
         m.insert("uid", Value::from(self.user.uid));
         m.insert("gid", Value::from(self.user.gid));
@@ -468,6 +540,7 @@ impl ShellEngine {
         self.interactive = on;
         if !on {
             self.pending.clear();
+            self.pending_doc = None;
         }
     }
 
@@ -480,15 +553,58 @@ impl ShellEngine {
     pub fn cancel_pending(&mut self) -> bool {
         let had = !self.pending.is_empty();
         self.pending.clear();
+        self.pending_doc = None;
         had
+    }
+
+    /// The input ended while a command was unfinished: it is read as it stands, as a shell
+    /// does at end of file (a syntax error, or a here-document ended there). `None` when
+    /// nothing was pending.
+    pub async fn end_of_input(&mut self, io: &mut dyn Interaction) -> Option<Response> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let src = std::mem::take(&mut self.pending);
+        self.pending_doc = None;
+        self.ending = true;
+        let response = self.execute(&src, io).await;
+        self.ending = false;
+        Some(response)
+    }
+
+    /// Reports the command the session ended in the middle of, with what it would have
+    /// fetched: it never runs, and is still evidence.
+    pub fn flush_pending(&mut self) {
+        let src = std::mem::take(&mut self.pending);
+        self.pending_doc = None;
+        if src.is_empty() {
+            return;
+        }
+        let seq = self.ctx.seq();
+        let commands = unrun::parsed(&src);
+        self.ctx.emit(ShellEvent::CommandLine {
+            seq,
+            raw: RawText::from_bytes(&src),
+            parsed: ParsedLine::Shell {
+                commands,
+                error: Some("unfinished".to_owned()),
+            },
+            context: self.cwd.to_string(),
+        });
+        self.report_unrun(&src);
     }
 
     /// Renders the prompt (the continuation prompt while a command is unfinished).
     pub fn prompt(&mut self) -> String {
         let ctx = self.context(BTreeMap::new());
-        let src = match (&self.d.dialect.continuation_prompt, self.pending.is_empty()) {
-            (Some(p), false) => p.clone(),
-            _ => self.d.dialect.prompt.clone(),
+        let src = if self.pending.is_empty() {
+            self.d.dialect.prompt.clone()
+        } else {
+            self.d
+                .dialect
+                .continuation_prompt
+                .clone()
+                .unwrap_or_default()
         };
         match self.d.templates.render_inline(&src, &ctx) {
             Ok(p) => p,
@@ -520,7 +636,35 @@ impl ShellEngine {
     // -----------------------------------------------------------------------------------
 
     /// Renders text `<cmd>.<key>` / `<key>`. `None` if absent or failing.
+    ///
+    /// The line pays for it: the template sees the whole environment, and a session may
+    /// export megabytes. A line that is over says nothing more.
     pub(super) fn text(
+        &self,
+        cmd: &str,
+        key: &str,
+        extra: BTreeMap<&'static str, Value>,
+    ) -> Option<String> {
+        self.d.text(cmd, key)?;
+        if !self.pay_context() {
+            return Some(String::new());
+        }
+        self.render_text(cmd, key, extra)
+    }
+
+    /// Charges what [`Self::context`] copies; false when the line must stop.
+    pub(super) fn pay_context(&self) -> bool {
+        let env = self.vars.exported().map(|(k, v)| k.len() + v.len()).sum();
+        self.ctx.meter.work(64 + env as u64 / 16) && self.ctx.meter.build(env)
+    }
+
+    /// Pays for looking at the `n` entries of a directory, or for changing as many.
+    pub(super) fn pay_entries(&self, n: usize) -> bool {
+        self.ctx.meter.work(16 + (n as u64).saturating_mul(32))
+    }
+
+    /// [`Self::text`] outside a line's budget: what ends an exhausted line.
+    fn render_text(
         &self,
         cmd: &str,
         key: &str,
@@ -551,7 +695,7 @@ impl ShellEngine {
         default_status: i32,
     ) {
         match self.text(cmd, key, extra) {
-            Some(t) => o.stderr.extend_from_slice(t.as_bytes()),
+            Some(t) => o.stderr.extend_from_slice(&octets::encode(&t)),
             None => {
                 if o.missing.is_none() {
                     o.missing = Some(MissReason::MissingText {
@@ -625,6 +769,12 @@ impl ShellEngine {
 
     /// Reads a file as the session user, reporting the read.
     pub(super) fn read_file(&mut self, s: &str) -> Result<Vec<u8>, FsError> {
+        if let Some(p) = self.proc_sub(s) {
+            return Ok(std::mem::take(&mut p.data));
+        }
+        if self.exhausted() {
+            return Err(FsError::TooLarge);
+        }
         let p = self.path(s)?;
         let m = self.fs.stat(&p)?;
         if m.kind == FileKind::Dir {
@@ -633,7 +783,17 @@ impl ShellEngine {
         if !self.can(&m, 4) {
             return Err(FsError::PermissionDenied);
         }
-        let data = self.fs.read(&p, self.ctx.limits.max_file_bytes)?;
+        let max = self.ctx.limits.max_file_bytes;
+        // Charged before the bytes are copied: a read the line cannot afford fails.
+        if !self
+            .ctx
+            .meter
+            .build(usize::try_from(m.size).map_or(max, |n| n.min(max)))
+        {
+            return Err(FsError::TooLarge);
+        }
+        let data = self.fs.read(&p, max)?;
+        self.ctx.meter.work(data.len() as u64 / 64);
         self.ctx.emit(ShellEvent::FileRead {
             path: p.to_string(),
             bytes: data.len() as u64,
@@ -650,11 +810,22 @@ impl ShellEngine {
         cause: WriteCause,
     ) -> Result<VPath, FsError> {
         let p = self.path(s)?;
-        if data.len() > self.ctx.limits.max_file_bytes {
+        let max = self.ctx.limits.max_file_bytes;
+        if let Some(sub) = self.proc_sub(s) {
+            if sub.sink.is_some() {
+                let room = max.saturating_sub(sub.data.len());
+                sub.data
+                    .extend_from_slice(data.get(..data.len().min(room)).unwrap_or_default());
+            }
+            return Ok(p);
+        }
+        if data.len() > max || self.exhausted() {
             return Err(FsError::TooLarge);
         }
+        let mut existed = false;
         match self.fs.stat(&p) {
             Ok(m) => {
+                existed = true;
                 if m.kind == FileKind::Dir {
                     return Err(FsError::IsADirectory);
                 }
@@ -674,28 +845,83 @@ impl ShellEngine {
             Err(e) => return Err(e),
         }
         let who = self.creator(0o666);
-        self.fs.write(&p, data, append, who)?;
-        let full = self
-            .fs
-            .read(&p, self.ctx.limits.max_file_bytes)
-            .unwrap_or_default();
-        self.ctx.emit(ShellEvent::FileWritten {
-            path: p.to_string(),
-            bytes: full.len() as u64,
-            sha256: hex::encode(Sha256::digest(&full)),
-            cause,
-        });
+        self.ctx.meter.work(data.len() as u64 / 64);
+        let written = if append {
+            self.fs.append(&p, data, max, who)?
+        } else {
+            self.fs.write(&p, data, false, who)?;
+            Appended {
+                size: data.len() as u64,
+                sha256: Some(Sha256::digest(data).into()),
+            }
+        };
+        // `>> f` opens the file with nothing to add yet: only a new file is news.
+        if !(append && existed && data.is_empty()) {
+            self.ctx.report_write(p.to_string(), written, cause);
+        }
         Ok(p)
+    }
+
+    /// Charges the reading of a whole file; false when the line must stop.
+    pub(super) fn pay_read(&self, p: &VPath) -> bool {
+        let size = self.fs.stat(p).map_or(0, |m| m.size);
+        let size = usize::try_from(size)
+            .unwrap_or(usize::MAX)
+            .min(self.ctx.limits.max_file_bytes);
+        self.ctx.meter.work(size as u64 / 64) && self.ctx.meter.build(size)
+    }
+
+    /// A file as it is, for a write report. It is read even when that ends the line: what
+    /// was moved is evidence. Callers that report several files stop at the budget.
+    pub(super) fn described(&self, p: &VPath) -> Appended {
+        self.pay_read(p);
+        match self.fs.read(p, self.ctx.limits.max_file_bytes) {
+            Ok(d) => Appended {
+                size: d.len() as u64,
+                sha256: Some(Sha256::digest(&d).into()),
+            },
+            Err(_) => Appended {
+                size: self.fs.stat(p).map_or(0, |m| m.size),
+                sha256: None,
+            },
+        }
+    }
+
+    /// Reports the new name of something moved; a directory has no content to hash.
+    pub(super) fn report_moved(&self, to: &VPath) {
+        if self.fs.stat(to).is_ok_and(|m| m.kind == FileKind::Dir) {
+            self.ctx.emit(ShellEvent::FileWritten {
+                path: to.to_string(),
+                bytes: 0,
+                sha256: String::new(),
+                cause: WriteCause::Move,
+            });
+        } else {
+            self.ctx
+                .report_write(to.to_string(), self.described(to), WriteCause::Move);
+        }
     }
 
     // -----------------------------------------------------------------------------------
     // Entry points
     // -----------------------------------------------------------------------------------
 
+    /// What an exec request carries is a script, however short; a typed line is not.
     pub(super) fn parse_limits(&self) -> ParseLimits {
+        if !self.interactive {
+            return self.script_limits();
+        }
         ParseLimits {
             max_tokens: self.ctx.limits.max_tokens,
             max_commands: self.ctx.limits.max_commands_per_line,
+        }
+    }
+
+    /// The bounds of a script file or `sh -c` string.
+    fn script_limits(&self) -> ParseLimits {
+        ParseLimits {
+            max_tokens: self.ctx.limits.max_script_tokens,
+            max_commands: self.ctx.limits.max_script_commands,
         }
     }
 
@@ -730,11 +956,7 @@ impl ShellEngine {
                 let k = p.cmds.len();
                 for (ci, c) in p.cmds.iter().enumerate() {
                     let then = if ci + 1 < k { "|" } else { after };
-                    let mut words: Vec<String> = c
-                        .assigns
-                        .iter()
-                        .map(|(n, w)| format!("{n}={}", w.display()))
-                        .collect();
+                    let mut words: Vec<String> = c.assigns.iter().map(Assign::display).collect();
                     words.extend(c.words.iter().map(Word::display));
                     if let Some(comp) = &c.compound {
                         words.insert(0, Self::compound_keyword(comp).to_owned());
@@ -760,9 +982,11 @@ impl ShellEngine {
             Compound::Loop { until: false, .. } => "while",
             Compound::Loop { until: true, .. } => "until",
             Compound::For { .. } | Compound::ArithFor { .. } => "for",
+            Compound::Select { .. } => "select",
             Compound::Case { .. } => "case",
             Compound::Function { .. } => "function",
             Compound::Arith(_) => "((",
+            Compound::Cond(_) => "[[",
         }
     }
 
@@ -785,7 +1009,9 @@ impl ShellEngine {
                 Self::summary_into(cond, out, depth);
                 Self::summary_into(body, out, depth);
             }
-            Compound::For { body, .. } | Compound::ArithFor { body, .. } => {
+            Compound::For { body, .. }
+            | Compound::ArithFor { body, .. }
+            | Compound::Select { body, .. } => {
                 Self::summary_into(body, out, depth);
             }
             Compound::Case { arms, .. } => {
@@ -798,13 +1024,35 @@ impl ShellEngine {
                     Self::summary_compound(c, out, depth + 1);
                 }
             }
-            Compound::Arith(_) => {}
+            Compound::Arith(_) | Compound::Cond(_) => {}
         }
+    }
+
+    /// Whether `raw` is one more line of the here-document being read: any line that is not
+    /// its delimiter, which only `<<-` lets tabs precede. Such a line needs no parsing.
+    fn extends_document(&self, raw: &[u8]) -> bool {
+        self.interactive
+            && self.pending.len().saturating_add(raw.len()) < self.ctx.limits.max_plain_line_bytes
+            && self.pending_doc.as_ref().is_some_and(|delimiter| {
+                let tabs = raw.iter().take_while(|c| **c == b'\t').count();
+                String::from_utf8_lossy(raw.get(tabs..).unwrap_or_default()) != delimiter.as_str()
+            })
     }
 
     /// Answers one command line.
     pub async fn execute(&mut self, raw: &[u8], io: &mut dyn Interaction) -> Response {
+        stack::Measured(Box::pin(self.execute_line(raw, io))).await
+    }
+
+    async fn execute_line(&mut self, raw: &[u8], io: &mut dyn Interaction) -> Response {
         let mut resp = Response::default();
+        if self.extends_document(raw) {
+            self.pending.push(b'\n');
+            self.pending.extend_from_slice(raw);
+            resp.exit_status = self.status;
+            return resp;
+        }
+        let document = self.pending_doc.take().is_some();
         let src: Vec<u8> = if self.pending.is_empty() {
             raw.to_vec()
         } else {
@@ -813,29 +1061,40 @@ impl ShellEngine {
             p.extend_from_slice(raw);
             p
         };
-        let report = syntax::parse_report(&src, self.parse_limits(), &self.parse_options());
+        // An unfinished command is read again whole with each line: the session pays.
+        self.ctx.meter.work(src.len() as u64);
+        let report = syntax::parse_program(&src, self.parse_limits(), &self.parse_options());
+        let in_document = report.incomplete == Some("here-document");
+        let limit = if in_document || document {
+            self.ctx.limits.max_plain_line_bytes
+        } else {
+            self.ctx.limits.max_pending_input
+        };
+        // Every shell waits for the rest of an unfinished command; a dialect without a
+        // continuation prompt shows none.
         if self.interactive
-            && self.d.dialect.continuation_prompt.is_some()
+            && !self.ending
             && report.incomplete.is_some()
-            && src.len() <= self.ctx.limits.max_pending_input
+            && src.len() <= limit
+            && !self.ctx.meter.session_spent()
         {
             self.pending = src;
+            if in_document {
+                self.pending_doc = report.heredoc_eof.into_iter().next();
+            }
             resp.exit_status = self.status;
             return resp;
         }
         let raw = src.as_slice();
         let seq = self.ctx.seq();
         self.line = raw.to_vec();
-        let parsed = report.result;
-        let summary = match &parsed {
-            Ok(s) => ParsedLine::Shell {
-                commands: Self::summary(s),
-                error: None,
-            },
-            Err(e) => ParsedLine::Shell {
-                commands: Vec::new(),
-                error: Some(e.to_string()),
-            },
+        let mut commands = Self::summary(&report.script);
+        if report.error.as_ref().is_some_and(Self::not_read) {
+            commands.extend(unrun::parsed(raw.get(report.rest..).unwrap_or_default()));
+        }
+        let summary = ParsedLine::Shell {
+            commands,
+            error: report.error.as_ref().map(ToString::to_string),
         };
         self.ctx.emit(ShellEvent::CommandLine {
             seq,
@@ -853,40 +1112,65 @@ impl ShellEngine {
         }
         self.budget = self.ctx.limits.max_script_commands;
         self.budget_reported = false;
+        self.fetches = 0;
         self.interrupted = false;
+        self.abandoned = false;
         self.flow = Flow::None;
         self.line_delay = 0;
         self.expand_failed = false;
+        self.killed = None;
+        self.proc_subs.clear();
+        self.escaped.clear();
+        self.output_cut = false;
+        self.alias_view = (!src.contains(&b'\n')).then(|| Arc::clone(&self.aliases));
+        self.ctx.meter.begin_line();
+        self.ctx.meter.work(raw.len() as u64);
         let shell = self.d.dialect.shell_name.clone();
-        let max = self.ctx.limits.max_output_bytes;
         for d in &report.heredoc_eof {
             let mut x = BTreeMap::new();
             x.insert("delimiter", Value::from(d.clone()));
             if let Some(t) = self.text(&shell, "heredoc_eof", x) {
-                resp.push(Stream::Stderr, t.as_bytes(), 0, max);
+                self.emit_err(&mut resp, &octets::encode(&t));
             }
         }
-        match parsed {
-            Ok(script) => {
-                self.run_script(&script, &mut resp, io).await;
-            }
-            Err(e) => {
-                let o = self.parse_error(&e).await;
-                self.status = o.status;
-                resp.push(Stream::Stdout, &o.stdout, 0, max);
-                resp.push(Stream::Stderr, &o.stderr, 0, max);
-                if let Some(s) = o.source {
-                    resp.degrade_to(s);
-                }
+        if let Some(o) = self.run_parsed(&report, raw, &mut resp, io).await {
+            self.status = o.status;
+            self.emit_out(&mut resp, &o.stdout);
+            self.emit_err(&mut resp, &o.stderr);
+            if let Some(s) = o.source {
+                resp.degrade_to(s);
             }
         }
         if self.interrupted {
             self.status = self.interrupt_status();
+            if let Some(command) = self.traps.get("INT").cloned()
+                && !command.is_empty()
+            {
+                self.interrupted = false;
+                self.run_trap(&command, &mut resp, io).await;
+            }
+        }
+        if let Some(status) = self.killed.take() {
+            self.status = status;
+        }
+        // A loop stops at the command budget without asking for another command: the
+        // event is due all the same.
+        if self.budget == 0 {
+            self.report_command_budget();
+        }
+        // A shell that ran out of its budgets is like a killed one: no traps run.
+        if let Some(what) = self.ctx.meter.exhausted() {
+            self.end_exhausted(what, &mut resp);
+        } else if self.budget == 0 {
+            self.say_exhausted(&mut resp);
+        } else if self.logout || !self.interactive {
+            self.run_exit_trap(&mut resp, io).await;
         }
         self.flow = Flow::None;
+        self.flush_escaped(&mut resp);
         self.report_jobs(&mut resp).await;
         self.ctx.flush_honeytokens();
-        if resp.truncated() {
+        if resp.truncated() || self.output_cut {
             self.ctx.emit(ShellEvent::Anomaly {
                 kind: "output_truncated".to_owned(),
                 detail: format!("{} bytes", self.ctx.limits.max_output_bytes),
@@ -897,9 +1181,102 @@ impl ShellEngine {
         resp
     }
 
+    /// Ends a line that used up a budget: the dialect's status and text for an exhausted
+    /// shell and one anomaly. The session goes on unless its own total is spent.
+    fn end_exhausted(&mut self, what: Exhausted, resp: &mut Response) {
+        let cost = self.ctx.meter.line_cost();
+        self.ctx.emit(ShellEvent::Anomaly {
+            kind: what.name().to_owned(),
+            detail: format!("work {}, bytes {}", cost.work, cost.memory),
+        });
+        self.say_exhausted(resp);
+        if what == Exhausted::Session {
+            self.logout = true;
+        }
+    }
+
+    /// The status and text of a line that used up a budget.
+    fn say_exhausted(&mut self, resp: &mut Response) {
+        let shell = self.d.dialect.shell_name.clone();
+        self.status = self.d.status(&shell, "exhausted").unwrap_or(137);
+        if let Some(t) = self.render_text(&shell, "exhausted", BTreeMap::new()) {
+            let max = self.ctx.limits.max_output_bytes;
+            resp.push(Stream::Stderr, &octets::encode(&t), 0, max);
+        }
+        self.flow = Flow::None;
+        self.expand_failed = false;
+    }
+
+    /// Positional parameters within the same bound as variables; what does not fit is
+    /// dropped, with an anomaly.
+    pub(super) fn bounded_args(&self, mut args: Vec<String>) -> Vec<String> {
+        let mut left = self.ctx.limits.max_variable_memory;
+        let keep = args
+            .iter()
+            .take_while(|a| match left.checked_sub(a.len() + ENTRY_COST) {
+                Some(rest) => {
+                    left = rest;
+                    true
+                }
+                None => false,
+            })
+            .count();
+        if keep < args.len() {
+            self.ctx.emit(ShellEvent::Anomaly {
+                kind: "variable_limit".to_owned(),
+                detail: "positional parameters".to_owned(),
+            });
+            args.truncate(keep);
+        }
+        args
+    }
+
     pub(super) fn interrupt_status(&self) -> i32 {
         let shell = &self.d.dialect.shell_name;
         self.d.status(shell, "interrupted").unwrap_or(130)
+    }
+
+    /// Whether the shell gave up on text it might have run elsewhere (as opposed to text
+    /// no shell accepts).
+    fn not_read(e: &ParseError) -> bool {
+        matches!(e, ParseError::Unsupported(_) | ParseError::TooComplex)
+    }
+
+    /// Runs what was read of a script, then answers for the rest: a shell runs each command
+    /// before it meets an error further on. `None` when there was none, or when the
+    /// commands before it ended the script.
+    pub(super) async fn run_parsed(
+        &mut self,
+        program: &Program,
+        src: &[u8],
+        out: &mut Response,
+        io: &mut dyn Interaction,
+    ) -> Option<Outcome> {
+        self.run_script(&program.script, out, io).await;
+        let error = program.error.as_ref()?;
+        if Self::not_read(error) {
+            self.report_unrun(src.get(program.rest..).unwrap_or_default());
+        }
+        if self.stopped() {
+            return None;
+        }
+        Some(self.parse_error(error).await)
+    }
+
+    /// Reports the downloads written in text that was not run.
+    pub(super) fn report_unrun(&mut self, src: &[u8]) {
+        for d in unrun::downloads(src) {
+            self.ctx.emit(ShellEvent::DownloadAttempt {
+                tool: d.tool,
+                argv: d.argv,
+                url: d.url,
+                outcome: "unsupported".to_owned(),
+                status: None,
+                bytes: None,
+                sha256: None,
+                saved_as: None,
+            });
+        }
     }
 
     pub(super) async fn parse_error(&mut self, e: &ParseError) -> Outcome {
@@ -969,22 +1346,59 @@ impl ShellEngine {
 
     /// Whether execution of the current line stops here.
     pub(super) fn stopped(&self) -> bool {
-        self.logout || self.budget == 0 || self.interrupted || self.flow != Flow::None
+        self.logout
+            || self.budget == 0
+            || self.interrupted
+            || self.abandoned
+            || self.flow != Flow::None
+            || self.exhausted()
+    }
+
+    /// Whether the line has used up its work or memory (see [`crate::meter`]).
+    pub(super) fn exhausted(&self) -> bool {
+        self.ctx.meter.exhausted().is_some()
     }
 
     /// Takes one unit of the line's command budget; false (and one anomaly) when spent.
     pub(super) fn spend(&mut self) -> bool {
+        if !self.ctx.meter.work(256) {
+            return false;
+        }
         if self.budget == 0 {
+            self.report_command_budget();
+            return false;
+        }
+        self.budget -= 1;
+        true
+    }
+
+    /// One anomaly per line for a spent command budget.
+    fn report_command_budget(&mut self) {
+        if !self.budget_reported {
+            self.budget_reported = true;
+            self.ctx.emit(ShellEvent::Anomaly {
+                kind: "command_budget".into(),
+                detail: format!("{} commands", self.ctx.limits.max_script_commands),
+            });
+        }
+    }
+
+    /// Takes one download from the line's allowance; without one left the line (or the
+    /// background job) ends, with one anomaly.
+    pub(super) fn may_fetch(&mut self) -> bool {
+        let max = self.ctx.limits.max_fetches_per_line;
+        if self.fetches >= max {
+            self.budget = 0;
             if !self.budget_reported {
                 self.budget_reported = true;
                 self.ctx.emit(ShellEvent::Anomaly {
-                    kind: "command_budget".into(),
-                    detail: format!("{} commands", self.ctx.limits.max_script_commands),
+                    kind: "fetch_budget".into(),
+                    detail: format!("{max} downloads"),
                 });
             }
             return false;
         }
-        self.budget -= 1;
+        self.fetches += 1;
         true
     }
 
@@ -1026,6 +1440,10 @@ impl ShellEngine {
             }
             FlushResult::Interrupted => {
                 out.flushed = out.chunks.len();
+                // `trap '' INT` ignores the key.
+                if self.traps.get("INT").is_some_and(String::is_empty) {
+                    return false;
+                }
                 self.interrupt();
                 true
             }
@@ -1101,31 +1519,58 @@ impl ShellEngine {
         let mut stdin: Option<Vec<u8>> = None;
         let mut status = 0;
         let mut failed = 0;
-        let max = self.ctx.limits.max_output_bytes;
         if p.negate {
             self.cond_depth += 1;
         }
+        // A compound command alone leaves the statuses of the pipelines inside it.
+        let statuses = self
+            .d
+            .dialect
+            .computed
+            .pipeline_status
+            .clone()
+            .filter(|_| n > 1 || p.cmds.iter().all(|c| c.compound.is_none()));
+        let mut each = Vec::new();
         for (i, cmd) in p.cmds.iter().enumerate() {
             let last = i + 1 == n;
             let to_tty = last && self.tty && self.capture == 0;
+            // Every element of a pipeline is a subshell of its own.
+            let scope = (n > 1).then(|| self.enter_subshell());
             let (stdout, st) = self
                 .run_command(cmd, stdin.take(), last, to_tty, out, io)
                 .await;
+            if let Some(scope) = scope {
+                Box::pin(self.leave_subshell(scope, out, io)).await;
+                self.status = st;
+            }
             status = st;
             if st != 0 {
                 failed = st;
             }
+            if statuses.is_some() && each.len() < self.ctx.limits.max_array_elements {
+                each.push(st);
+            }
             if last {
-                out.push(Stream::Stdout, &stdout, 0, max);
+                self.emit_out(out, &stdout);
             } else {
                 stdin = Some(stdout);
             }
-            if self.logout || self.interrupted {
+            if self.logout || self.interrupted || self.exhausted() {
                 break;
             }
         }
         if p.negate {
             self.cond_depth -= 1;
+        }
+        if let Some(name) = statuses
+            && self
+                .vars
+                .clear_array(&name, false, &self.ctx.limits)
+                .is_ok()
+        {
+            for (i, st) in each.iter().enumerate() {
+                self.set_element(&name, &Key::Index(i as u64), &st.to_string());
+            }
         }
         let status = if self.opts.pipefail && failed != 0 {
             failed
@@ -1139,13 +1584,19 @@ impl ShellEngine {
         };
         if self.interrupted {
             self.status = self.interrupt_status();
-        } else if self.opts.errexit
-            && self.cond_depth == 0
+        } else if self.cond_depth == 0
+            && !self.exhausted()
             && !p.negate
             && self.status != 0
             && self.flow == Flow::None
+            && !self.logout
         {
-            self.logout = true;
+            if let Some(command) = self.traps.get("ERR").cloned() {
+                Box::pin(self.run_trap(&command, out, io)).await;
+            }
+            if self.opts.errexit {
+                self.logout = true;
+            }
         }
     }
 
@@ -1159,9 +1610,15 @@ impl ShellEngine {
         io: &'a mut dyn Interaction,
     ) -> BoxFuture<'a, (Vec<u8>, i32)> {
         Box::pin(async move {
-            match &cmd.compound {
+            let r = match &cmd.compound {
                 Some(c) => self.run_compound_cmd(cmd, c, stdin, last, out, io).await,
                 None => self.run_simple(cmd, stdin, to_tty, last, out, io).await,
+            };
+            // What a compound command (an arithmetic assignment, say) ran into.
+            let shell = self.d.dialect.shell_name.clone();
+            match Box::pin(self.refused(Some(&shell), out)).await {
+                Some(status) => (r.0, status),
+                None => r,
             }
         })
     }
@@ -1180,7 +1637,13 @@ impl ShellEngine {
             d2: Dest::Stderr,
             files: Vec::new(),
             stdin,
+            fds: FdChanges::new(),
+            stdin_fd: None,
         };
+        // Files of descriptors that are open already: not created a second time.
+        let mut held: Vec<usize> = Vec::new();
+        // The file standard input was last read from.
+        let mut input_from = None;
         for rd in redirs {
             match rd.op {
                 RedirOp::HereDoc { .. } => {
@@ -1190,6 +1653,9 @@ impl ShellEngine {
                     };
                     if rd.fd == 0 {
                         r.stdin = Some(data);
+                        r.stdin_fd = None;
+                    } else if rd.fd > 2 {
+                        r.fds.push((rd.fd, Some(Fd::Input(Arc::new(data), 0))));
                     }
                     continue;
                 }
@@ -1201,6 +1667,9 @@ impl ShellEngine {
                     data.push(b'\n');
                     if rd.fd == 0 {
                         r.stdin = Some(data);
+                        r.stdin_fd = None;
+                    } else if rd.fd > 2 {
+                        r.fds.push((rd.fd, Some(Fd::Input(Arc::new(data), 0))));
                     }
                     continue;
                 }
@@ -1209,18 +1678,38 @@ impl ShellEngine {
                         0 => r.stdin = Some(Vec::new()),
                         1 => r.d1 = Dest::Null,
                         2 => r.d2 = Dest::Null,
-                        _ => {}
+                        n => r.fds.push((n, None)),
                     }
                     continue;
                 }
-                RedirOp::DupIn(_) => continue,
+                RedirOp::DupIn(m) => {
+                    if m < 3 {
+                        continue;
+                    }
+                    match self.descriptor(&r.fds, m).cloned() {
+                        Some(fd) if rd.fd > 2 => r.fds.push((rd.fd, Some(fd))),
+                        Some(Fd::Input(..)) if rd.fd == 0 => {
+                            // A descriptor this very command opens is applied before it
+                            // is read.
+                            r.stdin = None;
+                            r.stdin_fd = Some(m);
+                        }
+                        Some(Fd::File(path)) if rd.fd == 0 => {
+                            r.stdin = Some(self.read_file(&path).unwrap_or_default());
+                            r.stdin_fd = None;
+                        }
+                        Some(_) => {}
+                        None => return Err(self.bad_descriptor(m)),
+                    }
+                    continue;
+                }
                 _ => {}
             }
             let target = match &rd.target {
                 Some(w) => {
                     let fields = self.expand_word(w, true, true, out, io).await;
                     match fields.as_slice() {
-                        [one] => Some(String::from_utf8_lossy(one).into_owned()),
+                        [one] => Some(octets::decode(one)),
                         _ => {
                             let mut o = Outcome::default();
                             let mut x = BTreeMap::new();
@@ -1245,13 +1734,25 @@ impl ShellEngine {
             };
             match (rd.op, target) {
                 (RedirOp::In, Some(t)) => match self.read_file(&t) {
-                    Ok(data) => r.stdin = Some(data),
+                    Ok(data) if rd.fd > 2 => {
+                        r.fds.push((rd.fd, Some(Fd::Input(Arc::new(data), 0))));
+                    }
+                    Ok(data) => {
+                        r.stdin = Some(data);
+                        r.stdin_fd = None;
+                        input_from = self.path(&t).ok().map(|p| p.to_string());
+                    }
                     Err(e) => {
                         let mut o = Outcome::default();
                         self.fail_path(&mut o, "redirect", e.key(), &t, 1);
                         return Err(o);
                     }
                 },
+                (RedirOp::ReadWrite, Some(t)) if rd.fd > 2 => {
+                    let d = dest_for(&t, &mut r.files, true);
+                    let fd = self.descriptor_of(d, &r.files);
+                    r.fds.push((rd.fd, Some(fd)));
+                }
                 (RedirOp::ReadWrite, Some(t)) => match self.read_file(&t) {
                     Ok(data) => r.stdin = Some(data),
                     Err(FsError::NotFound) => {
@@ -1274,6 +1775,9 @@ impl ShellEngine {
                         r.d2 = d;
                     } else if rd.fd == 1 {
                         r.d1 = d;
+                    } else if rd.fd > 2 {
+                        let fd = self.descriptor_of(d, &r.files);
+                        r.fds.push((rd.fd, Some(fd)));
                     }
                 }
                 (RedirOp::Both | RedirOp::BothAppend, Some(t)) => {
@@ -1283,28 +1787,76 @@ impl ShellEngine {
                 }
                 (RedirOp::Dup(m), _) => {
                     let src = match m {
+                        0 => Dest::Null,
                         1 => r.d1,
                         2 => r.d2,
-                        _ => Dest::Null,
+                        _ => match self.descriptor(&r.fds, m).cloned() {
+                            Some(Fd::Stream(d)) => d,
+                            Some(Fd::File(path)) => {
+                                held.push(r.files.len());
+                                r.files.push((path, true));
+                                Dest::File(r.files.len() - 1)
+                            }
+                            Some(Fd::Input(..)) | None => return Err(self.bad_descriptor(m)),
+                        },
                     };
                     if rd.fd == 2 {
                         r.d2 = src;
                     } else if rd.fd == 1 {
                         r.d1 = src;
+                    } else if rd.fd > 2 {
+                        let fd = self.descriptor_of(src, &r.files);
+                        r.fds.push((rd.fd, Some(fd)));
                     }
                 }
                 _ => {}
             }
         }
         // Open (create or truncate) output files before running, as a shell does.
-        for (path, append) in r.files.clone() {
+        for (i, (path, append)) in r.files.clone().into_iter().enumerate() {
+            if held.contains(&i) {
+                continue;
+            }
             if let Err(e) = self.write_file(&path, b"", append, WriteCause::Redirect) {
                 let mut o = Outcome::default();
                 self.fail_path(&mut o, "redirect", e.key(), &path, 1);
                 return Err(o);
             }
         }
+        // `cmd < f > f`: the file is emptied before the command reads it.
+        if let Some(read) = input_from
+            && r.files.iter().any(|(path, append)| {
+                !append && self.path(path).is_ok_and(|p| p.to_string() == read)
+            })
+        {
+            r.stdin = r.stdin.map(|_| Vec::new());
+        }
         Ok(r)
+    }
+
+    /// What a descriptor duplicated from `d` holds. A file's path is fixed now: a later
+    /// `cd` does not move it.
+    fn descriptor_of(&self, d: Dest, files: &[(String, bool)]) -> Fd {
+        match d {
+            Dest::File(i) => match files.get(i) {
+                Some((path, _)) => Fd::File(
+                    self.path(path)
+                        .map_or_else(|_| path.clone(), |p| p.to_string()),
+                ),
+                None => Fd::Stream(Dest::Null),
+            },
+            other => Fd::Stream(other),
+        }
+    }
+
+    /// The failed command of a redirection to a descriptor that is not open.
+    fn bad_descriptor(&self, n: u8) -> Outcome {
+        let mut o = Outcome::default();
+        let mut x = BTreeMap::new();
+        x.insert("fd", Value::from(n));
+        let shell = self.d.dialect.shell_name.clone();
+        self.fail(&mut o, &shell, "bad_descriptor", x, 1);
+        o
     }
 
     /// Sends a command's output where its routing says; returns what goes down the pipe.
@@ -1314,31 +1866,32 @@ impl ShellEngine {
         stderr: Vec<u8>,
         r: &Routing,
         out: &mut Response,
-    ) -> Vec<u8> {
-        let max = self.ctx.limits.max_output_bytes;
+    ) -> (Vec<u8>, bool) {
         let mut pipe_out = Vec::new();
+        // A file that could not be written fails the command that wrote it.
+        let mut failed = false;
         for (data, dest) in [(stdout, r.d1), (stderr, r.d2)] {
             if data.is_empty() {
                 continue;
             }
             match dest {
                 Dest::Stdout => pipe_out.extend_from_slice(&data),
-                Dest::Stderr => {
-                    out.push(Stream::Stderr, &data, 0, max);
-                }
+                Dest::Stderr => self.emit_err(out, &data),
+                Dest::Direct(s) => self.emit_direct(out, s, &data),
                 Dest::Null => {}
                 Dest::File(i) => {
                     if let Some((path, _)) = r.files.get(i).cloned()
                         && let Err(e) = self.write_file(&path, &data, true, WriteCause::Redirect)
                     {
+                        failed = true;
                         let mut eo = Outcome::default();
                         self.fail_path(&mut eo, "redirect", e.key(), &path, 1);
-                        out.push(Stream::Stderr, &eo.stderr, 0, max);
+                        self.emit_err(out, &eo.stderr);
                     }
                 }
             }
         }
-        pipe_out
+        (pipe_out, failed)
     }
 
     async fn run_simple(
@@ -1350,16 +1903,30 @@ impl ShellEngine {
         out: &mut Response,
         io: &mut dyn Interaction,
     ) -> (Vec<u8>, i32) {
-        let max = self.ctx.limits.max_output_bytes;
         if !self.spend() {
             return (Vec::new(), 1);
         }
-        let argv = self.expand_words(&cmd.words, out, io).await;
-        let mut assigns = Vec::new();
-        for (name, w) in &cmd.assigns {
-            let v = self.expand_flat(w, out, io).await;
-            assigns.push((name.clone(), String::from_utf8_lossy(&v).into_owned()));
-        }
+        self.ctx.meter.give_turn().await;
+        let mark = self.proc_subs.len();
+        // Boxed: this is on the path of every recursion, and stack is scarce.
+        let r = Box::pin(self.simple_command(cmd, stdin, to_tty, last, out, io)).await;
+        Box::pin(self.close_proc_subs(mark, out, io)).await;
+        r
+    }
+
+    /// Expands and runs one simple command: words, redirections, assignments, the command.
+    async fn simple_command(
+        &mut self,
+        cmd: &SimpleCmd,
+        stdin: Option<Vec<u8>>,
+        to_tty: bool,
+        last: bool,
+        out: &mut Response,
+        io: &mut dyn Interaction,
+    ) -> (Vec<u8>, i32) {
+        self.subst_status = None;
+        let words = self.expand_aliases(&cmd.words);
+        let argv = self.expand_words(&words, out, io).await;
         if self.expand_failed {
             self.expand_failed = false;
             return (Vec::new(), self.status);
@@ -1367,30 +1934,106 @@ impl ShellEngine {
         if self.stopped() {
             return (Vec::new(), self.status);
         }
-        if self.opts.xtrace && (!argv.is_empty() || !assigns.is_empty()) {
-            self.xtrace(&assigns, &argv, out);
-        }
-        let routing = match self.redirections(&cmd.redirs, stdin, out, io).await {
+        let name = argv.first().map(|a| octets::decode(a));
+        // `declare -a x=(…)`: the array belongs to the command, not to its environment.
+        let declaring = matches!(
+            name.as_deref(),
+            Some("declare" | "typeset" | "local" | "export" | "readonly")
+        );
+        let (late, prefix): (Vec<&Assign>, Vec<&Assign>) = cmd.assigns.iter().partition(|a| {
+            declaring
+                && matches!(a.value, AssignValue::Array(_))
+                && argv.iter().skip(1).any(|w| w == a.name.as_bytes())
+        });
+        let routing = match Box::pin(self.redirections(&cmd.redirs, stdin, out, io)).await {
             Ok(r) => r,
-            Err(o) => return self.finish_error(o, &argv, out).await,
+            Err(o) => return Box::pin(self.finish_error(o, &argv, out)).await,
         };
-        if argv.is_empty() {
-            for (k, v) in assigns {
-                self.set_var(k, v);
-            }
+        // A redirection's own expansions may have spent the line.
+        if self.exhausted() {
             return (Vec::new(), self.status);
         }
-        let name = String::from_utf8_lossy(argv.first().map(Vec::as_slice).unwrap_or_default())
-            .into_owned();
-        if let Some(body) = self.funcs.get(&name).cloned() {
-            return self
-                .call_function(body, &argv, routing, last, out, io)
-                .await;
+        let Some(name) = name else {
+            // Assignments alone stay in the shell; each one sees those before it.
+            let mut traced = Vec::new();
+            for a in prefix {
+                self.assign(a, out, io).await;
+                if self.expand_failed {
+                    self.expand_failed = false;
+                    return (Vec::new(), self.status);
+                }
+                if let Some(status) = Box::pin(self.refused(None, out)).await {
+                    return (Vec::new(), status);
+                }
+                traced.push(self.traced(a));
+            }
+            if self.opts.xtrace && !traced.is_empty() {
+                self.xtrace(&traced, &[], out);
+            }
+            self.status = self.subst_status.unwrap_or(0);
+            return (Vec::new(), self.status);
+        };
+        let saved = self.assign_temporary(&prefix, out, io).await;
+        if self.expand_failed {
+            self.expand_failed = false;
+            self.restore_variables(saved);
+            return (Vec::new(), self.status);
         }
-        let tty_out = to_tty && routing.d1 == Dest::Stdout;
+        // `r=2 command` with `r` read-only: reported, and the command still runs unless the
+        // shell ends over it.
+        let shell = self.d.dialect.shell_name.clone();
+        if Box::pin(self.refused(Some(&shell), out)).await.is_some() && self.logout {
+            self.restore_variables(saved);
+            return (Vec::new(), self.status);
+        }
+        if self.opts.xtrace {
+            let traced: Vec<String> = prefix.iter().map(|a| self.traced(a)).collect();
+            self.xtrace(&traced, &argv, out);
+        }
+        let r = if let Some(body) = self.funcs.get(&name).cloned() {
+            Box::pin(self.call_function(body, &argv, routing, last, out, io)).await
+        } else if self.is_exec(&name) {
+            Box::pin(self.b_exec(argv, routing, to_tty, out, io)).await
+        } else {
+            self.direct = last && routing.d1 == Dest::Stdout && routing.d2 == Dest::Stderr;
+            Box::pin(self.run_argv(argv, routing, to_tty, out, io)).await
+        };
+        self.restore_variables(saved);
+        for a in late {
+            self.assign(a, out, io).await;
+            self.expand_failed = false;
+        }
+        match Box::pin(self.refused(Some(&name), out)).await {
+            Some(status) => (r.0, status),
+            None => r,
+        }
+    }
+
+    /// Runs a command that is not a function, and routes what it wrote.
+    async fn run_argv(
+        &mut self,
+        argv: Vec<Vec<u8>>,
+        routing: Routing,
+        to_tty: bool,
+        out: &mut Response,
+        io: &mut dyn Interaction,
+    ) -> (Vec<u8>, i32) {
+        let mut routing = routing;
+        let on_terminal = |d: Dest| matches!(d, Dest::Stdout | Dest::Direct(Stream::Stdout));
+        let tty_out = to_tty
+            && on_terminal(routing.d1)
+            && self.redirect.as_ref().is_none_or(|r| on_terminal(r.d1));
+        // Descriptors the command opens are open while it runs (`sh script 3>log`).
+        let saved = self.apply_fds(std::mem::take(&mut routing.fds), routing.d1, routing.d2);
+        let depth = self.stdin_stack.len();
+        let reading = routing.stdin_fd.filter(|n| self.push_fd_input(*n));
         let mut o = self
             .dispatch(argv.clone(), routing.stdin.clone(), tty_out, out, io)
             .await;
+        if let Some(n) = reading {
+            self.pop_fd_input(n, depth);
+        }
+        self.restore_fds(saved);
         if let Some(reason) = o.missing.take() {
             let words = argv
                 .iter()
@@ -1404,27 +2047,123 @@ impl ShellEngine {
         if self.interrupted {
             return (Vec::new(), self.status);
         }
+        // What a command wrote counts against the line like everything else it built.
+        if !self
+            .ctx
+            .meter
+            .build(o.stdout.len().saturating_add(o.stderr.len()))
+        {
+            return (Vec::new(), self.status);
+        }
         let delay = self.take_delay(o.delay_ms);
         if delay > 0 {
-            out.push(Stream::Stdout, b"", delay, max);
+            out.push(Stream::Stdout, b"", delay, self.ctx.limits.max_output_bytes);
             if self.flush_out(out, io).await {
                 return (Vec::new(), self.status);
             }
         }
-        let pipe_out = self.route(
+        let (pipe_out, failed) = self.route(
             std::mem::take(&mut o.stdout),
             std::mem::take(&mut o.stderr),
             &routing,
             out,
         );
+        self.status = if failed && o.status == 0 { 1 } else { o.status };
+        (pipe_out, self.status)
+    }
+
+    fn is_exec(&self, name: &str) -> bool {
+        matches!(
+            self.d.dialect.commands.get(name),
+            Some(CommandSpec::Builtin { implementation })
+                if implementation.as_deref().unwrap_or(name) == "exec"
+        )
+    }
+
+    /// `exec`: redirections that stay, or a command that takes the shell's place.
+    async fn b_exec(
+        &mut self,
+        mut argv: Vec<Vec<u8>>,
+        routing: Routing,
+        to_tty: bool,
+        out: &mut Response,
+        io: &mut dyn Interaction,
+    ) -> (Vec<u8>, i32) {
+        argv.remove(0);
+        if argv.first().is_some_and(|a| a == b"--") {
+            argv.remove(0);
+        }
+        if argv.is_empty() {
+            if let Some(data) = routing.stdin.clone()
+                && self.stdin_stack.len() < 16
+            {
+                self.stdin_stack.push((Arc::new(data), 0));
+            }
+            self.redirect_shell(routing);
+            self.status = 0;
+            return (Vec::new(), 0);
+        }
+        // A shell that becomes another shell simply goes on.
+        if let [one] = argv.as_slice() {
+            let one = String::from_utf8_lossy(one);
+            let base = one.rsplit('/').next().unwrap_or_default();
+            if self.d.dialect.exec.shells.iter().any(|s| s == base) {
+                self.status = 0;
+                return (Vec::new(), 0);
+            }
+        }
+        self.direct = false;
+        // `exec` runs programs: a word that only the shell itself knows is none, unless a
+        // program of that name is in `PATH`.
+        let internal = argv
+            .first()
+            .map(|a| octets::decode(a))
+            .filter(|n| SHELL_WORDS.contains(&n.as_str()) && self.find_in_path(n).is_none());
+        let (stdout, status) = match internal {
+            Some(name) => self.exec_not_found(&name, &routing, out),
+            None => self.run_argv(argv, routing, to_tty, out, io).await,
+        };
+        if !(self.interactive && matches!(status, 126 | 127)) {
+            // The shell is replaced: its `EXIT` trap never runs.
+            self.traps.shift_remove("EXIT");
+            self.logout = true;
+        }
+        (stdout, status)
+    }
+
+    /// `exec` of a word that is no program: the text `exec.not_found` of the dialect, or
+    /// that of an unknown command.
+    fn exec_not_found(
+        &mut self,
+        name: &str,
+        routing: &Routing,
+        out: &mut Response,
+    ) -> (Vec<u8>, i32) {
+        let mut o = Outcome::default();
+        let x = BTreeMap::from([("name", Value::from(name.to_owned()))]);
+        if self.text("exec", "not_found", x.clone()).is_some() {
+            self.fail(&mut o, "exec", "not_found", x, 127);
+        } else {
+            let shell = self.d.dialect.shell_name.clone();
+            self.fail(&mut o, &shell, "command_not_found", x, 127);
+        }
+        let (stdout, _) = self.route(o.stdout, o.stderr, routing, out);
         self.status = o.status;
-        (pipe_out, o.status)
+        (stdout, o.status)
+    }
+
+    /// An assignment as `set -x` shows it.
+    fn traced(&self, a: &Assign) -> String {
+        match (&a.value, &a.index, self.vars.get(&a.name)) {
+            (AssignValue::Word(_), None, Some(v)) => format!("{}={v}", a.name),
+            _ => a.display(),
+        }
     }
 
     /// `set -x` trace line.
-    fn xtrace(&mut self, assigns: &[(String, String)], argv: &[Vec<u8>], out: &mut Response) {
+    fn xtrace(&mut self, assigns: &[String], argv: &[Vec<u8>], out: &mut Response) {
         let prefix = match self.vars.get("PS4") {
-            Some(p) => p.clone(),
+            Some(p) => p.to_owned(),
             None => {
                 let shell = self.d.dialect.shell_name.clone();
                 match self.text(&shell, "xtrace_prefix", BTreeMap::new()) {
@@ -1433,24 +2172,19 @@ impl ShellEngine {
                 }
             }
         };
-        let mut line = prefix.into_bytes();
-        let mut first = true;
-        for (k, v) in assigns {
-            if !first {
+        let mut line = octets::encode(&prefix).into_owned();
+        let words = assigns
+            .iter()
+            .map(String::as_bytes)
+            .chain(argv.iter().map(Vec::as_slice));
+        for (i, w) in words.enumerate() {
+            if i > 0 {
                 line.push(b' ');
             }
-            first = false;
-            line.extend_from_slice(format!("{k}={v}").as_bytes());
-        }
-        for a in argv {
-            if !first {
-                line.push(b' ');
-            }
-            first = false;
-            line.extend_from_slice(a);
+            line.extend_from_slice(w);
         }
         line.push(b'\n');
-        out.push(Stream::Stderr, &line, 0, self.ctx.limits.max_output_bytes);
+        self.emit_err(out, &line);
     }
 
     pub(super) async fn finish_error(
@@ -1469,12 +2203,7 @@ impl ShellEngine {
         if let Some(s) = o.source {
             out.degrade_to(s);
         }
-        out.push(
-            Stream::Stderr,
-            &o.stderr,
-            0,
-            self.ctx.limits.max_output_bytes,
-        );
+        self.emit_err(out, &o.stderr);
         self.status = o.status;
         (o.stdout, o.status)
     }
@@ -1523,16 +2252,25 @@ impl ShellEngine {
             "?" => Some(self.status.to_string()),
             "$" => Some(self.pid.to_string()),
             "#" => Some(self.positional.len().to_string()),
-            "0" => Some(self.d.dialect.shell_name.clone()),
+            "0" => Some(
+                self.arg0
+                    .clone()
+                    .unwrap_or_else(|| self.d.dialect.shell_name.clone()),
+            ),
             "@" | "*" => Some(self.positional.join(" ")),
             "!" => self.last_bg_pid.map(|p| p.to_string()),
+            n if self.d.dialect.computed.random.as_deref() == Some(n) => {
+                let r = u32::from_le_bytes(rsh_base::random_array(self.ctx.env.as_ref()));
+                let max = self.d.dialect.computed.random_max;
+                Some((u64::from(r) % (u64::from(max) + 1)).to_string())
+            }
             "-" => Some(self.flags_string()),
             n if n.as_bytes().first().is_some_and(u8::is_ascii_digit) => n
                 .parse::<usize>()
                 .ok()
                 .and_then(|i| self.positional.get(i.wrapping_sub(1)))
                 .cloned(),
-            n => self.vars.get(n).cloned(),
+            n => self.vars.get(n).map(str::to_owned),
         }
     }
 
@@ -1555,12 +2293,7 @@ impl ShellEngine {
 
     pub(super) fn home_of(&self, user: &str) -> Option<String> {
         if user.is_empty() {
-            return Some(
-                self.vars
-                    .get("HOME")
-                    .cloned()
-                    .unwrap_or_else(|| self.user.home.clone()),
-            );
+            return Some(self.vars.get("HOME").unwrap_or(&self.user.home).to_owned());
         }
         self.passwd
             .iter()
@@ -1576,45 +2309,70 @@ impl ShellEngine {
         io: &'a mut dyn Interaction,
     ) -> BoxFuture<'a, Vec<u8>> {
         Box::pin(async move {
+            let mut v = self.capture_output(src, out, io).await;
+            // Every shell drops NUL bytes from what a substitution reads.
+            v.retain(|b| *b != 0);
+            while v.last() == Some(&b'\n') {
+                v.pop();
+            }
+            v
+        })
+    }
+
+    /// Runs `src` in a subshell and returns what it writes to standard output. `$?` of the
+    /// running command does not change; the subshell's status goes to `subst_status`.
+    pub(super) fn capture_output<'a>(
+        &'a mut self,
+        src: &'a [u8],
+        out: &'a mut Response,
+        io: &'a mut dyn Interaction,
+    ) -> BoxFuture<'a, Vec<u8>> {
+        Box::pin(async move {
             if self.depth >= self.ctx.limits.max_nesting {
-                self.ctx.emit(ShellEvent::Anomaly {
-                    kind: "nesting_limit".into(),
-                    detail: "command substitution".into(),
-                });
+                let o = self.nesting_refused("command substitution");
+                self.emit_err(out, &o.stderr);
+                return Vec::new();
+            }
+            if !self.ctx.meter.work(64 + src.len() as u64) {
                 return Vec::new();
             }
             let script = match syntax::parse_with(src, self.parse_limits(), &self.parse_options()) {
                 Ok(s) => s,
                 Err(e) => {
                     let o = self.parse_error(&e).await;
-                    out.push(
-                        Stream::Stderr,
-                        &o.stderr,
-                        0,
-                        self.ctx.limits.max_output_bytes,
-                    );
+                    self.emit_err(out, &o.stderr);
                     return Vec::new();
                 }
             };
             let mut sub = Response::default();
-            let saved_vars = self.vars.clone();
-            let saved_cwd = self.cwd.clone();
-            let saved_logout = self.logout;
-            let saved_funcs = self.funcs.clone();
-            let saved_opts = self.opts;
+            let status = self.status;
+            let scope = self.enter_subshell();
+            self.redirect = None;
+            if !self
+                .d
+                .option("set", "errexit_in_substitution")
+                .and_then(Json::as_bool)
+                .unwrap_or(true)
+            {
+                self.opts.errexit = false;
+            }
             self.depth += 1;
             self.capture += 1;
             self.run_script(&script, &mut sub, io).await;
+            self.leave_subshell(scope, &mut sub, io).await;
             self.capture -= 1;
+            self.note_cut(&sub);
+            self.flush_escaped(out);
             self.depth -= 1;
-            // A substitution runs in a subshell: its assignments, `cd` and `exit` stay there.
-            self.vars = saved_vars;
-            self.cwd = saved_cwd;
-            self.logout = saved_logout;
-            self.funcs = saved_funcs;
-            self.opts = saved_opts;
-            if self.flow != Flow::None {
-                self.flow = Flow::None;
+            self.subst_status = Some(self.status);
+            // bash shows the substitution's status to the rest of the same command.
+            if !self
+                .d
+                .option("set", "substitution_sets_status")
+                .and_then(Json::as_bool)
+                .unwrap_or(false)
+            {
+                self.status = status;
             }
             out.degrade_to(sub.source);
             let delay = sub.total_delay_ms();
@@ -1622,12 +2380,8 @@ impl ShellEngine {
                 out.push(Stream::Stdout, b"", delay, self.ctx.limits.max_output_bytes);
             }
             let err = sub.stderr();
-            out.push(Stream::Stderr, &err, 0, self.ctx.limits.max_output_bytes);
-            let mut v = sub.stdout();
-            while v.last() == Some(&b'\n') {
-                v.pop();
-            }
-            v
+            self.emit_err(out, &err);
+            sub.stdout()
         })
     }
 
@@ -1676,11 +2430,14 @@ impl ShellEngine {
                         continue;
                     };
                     for e in entries {
+                        if !self.ctx.meter.work(8) {
+                            return Vec::new();
+                        }
                         let name = e.name.as_bytes();
                         if name.first() == Some(&b'.') && c.first() != Some(&b'.') {
                             continue;
                         }
-                        if fnmatch(c, a, name) {
+                        if fnmatch_metered(c, a, name, &self.ctx.meter) {
                             let mut s = sep(shown);
                             s.extend_from_slice(name);
                             next.push((dir.join(&e.name), s));
@@ -1709,10 +2466,23 @@ impl ShellEngine {
                 return Vec::new();
             }
         }
+        // `*/` matches directories only and keeps the slash.
+        let directories = pat.len() > 1 && pat.last() == Some(&b'/');
         let mut out: Vec<Vec<u8>> = cands
             .into_iter()
-            .filter(|(p, _)| self.fs.lstat(p).is_ok())
-            .map(|(_, s)| s)
+            .filter(|(p, _)| {
+                if directories {
+                    self.fs.stat(p).is_ok_and(|m| m.kind == FileKind::Dir)
+                } else {
+                    self.fs.lstat(p).is_ok()
+                }
+            })
+            .map(|(_, mut s)| {
+                if directories {
+                    s.push(b'/');
+                }
+                s
+            })
             .collect();
         out.sort();
         out.truncate(max);
@@ -1724,8 +2494,15 @@ impl ShellEngine {
     // -----------------------------------------------------------------------------------
 
     pub(super) fn find_in_path(&self, name: &str) -> Option<String> {
-        let path = self.vars.get("PATH").cloned().unwrap_or_default();
+        let path = self.vars.get("PATH").unwrap_or_default().to_owned();
         for dir in path.split(':').filter(|d| !d.is_empty()).take(64) {
+            if !self
+                .ctx
+                .meter
+                .work(8 + (dir.len() + name.len()) as u64 / 16)
+            {
+                return None;
+            }
             let full = format!("{}/{name}", dir.trim_end_matches('/'));
             if let Ok(p) = self.path(&full)
                 && let Ok(m) = self.fs.stat(&p)
@@ -1736,6 +2513,49 @@ impl ShellEngine {
             }
         }
         None
+    }
+
+    /// Whether `name` is part of the shell itself, so that `PATH` has no say in it.
+    fn is_internal(&self, name: &str) -> bool {
+        const ALWAYS: &[&str] = &[
+            ".", ":", "[", "bg", "break", "cd", "command", "continue", "declare", "echo", "eval",
+            "exec", "exit", "export", "false", "fg", "history", "jobs", "kill", "let", "local",
+            "printf", "pwd", "read", "readonly", "return", "set", "shift", "source", "test",
+            "trap", "true", "type", "typeset", "unset", "wait", "alias", "unalias", "umask",
+            "ulimit",
+        ];
+        ALWAYS.contains(&name)
+            || self
+                .d
+                .option("type", "builtins")
+                .and_then(Json::as_array)
+                .is_some_and(|a| a.iter().any(|b| b.as_str() == Some(name)))
+    }
+
+    /// Whether `PATH` leads to the dialect's program `name`. Where the filesystem holds its
+    /// file, the file says where it is; where it holds none, any of the dialect's command
+    /// directories will do.
+    fn reachable(&self, name: &str) -> bool {
+        // A shell that was never given a `PATH` is not asked for one.
+        let path = match self.vars.get("PATH") {
+            Some(path) => path,
+            None if self.has_path => "",
+            None => return true,
+        };
+        self.ctx.meter.work(64 + path.len() as u64 / 8);
+        if self.find_in_path(name).is_some() {
+            return true;
+        }
+        let dirs = &self.d.dialect.bin_dirs;
+        let placed = dirs.iter().any(|d| {
+            self.path(&format!("{}/{name}", d.trim_end_matches('/')))
+                .is_ok_and(|p| self.fs.stat(&p).is_ok())
+        });
+        !placed
+            && path.split(':').take(64).any(|entry| {
+                let entry = entry.trim_end_matches('/');
+                dirs.iter().any(|d| d.trim_end_matches('/') == entry)
+            })
     }
 
     pub(super) fn dispatch<'a>(
@@ -1750,7 +2570,12 @@ impl ShellEngine {
             let Some(first) = argv.first() else {
                 return Outcome::default();
             };
-            let name = String::from_utf8_lossy(first).into_owned();
+            // Commands that run a command (`nohup`, `env`, `command`, `busybox`, aliases)
+            // come back here, as many deep as the line has words.
+            if self.nested_too_deep(out).await {
+                return Outcome::status(self.status);
+            }
+            let name = octets::decode(first);
             if name.contains('/') {
                 let (dir, base) = name.rsplit_once('/').unwrap_or(("", name.as_str()));
                 let dir = if dir.is_empty() { "/" } else { dir };
@@ -1762,7 +2587,10 @@ impl ShellEngine {
                 }
                 return self.exec_file(&name, argv, out, io, None).await;
             }
-            if self.d.dialect.commands.contains_key(&name) {
+            let known = self.d.dialect.commands.get(&name);
+            let program = !matches!(known, Some(CommandSpec::Alias { .. }) | None)
+                && !self.is_internal(&name);
+            if known.is_some() && (!program || self.reachable(&name)) {
                 return self.run_named(&name, argv, stdin, tty, out, io).await;
             }
             let mut o = Outcome::default();
@@ -1796,148 +2624,146 @@ impl ShellEngine {
         })
     }
 
-    pub(super) async fn run_named(
-        &mut self,
-        name: &str,
+    pub(super) fn run_named<'a>(
+        &'a mut self,
+        name: &'a str,
         argv: Vec<Vec<u8>>,
         stdin: Option<Vec<u8>>,
         tty: bool,
-        out: &mut Response,
-        io: &mut dyn Interaction,
-    ) -> Outcome {
-        let Some(spec) = self.d.dialect.commands.get(name).cloned() else {
-            return Outcome::status(127);
-        };
-        let args: Vec<String> = argv
-            .iter()
-            .skip(1)
-            .map(|a| String::from_utf8_lossy(a).into_owned())
-            .collect();
-        let mut o = match spec {
-            CommandSpec::Builtin { implementation } => {
-                let imp = implementation.unwrap_or_else(|| name.to_owned());
-                let mut o = self.builtin(&imp, name, &argv, stdin, tty, out, io).await;
-                if let Some(ms) = self.opt_u64(name, "delay_ms") {
-                    let jitter = self.opt_u64(name, "jitter_ms").unwrap_or(0);
-                    o.delay_ms = o.delay_ms.saturating_add(
-                        crate::engine::Timing {
-                            ms,
-                            jitter_ms: jitter,
-                        }
-                        .draw(self.ctx.env.as_ref(), self.ctx.limits.max_delay_ms),
-                    );
-                }
-                o
-            }
-            CommandSpec::Template { variants, timing } => {
-                let joined = args.join(" ");
-                let chosen = variants.iter().find(|v| {
-                    let exact = v.args.as_ref().is_none_or(|a| *a == args);
-                    let re = v
-                        .args_regex
-                        .as_ref()
-                        .is_none_or(|p| self.d.regexes.get(p).is_some_and(|r| r.is_match(&joined)));
-                    exact && re
-                });
-                match chosen {
-                    Some(v) => {
-                        let mut x = BTreeMap::new();
-                        x.insert("args", to_value(&args));
-                        x.insert("cmd", Value::from(name.to_owned()));
-                        let ctx = self.context(x);
-                        match self.d.templates.render_named(&v.template, &ctx) {
-                            Ok(text) => {
-                                let mut o = Outcome::status(v.status);
-                                if v.stderr {
-                                    o.stderr = text.into_bytes();
-                                } else {
-                                    o.stdout = text.into_bytes();
-                                }
-                                if let Some(t) = v.timing.or(timing) {
-                                    o.delay_ms =
-                                        t.draw(self.ctx.env.as_ref(), self.ctx.limits.max_delay_ms);
-                                }
-                                o
+        out: &'a mut Response,
+        io: &'a mut dyn Interaction,
+    ) -> BoxFuture<'a, Outcome> {
+        Box::pin(async move {
+            let Some(spec) = self.d.dialect.commands.get(name).cloned() else {
+                return Outcome::status(127);
+            };
+            let args: Vec<String> = argv.iter().skip(1).map(|a| octets::decode(a)).collect();
+            let mut o = match spec {
+                CommandSpec::Builtin { implementation } => {
+                    let imp = implementation.unwrap_or_else(|| name.to_owned());
+                    let mut o = self.builtin(&imp, name, &argv, stdin, tty, out, io).await;
+                    if let Some(ms) = self.opt_u64(name, "delay_ms") {
+                        let jitter = self.opt_u64(name, "jitter_ms").unwrap_or(0);
+                        o.delay_ms = o.delay_ms.saturating_add(
+                            crate::engine::Timing {
+                                ms,
+                                jitter_ms: jitter,
                             }
-                            Err(e) => {
-                                self.ctx.render_anomaly(&e.to_string());
-                                Outcome {
-                                    missing: Some(MissReason::RenderFailed {
-                                        detail: e.to_string(),
-                                    }),
-                                    ..Default::default()
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        let mut o = Outcome::default();
-                        let mut x = BTreeMap::new();
-                        x.insert(
-                            "option",
-                            Value::from(args.first().cloned().unwrap_or_default()),
+                            .draw(self.ctx.env.as_ref(), self.ctx.limits.max_delay_ms),
                         );
-                        if let Some(t) = self.text(name, "unsupported", x) {
-                            o.stderr = t.into_bytes();
+                    }
+                    o
+                }
+                CommandSpec::Template { variants, timing } => {
+                    let joined = args.join(" ");
+                    let chosen = variants.iter().find(|v| {
+                        let exact = v.args.as_ref().is_none_or(|a| *a == args);
+                        let re = v.args_regex.as_ref().is_none_or(|p| {
+                            self.d.regexes.get(p).is_some_and(|r| r.is_match(&joined))
+                        });
+                        exact && re
+                    });
+                    match chosen {
+                        Some(v) => {
+                            let mut x = BTreeMap::new();
+                            x.insert("args", to_value(&args));
+                            x.insert("cmd", Value::from(name.to_owned()));
+                            if !self.pay_context() {
+                                return Outcome::status(v.status);
+                            }
+                            let ctx = self.context(x);
+                            match self.d.templates.render_named(&v.template, &ctx) {
+                                Ok(text) => {
+                                    let mut o = Outcome::status(v.status);
+                                    if v.stderr {
+                                        o.stderr = octets::encode(&text).into_owned();
+                                    } else {
+                                        o.stdout = octets::encode(&text).into_owned();
+                                    }
+                                    if let Some(t) = v.timing.or(timing) {
+                                        o.delay_ms = t.draw(
+                                            self.ctx.env.as_ref(),
+                                            self.ctx.limits.max_delay_ms,
+                                        );
+                                    }
+                                    o
+                                }
+                                Err(e) => {
+                                    self.ctx.render_anomaly(&e.to_string());
+                                    Outcome {
+                                        missing: Some(MissReason::RenderFailed {
+                                            detail: e.to_string(),
+                                        }),
+                                        ..Default::default()
+                                    }
+                                }
+                            }
                         }
-                        o.status = self.d.status(name, "unsupported").unwrap_or(1);
-                        o.missing = Some(MissReason::UnsupportedArguments);
-                        o
+                        None => {
+                            let mut o = Outcome::default();
+                            let mut x = BTreeMap::new();
+                            x.insert(
+                                "option",
+                                Value::from(args.first().cloned().unwrap_or_default()),
+                            );
+                            if let Some(t) = self.text(name, "unsupported", x) {
+                                o.stderr = octets::encode(&t).into_owned();
+                            }
+                            o.status = self.d.status(name, "unsupported").unwrap_or(1);
+                            o.missing = Some(MissReason::UnsupportedArguments);
+                            o
+                        }
                     }
                 }
-            }
-            CommandSpec::Alias { to } => {
-                let mut v: Vec<Vec<u8>> = to.iter().map(|s| s.as_bytes().to_vec()).collect();
-                v.extend(argv.into_iter().skip(1));
-                return self.dispatch(v, stdin, tty, out, io).await;
-            }
-            CommandSpec::Miss => {
-                let mut o = Outcome::default();
-                if let Some(t) = self.text(name, "not_captured", BTreeMap::new()) {
-                    o.stderr = t.into_bytes();
+                CommandSpec::Alias { to } => {
+                    let mut v: Vec<Vec<u8>> = to.iter().map(|s| s.as_bytes().to_vec()).collect();
+                    v.extend(argv.into_iter().skip(1));
+                    return self.dispatch(v, stdin, tty, out, io).await;
                 }
-                o.missing = Some(MissReason::NotCaptured);
-                o
-            }
-        };
-        o.stdout.truncate(self.ctx.limits.max_output_bytes);
-        o
+                CommandSpec::Miss => {
+                    let mut o = Outcome::default();
+                    if let Some(t) = self.text(name, "not_captured", BTreeMap::new()) {
+                        o.stderr = octets::encode(&t).into_owned();
+                    }
+                    o.missing = Some(MissReason::NotCaptured);
+                    o
+                }
+            };
+            self.output_cut |= o.stdout.len() > self.ctx.limits.max_output_bytes;
+            o.stdout.truncate(self.ctx.limits.max_output_bytes);
+            o
+        })
+    }
+
+    /// Remembers that output gathered on the side was cut at the limit.
+    pub(super) fn note_cut(&mut self, sub: &Response) {
+        self.output_cut |= sub.truncated();
     }
 
     // -----------------------------------------------------------------------------------
     // Execution of files
     // -----------------------------------------------------------------------------------
 
-    /// Interprets a script (text) with positional parameters, as a child of the current
-    /// shell (`sh file`, `./file`, `curl … | sh`).
+    /// Interprets a script (text): with `same_shell` in the current shell (`.`), else in a
+    /// child of it (`sh file`, `./file`, `curl … | sh`), which sees the exported variables
+    /// only and whose `$0` is `arg0`.
     pub(super) async fn interpret(
         &mut self,
         src: &[u8],
         args: Vec<String>,
+        arg0: Option<String>,
         out: &mut Response,
         io: &mut dyn Interaction,
         same_shell: bool,
     ) -> Outcome {
         let mut o = Outcome::default();
         if self.depth >= self.ctx.limits.max_nesting {
-            self.ctx.emit(ShellEvent::Anomaly {
-                kind: "nesting_limit".into(),
-                detail: "script".into(),
-            });
+            return self.nesting_refused("script");
+        }
+        if !self.ctx.meter.work(64 + src.len() as u64) {
             return o;
         }
-        let parsed = syntax::parse_report(
-            src,
-            ParseLimits {
-                max_tokens: self.ctx.limits.max_tokens.saturating_mul(64),
-                max_commands: self.ctx.limits.max_script_commands,
-            },
-            &self.parse_options(),
-        );
-        let script = match parsed.result {
-            Ok(s) => s,
-            Err(e) => return self.parse_error(&e).await,
-        };
+        let parsed = syntax::parse_program(src, self.script_limits(), &self.parse_options());
         let shell = self.d.dialect.shell_name.clone();
         let mut sub = Response::default();
         for d in &parsed.heredoc_eof {
@@ -1946,40 +2772,79 @@ impl ShellEngine {
             if let Some(t) = self.text(&shell, "heredoc_eof", x) {
                 sub.push(
                     Stream::Stderr,
-                    t.as_bytes(),
+                    &octets::encode(&t),
                     0,
                     self.ctx.limits.max_output_bytes,
                 );
             }
         }
-        let saved_pos = std::mem::replace(&mut self.positional, args);
-        let saved_cwd = self.cwd.clone();
-        let saved_vars = (!same_shell).then(|| self.vars.clone());
-        // A child shell starts without the parent's functions and options.
-        let saved_funcs = (!same_shell).then(|| std::mem::take(&mut self.funcs));
-        let saved_opts = (!same_shell).then(|| std::mem::take(&mut self.opts));
-        self.depth += 1;
-        self.capture += 1;
-        self.run_script(&script, &mut sub, io).await;
-        self.capture -= 1;
-        self.depth -= 1;
-        if self.flow == Flow::Return || saved_vars.is_some() {
-            self.flow = Flow::None;
-        }
-        self.positional = saved_pos;
-        if let Some(v) = saved_vars {
-            self.vars = v;
-            self.cwd = saved_cwd;
-            // `exit` inside a child script ends the script, not the session.
-            self.logout = false;
-        }
-        if let Some(f) = saved_funcs {
-            self.funcs = f;
-        }
-        if let Some(op) = saved_opts {
-            self.opts = op;
+        if same_shell {
+            // `. file` without arguments keeps the caller's positional parameters.
+            let saved_pos = (!args.is_empty()).then(|| {
+                let args = self.bounded_args(args);
+                std::mem::replace(&mut self.positional, args)
+            });
+            if self.direct {
+                self.depth += 1;
+                if let Some(e) = self.run_parsed(&parsed, src, out, io).await {
+                    self.status = e.status;
+                    self.emit_out(out, &e.stdout);
+                    self.emit_err(out, &e.stderr);
+                }
+                self.depth -= 1;
+            } else {
+                let redirect = self.redirect.take();
+                self.depth += 1;
+                self.capture += 1;
+                if let Some(e) = self.run_parsed(&parsed, src, &mut sub, io).await {
+                    self.status = e.status;
+                    self.emit_out(&mut sub, &e.stdout);
+                    self.emit_err(&mut sub, &e.stderr);
+                }
+                self.capture -= 1;
+                self.depth -= 1;
+                self.redirect = redirect;
+            }
+            if self.flow == Flow::Return {
+                self.flow = Flow::None;
+            }
+            if let Some(p) = saved_pos {
+                self.positional = p;
+            }
+        } else {
+            let scope = self.enter_subshell();
+            self.vars = self.vars.child();
+            self.funcs = IndexMap::new();
+            // A child shell inherits no alias; `eval` and `.` run here.
+            self.aliases = Arc::default();
+            self.opts = std::mem::take(&mut self.child_opts);
+            self.positional = self.bounded_args(args);
+            self.arg0 = arg0;
+            self.redirect = None;
+            let interactive = std::mem::replace(&mut self.interactive, false);
+            let locals = std::mem::take(&mut self.locals);
+            let func_depth = std::mem::take(&mut self.func_depth);
+            let loop_depth = std::mem::take(&mut self.loop_depth);
+            let killed = self.killed.take();
+            self.depth += 1;
+            self.capture += 1;
+            if let Some(e) = self.run_parsed(&parsed, src, &mut sub, io).await {
+                self.status = e.status;
+                self.emit_out(&mut sub, &e.stdout);
+                self.emit_err(&mut sub, &e.stderr);
+            }
+            // A signal to the child ends the child only.
+            self.killed = killed;
+            self.leave_subshell(scope, &mut sub, io).await;
+            self.capture -= 1;
+            self.depth -= 1;
+            self.interactive = interactive;
+            self.locals = locals;
+            self.func_depth = func_depth;
+            self.loop_depth = loop_depth;
         }
         out.degrade_to(sub.source);
+        self.note_cut(&sub);
         o.stdout = sub.stdout();
         o.stderr = sub.stderr();
         o.delay_ms = sub.total_delay_ms();
@@ -2041,10 +2906,7 @@ impl ShellEngine {
         via: Option<&str>,
     ) -> Outcome {
         let mut o = Outcome::default();
-        let argv_s: Vec<String> = argv
-            .iter()
-            .map(|a| String::from_utf8_lossy(a).into_owned())
-            .collect();
+        let argv_s: Vec<String> = argv.iter().map(|a| octets::decode(a)).collect();
         let shell = via.map_or_else(|| self.d.dialect.shell_name.clone(), str::to_owned);
         let report =
             |s: &Self, sha: Option<String>, kind: &str, detail: Option<String>, outcome: &str| {
@@ -2078,6 +2940,7 @@ impl ShellEngine {
             self.fail_path(&mut o, &shell, "exec_permission_denied", path_s, 126);
             return o;
         }
+        self.pay_read(&p);
         let data = match self.fs.read(&p, self.ctx.limits.max_file_bytes) {
             Ok(d) => d,
             Err(_) => {
@@ -2161,7 +3024,10 @@ impl ShellEngine {
         if interpret {
             report(self, Some(sha), kind_name, detail, "interpreted");
             let args = argv_s.iter().skip(1).cloned().collect();
-            return self.interpret(&data, args, out, io, false).await;
+            self.direct = false;
+            return self
+                .interpret(&data, args, Some(path_s.to_owned()), out, io, false)
+                .await;
         }
         let key = match &kind {
             ExecKind::Script { .. } if is_shell_script => "exec_script",
@@ -2220,8 +3086,14 @@ impl ShellEngine {
             } else {
                 self.path(dir_part)
             };
+            // Every Tab lists the directory again.
             if let Ok(d) = dir
+                && !self.ctx.meter.session_spent()
                 && let Ok(entries) = self.fs.read_dir(&d)
+                && self.ctx.meter.between_lines(
+                    entries.len() as u64 * 32,
+                    entries.iter().map(|e| e.name.len() + 64).sum(),
+                )
             {
                 for e in entries {
                     if e.name.starts_with(file_part)
@@ -2303,15 +3175,75 @@ impl LineAssist for ShellEngine {
     }
 }
 
+/// Steps one match through the public [`fnmatch`] may take.
+const MATCH_STEPS: u64 = 1_000_000;
+
+/// Words that are part of a shell and are no program: `exec` cannot run one.
+const SHELL_WORDS: &[&str] = &[
+    ".",
+    ":",
+    "alias",
+    "bg",
+    "break",
+    "cd",
+    "command",
+    "continue",
+    "declare",
+    "eval",
+    "exec",
+    "exit",
+    "export",
+    "fg",
+    "getopts",
+    "history",
+    "jobs",
+    "let",
+    "local",
+    "mapfile",
+    "read",
+    "readarray",
+    "readonly",
+    "return",
+    "set",
+    "shift",
+    "source",
+    "trap",
+    "type",
+    "typeset",
+    "ulimit",
+    "umask",
+    "unalias",
+    "unset",
+    "wait",
+];
+
 /// Shell pattern matching (`*`, `?`, `[…]`); `active[i]` is false for quoted bytes.
 pub fn fnmatch(pat: &[u8], active: &[bool], name: &[u8]) -> bool {
+    let mut steps = 0u64;
+    match_by(pat, active, name, |n| {
+        steps = steps.saturating_add(n);
+        steps <= MATCH_STEPS
+    })
+}
+
+/// [`fnmatch`] inside a session: its steps are the line's work.
+pub(super) fn fnmatch_metered(pat: &[u8], active: &[bool], name: &[u8], meter: &Meter) -> bool {
+    match_by(pat, active, name, |n| meter.work(n))
+}
+
+/// The matcher. `charge` is told of the steps taken, in batches, and ends the match by
+/// returning `false`.
+fn match_by(pat: &[u8], active: &[bool], name: &[u8], mut charge: impl FnMut(u64) -> bool) -> bool {
     let (mut p, mut n) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
-    let mut steps = 0usize;
+    let mut steps = 0u64;
     while n < name.len() {
-        steps += 1;
-        if steps > 1_000_000 {
-            return false;
+        steps = steps.saturating_add(1);
+        if steps >= 1024 {
+            if !charge(steps) {
+                return false;
+            }
+            steps = 0;
         }
         let pc = pat.get(p).copied();
         let act = active.get(p).copied().unwrap_or(false);
@@ -2327,19 +3259,22 @@ pub fn fnmatch(pat: &[u8], active: &[bool], name: &[u8]) -> bool {
                 continue;
             }
             (Some(b'['), true) => {
-                if let Some((ok, len)) = bracket(
-                    pat.get(p..).unwrap_or_default(),
-                    name.get(n).copied().unwrap_or(0),
-                ) {
+                let tail = pat.get(p..).unwrap_or_default();
+                if let Some((ok, len)) = bracket(tail, name.get(n).copied().unwrap_or(0)) {
+                    steps = steps.saturating_add(len as u64);
                     if ok {
                         p += len;
                         n += 1;
                         continue;
                     }
-                } else if name.get(n) == Some(&b'[') {
-                    p += 1;
-                    n += 1;
-                    continue;
+                } else {
+                    // An unclosed bracket is read to the end of the pattern every time.
+                    steps = steps.saturating_add(tail.len() as u64);
+                    if name.get(n) == Some(&b'[') {
+                        p += 1;
+                        n += 1;
+                        continue;
+                    }
                 }
             }
             (Some(c), _) if Some(&c) == name.get(n) => {
@@ -2355,8 +3290,11 @@ pub fn fnmatch(pat: &[u8], active: &[bool], name: &[u8]) -> bool {
                 n = sn + 1;
                 star = Some((sp, sn + 1));
             }
-            None => return false,
+            None => break,
         }
+    }
+    if !charge(steps.saturating_add(1)) || n < name.len() {
+        return false;
     }
     while pat.get(p) == Some(&b'*') && active.get(p) == Some(&true) {
         p += 1;
@@ -2366,7 +3304,7 @@ pub fn fnmatch(pat: &[u8], active: &[bool], name: &[u8]) -> bool {
 
 /// Matches one byte against a bracket expression at the start of `pat`. Returns whether it
 /// matched and the expression's length, or `None` if the bracket is not closed.
-fn bracket(pat: &[u8], c: u8) -> Option<(bool, usize)> {
+pub(super) fn bracket(pat: &[u8], c: u8) -> Option<(bool, usize)> {
     let mut i = 1;
     let negate = matches!(pat.get(i), Some(b'!' | b'^'));
     if negate {

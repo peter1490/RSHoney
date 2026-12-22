@@ -536,3 +536,32 @@ proptest! {
         });
     }
 }
+
+/// A twin that stops reading cannot hold a revoked session in the request write.
+#[tokio::test]
+async fn revocation_interrupts_a_blocked_request_write() {
+    let ctx = ctx(
+        Arc::new(RecordingTap::new(1 << 20)),
+        Arc::new(RecordingObserver::default()),
+    );
+    // A pipe of 16 bytes that nothing reads.
+    let (twin, _silent) = duplex(16);
+    let cancel = ctx.cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+    });
+    let limits = ExchangeLimits {
+        write_timeout_ms: 60_000,
+        ..exchange_limits()
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        exchange(twin, &[b'x'; 4096], &ctx, &limits, None),
+    )
+    .await
+    .expect("interrupted long before the write timeout")
+    .expect("outcome");
+    assert_eq!(outcome.summary.end, RelayEnd::Cancelled);
+    assert!(outcome.response.is_empty());
+}

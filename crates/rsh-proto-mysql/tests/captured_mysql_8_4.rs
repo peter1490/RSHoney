@@ -194,6 +194,139 @@ async fn captured_mysql_8_4_replay_matches_reference() {
     assert!(o.observed.conn_ids.windows(2).all(|w| w[1] == w[0] + 1));
 }
 
+/// `select 1` in any spelling, and library names with a path, as attackers send them to load a
+/// UDF from a writable directory.
+/// The answers are those of MySQL 8.4.13 (`mysql@sha256:32e5836c…`), read on 2026-12-22.
+#[tokio::test]
+async fn attacker_statements_the_scenarios_do_not_hold() {
+    use common::{Raw, Reply, cap};
+    let responder = RecordedResponder::from_yaml(&read("exchanges.yaml")).expect("exchanges load");
+    let mut opts = common::Opts::new(persona());
+    opts.services = Some(MyServices::new(Arc::new(responder)));
+    opts.honey = common::Honey::with(&[("root", "LabRoot-2026")]);
+    let mut h = common::start(opts);
+    let mut c = Raw::new(&mut h.client);
+    let caps = cap::BASE;
+    let (_, last) = common::login(&mut c, caps, "root", "LabRoot-2026", None).await;
+    assert_eq!(last.first(), Some(&0), "logged in: {last:02x?}");
+    // The liveness query of clients and scanners, however it is written.
+    for sql in ["SELECT 1", "select 1", "Select  1", "/* ping */ select 1"] {
+        match c.query1(caps, sql).await {
+            Reply::Rows { rows, .. } => assert_eq!(rows, [[Some(b"1".to_vec())]], "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    let refused = "No paths allowed for shared library";
+    for (sql, code, text) in [
+        (
+            "CREATE FUNCTION sys_exec RETURNS INTEGER SONAME '/tmp/udf.so'",
+            1124,
+            refused,
+        ),
+        (
+            "CREATE FUNCTION sys_eval RETURNS STRING SONAME '../udf.so'",
+            1124,
+            refused,
+        ),
+        ("INSTALL PLUGIN x SONAME '/tmp/x.so'", 1124, refused),
+        (
+            "CREATE FUNCTION sys_eval RETURNS STRING SONAME 'udf.so'",
+            1126,
+            "Can't open shared library 'udf.so'",
+        ),
+    ] {
+        match c.query1(caps, sql).await {
+            Reply::Err {
+                code: got, message, ..
+            } => {
+                assert_eq!(got, code, "{sql}");
+                assert!(message.starts_with(text), "{sql}: {message}");
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+}
+
+/// The bounds of cursors, and what ends them and the prepared statements.
+#[tokio::test]
+async fn cursors_are_bounded_and_end_with_their_statement() {
+    use common::{Raw, Reply, cap};
+    use rsh_proto_mysql::{AnomalyKind, MyEventKind};
+    let caps = cap::BASE | cap::DEPRECATE_EOF;
+    let execute = |id: u32, cursor: bool| {
+        let mut p = vec![0x17];
+        p.extend_from_slice(&id.to_le_bytes());
+        p.push(u8::from(cursor));
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p
+    };
+    let fetch = |id: u32| [&[0x1c][..], &id.to_le_bytes(), &5u32.to_le_bytes()].concat();
+    for (max_open, max_bytes) in [(2, 1 << 20), (10, 40)] {
+        let mut p = persona();
+        let cursors = p.session.cursors.as_mut().expect("cursors");
+        (cursors.max_open, cursors.max_bytes) = (max_open, max_bytes);
+        let responder =
+            RecordedResponder::from_yaml(&read("exchanges.yaml")).expect("exchanges load");
+        let mut opts = common::Opts::new(p);
+        opts.services = Some(MyServices::new(Arc::new(responder)));
+        opts.honey = common::Honey::with(&[("root", "LabRoot-2026")]);
+        let mut h = common::start(opts);
+        let mut c = Raw::new(&mut h.client);
+        common::login(&mut c, caps, "root", "LabRoot-2026", None).await;
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            c.command(b"\x16SELECT @@version_comment").await;
+            let ok = c.read_payload().await;
+            ids.push(u32::from_le_bytes(ok[1..5].try_into().expect("id")));
+            // The column definition.
+            c.read_payload().await;
+        }
+        let mut open = 0;
+        for id in &ids {
+            c.command(&execute(*id, true)).await;
+            match c.reply(caps, true).await {
+                Reply::Rows { rows, .. } if rows.len() == 1 => {}
+                Reply::Rows { rows, status, .. } => {
+                    assert!(rows.is_empty() && status & 0x40 != 0, "cursor exists");
+                    open += 1;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(
+            (1..=2).contains(&open),
+            "{open} cursors with {max_open}, {max_bytes}"
+        );
+        // A new execution without a cursor ends the statement's cursor.
+        c.command(&execute(ids[0], false)).await;
+        assert!(matches!(c.reply(caps, true).await, Reply::Rows { rows, .. } if rows.len() == 1));
+        c.command(&fetch(ids[0])).await;
+        assert!(matches!(
+            c.reply(caps, true).await,
+            Reply::Err { code: 1421, .. }
+        ));
+        // MySQL has no "last prepared statement"; a reset forgets the statements.
+        c.command(&execute(u32::MAX, false)).await;
+        assert!(matches!(
+            c.reply(caps, true).await,
+            Reply::Err { code: 1243, .. }
+        ));
+        c.command(&[0x1f]).await;
+        assert!(matches!(c.reply(caps, false).await, Reply::Ok { .. }));
+        c.command(&execute(ids[1], false)).await;
+        assert!(matches!(
+            c.reply(caps, true).await,
+            Reply::Err { code: 1243, .. }
+        ));
+        assert!(h.log.events().iter().any(|e| matches!(
+            &e.kind,
+            MyEventKind::Anomaly {
+                kind: AnomalyKind::CursorLimit { .. }
+            }
+        )));
+    }
+}
+
 /// Re-captures from a running reference and checks the fixture is still what it sends.
 /// Skips unless `RSH_MYSQL_LAB_TARGET` is set (for example `127.0.0.1:18150` after
 /// `lab/up.sh mysql-8.4.13`); the reference must be fresh (its authentication cache is

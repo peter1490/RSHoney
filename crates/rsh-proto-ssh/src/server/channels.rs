@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bytes::Bytes;
+use bytes::BytesMut;
 use futures::future::{AbortHandle, Abortable};
 use rsh_base::{BoxFuture, BoxedIo};
 use tokio::io::AsyncWriteExt;
@@ -23,11 +23,31 @@ use crate::forward::{
     DirectTcpipRequest, ForwardDecision, ForwardedConnection, RemoteForwardDecision,
     RemoteForwardRequest,
 };
+use crate::pipe;
 use crate::persona::{
     CloseStep, ForwardReaction, Refusal, RequestReply, ScpPersona, SftpPersona, wildcard_match,
 };
 use crate::transfer::FileService;
 use crate::wire::{Reader, Writer};
+
+/// Commands kept for the connection's summary, and bytes of them beyond which none is added
+/// (every command is reported as an event all the same).
+const MAX_SUMMARY_COMMANDS: usize = 1024;
+const MAX_SUMMARY_BYTES: usize = 1 << 20;
+
+/// Longest entry small writes are joined into while output waits for the client's window.
+const PENDING_CHUNK: usize = 32 * 1024;
+
+/// Queues output, joining it to the last entry of the same stream: a session writing a byte
+/// at a time to a client that opens no window costs the bytes, not an entry for each.
+fn append_pending(pending: &mut VecDeque<(bool, BytesMut)>, stderr: bool, data: &[u8]) {
+    match pending.back_mut() {
+        Some((e, last)) if *e == stderr && last.len() < PENDING_CHUNK => {
+            last.extend_from_slice(data);
+        }
+        _ => pending.push_back((stderr, BytesMut::from(data))),
+    }
+}
 
 /// A remote forward granted with a supply of connections from the caller.
 pub(crate) struct RemoteListener {
@@ -42,7 +62,7 @@ enum Internal {
     Scp(
         ScpPersona,
         Arc<FileService>,
-        Result<crate::scp::ScpCommand, ()>,
+        Result<crate::scp::ScpCommand, crate::scp::Unserved>,
         Vec<u8>,
     ),
 }
@@ -132,13 +152,17 @@ pub(crate) struct Channel {
     pub local_window: u64,
     pub consumed: Arc<Consumed>,
     pub consumed_acked: u64,
-    pub stdin: Option<mpsc::UnboundedSender<Bytes>>,
+    pub stdin: Option<pipe::Sender>,
     pub signals: Option<mpsc::Sender<SessionSignal>>,
     pub pty: Option<PtyRequest>,
     pub env: Vec<(String, String)>,
     pub started: bool,
+    /// Whether `subsystem` started it.
+    pub subsystem: bool,
     pub abort: Option<AbortHandle>,
-    pub pending: VecDeque<(bool, Bytes)>,
+    /// Output waiting for the client's window: `(standard error, bytes)`, small writes
+    /// joined (see [`append_pending`]).
+    pub pending: VecDeque<(bool, BytesMut)>,
     pub pending_bytes: usize,
     pub exit: Option<ExitStatus>,
     pub finished: bool,
@@ -163,6 +187,8 @@ pub(crate) struct PendingOpen {
     pub address: String,
     pub port: u32,
 }
+
+const ORIGINAL_COMMAND: &str = "SSH_ORIGINAL_COMMAND";
 
 impl Channel {
     pub(crate) fn abort_backend(&mut self) {
@@ -264,15 +290,19 @@ impl Session {
     }
 
     async fn on_global_request(&mut self, mut r: Reader<'_>) -> Flow {
-        let (Ok(name), Ok(want_reply)) = (r.string_lossy(), r.bool()) else {
+        let (Ok(name), Ok(want_reply)) = (r.string(), r.bool()) else {
             return self.malformed("GLOBAL_REQUEST").await;
         };
+        let mut bad_nul = false;
+        let name = self.c_string("a request name", name, &mut bad_nul);
+        let name = String::from_utf8_lossy(name).into_owned();
         let data = r.rest().to_vec();
         self.emit(SshEvent::GlobalRequest {
             name: name.clone(),
             want_reply,
             data: data.clone(),
         });
+        self.no_embedded_nul(bad_nul, "GLOBAL_REQUEST").await?;
         let mut reply = Writer::message(msg::REQUEST_FAILURE);
         let prove = self
             .persona
@@ -291,25 +321,32 @@ impl Session {
             }
             "tcpip-forward" | "cancel-tcpip-forward" => {
                 let mut d = Reader::new(&data);
-                let address = d.string_lossy().unwrap_or_default();
+                let address = d.string().unwrap_or_default();
+                let address = self.c_string("the forward address", address, &mut bad_nul);
+                let address = String::from_utf8_lossy(address).into_owned();
                 let port = d.u32().unwrap_or(0);
+                self.no_embedded_nul(bad_nul, "GLOBAL_REQUEST").await?;
                 let policy = self.persona.connection.tcpip_forward.clone();
                 let cancel = name == "cancel-tcpip-forward";
                 let granted = self
                     .forwards
                     .iter()
                     .position(|(a, p)| *a == address && *p == port);
-                let persona_accepts = if cancel && policy.cancel_requires_forward {
-                    granted.is_some()
-                } else {
-                    policy.reply == RequestReply::Success
-                        && (cancel || port == 0 || port >= u32::from(policy.refuse_ports_below))
-                };
+                // What was granted, by the persona or the caller's policy, can be given up.
+                let persona_accepts =
+                    if cancel && (granted.is_some() || policy.cancel_requires_forward) {
+                        granted.is_some()
+                    } else {
+                        policy.reply == RequestReply::Success
+                            && (cancel || port == 0 || port >= u32::from(policy.refuse_ports_below))
+                    };
+                let permitted = self.auth.permits.is_none_or(|p| p.port_forwarding);
                 let decision = match (
                     cancel,
-                    self.handler.forward_policy(),
+                    self.handler.forward_policy().filter(|_| permitted),
                     &self.auth.authenticated,
                 ) {
+                    _ if !permitted => RemoteForwardDecision::Refuse,
                     (false, Some(p), Some((username, principal))) => {
                         let request = RemoteForwardRequest {
                             conn: self.conn.clone(),
@@ -400,10 +437,13 @@ impl Session {
 
     async fn on_channel_open(&mut self, mut r: Reader<'_>) -> Flow {
         let (Ok(kind), Ok(peer), Ok(window), Ok(max_packet)) =
-            (r.string_lossy(), r.u32(), r.u32(), r.u32())
+            (r.string(), r.u32(), r.u32(), r.u32())
         else {
             return self.malformed("CHANNEL_OPEN").await;
         };
+        let mut bad_nul = false;
+        let kind = self.c_string("the channel type", kind, &mut bad_nul);
+        let kind = String::from_utf8_lossy(kind).into_owned();
         let c = self.persona.connection.clone();
         let open_count = u32::try_from(self.channels.len()).unwrap_or(u32::MAX);
         let mut event = SshEvent::ChannelOpen {
@@ -440,15 +480,61 @@ impl Session {
         {
             return refuse(self, &c.too_many_channels, event);
         }
+        if bad_nul {
+            self.emit(event.clone());
+            self.no_embedded_nul(bad_nul, "CHANNEL_OPEN").await?;
+        }
         let mut close_at_once = false;
         let mut relay_stream: Option<BoxedIo> = None;
         let channel_kind = match kind.as_str() {
             "session" => ChannelKind::Session,
             "direct-tcpip" => {
-                let host = r.string_lossy().unwrap_or_default();
+                let host = r.string().unwrap_or_default();
                 let port = r.u32().unwrap_or(0);
-                let originator = r.string_lossy().unwrap_or_default();
+                let originator = r.string().unwrap_or_default();
                 let originator_port = r.u32().unwrap_or(0);
+                let host = self.c_string("the host name", host, &mut bad_nul);
+                let host = String::from_utf8_lossy(host).into_owned();
+                let originator = self.c_string("the originator", originator, &mut bad_nul);
+                let originator = String::from_utf8_lossy(originator).into_owned();
+                if bad_nul {
+                    self.emit(SshEvent::DirectTcpip {
+                        host: host.clone(),
+                        port,
+                        originator: originator.clone(),
+                        originator_port,
+                        accepted: false,
+                    });
+                    self.no_embedded_nul(bad_nul, "CHANNEL_OPEN").await?;
+                }
+                // Without `permit-port-forwarding` nobody is asked.
+                let forbidden = self.auth.permits.is_some_and(|p| !p.port_forwarding);
+                let permissions = &self.persona.auth.publickey.certificates.permissions;
+                let forbidden = permissions.as_ref().filter(|_| forbidden);
+                if let Some(p) = forbidden {
+                    self.emit(SshEvent::DirectTcpip {
+                        host,
+                        port,
+                        originator,
+                        originator_port,
+                        accepted: false,
+                    });
+                    let refusal = p.forwarding_refusal.clone();
+                    return refuse(self, &refusal, event);
+                }
+                // A port no address has: the reference refuses before anything else.
+                if port > u32::from(u16::MAX)
+                    && let Some(names) = &c.direct_tcpip_names
+                {
+                    self.emit(SshEvent::DirectTcpip {
+                        host,
+                        port,
+                        originator,
+                        originator_port,
+                        accepted: false,
+                    });
+                    return refuse(self, &names.bad_port, event);
+                }
                 let decision = match (self.handler.forward_policy(), &self.auth.authenticated) {
                     (Some(p), Some((username, principal))) => {
                         let request = DirectTcpipRequest {
@@ -464,6 +550,21 @@ impl Session {
                     }
                     _ => ForwardDecision::Persona,
                 };
+                // Left to the persona, a host that does not resolve is refused for that.
+                let unresolved = match (&decision, &c.direct_tcpip_names) {
+                    (ForwardDecision::Persona, Some(names)) => names.refusal(&host),
+                    _ => None,
+                };
+                if let Some(refusal) = unresolved {
+                    self.emit(SshEvent::DirectTcpip {
+                        host,
+                        port,
+                        originator,
+                        originator_port,
+                        accepted: false,
+                    });
+                    return refuse(self, refusal, event);
+                }
                 let decision = match decision {
                     ForwardDecision::Persona => match &c.direct_tcpip {
                         ForwardReaction::Refuse { refusal } => ForwardDecision::Refuse {
@@ -531,6 +632,7 @@ impl Session {
                 pty: None,
                 env: Vec::new(),
                 started: false,
+                subsystem: false,
                 abort: None,
                 pending: VecDeque::new(),
                 pending_bytes: 0,
@@ -615,9 +717,10 @@ impl Session {
         ch.local_window = ch.local_window.saturating_sub(len64);
         let mut event = None;
         match &mut ch.kind {
+            // Costs the client no window: it must not take up room in a queue either.
+            _ if len == 0 => {}
             ChannelKind::Session if !extended && ch.started && ch.stdin.is_some() => {
-                let bytes = Bytes::copy_from_slice(data);
-                let delivered = ch.stdin.as_ref().is_some_and(|tx| tx.send(bytes).is_ok());
+                let delivered = ch.stdin.as_ref().is_some_and(|tx| tx.send(data));
                 if !delivered {
                     ch.consumed.bytes.fetch_add(len64, Ordering::Relaxed);
                 }
@@ -637,8 +740,7 @@ impl Session {
                 });
             }
             ChannelKind::Relay { captured } => {
-                let bytes = Bytes::copy_from_slice(data);
-                let delivered = ch.stdin.as_ref().is_some_and(|tx| tx.send(bytes).is_ok());
+                let delivered = ch.stdin.as_ref().is_some_and(|tx| tx.send(data));
                 if !delivered {
                     ch.consumed.bytes.fetch_add(len64, Ordering::Relaxed);
                 }
@@ -689,19 +791,33 @@ impl Session {
     }
 
     async fn on_channel_request(&mut self, id: u32, mut r: Reader<'_>) -> Flow {
-        let (Ok(request), Ok(want_reply)) = (r.string_lossy(), r.bool()) else {
+        let (Ok(request), Ok(want_reply)) = (r.string(), r.bool()) else {
             return self.malformed("CHANNEL_REQUEST").await;
         };
+        let mut bad_nul = false;
+        let request = self.c_string("a request name", request, &mut bad_nul);
+        let request = String::from_utf8_lossy(request).into_owned();
+        if bad_nul {
+            self.emit(SshEvent::ChannelRequest {
+                channel: id,
+                request: request.clone(),
+                want_reply,
+                success: false,
+            });
+            self.no_embedded_nul(bad_nul, "CHANNEL_REQUEST").await?;
+        }
         let session_policy = self.persona.connection.session.clone();
-        let is_session = self
-            .channels
-            .get(&id)
-            .is_some_and(|c| c.kind == ChannelKind::Session);
+        let channel = self.channels.get(&id);
+        let is_session = channel.is_some_and(|c| c.kind == ChannelKind::Session);
+        let running = channel.is_some_and(|c| c.started);
+        let has_pty = channel.is_some_and(|c| c.pty.is_some());
+        // A request that only a channel without its program takes.
+        let late = running && session_policy.refuse_after_start.contains(&request);
         let success = match request.as_str() {
             _ if !is_session => false,
             "pty-req" => {
                 let (Ok(term), Ok(cols), Ok(rows), Ok(wpx), Ok(hpx), Ok(modes)) = (
-                    r.string_lossy(),
+                    r.string(),
                     r.u32(),
                     r.u32(),
                     r.u32(),
@@ -710,6 +826,8 @@ impl Session {
                 ) else {
                     return self.malformed("pty-req").await;
                 };
+                let term = self.c_string("the terminal type", term, &mut bad_nul);
+                let term = String::from_utf8_lossy(term).into_owned();
                 let pty = PtyRequest {
                     term,
                     cols,
@@ -727,19 +845,43 @@ impl Session {
                     height_px: hpx,
                     modes: pty.modes.clone(),
                 });
-                let ok = session_policy.pty_req == RequestReply::Success;
+                self.no_embedded_nul(bad_nul, "pty-req").await?;
+                if has_pty
+                    && !late
+                    && let Some(reaction) = session_policy.second_pty.clone()
+                {
+                    self.react(
+                        AnomalyKind::UnexpectedMessage,
+                        reaction,
+                        format!("second pty-req on channel {id}"),
+                    )
+                    .await?;
+                }
+                let ok = !late
+                    && session_policy.pty_req == RequestReply::Success
+                    && self.auth.permits.is_none_or(|p| p.pty);
                 if ok && let Some(ch) = self.channels.get_mut(&id) {
                     ch.pty = Some(pty);
                 }
                 ok
             }
             "env" => {
-                let (Ok(name), Ok(value)) = (r.string_lossy(), r.string_lossy()) else {
+                let (Ok(name), Ok(value)) = (r.string(), r.string()) else {
                     return self.malformed("env").await;
                 };
+                let name = self.c_string("a variable name", name, &mut bad_nul);
+                let name = String::from_utf8_lossy(name).into_owned();
+                let value = self.c_string("a variable value", value, &mut bad_nul);
+                let value = String::from_utf8_lossy(value).into_owned();
                 let limit = self.persona.limits.max_env_per_channel;
-                let room = self.channels.get(&id).is_some_and(|c| c.env.len() < limit);
-                let accepted = room
+                let budget = self.persona.limits.max_env_bytes_per_channel;
+                let size = name.len().saturating_add(value.len());
+                let room = self.channels.get(&id).is_some_and(|c| {
+                    let held = c.env.iter().map(|(n, v)| n.len().saturating_add(v.len()));
+                    c.env.len() < limit && held.fold(size, usize::saturating_add) <= budget
+                });
+                let accepted = !late
+                    && room
                     && session_policy
                         .env_accept
                         .iter()
@@ -750,6 +892,7 @@ impl Session {
                     value: value.clone(),
                     accepted,
                 });
+                self.no_embedded_nul(bad_nul, "env").await?;
                 if accepted && let Some(ch) = self.channels.get_mut(&id) {
                     ch.env.push((name, value));
                 }
@@ -763,13 +906,20 @@ impl Session {
                 let Ok(command) = r.string() else {
                     return self.malformed("exec").await;
                 };
+                let command = self.c_string("the command", command, &mut bad_nul);
                 let text = String::from_utf8_lossy(command).into_owned();
-                self.summary.commands.push(text.clone());
+                let held = self.summary.commands.iter().map(String::len);
+                if self.summary.commands.len() < MAX_SUMMARY_COMMANDS
+                    && held.sum::<usize>() < MAX_SUMMARY_BYTES
+                {
+                    self.summary.commands.push(text.clone());
+                }
                 self.emit(SshEvent::Exec {
                     channel: id,
                     command: command.to_vec(),
                     text,
                 });
+                self.no_embedded_nul(bad_nul, "exec").await?;
                 self.start_session(
                     id,
                     SessionKind::Exec {
@@ -778,13 +928,16 @@ impl Session {
                 )
             }
             "subsystem" => {
-                let Ok(name) = r.string_lossy() else {
+                let Ok(name) = r.string() else {
                     return self.malformed("subsystem").await;
                 };
+                let name = self.c_string("the subsystem name", name, &mut bad_nul);
+                let name = String::from_utf8_lossy(name).into_owned();
                 self.emit(SshEvent::Subsystem {
                     channel: id,
                     name: name.clone(),
                 });
+                self.no_embedded_nul(bad_nul, "subsystem").await?;
                 self.start_session(id, SessionKind::Subsystem { name })
             }
             "window-change" => {
@@ -809,28 +962,50 @@ impl Session {
                 true
             }
             "signal" => {
-                let name = r.string_lossy().unwrap_or_default();
+                let name = r.string().unwrap_or_default();
+                let name = self.c_string("the signal name", name, &mut bad_nul);
+                let name = String::from_utf8_lossy(name).into_owned();
                 self.emit(SshEvent::Signal {
                     channel: id,
                     name: name.clone(),
                 });
-                self.signal(id, SessionSignal::Signal { name });
-                true
+                self.no_embedded_nul(bad_nul, "signal").await?;
+                let names = &session_policy.signal_names;
+                let taken = names.is_empty() || (running && names.contains(&name));
+                if taken {
+                    self.signal(id, SessionSignal::Signal { name });
+                }
+                taken && !late
             }
             "break" => {
                 let millis = r.u32().unwrap_or(0);
-                self.signal(id, SessionSignal::Break { millis })
+                let taken = !late && (!session_policy.break_needs_pty || (running && has_pty));
+                taken && self.signal(id, SessionSignal::Break { millis })
             }
             "x11-req" => {
-                let ok = session_policy.x11_req == RequestReply::Success;
-                if !ok && let Some(text) = &session_policy.x11_refusal_debug {
+                let permitted = self.auth.permits.is_none_or(|p| p.x11_forwarding);
+                let ok = !late && permitted && session_policy.x11_req == RequestReply::Success;
+                let policy = &self.persona.auth.publickey.certificates.permissions;
+                let text = if permitted {
+                    session_policy.x11_refusal_debug.as_ref()
+                } else {
+                    policy.as_ref().and_then(|p| p.x11_refusal_debug.as_ref())
+                };
+                if !ok && !late && let Some(text) = text {
                     let mut w = Writer::message(msg::DEBUG);
                     w.bool(false).str(text).str("");
                     self.send(w.into_vec())?;
                 }
                 ok
             }
-            "auth-agent-req@openssh.com" => session_policy.agent_req == RequestReply::Success,
+            "auth-agent-req@openssh.com" => {
+                let ok = !late
+                    && !(session_policy.agent_once && self.auth.agent_granted)
+                    && session_policy.agent_req == RequestReply::Success
+                    && self.auth.permits.is_none_or(|p| p.agent_forwarding);
+                self.auth.agent_granted |= ok;
+                ok
+            }
             _ => false,
         };
         let starts = matches!(request.as_str(), "shell" | "exec" | "subsystem");
@@ -897,6 +1072,7 @@ impl Session {
                 },
                 env: Arc::clone(&self.env),
                 timeout: Duration::from_millis(timeout_ms),
+                uploads: self.uploads.clone(),
             }))
         };
         match kind {
@@ -910,12 +1086,38 @@ impl Session {
             }
             SessionKind::Exec { command } => {
                 let p = self.persona.scp.as_ref()?;
-                let parsed = crate::scp::parse_command(command, &p.programs)?;
+                let parsed = crate::scp::parse_command(command, p)?;
                 let svc = service(FileProtocol::Scp, p.limits.timeout_ms)?;
                 Some(Internal::Scp(p.clone(), svc, parsed, command.clone()))
             }
             SessionKind::Shell => None,
         }
+    }
+
+    /// What runs when a certificate forces a command, and the command the client asked
+    /// for, as sshd puts it in `SSH_ORIGINAL_COMMAND`.
+    fn apply_forced_command(&self, kind: SessionKind) -> (SessionKind, Option<String>) {
+        let Some(forced) = self.auth.forced_command.as_ref() else {
+            return (kind, None);
+        };
+        let internal_sftp = forced
+            .strip_prefix(b"internal-sftp")
+            .is_some_and(|rest| matches!(rest.first(), None | Some(b' ' | b'\t')));
+        let original = match &kind {
+            SessionKind::Exec { command } => Some(String::from_utf8_lossy(command).into_owned()),
+            SessionKind::Shell => None,
+            SessionKind::Subsystem { name } => {
+                let sftp = self.persona.sftp.as_ref();
+                let ours = sftp.is_some_and(|p| p.subsystems.iter().any(|s| s == name));
+                // An unknown subsystem stays unknown; `internal-sftp` is what was asked.
+                if !ours || internal_sftp {
+                    return (kind, None);
+                }
+                None
+            }
+        };
+        let command = forced.clone();
+        (SessionKind::Exec { command }, original)
     }
 
     /// Hands a session channel to the engine's own file service or to the backend; whether
@@ -928,17 +1130,20 @@ impl Session {
         if self.channels.get(&id).is_none_or(|c| c.started) {
             return false;
         }
+        let (kind, original) = self.apply_forced_command(kind);
+        let is_subsystem = matches!(kind, SessionKind::Subsystem { .. });
         let internal = self.internal_service(id, &kind, &username, &principal);
         let Some(ch) = self.channels.get_mut(&id) else {
             return false;
         };
-        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
+        let (stdin_tx, stdin_rx) = pipe::queue();
         let (sig_tx, sig_rx) = mpsc::channel(16);
         let io = SessionIo {
             stdin: ChannelReader::new(stdin_rx, Arc::clone(&ch.consumed), Arc::clone(&self.notify)),
             stdout: ChannelWriter::new(self.out_tx.clone(), id, false),
             stderr: ChannelWriter::new(self.out_tx.clone(), id, true),
             signals: sig_rx,
+            uploads: self.uploads.clone(),
         };
         let started: Result<BoxFuture<'static, ExitStatus>, crate::backend::BackendRefusal> =
             match internal {
@@ -949,6 +1154,11 @@ impl Session {
                     crate::scp::serve(persona, svc, cmd, &raw, io).await
                 })),
                 None => {
+                    let mut env = ch.env.clone();
+                    if self.auth.forced_command.is_some() {
+                        env.retain(|(name, _)| name != ORIGINAL_COMMAND);
+                        env.extend(original.map(|c| (ORIGINAL_COMMAND.to_owned(), c)));
+                    }
                     let request = SessionRequest {
                         conn: self.conn.clone(),
                         principal,
@@ -956,7 +1166,7 @@ impl Session {
                         channel: id,
                         kind,
                         pty: ch.pty.clone(),
-                        env: ch.env.clone(),
+                        env,
                     };
                     self.handler.backend().start(request, io)
                 }
@@ -970,6 +1180,7 @@ impl Session {
                     (id, fut.await.ok())
                 }));
                 ch.started = true;
+                ch.subsystem = is_subsystem;
                 ch.started_at = Some(tokio::time::Instant::now());
                 ch.abort = Some(handle);
                 ch.stdin = Some(stdin_tx);
@@ -985,7 +1196,7 @@ impl Session {
         let Some(ch) = self.channels.get_mut(&id) else {
             return;
         };
-        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
+        let (stdin_tx, stdin_rx) = pipe::queue();
         let from_client =
             ChannelReader::new(stdin_rx, Arc::clone(&ch.consumed), Arc::clone(&self.notify));
         let to_client = ChannelWriter::new(self.out_tx.clone(), id, false);
@@ -1041,6 +1252,7 @@ impl Session {
                 pty: None,
                 env: Vec::new(),
                 started: false,
+                subsystem: false,
                 abort: None,
                 pending: VecDeque::new(),
                 pending_bytes: 0,
@@ -1113,7 +1325,7 @@ impl Session {
             return Ok(());
         }
         ch.pending_bytes = ch.pending_bytes.saturating_add(o.data.len());
-        ch.pending.push_back((o.stderr, o.data.clone()));
+        append_pending(&mut ch.pending, o.stderr, &o.data);
         self.emit(SshEvent::ChannelData {
             channel: o.channel,
             stream: if o.stderr {
@@ -1141,7 +1353,7 @@ impl Session {
                 };
                 let window = usize::try_from(ch.remote_window).unwrap_or(usize::MAX);
                 let n = data.len().min(window).min(chunk_max);
-                let head = data.split_to(n);
+                let head = data.split_to(n).freeze();
                 if !data.is_empty() {
                     ch.pending.push_front((stderr, data));
                 }
@@ -1263,6 +1475,7 @@ impl Session {
     fn close_sequence(
         &self,
         pty: bool,
+        subsystem: bool,
         client_eof: bool,
         eof_after: Option<Duration>,
     ) -> Vec<CloseStep> {
@@ -1273,6 +1486,7 @@ impl Session {
             .filter(|o| {
                 o.weight > 0
                     && o.pty.is_none_or(|p| p == pty)
+                    && o.subsystem.is_none_or(|s| s == subsystem)
                     && o.client_eof.is_none_or(|e| e == client_eof)
                     && o.client_eof_within_ms.is_none_or(|ms| {
                         client_eof && eof_after.is_none_or(|d| d <= Duration::from_millis(ms))
@@ -1310,6 +1524,7 @@ impl Session {
             .get(&id)
             .is_some_and(|c| matches!(c.kind, ChannelKind::Relay { .. }));
         let client_eof = self.channels.get(&id).is_some_and(|c| c.client_eof);
+        let subsystem = self.channels.get(&id).is_some_and(|c| c.subsystem);
         let eof_after = self.channels.get(&id).and_then(|c| c.client_eof_after);
         let ready = self
             .channels
@@ -1321,7 +1536,7 @@ impl Session {
         let sequence = if is_relay {
             vec![CloseStep::Eof, CloseStep::Close]
         } else {
-            self.close_sequence(has_pty, client_eof, eof_after)
+            self.close_sequence(has_pty, subsystem, client_eof, eof_after)
         };
         let Some(ch) = self.channels.get_mut(&id) else {
             return Ok(());
@@ -1396,5 +1611,25 @@ impl Session {
             self.send(m)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_waiting_for_the_window_is_joined() {
+        let mut pending = VecDeque::new();
+        for _ in 0..100_000 {
+            append_pending(&mut pending, false, b"x");
+        }
+        append_pending(&mut pending, true, b"e");
+        append_pending(&mut pending, false, b"o");
+        assert!(pending.len() <= 100_000 / PENDING_CHUNK + 3, "{}", pending.len());
+        let bytes: usize = pending.iter().map(|(_, b)| b.len()).sum();
+        assert_eq!(bytes, 100_002);
+        let order: Vec<bool> = pending.iter().map(|(e, _)| *e).collect();
+        assert_eq!(order.get(order.len() - 2..), Some(&[true, false][..]));
     }
 }

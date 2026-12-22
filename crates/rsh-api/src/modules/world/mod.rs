@@ -145,7 +145,8 @@ pub fn register(r: &mut Registrar) {
         .path_param::<WorldId>("id", "World identifier.")
         .body::<GenerateContent>()
         .ok::<ContentJob>(202, "The queued job.")
-        .error(ErrorCode::PolicyViolation),
+        .error(ErrorCode::PolicyViolation)
+        .error(crate::error::ErrorCode::NotConfigured),
         generate_content,
     );
     r.add(
@@ -229,7 +230,11 @@ pub async fn evaluate(
     let mut frozen = None;
     let mut checker_name = String::new();
     if builder {
-        let generated = ctx.port::<dyn ContentQueue>()?.generated(key).await?;
+        // Without a content builder there is no generated content to check.
+        let generated = match ctx.state.port::<dyn ContentQueue>() {
+            Some(queue) => queue.generated(key).await?,
+            None => None,
+        };
         let checker = ctx.port::<dyn WorldChecker>()?;
         checker_name = checker.name();
         let extra = checker.check(def, revision, generated.as_ref()).await?;
@@ -430,14 +435,16 @@ async fn replace_world(
 
 async fn get_world(ctx: Ctx, ApiPath(key): ApiPath<String>) -> Result<Response, ApiError> {
     let v = load::<WorldDefinition>(&ctx, &key).await?;
-    let queue = ctx.port::<dyn ContentQueue>()?;
+    let queue = ctx.state.port::<dyn ContentQueue>();
     let last_check = ctx
         .port::<dyn Repository<WorldCheck>>()?
         .get(&key)
         .await?
         .map(|c| c.value);
-    let generated = queue.generated(&key).await?;
-    let jobs = queue.jobs(&key, 10).await?;
+    let (generated, jobs) = match &queue {
+        Some(q) => (q.generated(&key).await?, q.jobs(&key, 10).await?),
+        None => (None, Vec::new()),
+    };
     let personas = repo_of::<Persona>(&ctx)?
         .scan(SCAN)
         .await?
@@ -571,13 +578,14 @@ async fn generate_content(
         frozen_sha256: None,
         error: None,
     };
+    let queue = ctx.port::<dyn ContentQueue>()?;
     ctx.audit(
         AuditEvent::object("content_job", job.id)
             .after(&job)
             .detail(json!({"world": key, "revision": v.revision})),
     )
     .await?;
-    let job = ctx.port::<dyn ContentQueue>()?.enqueue(job).await?;
+    let job = queue.enqueue(job).await?;
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
 

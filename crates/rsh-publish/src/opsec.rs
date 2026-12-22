@@ -11,12 +11,13 @@
 //! any number of segments (`**.rshoney.decoy` matches at any depth).
 
 use std::net::IpAddr;
-use std::str::FromStr;
 
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::net::Cidr;
+use crate::spellings::{Form, Reading, address_spans, needle_spans, redact};
 
 /// Replacement for a redacted value or address.
 pub const REDACTED: &str = "[redacted]";
@@ -105,12 +106,17 @@ impl OpsecPolicy {
                 .collect(),
             mode: self.mode,
             sensor_networks: self.sensor_networks.clone(),
-            sensitive: self
-                .sensitive_strings
-                .iter()
-                .filter(|s| s.len() >= 3)
-                .map(|s| s.to_ascii_lowercase())
-                .collect(),
+            sensitive: {
+                let mut needles: Vec<String> = self
+                    .sensitive_strings
+                    .iter()
+                    .filter(|s| s.len() >= 3)
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                // Longest first: a name inside a longer one does not cut it in two.
+                needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+                needles
+            },
             allow: self
                 .allow_fields
                 .as_ref()
@@ -250,106 +256,40 @@ impl OpsecFilter {
         }
     }
 
-    /// Replaces sensor addresses and sensitive strings inside one string.
+    /// Replaces sensor addresses and sensitive strings inside one string, in every spelling
+    /// [`crate::spellings`] reads.
     pub fn scrub(&self, s: &str) -> String {
-        let mut out = if self.sensor_networks.is_empty() {
-            s.to_owned()
-        } else {
-            self.scrub_addresses(s)
-        };
-        for needle in &self.sensitive {
-            out = replace_ascii_ci(&out, needle, REDACTED);
+        if self.sensor_networks.is_empty() && self.sensitive.is_empty() {
+            return s.to_owned();
         }
-        out
+        let mut spans = Vec::new();
+        for reading in Reading::all(s) {
+            let mut found = needle_spans(reading.text(), &self.sensitive);
+            if !self.sensor_networks.is_empty() {
+                found.extend(address_spans(reading.text(), &|a, prefix, form| {
+                    self.holds_sensor(a, prefix, form)
+                }));
+            }
+            spans.extend(found.into_iter().filter_map(|r| reading.origin(r)));
+        }
+        redact(s, spans, REDACTED).0
     }
 
-    fn scrub_addresses(&self, s: &str) -> String {
-        // IPv4 candidates are runs of digits and dots; IPv6 candidates are runs of hex digits,
-        // colons and dots containing at least two colons.
-        let mut out = String::with_capacity(s.len());
-        let bytes = s.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let is_v6 = |b: u8| b.is_ascii_hexdigit() || b == b':' || b == b'.';
-            let Some(&b) = bytes.get(i) else { break };
-            if is_v6(b) {
-                let start = i;
-                while bytes.get(i).is_some_and(|&b| is_v6(b)) {
-                    i = i.saturating_add(1);
-                }
-                let run = s.get(start..i).unwrap_or("");
-                out.push_str(&self.scrub_run(run));
-            } else {
-                // Copy one whole character.
-                let ch_len = s
-                    .get(i..)
-                    .and_then(|t| t.chars().next())
-                    .map(char::len_utf8)
-                    .unwrap_or(1);
-                out.push_str(s.get(i..i.saturating_add(ch_len)).unwrap_or(""));
-                i = i.saturating_add(ch_len);
-            }
+    /// Whether the network `addr/prefix`, written as `form`, holds a sensor address.
+    fn holds_sensor(&self, addr: IpAddr, prefix: u8, form: Form) -> bool {
+        let host = if addr.is_ipv4() { 32 } else { 128 };
+        if prefix >= host {
+            return self.sensor_networks.iter().any(|n| {
+                let net = n.net();
+                n.contains(addr)
+                    && form.counts(addr.is_ipv4(), net.prefix_len(), net.network() == addr)
+            });
         }
-        out
+        IpNet::new(addr, prefix).is_ok_and(|zone| {
+            let zone = Cidr::new(zone);
+            self.sensor_networks.iter().any(|n| n.overlaps(&zone))
+        })
     }
-
-    fn scrub_run(&self, run: &str) -> String {
-        let trimmed = run.trim_matches('.');
-        if run.matches(':').count() >= 2 {
-            if let Ok(a) = IpAddr::from_str(trimmed)
-                && self.is_sensor(a)
-            {
-                return run.replace(trimmed, REDACTED);
-            }
-            return run.to_owned();
-        }
-        // Possibly "a.b.c.d" or "a.b.c.d:port" or hex words; check every dotted-quad inside.
-        let mut out = String::with_capacity(run.len());
-        let mut rest = run;
-        while !rest.is_empty() {
-            let cut = rest.find(':').unwrap_or(rest.len());
-            let (piece, tail) = rest.split_at(cut);
-            let t = piece.trim_matches('.');
-            match IpAddr::from_str(t) {
-                Ok(a) if self.is_sensor(a) => out.push_str(&piece.replace(t, REDACTED)),
-                _ => out.push_str(piece),
-            }
-            match tail.strip_prefix(':') {
-                Some(t2) => {
-                    out.push(':');
-                    rest = t2;
-                }
-                None => rest = tail,
-            }
-        }
-        out
-    }
-
-    fn is_sensor(&self, a: IpAddr) -> bool {
-        self.sensor_networks.iter().any(|n| n.contains(a))
-    }
-}
-
-fn replace_ascii_ci(hay: &str, needle_lower: &str, with: &str) -> String {
-    if needle_lower.is_empty() {
-        return hay.to_owned();
-    }
-    let lower = hay.to_ascii_lowercase();
-    if !lower.contains(needle_lower) {
-        return hay.to_owned();
-    }
-    let mut out = String::with_capacity(hay.len());
-    let mut last = 0usize;
-    for (idx, _) in lower.match_indices(needle_lower) {
-        if idx < last {
-            continue;
-        }
-        out.push_str(hay.get(last..idx).unwrap_or(""));
-        out.push_str(with);
-        last = idx.saturating_add(needle_lower.len());
-    }
-    out.push_str(hay.get(last..).unwrap_or(""));
-    out
 }
 
 #[cfg(test)]
@@ -421,6 +361,113 @@ mod tests {
         };
         let out = p.compile().apply(&json!({"events": [event()]}));
         assert_eq!(out["events"][0]["rshoney"]["decoy"], REDACTED);
+    }
+
+    #[test]
+    fn a_sensor_is_found_however_its_address_or_name_is_written() {
+        let mut p = OpsecPolicy::none();
+        p.sensor_networks = vec![
+            Cidr::parse("198.51.100.10").unwrap(),
+            Cidr::parse("2001:db8::20").unwrap(),
+        ];
+        p.sensitive_strings = vec!["edge-fw-01".into()];
+        let f = p.compile();
+        for (text, expected) in [
+            ("hxxp://198[.]51[.]100[.]10/x", "hxxp://[redacted]/x"),
+            ("198(.)51[dot]100.10", "[redacted]"),
+            ("ip-198-51-100-10.rev.example", "ip-[redacted].rev.example"),
+            ("10.100.51.198.in-addr.arpa.", "[redacted]."),
+            ("100.51.198.in-addr.arpa", "[redacted]"),
+            ("to 3325256714 now", "to [redacted] now"),
+            ("0xc633640a", "[redacted]"),
+            ("030614662012", "[redacted]"),
+            ("0306.063.0144.012", "[redacted]"),
+            ("198%252E51%2E100%2e10", "[redacted]"),
+            ("edge%2Dfw%2D01", "[redacted]"),
+            ("EDGE-FW-01", "[redacted]"),
+            ("[2001:DB8:0:0:0:0:0:20]:443", "[[redacted]]:443"),
+            ("64:ff9b::c633:640a", "[redacted]"),
+            // Escapes and terminators right before the first digit.
+            ("%09198.51.100.10", "%09[redacted]"),
+            ("\\u0027198.51.100.10\\u0027", "\\u0027[redacted]\\u0027"),
+            ("\\x00198.51.100.10", "\\x00[redacted]"),
+            ("198\\u002e51\\x2e100&#46;10", "[redacted]"),
+            ("edge&#x2D;fw\\u002D01", "[redacted]"),
+            ("198.51.100.\u{200b}10", "[redacted]"),
+            ("\u{ff11}\u{ff19}\u{ff18}.51.100.10", "[redacted]"),
+            // UTF-16LE, as a package shows bytes and as text.
+            (
+                "1\\x009\\x008\\x00.\\x005\\x001\\x00.\\x001\\x000\\x000\\x00.\\x001\\x000\\x00",
+                "[redacted]\\x00",
+            ),
+            ("e\0d\0g\0e\0-\0f\0w\0-\0\x30\0\x31\0", "[redacted]\0"),
+            // With a port or a prefix length.
+            ("PORT 198,51,100,10,4,1", "PORT [redacted],4,1"),
+            (
+                "2001:db8::20.443 2001:db8::20:443",
+                "[redacted].443 [redacted]:443",
+            ),
+            ("nmap 198.51.100.0/24", "nmap [redacted]"),
+            ("2001:db8::/64", "[redacted]"),
+        ] {
+            assert_eq!(f.scrub(text), expected, "{text}");
+        }
+        // Numbers that are not a sensor's address stay, and so does everything around them.
+        for text in [
+            "3325256713 0755 0x1f 443 v1.2.3",
+            "198-51-101-10 10.101.51.198.in-addr.arpa",
+            "hxxp://203[.]0[.]113[.]7/%2F%zz",
+            "2001:db8::21 51.198.in-addr.arpa",
+            "198.51.0.0/16 198.51.101.0/24 198,51,100,10",
+            "1\\x002\\x003 C:\\temp\\new \\u0041 &amp; \\x90\\x90",
+        ] {
+            assert_eq!(f.scrub(text), text);
+        }
+    }
+
+    /// An address inside a protected name does not cut the name's redaction short.
+    #[test]
+    fn a_name_that_holds_an_address_goes_whole() {
+        let mut p = OpsecPolicy::none();
+        p.sensor_networks = vec![Cidr::parse("198.51.100.10").unwrap()];
+        p.sensitive_strings = vec!["pop-198.51.100.10-paris".into()];
+        let f = p.compile();
+        assert_eq!(f.scrub("at POP-198.51.100.10-Paris."), "at [redacted].");
+    }
+
+    /// Under a wide network every version, size and digest is some address of it.
+    #[test]
+    fn a_wide_network_does_not_take_ordinary_text() {
+        let wide = |nets: &[&str]| {
+            let mut p = OpsecPolicy::none();
+            p.sensor_networks = nets.iter().map(|n| Cidr::parse(n).unwrap()).collect();
+            p.compile()
+        };
+        let f = wide(&["10.0.0.0/8", "fd00::/8"]);
+        for text in [
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            "Windows 10.0.19045, build 10.5",
+            "from 203.0.113.10 and 203-0-113-10.static.example.net",
+            "sent 167772165 bytes at 0x0a0b0c0d",
+            "md5 fd0c1a2b3c4d5e6f708192a3b4c5d6e7",
+        ] {
+            assert_eq!(f.scrub(text), text);
+        }
+        for (text, expected) in [
+            (
+                "10.5.6.7 ip-10-5-6-7.internal.example",
+                "[redacted] ip-[redacted].internal.example",
+            ),
+            ("012.5.6.7 fd00:1::2", "[redacted] [redacted]"),
+        ] {
+            assert_eq!(f.scrub(text), expected, "{text}");
+        }
+        // A narrow one still counts, but not by its own address.
+        let f = wide(&["10.0.0.0/24", "10.9.9.9"]);
+        assert_eq!(
+            f.scrub("NT 10.0; 10.5; 10.592137"),
+            "NT 10.0; [redacted]; [redacted]"
+        );
     }
 
     #[test]

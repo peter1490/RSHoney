@@ -185,7 +185,7 @@ impl AlertRepository {
         Self { shared, map: map() }
     }
 
-    fn decode(row: &StoredRow) -> Result<Versioned<Alert>, StoreError> {
+    pub(crate) fn decode(row: &StoredRow) -> Result<Versioned<Alert>, StoreError> {
         let id = rsh_core::ids::Id::<core::Alert>::from_uuid(row.id)
             .map_err(|e| StoreError::Unavailable(format!("alert row id: {e}")))?;
         let d = AlertDetails::from_row(id, row.values.clone())

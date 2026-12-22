@@ -251,7 +251,8 @@ fn model_apply(m: &mut Model, op: &Op) -> Result<Out, VfsError> {
         Op::WriteFile(p, d) | Op::Write(p, _, d) => {
             let parsed = parse(p);
             let off = match op {
-                Op::Write(_, o, _) => Some(*o as usize),
+                // A write of no bytes points nowhere: as write(2), it extends nothing.
+                Op::Write(_, o, _) => Some(if d.is_empty() { 0 } else { *o as usize }),
                 _ => None,
             };
             match m.walk(&parsed)? {

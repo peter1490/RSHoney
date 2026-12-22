@@ -26,6 +26,7 @@ LAB = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(HERE, "corpus"))
 
 import gen_lib  # noqa: E402
+import sets_forms  # noqa: E402
 import sets_http  # noqa: E402
 import sets_services  # noqa: E402
 import sets_state  # noqa: E402
@@ -60,10 +61,18 @@ SET_DOC = {
     "ldap": "LDAP root DSE, binds, anonymous searches and writes, StartTLS, LDAPS, BER errors.",
     "http-state": "Corpus format 2: requests built from an earlier response (validators, redirects), "
                   "client half-close, and first requests after a server start (fresh_server).",
+    "http-forms": "Request forms: version, Connection, Host, Expect and body framing for an existing resource, "
+                  "missing paths, a directory and a malformed target.",
+    "wordpress-forms": "The request forms of http-forms on the WordPress site.",
+    "http-holdout": "Held out: requests no compiled set sends. Only the gate replays them.",
+    "wordpress-holdout": "Held out: requests no compiled set sends. Only the gate replays them.",
 }
 
 # Sets written in corpus format 2 (lab/corpus/FORMAT.md section 2.1).
 FORMAT2_SETS = {"http-state"}
+
+# Held-out sets (FORMAT.md section 2.2) and the sets whose requests they must not repeat.
+HELD_OUT = {"http-holdout": ("http-", "tls"), "wordpress-holdout": ("wordpress",)}
 
 
 def ensure_nmap_file() -> str:
@@ -108,7 +117,7 @@ def nmap_set(path: str):
 
 def collect(nmap_path: str):
     sets = {}
-    for mod in (sets_http, sets_wordpress, sets_services, sets_state):
+    for mod in (sets_http, sets_wordpress, sets_services, sets_state, sets_forms):
         for name, files in mod.sets().items():
             sets.setdefault(name, {}).update(files)
     rev = nmap_revision(nmap_path)
@@ -127,7 +136,29 @@ def render(set_name, fname, spec) -> str:
                    f"image {NMAP_IMAGE}.\nNmap is distributed under the Nmap Public Source License; see "
                    "lab/tools/README.md.")
     fmt = 2 if set_name in FORMAT2_SETS else 1
-    return gen_lib.render_file(set_name, VERSION, desc, defaults, probes, header, fmt)
+    return gen_lib.render_file(set_name, VERSION, desc, defaults, probes, header, fmt, set_name in HELD_OUT)
+
+
+def sent(p) -> tuple:
+    """What a probe puts on the wire, and how: equal for two probes that test the same thing."""
+    steps = tuple(gen_lib.emit_step(s) for s in p["steps"] if not gen_lib.emit_step(s).startswith("- recv"))
+    return (p.get("transport"), steps)
+
+
+def repeats(sets) -> list:
+    """Held-out probes that send what a probe of a compiled set sends."""
+    out = []
+    for held, prefixes in HELD_OUT.items():
+        compiled = {}
+        for name, files in sets.items():
+            if name in HELD_OUT or not name.startswith(prefixes):
+                continue
+            for spec in files.values():
+                for p in spec[2]:
+                    compiled.setdefault(sent(p), f"{name}/{p['id']}")
+        for spec in sets.get(held, {}).values():
+            out += [f"{held}/{p['id']} repeats {compiled[sent(p)]}" for p in spec[2] if sent(p) in compiled]
+    return out
 
 
 def readme(set_name, files) -> str:
@@ -155,6 +186,10 @@ def main() -> int:
     ap.add_argument("--check", action="store_true", help="do not write; exit 1 if anything would change")
     args = ap.parse_args()
     sets = collect(ensure_nmap_file())
+    again = repeats(sets)
+    if again:
+        print("held-out probes must send what no compiled probe sends:\n  " + "\n  ".join(again), file=sys.stderr)
+        return 2
     changed = []
     counts = {}
     for set_name, files in sorted(sets.items()):
@@ -188,7 +223,7 @@ def main() -> int:
                     os.remove(path)
     for k, v in counts.items():
         print(f"{k:16s} {v:5d} probes")
-    http = sum(v for k, v in counts.items() if k.startswith("http-") or k == "wordpress")
+    http = sum(v for k, v in counts.items() if k.startswith(("http-", "wordpress")))
     print(f"{'HTTP total':16s} {http:5d}\n{'all sets':16s} {sum(counts.values()):5d}")
     if changed:
         print(("would change" if args.check else "wrote") + f" {len(changed)} files", file=sys.stderr)

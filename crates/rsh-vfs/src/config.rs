@@ -149,10 +149,22 @@ pub struct Limits {
     /// Largest access-control blob ([`crate::SecurityDescriptor`]) an actor may store.
     #[serde(default = "default_max_security_len")]
     pub max_security_len: usize,
+    /// Access-control data actors may make one overlay hold in all; storing more fails as
+    /// the byte quota does.
+    #[serde(default = "default_max_security_bytes")]
+    pub max_security_bytes: u64,
+    /// Shared worlds: how much of `max_security_bytes` one actor may hold, so that one
+    /// cannot take it all; `None` is a quarter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_security_bytes_per_actor: Option<u64>,
     /// Open handles ([`crate::Vfs::open`]) one world keeps at once; further opens fail
     /// with [`VfsError::Busy`].
     #[serde(default = "default_max_open_handles")]
     pub max_open_handles: usize,
+    /// Shared worlds: how many of `max_open_handles` one actor may keep, so that one cannot
+    /// keep the others out; `None` is a quarter (at least one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_open_handles_per_actor: Option<usize>,
     /// Named alternate data streams one file may have; creating another fails as the
     /// file-count quota does.
     #[serde(default = "default_max_streams_per_file")]
@@ -161,6 +173,10 @@ pub struct Limits {
 
 fn default_max_security_len() -> usize {
     64 * 1024
+}
+
+fn default_max_security_bytes() -> u64 {
+    1024 * 1024
 }
 
 fn default_max_open_handles() -> usize {

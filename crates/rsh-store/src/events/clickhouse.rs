@@ -273,6 +273,13 @@ impl ClickHouseEventStore {
             .map_err(|e| schema_error(&st.label, e))?;
         }
         for st in schema::ttl_statements(&o) {
+            // A roll-up kept indefinitely: `REMOVE TTL` fails on a table that has none (a new
+            // one, or one this already ran on).
+            if let Some(table) = schema::removed_ttl_table(&o, &st)
+                && !self.has_table_ttl(&table).await?
+            {
+                continue;
+            }
             self.execute(
                 &Sql {
                     text: st.sql.clone(),
@@ -298,6 +305,22 @@ impl ClickHouseEventStore {
             version: i64::from(EVENTS_SCHEMA_VERSION),
             checksum,
         })
+    }
+
+    async fn has_table_ttl(&self, table: &str) -> StoreResult<bool> {
+        let mut b = Builder::new();
+        let name = b.string(table);
+        let sql = b.finish(format!(
+            "SELECT count() FROM system.tables WHERE `database` = currentDatabase() \
+             AND `name` = {name} AND match(`create_table_query`, '\\\\sTTL\\\\s')"
+        ));
+        let rows = self.select(&sql, &self.cfg.limits, 1, "table_ttl").await?;
+        // A 64-bit count comes back as a number or as a string, depending on the settings.
+        let count = rows.first().and_then(|r| r.first()).and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        });
+        Ok(count.is_some_and(|n| n > 0))
     }
 
     /// The recorded schema version, if any.
@@ -564,6 +587,7 @@ fn encode_value(c: ColumnRef, v: &FlatValue) -> Json {
 }
 
 fn encode_row(out: &mut Vec<u8>, p: &PreparedEvent, inserted_at: Timestamp) -> StoreResult<()> {
+    // In registry order: the event's columns, the store's, the derived ones.
     let mut arr: Vec<Json> = Vec::with_capacity(p.row.0.len() + 3);
     for (c, (_, v)) in ColumnRef::event_columns().zip(p.row.0.iter()) {
         arr.push(encode_value(c, v));
@@ -571,6 +595,9 @@ fn encode_row(out: &mut Vec<u8>, p: &PreparedEvent, inserted_at: Timestamp) -> S
     arr.push(Json::String(p.key.clone()));
     arr.push(Json::String(datetime_text(inserted_at)));
     arr.push(Json::String(p.text.clone()));
+    for (c, v) in ColumnRef::derived_columns().zip(p.derived.iter()) {
+        arr.push(encode_value(c, v));
+    }
     serde_json::to_writer(&mut *out, &arr)
         .map_err(|e| StoreError::invalid(format!("encoding row: {e}")))?;
     out.push(b'\n');

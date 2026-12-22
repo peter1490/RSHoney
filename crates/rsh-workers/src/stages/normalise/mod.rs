@@ -85,9 +85,11 @@ pub fn registration() -> StageRegistration {
             return Err(WorkerError::setup(NAME, "limits too high"));
         }
         let cfg = Arc::new(cfg);
-        Ok(Arc::new(move |_lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
-            Ok(Box::new(Normalise { cfg: cfg.clone() }))
-        }) as Arc<dyn crate::stage::LaneFactory>)
+        Ok(Arc::new(
+            move |_lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
+                Ok(Box::new(Normalise { cfg: cfg.clone() }))
+            },
+        ) as Arc<dyn crate::stage::LaneFactory>)
     })
 }
 
@@ -167,10 +169,7 @@ impl Normalise {
             let raw_value = h.value.as_deref().unwrap_or("");
             let name = raw_name.trim().to_ascii_lowercase();
             let mut flags = Vec::new();
-            let trimmed: String = raw_value
-                .chars()
-                .take(self.cfg.max_value_bytes)
-                .collect();
+            let trimmed: String = raw_value.chars().take(self.cfg.max_value_bytes).collect();
             let folded = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
             if folded != raw_value {
                 flags.push(NormFlag::WhitespaceFolded);
@@ -241,11 +240,15 @@ impl Stage for Normalise {
             cmds.push(("rshoney.ssh.exec.command", c));
         }
         if let Some(l) = &r.line {
-            if l.protocol.as_deref() == Some("telnet") && let Some(raw) = l.raw.as_deref() {
+            if l.protocol.as_deref() == Some("telnet")
+                && let Some(raw) = l.raw.as_deref()
+            {
                 cmds.push(("rshoney.line.raw", raw));
             }
             if let Some(a) = l.argument.as_deref() {
-                forms.fields.push(self.text("rshoney.line.argument", a, false, false));
+                forms
+                    .fields
+                    .push(self.text("rshoney.line.argument", a, false, false));
             }
         }
         for (path, c) in cmds {
@@ -263,10 +266,14 @@ impl Stage for Normalise {
             forms.commands.push(t);
         }
         if let Some(f) = r.ldap.as_ref().and_then(|l| l.filter.as_deref()) {
-            forms.fields.push(self.text("rshoney.ldap.filter", f, false, false));
+            forms
+                .fields
+                .push(self.text("rshoney.ldap.filter", f, false, false));
         }
         if let Some(s) = r.db.as_ref().and_then(|d| d.statement.as_deref()) {
-            forms.fields.push(self.text("rshoney.db.statement", s, false, false));
+            forms
+                .fields
+                .push(self.text("rshoney.db.statement", s, false, false));
         }
         if let Some(u) = ev.user.as_ref().and_then(|u| u.name.as_deref()) {
             forms.fields.push(self.text("user.name", u, false, false));

@@ -35,7 +35,7 @@ pub trait state::SharedState: Send + Sync + 'static {
     fn subscribe(&self, scope: &str) -> Option<broadcast::Receiver<FeedItem>> { None }
 }
 state::MemoryState::new(max_scopes, feed_capacity)   // Store::shared_state() is one (max_principals scopes)
-state::{ServerState, AclUser, AclLogEntry, FeedItem}  // #[non_exhaustive]
+state::{ServerState, AclUser, AclSelector, AclLogEntry, FeedItem}  // #[non_exhaustive]
 pub trait PersistenceSink { fn open(&self, meta: &PersistMeta) -> Box<dyn PersistWriter>; }
 pub trait PersistWriter: Send { fn write(&mut self, chunk: &[u8]); fn finish(self: Box<Self>, o: &PersistOutcome); }
 
@@ -49,6 +49,10 @@ rdb::{write, write_encoded, Encoding, CompactLimits, lzf_compress, crc64, RdbHea
 keyspace::View::{peek, update}                     // in-place access without copying a value
 REDACTED, Arg::redacted(len)                       // secrets withheld from events
 keyspace::{Stats, CommandStat}, Store::stats()     // command and error statistics of a decoy
+DataTypes and its blocks (SortedSetSpec, StreamSpec, BitmapSpec, BitfieldSpec, HllSpec, ListSpec,
+    BlockingSpec, ObjectSpec, MemoryModel, EncodingNames, WatchSpec, ReadonlySpec, SetSpec,
+    KeyCommandSpec, HashCommandSpec)                // persona.data_types
+Outcome::Blocked                                    // a command left waiting for a key
 ```
 
 A captured persona of Redis 8.12.2 (official image) lives in
@@ -88,13 +92,15 @@ The engine handles each connection in this order:
 | Hashes | HSET, HMSET, HSETNX, HGET, HMGET, HGETALL, HDEL, HEXISTS, HKEYS, HVALS, HLEN, HINCRBY |
 | Lists | LPUSH, RPUSH, LPOP and RPOP (with count), LRANGE, LLEN, LINDEX |
 | Sets | SADD, SREM, SMEMBERS, SISMEMBER, SCARD |
+| With `data_types` (each block optional; without it the commands get recordings or the miss) | **strings and keys:** SETRANGE, GETRANGE, SUBSTR, COPY, TOUCH, EXPIRETIME, PEXPIRETIME, GETEX. **sets:** SPOP, SRANDMEMBER, SINTER, SUNION, SDIFF and STORE forms, SINTERCARD, SMISMEMBER, SMOVE. **hashes:** HSCAN, SSCAN, HRANDFIELD, HSTRLEN. **lists:** LINSERT, LPOS, LSET, LREM, LTRIM, LMOVE, RPOPLPUSH, LMPOP, LPUSHX, RPUSHX. **sorted sets:** ZADD (all flags), ZINCRBY, ZSCORE, ZMSCORE, ZCARD, ZRANK, ZREVRANK, ZRANGE and the older range commands, ZCOUNT, ZLEXCOUNT, ZREM, ZREMRANGEBY*, ZPOPMIN, ZPOPMAX, ZMPOP, ZSCAN. **streams:** XADD, XLEN, XRANGE, XREVRANGE, XREAD, XDEL, XTRIM. **bitmaps:** SETBIT, GETBIT, BITCOUNT, BITPOS, BITOP, BITFIELD, BITFIELD_RO. **HyperLogLog:** PFADD, PFCOUNT, PFMERGE (the server's sparse and dense bytes). **blocking:** BLPOP, BRPOP, BLMOVE, BRPOPLPUSH, BLMPOP, BZPOPMIN, BZPOPMAX, BZMPOP, XREAD BLOCK. **other:** OBJECT, MEMORY USAGE, WATCH aborting EXEC, READONLY while a replica, WAIT |
+| With `data_types.core` | WAIT, WAITAOF (they block for the timeout, at most `limits.max_wait_ms`), SWAPDB, MSETNX, MSETEX, INCRBYFLOAT, HINCRBYFLOAT, DELEX, SET with IFEQ/IFNE, LCS, SORT and SORT_RO (with BY and GET patterns), ZUNION, ZINTER, ZDIFF and STORE forms, ZINTERCARD, ZRANGESTORE, ZRANDMEMBER, PUBSUB, CLIENT PAUSE/UNPAUSE/UNBLOCK/NO-EVICT/NO-TOUCH/TRACKING/CACHING/TRACKINGINFO/GETREDIR, ACL GENPASS/CAT/DRYRUN, COMMAND GETKEYS/GETKEYSANDFLAGS, FUNCTION LOAD/LIST/DELETE/FLUSH/STATS/KILL/RESTORE (functions that return a constant), FCALL, EVAL and EVALSHA of one constant or one command, HSETEX/HGETEX/HGETDEL/HPERSIST/HTTL… without setting a time. MIGRATE, RESTORE, stream group commands on keys that hold no stream and geo reads of missing keys answer what the server answers, without doing anything. |
 | Server | INFO (sections, `commandstats`, `errorstats`, `latencystats`, `keysizes`, module sections), COMMAND (no arguments, COUNT, INFO, DOCS, LIST from `command_table`), CONFIG (GET, SET with per-parameter kinds, RESETSTAT, REWRITE), CLIENT (ID, GETNAME, SETNAME, SETINFO, INFO, LIST, KILL with the old and filter forms), TIME, LASTSAVE, ROLE |
 | Replication | REPLCONF, PSYNC, SYNC (full resynchronisation, disk-based or diskless, then the stream) |
 | ACL | SETUSER (on, off, nopass, resetpass, `>`, `<`, `#`, `!`, `~`, `%R~`, `&`, `+`, `-`, allkeys, resetkeys, allchannels, resetchannels, allcommands, nocommands, reset, sanitize-payload), DELUSER, USERS, LIST, GETUSER, WHOAMI, LOG (count, RESET); users created there log in |
 | Abuse paths | SAVE, BGSAVE, SHUTDOWN, BGREWRITEAOF, REPLICAOF and SLAVEOF, MODULE (LOAD, LOADEX, LIST), EVAL, EVALSHA, FCALL and their `_RO` forms, SCRIPT (LOAD, EXISTS, FLUSH), FUNCTION LOAD, DEBUG, MONITOR |
 | Pub/sub | (P\|S)SUBSCRIBE, (P\|S)UNSUBSCRIBE, PUBLISH, SPUBLISH |
 | Transactions | MULTI, EXEC, DISCARD, WATCH, UNWATCH |
-| Recorded or miss only | MIGRATE, SWAPDB, FAILOVER, CLUSTER (and SYNC, PSYNC, ACL without their persona sections) also raise an `Admin` event. Any other command in the table is answered only from a recorded reply or with the miss. |
+| Recorded or miss only | Any other command in the table is answered from a recorded reply or with the miss. MIGRATE, SWAPDB, FAILOVER and CLUSTER (and SYNC, PSYNC, ACL without their persona sections) raise an `Admin` event. |
 
 ### Abuse paths: never carried out
 
@@ -109,9 +115,10 @@ The engine records each of these in full and does none of them.
 - **`PSYNC`/`SYNC`, `redis-cli --rdb`.** The payload is the connection's own view of the keyspace (seed plus its overlay), bounded by `replication.max_payload_bytes`; a `ReplicaSync` anomaly carries its size, key count and SHA-256.
 - **`MODULE LOAD path`.** The engine records the path and arguments in a `ModuleLoad` event. Nothing is loaded.
 - **`EVAL`, `EVALSHA`, `FCALL` and `SCRIPT LOAD`.**
-  - The engine computes the script's SHA-1 and records keys and arguments in a `Script` event. Scripts are never interpreted.
-  - A `recorded` entry with `script_sha` answers the call; otherwise the persona's `miss` is sent.
+  - The engine computes the script's SHA-1 and records keys and arguments in a `Script` event. There is no Lua interpreter.
+  - A `recorded` entry with `script_sha` answers the call. Otherwise, with `data_types.core`, a script that is one `return` of a constant, of `KEYS`/`ARGV` or of one `redis.call`/`pcall` is answered (the command runs on the attacker's view), and the sandbox refusals (`io`, `package`, `require`, `debug`, `dofile`, `os.*`) get the captured errors. Anything else is a miss.
   - `EVALSHA` of an unknown digest gets `errors.noscript`.
+- **`MIGRATE`.** The target and any `AUTH`/`AUTH2` credentials are recorded. No connection is made: with an existing key the client gets the captured "cannot connect" text (or "cannot read" when it names the decoy itself) after the command's timeout, at most `limits.max_wait_ms`.
 - **`DEBUG`, `FLUSHALL`, `FLUSHDB`, `BGREWRITEAOF`, `CLIENT KILL`, `MIGRATE`, `SYNC` and `PSYNC`.** These raise an `Admin` event. Flushes affect only the principal's overlay.
 - **`MONITOR`.** Sets the client in monitor mode; with `replies.monitor_feed` it receives its own commands as the reference prints them, never another session's.
 - **`SUBSCRIBE`.** Follows the protocol: confirmations are arrays in RESP2 and pushes in RESP3, and RESP2 subscribers are restricted to `protocol.pubsub_allowed`. A client that publishes to its own subscription receives the message.
@@ -142,7 +149,7 @@ Templates accept the placeholders in `template::KNOWN`, and `{{`/`}}` for litera
 | `protected` | Optional: `[{name, reply}]`, commands (or `container|sub`) refused before execution, as `enable-debug-command no` does |
 | `command_info` | `{acl_categories, extended}`: the shape of `COMMAND` entries |
 | `renamed` | `[{from, to}]`; an empty `to` disables the command |
-| `config` | `[{name, value, settable, set_error?, kind?}]`; `kind` is `{memory: {units?, error}}`, `{integer: {min, max, error}}` or `{choice: {values, error}}`. `CONFIG GET` does case-insensitive glob matching; `CONFIG SET` values live in the scope's state; `config_echo_exact_name` (optional) echoes a single name as sent |
+| `config` | `[{name, value, settable, set_error?, kind?}]`; `kind` is `{memory: {units?, normalize?, saturate?, floor?, range?, error}}`, `{integer: {min, max, error}}` or `{choice: {values, error}}`. `CONFIG GET` does case-insensitive glob matching; `CONFIG SET` values live in the scope's state; `config_echo_exact_name` (optional) echoes a single name as sent |
 | `info` | `header`, `sections` (`{name, lines, keyspace, module?, module_name?, stats?: commands\|errors\|latency, keysizes?}`), `default_sections`, `keyspace_line` |
 | `dynamics` | Base values behind the moving placeholders: uptime, clients, memory per key, commands, connections; optional `base_keyspace_hits`, `base_keyspace_misses`, `base_changes_since_save` |
 | `dynamic_values` | Optional: `{name, base, per_second?, per_command?, per_connection?, per_key?, jitter?, scale?, human?, from_start?}`, used as `{dyn.NAME}` |
@@ -150,13 +157,15 @@ Templates accept the placeholders in `template::KNOWN`, and `{{`/`}}` for litera
 | `client_model` | Optional: query-buffer size, memory terms of `tot-mem`, reply-buffer sizes and timings, `flag_letters`, `mem_subscribed` |
 | `keyspace_layout` | Optional: hash-table size, `max_load` and the known keys' buckets, for SCAN and KEYS order |
 | `replies` | `pong`, `pubsub_ping`, `ok`, `queued`, `reset`, `save`, `bgsave`, `bgrewriteaof`, `replicaof`, `replicaof_no_one`, `module_load`, `module_list`, `debug`, `debug_default`, `shutdown` (absent: close silently; error: stay open), `monitor`, `role`, `client_info`, `lastsave`; optional `monitor_feed`, `role_replica`, `bgsave_in_progress`, `bgrewriteaof_scheduled` |
+| `data_types` | Optional blocks of error texts and models: `sorted_sets`, `streams`, `bitmaps` (with `bitfield`), `hyperloglog`, `lists`, `blocking`, `object` (encoding names and limits, the memory model), `watch`, `readonly`, `sets`, `key_commands`, `hash_commands`, `core` (the texts of the core commands above; without it they get recordings or the miss) |
 | `recorded` | `[{command, args?, script_sha?, reply}]` |
 | `miss` | Reply to a known command with no answer |
+| `miss_denyoom` | Optional: the same for a command the table marks `denyoom` (the captured persona: the `maxmemory` refusal, which a real server can give to any such write) |
 | `persistence` | `rdb_version` (four digits), `aux`, `checksum`; optional: `existing_dirs`, `compact` (the configuration parameters holding the listpack, intset and quicklist thresholds: compact encodings), `compression` (the parameter whose `yes` LZF-compresses strings over 20 bytes), `bgsave` (how long a background save runs) |
-| `replication` | Optional: `replid`, `new_replid?`, `fullresync` (`{replid}`, `{offset}`), `fullresync_delay?`, `payload_delay?`, `diskless?: {delay, mark}`, `keepalive?: {hex, period_ms}`, `aux?` (default `persistence.aux`), `ping?: {command, first, period_ms}`, `replconf?: [{option, reply?}]` (no reply: silent), `propagate?: {select}`, `resync?`, `max_payload_bytes?` (64 MiB) |
-| `acl` | Optional: `users: [{name, rules}]`, `list_line` (`{name}`, `{acl_rules}`), `rule_order?`, `getuser_fields`, `new_user_rules?`, `bad_rule?`, `delete_default?`, `delete_closes?`, `log?: {fields, auth_reason, auth_context, auth_object, group_ms?, default_count?}`, `max_users?` (64), `max_rules?` (64), `max_log?` (128) |
+| `replication` | Optional: `replid`, `new_replid?`, `fullresync` (`{replid}`, `{offset}`), `fullresync_delay?`, `payload_delay?`, `diskless?: {delay, mark}`, `keepalive?: {hex, period_ms}`, `aux?` (default `persistence.aux`), `ping?: {command, first, period_ms}`, `replconf?: [{option, reply?}]` (no reply: silent), `propagate?: {select, rewrite?}` (`rewrite`: stream what changed, not the command as sent), `link_commands?`, `replica_line?`, `replica_role?`; `diskless` also `reply_after_delay?`, `stream_after_ack?`; `keepalive` also `immediately?`, `resync?`, `max_payload_bytes?` (64 MiB) |
+| `acl` | Optional: `users: [{name, rules}]`, `list_line` (`{name}`, `{acl_rules}`), `rule_order?`, `getuser_fields`, `new_user_rules?`, `bad_rule?`, `rule_errors?` (one reply per kind of refused rule; with it rules are validated and selectors are kept), `categories?`, `bad_username?`, `list_reset_channels?`, `delete_default?`, `delete_closes?`, `log?: {fields, auth_reason, auth_context, auth_object, group_ms?, default_count?}`, `max_users?` (64), `max_rules?` (64), `max_log?` (128) |
 | `maxmemory` | Optional: `{used, param?}`: the used-memory template and the limit's parameter (`maxmemory`) |
-| `limits` | Bulk, multibulk and inline sizes; query buffer; output buffer; input bytes; commands; recorded-argument size and count; MULTI queue; subscriptions; persistence bytes; scripts; `max_pipeline` (optional, default 1024); `max_state_value` (optional, default 4096: longest value kept in server-wide state) |
+| `limits` | Bulk, multibulk and inline sizes; query buffer; output buffer; input bytes; commands; recorded-argument size and count; MULTI queue; subscriptions; persistence bytes; scripts; `max_pipeline` (optional, default 1024); `max_state_value` (optional, default 4096: longest value kept in server-wide state); `max_blocked_per_key` (optional, default 1024); `max_wait_ms` (optional, default 60000: longest `WAIT`, `WAITAOF` or `MIGRATE` blocks) |
 | `timeouts` | `idle_secs` (0: none), `session_secs`, `write_secs` |
 | `pacing` | `command` and `miss` delay ranges (optional) |
 
@@ -179,10 +188,10 @@ Every `RedisEvent` has `seq`, `elapsed_ms` and a typed, serde-serialisable `kind
 
 - **Connection:** `SessionStart`, `ProtectedModeRefusal`, `SessionEnd{reason}`.
 - **Client identification:** `ClientInfo` (from HELLO protocol and name, `CLIENT SETNAME`, `SETINFO` lib-name and lib-ver).
-- **Credentials:** `Credential` (`rsh_base::CapturedCredential` with mechanism `password`, the `PasswordOnly` or `UserPassword` form, `via` set to `auth` or `hello`, and the decision).
+- **Credentials:** `Credential` (`rsh_base::CapturedCredential` with mechanism `password`, the `PasswordOnly` or `UserPassword` form, `via` and the decision). Logins have `via` `auth` or `hello` and the policy's verdict. Every other password a command line carries is a credential too, always with decision reject (nothing was checked), `via` naming where it was: `ACL SETUSER` rules (also in selectors; `#hash` as a hash), `CONFIG SET requirepass/masterauth/tls-*-key-file-pass`, `MIGRATE` `AUTH`/`AUTH2`, an `AUTH`/`HELLO` that was not carried out, and any of these wrapped in `ACL DRYRUN` or `COMMAND GETKEYS` (`via` shows the wrappers).
 - **Commands:** `Command` for every command, carrying:
   - the name exactly as sent, since casing is fingerprint material;
-  - `Arg`s: text or hex up to `max_recorded_arg`, and a SHA-256 when the argument is longer. Secrets are withheld (text `[redacted]`, length kept): the password of `AUTH`, `HELLO … AUTH`, `MIGRATE … AUTH/AUTH2`, the `>`, `<`, `#`, `!` rules of `ACL SETUSER`, and `CONFIG SET requirepass/masterauth` values (also in `ConfigSet` events). Passwords presented to log in reach the farm only through `Credential` events;
+  - `Arg`s: text or hex up to `max_recorded_arg`, and a SHA-256 when the argument is longer. Secrets are withheld (text `[redacted]`, length kept) by one rule that follows wrappers, and reach the farm only through `Credential` events;
   - `argc`, `inline`, `pipelined`, `db`, `authenticated` and the outcome.
 - **Abuse:** `Persistence`, `ConfigSet`, `ReplicationRequest`, `ModuleLoad`, `Script`, `Admin`, `Monitor`, `Subscribe`, `Publish`.
 - **Misses and errors:** `Miss`, `ProtocolError` (with the first 64 bytes of the offending input), `Anomaly` (`ReplicaSync`, `PayloadLimit`, `ReplicaLagged`, `StateFull` among the kinds).
@@ -198,19 +207,24 @@ Every `RedisEvent` has `seq`, `elapsed_ms` and a typed, serde-serialisable `kind
 - **The captured persona.** Banners, HELLO, the command table and docs, CONFIG (315 parameters,
   which are settable, the refusal texts), every INFO section and its order, statistics, CLIENT
   INFO/LIST and their buffer model, error texts, the keyspace's SCAN and KEYS order, and the
-  RDB version were read from the reference's replies (sessions S1 to S5).
-- **`tests/captured_reference.rs`** (plain `cargo test`, no Docker): 253 probes (connection,
-  HELLO 2/3, AUTH, ACL, CONFIG GET/SET, CLIENT, COMMAND, INFO and sections, KEYS, SCAN, MODULE,
-  SLAVEOF/REPLICAOF, SAVE/BGSAVE, EVAL, DEBUG, MONITOR, pub/sub, MULTI, inline commands,
-  pipelining, malformed RESP, HTTP and TLS bytes) replayed against the engine and compared byte
-  for byte, after normalising what varies between repetitions of the reference. 247 match; the
-  6 that do not are listed in the test with their cause. With `RSH_REDIS_REFERENCE=host:port`
-  the same test replays the restart-stable probes against a live reference.
-- **The lab gate** (`rsh-lab diff` with `lab/corpus/redis`, 5 repetitions, the candidate behind
-  the same Docker and socat path as the reference), the real clients of the reference image
-  (`redis-cli`: 138 actions, including `--scan`, `--bigkeys`, `--memkeys`, `--rdb`;
-  `redis-benchmark`), `rsh-lab tools` (nmap `-sV`: same verdict) and nmap `redis-info` (same
-  fields) were run against both sides.
+  RDB version were read from the reference's replies (sessions S1 to S5); replication, ACL rule
+  checks and selectors, memory units and every `data_types` text and model from S6 to S10.
+- **`tests/captured_reference.rs`** (no Docker): 253 probes replayed against the engine and
+  compared byte for byte after normalising what varies between repetitions of the reference;
+  the ones that differ are listed in the test with their cause. With
+  `RSH_REDIS_REFERENCE=host:port` it also replays the restart-stable probes against a live
+  reference (not run since 2026-12-16).
+- **`tests/captured_types.rs`** (no Docker): the S6 to S10 and S15 transcripts, over 3 000 replies of
+  data-type, set, string, key, scan, blocking, `WATCH`, ACL, read-only and memory probes, and
+  what a replica receives of each write, compared byte for byte (wall-clock milliseconds and
+  the order of randomly chosen members excepted). The differences are listed in `known()` with
+  their cause; a listed one that starts to match fails the test. A property test throws random
+  arguments at every one of these commands.
+- **`tests/core_commands.rs`** (no Docker): unblocking, `SWAPDB` waking waiters, `MIGRATE`
+  connecting to nothing, passwords in command lines, random arguments to every core command.
+- **The lab gate** (`rsh-lab diff` with `lab/corpus/redis`, 5 repetitions), the real clients of
+  the reference image, `rsh-lab tools` and nmap `redis-info` were run against both sides on
+  2026-12-16, before replication, ACL and the data types were added. Not re-run since.
 - **The `redis` crate 1.8.5** (`tests/interop_redis_rs.rs`) and the official image's
   `redis-cli` and `redis-check-rdb` (`tests/interop_docker.rs`, skipped without Docker).
 
@@ -225,46 +239,73 @@ Every `RedisEvent` has `seq`, `elapsed_ms` and a typed, serde-serialisable `kind
   configuration; the bytes were checked against the captured payload by hand (sizes, type
   bytes, the LZF stream of the captured list), not by a test. Quicklist node splitting, intset
   and the hashtable fall-back thresholds follow the parameters' meaning, not observation.
-- Created ACL users' rendering (`ACL LIST`, `GETUSER`), rule errors, `ACL LOG` field types and
-  grouping, the diskless delay and mark, the stream after the first `ping`: see
-  `tests/fixtures/captured-redis-8.12.2/PROVENANCE.md`.
-- This round (replication, server-wide state, ACL, `maxmemory`, `CONFIG SET` kinds, in-place
-  lists) was built with `cargo check` only: `captured_reference.rs` now lists one known
-  difference instead of six, which has not been re-run.
+- `ACL LOG` field types and grouping, the diskless mark, the ping period.
+- Errors inside an ACL selector other than unknown names, syntax and a pattern after `~*`
+  (those three were observed).
+- Parts of the `MEMORY USAGE` model (see PROVENANCE.md).
 - The `illustrative-*` fixtures (marked UNVERIFIED) used by the older tests.
 
 ## Known gaps
 
 Differences from the reference that remain, each one a choice not to act or a modelling limit:
 
-- **Replication.** Only full resynchronisations (no partial `PSYNC <id> <offset>` continuation,
-  no backlog); `INFO replication` keeps `connected_slaves:0` and no `slaveN` line, `ROLE` lists
-  no replica; several replicas in one scope each add their `ping` to the offset. The captured
-  persona carries no `REPLCONF ACK`, write propagation or keepalive (not captured).
+- **Commands answered with the miss** (`miss`, or `miss_denyoom` for writes): an attentive
+  client can recognise the decoy by one of them, since the reference answers them. Each raises
+  a `Miss` event.
+  - Stream consumer groups, `XINFO` and `XSETID` on an existing stream (`XGROUP CREATE …
+    MKSTREAM` of a missing key too).
+  - Hash field expiry that sets or reads a time on a field that exists (`HEXPIRE`…, `HSETEX`
+    and `HGETEX` with an expiry).
+  - `GEOADD` and geo reads of an existing key; vector set writes (`VADD`…); `PFDEBUG`.
+  - Scripts beyond one constant or one command: no loops, locals or library calls, and no
+    compile errors (`SCRIPT LOAD` of broken code answers its digest).
+  - `IFDEQ`/`IFDNE` with a well-formed digest, `DIGEST` of an existing key, `DUMP` of an
+    existing key, `RESTORE` of a valid payload, `ACL DRYRUN` where a selector or a channel
+    pattern decides, `LCS` of strings whose lengths multiply to more than 4 M, float
+    increments beyond 1.7e21, `SORT` patterns over more than 65 536 lookups.
+  - `CLUSTER`, `LOLWUT` with other arguments.
+- **Core commands that differ.** `PUBSUB` shows only the connection's own subscriptions, and
+  `CLIENT LIST`/`KILL` only its own line, as `PUBLISH` reaches only itself. `SLOWLOG GET` is
+  always empty. `CLIENT PAUSE` pauses nobody. `CLIENT TRACKING` is accepted and no
+  invalidation is ever sent.
+- **`MEMORY USAGE`** of a hash table, B-tree, stream or a list of several nodes gets the miss
+  (`redis-cli --memkeys` stops on such a key), and a string grown in place (`APPEND`,
+  `SETRANGE`, `SETBIT`) is counted at its length, where the reference keeps a larger
+  allocation. `OBJECT FREQ` under an LFU policy gets the miss.
+- **Arguments not checked** where the reference refuses them: values given to `CONFIG SET`
+  outside the kinds of the persona and a parameter named twice, `REPLICAOF` ports out of range,
+  `REPLCONF listening-port`, filters of `CLIENT LIST` and `CLIENT KILL`, `CLIENT SETINFO`
+  values, the body given to `SCRIPT LOAD`. `INCRBY` and `HINCRBY` past 64 bits and `EXPIRE` past
+  the largest time answer "not an integer" where the reference names the overflow.
+- **Blocked clients** are served first come, first served per key, as the reference does; at
+  most `limits.max_blocked_per_key` wait on one key (the next ones wait out their timeout,
+  with a `BlockedQueueFull` anomaly).
+- **Encodings** follow what a key holds now: a hash or set that grew past a limit and shrank
+  again reads as compact, where a real server keeps the larger encoding.
+- **Orders** that the reference takes from a randomly seeded hash table (`SCAN` of created
+  keys, large sets) are fixed here. Scores beyond 2^63 are printed with shortest digits, where
+  the reference's formatter can print longer ones.
+- **Persistence.** Streams are not written to the RDB. The farm's keyspace persistence
+  (`rsh-farm`) saves only strings, hashes, lists and sets: sorted sets and streams do not
+  survive its reload.
+- **Replication.** Only full resynchronisations (no partial `PSYNC <id> <offset>`
+  continuation, no backlog). The attached replicas listed by `INFO` and `ROLE` are kept in
+  memory only. A replica is disconnected when it sends a command the persona does not allow on
+  the link.
+- **ACL** permissions are recorded and shown, never enforced; `DRYRUN` evaluates command
+  and key rules of the scope's users. A deleted user's other connections stay open.
 - **Server-wide state is per scope** (by default per principal key, the farm's actor): one
   attacker's `CONFIG SET`, `REPLICAOF`, ACL users and counters are invisible to another, as
   `MONITOR` (own commands only) and `PUBLISH` (own subscriptions only) are. A caller wanting one
   state for everybody returns a constant `state_scope`.
-- **ACL**: selectors, command-name and category validation, `DRYRUN`, `CAT` and `GENPASS` of
-  created users stay recorded; a deleted user's other connections stay open; created users get
-  no `new_user_rules` in the captured persona (not captured).
-- **`maxmemory`** refuses `denyoom` commands only; no eviction policy. The captured persona's
-  `maxmemory` kind accepts digits only (unit suffixes not captured), and no other parameter has
-  a kind.
+- **ACL**: created users get no `new_user_rules` in the captured persona (not captured).
+- **`maxmemory`** refuses `denyoom` commands only; no eviction policy.
 - **Counters**: `rdb_changes_since_last_save` counts write commands, not changed keys; fork,
   copy-on-write and backlog figures stay at their captured values.
-- **`MEMORY USAGE`** is answered only for the seeded keys (recorded); keys an attacker creates
-  get the `miss`, so `redis-cli --memkeys` stops on them.
-- **Throughput.** LPUSH, RPOP, LRANGE and LINDEX now work in place (the previous half-rate
-  LPUSH and LRANGE_100 under `redis-benchmark` came from copying the list per command); not
-  re-measured this round.
 - **`LOLWUT`** returns one recorded rendering; the reference draws new art per call.
 - **`used_memory_peak_time`** follows the decoy's own start, as the reference's follows its own.
 - Inside `EXEC`, `CLIENT INFO` lacks the reference's `obl`, transaction memory and `tot-cmds`
   accounting.
 - `CONFIG GET` with several names or a pattern answers in `CONFIG GET *` order; the reference
   uses a per-call hash order, so no fixed order matches it.
-- Not implemented: sorted sets, streams, bitmaps, HyperLogLog, geo, blocking commands,
-  `OBJECT`/`MEMORY`/`CLUSTER` semantics (recorded replies or the miss), client-side caching,
-  AOF content, TLS (a front end can wrap `io`), `READONLY` errors while a replica. `WATCH` never
-  aborts a transaction.
+- No AOF content and no TLS (a front end can wrap `io`).

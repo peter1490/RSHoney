@@ -52,12 +52,16 @@
         dest: "{{ dir }}/{{ item.ref }}"
         mode: "0600"
       loop: >-
-        {{ [{'src': 'ca.pem', 'ref': 'pki/log-ca-cert'}, {'src': 'ca.pem', 'ref': 'pki/bus-ca-cert'}, {'src': 'ca.pem', 'ref': 'pki/sensor-ca-cert'}]
+        {{ [{'src': 'ca.pem', 'ref': 'pki/log-ca-cert'}, {'src': 'ca.pem', 'ref': 'pki/bus-ca-cert'}, {'src': 'ca.pem', 'ref': 'pki/sensor-ca-cert'}, {'src': 'ca.pem', 'ref': 'pki/control-ca-cert'}]
            + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.pem", "ref": "hosts/\1/log-client-cert"}') | map('from_json') | list)
            + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "hosts/\1/log-client-key"}') | map('from_json') | list)
            + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.pem", "ref": "farm/\1/log-relay-cert"}') | map('from_json') | list)
            + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/log-relay-key"}') | map('from_json') | list)
            + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/hub-key"}') | map('from_json') | list)
-           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/nats-publish-creds"}') | map('from_json') | list) }}
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/nats-publish-creds"}') | map('from_json') | list)
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/node-token"}') | map('from_json') | list)
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/s3-access-key-id"}') | map('from_json') | list)
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/s3-secret-access-key"}') | map('from_json') | list)
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/recorder-key"}') | map('from_json') | list) }}
       loop_control:
         label: "{{ item.ref }}"

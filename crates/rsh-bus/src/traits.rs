@@ -160,6 +160,21 @@ pub trait KvStore: Send + Sync {
         let _ = (prefix, limit);
         Err(BusError::Unsupported("key listing".to_owned()))
     }
+
+    /// The live keys starting with `prefix` that sort (by bytes) after `after` (`None`: from
+    /// the first): the smallest `limit` of them, in ascending order, and whether more follow.
+    /// A caller that passes the last key it got as the next `after` reaches every key, however
+    /// small its `limit`. Listing may read the whole bucket, as [`KvStore::keys`] does; what it
+    /// holds in memory is bounded by `limit`.
+    async fn keys_after(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<KeyListing, BusError> {
+        let _ = (prefix, after, limit);
+        Err(BusError::Unsupported("key listing".to_owned()))
+    }
 }
 
 /// Opens key-value buckets that a [`Provisioner`] created.

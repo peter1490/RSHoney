@@ -9,6 +9,7 @@ identification:
   timing: immediately
   kexinit_timing: after_client_identification
   accepted_client_versions: ["2.*", "1.99"]
+  refused_client_software: ["Probe-*", "*SSH_Version_Mapper*"]
   delay: { min_ms: 2, max_ms: 5 }
   kexinit_delay: { min_ms: 3, max_ms: 5, shape: mean_of_three }
   delay_after_idle: { from_ms: 10, to_ms: 100, delay: { min_ms: 3, max_ms: 9 } }
@@ -97,6 +98,21 @@ auth:
   unknown_service_fails_auth: true
   refuse_password_change: true
   after_success: { action: unimplemented }
+  publickey:
+    certificates:
+      ca_signature_algorithms:
+        - ssh-ed25519
+        - ecdsa-sha2-nistp256
+        - ecdsa-sha2-nistp384
+        - ecdsa-sha2-nistp521
+        - "sk-ssh-ed25519@openssh.com"
+        - "sk-ecdsa-sha2-nistp256@openssh.com"
+        - rsa-sha2-512
+        - rsa-sha2-256
+      permissions:
+        forwarding_refusal: { code: 1, description: "open failed" }
+        x11_refusal_debug: "X11 forwarding disabled by key options."
+        options_debug: "cert: key options:{options}"
 connection:
   initial_window_size: 0
   max_packet_size: 32768
@@ -114,17 +130,26 @@ connection:
     # "Known reference variability"): weights are the counts observed. A client EOF sent with
     # the request (stdin /dev/null) races; one sent later (the probes, 12 of 12) does not.
     close_orders:
+      # A subsystem ended by its client's EOF: EOF first, 40 of 40.
+      - { pty: false, subsystem: true, sequence: [eof, exit_status, eow, close] }
       - pty: false
+        subsystem: false
         client_eof_within_ms: 100
-        weight: 17
+        weight: 37
         sequence: [eof, exit_status, eow, close]
       - pty: false
+        subsystem: false
         client_eof_within_ms: 100
         weight: 10
         sequence: [exit_status, eow, eof, close]
       - { pty: true, weight: 10, sequence: [exit_status, eow, eof, close] }
-      - { pty: true, weight: 5, sequence: [eof, exit_status, eow, close] }
+      - { pty: true, weight: 77, sequence: [eof, exit_status, eow, close] }
     eow_client_software: ["OpenSSH*"]
+    refuse_after_start: [pty-req, env, x11-req, "auth-agent-req@openssh.com"]
+    second_pty: { action: disconnect, code: 2, description: "Protocol error: you already have a pty." }
+    agent_once: true
+    signal_names: [HUP, INT, KILL, QUIT, TERM, USR1, USR2]
+    break_needs_pty: true
     window_on_start: 2097152
     start_delay: { min_ms: 1, max_ms: 2 }
     backend_delay: { min_ms: 1, max_ms: 2 }
@@ -132,6 +157,11 @@ connection:
     action: refuse
     code: 2
     description: "Connection refused"
+  direct_tcpip_names:
+    resolvable: [localhost, nwt-bastion01, nwt-bastion01.northwind-trading.example]
+    unknown_name: { code: 2, description: "Name or service not known" }
+    empty_name: { code: 2, description: "No address associated with hostname" }
+    bad_port: { code: 1, description: "open failed" }
   tcpip_forward:
     reply: success
     assigned_port_range: [32768, 60999]
@@ -153,6 +183,7 @@ connection:
     rsa_proof_fallback: ssh-rsa
 rekey:
   accept_client_rekey: true
+  before_auth: { action: unimplemented }
   # The reference's rekey KEXINIT drops the ext-info-s and kex-strict-s markers.
   rekey_kexinit:
     kex_algorithms:
@@ -182,6 +213,12 @@ violations:
   identification_too_long: { action: line, text: "Invalid SSH identification string." }
   bad_packet_length: { action: close }
   bad_padding: { action: close }
+  short_padding: { action: disconnect, code: 2, description: "Corrupted padlen {detail} on input." }
+  trailing_bytes: { action: close }
+  embedded_nul: { action: close }
+  refused_messages:
+    0: { action: disconnect, code: 2, description: "Invalid ssh2 packet type: {msg_type}" }
+    255: { action: close }
   mac_error: { action: close }
   no_common_algorithm: { action: close }
   unimplemented_algorithm: { action: close }
@@ -217,3 +254,98 @@ violations:
 limits:
   max_identification_line: 8194
   max_pre_identification_lines: 0
+# Served by the engine against the caller's file system. Evidence: sftp-exchanges.json.
+sftp:
+  version: 3
+  extensions:
+    - { name: posix-rename@openssh.com, value: "1" }
+    - { name: statvfs@openssh.com, value: "2" }
+    - { name: fstatvfs@openssh.com, value: "2" }
+    - { name: hardlink@openssh.com, value: "1" }
+    - { name: fsync@openssh.com, value: "1" }
+    - { name: lsetstat@openssh.com, value: "1" }
+    - { name: limits@openssh.com, value: "1" }
+    - { name: expand-path@openssh.com, value: "1" }
+    - { name: copy-data, value: "1" }
+    - { name: home-directory, value: "1" }
+    - { name: users-groups-by-id@openssh.com, value: "1" }
+  status_messages:
+    0: Success
+    1: End of file
+    2: No such file
+    3: Permission denied
+    4: Failure
+    5: Bad message
+    8: Operation unsupported
+  error_status: { not_a_directory: 2, invalid_path: 5 }
+  bad_descriptor_status: 2
+  fstat_needs_file_handle: true
+  empty_read_is_data: true
+  posix_paths: true
+  posix_files: true
+  answer_second_init: true
+  oversized_exit_status: 11
+  copy_data_piece: 65536
+  user_homes:
+    expand_unknown: { code: 2, message: "no such user" }
+    directory_unknown: { code: 4 }
+  offset_overflow_status: 5
+  ignore_unknown_requests: true
+  close_on_malformed: true
+  exit_status: 0
+  malformed_exit_status: 255
+  symlink_target_first: true
+  realpath_longname: "{path}"
+  readdir_batch: 100
+  readdir_dot_entries: true
+  handles: { encoding: u32_be, first: 0, reuse_last_closed: true }
+  longname:
+    template: "{perms} {nlink:>4} {owner:<8} {group:<8} {size:>8} {mtime} {name}"
+    recent_time: "%b %e %H:%M"
+    old_time: "%b %e  %Y"
+    # Half of 365 days, within the 600 s the capture brackets it to.
+    recent_seconds: 15768000
+    future_is_old: true
+  limits_reply:
+    max_packet_length: 262144
+    max_read_length: 261120
+    max_write_length: 261120
+    max_open_handles: 1019
+  # The engine holds fewer handles than the reference allows.
+  limits: { max_packet: 262144, max_read: 261120 }
+# Evidence: scp-transcripts.json.
+scp:
+  reasons:
+    not_found: "No such file or directory"
+    permission_denied: "Permission denied"
+    is_a_directory: "Is a directory"
+    not_a_directory: "Not a directory"
+  not_regular_file: "not a regular file"
+  report_paths_as_given: true
+  posix_paths: true
+  shell_expansion: true
+  end_without_directory_ends: true
+  four_digit_modes: true
+  protocol_errors_are_warnings: true
+  protocol_error_lines:
+    unrecognised_first_record: "{program}: {line}"
+    expected_control_record: "{program}: protocol error: expected control record"
+    empty_line: "{program}: protocol error: unexpected <newline>"
+    bad_mode: "{program}: protocol error: bad mode"
+    mode_not_delimited: "{program}: protocol error: mode not delimited"
+    size_not_present: "{program}: protocol error: size not present"
+    size_not_delimited: "{program}: protocol error: size not delimited"
+    size_out_of_range: "{program}: protocol error: size out of range"
+    unexpected_filename: "{program}: error: unexpected filename: {line}"
+    mtime_not_present: "{program}: protocol error: mtime.sec not present"
+    mtime_not_delimited: "{program}: protocol error: mtime.sec not delimited"
+    mtime_microseconds_not_delimited: "{program}: protocol error: mtime.usec not delimited"
+    atime_not_present: "{program}: protocol error: atime.sec not present"
+    atime_not_delimited: "{program}: protocol error: atime.sec not delimited"
+    atime_microseconds_not_delimited: "{program}: protocol error: atime.usec not delimited"
+    directory_without_recursive: "{program}: protocol error: received directory without -r"
+    ambiguous_target: "{program}: ambiguous target"
+  usage: |-
+    usage: scp [-346ABCOpqRrsTv] [-c cipher] [-D sftp_server_path] [-F ssh_config]
+               [-i identity_file] [-J destination] [-l limit] [-o ssh_option]
+               [-P port] [-S program] [-X sftp_option] source ... target

@@ -19,6 +19,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// The system clock plus a shared offset (to simulate captures hours apart).
+/// Whether the tests may measure response times. Off unless `RSH_LAB_TIMING` is set: nothing
+/// that times a server runs in a default test run.
+pub fn timing_enabled() -> bool {
+    std::env::var_os("RSH_LAB_TIMING").is_some()
+}
+
 pub struct ShiftEnv {
     inner: SystemEnv,
     pub offset_ms: AtomicI64,
@@ -548,6 +554,57 @@ pub async fn start_timed(env: Arc<ShiftEnv>) -> Server {
                 let _ = sock.write_all(resp.as_bytes()).await;
                 let _ = sock.flush().await;
                 let _ = sock.shutdown().await;
+            });
+        }
+    });
+    Server { addr, task }
+}
+
+/// Header timeout of [`start_headed`].
+pub const HEADER_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// A server strict about request heads: it skips up to two empty lines before a request line
+/// and refuses more (400); a connection whose request line has not ended within
+/// [`HEADER_TIMEOUT`] is closed without a byte, one whose head has not ended gets 408.
+pub async fn start_headed(env: Arc<ShiftEnv>) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let env = env.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let deadline = tokio::time::Instant::now() + HEADER_TIMEOUT;
+                let status = loop {
+                    let lines = buf.chunks(2).take_while(|c| *c == b"\r\n").count();
+                    if lines > 2 {
+                        break Some("400 Bad Request");
+                    }
+                    let request = &buf[lines * 2..];
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break Some("200 OK");
+                    }
+                    match tokio::time::timeout_at(deadline, sock.read(&mut tmp)).await {
+                        Ok(Ok(0) | Err(_)) => return,
+                        Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                        Err(_) => {
+                            break request.contains(&b'\n').then_some("408 Request Timeout");
+                        }
+                    }
+                };
+                if let Some(status) = status {
+                    let body = format!("<h1>{status}</h1>\n");
+                    let resp = response(status, &http_date(env.now()), "", &body, true);
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+                // Take what is still coming, so that the close stays a FIN.
+                let quiet = Duration::from_millis(100);
+                while let Ok(Ok(1..)) = tokio::time::timeout(quiet, sock.read(&mut tmp)).await {}
             });
         }
     });

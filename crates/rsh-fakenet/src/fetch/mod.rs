@@ -10,12 +10,19 @@
 //! ever leaves. A fresh object in the response [`cache`] answers instead of the hops (after
 //! the session quota, without taking a rate token).
 //!
+//! # The way out
+//!
+//! Where the connections go is not part of the policy but of the node: see [`upstream`].
+//! Without a configured way out every fetch is refused ([`FetchRefusal::NoEgress`]).
+//!
 //! # Policy per decoy
 //!
 //! Besides the node policy ([`FetchProxy::set_policy`]), a policy may be installed per decoy
 //! (the session group a fetch belongs to: [`FetchProxy::set_decoy_policy`],
 //! [`FetchProxy::set_decoy_policies`]). A fetch is governed by the policy of its session's
-//! decoy when there is one ([`PolicyScope::Decoy`]); otherwise — a session whose decoy has no
+//! decoy when there is one ([`PolicyScope::Decoy`]), bounded by the node policy
+//! ([`FetchPolicy::bounded_by`]: its master switch, selectors, deny lists, ports, query and
+//! certificate rules hold for every decoy); otherwise — a session whose decoy has no
 //! policy of its own, or a fetch that cannot be attributed to a session — by the **strictest**
 //! policy, the intersection of the node policy and every decoy policy
 //! ([`FetchPolicy::strictest`], [`PolicyScope::Fallback`]); with no decoy policy installed
@@ -27,6 +34,7 @@
 pub mod cache;
 pub mod guard;
 pub mod policy;
+pub mod upstream;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -43,6 +51,7 @@ use rustls::ClientConfig;
 use rustls::client::Resumption;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use url::{Host, Position, Url};
 
 use crate::config::ConfigError;
@@ -52,6 +61,9 @@ use crate::util::sha256_hex;
 
 pub use guard::{ForbiddenAddress, ForbiddenRange, check_address};
 pub use policy::{EgressIdentity, FetchPolicy, Selector};
+pub use upstream::{ConnectProxy, FetchUpstream, Resolution};
+
+use upstream::{Egress, Target};
 
 /// Which policy governed a fetch.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -82,6 +94,8 @@ pub const MAX_DECOY_POLICIES: usize = 65_536;
 struct Policies {
     node: Arc<FetchPolicy>,
     by_decoy: BTreeMap<String, Arc<FetchPolicy>>,
+    /// `by_decoy` bounded by the node policy: what a fetch is actually held to.
+    effective: BTreeMap<String, Arc<FetchPolicy>>,
     strictest: Arc<FetchPolicy>,
 }
 
@@ -92,10 +106,16 @@ impl Policies {
             strictest: Arc::clone(&node),
             node,
             by_decoy: BTreeMap::new(),
+            effective: BTreeMap::new(),
         }
     }
 
     fn recompute(&mut self) {
+        self.effective = self
+            .by_decoy
+            .iter()
+            .map(|(d, p)| (d.clone(), Arc::new(p.bounded_by(&self.node))))
+            .collect();
         let mut acc: Option<FetchPolicy> = None;
         for p in self.by_decoy.values() {
             acc = Some(match acc {
@@ -111,7 +131,7 @@ impl Policies {
 
     fn select(&self, session: Option<&SessionTag>) -> (PolicyScope, Arc<FetchPolicy>) {
         if let Some(tag) = session
-            && let Some(p) = self.by_decoy.get(&tag.decoy_id)
+            && let Some(p) = self.effective.get(&tag.decoy_id)
         {
             return (
                 PolicyScope::Decoy {
@@ -219,6 +239,8 @@ impl Dialer for DirectDialer {
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum FetchRefusal {
     Disabled,
+    /// No proxy is configured and direct fetching has not been allowed.
+    NoEgress,
     UnknownSession,
     DecoyNotAllowed {
         decoy: String,
@@ -279,6 +301,7 @@ impl fmt::Display for FetchRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Disabled => f.write_str("fetch proxy disabled"),
+            Self::NoEgress => f.write_str("no egress path configured"),
             Self::UnknownSession => f.write_str("client has no known session"),
             Self::DecoyNotAllowed { decoy } => write!(f, "decoy {decoy} may not fetch"),
             Self::SessionNotAllowed { session } => write!(f, "session {session} may not fetch"),
@@ -406,6 +429,9 @@ pub struct FetchProxy {
     tls_any: Arc<ClientConfig>,
     quota: Mutex<Quota>,
     cache: Mutex<cache::FetchCache>,
+    egress: Egress,
+    /// Told of every policy change, so that fetches under way look again.
+    changed: watch::Sender<()>,
 }
 
 impl fmt::Debug for FetchProxy {
@@ -498,6 +524,89 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// The record of one fetch, written when it is dropped: a fetch that left the farm leaves a
+/// record however it ends, the connection it was for being cut included.
+struct Recording<'a> {
+    observer: &'a dyn FakeNetObserver,
+    env: &'a dyn Env,
+    ctx: EventContext,
+    requested_url: String,
+    scope: PolicyScope,
+    started: Duration,
+    hops: Vec<FetchHop>,
+    cached: bool,
+    /// Unset while the fetch is under way.
+    answer: Option<(Answer, Option<String>)>,
+}
+
+impl Recording<'_> {
+    fn fetched(&mut self, obj: &FetchedObject) {
+        self.answer = Some((
+            Answer::Fetched {
+                url: obj.url.clone(),
+                final_url: obj.final_url.clone(),
+                status: obj.status,
+                sha256: obj.sha256.clone(),
+                size: obj.body.len() as u64,
+            },
+            obj.content_type.clone(),
+        ));
+    }
+
+    /// Says on the hop under way why it was given up.
+    fn abandon(&mut self, why: &str) {
+        if let Some(h) = self.hops.last_mut()
+            && h.error.is_none()
+        {
+            h.error = Some(why.to_owned());
+        }
+    }
+}
+
+impl Drop for Recording<'_> {
+    fn drop(&mut self) {
+        let (answer, content_type) = match self.answer.take() {
+            Some(a) => a,
+            None => {
+                let reason = "abandoned before it finished: what it was for ended".to_owned();
+                self.abandon(&reason);
+                (Answer::Refused { reason }, None)
+            }
+        };
+        let mut ctx = self.ctx.clone();
+        ctx.time_unix_ms = crate::util::unix_millis(self.env);
+        let elapsed = self.env.monotonic().saturating_sub(self.started);
+        self.observer.on_event(FakeNetEvent::Fetch(FetchRecord {
+            ctx,
+            requested_url: std::mem::take(&mut self.requested_url),
+            hops: std::mem::take(&mut self.hops),
+            answer,
+            content_type,
+            elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            cached: self.cached,
+            policy: Some(self.scope.clone()),
+        }));
+    }
+}
+
+/// What governs one fetch.
+struct Call<'a> {
+    policy: &'a FetchPolicy,
+    node: &'a FetchPolicy,
+    scope: &'a PolicyScope,
+    /// Cache generation when the policy was read.
+    generation: u64,
+}
+
+/// What a fetch takes from the quotas.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spend {
+    /// A fetch that leaves the farm: a rate token and the largest body it may bring.
+    Fetch,
+    /// An object answered from the cache.
+    CacheHit(u64),
+}
+
 enum HopResult {
     Redirect(Url),
     Final(FetchedObject),
@@ -522,8 +631,9 @@ fn strip_url(url: &mut Url) {
 const MAX_RESOLVED: usize = 16;
 
 impl FetchProxy {
-    /// Builds a proxy with `policy` (validated). Fetches go through `resolver` and `dialer`;
-    /// results are stored in `artifacts` and reported to `observer`.
+    /// Builds a proxy with `policy` (validated). `resolver` looks names up and `dialer` opens
+    /// the TCP connections; results are stored in `artifacts` and reported to `observer`.
+    /// The new proxy has no way out and refuses every fetch until [`Self::with_upstream`].
     pub fn new(
         policy: FetchPolicy,
         resolver: Arc<dyn Resolver>,
@@ -549,7 +659,16 @@ impl FetchProxy {
                 sessions: HashMap::new(),
             }),
             cache: Mutex::new(cache::FetchCache::default()),
+            egress: Egress::Refuse,
+            changed: watch::Sender::new(()),
         })
+    }
+
+    /// Sets the way out. A proxy's credentials file is read here; an unreadable or
+    /// malformed one is an error.
+    pub fn with_upstream(mut self, upstream: &FetchUpstream) -> Result<Self, ConfigError> {
+        self.egress = Egress::load(upstream)?;
+        Ok(self)
     }
 
     /// The current node policy.
@@ -557,59 +676,60 @@ impl FetchProxy {
         Arc::clone(&self.policies.read().node)
     }
 
-    /// Replaces the node policy (takes effect for fetches that start afterwards).
+    /// Replaces the node policy. It takes effect at once: a fetch under way that the new
+    /// policy does not allow (switched off, its decoy or session no longer selected, its
+    /// destination now denied) is abandoned, body transfer included; one it narrows follows
+    /// the narrower rules from its next hop. A widening applies to later fetches only.
     pub fn set_policy(&self, policy: FetchPolicy) -> Result<(), ConfigError> {
         policy.validate()?;
-        {
-            let mut p = self.policies.write();
-            p.node = Arc::new(policy);
-            p.recompute();
-        }
-        // Nothing fetched under the previous policy is served under the new one.
+        let mut p = self.policies.write();
+        p.node = Arc::new(policy);
+        p.recompute();
+        // Nothing fetched under the previous policy is served under the new one (nor cached
+        // by a fetch still running under it: the cache generation moves on).
         self.cache.lock().clear();
+        drop(p);
+        self.changed.send_replace(());
         Ok(())
     }
 
     /// Installs (or replaces) the policy of the fetches of `decoy`'s sessions. Takes effect
-    /// for fetches that start afterwards; objects cached for the decoy and for the fallback
+    /// at once, on fetches under way as [`set_policy`](Self::set_policy) does; objects cached for the decoy and for the fallback
     /// are dropped. Refused when the policy is invalid or [`MAX_DECOY_POLICIES`] are
     /// installed already.
     pub fn set_decoy_policy(&self, decoy: &str, policy: FetchPolicy) -> Result<(), ConfigError> {
         policy.validate()?;
-        {
-            let mut p = self.policies.write();
-            if !p.by_decoy.contains_key(decoy) && p.by_decoy.len() >= MAX_DECOY_POLICIES {
-                return Err(ConfigError::new(format!(
-                    "fetch: at most {MAX_DECOY_POLICIES} decoy policies"
-                )));
-            }
-            p.by_decoy.insert(decoy.to_owned(), Arc::new(policy));
-            p.recompute();
+        let mut p = self.policies.write();
+        if !p.by_decoy.contains_key(decoy) && p.by_decoy.len() >= MAX_DECOY_POLICIES {
+            return Err(ConfigError::new(format!(
+                "fetch: at most {MAX_DECOY_POLICIES} decoy policies"
+            )));
         }
+        p.by_decoy.insert(decoy.to_owned(), Arc::new(policy));
+        p.recompute();
         self.drop_scope(&PolicyScope::Decoy {
             decoy: decoy.to_owned(),
         });
+        drop(p);
+        self.changed.send_replace(());
         Ok(())
     }
 
     /// Removes the policy of `decoy`: its sessions' fetches fall back to the strictest
     /// policy. Returns whether one was installed.
     pub fn remove_decoy_policy(&self, decoy: &str) -> bool {
-        let removed = {
-            let mut p = self.policies.write();
-            let removed = p.by_decoy.remove(decoy).is_some();
-            if removed {
-                p.recompute();
-            }
-            removed
-        };
+        let mut p = self.policies.write();
+        let removed = p.by_decoy.remove(decoy).is_some();
         if removed {
+            p.recompute();
             let scope = PolicyScope::Decoy {
                 decoy: decoy.to_owned(),
             };
             self.quota.lock().scopes.remove(&scope.key());
             self.drop_scope(&scope);
         }
+        drop(p);
+        self.changed.send_replace(());
         removed
     }
 
@@ -645,12 +765,13 @@ impl FetchProxy {
                 .lock()
                 .scopes
                 .retain(|k, _| keep.contains(k) || *k == PolicyScope::Fallback.key());
+            self.cache.lock().clear();
         }
-        self.cache.lock().clear();
+        self.changed.send_replace(());
         Ok(())
     }
 
-    /// The policy installed for `decoy`, if any.
+    /// The policy installed for `decoy`, if any (as installed: not bounded by the node's).
     pub fn decoy_policy(&self, decoy: &str) -> Option<Arc<FetchPolicy>> {
         self.policies.read().by_decoy.get(decoy).cloned()
     }
@@ -666,10 +787,10 @@ impl FetchProxy {
         self.policies.read().select(session)
     }
 
-    /// Whether some policy (node or decoy) has its master switch on.
+    /// Whether the node policy's master switch is on (with it off, nothing fetches).
     pub fn is_enabled(&self) -> bool {
         let p = self.policies.read();
-        p.node.enabled || p.by_decoy.values().any(|x| x.enabled)
+        p.node.enabled
     }
 
     /// Whether the policy governing a fetch of `session` has its master switch on.
@@ -691,123 +812,165 @@ impl FetchProxy {
     }
 
     /// Fetches `req.url` if policy allows, stores the body, and reports a [`FetchRecord`].
+    /// The record is written however the fetch ends, the future being dropped included.
     pub async fn fetch(&self, req: FetchRequest, ctx: &EventContext) -> FetchOutcome {
-        let (scope, policy, node) = {
+        // Before the policy is read: no change after this is missed.
+        let mut changed = self.changed.subscribe();
+        let (scope, policy, node, generation) = {
             let p = self.policies.read();
             let (scope, policy) = p.select(req.session.as_ref());
-            (scope, policy, Arc::clone(&p.node))
+            // Read under the lock: a later policy change moves the generation on.
+            let generation = self.cache.lock().generation();
+            (scope, policy, Arc::clone(&p.node), generation)
         };
-        let started = self.env.monotonic();
-        let mut hops: Vec<FetchHop> = Vec::new();
-        let mut cached = false;
-        let result = self
-            .run(&policy, &node, &scope, &req, &mut hops, &mut cached)
-            .await;
-        let elapsed_ms = u64::try_from(self.env.monotonic().saturating_sub(started).as_millis())
-            .unwrap_or(u64::MAX);
-        let (answer, content_type) = match &result {
-            Ok(obj) => (
-                Answer::Fetched {
-                    url: obj.url.clone(),
-                    final_url: obj.final_url.clone(),
-                    status: obj.status,
-                    sha256: obj.sha256.clone(),
-                    size: obj.body.len() as u64,
-                },
-                obj.content_type.clone(),
-            ),
-            Err(refusal) => (
-                Answer::Refused {
-                    reason: refusal.to_string(),
-                },
-                None,
-            ),
-        };
-        let mut ctx = ctx.clone();
-        ctx.time_unix_ms = crate::util::unix_millis(self.env.as_ref());
-        self.observer.on_event(FakeNetEvent::Fetch(FetchRecord {
-            ctx,
+        let mut record = Recording {
+            observer: self.observer.as_ref(),
+            env: self.env.as_ref(),
+            ctx: ctx.clone(),
             requested_url: req.url.clone(),
-            hops,
-            answer,
-            content_type,
-            elapsed_ms,
-            cached,
-            policy: Some(scope),
-        }));
+            scope: scope.clone(),
+            started: self.env.monotonic(),
+            hops: Vec::new(),
+            cached: false,
+            answer: None,
+        };
+        let call = Call {
+            policy: &policy,
+            node: &node,
+            scope: &scope,
+            generation,
+        };
+        let result = self.run(call, &req, &mut record, &mut changed).await;
+        match &result {
+            Ok(obj) => record.fetched(obj),
+            Err(refusal) => {
+                record.answer = Some((
+                    Answer::Refused {
+                        reason: refusal.to_string(),
+                    },
+                    None,
+                ));
+            }
+        }
+        drop(record);
         match result {
             Ok(obj) => FetchOutcome::Fetched(obj),
             Err(r) => FetchOutcome::Refused(r),
         }
     }
 
+    /// Resolves when a policy change no longer allows a fetch of `session` at `url`,
+    /// connected (or about to connect) to `peer`.
+    async fn withdrawn(
+        &self,
+        changed: &mut watch::Receiver<()>,
+        session: &SessionTag,
+        url: &Url,
+        peer: &Mutex<Option<IpAddr>>,
+    ) -> FetchRefusal {
+        loop {
+            if changed.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            let now = self.policy_for(Some(session)).1;
+            let peer = *peer.lock();
+            if let Err(why) = still_allowed(&now, session, url, peer) {
+                return why;
+            }
+        }
+    }
+
     async fn run(
         &self,
-        policy: &FetchPolicy,
-        node: &FetchPolicy,
-        scope: &PolicyScope,
+        call: Call<'_>,
         req: &FetchRequest,
-        hops: &mut Vec<FetchHop>,
-        cached: &mut bool,
+        record: &mut Recording<'_>,
+        changed: &mut watch::Receiver<()>,
     ) -> Result<FetchedObject, FetchRefusal> {
+        let Call {
+            policy,
+            node,
+            scope,
+            generation,
+        } = call;
         if !policy.enabled {
             return Err(FetchRefusal::Disabled);
         }
         let session = req.session.as_ref().ok_or(FetchRefusal::UnknownSession)?;
-        if !policy.decoys.allows(&session.decoy_id) {
-            return Err(FetchRefusal::DecoyNotAllowed {
-                decoy: session.decoy_id.clone(),
-            });
-        }
-        if !policy.sessions.allows(&session.session_id) {
-            return Err(FetchRefusal::SessionNotAllowed {
-                session: session.session_id.clone(),
-            });
-        }
+        selected(policy, session)?;
         let mut url = Url::parse(&req.url).map_err(|e| FetchRefusal::BadUrl {
             detail: e.to_string(),
         })?;
         strip_url(&mut url);
         check_scheme_and_query(policy, &url)?;
+        // Before any quota is spent or any name looked up.
+        if matches!(self.egress, Egress::Refuse) {
+            return Err(FetchRefusal::NoEgress);
+        }
         // Objects are cached per scope: one fetched under a decoy's policy is never served
         // under another's.
         let key = format!("{}{}", scope.key(), url);
-        let hit = self
-            .cache
-            .lock()
-            .get(&policy.cache, &key, self.env.monotonic());
+        let hit = {
+            let mut cache = self.cache.lock();
+            // After a policy change this fetch no longer matches what the cache holds.
+            (cache.generation() == generation)
+                .then(|| cache.get(&policy.cache, &key, self.env.monotonic()))
+                .flatten()
+        };
         if let Some(mut obj) = hit {
-            let budget = self.reserve_with(policy, node, scope, &session.session_id, false)?;
-            if obj.body.len() as u64 > budget.min(policy.max_bytes) {
-                return Err(FetchRefusal::SessionQuotaExceeded);
-            }
-            {
-                let mut q = self.quota.lock();
-                if let Some(u) = q.sessions.get_mut(&session.session_id) {
-                    u.bytes = u.bytes.saturating_add(obj.body.len() as u64);
-                }
-            }
+            let size = obj.body.len() as u64;
+            self.reserve_with(
+                policy,
+                node,
+                scope,
+                &session.session_id,
+                Spend::CacheHit(size),
+            )?;
             obj.url = req.url.clone();
-            *cached = true;
+            record.cached = true;
+            record.fetched(&obj);
             // Stored again so the payload is linked to this session too.
             self.store_payload(req, &obj).await;
             return Ok(obj);
         }
-        let byte_budget = self.reserve_with(policy, node, scope, &session.session_id, true)?;
-        let limit = policy.max_bytes.min(byte_budget);
+        // The bytes this fetch may take are charged now, so that fetches running side by
+        // side cannot each spend the same remainder; what is not used is given back.
+        let limit = self.reserve_with(policy, node, scope, &session.session_id, Spend::Fetch)?;
         let timeout = Duration::from_millis(policy.timeout_ms);
         let original = url.to_string();
         let result = tokio::time::timeout(timeout, async {
             let mut current = url;
             let mut redirects: u8 = 0;
             loop {
-                match self.hop(policy, &current, limit, hops).await? {
+                // The policy as it is now on top of the one the fetch started under: a change
+                // narrows the fetch at once and never widens it.
+                // Ports, names and addresses are checked by the hop, which records them.
+                let now = self.policy_for(Some(session)).1.strictest(policy);
+                selected(&now, session)?;
+                check_scheme_and_query(&now, &current)?;
+                let peer = Mutex::new(None);
+                let step = tokio::select! {
+                    biased;
+                    why = self.withdrawn(changed, session, &current, &peer) => {
+                        record.abandon(&why.to_string());
+                        Err(why)
+                    }
+                    step = self.hop(
+                        &now,
+                        session,
+                        &current,
+                        limit.min(now.max_bytes),
+                        &mut record.hops,
+                        &peer,
+                    ) => step,
+                };
+                match step? {
                     HopResult::Final(mut obj) => {
                         obj.url = original.clone();
                         return Ok(obj);
                     }
                     HopResult::Redirect(next) => {
-                        if redirects >= policy.max_redirects {
+                        if redirects >= now.max_redirects {
                             return Err(FetchRefusal::TooManyRedirects);
                         }
                         redirects = redirects.saturating_add(1);
@@ -819,16 +982,22 @@ impl FetchProxy {
         })
         .await
         .unwrap_or(Err(FetchRefusal::Timeout));
-        let obj = result?;
+        let used = result.as_ref().map_or(0, |o| o.body.len() as u64);
         {
             let mut q = self.quota.lock();
             if let Some(u) = q.sessions.get_mut(&session.session_id) {
-                u.bytes = u.bytes.saturating_add(obj.body.len() as u64);
+                u.bytes = u.bytes.saturating_sub(limit.saturating_sub(used));
             }
         }
-        self.cache
-            .lock()
-            .put(&policy.cache, key, &obj, self.env.monotonic());
+        let obj = result?;
+        record.fetched(&obj);
+        {
+            let mut cache = self.cache.lock();
+            // Not kept when the policy changed while it was being fetched.
+            if cache.generation() == generation {
+                cache.put(&policy.cache, key, &obj, self.env.monotonic());
+            }
+        }
         self.store_payload(req, &obj).await;
         Ok(obj)
     }
@@ -846,14 +1015,20 @@ impl FetchProxy {
             session: req.session.clone(),
             client: req.client,
         };
-        if let Err(e) = self.artifacts.store(artifact).await {
-            tracing::warn!(error = %e, "fetched payload could not be stored");
-        }
+        // On a task of its own: what came from outside is kept even when the connection it
+        // was for ends now.
+        let sink = Arc::clone(&self.artifacts);
+        let stored = tokio::spawn(async move {
+            if let Err(e) = sink.store(artifact).await {
+                tracing::warn!(error = %e, "fetched payload could not be stored");
+            }
+        });
+        let _ = stored.await;
     }
 
-    /// Takes a session fetch and, when `token` (a cache hit causes no egress), a rate token
-    /// from the scope's bucket and from the node-wide bucket; returns the session's remaining
-    /// byte budget. The scope's bucket follows `policy`, the node's follows `node`; when no
+    /// Takes a session fetch, its bytes and, for a fetch that leaves the farm, a rate token
+    /// from the scope's bucket and from the node-wide bucket; returns the bytes charged to
+    /// the session. The scope's bucket follows `policy`, the node's follows `node`; when no
     /// decoy policy is installed the fallback scope *is* the node and one token is taken.
     fn reserve_with(
         &self,
@@ -861,7 +1036,7 @@ impl FetchProxy {
         node: &FetchPolicy,
         scope: &PolicyScope,
         session_id: &str,
-        token: bool,
+        spend: Spend,
     ) -> Result<u64, FetchRefusal> {
         let now = self.env.monotonic();
         // The fallback with no decoy policy installed is the node policy itself (same object).
@@ -887,7 +1062,13 @@ impl FetchProxy {
         if fetches >= policy.max_fetches_per_session || bytes >= policy.max_bytes_per_session {
             return Err(FetchRefusal::SessionQuotaExceeded);
         }
-        if token {
+        let remaining = policy.max_bytes_per_session.saturating_sub(bytes);
+        let charge = match spend {
+            Spend::Fetch => policy.max_bytes.min(remaining),
+            Spend::CacheHit(size) if size <= policy.max_bytes.min(remaining) => size,
+            Spend::CacheHit(_) => return Err(FetchRefusal::SessionQuotaExceeded),
+        };
+        if spend == Spend::Fetch {
             let scope_tokens = if scoped {
                 q.scopes.get(&scope_key).map_or(0.0, |b| b.tokens)
             } else {
@@ -903,15 +1084,18 @@ impl FetchProxy {
         }
         let usage = q.sessions.entry(session_id.to_owned()).or_default();
         usage.fetches = usage.fetches.saturating_add(1);
-        Ok(policy.max_bytes_per_session.saturating_sub(usage.bytes))
+        usage.bytes = usage.bytes.saturating_add(charge);
+        Ok(charge)
     }
 
+    /// The host of a hop and what it may be reached at, after every check the farm can make.
     async fn resolve_checked(
         &self,
         policy: &FetchPolicy,
         url: &Url,
+        port: u16,
         hops: &mut [FetchHop],
-    ) -> Result<(String, Vec<IpAddr>), FetchRefusal> {
+    ) -> Result<(String, Vec<Target>), FetchRefusal> {
         let (host_text, addrs) = match url.host() {
             Some(Host::Domain(d)) => {
                 let host = d.to_ascii_lowercase();
@@ -924,6 +1108,10 @@ impl FetchProxy {
                         host,
                         detail: format!("policy deny_hosts {p}"),
                     });
+                }
+                // The proxy looks the name up; the farm does not.
+                if self.egress.proxy_resolves() {
+                    return Ok((host.clone(), vec![Target::Name(host, port)]));
                 }
                 let addrs = self.resolver.resolve(&host).await.map_err(|e| {
                     FetchRefusal::ResolveFailed {
@@ -945,20 +1133,23 @@ impl FetchProxy {
             h.resolved = addrs.iter().take(MAX_RESOLVED).copied().collect();
         }
         let mut checked: Vec<IpAddr> = Vec::new();
-        for ip in addrs.into_iter().take(MAX_RESOLVED) {
-            if let Err(f) = guard::check_address(ip) {
+        for written in addrs.into_iter().take(MAX_RESOLVED) {
+            if let Err(f) = guard::check_address(written) {
                 return Err(FetchRefusal::ForbiddenAddress {
                     host: host_text,
                     address: f.address,
                     range: f.range,
                 });
             }
-            if policy.deny_cidrs.iter().any(|c| c.contains(ip)) {
+            if guard::denied(&policy.deny_cidrs, written) {
                 return Err(FetchRefusal::AddressDenied {
                     host: host_text,
-                    address: ip,
+                    address: written,
                 });
             }
+            // A mapped address is the IPv4 address as far as the connection goes: dialled,
+            // bound and named to a proxy as such.
+            let ip = written.to_canonical();
             if !checked.contains(&ip) {
                 checked.push(ip);
             }
@@ -966,24 +1157,33 @@ impl FetchProxy {
         if checked.is_empty() {
             return Err(FetchRefusal::NoAddresses { host: host_text });
         }
-        Ok((host_text, checked))
+        let targets = checked
+            .into_iter()
+            .map(|ip| Target::Address(SocketAddr::new(ip, port)))
+            .collect();
+        Ok((host_text, targets))
     }
 
     async fn hop(
         &self,
         policy: &FetchPolicy,
+        session: &SessionTag,
         url: &Url,
         limit: u64,
         hops: &mut Vec<FetchHop>,
+        peer: &Mutex<Option<IpAddr>>,
     ) -> Result<HopResult, FetchRefusal> {
         hops.push(FetchHop {
             url: url.to_string(),
             resolved: Vec::new(),
             connected: None,
+            via: self.egress.via(),
             status: None,
             error: None,
         });
-        let result = self.hop_inner(policy, url, limit, hops).await;
+        let result = self
+            .hop_inner(policy, session, url, limit, hops, peer)
+            .await;
         if let (Err(e), Some(last)) = (&result, hops.last_mut()) {
             last.error = Some(e.to_string());
         }
@@ -993,34 +1193,41 @@ impl FetchProxy {
     async fn hop_inner(
         &self,
         policy: &FetchPolicy,
+        session: &SessionTag,
         url: &Url,
         limit: u64,
         hops: &mut [FetchHop],
+        peer: &Mutex<Option<IpAddr>>,
     ) -> Result<HopResult, FetchRefusal> {
-        let port = url.port_or_known_default().ok_or(FetchRefusal::BadUrl {
-            detail: "no port".into(),
-        })?;
-        if port == 0 || (!policy.ports.is_empty() && !policy.ports.iter().any(|r| r.contains(port)))
-        {
-            return Err(FetchRefusal::PortNotAllowed { port });
-        }
-        let (host, addrs) = self.resolve_checked(policy, url, hops).await?;
+        let port = check_port(policy, url)?;
+        let (host, targets) = self.resolve_checked(policy, url, port, hops).await?;
         let connect_timeout = Duration::from_millis(policy.connect_timeout_ms);
         let mut last_err = String::from("no address tried");
-        let mut stream: Option<(BoxedIo, SocketAddr)> = None;
-        for ip in addrs.iter().take(4) {
+        let mut stream: Option<(BoxedIo, Option<SocketAddr>)> = None;
+        for target in targets.iter().take(4) {
             // Defence in depth: re-check right before dialling.
-            if guard::check_address(*ip).is_err() {
+            if target
+                .address()
+                .is_some_and(|a| guard::check_address(a.ip()).is_err())
+            {
                 continue;
             }
-            let target = SocketAddr::new(*ip, port);
-            let bind = match ip {
-                IpAddr::V4(_) => policy.egress.bind_v4.map(IpAddr::V4),
-                IpAddr::V6(_) => policy.egress.bind_v6.map(IpAddr::V6),
-            };
-            match self.dialer.dial(target, bind, connect_timeout).await {
+            // The policy may have changed while the name was being looked up.
+            let address = target.address().map(|a| a.ip());
+            still_allowed(&self.policy_for(Some(session)).1, session, url, address)?;
+            *peer.lock() = address;
+            match self
+                .egress
+                .open(
+                    self.dialer.as_ref(),
+                    target,
+                    &policy.egress,
+                    connect_timeout,
+                )
+                .await
+            {
                 Ok(io) => {
-                    stream = Some((io, target));
+                    stream = Some((io, target.address()));
                     break;
                 }
                 Err(e) => last_err = e.to_string(),
@@ -1028,7 +1235,7 @@ impl FetchProxy {
         }
         let (io, connected) = stream.ok_or(FetchRefusal::Connect { detail: last_err })?;
         if let Some(h) = hops.last_mut() {
-            h.connected = Some(connected);
+            h.connected = connected;
         }
         let io: BoxedIo = if url.scheme() == "https" {
             let server_name = match url.host() {
@@ -1167,6 +1374,77 @@ impl FetchProxy {
             body,
         }))
     }
+}
+
+/// The port of `url`, when the policy allows it.
+fn check_port(policy: &FetchPolicy, url: &Url) -> Result<u16, FetchRefusal> {
+    let port = url.port_or_known_default().ok_or(FetchRefusal::BadUrl {
+        detail: "no port".into(),
+    })?;
+    if port == 0 || (!policy.ports.is_empty() && !policy.ports.iter().any(|r| r.contains(port))) {
+        return Err(FetchRefusal::PortNotAllowed { port });
+    }
+    Ok(port)
+}
+
+/// Whether `policy` lets `session` fetch at all.
+fn selected(policy: &FetchPolicy, session: &SessionTag) -> Result<(), FetchRefusal> {
+    if !policy.enabled {
+        return Err(FetchRefusal::Disabled);
+    }
+    if !policy.decoys.allows(&session.decoy_id) {
+        return Err(FetchRefusal::DecoyNotAllowed {
+            decoy: session.decoy_id.clone(),
+        });
+    }
+    if !policy.sessions.allows(&session.session_id) {
+        return Err(FetchRefusal::SessionNotAllowed {
+            session: session.session_id.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// Whether `policy` allows a fetch of `session` that is at `url`, connected to `peer`: what
+/// can be said without looking a name up.
+fn still_allowed(
+    policy: &FetchPolicy,
+    session: &SessionTag,
+    url: &Url,
+    peer: Option<IpAddr>,
+) -> Result<(), FetchRefusal> {
+    selected(policy, session)?;
+    check_scheme_and_query(policy, url)?;
+    check_port(policy, url)?;
+    let literal = match url.host() {
+        Some(Host::Ipv4(a)) => Some(IpAddr::V4(a)),
+        Some(Host::Ipv6(a)) => Some(IpAddr::V6(a)),
+        Some(Host::Domain(d)) => {
+            let host = d.to_ascii_lowercase();
+            if let Some(p) = policy.deny_hosts.iter().find(|p| p.matches(&host)) {
+                return Err(FetchRefusal::HostDenied {
+                    host,
+                    detail: format!("policy deny_hosts {p}"),
+                });
+            }
+            None
+        }
+        None => None,
+    };
+    for address in literal.into_iter().chain(peer) {
+        let host = url.host_str().unwrap_or_default().to_owned();
+        if let Err(f) = guard::check_address(address) {
+            return Err(FetchRefusal::ForbiddenAddress {
+                host,
+                address: f.address,
+                range: f.range,
+            });
+        }
+        if guard::denied(&policy.deny_cidrs, address) {
+            return Err(FetchRefusal::AddressDenied { host, address });
+        }
+    }
+    Ok(())
 }
 
 fn check_scheme_and_query(policy: &FetchPolicy, url: &Url) -> Result<(), FetchRefusal> {

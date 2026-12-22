@@ -2,8 +2,8 @@
 
 Build-time generator and checker for the fictional worlds that sit behind RSHoney decoys:
 organisation, sites, address plan, people, hosts, certificates, flows, partners and content
-(mailboxes, file shares, CMS, network-device configuration, directory, shell histories,
-process lists, logs). A world comes from a seed and a `WorldSpec`, is internally consistent,
+(mailboxes, file shares, CMS, network-device configuration, directory, DNS zones, shell
+histories, process lists, logs). A world comes from a seed and a `WorldSpec`, is internally consistent,
 is frozen into a versioned artefact with a content hash, and is checked so that nothing in it
 contradicts itself or points at a real organisation or person.
 
@@ -74,7 +74,7 @@ country's first language), `people`, `sites`, `reference_time` (the world's "now
 `exposed`, `site`), `public_ca`, `naming` (override the naming pack to mirror an internal
 convention), `content` (mailboxes 24, threads per mailbox 6, files per share 60, home
 directories 12, CMS posts 18, log tail days 3, workstations, directory, background hosts 6,
-turnover 120 ‰ a year), `ipv6` (absent: IPv4 only; see below) and `limits`
+turnover 120 ‰ a year; `dns_zones` and `network_devices` off), `ipv6` (absent: IPv4 only; see below) and `limits`
 (people 20 000, hosts 40 000, sites 32, messages 50 000, files 100 000, log entries 200 000,
 certificates 20 000, policies 2 000; every limit is capped at 1 000 000). `spec.validate()`
 rejects anything outside these bounds before generation starts.
@@ -86,7 +86,7 @@ checker's `NonFictionalDomain` rule reports any domain in the world that is neit
 Internal domains are `<label>.<public domain>`; documentation ranges (RFC 5737) are accepted
 for public addresses with a warning.
 
-**IPv6** (`ipv6: { prefix, public_prefix, servers, workstations }`). Dual-stack worlds get
+**IPv6** (`ipv6: { prefix, public_prefix, servers, workstations, device_policies }`). Dual-stack worlds get
 one /64 per subnet: sixteen per site carved in plan order from `prefix` (a unique-local
 `fc00::/7` /48; a random RFC 4193 /48 when absent), and the public subnets' /64s from
 `public_prefix` (operator-supplied; a /48 of the documentation prefix `2001:db8::/32` when
@@ -96,6 +96,28 @@ habit; the default for servers), `eui64` (from the MAC) or `random` (privacy add
 default for workstations). Every interface gets `ip6`, exposed hosts `public_ip6`, device
 interfaces and personas list both families. IPv6 is drawn from its own RNG stream after the
 IPv4 plan, so turning it on changes nothing else.
+
+**Switches that are off by default.** A specification that does not set them gives the same
+bytes as before they existed (they are not serialised).
+
+- `content.dns_zones`: `content.dns_zones` of the world holds `DnsZone { id, name, view:
+  internal|public, host, records: [DnsRecord { name, data }] }` with `data` one of `a`,
+  `aaaa`, `ptr`, `mx { preference, exchange }`, `cname`. Internal view: the directory domain
+  (every host, the domain name itself at the domain controllers, service aliases), the
+  organisation's side of its public domain (split horizon: DMZ servers and published names
+  at private addresses, MX to the mail server), and reverse zones per /24 and /64. Public
+  view: the published names and the mail exchanger at public addresses only. `host` is the
+  domain controller that answers (absent for the public zone). SOA, NS, serials, timers and
+  TTLs are not generated: they belong to the persona of the server that answers. Aliases,
+  the MX preference and the roles behind the two domain names come from `dns` in the naming
+  pack. A host that serves zones gets `dns-<zone>` content roots in its persona.
+- `content.network_devices`: routers and switches get a `DeviceConfig` (interfaces, zones,
+  default route, administrators with honeytoken password hashes, DNS/NTP, syslog, SNMP);
+  switches list their site's VLANs, routers a route to each other site's subnets.
+- `ipv6.device_policies`: firewall and VPN configurations get `addresses6`,
+  `address_groups6` and `policies6` mirroring the IPv4 ones, numbered after them. The private
+  prefix is unique-local, so policies towards the Internet are not mirrored; policies from
+  outside reach the servers' public addresses; VPN pool rules have no IPv6 form.
 
 **Background hosts.** Besides the decoys, `content.background_hosts` non-decoy servers (jump
 hosts first, then a deterministic sample; never workstations, network devices or printers)
@@ -125,7 +147,9 @@ plover-print for printers). Host roles include `wireless_controller`, `access_po
 cities, phone and postcode formats), `lang/{en,fr}.yaml` (mail, document, CMS, note and
 weekday templates), `sectors.yaml` (department mixes, organisation name roots, partner
 words), `roles.yaml` (host role profiles and thresholds, address layout), `naming.yaml`
-(hostname and account conventions), `filetypes.yaml`, `reserved.yaml`, `placeholders.yaml`.
+(hostname and account conventions, and `firewall_objects`: the prefixes and suffix of the
+address object names a generated configuration uses, required in a replacement naming pack),
+`filetypes.yaml`, `reserved.yaml`, `placeholders.yaml`.
 Provenance and licence: `data/NOTICE.md` — all written for this crate, names are short lists
 of common names, reserved names come from the RFCs, no pack holds product facts. Replace any
 pack with `Packs::replace(PackKind::Country | Sectors | Language | Roles | Naming |
@@ -148,15 +172,20 @@ log segments, renewed certificates (new entities with a `predecessor`), document
 department shares at each share's historical rate, and new hires (turnover from
 `content.turnover_permille_per_year`, names unique per site so no directory name changes,
 accounts created inside the window, a workstation each, department, site, staff and VPN group
-memberships). It also moves time forward on existing entities, after the previous reference
+memberships; and a mailbox, which joins the new mail threads, and a home directory, each in
+the share the colleagues of the same standing have one). It also moves time forward on existing entities, after the previous reference
 time only: departures (ordinary staff without administrative duty; account disabled, removed
 from groups), logons and password rotations at expiry, patches (the newest patch of the
 release line once the role's lag has passed, in a maintenance window) and reboots (with the
 rebooted hosts' process lists rebuilt), and the directory entries that mirror all of this.
-`verify_refresh` accepts only additions, the `meta` record and the fields in
+Once the logs reach `limits.max_log_entries`, a refresh rotates: the oldest segments go
+(those past their stream's `rotation_days` × `retention` first), never the newest of a
+stream, so a world can be refreshed for ever. Below the limit nothing is removed.
+`verify_refresh` accepts only additions, such removals (from the old end of a stream that
+goes on), the `meta` record and the fields in
 `REFRESH_MUTABLE_FIELDS` (people: `left`, `disabled`, `last_logon`, `password_last_set`;
 hosts: `patch`, `last_boot`; groups: `members`; file trees: `entries`; shells: `processes`;
-directory: `attributes`), and checks that those only move forward: a departure is never
+directory: `attributes`; DNS zones: `records`, appended only), and checks that those only move forward: a departure is never
 undone or backdated, a boot or logon never goes back, a share only gains entries (folders may
 only see their modification time advance), processes change only on a reboot.
 
@@ -188,7 +217,9 @@ Each finding carries a `Rule`, a `Severity` and an exact path such as
 `DocumentationRange`, `PrivateSupernet`, `CertificateChain`, `CertificateName`,
 `ImplausibleDistribution`, `Placeholder`, `DenyListed`, `NonFictionalDomain`, `TokenUnfilled`,
 `TokenMarkerDangling`, `TokenPlacementOrphan`, `ImportedUnreviewed`, `ImportedHashMismatch`,
-`ManagerCycle`, `DisabledActivity`, `LimitExceeded`. One finding per rule and path (the most
+`ManagerCycle`, `DisabledActivity`, `LimitExceeded`, `Dns` (every inside host resolves,
+addresses belong to a host on that side, PTR, MX and CNAME targets resolve, an alias stands
+alone, zones are the organisation's own). One finding per rule and path (the most
 severe wins), capped by `CheckOptions::max_findings`.
 
 `Placeholder` matches the phrases of `placeholders.yaml` on whole words, case- and
@@ -197,7 +228,8 @@ The reserved example suffix that ends a domain name (`db01.corp.example`, `shop.
 `example.com`) is part of that name, not a word: it forms no phrase with the text around it,
 so an SSH configuration with `HostName db01.corp.example` followed by `User alice` is not
 "example user". The rest of the name is still read (`john.doe@corp.example` is "john doe"),
-and a bare `example` or `test` outside a dotted name is an ordinary word.
+and a bare `example` or `test` outside a dotted name is an ordinary word. A sequence that
+only occurs inside a planted secret (a password holding `%s`) is not residue.
 
 Deny lists (`DenyLists::from_yaml_str`, ≤ 8 MiB): `organisations`, `people`, `domains`,
 `address_ranges`, `words`. Matching is case- and accent-insensitive, on whole words, over
@@ -211,6 +243,8 @@ different seeds differ), every naming pattern, no error-level finding on 300 ran
 seed/spec combinations (`RSH_WORLD_CASES=300 cargo test --test properties`), content refers
 only to its own world, one mutation test per rule, deny lists and reserved names, token
 slots filled and traced, personas accepted by rsh-core's checker, freeze/load/diff/refresh,
+DNS zones, router/switch configurations and IPv6 policies (`tests/dns_devices.rs`, including
+random seeds and sizes),
 and bounds for 4 000 people / ~3 800 hosts (debug build: about 1 s to generate, under 50 MiB
 peak; asserted at 30 s and 384 MiB).
 
@@ -222,19 +256,22 @@ holidays are not modelled.
 
 ## Known gaps
 
-- Behaviour added in this round (IPv6, background hosts, shell files with `ssh_key` slots,
-  wireless and printer roles, refresh evolution) passes the suite, including 300 property
-  cases, against the fictional test catalogue only; no real catalogue has exercised it yet.
-- No DNS zone content (`AAAA` records): IPv6 addresses live on interfaces only. Device
-  configurations carry `ip6` per interface but no IPv6 policies or address objects.
-- Routers, switches, wireless and printers get addresses, names, patches and directory
-  entries, but no device configuration, shell or log material (only firewalls and VPN
-  gateways have configurations).
+- IPv6, background hosts, shell files with `ssh_key` slots, wireless and printer roles,
+  refresh evolution, DNS zones and the new device configurations are tested against the
+  fictional test catalogue only; no real catalogue has exercised them yet.
+- DNS: no SRV, TXT or NS records, no delegation, no public reverse zones; only servers'
+  and workstations' own names, the published names and the pack's aliases. Nothing here
+  answers queries: an integration has to load the zones into a DNS decoy.
+- Network devices have no routing protocols, ACLs or port assignments; there are no IPv6
+  routes. Wireless controllers, access points and printers get addresses, names, patches and
+  directory entries, but no device configuration, shell or log material.
+- Device configurations do not change at a refresh.
 - Refresh: departures leave mailboxes, home directories and workstations in place (as many
-  organisations do) and never touch IT staff, heads or service-account owners; hires get no
-  mailbox, home directory or mail history; a release line never moves to a new major version;
-  home directories and the IT notes do not grow.
+  organisations do) and never touch IT staff, heads or service-account owners; a release
+  line never moves to a new major version; existing home directories and the IT notes do not
+  grow. Generation itself still fails when the specification's history does not fit
+  `limits.max_log_entries`, and so does a limit too small for one segment of each stream.
 - Personas reference content by `world:` roots; the integration layer maps them to virtual
-  filesystems, mail stores and directories.
+  filesystems, mail stores, directories and DNS servers.
 - Directory attributes use neutral keys; mapping to a product schema belongs in the catalogue
   or the directory engine.

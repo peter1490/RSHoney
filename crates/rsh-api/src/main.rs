@@ -20,6 +20,11 @@
 //!   mint an API key at start-up and write its token to `<path>`, owner-only
 //!   ([`rsh_api::dev`]).
 //!
+//! What has no adapter is never faked ([`rsh_api::inventory`]): unless the server runs on
+//! in-memory stores, a capability nothing real stands behind answers `not_configured`, and
+//! each is logged at start. Outside development the server also needs `[sealing] key_file` and
+//! `[signing] key_file`, and refuses to start on any other in-memory stand-in.
+//!
 //! `/healthz` is liveness; `/readyz` reports the identity provider keys, the audit log and the
 //! `health()` of every store. SIGTERM or Ctrl-C stop accepting, then drain in-flight requests.
 
@@ -33,6 +38,7 @@ use rsh_api::auth::fetch::ReqwestFetcher;
 use rsh_api::auth::oidc::{OidcConfig, OidcVerifier, parse_role_map};
 use rsh_api::backend::StoreBackend;
 use rsh_api::deploy::{DeployConfig, OpenStores};
+use rsh_api::inventory::{PortClass, StandInPolicy};
 use rsh_base::{Env, SystemEnv};
 
 /// Command line (the variables of `rsh_api::deploy::ENV_VARS` override the file; flags
@@ -234,6 +240,46 @@ async fn check(cfg: &DeployConfig) -> Result<(), String> {
         cfg.redacted()
     );
     let mut failed = Vec::new();
+    match cfg.delivery.delivery(env.clone()) {
+        Ok(Some(_)) => println!("ok   delivery"),
+        Ok(None) => println!("ok   delivery: switched off"),
+        Err(e) => {
+            println!("FAIL delivery: {e}");
+            failed.push("delivery".into());
+        }
+    }
+    match cfg.detection.repository() {
+        Ok(Some(_)) => println!("ok   rule export directory"),
+        Ok(None) => println!("ok   rule export directory: none (rules cannot be exported)"),
+        Err(e) => {
+            println!("FAIL rule export directory: {e}");
+            failed.push("detection".into());
+        }
+    }
+    let keys = [
+        (
+            "sealing key file",
+            cfg.sealing.secret_box(env.clone()).map(|k| k.is_some()),
+        ),
+        (
+            "signing key file",
+            cfg.signing.signer().map(|k| k.is_some()),
+        ),
+    ];
+    for (name, key) in keys {
+        match key {
+            Ok(true) => println!("ok   {name}"),
+            Ok(false) if cfg.dev.stand_ins() == StandInPolicy::Production => {
+                println!("FAIL {name}: not configured");
+                failed.push(name.into());
+            }
+            Ok(false) => println!("ok   {name}: none (development)"),
+            Err(e) => {
+                println!("FAIL {name}: {e}");
+                failed.push(name.into());
+            }
+        }
+    }
     if let Some(stores) = open(cfg, env.clone())? {
         for (name, h) in stores.health().await {
             let ok = h.is_healthy();
@@ -280,6 +326,26 @@ async fn migrate(cfg: &DeployConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Says at start what only has an in-memory stand-in, and what that means.
+fn log_inventory(app: &rsh_api::App) {
+    for port in app.state().inventory().iter().filter(|p| p.is_stand_in()) {
+        match (port.unconfigured, port.class) {
+            (Some(c), _) => tracing::warn!(
+                capability = c.name,
+                port = port.port,
+                "not configured: answers not_configured"
+            ),
+            (None, Some(PortClass::Reviewed(why))) => {
+                tracing::info!(port = port.port, why, "reviewed stand-in")
+            }
+            (None, _) => tracing::warn!(
+                port = port.port,
+                "in-memory stand-in: what it holds is lost on exit"
+            ),
+        }
+    }
+}
+
 async fn serve(cfg: DeployConfig) -> Result<(), String> {
     let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
     let config = cfg.api_config();
@@ -308,12 +374,42 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
     };
     let mut builder =
         backend.install_engines(backend.install(ApiBuilder::new(env.clone(), config.clone())));
+    let stand_ins = cfg.dev.stand_ins();
+    match cfg
+        .sealing
+        .secret_box(env.clone())
+        .map_err(|e| e.to_string())?
+    {
+        Some(sbox) => {
+            tracing::info!(keys = %sbox.key_ids().join(", "), "stored secrets are sealed with the keys of the key file");
+            builder = builder.with_port::<dyn rsh_core::ports::SecretBox>(Arc::new(sbox));
+        }
+        None if stand_ins == StandInPolicy::Production => {
+            return Err(
+                "no sealing key: set [sealing] key_file (or RSH_API_SEALING_KEY_FILE); \
+                 without it, stored honeytoken values, webhook and integration secrets could not \
+                 be read after a restart"
+                    .into(),
+            );
+        }
+        None => tracing::warn!(
+            "no [sealing] key_file: stored secrets are sealed with a key drawn now and cannot be \
+             read once this process ends"
+        ),
+    }
     match cfg.signing.signer().map_err(|e| e.to_string())? {
         Some(signer) => {
             use rsh_api::modules::fleet::model::Signer as _;
             tracing::info!(key_id = %signer.key_id(), "desired-state signing key loaded from its file");
             builder = builder.with_port::<dyn rsh_api::modules::fleet::model::Signer>(
                 std::sync::Arc::new(signer),
+            );
+        }
+        None if stand_ins == StandInPolicy::Production => {
+            return Err(
+                "no signing key: set [signing] key_file (or RSH_API_SIGNING_KEY_FILE); nodes \
+                 pin the key that signs what they pull"
+                    .into(),
             );
         }
         None => tracing::warn!(
@@ -336,6 +432,21 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             "no [honeytokens] keyring_file and kinds_file: honeytokens get synthetic development \
              values the pipeline never recognises"
         ),
+    }
+    match cfg
+        .delivery
+        .delivery(env.clone())
+        .map_err(|e| e.to_string())?
+    {
+        Some(delivery) => {
+            if delivery.notifications.is_none() {
+                tracing::warn!(
+                    "no [delivery] notification_url: pins and kill switches notify nobody"
+                );
+            }
+            builder = builder.with_delivery(delivery);
+        }
+        None => tracing::warn!("[delivery] enabled = false: webhooks are not sent"),
     }
     if let Some(path) = &cfg.credentials.keys_file {
         let opener = rsh_api::modules::credentials::seals::CredintelOpener::from_key_file(path)?;
@@ -362,6 +473,13 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             );
         }
     }
+    if let Some(repository) = cfg.detection.repository().map_err(|e| e.to_string())? {
+        builder = builder.with_port::<dyn rsh_api::modules::detection::jobs::RuleRepository>(
+            std::sync::Arc::new(repository),
+        );
+    }
+    let scheduler = std::sync::Arc::new(rsh_api::modules::reports::schedule::ReportScheduler);
+    builder = builder.with_port::<dyn rsh_api::modules::reports::ScheduleRunner>(scheduler.clone());
     let mut builder = builder
         .with_port::<rsh_api::modules::artifacts::model::ShareSettings>(Arc::new(
             cfg.sharing.clone(),
@@ -377,7 +495,7 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
         .mount(config.max_body_bytes)
         .map_err(|e| e.to_string())?
     {
-        tracing::info!("TAXII 2.1 mounted under /taxii2/ (in-memory store)");
+        tracing::info!("TAXII 2.1 mounted under /taxii2/");
         builder =
             builder.with_port::<rsh_api::modules::sharing::taxii::TaxiiMount>(Arc::new(taxii));
     }
@@ -393,7 +511,8 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
              tokens authenticate"
         ),
     }
-    let app = builder.build().map_err(|e| e.0)?;
+    let app = builder.with_stand_ins(stand_ins).build().map_err(|e| e.0)?;
+    log_inventory(&app);
     if let Some(key) = cfg.dev.dev_key() {
         let id = rsh_api::dev::mint_dev_key(&app, cfg.dev.is_development(), &key)
             .await
@@ -413,6 +532,28 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             ))
         })
         .map(|t| tokio::spawn(t.run(Duration::from_secs(1), std::future::pending())));
+    // The outbound queue and the watcher that feeds it (stopped when the server returns).
+    let delivering = app.port::<rsh_api::outbound::Outbound>().map(|o| {
+        tokio::spawn(o.run(
+            app.state().clone(),
+            cfg.delivery.poll(),
+            std::future::pending(),
+        ))
+    });
+    // Report schedules; several processes may run them (stopped when the server returns).
+    let reporting = tokio::spawn(scheduler.run(
+        app.state().clone(),
+        Duration::from_secs(30),
+        std::future::pending(),
+    ));
+    // Queued back-tests, over the events store.
+    let backtesting = tokio::spawn(
+        rsh_api::modules::detection::backtest::BacktestScheduler::default().run(
+            app.state().clone(),
+            Duration::from_secs(5),
+            std::future::pending(),
+        ),
+    );
     let listener = tokio::net::TcpListener::bind(cfg.api.listen)
         .await
         .map_err(|e| format!("bind {}: {e}", cfg.api.listen))?;
@@ -424,5 +565,10 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
     if let Some(t) = tail {
         t.abort();
     }
+    if let Some(t) = delivering {
+        t.abort();
+    }
+    reporting.abort();
+    backtesting.abort();
     served
 }

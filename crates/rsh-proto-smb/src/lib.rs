@@ -19,6 +19,7 @@
 mod crypto;
 pub mod events;
 pub mod fs;
+pub mod host;
 pub mod persona;
 mod rpc;
 mod scope;
@@ -34,6 +35,7 @@ pub use fs::{
     BasicInfo, FileMeta, FileTimes, FsError, MemFs, OpenId, OpenIntent, SmbFilesystem, SmbPath,
     StreamInfo,
 };
+pub use host::{KeyInfo, MemHost, RegValue, Role, Service, ServiceStart, SmbHost, Upload};
 pub use persona::{PersonaError, SmbPersona};
 pub use scope::CachingScope;
 pub use server::{SmbError, serve_connection};

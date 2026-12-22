@@ -14,7 +14,7 @@ all:
         rsh-deploy-target-sensor: {rsh_zone: z0_sensor, base_ssh_enabled: false, base_log_tls_source: secret_store}
     farm:
       hosts:
-        rsh-deploy-target-farm: {rsh_zone: z1_farm, farm_decoy_prefixes: ["198.51.100.128/25"]}
+        rsh-deploy-target-farm: {rsh_zone: z1_farm, farm_trusted_keys: {test: "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"}}
     twin_host:
       hosts:
         rsh-deploy-target-twin_host:

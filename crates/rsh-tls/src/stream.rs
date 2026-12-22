@@ -12,7 +12,7 @@ use rsh_base::{ConnInfo, Env, TlsSummary};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::codes::{CipherSuite, content, hs, level};
+use crate::codes::{CipherSuite, alert, content, hs, level};
 use crate::conn::{Conn, Fail, Msg};
 use crate::crypto::{Drbg, hkdf_expand_label};
 use crate::hello::ClientHelloInfo;
@@ -368,13 +368,25 @@ impl<S> TlsStream<S> {
         }
     }
 
+    /// Fails as `rule` says, when the persona has one that does not say to carry on.
+    fn rule(&self, rule: &Option<Reaction>, message: &str) -> Result<(), StreamFail> {
+        match rule {
+            Some(r) if *r != Reaction::Continue => Err(self.reaction_fail(r, message)),
+            _ => Ok(()),
+        }
+    }
+
     /// Processes one complete buffered record, if there is one. `Ok(false)`: need more bytes.
     fn process_record(&mut self) -> Result<bool, StreamFail> {
         let Some(&[ctype, vmaj, vmin, l0, l1]) = self.rbuf.get(..5) else {
             return Ok(false);
         };
         let len = usize::from(u16::from_be_bytes([l0, l1]));
-        if !(content::CHANGE_CIPHER_SPEC..=content::HEARTBEAT).contains(&ctype) || vmaj != 3 {
+        let known = (content::CHANGE_CIPHER_SPEC..=content::HEARTBEAT).contains(&ctype);
+        if !known || vmaj != 3 {
+            if vmaj == 3 {
+                self.rule(&self.reactions.unknown_record_type, "unknown record type")?;
+            }
             return Err(self.reaction_fail(&self.reactions.bad_record.clone(), "bad record header"));
         }
         if len > self.limits.max_record_len {
@@ -394,6 +406,9 @@ impl<S> TlsStream<S> {
                 &self.reactions.unexpected_message.clone(),
                 "ChangeCipherSpec after handshake",
             ));
+        }
+        if self.version >= 0x0304 && ctype != content::APPLICATION_DATA {
+            self.rule(&self.reactions.tls13_plaintext_record, "unprotected record")?;
         }
         let version = u16::from_be_bytes([vmaj, vmin]);
         let (inner, data) = match self.read.open_record(ctype, version, body) {
@@ -422,6 +437,12 @@ impl<S> TlsStream<S> {
             ));
         }
         if data.is_empty() {
+            if self.version >= 0x0304 && inner == content::HANDSHAKE {
+                self.rule(
+                    &self.reactions.tls13_empty_handshake_record,
+                    "empty handshake record",
+                )?;
+            }
             self.empty = self.empty.saturating_add(1);
             if self.empty > self.limits.max_empty {
                 return Err(self
@@ -487,7 +508,17 @@ impl<S> TlsStream<S> {
         if *lvl == level::WARNING && *desc == 100 {
             self.reneg.requested = false;
         }
-        if *lvl == level::WARNING && self.version < 0x0304 {
+        let mut ignored = *lvl == level::WARNING && self.version < 0x0304;
+        if self.version >= 0x0304
+            && *desc == alert::USER_CANCELED
+            && let Some(reaction) = &self.reactions.tls13_user_canceled
+        {
+            if *reaction != Reaction::Continue {
+                return Err(self.reaction_fail(reaction, "user_canceled"));
+            }
+            ignored = true;
+        }
+        if ignored {
             self.warnings = self.warnings.saturating_add(1);
             if self.warnings > self.limits.max_warnings {
                 return Err(self.reaction_fail(
@@ -505,7 +536,10 @@ impl<S> TlsStream<S> {
 
     fn on_heartbeat(&mut self, data: &[u8]) -> Result<(), StreamFail> {
         if self.rules.heartbeat == HeartbeatRule::Ignore {
-            return Ok(());
+            return self.rule(
+                &self.reactions.unanswered_heartbeat,
+                "heartbeat after the handshake",
+            );
         }
         // RFC 6520: type(1) payload_length(2) payload padding(>=16). Silently discard requests
         // whose declared length does not fit (the Heartbleed check).

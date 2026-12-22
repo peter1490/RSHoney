@@ -55,6 +55,7 @@ pub(crate) fn meta(
     CaptureMeta {
         dir: std::path::PathBuf::from(id),
         probes: Vec::new(),
+        running: None,
         id: id.to_owned(),
         condition: Condition {
             kind,
@@ -75,7 +76,9 @@ pub(crate) fn meta(
             set: "s".into(),
             version: 1,
             sha256: "x".into(),
+            held_out: false,
         },
+        created_at: String::new(),
     }
 }
 
