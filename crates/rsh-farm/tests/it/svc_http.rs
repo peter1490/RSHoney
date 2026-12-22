@@ -1,16 +1,19 @@
 //! HTTP service: profile routes that depend on the farm's NTLM exchange, which the farm hands
-//! to the profile runtime as a verdict. The profile is rsh-profile's illustrative bundle with
-//! an extractor and two routes added to a copy.
+//! to the profile runtime as a verdict (the profile is rsh-profile's illustrative bundle with
+//! an extractor and routes added to a copy), and the captured TLS personas of the reference web
+//! servers (`profiles/tls`) served on the HTTPS surface.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use rsh_farm::config::{BundleLocation, NodeConfig};
 use rsh_proto_ntlm::NegotiateFlags;
 use rsh_proto_ntlm::client::{ClientMode, NtlmClient};
+use rustls::crypto::ring;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::common::*;
@@ -276,4 +279,113 @@ async fn an_extractor_of_the_mechanism_is_decided_by_the_exchange_not_the_accoun
         .unwrap_or_else(|e| panic!("{e}"));
     let other = whoami(&mut s, Some("Bearer abc")).await;
     assert_eq!(status(&other), "HTTP/1.1 400 Bad Request", "{other}");
+}
+
+/// What a handshake settled.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Negotiated {
+    pub suite: String,
+    pub group: String,
+    pub alpn: Option<String>,
+}
+
+/// A TLS 1.3 handshake over `io` offering AES-128-GCM before ChaCha20, and x25519 before the
+/// NIST curves: the servers differ in whose order they follow and in the groups they hold. The
+/// client is the ring one, as in the other tests: it offers no post-quantum group.
+#[allow(deprecated)]
+pub(crate) async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
+    io: S,
+    alpn: &[&[u8]],
+) -> (tokio_rustls::client::TlsStream<S>, Negotiated) {
+    let mut provider = ring::default_provider();
+    provider.cipher_suites = vec![
+        ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+        ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    ];
+    let provider = Arc::new(provider);
+    let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap_or_else(|e| panic!("{e}"))
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
+        .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    let name = rustls::pki_types::ServerName::try_from("localhost")
+        .unwrap_or_else(|e| panic!("{e}"))
+        .to_owned();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, io)
+        .await
+        .unwrap_or_else(|e| panic!("TLS handshake: {e}"));
+    let c = tls.get_ref().1;
+    let negotiated = Negotiated {
+        suite: c
+            .negotiated_cipher_suite()
+            .map(|s| format!("{:?}", s.suite()))
+            .unwrap_or_default(),
+        group: c
+            .negotiated_key_exchange_group()
+            .map(|g| format!("{:?}", g.name()))
+            .unwrap_or_default(),
+        alpn: c
+            .alpn_protocol()
+            .map(|p| String::from_utf8_lossy(p).into_owned()),
+    };
+    (tls, negotiated)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_captured_web_server_tls_personas_are_served_over_https() {
+    // Apache follows its own suite order, nginx and the WordPress image the client's; only
+    // nginx offers h2.
+    for (persona, suite, alpn) in [
+        (
+            "apache-httpd/2.4.72",
+            "TLS13_CHACHA20_POLY1305_SHA256",
+            "http/1.1",
+        ),
+        ("nginx/1.30.9", "TLS13_AES_128_GCM_SHA256", "h2"),
+        ("wordpress/7.2.0", "TLS13_AES_128_GCM_SHA256", "http/1.1"),
+    ] {
+        let mut farm = Farm::start(FarmOpts {
+            configure: Some(Box::new(move |c: &mut NodeConfig, _| {
+                // The name the decoy's HTTPS surface asks for.
+                c.catalog.tls_personas.insert(
+                    "illustrative-modern".into(),
+                    crate_dir().join(format!("../../profiles/tls/{persona}/persona.yaml")),
+                );
+            })),
+            ..FarmOpts::default()
+        })
+        .await;
+        let addr = farm.https_addr();
+        let connect = || async move {
+            TcpStream::connect(addr)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let (tls, got) = negotiate(connect().await, &[b"h2", b"http/1.1"]).await;
+        assert_eq!(
+            got,
+            Negotiated {
+                suite: suite.into(),
+                group: "X25519".into(),
+                alpn: Some(alpn.into()),
+            },
+            "{persona}"
+        );
+        drop(tls);
+        // The profile is served inside it.
+        let (mut tls, _) = negotiate(connect().await, &[b"http/1.1"]).await;
+        tls.write_all(&get_request("/favicon.ico"))
+            .await
+            .unwrap_or_else(|e| panic!("{persona}: {e}"));
+        assert_eq!(
+            read_response(&mut tls).await,
+            golden("favicon.http"),
+            "{persona}"
+        );
+        drop(tls);
+        farm.stop().await;
+    }
 }

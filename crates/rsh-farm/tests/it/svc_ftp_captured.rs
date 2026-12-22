@@ -1,7 +1,8 @@
 //! The vsftpd 3.0.5 capture served by the farm.
 //!
 //! The catalogue loads the captured engine persona and file system of `rsh-proto-ftp`
-//! (`tests/fixtures/captured-vsftpd-3.0.5`, read in place), the node serves them on a decoy
+//! (`tests/fixtures/captured-vsftpd-3.0.5`, read in place) with the captured TLS persona
+//! (`profiles/tls/vsftpd/3.0.5`), the node serves them on a decoy
 //! through the real session pipeline (frontend, data listeners, TLS, honey accounts,
 //! recorder), and the engine's own scenario runner replays the reference conversations
 //! against the farm listener over TCP. Every reply, listing and connection end must match the
@@ -24,6 +25,8 @@ use rsh_base::Transport;
 use rsh_core::fleet::Surface;
 use rsh_farm::NodeConfig;
 use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 use crate::common::*;
 use crate::svc_ftp_support::{FTP, credentials, fixtures, str_at};
@@ -113,6 +116,11 @@ fn configure(c: &mut NodeConfig) {
         "ftp-fs-seed",
         "captured-vsftpd-3.0.5",
         captured().join("fs.yaml"),
+    );
+    // The reference's TLS behaviour.
+    cat.tls_personas.insert(
+        "captured-vsftpd-3.0.5".into(),
+        crate_dir().join("../../profiles/tls/vsftpd/3.0.5/persona.yaml"),
     );
 }
 
@@ -218,4 +226,42 @@ async fn the_farm_answers_the_vsftpd_reference_conversations_byte_for_byte() {
 /// The address the reference saw every client as (lab gateway).
 fn engine_own_ip() -> &'static str {
     "10.231.9.2"
+}
+
+/// After `AUTH TLS` the handshake is the captured server's: it holds one group, secp256r1,
+/// and follows the client's suite order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auth_tls_negotiates_as_the_reference_does() {
+    let mut farm = farm().await;
+    let mut s = TcpStream::connect(farm.addr(DECOY_IP, FTP))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(reply(&mut s).await.starts_with("220 "));
+    s.write_all(b"AUTH TLS\r\n")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(reply(&mut s).await.starts_with("234 "));
+    let (tls, got) = crate::svc_http::negotiate(s, &[]).await;
+    assert_eq!(
+        got,
+        crate::svc_http::Negotiated {
+            suite: "TLS13_AES_128_GCM_SHA256".into(),
+            group: "secp256r1".into(),
+            alpn: None,
+        }
+    );
+    drop(tls);
+    farm.stop().await;
+}
+
+/// One reply line of the control connection.
+async fn reply(s: &mut TcpStream) -> String {
+    let mut line = Vec::new();
+    while !line.ends_with(b"\n") {
+        let mut b = [0u8; 1];
+        let n = s.read(&mut b).await.unwrap_or_else(|e| panic!("{e}"));
+        assert!(n > 0, "closed after {line:?}");
+        line.extend_from_slice(&b);
+    }
+    String::from_utf8_lossy(&line).into_owned()
 }
