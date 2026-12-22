@@ -84,10 +84,13 @@ describe('alert rules: enforced or not', () => {
     await waitFor(() => expect(within(table).getAllByText('Runs it').length).toBeGreaterThan(0));
   });
 
-  it('shows a stored rule the engine does not run as not enforced', async () => {
+  it('says of a revision the engine does not run only that it is not running', async () => {
     const runtime = testRuntime({ roles: ['detection'], unconfigured: ['live_alert_config'] });
     renderApp({ path: paths.alertRule('internal-decoy-interaction'), runtime });
-    expect(await screen.findByText(/This rule is not enforced/)).toBeInTheDocument();
-    expect(screen.getByText('Not enforced')).toBeInTheDocument();
+    const banner = await screen.findByRole('alert', { name: 'Revision not running' });
+    expect(banner).toHaveTextContent('This revision is not running.');
+    // An engine may still run the previous one: never "raises nothing" of the rule.
+    expect(banner).toHaveTextContent('may still run the previous revision');
+    expect(banner).not.toHaveTextContent(/rule .* raises nothing/);
   });
 });

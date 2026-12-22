@@ -30,8 +30,9 @@ Links (`src/app/paths.ts`): `paths.alerting`, `alertsQuery(q)`, `alert(id)`, `al
 `ruleDraftFromSession(sessionId)`, `case(id)`, `casesWithItem('alert', id)` (the cases module's
 `attach=` link).
 
-A rule the server says it does not evaluate (`enforced` false) reads "Not enforced" in the list and
-on its page. `report.ready` is one of the webhook events.
+A rule whose revision the engine has not reported running (`enforced` false) reads "Revision not
+running" in the list and on its page: an earlier revision may still run. `report.ready` is one of the
+webhook events.
 
 Access: reads need `data.read`; triage needs `cases.write`; rules, routes, suppressions, scanners,
 windows and drafts need `detection.write`; webhooks need `admin.manage`. A control the caller cannot

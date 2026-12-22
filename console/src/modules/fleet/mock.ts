@@ -812,7 +812,8 @@ export default defineMock((ctx) => {
     const reason = body.reason.trim();
     if (reason.length === 0 || reason.length > 1000)
       invalid('reason', 'give a reason of 1 to 1000 characters');
-    const prefix = body.name_prefix ?? tpl.name;
+    // A template name may be longer than a prefix.
+    const prefix = body.name_prefix ?? [...tpl.name].slice(0, 48).join('');
     if (!/^[A-Za-z0-9._-]{1,48}$/.test(prefix))
       invalid('name_prefix', '1–48 characters of letters, digits, `.`, `_`, `-`');
     const total = tpl.placements.reduce((n, p) => n + p.count, 0);
@@ -899,7 +900,7 @@ export default defineMock((ctx) => {
       for (let n = 0; n < p.count; n++) {
         decoys.push({
           id: typedId(store.rng, 'dcy'),
-          name: `${prefix}-${decoys.length + 1}`,
+          name: `${prefix}-${String(decoys.length + 1).padStart(3, '0')}`,
           persona: personas.shift() ?? '',
           profiles: [
             {

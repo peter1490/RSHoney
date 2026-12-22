@@ -152,7 +152,7 @@ function ruleColumns(): ColumnDef<AlertRuleView>[] {
     {
       id: 'enforced',
       header: 'Engine',
-      value: (r) => (r.enforced ? 'runs it' : 'not enforced'),
+      value: (r) => (r.enforced ? 'runs it' : 'revision not running'),
       cell: (r) => <EnforcedBadge enforced={r.enforced} />,
       width: 130,
       sortable: false,
@@ -184,12 +184,15 @@ function ruleColumns(): ColumnDef<AlertRuleView>[] {
   ];
 }
 
-/** Whether the alert engine has reported that it runs this revision. */
+/**
+ * Whether the alert engine has reported that it runs this revision (`enforced`). Not running says
+ * nothing about an earlier revision, which it may still run.
+ */
 function EnforcedBadge({ enforced }: { enforced: boolean }) {
   return enforced ? (
     <Badge tone="success">Runs it</Badge>
   ) : (
-    <Badge tone="warning">Not enforced</Badge>
+    <Badge tone="warning">Revision not running</Badge>
   );
 }
 
@@ -588,11 +591,12 @@ export function RulePage() {
       <AlertingNav />
       <div className={styles.stack}>
         {!view.enforced && (
-          <Banner tone="warning" label="Not enforced">
+          <Banner tone="warning" label="Revision not running">
             <span>
-              <strong>This rule is not enforced.</strong> The alert engine has not reported that it
-              runs revision {formatInt(view.meta.revision)}: the rule is stored and can be
-              back-tested, and raises nothing.
+              <strong>This revision is not running.</strong> The alert engine has not reported that
+              it runs revision {formatInt(view.meta.revision)}: nothing is raised from it. An engine
+              that has not picked the change up yet may still run the previous revision, and raise
+              alerts from that one.
             </span>
           </Banner>
         )}

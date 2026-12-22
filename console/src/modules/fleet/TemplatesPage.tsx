@@ -51,6 +51,8 @@ import { paths } from '@/app/paths';
 import { ApprovalStatus, useFileApproval } from '@/components/approval';
 
 const DEFAULT_SORT: SortState = { id: 'name', desc: false };
+/** Longest decoy name prefix the server takes (`MAX_PREFIX`). */
+const MAX_PREFIX = 48;
 
 const COLUMNS: ColumnDef<CampaignTemplate>[] = [
   { id: 'name', header: 'Template', value: (t) => t.name, width: 200, required: true },
@@ -221,7 +223,10 @@ function TemplateView({
   );
   const [picked, setPicked] = useState<string[] | null>(null);
   const chosen = picked ?? unused.slice(0, total).map((p) => p.id);
-  const [prefix, setPrefix] = useState(t.name);
+  // As the server: the first 48 characters of the template name, numbered on three digits.
+  const defaultPrefix = [...t.name].slice(0, MAX_PREFIX).join('');
+  const [prefix, setPrefix] = useState(defaultPrefix);
+  const nameOf = (n: number) => `${prefix.trim() || defaultPrefix}-${String(n).padStart(3, '0')}`;
   const [packs, setPacks] = useState((t.vuln_packs ?? []).join(', '));
   const [activate, setActivate] = useState(false);
   const [reason, setReason] = useState('');
@@ -338,7 +343,7 @@ function TemplateView({
                 <TextInput
                   value={prefix}
                   onChange={(e) => setPrefix(e.target.value)}
-                  maxLength={48}
+                  maxLength={MAX_PREFIX}
                 />
               </Field>
               <Field label="Vulnerability packs" hint="Comma-separated; the template's by default.">
@@ -384,8 +389,8 @@ function TemplateView({
               </p>
             )}
             <p className={styles.notice} role="status" aria-label="Preview">
-              Creates {formatInt(total)} decoys named {prefix || t.name}-1 to {prefix || t.name}-
-              {total} running {t.profile}
+              Creates {formatInt(total)} {total === 1 ? 'decoy' : 'decoys'} named {nameOf(1)}
+              {total > 1 ? ` to ${nameOf(total)}` : ''} running {t.profile}
               {internet
                 ? `, as lab drafts. Each then needs a two-person request to become ${EXPOSURE_CLASS_LABEL[t.exposure].toLowerCase()}.`
                 : activate && !activateBlocked
