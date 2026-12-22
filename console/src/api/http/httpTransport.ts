@@ -11,6 +11,9 @@
  *   expired); a redirect (an authenticating proxy sending the browser to its sign-in page) is
  *   treated as 401 rather than followed.
  * - Never retries: retrying is the query layer's decision, and mutations are never retried.
+ * - A read that does not answer in time fails (`timeout`), so that a page never keeps showing an
+ *   old answer as the current one while a request hangs. Writes are not cut off: how they ended
+ *   would not be known, and some take long by design.
  */
 
 import {
@@ -42,6 +45,45 @@ export interface HttpTransportOptions {
   /** Called on every 401 (and on a redirect to a sign-in page). */
   onUnauthenticated?: (error: ApiError) => void;
   now?: () => number;
+  /** How long a read may take, answer included, ms (default `READ_TIMEOUT_MS`). */
+  readTimeoutMs?: number;
+}
+
+/** Above the API's own request timeout (30 s), so that its answer arrives first. */
+export const READ_TIMEOUT_MS = 35_000;
+
+/** `run`, failing with a `timeout` error (and aborting its request) after `ms`. */
+async function withDeadline<T>(
+  id: OperationId,
+  ms: number,
+  outer: AbortSignal | undefined,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const abort = () => controller.abort(outer?.reason);
+  if (outer?.aborted) abort();
+  else outer?.addEventListener('abort', abort, { once: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(
+        new ApiError({
+          status: 0,
+          code: 'timeout',
+          title: 'The API did not answer in time',
+          detail: `No answer after ${Math.round(ms / 1000)} seconds.`,
+          operationId: id,
+        }),
+      );
+      controller.abort();
+    }, ms);
+  });
+  try {
+    return await Promise.race([run(controller.signal), late]);
+  } finally {
+    clearTimeout(timer);
+    outer?.removeEventListener('abort', abort);
+  }
 }
 
 /** Validates the configured base: same origin only. */
@@ -60,6 +102,7 @@ export function createHttpTransport(options: HttpTransportOptions): Transport {
   const doFetch =
     options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
   const now = options.now ?? (() => Date.now());
+  const readTimeout = options.readTimeoutMs ?? READ_TIMEOUT_MS;
 
   async function send(
     id: OperationId,
@@ -161,6 +204,19 @@ export function createHttpTransport(options: HttpTransportOptions): Transport {
     if (meta.stream)
       throw new Error(`${id} is a stream (server-sent events); call() does not read streams`);
     const args = rest[0] as Partial<CallArgs<OperationId>> | undefined;
+    const file = Object.values(meta.success).includes('blob');
+    if (meta.method !== 'GET' || file) return answer(id, args);
+    const caller = (args as { signal?: AbortSignal } | undefined)?.signal;
+    return withDeadline(id, readTimeout, caller, (signal) =>
+      answer(id, { ...args, signal } as Partial<CallArgs<OperationId>>),
+    );
+  }
+
+  async function answer<I extends OperationId>(
+    id: I,
+    args: Partial<CallArgs<OperationId>> | undefined,
+  ): Promise<ApiResult<I>> {
+    const meta = operation(id);
     const kind = Object.values(meta.success).includes('blob')
       ? 'application/octet-stream, application/problem+json'
       : ACCEPT_JSON;

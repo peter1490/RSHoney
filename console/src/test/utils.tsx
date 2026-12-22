@@ -123,8 +123,9 @@ export function testRuntime({
 export function testQueryClient(): QueryClient {
   return new QueryClient({
     defaultOptions: {
-      queries: { retry: false, staleTime: Infinity, gcTime: Infinity },
-      mutations: { retry: false },
+      // As in the application (`createQueryClient`): nothing is held back while offline.
+      queries: { retry: false, staleTime: Infinity, gcTime: Infinity, networkMode: 'always' },
+      mutations: { retry: false, networkMode: 'always' },
     },
   });
 }
