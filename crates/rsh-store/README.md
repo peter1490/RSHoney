@@ -206,7 +206,9 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   `delete_preconditions` reads `background_pool_size`, the task slots
   (`system.metrics`), `number_of_free_entries_in_pool_to_execute_mutation` (the server's, or
   the table's own) and refuses a server with more task slots than threads where the setting
-  does not keep them below the thread count. Rows already removed stay removed.
+  does not keep them below the thread count. With the default ratio of 2 slots a thread, the
+  setting must be above `background_pool_size`: the default, 20, covers up to 19 threads. Rows
+  already removed stay removed.
 - **Grants of the ClickHouse user** (on its database `<db>`):
   `SELECT, INSERT, ALTER, CREATE TABLE, CREATE VIEW ON <db>.*`, `SELECT ON system.mutations`,
   `system.merges`, `system.processes`, `system.server_settings`,
