@@ -391,13 +391,14 @@ impl Telemetry {
         actor: String,
         remember: Option<Arc<Authenticated>>,
         max_events: u64,
+        kept_events: Option<u64>,
     ) -> Self {
         Self {
             ctx,
             auth,
             actor,
             remember,
-            budget: Budget::new(max_events, BUDGET),
+            budget: Budget::new(max_events, kept_events, BUDGET),
         }
     }
 

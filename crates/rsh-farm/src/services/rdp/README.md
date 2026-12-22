@@ -45,6 +45,8 @@ after_auth:
 limits:
   event_queue: 1024                        # engine events queued; past it dropped and counted
   max_events: 500                          # events per session; past it dropped and counted
+  kept_events: 25                          # optional: of those, kept for each kind of what
+                                           # the client did (default: max_events / 20; at most / 5)
 ```
 
 `after_auth`:

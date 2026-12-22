@@ -268,7 +268,7 @@ impl Telemetry {
         open_files: Arc<OpenFiles>,
     ) -> Self {
         Self {
-            budget: Budget::new(deps.limits.max_events, BUDGET),
+            budget: Budget::new(deps.limits.max_events, deps.limits.kept_events, BUDGET),
             ctx,
             auth: deps.auth,
             shares: deps.shares,

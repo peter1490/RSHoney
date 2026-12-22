@@ -365,9 +365,14 @@ content, session recordings, LDAP search filters and CredSSP token excerpts (NTL
 material). Not covered: in a PostgreSQL query of several statements, the text of those after a
 failing one is in no event (only the passwords they write are reported).
 
-**Event budget (SMB, RDP).** A session publishes at most `max_events` events. A quarter of them
-is kept for credentials, commands, files, honeytokens and outbound attempts, so that anomalies
-cannot crowd those out.
+**Event budget (SMB, RDP).** A session publishes at most `limits.max_events` events. Each of
+credentials, commands, files, honeytokens and outbound attempts has `limits.kept_events` of
+them to itself (absent: a twentieth of `max_events`, at least one; never more than a fifth).
+What is left is for any event: anomalies and protocol events live there, and so do those five
+kinds once their own share is used. So each session publishes at least `kept_events` events of
+each of the five kinds, however many of the others it causes. Nothing more is promised: past
+its share and the common part, an event is dropped and counted, and a dropped credential
+event's password is cut from no other event.
 
 **Contract with the pipeline.** Every bus message carries `Content-Type`,
 `Rsh-Schema-Version: 1`, `Rsh-Producer-Id: <producer id>` and `Nats-Msg-Id: <event id>`

@@ -314,6 +314,7 @@ impl RdpInstance {
             actor_key(&ctx),
             self.remember.clone(),
             self.limits.max_events,
+            self.limits.kept_events,
         );
         let task = tokio::spawn(telemetry.run(rx));
         let handler = Arc::new(SessionHandler {

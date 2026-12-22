@@ -68,6 +68,8 @@ errors:                                 # VFS errors with no single SMB meaning 
 limits:                                 # bounds around the engine, invisible to clients
   event_queue: 1024                     # engine events queued; past it dropped and counted
   max_events: 2000                      # events per session; past it dropped and counted
+  kept_events: 100                      # optional: of those, kept for each kind of what the
+                                        # client did (default: max_events / 20; at most / 5)
   max_stored_file_bytes: 262144         # bytes of one written file kept in the recording
   max_stored_files: 16                  # written files stored per session
 ```
