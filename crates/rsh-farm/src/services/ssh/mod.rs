@@ -162,9 +162,7 @@ impl SshInstance {
         }
         let mut cmd = CommandLine::build(&desc, ctx)?;
         warnings.extend(cmd.warnings().iter().cloned());
-        if let Some(mask) = persona.account_umask {
-            warnings.extend(cmd.apply_account_umask(mask));
-        }
+        cmd.set_account_umasks(persona.account_umasks.clone());
         if (persona.sftp.is_some() || persona.scp.is_some()) && !cmd.has_filesystem() {
             warnings.push(
                 "the persona serves SFTP or SCP but the command line has no filesystem: \

@@ -128,9 +128,9 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
   SFTP and SCP are served (when the SSH persona has `sftp`/`scp`) over the actor's shell world by
   `files::ActorFiles`: permissions from the world's `/etc/passwd` and `/etc/group`, uploads stored
   in the recording and kept in the world. Files and directories that the shell, SFTP or SCP
-  create lose the bits of the SSH persona's `account_umask` (002 for the captured OpenSSH
-  account); a persona that states none leaves the descriptor's `command_line.umask`, and a
-  build warning says when the two differ. Forwarding follows the descriptor's `forwarding` section
+  create lose the bits of the umask of the account the session runs as: what the SSH persona
+  states in `account_umasks` for that name (002 for `jsmith`, the account captured on
+  OpenSSH), else the descriptor's `command_line.umask`. Forwarding follows the descriptor's `forwarding` section
   (`forward::ConnForward`): persona, refuse, discard, close or the decoy's twin service, never the
   requested host. A Telnet terminal is a pty only in the engine's raw input mode.
   Window changes are passed on. An `exec` with a pty (`ssh -t host command`) sends both streams to

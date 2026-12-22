@@ -452,16 +452,9 @@ fn mode_of(answer: &(u8, Vec<u8>)) -> u32 {
     word(8 + size + owner)
 }
 
-/// Files created over SFTP and by the shell lose what the captured account's umask (002)
-/// removes, not what the descriptor's (022) would.
-#[tokio::test(flavor = "multi_thread")]
-async fn files_are_created_with_the_accounts_umask() {
-    let keys = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-    let Some(rsa) = rsa_host_key(keys.path()) else {
-        eprintln!("skipped: no ssh-keygen");
-        return;
-    };
-    let mut farm = farm(rsa).await;
+/// The modes of what `user` creates: a file and a directory over SFTP, then what an `exec`
+/// session prints for `umask`, a redirection and `mkdir`.
+async fn created_by(farm: &Farm, user: &str, password: &str) -> (u32, u32, String) {
     let stream = TcpStream::connect(farm.addr(DECOY_IP, SSH_PORT))
         .await
         .unwrap_or_else(|e| panic!("{e}"));
@@ -469,7 +462,7 @@ async fn files_are_created_with_the_accounts_umask() {
     let mut probe = Probe::new(Box::new(stream), "umask", ProbeConfig::default(), env);
     probe.handshake().await.unwrap_or_else(|e| panic!("{e}"));
     assert!(probe.userauth_service().await);
-    let login = build::auth_password("jsmith", "ssh-connection", "Northwind2026!");
+    let login = build::auth_password(user, "ssh-connection", password);
     let answer = probe.userauth(&login).await;
     assert_eq!(
         answer.as_ref().and_then(|a| a.first()),
@@ -494,23 +487,26 @@ async fn files_are_created_with_the_accounts_umask() {
         .unwrap_or_else(|| panic!("no sftp subsystem"));
     assert_eq!(sftp(&mut probe, peer, 1, &3u32.to_be_bytes()).await.0, 2);
     let id = 7u32.to_be_bytes();
+    let sent = format!("/tmp/{user}-sent").into_bytes();
+    let made = format!("/tmp/{user}-made").into_bytes();
     // A file opened for writing and a directory made, neither with a mode.
-    let mut body = [&id[..], &text(b"/tmp/sent"), &0x1Au32.to_be_bytes()].concat();
+    let mut body = [&id[..], &text(&sent), &0x1Au32.to_be_bytes()].concat();
     body.extend_from_slice(&[0; 4]);
     let handle = sftp(&mut probe, peer, 3, &body).await;
     assert_eq!(handle.0, 102, "{handle:?}");
     let close = [&id[..], &handle.1[4..]].concat();
     assert_eq!(status_of(&sftp(&mut probe, peer, 4, &close).await), 0);
-    let dir = [&id[..], &text(b"/tmp/made"), &[0; 4]].concat();
+    let dir = [&id[..], &text(&made), &[0; 4]].concat();
     assert_eq!(status_of(&sftp(&mut probe, peer, 14, &dir).await), 0);
     let stat = |path: &[u8]| [&id[..], &text(path)].concat();
-    let file = sftp(&mut probe, peer, 7, &stat(b"/tmp/sent")).await;
-    assert_eq!(mode_of(&file), 0o100_664);
-    let made = sftp(&mut probe, peer, 7, &stat(b"/tmp/made")).await;
-    assert_eq!(mode_of(&made), 0o040_775);
+    let file_mode = mode_of(&sftp(&mut probe, peer, 7, &stat(&sent)).await);
+    let dir_mode = mode_of(&sftp(&mut probe, peer, 7, &stat(&made)).await);
 
-    let command = "umask; echo x > /tmp/typed; mkdir /tmp/shelled; ls -ld /tmp/typed /tmp/shelled";
-    let _ = probe.send(&build::exec(peers[1], command)).await;
+    let command = format!(
+        "umask; echo x > /tmp/{user}-typed; mkdir /tmp/{user}-shelled; \
+         ls -ld /tmp/{user}-typed /tmp/{user}-shelled"
+    );
+    let _ = probe.send(&build::exec(peers[1], &command)).await;
     let mut out = Vec::new();
     while let Some(packet) = probe
         .recv_until(
@@ -528,12 +524,36 @@ async fn files_are_created_with_the_accounts_umask() {
         }
         out.extend_from_slice(&packet[9..]);
     }
-    let out = String::from_utf8_lossy(&out).into_owned();
+    drop(probe);
+    (
+        file_mode,
+        dir_mode,
+        String::from_utf8_lossy(&out).into_owned(),
+    )
+}
+
+/// Files created over SFTP and by the shell lose what the umask of the account they run as
+/// removes: 002 as captured for `jsmith`, the descriptor's 022 for the accounts that run as
+/// `root`, of which no SSH session was observed.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_are_created_with_the_accounts_umask() {
+    let keys = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let Some(rsa) = rsa_host_key(keys.path()) else {
+        eprintln!("skipped: no ssh-keygen");
+        return;
+    };
+    let mut farm = farm(rsa).await;
+    let (file, dir, out) = created_by(&farm, "jsmith", "Northwind2026!").await;
+    assert_eq!((file, dir), (0o100_664, 0o040_775));
     assert!(out.starts_with("0002\n"), "{out}");
     assert!(out.contains("-rw-rw-r--"), "{out}");
     assert!(out.contains("drwxrwxr-x"), "{out}");
-    drop(probe);
-    farm.wait_summaries(1).await;
+    let (file, dir, out) = created_by(&farm, "mlopez", "Welcome123").await;
+    assert_eq!((file, dir), (0o100_644, 0o040_755));
+    assert!(out.starts_with("0022\n"), "{out}");
+    assert!(out.contains("-rw-r--r--"), "{out}");
+    assert!(out.contains("drwxr-xr-x"), "{out}");
+    farm.wait_summaries(2).await;
     farm.stop().await;
 }
 

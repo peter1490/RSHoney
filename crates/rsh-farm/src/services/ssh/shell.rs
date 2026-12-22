@@ -70,6 +70,8 @@ enum Prepared {
 /// The command line of one service instance.
 pub struct CommandLine {
     engine: Prepared,
+    /// By account, in place of the shell engine's umask.
+    account_umasks: BTreeMap<String, u32>,
     facts: Value,
     limits: Limits,
     download: FetchOutcome,
@@ -302,6 +304,7 @@ impl CommandLine {
         }
         Ok(Self {
             engine,
+            account_umasks: BTreeMap::new(),
             facts,
             limits,
             download: spec.download_outcome.clone(),
@@ -346,25 +349,18 @@ impl CommandLine {
         self.world.as_ref().map(|w| w.max_bytes()).unwrap_or(0)
     }
 
-    /// The umask the protocol persona states for its accounts' sessions takes the place of
-    /// the descriptor's, for the shell and the file transfers. A warning when they differed.
-    pub fn apply_account_umask(&mut self, mask: u32) -> Option<String> {
-        match &mut self.engine {
-            Prepared::Shell { umask, .. } if *umask != mask => {
-                let was = std::mem::replace(umask, mask);
-                Some(format!(
-                    "command_line.umask {was:04o} is not used: the persona states the \
-                     accounts' umask {mask:04o}"
-                ))
-            }
-            _ => None,
-        }
+    /// The umasks the protocol persona states by account: a session that runs as one of
+    /// them has it in place of the descriptor's, in the shell and the file transfers.
+    pub fn set_account_umasks(&mut self, masks: BTreeMap<String, u32>) {
+        self.account_umasks = masks;
     }
 
-    /// The file-creation mask of the shell engine.
-    pub fn umask(&self) -> Option<u32> {
+    /// The file-creation mask of a shell engine's session that runs as `login`.
+    pub fn umask_of(&self, login: &str) -> Option<u32> {
         match &self.engine {
-            Prepared::Shell { umask, .. } => Some(*umask),
+            Prepared::Shell { umask, .. } => {
+                Some(self.account_umasks.get(login).copied().unwrap_or(*umask))
+            }
             Prepared::Cli { .. } | Prepared::Cmd { .. } => None,
         }
     }
@@ -678,11 +674,17 @@ impl ConnRuntime {
                 }
                 let mut last = String::from("no login");
                 for login in candidates {
+                    let umask = self
+                        .cmd
+                        .account_umasks
+                        .get(&login)
+                        .copied()
+                        .unwrap_or(*umask);
                     let persona = ShellPersona {
                         facts: self.cmd.facts.clone(),
                         login,
                         cwd: cwd.clone(),
-                        umask: *umask,
+                        umask,
                         pid: None,
                     };
                     let params = SessionParams {

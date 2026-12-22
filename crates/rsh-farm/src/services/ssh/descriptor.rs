@@ -282,8 +282,8 @@ pub struct CommandLineSpec {
     /// Session limits (rsh-clishell `Limits`; its defaults when absent).
     #[serde(default)]
     pub limits: Option<rsh_clishell::Limits>,
-    /// Shell: file-creation mask, octal (`"0022"`). The SSH persona's `account_umask` takes
-    /// its place when it states one.
+    /// Shell: file-creation mask, octal (`"0022"`). The SSH persona's `account_umasks` take
+    /// its place for the accounts they name.
     #[serde(default)]
     pub umask: Option<String>,
     /// Shell: starting directory (the login's home when absent). Cmd: starting directory,
