@@ -232,6 +232,8 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
   and mail logins, padded or not) and hexadecimal text (digits together, or bytes a blank or a
   colon apart) are decoded once and read the same way, UTF-16LE included. A finding replaces
   the whole encoded run. A run of either with nothing protected inside is left as it is.
+  Decoded bytes are read stretch by stretch, so a name with accents keeps them whatever bytes
+  that are no text stand around it.
   An NTLM message is also read from where its marker stands inside a run, once for each of the
   four alignments, so the work grows with the length of the text and not with the number of
   markers in it.

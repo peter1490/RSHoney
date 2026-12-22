@@ -259,17 +259,18 @@ fn hex_runs(text: &str) -> Vec<(Range<usize>, Vec<u8>)> {
 }
 
 /// Decoded bytes as text, one byte for one: what cannot be read is a blank. NULs stay, for
-/// UTF-16LE.
+/// UTF-16LE. Read stretch by stretch, so that bytes that are no text before or after a name
+/// with accents do not take its accents with them.
 fn readable(decoded: &[u8]) -> Vec<u8> {
-    let utf8 = std::str::from_utf8(decoded).is_ok();
-    decoded
-        .iter()
-        .map(|&b| match b {
-            0 | 0x20..=0x7e => b,
-            0x80.. if utf8 => b,
+    let mut out = Vec::with_capacity(decoded.len());
+    for chunk in decoded.utf8_chunks() {
+        out.extend(chunk.valid().bytes().map(|b| match b {
+            0 | 0x20..=0x7e | 0x80.. => b,
             _ => b' ',
-        })
-        .collect()
+        }));
+        out.extend(std::iter::repeat_n(b' ', chunk.invalid().len()));
+    }
+    out
 }
 
 /// What the readings hold encoded, decoded and one run a line; `None` when nothing is.
@@ -949,7 +950,43 @@ mod tests {
         }
     }
 
+    /// A run often starts with characters that are not part of the message: what they decode
+    /// to is no text, and the name after it still is.
+    #[test]
+    fn a_name_with_accents_is_read_in_a_run_that_is_not_text_as_a_whole() {
+        let name = "rené-lefèvre";
+        // `////` decodes to bytes no text holds, `wMDA` to a lead byte with nothing after.
+        let around = ["", "AAAA", "////", "wMDA", "dXNlcg8k", "4oKs////"];
+        // Where the name falls in the three bytes of a group.
+        for lead in 0..3 {
+            let mut message = format!("{}{name} ok", "x".repeat(lead)).into_bytes();
+            while !message.len().is_multiple_of(3) {
+                message.push(b' ');
+            }
+            let message = STANDARD.encode(&message);
+            for before in around {
+                for after in around {
+                    let text = format!("{before}{message}{after}");
+                    let found = Reading::all(&text)
+                        .iter()
+                        .any(|r| !needle_spans(r.text(), &[name]).is_empty());
+                    assert!(found, "{text}");
+                }
+            }
+        }
+    }
+
     proptest! {
+        /// One byte read for each decoded, and the result is text.
+        #[test]
+        fn decoded_bytes_read_as_text_of_the_same_length(
+            bytes in proptest::collection::vec(any::<u8>(), 0..200)
+        ) {
+            let read = readable(&bytes);
+            prop_assert_eq!(read.len(), bytes.len());
+            prop_assert!(std::str::from_utf8(&read).is_ok());
+        }
+
         /// Fewer runs read nothing less: what decoding from any marker gives stands in what
         /// the runs decode to.
         #[test]
