@@ -255,5 +255,9 @@ shell prints for real commands is not verified here.
   dialect exists in the repository other than rsh-clishell's illustrative test fixture, which the
   farm never loads.
 - A command event is emitted when the command completes, not when it starts.
+- A client that vanishes without its FIN or RST reaching the node (a network cut; on macOS also a
+  reset lost over loopback) leaves its connection open until the persona's idle timeout (none in
+  the captured persona, as on the reference) or until the node stops. The input of an `exec` is
+  reported, and the actor's world saved, only then; a node that dies meanwhile loses both.
 - Credential events carry the secret in clear, as rsh-core and the HTTP service do.
 - `rsh-world` is not used at runtime. Facts come from the persona fact tree and the descriptor.
