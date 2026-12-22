@@ -1967,3 +1967,30 @@ impl HttpSession {
         event
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_json_password_of_digits_or_cut_short_is_read() {
+        let source = FieldSourceSpec::Json("password".to_owned());
+        let read = |body: &'static str| {
+            let view = HttpRequestView::new("POST", "/login").with_body(body);
+            field_value(&view, &source).map(|v| String::from_utf8_lossy(&v).into_owned())
+        };
+        assert_eq!(
+            read(r#"{"password": 48151623}"#).as_deref(),
+            Some("48151623")
+        );
+        // The body stops short: the client left.
+        assert_eq!(read(r#"{"password": 4815"#).as_deref(), Some("4815"));
+        assert_eq!(read(r#"{"password": "a\"b","x""#).as_deref(), Some("a\"b"));
+        assert_eq!(
+            read(r#"{"password": "correct-ho"#).as_deref(),
+            Some("correct-ho")
+        );
+        assert_eq!(read(r#"{"password": "#), None);
+        assert_eq!(read(r#"{"password": true}"#), None);
+    }
+}
