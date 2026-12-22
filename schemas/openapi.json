@@ -7868,6 +7868,13 @@
             },
             "type": "array"
           },
+          "not_stored": {
+            "description": "`set@version` left out for lack of room.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "sets": {
             "description": "Set versions written: the ones not published before.",
             "format": "uint64",
@@ -7877,7 +7884,8 @@
         },
         "required": [
           "sets",
-          "kept"
+          "kept",
+          "not_stored"
         ],
         "type": "object"
       },
@@ -10887,6 +10895,17 @@
           "provenance": {
             "$ref": "#/components/schemas/LabProvenance",
             "description": "What it was measured against."
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabWorkerRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The worker that reported it."
           }
         },
         "required": [
@@ -17848,6 +17867,17 @@
           "state": {
             "$ref": "#/components/schemas/LabJobState",
             "description": "State."
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabWorkerRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The worker that took it, and reported what follows."
           }
         },
         "required": [
@@ -17862,7 +17892,7 @@
         "type": "object"
       },
       "LabJobKind": {
-        "description": "What a lab job does.\n\n* `miss_replay`: Replay the raw request of a miss against the reference.\n* `session_replay`: Replay the recorded requests of a session against the reference.\n* `score`: Score a profile version (bytes and fingerprints; timing is not measured).\n* `drift`: Compare a published bundle with the answers of a reference build.",
+        "description": "What a lab job does.\n\n* `miss_replay`: Replay the raw request of a miss against the reference.\n* `session_replay`: Replay the recorded requests of a session against the reference.\n* `score`: Score a profile version on its bytes. Timing and fingerprints are not measured.\n* `drift`: Compare a published bundle with the answers of a reference build.",
         "enum": [
           "miss_replay",
           "session_replay",
@@ -18119,6 +18149,13 @@
             "description": "Requester.",
             "type": "string"
           },
+          "sets_not_stored": {
+            "description": "`set@version` the worker last published under this job that were not stored: there was\nno room (delete some), or the version already holds other content (the set needs a new\none).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "spec": {
             "$ref": "#/components/schemas/LabJobSpec",
             "description": "What it is about."
@@ -18141,13 +18178,13 @@
           "worker": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/LabWorkerId"
+                "$ref": "#/components/schemas/LabWorkerRef"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Worker key holding it."
+            "description": "The worker that holds it, or held it last: on a finished job, the one that reported it."
           }
         },
         "required": [
@@ -18357,6 +18394,17 @@
               "$ref": "#/components/schemas/ReplayedTransaction"
             },
             "type": "array"
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabWorkerRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The worker that took it, and reported what follows."
           }
         },
         "required": [
@@ -18780,6 +18828,25 @@
         "description": "LabWorker identifier: `lbw_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^lbw_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
+      },
+      "LabWorkerRef": {
+        "additionalProperties": false,
+        "description": "The lab worker behind a job and what it reported: the key, and its name at the time.",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/LabWorkerId",
+            "description": "The worker key."
+          },
+          "name": {
+            "description": "The key's name when the worker took the job.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
       },
       "LabWorkerView": {
         "description": "A worker key as served.",
@@ -20908,7 +20975,7 @@
           },
           "reference": {
             "default": null,
-            "description": "Reference build for a drift check (a lab reference name; default: the bundle's own).",
+            "description": "The reference build to compare with (a lab reference name): required for a drift\ncheck, refused for a score.",
             "type": [
               "string",
               "null"
@@ -23448,6 +23515,17 @@
               "null"
             ]
           },
+          "job": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabReplayId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The lab job that made it."
+          },
           "measured_at": {
             "$ref": "#/components/schemas/Timestamp",
             "description": "When."
@@ -23501,6 +23579,17 @@
               "boolean",
               "null"
             ]
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabWorkerRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The worker that reported it."
           }
         },
         "required": [
@@ -23837,6 +23926,17 @@
           "tier": {
             "description": "Tier (`exact`, `parametric`, `class`).",
             "type": "string"
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabWorkerRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The worker that reported it."
           }
         },
         "required": [
@@ -26910,6 +27010,17 @@
               "null"
             ]
           },
+          "job": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabReplayId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The lab job that made it."
+          },
           "layers": {
             "description": "Layers.",
             "items": {
@@ -26955,6 +27066,17 @@
           "verdict": {
             "$ref": "#/components/schemas/LabVerdict",
             "description": "LabVerdict."
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabWorkerRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The worker that reported it."
           }
         },
         "required": [
@@ -28310,8 +28432,13 @@
             "format": "double",
             "type": "number"
           },
+          "held_out": {
+            "default": false,
+            "description": "Kept out of the compilation. The sets that are not add up to the report's byte parity.",
+            "type": "boolean"
+          },
           "probes": {
-            "description": "Probes replayed.",
+            "description": "Probes compared.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -28322,7 +28449,7 @@
           },
           "verdict": {
             "$ref": "#/components/schemas/LabVerdict",
-            "description": "LabVerdict."
+            "description": "LabVerdict. `pass` needs probes, all of them identical."
           }
         },
         "required": [
@@ -52046,6 +52173,195 @@
           "timeout"
         ],
         "x-rsh-fields": "/api/v1/fields/listCorpora",
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/corpora/{set}": {
+      "delete": {
+        "description": "Removes a probe set the lab published, or one `version` of it: at most 2000 versions are kept, and a new one is not stored once they are. Refused while a queued or running measurement uses it. A lab worker publishes its sets again with its next job.\n\nRequires `deception.manage` (deception, admin).",
+        "operationId": "deleteCorpusSet",
+        "parameters": [
+          {
+            "description": "Set name.",
+            "in": "path",
+            "name": "set",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only this version (default: every version of the set).",
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The set is gone."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`, `in_use`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Delete a probe set",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "deception.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "in_use",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
         "x-rsh-implemented": true
       }
     },
@@ -77137,7 +77453,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "For `rsh-lab serve`. The key takes lab jobs, reads the bytes a job names and reports its result, and nothing else; the token is in this answer only. People only.\n\nRequires `admin.manage` (admin).",
+        "description": "For `rsh-lab serve`. The key takes lab jobs, reads the bytes a job names and reports its result, and nothing else. Whoever holds it can report results that were never measured, a clean drift check and a score included: keep it on the lab machine. If it is lost, revoke it (`revokeLabWorker`); what it reported carries its id, in `worker` on jobs and results and as `labworker:{id}` in the audit log. The token is in this answer only. People only.\n\nRequires `admin.manage` (admin).",
         "operationId": "createLabWorker",
         "requestBody": {
           "content": {

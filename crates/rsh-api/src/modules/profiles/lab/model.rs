@@ -60,7 +60,7 @@ api_enum! {
         MissReplay => "miss_replay",
         /// Replay the recorded requests of a session against the reference.
         SessionReplay => "session_replay",
-        /// Score a profile version (bytes and fingerprints; timing is not measured).
+        /// Score a profile version on its bytes. Timing and fingerprints are not measured.
         Score => "score",
         /// Compare a published bundle with the answers of a reference build.
         Drift => "drift",
@@ -971,7 +971,8 @@ pub struct NewMeasurement {
     pub version: String,
     /// What to measure.
     pub kind: MeasureKind,
-    /// Reference build for a drift check (a lab reference name; default: the bundle's own).
+    /// The reference build to compare with (a lab reference name): required for a drift
+    /// check, refused for a score.
     #[serde(default)]
     pub reference: Option<String>,
 }
