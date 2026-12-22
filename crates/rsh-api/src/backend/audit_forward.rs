@@ -16,6 +16,11 @@
 //!   the one before. A log that was restored, cut or rewritten stops the destination until an
 //!   administrator resets it, which sends the whole log again. The state is served on the
 //!   integration.
+//! * **A log that is broken itself.** Where a record does not follow the one before, a reset
+//!   alone stops at the same place. A reset that accepts the break at that record, with a
+//!   reason, sends it and what follows; the record carries `chain_break` (what was expected
+//!   there, who accepted it and why), so that the receiver keeps the gap. The acceptance is for
+//!   that record as it is: changed again, it stops the destination again.
 //! * Addresses are those outbound delivery may reach (`[delivery]`: `allow_networks`,
 //!   `deny_networks`, `ca_file`).
 //!
@@ -65,6 +70,31 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// How long the lease lasts without being renewed.
 const HELD_FOR: Duration = Duration::from_secs(120);
 
+/// Most breaks of one log an administrator can accept.
+pub const MAX_ACCEPTED_BREAKS: usize = 100;
+
+/// A record that does not follow the one before it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainBreak {
+    /// Its sequence number.
+    pub seq: u64,
+    /// Its hash, as found.
+    pub hash: Sha256Digest,
+}
+
+/// A break an administrator let the destination go past.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptedBreak {
+    /// The record, as it was when accepted.
+    pub at: ChainBreak,
+    /// Who accepted it.
+    pub by: String,
+    /// Why.
+    pub reason: String,
+    /// When.
+    pub accepted_at: Timestamp,
+}
+
 /// Where a destination stands.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuditCursor {
@@ -83,6 +113,12 @@ pub struct AuditCursor {
     /// Why nothing more is sent until the destination is reset.
     #[serde(default)]
     pub stopped: Option<String>,
+    /// The record it stopped at, when the log itself does not continue there.
+    #[serde(default)]
+    pub broken: Option<ChainBreak>,
+    /// The breaks it goes past.
+    #[serde(default)]
+    pub accepted: Vec<AcceptedBreak>,
 }
 
 /// Longest problem kept: it can quote the destination.
@@ -99,6 +135,8 @@ impl AuditCursor {
             retry_at: None,
             problem: None,
             stopped: None,
+            broken: None,
+            accepted: Vec::new(),
         }
     }
 }
@@ -218,6 +256,42 @@ fn line(r: &AuditRecord) -> Value {
 
 fn backoff(failures: u32) -> Duration {
     Duration::from_secs(1u64.checked_shl(failures).unwrap_or(u64::MAX)).min(MAX_BACKOFF)
+}
+
+/// How many of `records` may be sent after the record `(seq, hash)`, and their lines: each
+/// follows the one before, or is a break that was accepted, and says so.
+fn sendable(
+    records: &[AuditRecord],
+    mut after: (u64, Sha256Digest),
+    accepted: &[AcceptedBreak],
+) -> Vec<Value> {
+    let mut lines = Vec::new();
+    for r in records {
+        let mut v = line(r);
+        if r.seq != after.0.saturating_add(1) || r.prev_hash != after.1 {
+            let Some(a) = accepted
+                .iter()
+                .find(|a| a.at.seq == r.seq && a.at.hash == r.hash)
+            else {
+                break;
+            };
+            if let Some(m) = v.as_object_mut() {
+                m.insert(
+                    "chain_break".into(),
+                    json!({
+                        "expected_seq": after.0.saturating_add(1),
+                        "expected_prev_hash": after.1,
+                        "accepted_by": a.by,
+                        "accepted_at": a.accepted_at,
+                        "reason": a.reason,
+                    }),
+                );
+            }
+        }
+        after = (r.seq, r.hash);
+        lines.push(v);
+    }
+    lines
 }
 
 /// `host` and `port` of `tls://host:port`.
@@ -373,23 +447,20 @@ impl StoreAuditForwarder {
                 break;
             }
             // Only what follows what was sent goes out.
-            let mut next = (cursor.seq, cursor.hash);
-            let follows = records
-                .iter()
-                .take_while(|r| {
-                    let follows = r.seq == next.0.saturating_add(1) && r.prev_hash == next.1;
-                    if follows {
-                        next = (r.seq, r.hash);
-                    }
-                    follows
-                })
-                .count();
-            if let Some(broken) = records.get(follows).filter(|_| follows == 0) {
-                let why = format!("the chain does not continue at record {}", broken.seq);
+            let lines = sendable(&records, (cursor.seq, cursor.hash), &cursor.accepted);
+            if let Some(broken) = records.first().filter(|_| lines.is_empty()) {
+                let why = format!(
+                    "the chain does not continue at record {}: a reset that accepts the break \
+                     there sends it and what follows",
+                    broken.seq
+                );
+                cursor.broken = Some(ChainBreak {
+                    seq: broken.seq,
+                    hash: broken.hash,
+                });
                 return self.stop(ports, &key, revision, cursor, why).await;
             }
-            records.truncate(follows);
-            let lines: Vec<Value> = records.iter().map(line).collect();
+            records.truncate(lines.len());
             let taken = match i.endpoint.as_deref() {
                 Some(e) if e.starts_with("https://") => {
                     self.https(ports, i, e, &records, &lines).await

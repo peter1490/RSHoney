@@ -396,6 +396,60 @@ async fn a_restored_or_rewritten_log_stops_the_destination_until_it_is_reset() {
         problem.contains("does not continue at record 11"),
         "{problem}"
     );
+    assert_eq!(shown["broken_at"], 11, "{shown}");
+
+    // What follows the break leaves once it is accepted, there and nowhere else.
+    let reset = async |body: Value| {
+        w.h.post(&format!("{INT}/{id}/audit-forwarding/reset"), &admin, body)
+            .await
+    };
+    let r = reset(json!({"reason": "seen", "accept_break_at": 5})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    let r = reset(json!({"reason": "record 11 was altered", "accept_break_at": 11})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    w.h.contract().check("resetAuditForwarding", &r);
+    assert_eq!(r.json["audit_forwarding"]["accepted_breaks"], json!([11]));
+    w.pass(&lease).await;
+    let got: Vec<Value> = net
+        .receiver
+        .take()
+        .iter()
+        .flat_map(|g| lines(&g.body))
+        .collect();
+    let seqs: Vec<u64> = got.iter().map(|r| r["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, (1..=12).collect::<Vec<_>>());
+    let marked: Vec<&Value> = got.iter().filter(|r| !r["chain_break"].is_null()).collect();
+    assert_eq!(marked.len(), 1, "{marked:?}");
+    let mark = &marked[0]["chain_break"];
+    assert_eq!(marked[0]["seq"], 11);
+    assert_eq!(mark["expected_seq"], 11);
+    assert_eq!(mark["expected_prev_hash"], got[9]["hash"]);
+    assert_eq!(mark["accepted_by"], "user:ada");
+    assert_eq!(mark["reason"], "record 11 was altered");
+    assert_eq!(state().await["stopped"], false);
+    assert!(
+        backend
+            .audit_log()
+            .after(0, 1000)
+            .await
+            .unwrap()
+            .iter()
+            .any(|a| a.action == "integrations.audit_forwarding.reset"
+                && serde_json::to_string(a)
+                    .unwrap()
+                    .contains("\"accept_break_at\":11"))
+    );
+
+    // Changed again, the same record stops the destination again.
+    let mut again = all[..12].to_vec();
+    again[10].prev_hash = Sha256Digest([9; 32]);
+    again[10].hash = Sha256Digest([7; 32]);
+    *tail.0.lock() = again;
+    let r = reset(json!({"reason": "once more"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    w.pass(&lease).await;
+    assert_eq!(sent(), (1..=10).collect::<Vec<_>>());
+    assert_eq!(state().await["broken_at"], 11);
 }
 
 #[tokio::test]

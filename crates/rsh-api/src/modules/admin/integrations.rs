@@ -25,7 +25,9 @@ use serde_json::json;
 
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
-use crate::backend::audit_forward::AuditCursor;
+use crate::backend::audit_forward::{
+    AcceptedBreak, AuditCursor, MAX_ACCEPTED_BREAKS,
+};
 use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::IntegrationId;
@@ -207,6 +209,13 @@ pub struct ForwardingStatus {
     /// Nothing more is sent until the destination is reset: the log no longer continues what
     /// was sent.
     pub stopped: bool,
+    /// The record it stopped at because the log itself does not continue there: what a reset
+    /// may accept (`accept_break_at`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken_at: Option<u64>,
+    /// Records whose break was accepted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_breaks: Vec<u64>,
 }
 
 impl From<&AuditCursor> for ForwardingStatus {
@@ -217,6 +226,8 @@ impl From<&AuditCursor> for ForwardingStatus {
             failures: c.failures,
             problem: c.problem.clone(),
             stopped: c.stopped.is_some(),
+            broken_at: c.broken.as_ref().map(|b| b.seq),
+            accepted_breaks: c.accepted.iter().map(|a| a.at.seq).collect(),
         }
     }
 }
@@ -227,6 +238,10 @@ impl From<&AuditCursor> for ForwardingStatus {
 pub struct AuditForwardingReset {
     /// Why (1–500 characters).
     pub reason: String,
+    /// Accept that the log does not continue at this record (`broken_at` of the status): it and
+    /// what follows are sent, marked as a break. Without it a broken log stops there again.
+    #[serde(default)]
+    pub accept_break_at: Option<u64>,
 }
 
 /// `view` with where its audit forwarding stands, for a destination that forwards.
@@ -630,23 +645,48 @@ pub(super) async fn reset_forwarding(
     let cursors = ctx.port::<dyn Repository<AuditCursor>>()?;
     let key = id.to_string();
     let before = cursors.get(&key).await?;
+    let mut next = AuditCursor::beginning();
+    if let Some(v) = &before {
+        next.accepted.clone_from(&v.value.accepted);
+    }
+    if let Some(seq) = body.accept_break_at {
+        let broken = before
+            .as_ref()
+            .and_then(|v| v.value.broken.clone())
+            .filter(|b| b.seq == seq)
+            .ok_or_else(|| {
+                ApiError::new(ErrorCode::Conflict).detail(
+                    "forwarding has not stopped at a break at that record: see `broken_at`",
+                )
+            })?;
+        next.accepted.retain(|a| a.at.seq != seq);
+        if next.accepted.len() >= MAX_ACCEPTED_BREAKS {
+            return Err(ApiError::new(ErrorCode::Conflict)
+                .detail("too many breaks of this log were accepted already"));
+        }
+        next.accepted.push(AcceptedBreak {
+            at: broken,
+            by: ctx.principal().id.clone(),
+            reason: body.reason.trim().to_owned(),
+            accepted_at: ctx.now(),
+        });
+    }
     ctx.audit_write(
         AuditEvent::object(KIND, id)
             .action("integrations.audit_forwarding.reset")
             .detail(json!({
                 "reason": body.reason.trim(),
+                "accept_break_at": body.accept_break_at,
                 "was": before.as_ref().map(|b| ForwardingStatus::from(&b.value)),
             })),
     )
     .await?;
     match before {
         Some(v) => {
-            cursors
-                .update(&key, v.revision, AuditCursor::beginning())
-                .await?;
+            cursors.update(&key, v.revision, next).await?;
         }
         None => {
-            cursors.insert(&key, AuditCursor::beginning()).await?;
+            cursors.insert(&key, next).await?;
         }
     }
     let out = with_forwarding(Some(&cursors), IntegrationView::of(&cur)).await?;

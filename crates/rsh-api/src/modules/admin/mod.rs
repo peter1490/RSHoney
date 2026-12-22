@@ -218,7 +218,8 @@ fn integration_routes(r: &mut Registrar) {
             "A destination is stopped when the log no longer continues what was sent to it (a \
              restore, a cut, a rewrite): see `audit_forwarding` on the integration. A reset \
              sends every record of the log as it is stored now, so the receiver sees what \
-             changed.",
+             changed. Where the stored log itself does not continue (`broken_at`), \
+             `accept_break_at` sends that record and what follows, marked `chain_break`.",
         )
         .path_param::<IntegrationId>("id", iid)
         .body::<i::AuditForwardingReset>()

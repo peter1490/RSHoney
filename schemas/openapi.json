@@ -4474,6 +4474,16 @@
         "additionalProperties": false,
         "description": "The body of `resetAuditForwarding`.",
         "properties": {
+          "accept_break_at": {
+            "default": null,
+            "description": "Accept that the log does not continue at this record (`broken_at` of the status): it and\nwhat follows are sent, marked as a break. Without it a broken log stops there again.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "reason": {
             "description": "Why (1–500 characters).",
             "type": "string"
@@ -14516,6 +14526,24 @@
       "ForwardingStatus": {
         "description": "Where the audit log stands with one destination.",
         "properties": {
+          "accepted_breaks": {
+            "description": "Records whose break was accepted.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "broken_at": {
+            "description": "The record it stopped at because the log itself does not continue there: what a reset\nmay accept (`accept_break_at`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "failures": {
             "description": "Failures since the last success.",
             "format": "uint32",
@@ -39711,7 +39739,7 @@
     },
     "/api/v1/admin/integrations/{id}/audit-forwarding/reset": {
       "post": {
-        "description": "A destination is stopped when the log no longer continues what was sent to it (a restore, a cut, a rewrite): see `audit_forwarding` on the integration. A reset sends every record of the log as it is stored now, so the receiver sees what changed.\n\nRequires `admin.manage` (admin).",
+        "description": "A destination is stopped when the log no longer continues what was sent to it (a restore, a cut, a rewrite): see `audit_forwarding` on the integration. A reset sends every record of the log as it is stored now, so the receiver sees what changed. Where the stored log itself does not continue (`broken_at`), `accept_break_at` sends that record and what follows, marked `chain_break`.\n\nRequires `admin.manage` (admin).",
         "operationId": "resetAuditForwarding",
         "parameters": [
           {
