@@ -27,7 +27,7 @@ use rsh_core::{ExposureClass, Severity};
 use rsh_store::StoreError;
 use rsh_store::state::model::{
     Actor, ActorLink, Alert, AlertStatus, Campaign, CampaignStatus, Feed, Honeytoken, Indicator,
-    ObjectKind, ObjectRecord, Tlp, TokenState, TokenTrip, kind as model,
+    ObjectKind, ObjectRecord, Setting, Tlp, TokenState, TokenTrip, kind as model,
 };
 use rsh_store::state::{
     AlertDetails, Cond, Entity, FindingRow, ListQuery, SessionRow, SourceLinkRow, SqlValue,
@@ -42,8 +42,54 @@ use super::mapping::{
     ActorSpec, AlertSpec, CLUSTER_REVISION_TAG, CampaignSpec, DocPut, FeedRef, IndicatorSpec,
     LinkSpec, MAX_TAGS, ObjectSpec, Projection, TripSpec, doc_of, projections,
 };
-use crate::records::Derived;
+use crate::records::{Derived, PlacementInfo};
 use crate::sinks::{DerivedStore, SinkError, SinkPolicy};
+
+/// Key prefix of the rows where the API lists a token's placements, `placement-of/<token
+/// uuid>` in `settings` (`rsh-api`, `backend/projections.rs`).
+const PLACEMENT_INDEX: &str = "placement-of/";
+
+/// The placements of a token, as the API indexes them (no token value).
+#[derive(Debug, Serialize, Deserialize)]
+struct Placed {
+    placements: Vec<PlacedOn>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PlacedOn {
+    placement_id: String,
+    decoy_id: Option<String>,
+    location: String,
+    method: String,
+    session_id: Option<String>,
+}
+
+/// Writes into a trip's detail where its token was planted: every placement under `placed`,
+/// and `planted` (decoy, location) only when there is exactly one, so that the trip never
+/// guesses which copy of the value was used.
+fn name_placement(detail: &mut Value, token: &str, placed: &Placed) {
+    let Value::Object(map) = detail else {
+        return;
+    };
+    map.insert("placed".into(), json!(placed));
+    if map.get("planted").is_some_and(|p| !p.is_null()) || placed.truncated {
+        return;
+    }
+    if let [one] = placed.placements.as_slice() {
+        map.insert(
+            "planted".into(),
+            json!(PlacementInfo {
+                honeytoken_id: Some(token.to_owned()),
+                decoy_id: one.decoy_id.clone(),
+                session_id: one.session_id.clone(),
+                planted_in: Some(one.location.clone()),
+                campaign: None,
+            }),
+        );
+    }
+}
 
 /// Read-merge-write attempts on a row before reporting contention (retryable).
 const ROW_ATTEMPTS: usize = 8;
@@ -1003,6 +1049,24 @@ impl StoreDerivedSink {
         })
     }
 
+    /// Where the API says `token` was planted; `None` when it lists nothing (or nothing
+    /// readable, which is logged and does not hold the trip back).
+    async fn placed(&self, token: Id<core::Honeytoken>) -> Result<Option<Placed>, StoreError> {
+        let key = format!("{PLACEMENT_INDEX}{}", token.uuid());
+        let q = ListQuery::new(1).when(Cond::Eq("key".into(), SqlValue::Text(key)));
+        let Some(row) = self.state.list::<Setting>(&q).await?.items.pop() else {
+            return Ok(None);
+        };
+        match serde_json::from_value::<Placed>(row.record.value) {
+            Ok(p) if !p.placements.is_empty() => Ok(Some(p)),
+            Ok(_) => Ok(None),
+            Err(e) => {
+                tracing::warn!(token = %token, error = %e, "placement index does not read");
+                Ok(None)
+            }
+        }
+    }
+
     async fn trip(&self, s: &TripSpec) -> Result<RowOutcome, StoreError> {
         let token = match s.token {
             Some(id) => self.state.get::<Honeytoken>(id).await?,
@@ -1022,13 +1086,17 @@ impl StoreDerivedSink {
         };
         let mut outcome = RowOutcome::Unchanged;
         if self.state.get::<TokenTrip>(id).await?.is_none() {
+            let mut detail = s.detail.clone();
+            if let Some(placed) = self.placed(token_id).await? {
+                name_placement(&mut detail, &token_id.to_string(), &placed);
+            }
             let row = TokenTrip {
                 id,
                 token_id,
                 tripped_at,
                 source_ip: s.source_ip,
                 event_key: s.event_key.clone(),
-                detail: s.detail.clone(),
+                detail,
             };
             match self.state.create(self.actor_name(), &row).await {
                 Ok(_) => outcome = RowOutcome::Written,
@@ -1751,5 +1819,78 @@ mod tests {
             .unwrap();
         let again = state.list::<TokenTrip>(&ListQuery::new(10)).await.unwrap();
         assert_eq!(again.items.len(), 1);
+    }
+
+    /// The API lists where a token was planted (`placement-of/<token uuid>`): the trip names
+    /// the decoy and the file when there is one place, and only lists them when there are two.
+    #[tokio::test]
+    async fn a_trip_names_where_its_token_was_planted() {
+        let env: Arc<dyn Env> = Arc::new(TestEnv::new(1_797_000_000, 9));
+        let state: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new(env.clone()));
+        let docs = DocStore::new(
+            Arc::new(MemoryCasActorStateStore::new(env.clone())),
+            4,
+            DocRetention::default(),
+        );
+        let sink = StoreDerivedSink::new(
+            docs,
+            state.clone(),
+            DerivedMappingConfig::default(),
+            crate::sinks::SinkPolicy::default(),
+        );
+        let placed = |ids: &[&str]| {
+            json!({"placements": ids.iter().map(|d| json!({
+                "placement_id": format!("plc_{d}"),
+                "decoy_id": format!("dcy_{d}"),
+                "location": format!("/srv/{d}/.env"),
+                "method": "planted",
+                "session_id": null,
+            })).collect::<Vec<_>>()})
+        };
+        let mut rows = Vec::new();
+        for (n, ids) in [(11u32, &["one"][..]), (12, &["a", "b"][..])] {
+            let token = Honeytoken {
+                id: Id::generate(env.as_ref()),
+                kind: "illustrative-demo-api-key".into(),
+                label: "demo".into(),
+                decoy_id: None,
+                placement: Some(format!("minter:{n}")),
+                fingerprint: format!("fp-{n}"),
+                state: TokenState::Planted,
+            };
+            state.create("test", &token).await.unwrap();
+            let index = Setting {
+                id: Id::generate(env.as_ref()),
+                key: format!("{PLACEMENT_INDEX}{}", token.id.uuid()),
+                value: placed(ids),
+            };
+            state.create("test", &index).await.unwrap();
+            rows.push(token.id);
+        }
+        sink.write(&[
+            trip("illustrative-demo-api-key", 11, 1),
+            trip("illustrative-demo-api-key", 12, 2),
+        ])
+        .await
+        .unwrap();
+        let trips = state
+            .list::<TokenTrip>(&ListQuery::new(10))
+            .await
+            .unwrap()
+            .items;
+        let of = |id| {
+            trips
+                .iter()
+                .find(|t| t.record.token_id == id)
+                .map(|t| t.record.detail.clone())
+                .unwrap()
+        };
+        let one = of(rows[0]);
+        assert_eq!(one["planted"]["decoy_id"], json!("dcy_one"));
+        assert_eq!(one["planted"]["planted_in"], json!("/srv/one/.env"));
+        assert_eq!(one["placed"]["placements"][0]["method"], json!("planted"));
+        let two = of(rows[1]);
+        assert!(two["planted"].is_null(), "never a guess: {two}");
+        assert_eq!(two["placed"]["placements"].as_array().unwrap().len(), 2);
     }
 }

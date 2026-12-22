@@ -137,6 +137,24 @@ pub const HANDOFFS: &[Handoff] = &[
         "rsh-workers/src/sinks/store/derived.rs",
         "get::<AlertDetails>",
     ),
+    read(
+        "persona",
+        "personas for the farm nodes (the signed node catalogue)",
+        "rsh-api/src/modules/fleet/delivery.rs",
+        "repo_of::<Persona>",
+    ),
+    read(
+        "profile_version",
+        "profile releases for the farm nodes (the signed node catalogue)",
+        "rsh-api/src/modules/fleet/delivery.rs",
+        "repo_of::<ProfileVersion>",
+    ),
+    read(
+        "placement",
+        "where honeytokens are planted, which the pipeline writes into their trips",
+        "rsh-workers/src/sinks/store/derived.rs",
+        "PLACEMENT_INDEX",
+    ),
     // Not taken up yet.
     unread("alert_rule", "rules for the alert engine"),
     unread("suppression", "suppressions for the alert engine"),
@@ -152,9 +170,7 @@ pub const HANDOFFS: &[Handoff] = &[
         "the allow-list; this API applies it to what it serves, the pipeline's publisher \
          reads its own file",
     ),
-    unread("persona", "personas for the nodes"),
     unread("table:PersonaRow", "personas, typed"),
-    unread("profile_version", "profile releases for the nodes"),
     unread("table:ProfileRow", "profile releases, typed"),
     unread("table:DecoyRow", "decoys, typed"),
     unread("table:SensorRow", "sensors, typed"),
@@ -165,10 +181,6 @@ pub const HANDOFFS: &[Handoff] = &[
     unread(
         "gate_override",
         "fidelity gate overrides for the release pipeline",
-    ),
-    unread(
-        "placement",
-        "where honeytokens are planted, for the pipeline",
     ),
     unread("generated_world", "world content for the nodes"),
     unread("table:ApiKey", "API keys, typed"),
