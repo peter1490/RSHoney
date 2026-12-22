@@ -212,6 +212,15 @@ function Enforcement({ view }: { view: RetentionView }) {
   );
 }
 
+/**
+ * What kind of pass it was. A pass that ran to delete may have failed before deleting anything,
+ * so "deleted" is said of the counts only.
+ */
+function passResult(pass: NonNullable<RetentionView['last_pass']>): string {
+  if (pass.counted_only) return 'Only counted: nothing was deleted';
+  return pass.problems.length > 0 ? 'Ran to delete, and reported problems' : 'Ran to delete';
+}
+
 /** `last_pass`: what the last expiry pass deleted, or only counted. */
 function LastPass({ view }: { view: RetentionView }) {
   const now = useNowTicking();
@@ -230,14 +239,12 @@ function LastPass({ view }: { view: RetentionView }) {
           label="Last expiry pass"
           items={[
             ['Finished', <When key="f" at={pass.finished_at} now={now} />],
-            ['Result', pass.counted_only ? 'Only counted: nothing was deleted' : 'Deleted'],
+            ['Result', passResult(pass)],
             [`Events ${said}`, formatInt(pass.counts.events)],
             [`Attempted-credential records ${said}`, formatInt(pass.counts.credential_records)],
             [`Packet captures ${said}`, formatInt(pass.counts.captures)],
-            [
-              'Stopped by a per-run limit',
-              pass.counts.more ? 'Yes: there is more than this pass took' : 'No',
-            ],
+            // `more`: a per-run limit, but also a pass that failed or was overtaken.
+            ['Left some for a later pass', pass.counts.more ? 'Yes' : 'No'],
             ['What cases keep', pass.held ? 'Left out' : 'No case was keeping anything'],
             [
               'Problems',

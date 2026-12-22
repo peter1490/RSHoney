@@ -206,10 +206,10 @@ describe('Retention', () => {
     await retentionPage();
     expect(screen.getByText('Enforced')).toHaveAttribute('data-tone', 'success');
     const pass = screen.getByLabelText('Last expiry pass', { selector: 'dl' });
-    expect(valueOf(pass, 'Result')).toHaveTextContent('Deleted');
+    expect(valueOf(pass, 'Result')).toHaveTextContent(/^Ran to delete$/);
     expect(valueOf(pass, 'Events deleted')).toHaveTextContent('1,843');
     expect(valueOf(pass, 'Attempted-credential records deleted')).toHaveTextContent('212');
-    expect(valueOf(pass, 'Stopped by a per-run limit')).toHaveTextContent('No');
+    expect(valueOf(pass, 'Left some for a later pass')).toHaveTextContent('No');
     expect(valueOf(pass, 'What cases keep')).toHaveTextContent('Left out');
     expect(valueOf(pass, 'Problems')).toHaveTextContent('None reported');
     expect(screen.queryByRole('list', { name: 'What this answer shows' })).toBeNull();
@@ -262,7 +262,9 @@ describe('Retention', () => {
     const pass = screen.getByLabelText('Last expiry pass', { selector: 'dl' });
     expect(valueOf(pass, 'Problems')).toHaveTextContent('events: the delete did not finish');
     expect(valueOf(pass, 'What cases keep')).toHaveTextContent('No case was keeping anything');
-    expect(valueOf(pass, 'Stopped by a per-run limit')).toHaveTextContent('Yes');
+    // The server sets `more` for a failed pass too: no limit is blamed, and nothing is "Deleted".
+    expect(valueOf(pass, 'Left some for a later pass')).toHaveTextContent(/^Yes$/);
+    expect(valueOf(pass, 'Result')).toHaveTextContent(/^Ran to delete, and reported problems$/);
     expect(screen.getByText('This pass ran before the last change of the settings.')).toBeVisible();
   });
 

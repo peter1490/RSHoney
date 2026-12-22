@@ -3,6 +3,7 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '@/api';
 import { capabilityList } from '@/api/mock/capabilities';
 import type { CaseView } from '@/api/schemas';
 import { paths } from '@/app/paths';
@@ -107,6 +108,36 @@ describe('A request to lift a legal hold', () => {
     await router.navigate(paths.case(held.id));
     const region = await screen.findByRole('region', { name: 'Evidence and legal hold' });
     await waitFor(() => expect(region).toHaveTextContent('Not on hold'));
+  });
+
+  it('leaves the case shown as held when the execution fails', async () => {
+    const user = userEvent.setup();
+    const { runtime, held, change } = await filed({ approve: true });
+    const call = runtime.transport.call.bind(runtime.transport);
+    vi.spyOn(runtime.transport, 'call').mockImplementation(((...args: Parameters<typeof call>) =>
+      args[0] === 'executeAdminChange'
+        ? Promise.reject(
+            new ApiError({
+              status: 503,
+              code: 'unavailable',
+              title: 'Unavailable',
+              detail: 'the stored objects could not be released: the hold stays',
+              operationId: 'executeAdminChange',
+            }),
+          )
+        : call(...args)) as typeof call);
+    const { router } = renderApp({ path: paths.adminChange(change.id), runtime });
+    const decision = await screen.findByRole('group', { name: 'Decision' });
+    await user.click(within(decision).getByRole('button', { name: 'Execute' }));
+    const confirm = await screen.findByRole('dialog');
+    await user.click(within(confirm).getByRole('button', { name: /Execute/ }));
+    const notifications = screen.getByRole('region', { name: 'Notifications' });
+    await waitFor(() => expect(notifications).toHaveTextContent('the hold stays'));
+    expect(await panel()).toHaveTextContent(/On legal hold since/);
+    expect(await panel()).not.toHaveTextContent('Not on legal hold');
+    await router.navigate(paths.case(held.id));
+    const region = await screen.findByRole('region', { name: 'Evidence and legal hold' });
+    expect(region).toHaveTextContent(/On hold since/);
   });
 
   it('cannot be executed on a server that can hold no evidence, and says why', async () => {
