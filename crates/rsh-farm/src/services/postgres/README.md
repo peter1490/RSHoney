@@ -67,7 +67,7 @@ actor_state:                            # optional: tables an actor creates
   errors: { exists: duplicate_table, unknown_type: undefined_type, full: out_of_space }
   exists_notice: { fields: [[S, NOTICE], [C, "42P07"], [M, "... {name} ..."]] }
   drop_missing_notice: { fields: [[S, NOTICE], [C, "00000"], [M, "... {name} ..."]] }
-bridge: { event_queue: 1024, cancel_grace_ms: 2000 }
+bridge: { event_queue: 1024, cancel_grace_ms: 2000, credential_wait_ms: 1000 }
 ```
 
 Error answers get the variables `name` (the first literal target the classifier found: path,

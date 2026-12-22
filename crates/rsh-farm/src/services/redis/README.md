@@ -44,6 +44,8 @@ keyspace:                             # required
   max_saved_bytes: 262144             #   largest saved keyspace (larger: not saved, reported)
 capture:                              # node side, not visible to the client (defaults shown)
   event_queue: 1024                   #   events queued to the bus; beyond: dropped and counted
+  credential_wait_ms: 1000            #   longest wait for room in that queue before the next
+                                      #   command (64 more slots are for credential events)
   max_queued_bytes: 33554432          #   captured content waiting to be stored
   max_file_bytes: 16777216            #   would-be dump file kept (also capped by the persona)
 basis: synthetic                      # exact | class | degraded | synthetic (event labelling)

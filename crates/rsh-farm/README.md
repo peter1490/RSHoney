@@ -346,13 +346,32 @@ of the statement, header or line stays readable. What no event reports (a line c
 `Basic` value that is not base64, a payload in the place of a password, anything past a limit)
 stays as sent: it is evidence.
 
-Where a reported password is cut: a SQL statement that writes it, and the targets, names and
-command lines taken from it (TDS also the parameter that stands for `@p`); the fields of an
-HTTP request that repeat it, including the password of a `user:password@` URL, which is
-reported as a `url_userinfo` credential first; the authentication lines of an anomaly excerpt
-(IMAP, POP3, FTP), held until the command reports; RDP excerpt bytes, as text or UTF-16LE.
-The LDAP and SMTP engines hide the passwords of their own events: the farm cuts nothing
-there.
+Where a reported password is cut, always where it was read:
+
+* **SQL** (PostgreSQL, MySQL, TDS): in the statement that writes it, and in the targets, names
+  and command lines taken from it (one that is the password whole is cut, unless the request
+  also writes that literal as something else). A TDS call: the argument it was read from, not
+  every argument with the same text. A string continued over lines or comments is one
+  password. A part of a concatenation (`'a' || 'b'`, `CONCAT(…)`) is reported by nothing and
+  cut nowhere. `password=@p`, with `@p` a variable of the request, names no password.
+* **HTTP**: the `Authorization` and `Proxy-Authorization` credentials, the password of a
+  `user:password@` URL (reported percent-decoded, as a `url_userinfo` credential), and the
+  header, query parameter or cookie the profile reads a password from. The same text anywhere
+  else stays: it is what the client sent as something else. So does the same base64 in
+  `X-Auth`, in a cookie the profile does not name, or in any other field.
+* The authentication lines of an anomaly excerpt (IMAP, POP3, FTP), held until the command
+  reports; RDP excerpt bytes, as text or UTF-16LE.
+
+The LDAP and SMTP engines hide the passwords of their own events: the farm cuts nothing there.
+
+**Credentials under load.** A password is cut only once its credential event has a place. A
+service event queue keeps 64 slots past `event_queue` for credential events alone, and the
+PostgreSQL, MySQL and Redis engines wait for room, at most `credential_wait_ms` (1000 by
+default, `bridge` or `capture` section of the service descriptor), before they take the next
+command: a flood is slowed instead of losing evidence. A credential event that still finds no
+room, or that the sink refuses, is dropped and counted, reports nothing, and its password is
+cut from no other event. Residual: a sink that refuses an event after the queue took it loses
+a password the engine has already cut from its own record.
 
 Apart from that rule, the `Emitter` redacts every event: any honey password of the decoy's
 persona accounts (enabled or not) is replaced by `[redacted]` wherever it occurs as a

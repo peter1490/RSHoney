@@ -18,6 +18,12 @@ pub async fn serve_connection(
 
 pub trait RedisHandler: Send + Sync + 'static {
     fn on_event(&self, conn: &ConnInfo, event: &RedisEvent);
+    /// A credential event: `false` when it could not be kept, and the engine then cuts its
+    /// password from nothing. Default: `on_event`, kept.
+    fn on_credential(&self, conn: &ConnInfo, event: &RedisEvent) -> bool;
+    /// Awaited before the next message, within a bound: a caller whose queue is full slows
+    /// the client here instead of dropping credentials. Default: at once.
+    fn wait_for_room(&self) -> BoxFuture<'_, ()>;
     fn auth_policy(&self) -> &dyn rsh_base::AuthPolicy;          // service name "redis"
     fn store(&self) -> &keyspace::Store;                          // shared by all connections of a decoy
     fn persistence_sink(&self) -> &dyn PersistenceSink;
@@ -191,7 +197,7 @@ Every `RedisEvent` has `seq`, `elapsed_ms` and a typed, serde-serialisable `kind
 - **Credentials:** `Credential` (`rsh_base::CapturedCredential` with mechanism `password`, the `PasswordOnly` or `UserPassword` form, `via` and the decision). Logins have `via` `auth` or `hello` and the policy's verdict. Every other password a command line carries is a credential too, always with decision reject (nothing was checked), `via` naming where it was: `ACL SETUSER` rules (also in selectors; `#hash` as a hash), `CONFIG SET requirepass/masterauth/tls-*-key-file-pass`, `MIGRATE` `AUTH`/`AUTH2`, `SENTINEL SET … auth-pass` and `SENTINEL CONFIG SET sentinel-pass`, an `AUTH`/`HELLO` that was not carried out, and any of these wrapped in `ACL DRYRUN`, `COMMAND GETKEYS` or a `redis.call` of an `EVAL`, `SCRIPT LOAD` or `FUNCTION LOAD` script, with a literal or an `ARGV`/`KEYS` argument (`via` shows the wrappers). At most `max_recorded_args` of one command line.
 - **Commands:** `Command` for every command, carrying:
   - the name exactly as sent, since casing is fingerprint material;
-  - `Arg`s: text or hex up to `max_recorded_arg`, and a SHA-256 when the argument is longer. **only what a `Credential` event reports is cut out, and nothing else**: the secret's own bytes become `[redacted]` (length kept), so the rest of a script or rule stays readable, and a secret past the limit stays where it was sent;
+  - `Arg`s: text or hex up to `max_recorded_arg`, and a SHA-256 when the argument is longer. **only what a `Credential` event reports is cut out, and nothing else**: the secret's own bytes become `[redacted]` (length kept), so the rest of a script or rule stays readable, and a secret past the limit stays where it was sent. A password whose credential `on_credential` did not keep stays too. The credentials of a command other than the login it carries out are reported before it runs; inside an open `MULTI`, every password reported is cut, however many;
   - `argc`, `inline`, `pipelined`, `db`, `authenticated` and the outcome.
 - **Abuse:** `Persistence`, `ConfigSet`, `ReplicationRequest`, `ModuleLoad`, `Script`, `Admin`, `Monitor`, `Subscribe`, `Publish`.
 - **Misses and errors:** `Miss`, `ProtocolError` (with the first 64 bytes of the offending input), `Anomaly` (`ReplicaSync`, `PayloadLimit`, `ReplicaLagged`, `StateFull` among the kinds).

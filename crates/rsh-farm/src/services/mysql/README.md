@@ -53,7 +53,7 @@ captured:                               # statements that would touch the host
 limits:
   max_statements: 200                   # COM_QUERY, COM_STMT_PREPARE/EXECUTE, …
   statements_exceeded_error: too_many_statements    # persona error key; the session then ends
-bridge: { event_queue: 1024, cancel_grace_ms: 2000 }
+bridge: { event_queue: 1024, cancel_grace_ms: 2000, credential_wait_ms: 1000 }
 server:                                 # optional: what one server process keeps
   first_connection_id: 9                # first connection id after a start; each connection
                                         # takes the next (absent: the persona's range)
