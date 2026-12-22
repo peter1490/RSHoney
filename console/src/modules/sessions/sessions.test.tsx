@@ -1,6 +1,7 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '@/api';
 import { HOSTILE } from '@/api/mock';
 import type { MockSession } from '@/api/mock/world';
 import { renderApp, testRuntime, testWorld } from '@/test/utils';
@@ -270,5 +271,90 @@ describe('Hostile input', () => {
     const grid = await screen.findByRole('grid', { name: 'Sessions' });
     await waitFor(() => expect(within(grid).getAllByRole('row').length).toBe(2));
     expectInert();
+  });
+});
+
+describe('Ending a session', () => {
+  type User = ReturnType<typeof userEvent.setup>;
+
+  async function endSession(user: User) {
+    await user.click(await screen.findByRole('button', { name: 'End session' }));
+    const dialog = screen.getByRole('dialog', { name: 'End this session?' });
+    await user.type(within(dialog).getByRole('textbox', { name: /Reason/ }), 'Stop it');
+    await user.click(within(dialog).getByRole('button', { name: 'End session' }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  }
+
+  const session = () => pick(() => true, 'any').summary.id;
+
+  it('says a kill switch is queued, not that the connection drops now, and links to it', async () => {
+    const user = userEvent.setup();
+    const id = session();
+    const { router } = renderApp({ path: `/sessions/${id}` });
+    await user.click(await screen.findByRole('button', { name: 'End session' }));
+    const dialog = screen.getByRole('dialog', { name: 'End this session?' });
+    expect(dialog).toHaveTextContent('This queues a kill switch for the session.');
+    expect(dialog).not.toHaveTextContent('drops the attacker’s connection now');
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    await endSession(user);
+    const link = await screen.findByRole('link', { name: /^Kill switch ksw_/ });
+    const command = (link.textContent ?? '').replace('Kill switch ', '');
+    const notifications = screen.getByRole('region', { name: 'Notifications' });
+    expect(
+      within(notifications).getByText(
+        `Queued: it completes in the background (kill switch ${command}).`,
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(link);
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe(`/fleet/kill-switches/${command}`),
+    );
+    // The switch the link names exists, and it is this session's.
+    expect(await screen.findByRole('heading', { name: `One session: ${id}` })).toBeInTheDocument();
+  });
+
+  it('does not call it failed when the switch was recorded and not published', async () => {
+    const user = userEvent.setup();
+    renderApp({ path: `/sessions/${session()}`, faults: ['publication'] });
+    await endSession(user);
+    const notifications = screen.getByRole('region', { name: 'Notifications' });
+    expect(
+      await within(notifications).findByText('End session: outcome unknown'),
+    ).toBeInTheDocument();
+    expect(notifications).toHaveTextContent(
+      'is recorded, but the kill list could not be published',
+    );
+    expect(notifications).not.toHaveTextContent('End session failed');
+    expect(notifications).not.toHaveTextContent('Queued');
+  });
+
+  it('keeps the outcome open on a conflict: a switch is already engaged', async () => {
+    const user = userEvent.setup();
+    renderApp({ path: `/sessions/${session()}` });
+    await endSession(user);
+    await screen.findByRole('link', { name: /^Kill switch ksw_/ });
+    await endSession(user);
+    const notifications = screen.getByRole('region', { name: 'Notifications' });
+    expect(
+      await within(notifications).findByText('End session: outcome unknown'),
+    ).toBeInTheDocument();
+    expect(notifications).toHaveTextContent('already being ended (kill switch ksw_');
+  });
+
+  it('calls a refusal a failure', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime();
+    const call = runtime.transport.call.bind(runtime.transport);
+    vi.spyOn(runtime.transport, 'call').mockImplementation((id, args) =>
+      id === 'runSessionAction'
+        ? Promise.reject(new ApiError({ status: 403, code: 'forbidden', title: 'Forbidden' }))
+        : call(id, args),
+    );
+    renderApp({ path: `/sessions/${session()}`, runtime });
+    await endSession(user);
+    const notifications = screen.getByRole('region', { name: 'Notifications' });
+    expect(await within(notifications).findByText('End session failed')).toBeInTheDocument();
   });
 });

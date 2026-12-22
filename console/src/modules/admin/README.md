@@ -43,6 +43,9 @@ Links (`src/app/paths.ts`): other modules open an approval request with `paths.a
 - Two-person rules come from the API: self-approval is disabled with its reason; a stale
   request answers `approval_stale` and becomes failed; `approval_required` (retention below a
   floor, stopping audit forwarding) offers to file the administrative change.
+- An executed kill-switch release shows the switch itself: its verdict on the nodes, and what
+  failed to publish or restore. "Executed" alone says nothing about the nodes. A lost answer or
+  a server error on execute is an unknown outcome.
 - The API key token goes through `useSecretMutation` only: shown once, never cached, dropped on
   close or navigation. Integration secrets are write-only (password inputs; only changed values
   are sent; the page lists names with set at/by).
@@ -62,7 +65,8 @@ mock follows the Rust handlers in `crates/rsh-api/src/modules/admin` and `authz/
 (validation limits, floors, self-approval, staleness, expiry, one backup at a time, endpoint
 rules). Illustrative, not captured from a deployment: every seeded record, the SSO settings, the
 licence register, backup sizes and locations. The approvals mock keeps its own object revisions
-(it cannot read the fleet module's decoys) and accepts any well-formed `dcy_`/`ksw_` id. A queued
+(it cannot read the fleet module's decoys) and accepts any well-formed `dcy_`/`ksw_` id; executing
+a kill-switch release runs the executor the fleet mock registers. A queued
 backup reads as succeeded on its next read. Pipeline maintenance follows
 `crates/rsh-api/src/modules/admin/pipeline.rs`: `rebuildRollups` widens the range to whole UTC days
 (at most 31, not in the future, `invalid_time_range` on `to`), audits who and why, and answers at
@@ -73,8 +77,8 @@ with a `HOSTILE` detail), newest first, filtered by `code`, `limit` 1–500, wit
 ## Tests
 
 `approvalsMock.test.ts`, `adminMock.test.ts` (API rules), `approvals.test.tsx`,
-`keysAudit.test.tsx`, `settings.test.tsx`, `register.test.tsx`, `maintenance.test.tsx` (pages
-through roles and names).
+`release.test.tsx`, `keysAudit.test.tsx`, `settings.test.tsx`, `register.test.tsx`,
+`maintenance.test.tsx` (pages through roles and names).
 Run `npm run check:module -- admin`.
 
 ## Gaps

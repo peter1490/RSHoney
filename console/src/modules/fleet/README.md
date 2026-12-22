@@ -30,17 +30,29 @@ Not called by a page:
 
 ## Kill switches
 
-The page is read under stress, so it never says more than the nodes said (`killStanding.ts`).
+The page is read under stress, so it never says more than the nodes said
+(`src/domain/killStanding.ts`, `src/investigation/KillSwitchStanding`).
 
 - A switch is in force on the nodes only when every listed node reports `applied` with a list it
   calls applied, and no publication failed. `engaged` on the record says nothing about the nodes.
+- A verdict holds only while the reading is current. Switches are read again every 30 s, or
+  every 5 s while not confirmed. After three intervals (at least 20 s) without a new reading,
+  the page says that what the nodes apply now is not known.
+- A session switch is shown as over after 24 hours: the server no longer sends it to any node,
+  and never releases it. Session switches are listed apart from the others, so that they cannot
+  push them out of the list, the banners or the release preview. A cut list says so.
 - Nodes are listed worst first: `ahead`, `silent`, unknown words (shown as they are), `pending`,
   `applied`. The counts of those not confirmed are in the headline.
 - `publication_error`, `not_changed`, `desired_state_error`, `notification_failure` and `notice`
-  are shown in the server's words, with what follows from each.
+  are shown in the server's words, with what follows from each. A released switch has its own
+  text: objects not restored stay stopped.
 - Release shows what comes back, what stays stopped and why, and what cannot be told. One person
   can leave decoys paused (`keep-paused`); the release itself needs a second person.
 - A switch can be engaged for a session, decoy, sensor, sensor group, twin farm or globally.
+- A network error, a time-out, an unreadable success, a server error or a 409 from `engage` can
+  come after the switch was recorded: the dialog says that the outcome is unknown.
+- Decoy and sensor pages say "covered by an engaged switch", with the switch's verdict, or that
+  this is not known when the switches cannot be read.
 
 ## Publications, exposure, templates
 
@@ -95,6 +107,7 @@ lab draft, a hostile draft and a retired decoy so that every state is shown.
 
 ## Gaps
 
+- The history table does not say what the nodes apply: the switch page and the cards do.
 - "Changed since the publication" compares `updated_at` with the publication time, so it does
   not show deletions.
 - The release preview is computed from the fleet the console read. The request the API files

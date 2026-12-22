@@ -37,6 +37,7 @@ import type {
   ErrorCode,
   FieldCatalog,
   FieldProblem,
+  KillSwitch,
   Permission,
   Role,
 } from '../schemas';
@@ -103,6 +104,13 @@ export type MockExecutor = (
   executedBy: string,
 ) => void;
 
+/**
+ * Ends a running session as the server does, with a session kill switch. It refuses with
+ * `problem()` when one is already engaged for the session. The switch carries
+ * `publication_error` when no node was told.
+ */
+export type MockSessionEnder = (session: string, reason: string, by: string) => KillSwitch;
+
 export interface MockContext {
   /** The mock's fixed "now", epoch milliseconds. Never read the clock. */
   now: number;
@@ -127,6 +135,8 @@ export interface MockContext {
   hasFault(fault: MockFault): boolean;
   /** Executors of two-person requests (`MockExecutor`). */
   executors: Map<ApprovalKind, MockExecutor>;
+  /** Set by the module that holds the kill switches: ending a session engages one. */
+  endSession?: MockSessionEnder;
 }
 
 /**

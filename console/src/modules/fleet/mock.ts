@@ -770,6 +770,16 @@ export default defineMock((ctx) => {
     return served(store, k, ctx.now);
   };
 
+  /** What ends a session (`sessions.end_session`): one switch per session, then refused. */
+  ctx.endSession = (session, reason, by) => {
+    const ending = [...store.killSwitches.values()].find(
+      (k) => k.state === 'engaged' && k.scope === 'session' && k.target === session,
+    );
+    if (ending)
+      problem('conflict', `the session is already being ended (kill switch ${ending.id})`);
+    return engage({ scope: 'session', target: session, reason }, by);
+  };
+
   /**
    * What executing `killswitch.release` does (`ReleaseExecutor`): the switch is released, what it
    * stopped is put back unless kept paused or held by another switch, and the change published.

@@ -133,7 +133,10 @@ Verified by tests in this directory:
 
 - Generated contract up to date with `../schemas/openapi.json` (digest check).
 - HTTP transport: URL building and path encoding, bearer token, problem documents, 412 versus
-  428, 429 `Retry-After`, 202 records, 401 and sign-in redirects, abort, network errors.
+  428, 429 `Retry-After`, 202 records, 401 and sign-in redirects, abort, network errors, and a
+  read that gets no answer (it fails after 35 s).
+- A request is made when it is asked for: nothing is held while the browser is offline and sent
+  later, and polling does not stop without saying so (`src/app/offline.test.tsx`).
 - Mock: every handled read answers a schema-valid response (a read whose contract asks for one
   of several query parameters, such as `buildHuntQuery`, with one, and 400 without); 401, 400,
   403 (`forbidden`, `grant_required`), 428, 412, 422 like the API; "not mocked" for missing
@@ -152,8 +155,11 @@ Verified by tests in this directory:
 - Production guard (`tooling/productionGuard.test.ts`) and a clean production bundle.
 - Every operation of the contract has a page or a written reason (`src/app/coverage.test.ts`).
 - `not_configured` disables the action and shows neither a success nor an empty list.
-- A kill switch is never shown in force before every listed node confirms it; node words the
-  console does not know are shown as they are and counted as not applied.
+- A kill switch is shown in force only when every listed node confirms it in a current
+  reading; node words the console does not know are shown as they are and counted as not
+  applied. After a release is executed, the approval page shows what the switch says.
+- An answer that does not say whether a kill switch was engaged, a release executed or a
+  session ended is reported as an unknown outcome, not as a failure.
 - Overview figures agree with the session searches their tiles link to.
 - No dead ends across modules (`src/app/links.test.tsx`): every identifier a mock answer names
   resolves in the module that owns it, every link a crawled page shows leads to a record its
@@ -169,6 +175,8 @@ captured from a reference system`). Documentation address ranges only, `.example
   secrets are redacted.
 - The mock's order of checks (401, 400, 403, 428, body) and its refusal of unknown query
   parameters are assumptions about the API.
+- A session kill switch is shown as over 24 hours after it was engaged: the console repeats the
+  server's `SESSION_KILL_TTL`; the contract does not say it.
 - Session action permissions come from the description of `runSessionAction`, not from a
   machine-readable field.
 - OIDC against a real provider (discovery, pop-up callback, refresh, `prompt=none` renewal) has
@@ -206,4 +214,7 @@ captured from a reference system`). Documentation address ranges only, `.example
 - Requests queued for the clustering engine (merge, split, pins and their undo) are reachable
   only by identifier (`getClusterOperation`): the actor page follows those made in the view (in
   the URL, `requests`), not those made elsewhere; the actors mock answers them at once (200).
+- Only reads are timed out. A change that never answers leaves its control busy until the
+  browser gives up.
+- Session actions other than "End session" say "failed" when their answer is lost.
 - No end-to-end browser tests.

@@ -8,7 +8,7 @@ import {
   Siren,
 } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
-import { useNotConfigured } from '@/api';
+import { isApiError, mayHaveBeenDone, useInvalidateModules, useNotConfigured } from '@/api';
 import type {
   Permission,
   SessionAction,
@@ -81,7 +81,8 @@ const CONFIRM_TEXT: Record<ConfirmedAction, { title: string; description: string
   },
   end_session: {
     title: 'End this session?',
-    description: 'The decoy drops the attacker’s connection now. The attacker will notice.',
+    description:
+      'This queues a kill switch for the session. The decoy drops the attacker’s connection when its node takes the new kill list, not at once. The attacker will notice.',
     go: 'End session',
   },
   hand_over_to_twin: {
@@ -145,7 +146,8 @@ function resultText(r: SessionActionResult): string {
     r.lab_replay && `lab replay ${r.lab_replay}`,
     r.pin && `watch ${r.pin}`,
     r.feed_entry && `feed entry until ${r.feed_entry.expires_at}`,
-    r.command && `command ${r.command}`,
+    // What ends a session is a session kill switch: the command is its identifier.
+    r.command && `${r.action === 'end_session' ? 'kill switch' : 'command'} ${r.command}`,
   ].filter(Boolean);
   const status = r.status === 'done' ? 'Done' : 'Queued: it completes in the background';
   return made.length ? `${status} (${made.join(', ')}).` : `${status}.`;
@@ -167,6 +169,7 @@ export function SessionActions({
 }) {
   const { decide } = useAuth();
   const action = useSessionAction(session.id);
+  const invalidate = useInvalidateModules();
   const toast = useToast();
   const [confirm, setConfirm] = useState<ConfirmedAction | null>(null);
   const [reason, setReason] = useState('');
@@ -175,6 +178,7 @@ export function SessionActions({
   const run = async (a: SessionAction, body: SessionActionBody) => {
     try {
       const { body: res } = await action.run(a, body);
+      if (a === 'end_session') void invalidate(['fleet']);
       onResult?.(res);
       toast.show({
         title: ACTION_LABEL[a],
@@ -182,8 +186,13 @@ export function SessionActions({
         tone: res.status === 'done' ? 'success' : 'info',
       });
     } catch (err) {
+      // Ending a session engages a kill switch, and the server can answer with an error after it
+      // recorded one (a kill list it could not publish, a conflict): that is not a failure.
+      const unsure =
+        a === 'end_session' && (mayHaveBeenDone(err) || (isApiError(err) && err.status === 409));
+      if (unsure) void invalidate(['fleet']);
       toast.show({
-        title: `${ACTION_LABEL[a]} failed`,
+        title: unsure ? `${ACTION_LABEL[a]}: outcome unknown` : `${ACTION_LABEL[a]} failed`,
         description: describeError(err),
         tone: 'danger',
       });
