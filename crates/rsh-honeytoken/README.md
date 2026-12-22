@@ -124,6 +124,8 @@ resolved first). Access that group or others have is removed at once, and a left
 `<journal>.compact.tmp` is deleted. Files are opened without blocking, so a FIFO or a device
 planted there fails the open instead of hanging it. If an append fails and removing the
 partial line fails too, the next change rewrites the journal instead of appending to it.
+After a cut, the descriptor is moved to the new end: macOS holds a write against the file
+size limit from the descriptor's position, and would refuse later lines that fit.
 
 `TokenTrip { kind, class, role, placement, discriminator, key_id, key_standing, tier,
 issued_week, location { offset, length, exact }, transformations, context, method (mac |
@@ -264,9 +266,12 @@ Checked against independent implementations:
   exchanges): smtplib (CRAM-MD5), poplib (APOP), impacket (NTLMv1, NTLMv1-ESS, LM, NTLMv2,
   Kerberos RC4 and AES), PyMySQL (both MySQL plugins), passlib (PostgreSQL md5), scramp
   (SCRAM, both capture shapes), requests (HTTP Digest).
-* **The registry's lock and file checks** (`tests/store.rs`, Linux): reopening while other
-  processes are started, a removed lock file, planted FIFOs, links and a device, and an
-  append cut short by a file size limit. The SHA-512-256 Digest exchanges have
+* **The registry's lock and file checks** (`tests/store.rs`, Linux and macOS): reopening
+  while other processes are started, a removed lock file, planted FIFOs, links and a device,
+  an append cut short by a file size limit, and a torn line that reaches past the limit.
+  The FIFOs are made with the POSIX `mkfifo` utility. The whole crate was run on macOS
+  (arm64); only this test file was also run on Linux, as a static build in a Debian 13
+  container with dash and an unprivileged user. The SHA-512-256 Digest exchanges have
   no library: they are the RFC 7616 formula computed with Python's hashlib.
 * **Password hashes** (a unit test in `kinds/hash.rs`, 123 values): libxcrypt
   (sha512/sha256/md5 crypt, yescrypt), argon2-cffi (all three variants), python-bcrypt,
