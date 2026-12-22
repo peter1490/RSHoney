@@ -421,6 +421,18 @@ under a lease and reports the result. The control plane never connects to the la
 `/api/v1/lab/workers`) does this and nothing else. It comes from a file or `RSH_LAB_TOKEN`,
 never from an argument.
 
+**The key vouches for the results.** The control plane cannot check that a result was measured.
+Whoever holds a worker key can report results that never were: a clean drift check and a score
+included (a score stays `fail` or `incomplete`, never `pass`). Keep the key on the lab machine.
+If it is lost, or the machine is not trusted any more:
+
+1. revoke it: `revokeLabWorker` (`DELETE /api/v1/lab/workers/{id}`), and make a new one;
+2. find what it reported: every job and result names the key (`worker: {id, name}` on the job
+   list, scorecard, diff, drift check, miss replay, proposed route and session replay), and the
+   audit log has `labworker:{id}` on each claim and result;
+3. ask again for those measurements and replays. Probe set versions it published stay until
+   somebody deletes them.
+
 | Job | What is done | What is reported |
 |---|---|---|
 | miss replay | one HTTP or HTTPS request, on a reference without network | the answer (64 KiB at most), and a candidate route compiled from that one capture, marked not approved |
@@ -442,7 +454,9 @@ never from an argument.
   while the worker lives. A worker killed (SIGKILL, power) leaves the marker: at the next start,
   and before the next use of that reference, the stack it names is taken down. Containers it did
   not start are left. Killed while `lab/up.sh` ran, it takes what was created in that run
-  (the 15 minutes `up.sh` may take, 2 minutes of clock difference either side).
+  (the 15 minutes `up.sh` may take, 2 minutes of clock difference either side). So a stack of
+  the same reference that somebody starts by hand from this checkout, shortly after a worker was
+  killed during `lab/up.sh`, is removed by the next worker start.
 - A job names a profile version and a reference. Both must be plain names of directories of
   `--root`. `patched` and `unpatched` mean what `--label` says, and nothing without it; any
   other name is used as it is.

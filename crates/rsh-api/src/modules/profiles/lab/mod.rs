@@ -447,8 +447,11 @@ pub(super) fn register(r: &mut Registrar) {
             .summary("Create the key of a lab worker")
             .describe(
                 "For `rsh-lab serve`. The key takes lab jobs, reads the bytes a job names and \
-                 reports its result, and nothing else; the token is in this answer only. People \
-                 only.",
+                 reports its result, and nothing else. Whoever holds it can report results that \
+                 were never measured, a clean drift check and a score included: keep it on the \
+                 lab machine. If it is lost, revoke it (`revokeLabWorker`); what it reported \
+                 carries its id, in `worker` on jobs and results and as `labworker:{id}` in the \
+                 audit log. The token is in this answer only. People only.",
             )
             .body::<NewLabWorker>()
             .body_example(json!({"name": "lab host 1"}))
@@ -905,8 +908,17 @@ async fn claim(
     if body.kinds.len() > LabJobKind::ALL.len() {
         return Err(ApiError::invalid_field("kinds", "each kind once"));
     }
+    // The key's name now: what this worker does is recorded under it.
+    let name = ctx.principal().display_name.clone().unwrap_or_default();
     let claim = queue(&ctx)?
-        .claim(scope.0, &body.kinds, body.lease_seconds, ctx.now(), ctx.env())
+        .claim(
+            scope.0,
+            &name,
+            &body.kinds,
+            body.lease_seconds,
+            ctx.now(),
+            ctx.env(),
+        )
         .await?;
     // Every claim is on the record, one that found nothing included.
     let given_up: Vec<String> = claim.given_up.iter().map(|j| j.id.to_string()).collect();

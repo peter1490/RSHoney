@@ -264,6 +264,7 @@ impl LabEvidence for StoreLab {
                     status: LabReplayStatus::Running,
                     requested_by: Some(j.queued_by),
                     requested_at: Some(j.queued_at),
+                    worker: j.worker,
                     started_at: j.started_at,
                     completed_at: None,
                     references: Vec::new(),

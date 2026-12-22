@@ -943,6 +943,79 @@ async fn a_drift_report_is_held_to_its_job_and_raises_an_alert() {
     }
 }
 
+/// Every result says which job and which worker made it, after the lease is gone.
+#[tokio::test]
+async fn every_result_says_which_worker_made_it() {
+    let fx = setup().await;
+    let (id, key) = fx.new_key("lab host 7").await;
+    let by = json!({"id": id, "name": "lab host 7"});
+    let provenance = json!({
+        "reference": "nginx-1.30.9", "image": "nginx", "image_digest": image_digest(),
+        "capture_ids": ["c1"], "corpora": [],
+    });
+    let replayed = |kind: &str, response: Value| {
+        json!({"kind": kind, "provenance": provenance, "responses": [response],
+               "proposed": {"route_id": "r1", "tier": "exact"}})
+    };
+
+    let miss = record_miss(&fx.h, b"GET / HTTP/1.1\r\n\r\n").await;
+    let r =
+        fx.h.post(&format!("/api/v1/misses/{miss}/replay"), &fx.dee, json!({}))
+            .await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    assert!(r.json["job"].get("worker").is_none(), "{}", r.text());
+    let (job, lease) = fx.take(&key).await;
+    assert_eq!(fx.miss(&miss).await["replays"][0]["worker"], by);
+    let report = replayed("miss_replay", json!({"length": 0}));
+    assert_eq!(fx.report(&key, &job, &lease, report).await.status, 200);
+    let m = fx.miss(&miss).await;
+    assert_eq!(m["replays"][0]["worker"], by, "{m}");
+    assert_eq!(m["proposed"]["worker"], by, "{m}");
+    assert_eq!(m["proposed"]["job"], job.as_str(), "{m}");
+    let listed = fx.jobs(&fx.dee).await;
+    assert_eq!(listed[0]["state"], "done");
+    assert_eq!(listed[0]["worker"], by, "{listed:?}");
+
+    fx.h.env.advance(Duration::from_secs(1));
+    let request = "11".repeat(32);
+    let (session, transactions) = a_session(&fx.h, &[(Some(&request), None)]).await;
+    assert_eq!(fx.replay_session(session).await.status, 202);
+    let (job, lease) = fx.take(&key).await;
+    assert_eq!(fx.replays_of(session).await[0]["worker"], by);
+    let answer = json!({"transaction": transactions[0], "length": 0});
+    let mut report = replayed("session_replay", answer);
+    report.as_object_mut().unwrap().remove("proposed");
+    assert_eq!(fx.report(&key, &job, &lease, report).await.status, 200);
+    let shown = fx.replays_of(session).await;
+    assert_eq!(shown[0]["status"], "completed", "{shown}");
+    assert_eq!(shown[0]["worker"], by, "{shown}");
+
+    fx.register_version().await;
+    for (kind, reference) in [("score", None), ("drift", Some("nginx-1.30.9"))] {
+        fx.h.env.advance(Duration::from_secs(1));
+        assert_eq!(fx.measure(kind, reference).await.status, 202);
+        let (job, lease) = fx.take(&key).await;
+        let report = measured(kind, "nginx-1.30.9", 10, 0, ALL_PASSED);
+        let r = fx.report(&key, &job, &lease, report).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let card = fx.scorecard().await;
+        let made = &card[if kind == "score" {
+            "scorecard"
+        } else {
+            "drift"
+        }];
+        assert_eq!(made["job"], job.as_str(), "{card}");
+        assert_eq!(made["worker"], by, "{card}");
+        if kind == "score" {
+            let r =
+                fx.h.get("/api/v1/profiles/nginx/diff?version=1.30.9", &fx.dee)
+                    .await;
+            assert_eq!(r.json["job"], job.as_str(), "{}", r.text());
+            assert_eq!(r.json["worker"], by, "{}", r.text());
+        }
+    }
+}
+
 /// A store whose next write can be made to fail, or never to end.
 struct Faulty<V> {
     inner: Arc<dyn Repository<V>>,
@@ -1251,9 +1324,7 @@ async fn a_finished_miss_and_session_are_not_turned_into_failures() {
         "reference": "nginx-1.30.9", "image": "nginx", "image_digest": image_digest(),
         "capture_ids": ["c1"], "corpora": [],
     });
-    let done = |kind: &str, response: Value| {
-        json!({"kind": kind, "provenance": provenance, "responses": [response]})
-    };
+    let done = |kind: &str, response: Value| json!({"kind": kind, "provenance": provenance, "responses": [response]});
     let failed = json!({"kind": "failed", "reason": "no reference", "retryable": false});
     // The reservation is written, the end of the job is not.
     let cut_the_end = || {
@@ -1275,7 +1346,11 @@ async fn a_finished_miss_and_session_are_not_turned_into_failures() {
     fx.h.env.advance(Duration::from_secs(61));
     let (again, lease) = fx.take(&key).await;
     assert_eq!(again, job);
-    assert_eq!(fx.shown(&miss).await, pair("replayed", "done"), "not started again");
+    assert_eq!(
+        fx.shown(&miss).await,
+        pair("replayed", "done"),
+        "not started again"
+    );
     let r = fx.report(&key, &job, &lease, failed).await;
     assert_eq!(r.json["state"], "failed", "{}", r.text());
     assert_eq!(fx.shown(&miss).await, pair("replayed", "done"));

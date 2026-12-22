@@ -121,8 +121,11 @@ With it, someone can:
   thief can fill the 2000, and new real versions are then refused.
 
 So a lab result is only as trustworthy as the lab machine. If a key is lost: revoke it
-(`revokeLabWorker`), make a new one, and ask again for what it did (the audit log names the
-jobs by the key's id). Probe set versions it added stay.
+(`revokeLabWorker`, `DELETE /api/v1/lab/workers/{id}`), make a new one, and ask again for what
+it reported. To find that: every job and result carries `worker: {id, name}` (scorecard, diff,
+drift check, miss replay, proposed route, session replay) and the job that made it, and the
+audit log names the key as `labworker:{id}` on each claim and result. A later result replaces
+a scorecard, diff or drift check, so an older one shows only in the audit log.
 
 ## Safety rules (tests in `tests/mod_profiles.rs`)
 

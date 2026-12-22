@@ -50,7 +50,7 @@ use crate::ids::LabReplayId;
 use crate::list::filter::Filter;
 use crate::list::{ListQuery, SortKey, SortSpec};
 use crate::macros::api_enum;
-use crate::modules::profiles::lab::model::LabProvenance;
+use crate::modules::profiles::lab::model::{LabProvenance, LabWorkerRef};
 use crate::store::StoreError;
 
 /// Largest manifest read, bytes.
@@ -711,6 +711,9 @@ pub struct LabReplayResult {
     /// When.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_at: Option<Timestamp>,
+    /// The worker that took it, and reported what follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<LabWorkerRef>,
     /// When the lab started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
@@ -883,6 +886,7 @@ fn queued(q: LabReplayRequest) -> LabReplayResult {
         status: LabReplayStatus::Queued,
         requested_by: Some(q.requested_by),
         requested_at: Some(q.requested_at),
+        worker: None,
         started_at: None,
         completed_at: None,
         references: Vec::new(),

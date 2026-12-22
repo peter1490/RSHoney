@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use super::model::{
     CLAIM_SECONDS, ClaimedJob, DEFAULT_LEASE_SECONDS, LabJobKind, LabJobSpec, LabLease,
-    LabQueueJob, LabQueueState, MAX_ATTEMPTS, MAX_JOBS_KEPT, MAX_LEASE_SECONDS, MAX_PENDING_JOBS,
+    LabQueueJob, LabQueueState, LabWorkerRef, MAX_ATTEMPTS, MAX_JOBS_KEPT, MAX_LEASE_SECONDS, MAX_PENDING_JOBS,
     MAX_RUN_SECONDS, MAX_WAIT_SECONDS, MIN_LEASE_SECONDS, REQUEST_GRACE_SECONDS,
     RETRY_WAIT_SECONDS,
 };
@@ -332,6 +332,7 @@ impl LabQueue {
             queued_at: now,
             queued_by: requested_by,
             lease: None,
+            worker: None,
             started_at: None,
             finished_at: None,
             detail: None,
@@ -348,6 +349,7 @@ impl LabQueue {
     pub async fn claim(
         &self,
         worker: LabWorkerId,
+        name: &str,
         kinds: &[LabJobKind],
         lease_seconds: Option<u64>,
         now: Timestamp,
@@ -390,7 +392,11 @@ impl LabQueue {
             }
             Err(e) => return Err(e.into()),
         };
-        let claim = self.take(worker, kinds, seconds, now, env).await;
+        let by = LabWorkerRef {
+            id: worker,
+            name: name.to_owned(),
+        };
+        let claim = self.take(&by, kinds, seconds, now, env).await;
         let taken = LabSlot {
             job: claim
                 .as_ref()
@@ -407,12 +413,13 @@ impl LabQueue {
 
     async fn take(
         &self,
-        worker: LabWorkerId,
+        by: &LabWorkerRef,
         kinds: &[LabJobKind],
         seconds: u64,
         now: Timestamp,
         env: &dyn Env,
     ) -> Result<Claim, ApiError> {
+        let worker = by.id;
         let all = self.open().await?;
         if all
             .iter()
@@ -455,6 +462,7 @@ impl LabQueue {
             // The answers and the report of an earlier try are not this one's.
             next.artifacts.clear();
             next.reported_at = None;
+            next.worker = Some(by.clone());
             next.lease = Some(LabLease {
                 worker,
                 token_sha256: hash_secret(&token),
@@ -779,16 +787,16 @@ mod tests {
         let now = Timestamp::now(&env);
         let w = LabWorkerId::generate(&env);
         let other = LabWorkerId::generate(&env);
-        let a = q.claim(w, &[], None, now, &env).await.unwrap();
+        let a = q.claim(w, "lab", &[], None, now, &env).await.unwrap();
         assert_eq!(a.job.as_ref().unwrap().id, first);
         // It holds one: no second job.
-        let refused = q.claim(w, &[], None, now, &env).await.err().unwrap();
+        let refused = q.claim(w, "lab", &[], None, now, &env).await.err().unwrap();
         assert_eq!(refused.code, ErrorCode::Conflict);
         // Another worker gets the next one, then nothing.
-        let b = q.claim(other, &[], None, now, &env).await.unwrap();
+        let b = q.claim(other, "lab", &[], None, now, &env).await.unwrap();
         assert_eq!(b.job.as_ref().unwrap().id, second);
         assert!(
-            q.claim(LabWorkerId::generate(&env), &[], None, now, &env)
+            q.claim(LabWorkerId::generate(&env), "lab", &[], None, now, &env)
                 .await
                 .unwrap()
                 .job
@@ -803,16 +811,16 @@ mod tests {
         let now = Timestamp::now(&env);
         let w = LabWorkerId::generate(&env);
         for bad in [0, MIN_LEASE_SECONDS - 1, MAX_LEASE_SECONDS + 1, u64::MAX] {
-            let e = q.claim(w, &[], Some(bad), now, &env).await.err().unwrap();
+            let e = q.claim(w, "lab", &[], Some(bad), now, &env).await.err().unwrap();
             assert_eq!(e.code, ErrorCode::ValidationFailed, "{bad}");
         }
         let none = q
-            .claim(w, &[LabJobKind::MissReplay], None, now, &env)
+            .claim(w, "lab", &[LabJobKind::MissReplay], None, now, &env)
             .await
             .unwrap();
         assert!(none.job.is_none());
         assert!(
-            q.claim(w, &[LabJobKind::Score], Some(MIN_LEASE_SECONDS), now, &env)
+            q.claim(w, "lab", &[LabJobKind::Score], Some(MIN_LEASE_SECONDS), now, &env)
                 .await
                 .unwrap()
                 .job
@@ -828,7 +836,7 @@ mod tests {
         let w = LabWorkerId::generate(&env);
         let other = LabWorkerId::generate(&env);
         let c = q
-            .claim(w, &[], Some(60), now, &env)
+            .claim(w, "lab", &[], Some(60), now, &env)
             .await
             .unwrap()
             .job
@@ -848,7 +856,7 @@ mod tests {
         assert!(q.renew(id, w, &c.lease, late).await.is_err());
         // Another worker takes it, and the first one's token is dead.
         let again = q
-            .claim(other, &[], Some(60), late, &env)
+            .claim(other, "lab", &[], Some(60), late, &env)
             .await
             .unwrap()
             .job
@@ -864,7 +872,7 @@ mod tests {
         let id = put(&q, &env, 1).await;
         let w = LabWorkerId::generate(&env);
         let c = q
-            .claim(w, &[], Some(MAX_LEASE_SECONDS), Timestamp::now(&env), &env)
+            .claim(w, "lab", &[], Some(MAX_LEASE_SECONDS), Timestamp::now(&env), &env)
             .await
             .unwrap()
             .job
@@ -895,7 +903,7 @@ mod tests {
         for attempt in 1..=MAX_ATTEMPTS {
             let now = Timestamp::now(&env);
             let c = q
-                .claim(w, &[], Some(60), now, &env)
+                .claim(w, "lab", &[], Some(60), now, &env)
                 .await
                 .unwrap()
                 .job
@@ -927,14 +935,14 @@ mod tests {
             env.advance(Duration::from_secs(wait - 1));
             let early = Timestamp::now(&env);
             assert!(q.waiting(early).await.unwrap().is_empty());
-            let none = q.claim(w, &[], Some(60), early, &env).await.unwrap();
+            let none = q.claim(w, "lab", &[], Some(60), early, &env).await.unwrap();
             assert!(none.job.is_none());
             env.advance(Duration::from_secs(1));
             let due = Timestamp::now(&env);
             assert_eq!(q.waiting(due).await.unwrap(), [LabJobKind::Score]);
         }
         assert!(
-            q.claim(w, &[], None, Timestamp::now(&env), &env)
+            q.claim(w, "lab", &[], None, Timestamp::now(&env), &env)
                 .await
                 .unwrap()
                 .job
@@ -949,7 +957,7 @@ mod tests {
         let now = Timestamp::now(&env);
         let w = LabWorkerId::generate(&env);
         let c = q
-            .claim(w, &[], None, now, &env)
+            .claim(w, "lab", &[], None, now, &env)
             .await
             .unwrap()
             .job
@@ -980,7 +988,7 @@ mod tests {
         let w = LabWorkerId::generate(&env);
         for _ in 0..MAX_ATTEMPTS {
             let c = q
-                .claim(w, &[], Some(60), Timestamp::now(&env), &env)
+                .claim(w, "lab", &[], Some(60), Timestamp::now(&env), &env)
                 .await
                 .unwrap();
             assert_eq!(c.job.unwrap().id, id);
@@ -988,7 +996,7 @@ mod tests {
             env.advance(Duration::from_secs(61));
         }
         let c = q
-            .claim(w, &[], Some(60), Timestamp::now(&env), &env)
+            .claim(w, "lab", &[], Some(60), Timestamp::now(&env), &env)
             .await
             .unwrap();
         assert!(c.job.is_none());
@@ -1083,7 +1091,7 @@ mod tests {
         let w = LabWorkerId::generate(&env);
         // Twice over: the slot is free the first time and released the second.
         for round in 0..2 {
-            let claim = || q.claim(w, &[], Some(60), now, &env);
+            let claim = || q.claim(w, "lab", &[], Some(60), now, &env);
             let (a, b, c) = tokio::join!(claim(), claim(), claim());
             let got: Vec<_> = [a, b, c]
                 .into_iter()
@@ -1101,7 +1109,7 @@ mod tests {
         let (q, env) = queue();
         let id = put(&q, &env, 1).await;
         let w = LabWorkerId::generate(&env);
-        q.claim(w, &[], Some(60), Timestamp::now(&env), &env)
+        q.claim(w, "lab", &[], Some(60), Timestamp::now(&env), &env)
             .await
             .unwrap();
         // A held job is left to its worker.

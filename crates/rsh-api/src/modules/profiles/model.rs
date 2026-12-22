@@ -13,7 +13,7 @@ use crate::list::FieldSet;
 use crate::macros::api_enum;
 use crate::modules::fleet::model::{ProfileVersion, ReleaseChannel};
 use crate::modules::profiles::lab::model::{
-    DriftSummary, LabPresence, LabProvenance, LabResponse,
+    DriftSummary, LabPresence, LabProvenance, LabResponse, LabWorkerRef,
 };
 use crate::modules::shared::View;
 
@@ -220,6 +220,12 @@ pub struct Scorecard {
     /// What it was measured against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<LabProvenance>,
+    /// The lab job that made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<LabReplayId>,
+    /// The worker that reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<LabWorkerRef>,
 }
 
 /// Byte parity of a diff.
@@ -311,6 +317,12 @@ pub struct DiffReport {
     /// What it was measured against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<LabProvenance>,
+    /// The lab job that made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<LabReplayId>,
+    /// The worker that reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<LabWorkerRef>,
 }
 
 /// Query of `getProfileDiff`.
@@ -633,6 +645,9 @@ pub struct ProposedRoute {
     /// Replay that produced it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<LabReplayId>,
+    /// The worker that reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<LabWorkerRef>,
     /// Always false for a route the lab proposes: a person approves it by releasing a bundle
     /// that holds it.
     #[serde(default)]
@@ -660,6 +675,9 @@ pub struct LabJob {
     pub queued_at: Timestamp,
     /// Requester.
     pub queued_by: String,
+    /// The worker that took it, and reported what follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<LabWorkerRef>,
     /// The reference's answer (the digest of its bytes, not the bytes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<LabResponse>,

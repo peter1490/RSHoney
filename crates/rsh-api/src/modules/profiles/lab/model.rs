@@ -213,6 +213,16 @@ impl LabJobSpec {
     }
 }
 
+/// The lab worker behind a job and what it reported: the key, and its name at the time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LabWorkerRef {
+    /// The worker key.
+    pub id: LabWorkerId,
+    /// The key's name when the worker took the job.
+    pub name: String,
+}
+
 /// A lease: one worker's right to work on a job until it expires.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -248,6 +258,9 @@ pub struct LabQueueJob {
     /// The lease, while a worker holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<LabLease>,
+    /// The worker that holds the job, or held it last. Kept when the job ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<LabWorkerRef>,
     /// First start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
@@ -306,9 +319,9 @@ pub struct LabJobView {
     pub queued_at: Timestamp,
     /// Requester.
     pub queued_by: String,
-    /// Worker key holding it.
+    /// The worker that holds it, or held it last: on a finished job, the one that reported it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker: Option<LabWorkerId>,
+    pub worker: Option<LabWorkerRef>,
     /// When its lease lapses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_expires_at: Option<Timestamp>,
@@ -345,7 +358,7 @@ impl LabJobView {
         LabJobView {
             id: job.id,
             kind: job.spec.kind(),
-            worker: lease.map(|l| l.worker),
+            worker: job.worker,
             lease_expires_at: lease.map(|l| l.expires_at),
             spec: job.spec,
             state: job.state,
@@ -586,6 +599,9 @@ pub struct DriftSummary {
     pub checked_at: Timestamp,
     /// The job.
     pub job: LabReplayId,
+    /// The worker that reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<LabWorkerRef>,
     /// Probes compared.
     pub compared: u64,
     /// Probes the bundle does not answer as the reference does.

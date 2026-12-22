@@ -382,6 +382,7 @@ fn session_result(job: &LabQueueJob, now: Timestamp) -> LabReplayResult {
         status: LabReplayStatus::Failed,
         requested_by: Some(job.queued_by.clone()),
         requested_at: Some(job.queued_at),
+        worker: job.worker.clone(),
         started_at: job.started_at,
         completed_at: Some(now),
         references: Vec::new(),
@@ -401,6 +402,7 @@ pub(super) async fn started(to: &Targets, job: &LabQueueJob) -> Result<(), ApiEr
     miss_job(to, job, |j, _| {
         if j.state == LabJobState::Queued {
             j.state = LabJobState::Running;
+            j.worker.clone_from(&job.worker);
         }
     })
     .await
@@ -415,6 +417,7 @@ pub(super) async fn failed(
     miss_job(to, job, |j, _| {
         if j.state != LabJobState::Done {
             j.state = LabJobState::Failed;
+            j.worker.clone_from(&job.worker);
             j.detail = Some(reason.to_owned());
         }
     })
@@ -457,6 +460,7 @@ async fn miss_done(ctx: &Ctx, job: &LabQueueJob, r: &ReplayReport) -> Result<(),
         tier: p.tier.clone(),
         detail: p.detail.clone(),
         job: Some(job.id),
+        worker: job.worker.clone(),
         approved: false,
     });
     let response = r.responses.first().cloned();
@@ -477,6 +481,7 @@ async fn miss_done(ctx: &Ctx, job: &LabQueueJob, r: &ReplayReport) -> Result<(),
             return;
         }
         j.state = state;
+        j.worker.clone_from(&job.worker);
         j.response.clone_from(&response);
         j.provenance = Some(r.provenance.clone());
         j.detail.clone_from(&detail);
@@ -671,6 +676,8 @@ async fn score_done(ctx: &Ctx, job: &LabQueueJob, m: &MeasureReport) -> Result<(
         sets: m.sets.clone(),
         detail: m.detail.clone(),
         provenance: Some(m.provenance.clone()),
+        job: Some(job.id),
+        worker: job.worker.clone(),
     };
     let diff = DiffReport {
         profile: profile.clone(),
@@ -689,6 +696,8 @@ async fn score_done(ctx: &Ctx, job: &LabQueueJob, m: &MeasureReport) -> Result<(
         not_reported: m.omitted,
         detail: m.detail.clone(),
         provenance: Some(m.provenance.clone()),
+        job: Some(job.id),
+        worker: job.worker.clone(),
     };
     let key = profile.to_string();
     upsert(
@@ -780,6 +789,7 @@ async fn drift_done(ctx: &Ctx, job: &LabQueueJob, m: &MeasureReport) -> Result<(
         profile: profile.clone(),
         checked_at: now,
         job: job.id,
+        worker: job.worker.clone(),
         compared: m.byte_parity.total,
         changed: m.byte_parity.failed,
         changed_probes,

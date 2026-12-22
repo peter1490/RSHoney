@@ -672,6 +672,7 @@ async fn replay_miss(
         state: LabJobState::Queued,
         queued_at: ctx.now(),
         queued_by: ctx.principal().id.clone(),
+        worker: None,
         response: None,
         provenance: None,
         detail: None,
