@@ -666,3 +666,75 @@ async fn counts_and_checksums_are_of_everything_or_not_given() {
         );
     }
 }
+
+/// A line ending in a backslash is one with the next, whatever block it ends (observed on
+/// the reference for `sh` and `bash`, the client also waiting between the two).
+#[tokio::test]
+async fn a_continued_line_is_joined_however_the_script_arrives() {
+    const SCRIPT: &[u8] = b"echo first\necho a \\\n  b\necho end\n";
+    let whole: Vec<Vec<u8>> = vec![SCRIPT.to_vec()];
+    let cut = SCRIPT.len() - 14;
+    let split: Vec<Vec<u8>> = vec![SCRIPT[..cut].to_vec(), SCRIPT[cut..].to_vec()];
+    let bytes: Vec<Vec<u8>> = SCRIPT.iter().map(|b| vec![*b]).collect();
+    for shell in ["sh", "bash"] {
+        for parts in [&whole, &split, &bytes] {
+            let mut s = session();
+            let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+            let r = run_in(&mut s, shell, &parts).await;
+            assert_eq!(r.out(), "first\na b\nend\n", "{shell}: {parts:?}");
+        }
+        // Where no line follows, the command runs as it is at the end of the input.
+        let mut s = session();
+        let r = run_in(&mut s, shell, &[b"echo a \\\n"]).await;
+        assert_eq!(r.out(), "a\n", "{shell}");
+        // Quoted, the two characters are text.
+        let mut s = session();
+        let r = run_in(&mut s, shell, &[b"echo 'a\\\n", b"b'\n"]).await;
+        assert_eq!(r.out(), "a\\\nb\n", "{shell}");
+    }
+}
+
+/// A command longer than a block, or than the typed input a terminal holds, waits whole:
+/// none of its data is ever run.
+#[tokio::test]
+async fn a_long_here_document_is_run_whole() {
+    let line = "echo not-a-command >> /tmp/no; AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n";
+    let body = line.repeat(120_000 / line.len());
+    let script = format!("cat > /tmp/payload <<'EOF'\n{body}EOF\necho done\n");
+    for shell in ["sh", "bash"] {
+        let mut s = session();
+        let parts: Vec<&[u8]> = script.as_bytes().chunks(32 * 1024).collect();
+        let r = run_in(&mut s, shell, &parts).await;
+        assert_eq!(r.out(), "done\n", "{shell}: {}", r.err());
+        assert_eq!(r.result.exit_status, 0, "{shell}");
+        assert_eq!(
+            file_of_any_size(s, "/tmp/payload").map(|f| f.len()),
+            Some(body.len()),
+            "{shell}"
+        );
+    }
+    // Longer than what can be held: the shell is killed and runs none of it.
+    let limits = Limits {
+        max_file_bytes: 64 * 1024,
+        ..Limits::default()
+    };
+    let script = format!("echo before\ncat > /tmp/payload <<'EOF'\n{body}EOF\necho done\n");
+    for shell in ["sh", "bash"] {
+        let options = SessionOptions {
+            pty: None,
+            skip_delays: true,
+            window: None,
+        };
+        let mut s = session_with(options, limits.clone());
+        let parts: Vec<&[u8]> = script.as_bytes().chunks(4096).collect();
+        let r = run_in(&mut s, shell, &parts).await;
+        assert_eq!(r.result.exit_status, 137, "{shell}: {}", r.err());
+        assert_eq!(r.out(), "before\n", "{shell}");
+        let fs = s.into_fs().expect("a shell");
+        let root = rsh_clishell::shell::VPath::root();
+        for name in ["/tmp/payload", "/tmp/no"] {
+            let at = rsh_clishell::shell::VPath::resolve(&root, name, 64, 255).expect("path");
+            assert!(fs.read(&at, 1 << 20).is_err(), "{shell}: {name}");
+        }
+    }
+}

@@ -117,6 +117,90 @@ pub(super) fn want_of(imp: &str, args: &[String], lines: u64) -> Want {
     want
 }
 
+/// The script received and not run yet. Each byte is looked at once for the ends of its
+/// lines, however it arrives.
+#[derive(Debug, Default)]
+struct ScriptText {
+    text: Vec<u8>,
+    /// Where the last whole line ends; one ending in a backslash is not whole.
+    complete: usize,
+    /// Where the line being received starts, and how far it was searched.
+    line: usize,
+    searched: usize,
+    /// What an unfinished command waits for: its reason, and a here-document's delimiter.
+    awaited: Option<(&'static str, String)>,
+    /// Whether a line has arrived that may finish the command.
+    may_be_complete: bool,
+}
+
+impl ScriptText {
+    fn push(&mut self, piece: &[u8]) {
+        self.text.extend_from_slice(piece);
+        self.search();
+    }
+
+    fn search(&mut self) {
+        while let Some(n) = self
+            .text
+            .get(self.searched..)
+            .and_then(|rest| rest.iter().position(|b| *b == b'\n'))
+        {
+            let at = self.searched.saturating_add(n);
+            let line = self.text.get(self.line..at).unwrap_or_default();
+            // An odd number of backslashes joins this line to the next.
+            let joined = line.iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1;
+            self.may_be_complete |= self
+                .awaited
+                .as_ref()
+                .is_none_or(|(reason, delimiter)| may_finish(reason, delimiter, line));
+            if !joined {
+                self.complete = at.saturating_add(1);
+            }
+            self.line = at.saturating_add(1);
+            self.searched = self.line;
+        }
+        self.searched = self.text.len();
+    }
+
+    /// The command read from the text so far is unfinished for `reason` (`None`: it is not).
+    fn wait_for(&mut self, reason: Option<&'static str>, delimiter: Option<&String>) {
+        self.awaited = reason.map(|r| (r, delimiter.cloned().unwrap_or_default()));
+        self.may_be_complete = false;
+    }
+
+    /// Takes the first `n` bytes, which are about to run.
+    fn take(&mut self, n: usize) -> Vec<u8> {
+        let taken: Vec<u8> = self.text.drain(..n.min(self.text.len())).collect();
+        let less = |at: usize| at.saturating_sub(taken.len());
+        self.complete = less(self.complete);
+        self.line = less(self.line);
+        self.searched = less(self.searched);
+        // What is left has not been read as a command yet.
+        self.may_be_complete = self.complete > 0 && self.awaited.is_none();
+        taken
+    }
+}
+
+/// Whether `line` can end a command unfinished for `reason`. Reading the whole command
+/// again for every line of a long one would cost the square of its size.
+fn may_finish(reason: &str, delimiter: &str, line: &[u8]) -> bool {
+    let has = |what: &[u8]| line.windows(what.len().max(1)).any(|w| w == what);
+    match reason {
+        "here-document" => {
+            let tabs = line.iter().take_while(|b| **b == b'\t').count();
+            let bare = line.get(tabs..).unwrap_or_default();
+            delimiter.is_empty() || String::from_utf8_lossy(bare) == delimiter
+        }
+        "single quote" => has(b"'"),
+        "double quote" => has(b"\""),
+        "backquote" => has(b"`"),
+        "parameter expansion" => has(b"}"),
+        "command substitution" | "arithmetic expansion" | "((" | ")" => has(b")"),
+        "fi" | "done" | "esac" | "}" => has(reason.as_bytes()),
+        _ => true,
+    }
+}
+
 impl ShellEngine {
     /// Where the commands of the next line read from. Input received and not read is dropped.
     pub fn set_stdin(&mut self, kind: StdinKind) {
@@ -300,7 +384,7 @@ impl ShellEngine {
         if !through {
             self.capture += 1;
         }
-        let mut buf: Vec<u8> = Vec::new();
+        let mut pending = ScriptText::default();
         let mut hash = Sha256::new();
         let mut read = 0u64;
         loop {
@@ -310,44 +394,72 @@ impl ShellEngine {
             }
             let piece = self.next_script_piece(by_line, io).await;
             let eof = piece.is_none();
+            // Input cut by a budget is not the end of the script: what is unfinished of it
+            // is not run.
+            if eof && self.exhausted() {
+                break;
+            }
+            let mut new = 0;
             if let Some(p) = piece {
                 hash.update(&p);
                 read = read.saturating_add(p.len() as u64);
-                buf.extend_from_slice(&p);
+                new = p.len();
+                pending.push(&p);
             }
-            if buf.is_empty() {
+            if pending.text.is_empty() {
                 break;
             }
-            // A line still being received is not run.
-            let full = buf.len() > self.ctx.limits.max_pending_input;
+            // A command still being received is not run, however long it gets: past what
+            // can be held, the shell is killed.
             let end = if eof {
-                buf.len()
+                pending.text.len()
+            } else if pending.may_be_complete {
+                pending.complete
             } else {
-                match buf.iter().rposition(|b| *b == b'\n') {
-                    Some(i) => i + 1,
-                    None if full => buf.len(),
-                    None => continue,
-                }
+                0
             };
+            if !eof && end == 0 {
+                if pending.text.len() > self.ctx.limits.max_file_bytes {
+                    self.ctx.meter.overrun();
+                }
+                if !self.ctx.meter.work(64 + new as u64) {
+                    break;
+                }
+                self.ctx.meter.give_turn().await;
+                continue;
+            }
             if !self.ctx.meter.work(64 + end as u64) {
                 break;
             }
-            let src = buf.get(..end).unwrap_or_default();
+            let src = pending.text.get(..end).unwrap_or_default();
             let mut program =
                 syntax::parse_program(src, self.script_limits(), &self.parse_options());
-            let unfinished = program.incomplete.is_some() && !eof && !full;
+            let unfinished = program.incomplete.filter(|_| !eof);
+            pending.wait_for(unfinished, program.heredoc_eof.last());
             // The commands before an unfinished one run now.
-            let run = if !unfinished {
+            let run = if unfinished.is_none() {
                 end
             } else if program.error.is_some() && program.rest > 0 {
                 program.error = None;
                 program.rest
+            } else if program.error.is_none() && program.heredoc_line > 0 {
+                let above = pending.text.get(..program.heredoc_line).unwrap_or_default();
+                if !self.ctx.meter.work(above.len() as u64) {
+                    break;
+                }
+                let opened = program.heredoc_line;
+                program = syntax::parse_program(above, self.script_limits(), &self.parse_options());
+                // Not when the here-document stands inside a command begun above it.
+                if program.incomplete.is_some() || program.error.is_some() {
+                    continue;
+                }
+                opened
             } else {
                 continue;
             };
             let failed = program.error.is_some();
             self.report_heredoc_eof(&program.heredoc_eof, target);
-            let src: Vec<u8> = buf.drain(..run.min(buf.len())).collect();
+            let src = pending.take(run);
             let target: &mut Response = if through { &mut *out } else { &mut sub };
             if let Some(e) = self.run_parsed(&program, &src, target, io).await {
                 self.status = e.status;
