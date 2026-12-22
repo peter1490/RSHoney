@@ -59,6 +59,7 @@ mod svc_redis_support;
 mod svc_shell;
 #[cfg(feature = "svc-shell")]
 mod svc_shell_support;
+mod svc_smb_captured;
 mod svc_smtp_captured;
 mod svc_ssh_captured;
 mod svc_tds;

@@ -27,6 +27,11 @@ pub struct SmbDescriptor {
     /// The file tree behind each disk share of the engine persona that some session kind
     /// may connect to, by share name (case-insensitive).
     pub shares: BTreeMap<String, ShareSpec>,
+    /// The file tree of the home shares (the engine persona's `homes`): each persona account
+    /// that accepts `smb`, and the guest name when anonymous or guest sessions have a home,
+    /// gets a world of its own built from this. Absent: a home share cannot be connected.
+    #[serde(default)]
+    pub homes: Option<ShareSpec>,
     /// Filesystem errors the virtual filesystem distinguishes and SMB has no single answer
     /// for: which engine error (and so which persona status) each one becomes.
     pub errors: ErrorMap,
@@ -58,6 +63,21 @@ pub struct ShareSpec {
     /// holds (base entries and their streams) rather than what a client can open.
     #[serde(default)]
     pub alternate_streams: bool,
+    /// The order a directory lists its entries in. A server returns its disk's order, which
+    /// is not sorted: with `creation`, list the manifest in the order to be shown.
+    #[serde(default)]
+    pub listing: ListingOrder,
+}
+
+/// The order of a directory listing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListingOrder {
+    /// By name, ignoring case.
+    #[default]
+    Name,
+    /// Manifest order, then the order entries were created in.
+    Creation,
 }
 
 /// An engine filesystem error, as the descriptor names it.

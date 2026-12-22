@@ -13,7 +13,7 @@ pub fn service() -> Arc<dyn Service>;                         // registry entry
 pub struct SmbService;                                        // name "smb"
 pub struct SmbInstance;                                       // one surface of one decoy version
 impl SmbInstance { pub fn build(ctx: &DecoyContext<'_>) -> Result<Self, String>; }
-pub mod descriptor { SmbDescriptor, ShareSpec, ErrorMap, FsErrorKind, ServiceLimits,
+pub mod descriptor { SmbDescriptor, ShareSpec, ListingOrder, ErrorMap, FsErrorKind, ServiceLimits,
                      PERSONA_KIND = "smb-persona", MANIFEST_KIND = "vfs-manifest" }
 pub const DESCRIPTOR_KIND: &str = "smb";
 ```
@@ -44,6 +44,13 @@ shares:                                 # one entry per reachable disk share of 
     providers: {}                       # content providers the manifest names (templates)
     alternate_streams: false            # default false: keep the manifest's rules;
                                         # true: NTFS named streams in this share's world
+    listing: name                       # name (default): sorted, ignoring case; creation:
+                                        # manifest order, then the order entries were created
+homes:                                  # optional, one ShareSpec as above: the home shares of a
+  manifest: illustrative-share-empty    # persona with `homes` (Samba [homes]). Each persona
+  config: { ... }                       # account that accepts smb, and the guest name when
+                                        # anonymous or guest sessions have a home, gets its own
+                                        # world (`fs_id` suffixed with the name)
 errors:                                 # VFS errors with no single SMB meaning -> engine error
   invalid_name: not_found               # one of: not_found, path_not_found, not_a_directory,
   reserved_name: not_found              #   is_a_directory, already_exists, not_empty,
@@ -67,8 +74,10 @@ limits:                                 # bounds around the engine, invisible to
 Build rules (a failed rule refuses the decoy version with a message naming the document):
 the descriptor, the engine persona, the NTLM persona and every manifest must exist and parse;
 the persona must validate; every share of the descriptor must be a disk share of the persona;
-every disk share some session kind may reach (any non-null `access`) must have a filesystem.
-Warnings (reported by `--check`): no account accepts `smb` while anonymous and guest are off;
+every disk share some session kind may reach (any non-null `access`) must have a filesystem;
+`homes` needs a persona with home shares.
+Warnings (reported by `--check`): a persona with home shares and no `homes` (connecting one
+fails); no account accepts `smb` while anonymous and guest are off;
 the persona's NetBIOS name is not the decoy persona's host name; a writable share on a
 read-only filesystem; an `actor_quota` on a private world.
 
@@ -125,6 +134,14 @@ decoy. Against the honey account it negotiates SMB 3.1.1, completes NTLMv2 (the 
 SESSION_SETUP answer is accepted) and tree-connects `IPC$`. It then disconnects before opening
 `srvsvc`, so `smbutil view` lists nothing. Its guest login and `-a` anonymous login are refused
 too. Both failures happen inside `rsh-proto-smb`, not in this service, and are not diagnosed.
+
+**The captured Samba 4.22.11 persona** (`tests/it/svc_smb_captured.rs`) is served through the
+farm and compared with the engine alone over the same documents: the 115 corpus probes (frames
+and how the connection ends, random and clock values zeroed) and, logged in as both accounts,
+the tree connect, listing and content of every share. All are equal. This is not a comparison with
+Samba: no answer of the reference was kept, and the persona values are themselves marked
+UNVERIFIED in the engine's `PROVENANCE.md`. The share trees are copied from the reference's
+Dockerfile; allocation sizes and file ids are not compared.
 
 Not verified against a real Windows server: every fixture (`illustrative-*`) is written from
 documentation and memory; the error map choices (which status a reserved name or a quota gives)

@@ -28,7 +28,7 @@ use rsh_vfs::{
 };
 use sha2::{Digest, Sha256};
 
-use super::descriptor::{ErrorMap, ShareSpec};
+use super::descriptor::{ErrorMap, ListingOrder, ShareSpec};
 
 /// Honey files remembered per session (the paths a client opened them under).
 const MAX_TOKEN_HITS: usize = 1024;
@@ -51,6 +51,7 @@ pub struct ShareWorld {
     vfs: Vfs,
     errors: ErrorMap,
     tokens: HashMap<String, Token>,
+    listing: ListingOrder,
 }
 
 impl std::fmt::Debug for ShareWorld {
@@ -127,6 +128,7 @@ impl ShareWorld {
             vfs,
             errors,
             tokens,
+            listing: spec.listing,
         })
     }
 
@@ -640,12 +642,16 @@ impl SmbFilesystem for ShareFs {
     ) -> BoxFuture<'a, Result<Vec<FileMeta>, FsError>> {
         Box::pin(async move {
             let p = share_path(path);
-            let entries = self
+            let mut entries = self
                 .world
                 .vfs
                 .list(&self.actor, &vfs_root(), &p)
                 .await
                 .map_err(|e| self.world.err(e))?;
+            if self.world.listing == ListingOrder::Creation {
+                // Inodes are numbered in manifest order, then as entries are created.
+                entries.sort_by_key(|e| e.stat.meta.inode);
+            }
             let mut out = Vec::with_capacity(entries.len().min(limit));
             for e in entries {
                 if out.len() >= limit {
@@ -972,7 +978,7 @@ impl VfsObserver for Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::smb::descriptor::SmbDescriptor;
+    use crate::services::smb::descriptor::{ShareSpec, SmbDescriptor};
     use crate::shared::windows::parse_descriptor;
     use rsh_base::TestEnv;
 
@@ -984,6 +990,10 @@ mod tests {
     }
 
     fn world() -> Arc<ShareWorld> {
+        world_listing(ListingOrder::Name)
+    }
+
+    fn world_listing(listing: ListingOrder) -> Arc<ShareWorld> {
         let d: SmbDescriptor = parse_descriptor(&fixture("illustrative-smb-service.yaml"))
             .unwrap_or_else(|e| panic!("{e}"));
         let (name, spec) = d
@@ -992,10 +1002,14 @@ mod tests {
             .find(|(n, _)| n.eq_ignore_ascii_case("public"))
             .unwrap_or_else(|| panic!("no Public share"));
         let manifest = fixture("illustrative-share-public.yaml");
+        let spec = ShareSpec {
+            listing,
+            ..spec.clone()
+        };
         Arc::new(
             ShareWorld::build(
                 name,
-                spec,
+                &spec,
                 &manifest,
                 d.errors,
                 Arc::new(TestEnv::default()),
@@ -1019,6 +1033,26 @@ mod tests {
             .enable_all()
             .build()
             .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn creation_order_is_manifest_order_then_new_entries() {
+        let by_name = world();
+        let by_creation = world_listing(ListingOrder::Creation);
+        rt().block_on(async {
+            let names = async |w: &Arc<ShareWorld>| {
+                let a = fs(w, "actor");
+                // Sorted before every name of the fixture, created after all of them.
+                assert!(a.create(&SmbPath::parse("!new"), false, 0).await.is_ok());
+                let listed = a.list(&SmbPath::root(), 100).await.unwrap_or_default();
+                listed.into_iter().map(|m| m.name).collect::<Vec<_>>()
+            };
+            let sorted = names(&by_name).await;
+            let created = names(&by_creation).await;
+            assert_eq!(sorted.first().map(String::as_str), Some("!new"));
+            assert_eq!(created.last().map(String::as_str), Some("!new"));
+            assert_eq!(sorted.len(), created.len());
+        });
     }
 
     #[test]

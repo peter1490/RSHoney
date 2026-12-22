@@ -1,0 +1,38 @@
+# UNVERIFIED — not captured from a reference system
+#
+# The `finance` share of the lab reference, written from the reference's Dockerfile as
+# rsh-proto-smb's content.yaml lists it.
+rules:
+  flavor: windows
+  case_sensitive: false
+  dotdot: lexical
+  max_component_len: 255
+  max_path_len: 4096
+  max_depth: 64
+  max_symlink_hops: 31
+  drives: []
+  reserved_names: []
+  reserved_names_with_extension: false
+  strip_trailing_dots_spaces: false
+  strip_default_stream: true
+  short_names: false
+  dir_link_count: one
+  block_size: 4096
+defaults:
+  file_mode: "0644"
+  dir_mode: "0755"
+  symlink_mode: "0777"
+  uid: 0
+  gid: 0
+  owner: 'NWT-FS01\root'
+  file_attributes: []
+  dir_attributes: []
+  mtime: "2026-03-02T08:15:00Z"
+  dir_size: 0
+  first_inode: 5
+entries:
+  - path: '\2026'
+    type: dir
+  - path: '\2026\revenue.csv'
+    type: file
+    content: { inline: "month,revenue_gbp\n2026-01,184220\n2026-02,171940\n" }
