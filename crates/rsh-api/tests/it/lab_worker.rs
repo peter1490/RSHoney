@@ -16,6 +16,7 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::Method;
 use rsh_api::ids::MissId;
+use rsh_api::modules::profiles::lab::model::{LabQueueJob, LabSessionRecord};
 use rsh_api::modules::profiles::model::Miss;
 use rsh_api::store::Repository;
 use rsh_base::{SystemEnv, TestEnv};
@@ -344,6 +345,93 @@ fn has_image(image: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+#[tokio::test]
+async fn a_session_is_replayed_against_its_reference() {
+    if !has_image(NGINX) || !has_image(rsh_lab::isolation::RELAY_IMAGE) {
+        eprintln!("skipped: needs Docker with the nginx 1.30.9 and relay images");
+        return;
+    }
+    let fx = setup().await;
+    let objects = fx.h.app.port::<dyn ObjectStore>().unwrap();
+    let request = b"GET /robots.txt HTTP/1.1\r\nHost: www.northwind-trading.example\r\n\
+                    Connection: close\r\n\r\n";
+    // What a decoy that is not quite nginx answered, and a request of which only the body
+    // was kept.
+    let decoy = b"HTTP/1.1 200 OK\r\nServer: nginx/9.9.9\r\nContent-Length: 0\r\n\r\n";
+    let mut digests = Vec::new();
+    for bytes in [&request[..], &decoy[..], &b"a=1"[..]] {
+        let stored = objects.put(Bytes::copy_from_slice(bytes)).await.unwrap();
+        digests.push(stored.sha256.to_hex());
+    }
+    let ids = TestEnv::new(common::START, 777);
+    let session = rsh_core::SessionId::generate(&ids);
+    let transactions: Vec<_> = (0..3)
+        .map(|_| rsh_core::TransactionId::generate(&ids).to_string())
+        .collect();
+    let job: LabQueueJob = serde_json::from_value(json!({
+        "id": rsh_api::ids::LabReplayId::generate(&ids).to_string(),
+        "spec": {
+            "kind": "session_replay",
+            "session": session.to_string(),
+            "reference": "nginx-1.30.9",
+            "requests": [
+                {"transaction": transactions[0], "protocol": "http",
+                 "request_sha256": digests[0], "decoy_response_sha256": digests[1]},
+                {"transaction": transactions[1], "protocol": "http",
+                 "request_sha256": digests[2]},
+                {"transaction": transactions[2], "protocol": "http"},
+            ],
+        },
+        "state": "queued",
+        "attempts": 0,
+        "queued_at": "2025-12-31T23:59:00Z",
+        "queued_by": "user:dee",
+    }))
+    .unwrap();
+    let jobs = fx.h.app.port::<dyn Repository<LabQueueJob>>().unwrap();
+    jobs.insert(&job.id.to_string(), job.clone()).await.unwrap();
+
+    let done = fx.run_worker().await.expect("a job");
+    assert_eq!(done.state, "done", "{done:?}");
+    let records = fx.h.app.port::<dyn Repository<LabSessionRecord>>().unwrap();
+    let record = records
+        .get(&session.to_string())
+        .await
+        .unwrap()
+        .expect("the session has lab evidence")
+        .value;
+    let record = serde_json::to_value(record).unwrap();
+    let reference = &record["references"][0];
+    assert_eq!(reference["reference"], "nginx-1.30.9", "{record}");
+    assert_eq!(reference["comparison"], "different", "{record}");
+    let differences = reference["differences"].to_string();
+    assert!(
+        differences.contains("header Server: reference ` nginx/1.30.9` / decoy ` nginx/9.9.9`"),
+        "{record}"
+    );
+    assert_eq!(
+        record["references"].as_array().unwrap().len(),
+        1,
+        "{record}"
+    );
+    let replay = &record["replays"][0];
+    assert_eq!(replay["status"], "completed", "{record}");
+    assert_eq!(replay["provenance"]["reference"], "nginx-1.30.9");
+    // The two requests that could not be sent say why.
+    let rows = replay["transactions"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{record}");
+    let why = |t: &str| {
+        rows.iter()
+            .find(|r| r["transaction"] == t)
+            .map(|r| r["detail"].as_str().unwrap_or("").to_owned())
+            .unwrap_or_default()
+    };
+    assert!(why(&transactions[1]).contains("request line"), "{record}");
+    assert!(why(&transactions[2]).contains("not kept"), "{record}");
+    assert_eq!(replay_containers(), BTreeSet::new(), "containers left over");
+    let _ = std::fs::remove_dir_all(job_dir(&done.job));
+}
+
 /// Scores a published bundle and checks it for drift, each against a reference stack the
 /// worker starts with `lab/up.sh` and removes. It takes minutes and needs the reference's
 /// published ports, so it runs when asked for: `RSH_LAB_E2E_MEASURE=1`.
@@ -440,9 +528,11 @@ fn replay_containers() -> BTreeSet<String> {
         .collect()
 }
 
+const NGINX: &str =
+    "nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce";
+
 #[tokio::test]
 async fn a_miss_is_replayed_against_its_reference() {
-    const NGINX: &str = "nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce";
     if !has_image(NGINX) || !has_image(rsh_lab::isolation::RELAY_IMAGE) {
         eprintln!("skipped: needs Docker with the nginx 1.30.9 and relay images");
         return;
