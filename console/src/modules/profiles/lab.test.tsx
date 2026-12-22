@@ -51,6 +51,9 @@ describe('Lab jobs', () => {
     expect(within(grid).getByText('Held by a worker')).toBeInTheDocument();
     expect(within(grid).getByText('Failed')).toBeInTheDocument();
     expect(within(grid).queryByText('Running')).toBeNull();
+    // The server cannot sort by tries: the header asks for nothing.
+    const tries = within(grid).getByRole('columnheader', { name: 'Tries' });
+    expect(within(tries).queryByRole('button')).toBeNull();
   });
 
   it('opens a held job and says who holds it, until when', async () => {

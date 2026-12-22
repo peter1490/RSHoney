@@ -100,6 +100,7 @@ function jobColumns(now: number): readonly ColumnDef<S.LabJobView>[] {
       value: (j) => j.attempts,
       align: 'end',
       width: 80,
+      sortable: false,
     },
     { id: 'queued_by', header: 'Asked by', value: (j) => j.queued_by, sortable: false },
     {
@@ -123,7 +124,9 @@ function ResultLink({ job }: { job: S.LabJobView }) {
         </Link>
       );
     case 'session_replay':
-      return <Link to={paths.session(spec.session, 'lab')}>The session and how its replay ended</Link>;
+      return (
+        <Link to={paths.session(spec.session, 'lab')}>The session and how its replay ended</Link>
+      );
     case 'score':
       return (
         <Link to={paths.profile(nameOf(spec.profile), 'scorecard', versionOf(spec.profile))}>
