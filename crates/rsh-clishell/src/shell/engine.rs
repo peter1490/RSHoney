@@ -14,8 +14,9 @@ use super::dialect::{CommandSpec, CompiledShell, ScriptMode};
 use super::expand::ENTRY_COST;
 use super::fds::{Fd, FdChanges, Fds};
 use super::fs::{Appended, Creator, FileKind, FileMeta, FsError, PathError, ShellFs, VPath};
+use super::input::{Stdin, StdinKind};
 use super::octets;
-use super::scope::ProcSub;
+use super::scope::{ProcSub, Scope};
 use super::stack;
 use super::syntax::{
     self, AndOr, Assign, AssignValue, Compound, ParseError, ParseLimits, ParseOptions, Pipeline,
@@ -171,6 +172,16 @@ pub(super) struct Routing {
     pub stdin_fd: Option<u8>,
 }
 
+/// What a child shell gives back to its parent.
+pub(super) struct ChildShell {
+    scope: Scope,
+    interactive: bool,
+    locals: Vec<Vec<(String, Saved)>>,
+    func_depth: usize,
+    loop_depth: usize,
+    killed: Option<i32>,
+}
+
 /// Pending control transfer (`break`, `continue`, `return`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Flow {
@@ -265,6 +276,13 @@ pub struct ShellEngine {
     /// The options the next child shell starts with (`sh -e`).
     pub(super) child_opts: ShellOpts,
     pub(super) interactive: bool,
+    /// What a command not typed at a prompt reads from.
+    pub(super) stdin: Stdin,
+    /// The command being started writes straight to the session, not to a pipe, a file or
+    /// a capture.
+    pub(super) stdout_through: bool,
+    /// The pipeline element being started is the last one.
+    last_element: bool,
     pub(super) pending: Vec<u8>,
     /// Delimiter of the here-document `pending` stops in, if it stops in one.
     pending_doc: Option<String>,
@@ -394,6 +412,9 @@ impl ShellEngine {
             getopts_at: None,
             child_opts: ShellOpts::default(),
             interactive: false,
+            stdin: Stdin::default(),
+            stdout_through: false,
+            last_element: true,
             pending: Vec::new(),
             pending_doc: None,
             ending: false,
@@ -918,7 +939,7 @@ impl ShellEngine {
     }
 
     /// The bounds of a script file or `sh -c` string.
-    fn script_limits(&self) -> ParseLimits {
+    pub(super) fn script_limits(&self) -> ParseLimits {
         ParseLimits {
             max_tokens: self.ctx.limits.max_script_tokens,
             max_commands: self.ctx.limits.max_script_commands,
@@ -1422,7 +1443,8 @@ impl ShellEngine {
     /// Writes what the line produced so far to the terminal (honouring delays) when the
     /// session can, and reports whether the user interrupted.
     pub(super) async fn flush_out(&mut self, out: &mut Response, io: &mut dyn Interaction) -> bool {
-        if self.capture > 0 || self.bg_depth > 0 || !self.interactive {
+        let live = self.interactive || self.stdin.kind != StdinKind::Closed;
+        if self.capture > 0 || self.bg_depth > 0 || !live {
             return false;
         }
         let r = {
@@ -1536,9 +1558,11 @@ impl ShellEngine {
             let to_tty = last && self.tty && self.capture == 0;
             // Every element of a pipeline is a subshell of its own.
             let scope = (n > 1).then(|| self.enter_subshell());
+            let outer = std::mem::replace(&mut self.last_element, last);
             let (stdout, st) = self
                 .run_command(cmd, stdin.take(), last, to_tty, out, io)
                 .await;
+            self.last_element = outer;
             if let Some(scope) = scope {
                 Box::pin(self.leave_subshell(scope, out, io)).await;
                 self.status = st;
@@ -2027,6 +2051,12 @@ impl ShellEngine {
         let saved = self.apply_fds(std::mem::take(&mut routing.fds), routing.d1, routing.d2);
         let depth = self.stdin_stack.len();
         let reading = routing.stdin_fd.filter(|n| self.push_fd_input(*n));
+        self.stdout_through = self.last_element
+            && self.capture == 0
+            && self.bg_depth == 0
+            && self.redirect.is_none()
+            && routing.d1 == Dest::Stdout
+            && routing.d2 == Dest::Stderr;
         let mut o = self
             .dispatch(argv.clone(), routing.stdin.clone(), tty_out, out, io)
             .await;
@@ -2104,7 +2134,9 @@ impl ShellEngine {
             return (Vec::new(), 0);
         }
         // A shell that becomes another shell simply goes on.
-        if let [one] = argv.as_slice() {
+        if let [one] = argv.as_slice()
+            && !self.input_open()
+        {
             let one = String::from_utf8_lossy(one);
             let base = one.rsplit('/').next().unwrap_or_default();
             if self.d.dialect.exec.shells.iter().any(|s| s == base) {
@@ -2747,6 +2779,67 @@ impl ShellEngine {
     /// Interprets a script (text): with `same_shell` in the current shell (`.`), else in a
     /// child of it (`sh file`, `./file`, `curl … | sh`), which sees the exported variables
     /// only and whose `$0` is `arg0`.
+    /// The warnings for here-documents ended by the end of a script.
+    pub(super) fn report_heredoc_eof(&mut self, delimiters: &[String], out: &mut Response) {
+        let shell = self.d.dialect.shell_name.clone();
+        for d in delimiters {
+            let mut x = BTreeMap::new();
+            x.insert("delimiter", Value::from(d.clone()));
+            if let Some(t) = self.text(&shell, "heredoc_eof", x) {
+                out.push(
+                    Stream::Stderr,
+                    &octets::encode(&t),
+                    0,
+                    self.ctx.limits.max_output_bytes,
+                );
+            }
+        }
+    }
+
+    /// Starts a child shell (`sh …`): a subshell with variables, functions, options and
+    /// parameters of its own.
+    pub(super) fn enter_child_shell(
+        &mut self,
+        args: Vec<String>,
+        arg0: Option<String>,
+    ) -> ChildShell {
+        let scope = self.enter_subshell();
+        self.vars = self.vars.child();
+        self.funcs = IndexMap::new();
+        // A child shell inherits no alias; `eval` and `.` run here.
+        self.aliases = Arc::default();
+        self.opts = std::mem::take(&mut self.child_opts);
+        self.positional = self.bounded_args(args);
+        self.arg0 = arg0;
+        self.redirect = None;
+        let saved = ChildShell {
+            scope,
+            interactive: std::mem::replace(&mut self.interactive, false),
+            locals: std::mem::take(&mut self.locals),
+            func_depth: std::mem::take(&mut self.func_depth),
+            loop_depth: std::mem::take(&mut self.loop_depth),
+            killed: self.killed.take(),
+        };
+        self.depth += 1;
+        saved
+    }
+
+    pub(super) async fn leave_child_shell(
+        &mut self,
+        saved: ChildShell,
+        out: &mut Response,
+        io: &mut dyn Interaction,
+    ) {
+        // A signal to the child ends the child only.
+        self.killed = saved.killed;
+        self.leave_subshell(saved.scope, out, io).await;
+        self.depth -= 1;
+        self.interactive = saved.interactive;
+        self.locals = saved.locals;
+        self.func_depth = saved.func_depth;
+        self.loop_depth = saved.loop_depth;
+    }
+
     pub(super) async fn interpret(
         &mut self,
         src: &[u8],
@@ -2764,20 +2857,8 @@ impl ShellEngine {
             return o;
         }
         let parsed = syntax::parse_program(src, self.script_limits(), &self.parse_options());
-        let shell = self.d.dialect.shell_name.clone();
         let mut sub = Response::default();
-        for d in &parsed.heredoc_eof {
-            let mut x = BTreeMap::new();
-            x.insert("delimiter", Value::from(d.clone()));
-            if let Some(t) = self.text(&shell, "heredoc_eof", x) {
-                sub.push(
-                    Stream::Stderr,
-                    &octets::encode(&t),
-                    0,
-                    self.ctx.limits.max_output_bytes,
-                );
-            }
-        }
+        self.report_heredoc_eof(&parsed.heredoc_eof, &mut sub);
         if same_shell {
             // `. file` without arguments keeps the caller's positional parameters.
             let saved_pos = (!args.is_empty()).then(|| {
@@ -2812,36 +2893,15 @@ impl ShellEngine {
                 self.positional = p;
             }
         } else {
-            let scope = self.enter_subshell();
-            self.vars = self.vars.child();
-            self.funcs = IndexMap::new();
-            // A child shell inherits no alias; `eval` and `.` run here.
-            self.aliases = Arc::default();
-            self.opts = std::mem::take(&mut self.child_opts);
-            self.positional = self.bounded_args(args);
-            self.arg0 = arg0;
-            self.redirect = None;
-            let interactive = std::mem::replace(&mut self.interactive, false);
-            let locals = std::mem::take(&mut self.locals);
-            let func_depth = std::mem::take(&mut self.func_depth);
-            let loop_depth = std::mem::take(&mut self.loop_depth);
-            let killed = self.killed.take();
-            self.depth += 1;
+            let saved = self.enter_child_shell(args, arg0);
             self.capture += 1;
             if let Some(e) = self.run_parsed(&parsed, src, &mut sub, io).await {
                 self.status = e.status;
                 self.emit_out(&mut sub, &e.stdout);
                 self.emit_err(&mut sub, &e.stderr);
             }
-            // A signal to the child ends the child only.
-            self.killed = killed;
-            self.leave_subshell(scope, &mut sub, io).await;
+            self.leave_child_shell(saved, &mut sub, io).await;
             self.capture -= 1;
-            self.depth -= 1;
-            self.interactive = interactive;
-            self.locals = locals;
-            self.func_depth = func_depth;
-            self.loop_depth = loop_depth;
         }
         out.degrade_to(sub.source);
         self.note_cut(&sub);

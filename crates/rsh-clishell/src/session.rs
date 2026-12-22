@@ -23,7 +23,7 @@ use crate::event::{EndReason, EngineKind, ResponseSource, ShellEvent, SignalKind
 use crate::hooks::Hooks;
 use crate::limits::Limits;
 use crate::raw::RawText;
-use crate::shell::{CompiledShell, ShellEngine, ShellFs, ShellPersona};
+use crate::shell::{CompiledShell, ShellEngine, ShellFs, ShellPersona, StdinKind};
 use crate::term::{
     CompletionResult, EditOutcome, LineAssist, LineEditor, Pager, PagerStep, TerminalSpec,
     translate_newlines,
@@ -134,6 +134,13 @@ impl Engine {
     fn set_interactive(&mut self, on: bool) {
         if let Self::Shell(e) = self {
             e.set_interactive(on);
+        }
+    }
+
+    /// Only the Unix-like shell reads standard input.
+    fn set_stdin(&mut self, kind: StdinKind) {
+        if let Self::Shell(e) = self {
+            e.set_stdin(kind);
         }
     }
 
@@ -472,24 +479,78 @@ impl ShellSession {
         }
     }
 
-    /// Serves the session over a bidirectional stream.
-    pub async fn serve(&mut self, io: impl rsh_base::Io) -> SessionSummary {
-        let (r, w) = tokio::io::split(io);
-        self.run(r, w).await
-    }
-
-    /// Plays the session until logout, end of input, idle timeout or a limit.
-    pub async fn run<R, W>(&mut self, input: R, output: W) -> SessionSummary
+    /// Runs one command with its standard input (SSH `exec`), writing its output as it is
+    /// produced, delays slept. `input` is read only as commands ask for it, so what is left
+    /// in it afterwards was read by nothing. Only the Unix-like shell reads input.
+    ///
+    /// Without a pseudo-terminal the bytes are taken as they are, and `output` and `errors`
+    /// receive the two streams. With one ([`SessionOptions::pty`]), lines go through the
+    /// line discipline (echo, `^C`, `^D`), everything is written to `output`, and the end of
+    /// `input` is a hang-up: the command reading keeps what it got and nothing after it runs.
+    ///
+    /// A write that fails ends no work: the command runs to its end and the returned result
+    /// holds its whole output. Dropping the future does end it; a caller that wants the
+    /// command's effects when the client leaves ends `input` and waits.
+    pub async fn exec_with_input<R, W, E>(
+        &mut self,
+        command: &[u8],
+        input: R,
+        output: W,
+        errors: E,
+    ) -> ExecResult
     where
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
+        E: AsyncWrite + Unpin + Send,
     {
         let pty = self.pty.is_some();
         self.start(pty);
         self.engine.set_tty(pty);
-        self.engine.set_interactive(true);
-        let limits = self.ctx.limits.clone();
-        let mut io = TermIo {
+        self.engine.set_interactive(false);
+        self.commands += 1;
+        self.ctx.next_seq();
+        let resp = if pty {
+            self.engine.set_stdin(StdinKind::Terminal);
+            let mut io = self.term_io(input, output);
+            let resp = self.engine.execute(command, &mut io).await;
+            self.report_output(&resp);
+            io.write_chunks(resp.unflushed()).await;
+            let _ = io.output.flush().await;
+            self.window = io.window.take();
+            resp
+        } else {
+            self.engine.set_stdin(StdinKind::Stream);
+            let mut io = StreamIo {
+                input,
+                output,
+                errors,
+                ended: false,
+                output_failed: false,
+                skip_delays: self.skip_delays,
+                max_delay_ms: self.ctx.limits.max_delay_ms,
+            };
+            let resp = self.engine.execute(command, &mut io).await;
+            self.report_output(&resp);
+            io.write_chunks(resp.unflushed()).await;
+            let _ = io.output.flush().await;
+            let _ = io.errors.flush().await;
+            resp
+        };
+        self.engine.set_stdin(StdinKind::Closed);
+        self.finish(EndReason::ExecComplete);
+        ExecResult {
+            stdout: resp.stdout(),
+            stderr: resp.stderr(),
+            exit_status: resp.exit_status,
+            chunks: resp.chunks,
+            source: resp.source,
+        }
+    }
+
+    fn term_io<R, W>(&mut self, input: R, output: W) -> TermIo<R, W> {
+        let pty = self.pty.is_some();
+        let limits = &self.ctx.limits;
+        TermIo {
             input,
             output,
             inbuf: VecDeque::new(),
@@ -517,9 +578,29 @@ impl ShellSession {
             idle: limits.idle_timeout_secs.map(Duration::from_secs),
             timed_out: false,
             failed: false,
+            ended: false,
             window: self.window.take(),
             resized: None,
-        };
+        }
+    }
+
+    /// Serves the session over a bidirectional stream.
+    pub async fn serve(&mut self, io: impl rsh_base::Io) -> SessionSummary {
+        let (r, w) = tokio::io::split(io);
+        self.run(r, w).await
+    }
+
+    /// Plays the session until logout, end of input, idle timeout or a limit.
+    pub async fn run<R, W>(&mut self, input: R, output: W) -> SessionSummary
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        let pty = self.pty.is_some();
+        self.start(pty);
+        self.engine.set_tty(pty);
+        self.engine.set_interactive(true);
+        let mut io = self.term_io(input, output);
         let reason = self.run_loop(&mut io).await;
         // A command still being typed when the session ends: at end of input the shell
         // reads it as it stands, else it is only reported.
@@ -697,6 +778,8 @@ struct TermIo<R, W> {
     idle: Option<Duration>,
     timed_out: bool,
     failed: bool,
+    /// The input stream is closed.
+    ended: bool,
     window: Option<watch::Receiver<TermSize>>,
     resized: Option<TermSize>,
 }
@@ -752,7 +835,10 @@ where
             None => read.await,
         };
         match n {
-            Ok(0) => None,
+            Ok(0) => {
+                self.ended = true;
+                None
+            }
             Ok(n) => {
                 self.inbuf.extend(buf.get(..n).unwrap_or_default());
                 self.inbuf.pop_front()
@@ -828,7 +914,10 @@ where
             let mut buf = [0u8; 256];
             match tokio::time::timeout_at(deadline, self.input.read(&mut buf)).await {
                 Err(_) => return false,
-                Ok(Ok(0)) => eof = true,
+                Ok(Ok(0)) => {
+                    eof = true;
+                    self.ended = true;
+                }
                 Ok(Ok(n)) => {
                     let room = self.max_pending.saturating_sub(self.inbuf.len());
                     self.inbuf
@@ -920,11 +1009,110 @@ where
     }
 }
 
+/// The streams of an `exec` without a pseudo-terminal.
+struct StreamIo<R, W, E> {
+    input: R,
+    output: W,
+    errors: E,
+    ended: bool,
+    output_failed: bool,
+    skip_delays: bool,
+    max_delay_ms: u64,
+}
+
+/// Most bytes taken from the client's input at a time.
+const INPUT_BLOCK: usize = 32 * 1024;
+
+impl<R, W, E> StreamIo<R, W, E>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+    E: AsyncWrite + Unpin + Send,
+{
+    async fn write_chunks(&mut self, chunks: &[OutputChunk]) {
+        for c in chunks {
+            let ms = c.delay_ms.min(self.max_delay_ms);
+            if ms > 0 && !self.skip_delays {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            if c.bytes.is_empty() || self.output_failed {
+                continue;
+            }
+            let wrote = match c.stream {
+                crate::engine::Stream::Stdout => {
+                    self.output.write_all(&c.bytes).await.is_ok()
+                        && self.output.flush().await.is_ok()
+                }
+                crate::engine::Stream::Stderr => {
+                    self.errors.write_all(&c.bytes).await.is_ok()
+                        && self.errors.flush().await.is_ok()
+                }
+            };
+            self.output_failed = !wrote;
+        }
+    }
+}
+
+impl<R, W, E> Interaction for StreamIo<R, W, E>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+    E: AsyncWrite + Unpin + Send,
+{
+    fn ask<'a>(
+        &'a mut self,
+        _before: Vec<OutputChunk>,
+        _prompt: Vec<u8>,
+        _echo: bool,
+    ) -> BoxFuture<'a, Option<Vec<u8>>> {
+        // No terminal to ask at.
+        Box::pin(async { None })
+    }
+
+    fn shows_prompts(&self) -> bool {
+        false
+    }
+
+    fn flush<'a>(&'a mut self, chunks: &'a [OutputChunk]) -> BoxFuture<'a, FlushResult> {
+        Box::pin(async move {
+            self.write_chunks(chunks).await;
+            FlushResult::Written
+        })
+    }
+
+    fn read_bytes<'a>(&'a mut self) -> BoxFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move {
+            if self.ended {
+                return None;
+            }
+            let mut block = vec![0; INPUT_BLOCK];
+            match self.input.read(&mut block).await {
+                Ok(n) if n > 0 => {
+                    block.truncate(n);
+                    Some(block)
+                }
+                _ => {
+                    self.ended = true;
+                    None
+                }
+            }
+        })
+    }
+
+    fn hung_up(&self) -> bool {
+        self.ended
+    }
+}
+
 impl<R, W> Interaction for TermIo<R, W>
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
+    fn hung_up(&self) -> bool {
+        self.ended || self.failed
+    }
+
     fn ask<'a>(
         &'a mut self,
         before: Vec<OutputChunk>,

@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use super::engine::{Outcome, ShellEngine, ShellOpts};
 use super::fs::{Appended, FileKind, FileMeta, FsError, VPath};
+use super::input::{StdinKind, want_of};
 use super::interp::reads_stdin;
 use super::octets;
 use super::syntax::valid_name;
@@ -213,13 +214,20 @@ impl ShellEngine {
         io: &mut dyn Interaction,
     ) -> Outcome {
         let args: Vec<String> = argv.iter().skip(1).map(|a| value_of(a)).collect();
-        // A filter without input of its own reads the enclosing compound's input, or the
-        // terminal (`cat` echoes each line as it comes).
+        // A filter without input of its own reads the enclosing compound's input, the
+        // client's, or the terminal (`cat` writes what it reads as it comes).
         let mut stdin = stdin;
-        if stdin.is_none() && imp != "read" && reads_stdin(imp, &args) {
-            let stream = imp == "cat" && tty && args.is_empty();
+        if stdin.is_none()
+            && imp != "read"
+            && !(imp == "sh" && self.input_open())
+            && reads_stdin(imp, &args)
+        {
+            let through = tty || (self.input_open() && self.stdout_through);
+            let stream = imp == "cat" && through && args.is_empty();
             let from_terminal = self.stdin_stack.is_empty();
-            match self.inherited_stdin(stream, out, io).await {
+            let lines = self.opt_u64(name, "default_lines").unwrap_or(10);
+            let want = want_of(imp, &args, lines);
+            match self.inherited_stdin(stream, want, out, io).await {
                 Ok(Some(d)) if stream && from_terminal => {
                     let _ = d;
                     return Outcome::default();
@@ -459,11 +467,14 @@ impl ShellEngine {
         stdin: &Option<Vec<u8>>,
         o: &mut Outcome,
     ) -> Vec<u8> {
+        // One byte over `max_file_bytes` is kept: writing the result to a file then fails,
+        // where a silent cut would report success.
+        let max = self.ctx.limits.max_file_bytes.saturating_add(1);
         let mut all = Vec::new();
         for (_, d) in self.inputs(cmd, files, stdin, o) {
             all.extend(d);
-            if all.len() > self.ctx.limits.max_file_bytes {
-                all.truncate(self.ctx.limits.max_file_bytes);
+            if all.len() >= max {
+                all.truncate(max);
                 break;
             }
         }
@@ -3580,6 +3591,16 @@ impl ShellEngine {
             return o;
         }
         self.child_opts = opts;
+        if stdin.is_none() && (self.input_open() || self.stdin.kind == StdinKind::Terminal) {
+            // `sh -s -- a b`
+            let mut pos = args.get(i..).unwrap_or_default();
+            if pos.first().is_some_and(|a| a == "--") {
+                pos = pos.get(1..).unwrap_or_default();
+            }
+            let pos = pos.to_vec();
+            let argv = argv.iter().map(|a| value_of(a)).collect();
+            return self.stdin_script(name, argv, pos, out, io).await;
+        }
         match stdin {
             Some(src) => {
                 self.ctx.emit(ShellEvent::ExecutionAttempt {

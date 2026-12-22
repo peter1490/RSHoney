@@ -237,6 +237,18 @@ pub trait Interaction: Send {
         let _ = (prompt, echo);
         Box::pin(async { InputLine::Eof })
     }
+
+    /// The next bytes of the standard input of a command run by
+    /// [`crate::ShellSession::exec_with_input`], as they arrive; `None` at its end.
+    fn read_bytes<'a>(&'a mut self) -> BoxFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async { None })
+    }
+
+    /// Whether the input ended because the stream it comes through is closed, which for a
+    /// terminal is a hang-up and not the end-of-file key.
+    fn hung_up(&self) -> bool {
+        false
+    }
 }
 
 /// What [`Interaction::flush`] did.

@@ -1,0 +1,324 @@
+//! Standard input of a command that is not typed at a prompt (SSH `exec`), and the child
+//! shell that reads its script from it.
+//!
+//! Without a terminal the bytes are taken from the client as commands ask for them, in the
+//! blocks they arrive in, the way a process reads a pipe: `cat` reads to the end, `read` one
+//! line, `head` the blocks that hold what it shows, and `sh` a block of its script at a time
+//! (or a line, as `bash` does: `<name>.script_input: line`). What a reader takes is charged to
+//! the line's and the session's memory budget, so an input without end is not read without end.
+
+use sha2::{Digest, Sha256};
+
+use crate::engine::{Interaction, Response};
+use crate::event::ShellEvent;
+
+use super::engine::{Flow, Outcome, ShellEngine};
+use super::syntax;
+
+/// What a command not typed at a prompt reads from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StdinKind {
+    /// Nothing: a command finds its input at its end.
+    #[default]
+    Closed,
+    /// The bytes of [`Interaction::read_bytes`], as they arrive.
+    Stream,
+    /// Lines typed at a pseudo-terminal ([`Interaction::read_input`]).
+    Terminal,
+}
+
+/// The input of the command being run.
+#[derive(Debug, Default)]
+pub(super) struct Stdin {
+    pub(super) kind: StdinKind,
+    /// Received and not read yet.
+    buf: Vec<u8>,
+    eof: bool,
+}
+
+/// How much of its input a command reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Want {
+    /// To the end.
+    All,
+    /// The blocks that hold this many lines (`head -n`).
+    Lines(u64),
+    /// This many bytes (`head -c`).
+    Bytes(u64),
+}
+
+/// How much of the client's input a filter invoked with `args` reads: `head` stops at what
+/// it shows (`lines` of them unless told otherwise), the others read to the end.
+pub(super) fn want_of(imp: &str, args: &[String], lines: u64) -> Want {
+    if imp != "head" {
+        return Want::All;
+    }
+    let mut want = Want::Lines(lines);
+    let mut args = args.iter().map(String::as_str);
+    while let Some(a) = args.next() {
+        let (bytes, value) = if let Some(v) = a.strip_prefix("--lines=") {
+            (false, Some(v))
+        } else if let Some(v) = a.strip_prefix("--bytes=") {
+            (true, Some(v))
+        } else if a == "-n" || a == "-c" {
+            (a == "-c", args.next())
+        } else if let Some(v) = a.strip_prefix("-n") {
+            (false, Some(v))
+        } else if let Some(v) = a.strip_prefix("-c") {
+            (true, Some(v))
+        } else if let Some(v) = a.strip_prefix('-')
+            && !v.is_empty()
+            && v.bytes().all(|b| b.is_ascii_digit())
+        {
+            (false, Some(v))
+        } else {
+            continue;
+        };
+        // `-n -2` (all but the last two) and suffixes need the whole input.
+        want = match value.and_then(|v| v.parse().ok()) {
+            Some(n) if bytes => Want::Bytes(n),
+            Some(n) => Want::Lines(n),
+            None => Want::All,
+        };
+    }
+    want
+}
+
+impl ShellEngine {
+    /// Where the commands of the next line read from. Input received and not read is dropped.
+    pub fn set_stdin(&mut self, kind: StdinKind) {
+        self.stdin = Stdin {
+            kind,
+            ..Stdin::default()
+        };
+    }
+
+    /// Whether a command without input of its own reads the client's bytes.
+    pub(super) fn input_open(&self) -> bool {
+        self.stdin.kind == StdinKind::Stream && self.stdin_stack.is_empty() && self.bg_depth == 0
+    }
+
+    /// Whether lines can be read at a terminal.
+    pub(super) fn reads_terminal(&self) -> bool {
+        self.interactive || self.stdin.kind == StdinKind::Terminal
+    }
+
+    /// The terminal of an `exec` went away: the command that was reading keeps what it got,
+    /// and nothing after it runs.
+    pub(super) fn after_terminal_end(&mut self, io: &mut dyn Interaction) {
+        if self.stdin.kind == StdinKind::Terminal && io.hung_up() {
+            self.logout = true;
+            self.traps.shift_remove("EXIT");
+        }
+    }
+
+    /// Takes bytes received and not read yet, or the next block to arrive; `None` at the end
+    /// of input and when the budget is spent.
+    async fn next_block(&mut self, io: &mut dyn Interaction) -> Option<Vec<u8>> {
+        while self.stdin.buf.is_empty() && !self.stdin.eof {
+            match io.read_bytes().await {
+                Some(b) => self.stdin.buf = b,
+                None => self.stdin.eof = true,
+            }
+        }
+        if self.stdin.buf.is_empty() {
+            return None;
+        }
+        let block = std::mem::take(&mut self.stdin.buf);
+        self.ctx.meter.build(block.len()).then_some(block)
+    }
+
+    /// The next line without its terminator, and whether it had one.
+    pub(super) async fn next_line(&mut self, io: &mut dyn Interaction) -> Option<(Vec<u8>, bool)> {
+        let max = self.ctx.limits.max_plain_line_bytes;
+        let mut line = Vec::new();
+        loop {
+            let Some(mut block) = self.next_block(io).await else {
+                return (!line.is_empty()).then_some((line, false));
+            };
+            let end = block.iter().position(|b| *b == b'\n');
+            if let Some(end) = end {
+                self.stdin.buf = block.split_off(end + 1);
+                block.pop();
+            }
+            let room = max.saturating_sub(line.len());
+            line.extend_from_slice(block.get(..block.len().min(room)).unwrap_or_default());
+            if end.is_some() {
+                return Some((line, true));
+            }
+        }
+    }
+
+    /// Reads from the stream as much as `want` says, keeping no more than one byte over
+    /// `max_file_bytes`: a file cannot be written from a longer input.
+    pub(super) async fn take_input(&mut self, want: Want, io: &mut dyn Interaction) -> Vec<u8> {
+        let max = self.ctx.limits.max_file_bytes.saturating_add(1);
+        let mut data = Vec::new();
+        let mut lines = 0u64;
+        while data.len() < max {
+            let done = match want {
+                Want::All => false,
+                Want::Lines(n) => lines >= n,
+                Want::Bytes(n) => data.len() as u64 >= n,
+            };
+            if done {
+                break;
+            }
+            let Some(block) = self.next_block(io).await else {
+                break;
+            };
+            lines = lines.saturating_add(block.iter().filter(|b| **b == b'\n').count() as u64);
+            let room = max.saturating_sub(data.len());
+            data.extend_from_slice(block.get(..block.len().min(room)).unwrap_or_default());
+        }
+        if let Want::Bytes(n) = want
+            && let Ok(n) = usize::try_from(n)
+            && data.len() > n
+        {
+            // The rest of the block stays in the pipe.
+            let mut rest = data.split_off(n);
+            rest.append(&mut self.stdin.buf);
+            self.stdin.buf = rest;
+        }
+        data
+    }
+
+    /// The next piece of a script: a line, or what has arrived.
+    async fn next_script_piece(
+        &mut self,
+        by_line: bool,
+        io: &mut dyn Interaction,
+    ) -> Option<Vec<u8>> {
+        if !by_line {
+            return self.next_block(io).await;
+        }
+        if self.stdin.kind == StdinKind::Terminal {
+            return match io.read_input(Vec::new(), true).await {
+                crate::engine::InputLine::Line(mut l) => {
+                    l.push(b'\n');
+                    Some(l)
+                }
+                _ => None,
+            };
+        }
+        let (mut line, ended) = self.next_line(io).await?;
+        if ended {
+            line.push(b'\n');
+        }
+        Some(line)
+    }
+
+    /// A child shell reading its script from the input (`sh`, `sh -s -- a b`): each command
+    /// runs as soon as it is complete, and commands read what follows it. With `through`,
+    /// output goes to the session as it is produced; else it is the outcome's.
+    pub(super) async fn stdin_script(
+        &mut self,
+        name: &str,
+        argv: Vec<String>,
+        args: Vec<String>,
+        out: &mut Response,
+        io: &mut dyn Interaction,
+    ) -> Outcome {
+        let mut o = Outcome::default();
+        if self.depth >= self.ctx.limits.max_nesting {
+            return self.nesting_refused("script");
+        }
+        let through = self.stdout_through;
+        let by_line = self.stdin.kind == StdinKind::Terminal
+            || self.d.option(name, "script_input").and_then(|v| v.as_str()) == Some("line");
+        let saved = self.enter_child_shell(args, Some(name.to_owned()));
+        let mut sub = Response::default();
+        if !through {
+            self.capture += 1;
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        let mut hash = Sha256::new();
+        let mut read = 0u64;
+        loop {
+            let target: &mut Response = if through { &mut *out } else { &mut sub };
+            if through && self.flush_out(target, io).await {
+                break;
+            }
+            let piece = self.next_script_piece(by_line, io).await;
+            let eof = piece.is_none();
+            if let Some(p) = piece {
+                hash.update(&p);
+                read = read.saturating_add(p.len() as u64);
+                buf.extend_from_slice(&p);
+            }
+            if buf.is_empty() {
+                break;
+            }
+            // A line still being received is not run.
+            let full = buf.len() > self.ctx.limits.max_pending_input;
+            let end = if eof {
+                buf.len()
+            } else {
+                match buf.iter().rposition(|b| *b == b'\n') {
+                    Some(i) => i + 1,
+                    None if full => buf.len(),
+                    None => continue,
+                }
+            };
+            if !self.ctx.meter.work(64 + end as u64) {
+                break;
+            }
+            let src = buf.get(..end).unwrap_or_default();
+            let mut program =
+                syntax::parse_program(src, self.script_limits(), &self.parse_options());
+            let unfinished = program.incomplete.is_some() && !eof && !full;
+            // The commands before an unfinished one run now.
+            let run = if !unfinished {
+                end
+            } else if program.error.is_some() && program.rest > 0 {
+                program.error = None;
+                program.rest
+            } else {
+                continue;
+            };
+            let failed = program.error.is_some();
+            self.report_heredoc_eof(&program.heredoc_eof, target);
+            let src: Vec<u8> = buf.drain(..run.min(buf.len())).collect();
+            let target: &mut Response = if through { &mut *out } else { &mut sub };
+            if let Some(e) = self.run_parsed(&program, &src, target, io).await {
+                self.status = e.status;
+                self.emit_out(target, &e.stdout);
+                self.emit_err(target, &e.stderr);
+            }
+            let returned = self.flow == Flow::Return;
+            self.flow = Flow::None;
+            // A shell reading a script stops at a syntax error.
+            if eof
+                || failed
+                || returned
+                || self.logout
+                || self.interrupted
+                || self.budget == 0
+                || self.exhausted()
+            {
+                break;
+            }
+        }
+        if read > 0 {
+            self.ctx.emit(ShellEvent::ExecutionAttempt {
+                path: "-".into(),
+                argv,
+                sha256: Some(hex::encode(hash.finalize())),
+                kind: "script".into(),
+                detail: Some(name.to_owned()),
+                outcome: "interpreted".into(),
+            });
+        }
+        let target: &mut Response = if through { out } else { &mut sub };
+        self.leave_child_shell(saved, target, io).await;
+        if !through {
+            self.capture -= 1;
+            o.stdout = sub.stdout();
+            o.stderr = sub.stderr();
+            o.delay_ms = sub.total_delay_ms();
+            self.note_cut(&sub);
+        }
+        o.status = self.status;
+        o
+    }
+}

@@ -14,6 +14,7 @@ use rsh_base::BoxFuture;
 use super::engine::{Dest, Flow, Job, Outcome, Routing, ShellEngine};
 use super::expand::list_cost;
 use super::fs::FileKind;
+use super::input::Want;
 use super::octets;
 use super::stack;
 use super::syntax::{
@@ -705,11 +706,14 @@ impl ShellEngine {
     // -----------------------------------------------------------------------------------
 
     /// Standard input for a command that reads it and has none of its own: what is left of
-    /// the input of the enclosing compound, else lines typed at the terminal until end of
-    /// input. `Err` when interrupted. `stream` echoes each line as `cat` does.
+    /// the input of the enclosing compound, else what the client sends (`exec`), else lines
+    /// typed at the terminal until end of input. `Err` when interrupted. `stream` writes
+    /// what is read as `cat` does; `want` is how much of the client's input the command
+    /// reads.
     pub(super) async fn inherited_stdin(
         &mut self,
         stream: bool,
+        want: Want,
         out: &mut Response,
         io: &mut dyn Interaction,
     ) -> Result<Option<Vec<u8>>, ()> {
@@ -722,7 +726,31 @@ impl ShellEngine {
             *pos = data.len();
             return Ok(Some(rest));
         }
-        if self.capture > 0 || self.bg_depth > 0 || !self.interactive {
+        if self.input_open() {
+            if self.flush_out(out, io).await {
+                return Err(());
+            }
+            if !stream {
+                return Ok(Some(self.take_input(want, io).await));
+            }
+            loop {
+                let block = self.take_input(Want::Bytes(1), io).await;
+                if block.is_empty() {
+                    break;
+                }
+                // Past the output budget nothing more is read.
+                let max = self.ctx.limits.max_output_bytes;
+                let room = out.push(Stream::Stdout, &block, 0, max);
+                if self.flush_out(out, io).await {
+                    return Err(());
+                }
+                if !room {
+                    break;
+                }
+            }
+            return Ok(Some(Vec::new()));
+        }
+        if self.capture > 0 || self.bg_depth > 0 || !self.reads_terminal() {
             return Ok(None);
         }
         if self.flush_out(out, io).await {
@@ -745,7 +773,10 @@ impl ShellEngine {
                     }
                     data.extend_from_slice(&l);
                 }
-                InputLine::Eof => break,
+                InputLine::Eof => {
+                    self.after_terminal_end(io);
+                    break;
+                }
                 InputLine::Interrupt => {
                     self.interrupt();
                     return Err(());
@@ -786,7 +817,13 @@ impl ShellEngine {
         if let Some((data, pos)) = self.stdin_stack.last_mut() {
             return Ok(take_line(data.as_slice(), pos));
         }
-        if self.capture > 0 || self.bg_depth > 0 || !self.interactive {
+        if self.input_open() {
+            if self.flush_out(out, io).await {
+                return Err(());
+            }
+            return Ok(self.next_line(io).await);
+        }
+        if self.capture > 0 || self.bg_depth > 0 || !self.reads_terminal() {
             return Ok(None);
         }
         if self.flush_out(out, io).await {
@@ -797,7 +834,10 @@ impl ShellEngine {
             .unwrap_or_default();
         match io.read_input(p, echo).await {
             InputLine::Line(l) => Ok(Some((l, true))),
-            InputLine::Eof => Ok(None),
+            InputLine::Eof => {
+                self.after_terminal_end(io);
+                Ok(None)
+            }
             InputLine::Interrupt => {
                 self.interrupt();
                 Err(())
@@ -1515,7 +1555,7 @@ impl ShellEngine {
         }
         let data = match stdin {
             Some(d) => d,
-            None => match self.inherited_stdin(false, out, io).await {
+            None => match self.inherited_stdin(false, Want::All, out, io).await {
                 Ok(d) => d.unwrap_or_default(),
                 Err(()) => return Outcome::status(self.status),
             },
