@@ -625,6 +625,67 @@ async fn sftp_makes_the_hard_link_the_persona_advertises() {
     farm.stop().await;
 }
 
+/// A command that reads its input runs until that input ends, so what a client does meanwhile
+/// finds it running: the recorded `window-overflow` closes on a client with no status sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_reading_its_input_is_still_running_when_the_client_misbehaves() {
+    let keys = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let Some(rsa) = rsa_host_key(keys.path()) else {
+        eprintln!("skipped: no ssh-keygen");
+        return;
+    };
+    let mut farm = farm(rsa).await;
+    let stream = TcpStream::connect(farm.addr(DECOY_IP, SSH_PORT))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let mut probe = Probe::new(Box::new(stream), "late", ProbeConfig::default(), env);
+    probe.handshake().await.unwrap_or_else(|e| panic!("{e}"));
+    assert!(probe.userauth_service().await);
+    let login = build::auth_password("jsmith", "ssh-connection", "Northwind2026!");
+    let answer = probe.userauth(&login).await;
+    assert_eq!(
+        answer.as_ref().and_then(|a| a.first()),
+        Some(&msg::USERAUTH_SUCCESS)
+    );
+    let _ = probe.send(&build::open_session(0, 2_097_152, 32_768)).await;
+    let open = probe
+        .recv_until(&[msg::CHANNEL_OPEN_CONFIRMATION], Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|| panic!("no channel"));
+    let peer = u32::from_be_bytes([open[5], open[6], open[7], open[8]]);
+    let _ = probe.send(&build::exec(peer, "cat")).await;
+    probe
+        .recv_until(&[msg::CHANNEL_SUCCESS], Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|| panic!("exec refused"));
+    // Long enough for a command that does not read its input to have ended.
+    let mut sent = probe
+        .recv_idle(Duration::from_millis(500), Duration::from_secs(10))
+        .await;
+    // A window beyond 2^32 - 1: WINDOW_ADJUST is message 93.
+    let mut adjust = vec![93];
+    adjust.extend_from_slice(&peer.to_be_bytes());
+    adjust.extend_from_slice(&u32::MAX.to_be_bytes());
+    let _ = probe.send(&adjust).await;
+    sent.extend(
+        probe
+            .recv_idle(Duration::from_secs(5), Duration::from_secs(10))
+            .await,
+    );
+    // No data, end of output, status or close of the channel: the connection just closed.
+    let of_the_channel: Vec<u8> = sent
+        .iter()
+        .filter_map(|p| p.first().copied())
+        .filter(|kind| (94..=98).contains(kind))
+        .collect();
+    assert_eq!(of_the_channel, Vec::<u8>::new());
+    assert!(probe.expect_close(Duration::from_secs(10)).await);
+    drop(probe);
+    farm.wait_summaries(1).await;
+    farm.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_farm_answers_the_openssh_reference_as_it_did() {
     let keys = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));

@@ -271,6 +271,12 @@ YAML/JSON, `deny_unknown_fields`. Examples: `tests/fixtures/illustrative-*.yaml`
 | `violations` | one `Reaction` per violation: `disconnect {code, description, language}`, `line {text}` (pre-binary), `close`, `ignore`, `unimplemented`; texts may use `{user}`, `{service}`, `{old_user}`, `{old_service}`, `{peer_ip}`, `{peer_port}`, `{local_ip}`, `{local_port}`, `{detail}`, `{msg_type}`, `{seqnr}`, `{channel_id}`. Also `non_transport_before_kex`, `strict_kex_not_first`, `strict_kex_covers_sequence`, `unknown_channel_by_message` (per message number), `refused_messages` (per message number, before anything else), `short_padding`, `trailing_bytes` (with `trailing_bytes_by_message` and `trailing_bytes_refused_requests`), `window_overflow`, `hostbound_mismatch`, `read_on_mac_error` / `read_on_bad_length` (`bytes` to read and discard from the start of the bad packet, `max_ms`, before the reaction) |
 | `limits` | id line length, pre-id lines, names per list, auth requests, key exchanges, env per channel, total channels, forward capture bytes, refused data bytes and refused targets recorded, pending output bytes, write stall, `forward_decision_ms`, upload bytes and pending listing bytes per connection, bytes filled or copied unsent (`max_generated_bytes`), time a program gets after its channel closes (`close_grace_ms`), bytes recorded of a name and socket paths recorded |
 
+A session ends when its program has returned and its output has left the engine. The closing
+messages then go together, in the order the persona gives: a program ending its output sends
+nothing by itself, and neither which of the two the engine sees first nor a WINDOW_ADJUST
+changes the order (`tests/close_order.rs`). Where the reference itself varies between EOF and
+`exit-status`, `close_orders` draws among the orders it showed.
+
 Defaults are neutral mechanism values, not a product imitation. Real product profiles must
 be captured from reference systems (rule R1).
 
