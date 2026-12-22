@@ -54,8 +54,8 @@ import {
   MAX_ROTATION_OVERLAP_SECONDS,
   ROTATION_OVERLAP_SECONDS,
 } from './vocab';
-import { coversDecoy, nothingCovered, poll, served } from './killSwitchMock';
-import { needsExposureApproval } from './addresses';
+import { nothingCovered, poll, served, switchHolds } from './killSwitchMock';
+import { facesInternet, needsExposureApproval, publicAddress } from './addresses';
 
 const DAY = 86_400_000;
 /** Longest node credential lifetime (the API's default configuration is not published). */
@@ -63,6 +63,14 @@ export const NODE_CREDENTIAL_MAX_DAYS = 90;
 export { MAX_ROTATION_OVERLAP_SECONDS, ROTATION_OVERLAP_SECONDS } from './vocab';
 
 const NAME = /^[A-Za-z0-9._-]{1,64}$/;
+
+/** What a publication fails with when the mocked server cannot sign (`MockFault`). */
+const SIGNER_DOWN = 'the signer could not be reached';
+
+/** A change an engaged switch holds back (`holds.rs`). */
+function refuse(why: string | null): void {
+  if (why) problem('conflict', why);
+}
 
 function invalid(field: string, message: string): never {
   problem('validation_failed', message, { errors: [{ location: 'body', field, message }] });
@@ -353,12 +361,40 @@ export default defineMock((ctx) => {
       );
   };
 
-  // --- Decoys ------------------------------------------------------------------------------
-
-  const switchCovering = (d: S.Decoy): S.KillSwitch | undefined =>
-    [...store.killSwitches.values()].find(
-      (k) => k.state === 'engaged' && coversDecoy(k, d, store.sensors.specs()),
+  const signerDown = () => (ctx.hasFault('publication') ? SIGNER_DOWN : null);
+  /** `publish` after a recorded change: a failure is reported, not raised. */
+  const republish = (
+    by: string,
+  ): { publication?: S.PublicationSummary; publication_error?: string } =>
+    signerDown() ? { publication_error: SIGNER_DOWN } : { publication: publish(by) };
+  /** Why the publication left this decoy out (`why_left_out`). */
+  const leftOut = (id: string): string | null => {
+    const state = store.publication?.state;
+    const at = (state?.decoys ?? []).findIndex((d) => d.id === id);
+    if (!state || at < 0) return null;
+    const f = validateState(state).find(
+      (x) => x.path.startsWith(`decoys.${at}.`) && x.code !== 'unknown_twin_pool',
     );
+    return f ? `left out of the desired state: ${f.code}: ${f.message}` : null;
+  };
+  /** A decoy's record written, with the publication that carries it (`DecoyWritten`). */
+  const decoyWritten = <R extends { body: { id: string } }>(
+    res: R,
+    published: boolean,
+    by: string,
+  ): R => {
+    if (!published) return res;
+    const p = republish(by);
+    const why = p.publication_error ?? leftOut(res.body.id);
+    return { ...res, body: { ...res.body, ...p, ...(why ? { publication_error: why } : {}) } };
+  };
+  /** A sensor write: the kill list is published first, then the desired state (`publish_sensors`). */
+  const republishSensors = (by: string) =>
+    signerDown()
+      ? { publication_error: `kill list: ${SIGNER_DOWN}; ${SIGNER_DOWN}` }
+      : { publication: publish(by) };
+
+  // --- Decoys ------------------------------------------------------------------------------
 
   const checkReferences = (d: S.Decoy) => {
     if (!store.personas.get(d.persona)) invalid('persona', 'no such persona');
@@ -420,10 +456,6 @@ export default defineMock((ctx) => {
     if (table.get(key)) problem('already_exists', 'an object with this identity already exists');
     return created(table.put(key, spec, by, store.tick()));
   };
-
-  /** A written record, with the publication that carries it (`DecoyWritten`, `SensorWritten`). */
-  const carried = <R extends { body: object }>(res: R, published: boolean, by: string): R =>
-    published ? { ...res, body: { ...res.body, publication: publish(by) } } : res;
 
   // --- Health ------------------------------------------------------------------------------
 
@@ -726,11 +758,67 @@ export default defineMock((ctx) => {
       kill_list_generation: store.killGeneration,
     };
     k.notice = nothingCovered(store, k);
+    // Recorded all the same; the record says what could not be published.
+    if (signerDown()) {
+      k.kill_list_generation = null;
+      k.publication_error = SIGNER_DOWN;
+      k.desired_state_error = SIGNER_DOWN;
+    }
     store.killSwitches.set(k.id, k);
-    publish(by);
+    if (!signerDown()) publish(by);
     // Just published: no node has polled it yet.
     return served(store, k, ctx.now);
   };
+
+  /**
+   * What executing `killswitch.release` does (`ReleaseExecutor`): the switch is released, what it
+   * stopped is put back unless kept paused or held by another switch, and the change published.
+   */
+  ctx.executors.set('killswitch.release', (request, by) => {
+    if (request.object_id === 'generation') {
+      if (!signerDown()) publish(by);
+      return;
+    }
+    const k = store.killSwitches.get(request.object_id);
+    if (!k || k.state !== 'engaged') problem('approval_stale', 'the kill switch is not engaged');
+    const asked = (request.change['keep_paused'] ?? {}) as S.KeepPaused;
+    const keepAll = k.keep_paused?.all === true || asked.all === true;
+    const kept = new Set([...(k.keep_paused?.decoys ?? []), ...(asked.decoys ?? [])]);
+    const at = store.tick();
+    const down = signerDown();
+    if (!down) store.killGeneration += 1;
+    const released: S.KillSwitch = {
+      ...k,
+      state: 'released',
+      released_by: by,
+      released_at: iso(at),
+      release_approval: request.id,
+      kill_list_generation: down ? null : store.killGeneration,
+      publication_error: down,
+      desired_state_error: down,
+      notice: null,
+      ...(keepAll || kept.size > 0
+        ? { keep_paused: { ...(keepAll ? { all: true } : {}), decoys: [...kept] } }
+        : {}),
+    };
+    // Released first: what another switch still holds stays stopped.
+    store.killSwitches.set(k.id, released);
+    for (const prior of k.previous ?? []) {
+      const [kind = '', id = ''] = prior.object.split(/:(.*)/s);
+      if (kind === 'decoy') {
+        const v = store.decoys.get(id);
+        if (!v || keepAll || kept.has(id) || switchHolds(store).stopsDecoy(v.spec)) continue;
+        store.decoys.put(id, { ...v.spec, lifecycle: prior.state as S.LifecycleState }, by, at);
+      } else {
+        const state = prior.state as S.NodeState;
+        const sensor = kind === 'sensor' ? store.sensors.get(id) : undefined;
+        if (sensor) store.sensors.put(id, { ...sensor.spec, state }, by, at);
+        const node = kind === 'farm_node' ? store.farmNodes.get(id) : undefined;
+        if (node) store.farmNodes.put(id, { ...node.spec, state }, by, at);
+      }
+    }
+    if (!down) publish(by);
+  });
 
   /** Keeps decoys of an engaged switch paused on release (`keepPausedOnRelease`). */
   const keepPaused = (id: string, keep: S.KeepPaused): S.KillSwitch => {
@@ -919,7 +1007,13 @@ export default defineMock((ctx) => {
         });
       }
     }
-    if (activate) ensurePublishable(decoys);
+    if (activate) {
+      for (const d of decoys) {
+        const k = switchHolds(store).stopsDecoy(d);
+        if (k) problem('conflict', `kill switch ${k.id} covers these decoys`);
+      }
+      ensurePublishable(decoys);
+    }
     const at = store.tick();
     const views = decoys.map((d) => store.decoys.put(d.id, d, by, at));
     return {
@@ -934,7 +1028,7 @@ export default defineMock((ctx) => {
           }))
         : [],
       profile_channel: channel,
-      ...(activate ? { publication: publish(by) } : {}),
+      ...(activate ? republish(by) : {}),
     };
   };
 
@@ -965,6 +1059,7 @@ export default defineMock((ctx) => {
         if ((d.approvals ?? []).length > 0)
           invalid('approvals', 'approvals are recorded by the approval flow');
         checkReferences(d);
+        refuse(switchHolds(store).checkDecoy(null, d));
         return createIn(store.decoys, d.id, d, who(req.principal));
       },
       replaceDecoy: (req) => {
@@ -982,8 +1077,9 @@ export default defineMock((ctx) => {
           if (next.lifecycle !== old.lifecycle)
             invalid('lifecycle', 'use POST /api/v1/decoys/{id}/lifecycle');
           checkReferences(next);
+          refuse(switchHolds(store).checkDecoy(old, next));
         });
-        return carried(res, isDeployedState(res.body.spec.lifecycle), who(req.principal));
+        return decoyWritten(res, isDeployedState(res.body.spec.lifecycle), who(req.principal));
       },
       setDecoyLifecycle: (req) => {
         const cur = found(store.decoys, req.path.id, 'decoy');
@@ -993,8 +1089,21 @@ export default defineMock((ctx) => {
         if (!(to === 'active' || to === 'paused' || to === 'retired') || !canTransition(from, to))
           problem('policy_violation', `cannot go from \`${from}\` to \`${to}\``);
         if (to === 'active') {
-          const k = switchCovering(cur.spec);
+          const k = switchHolds(store).stopsDecoy(cur.spec);
           if (k) problem('conflict', `kill switch ${k.id} covers this decoy`);
+          // The mock's organisation lists no internal range of its own (`getInternalRanges`).
+          const approvers = new Set(
+            (cur.spec.approvals ?? []).filter((a) => a.scope === 'exposure').map((a) => a.approver),
+          );
+          if (facesInternet(cur.spec, []) && approvers.size < 2) {
+            const address = publicAddress(cur.spec.addresses, []);
+            approvalRequired(
+              'decoy.exposure',
+              address
+                ? `a decoy on ${address}, which is not an internal address (file the request with an internet-facing exposure class),`
+                : 'an internet-facing decoy',
+            );
+          }
         }
         const res = ok(
           store.decoys.put(
@@ -1004,7 +1113,7 @@ export default defineMock((ctx) => {
             store.tick(),
           ),
         );
-        return carried(res, isDeployedState(from) || isDeployedState(to), who(req.principal));
+        return decoyWritten(res, isDeployedState(from) || isDeployedState(to), who(req.principal));
       },
       rotateDecoy: (req) => {
         const cur = found(store.decoys, req.path.id, 'decoy');
@@ -1061,13 +1170,14 @@ export default defineMock((ctx) => {
           lifecycle: old.lifecycle === 'paused' ? 'paused' : 'rotating',
         };
         if (isExposedState(next.lifecycle)) {
-          const k = switchCovering(next);
+          const k = switchHolds(store).stopsDecoy(next);
           if (k) problem('conflict', `kill switch ${k.id} covers this decoy`);
         }
+        refuse(switchHolds(store).checkDecoy(old, next));
         ensurePublishable([next]);
         const by = who(req.principal);
         const v = store.decoys.put(cur.id, next, by, store.tick());
-        const publication = publish(by);
+        const published = republish(by);
         const rotation: S.DecoyRotation = {
           decoy: v,
           previous: {
@@ -1077,7 +1187,7 @@ export default defineMock((ctx) => {
             exposure: old.exposure,
             lifecycle: old.lifecycle,
           },
-          publication,
+          ...published,
         };
         return { status: 200, body: rotation, etag: v.meta.etag };
       },
@@ -1085,6 +1195,7 @@ export default defineMock((ctx) => {
         const cur = found(store.decoys, req.path.id, 'decoy');
         if (cur.spec.lifecycle !== 'draft' && cur.spec.lifecycle !== 'retired')
           problem('conflict', 'retire the decoy before deleting it');
+        refuse(switchHolds(store).checkDeleteDecoy(cur.spec));
         return deleteIn(store.decoys, req, 'decoy');
       },
 
@@ -1116,20 +1227,33 @@ export default defineMock((ctx) => {
               })),
             },
           );
+        const down = signerDown();
+        if (down) problem('unavailable', down);
         return { status: 201, body: publish(who(req.principal)) };
       },
 
       // Sensors
       listSensors: (req) => listPage(req, store.sensors.values(), SENSOR_SPEC),
       getSensor: (req) => ok(found(store.sensors, req.path.id, 'sensor')),
-      createSensor: (req) => createIn(store.sensors, req.body.id, req.body, who(req.principal)),
-      replaceSensor: (req) =>
-        carried(
-          replaceIn(store.sensors, req, req.body, req.body.id, 'sensor'),
-          true,
-          who(req.principal),
-        ),
-      deleteSensor: (req) => deleteIn(store.sensors, req, 'sensor'),
+      createSensor: (req) => {
+        refuse(switchHolds(store).checkSensor(null, req.body));
+        return createIn(store.sensors, req.body.id, req.body, who(req.principal));
+      },
+      replaceSensor: (req) => {
+        const res = replaceIn(store.sensors, req, req.body, req.body.id, 'sensor', (next, old) =>
+          refuse(switchHolds(store).checkSensor(old, next)),
+        );
+        return { ...res, body: { ...res.body, ...republishSensors(who(req.principal)) } };
+      },
+      deleteSensor: (req) => {
+        const cur = found(store.sensors, req.path.id, 'sensor');
+        refuse(switchHolds(store).checkDeleteSensor(cur.spec));
+        const res = deleteIn(store.sensors, req, 'sensor');
+        const { publication_error: why } = republishSensors(who(req.principal));
+        if (why)
+          problem('unavailable', `the sensor is deleted, but nodes do not know it yet: ${why}`);
+        return res;
+      },
       issueSensorCredential: (req) => {
         const s = found(store.sensors, req.path.id, 'sensor');
         return issue({ kind: 'sensor', sensor_id: s.spec.id }, req.body, who(req.principal));

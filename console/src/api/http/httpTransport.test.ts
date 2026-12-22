@@ -238,9 +238,9 @@ describe('a read that does not answer', () => {
           }),
         )) as typeof fetch,
     });
-    await expect(
-      transport.call('getKillSwitch', { path: { id: 'ksw_x' } }),
-    ).rejects.toMatchObject({ code: 'timeout' });
+    await expect(transport.call('getKillSwitch', { path: { id: 'ksw_x' } })).rejects.toMatchObject({
+      code: 'timeout',
+    });
   });
 
   it('leaves a write waiting: how it would end is not known', async () => {

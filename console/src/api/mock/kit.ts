@@ -32,7 +32,14 @@ import type {
 } from '../contract';
 import type { Operations } from '../generated/operations';
 import type { StreamOperationId } from '../stream';
-import type { ErrorCode, FieldCatalog, FieldProblem, Permission, Role } from '../schemas';
+import type {
+  ApprovalKind,
+  ErrorCode,
+  FieldCatalog,
+  FieldProblem,
+  Permission,
+  Role,
+} from '../schemas';
 import type { MockCapability } from './capabilities';
 import type { MockObjects } from './objects';
 import type { World } from './world';
@@ -79,6 +86,23 @@ export type MockHandler<I extends OperationId> = (
 
 export type MockHandlers = { [I in OperationId]?: MockHandler<I> };
 
+/**
+ * Something that goes wrong inside a mocked server that has the capability: `publication`, the
+ * signer of kill lists and desired states cannot be reached, so writes are recorded and not
+ * published.
+ */
+export type MockFault = 'publication';
+
+/**
+ * What executing an approved request does to the objects it is about, registered by the module
+ * that holds them and run by the approvals mock. It refuses with `problem()`, which leaves the
+ * request failed, as the server's executors do.
+ */
+export type MockExecutor = (
+  request: { id: string; object_id: string; change: Record<string, unknown> },
+  executedBy: string,
+) => void;
+
 export interface MockContext {
   /** The mock's fixed "now", epoch milliseconds. Never read the clock. */
   now: number;
@@ -99,6 +123,10 @@ export interface MockContext {
    * of it (`enforced`). The calls that need a missing one are refused before their handler.
    */
   hasCapability(name: MockCapability): boolean;
+  /** Whether the server being mocked suffers this fault (a test says so). */
+  hasFault(fault: MockFault): boolean;
+  /** Executors of two-person requests (`MockExecutor`). */
+  executors: Map<ApprovalKind, MockExecutor>;
 }
 
 /**

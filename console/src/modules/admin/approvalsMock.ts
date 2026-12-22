@@ -24,6 +24,7 @@ import {
   fakeSha256,
   iso,
   listPage,
+  MockProblem,
   problem,
   typedId,
   type ListSpec,
@@ -188,8 +189,8 @@ export function approvalsMock(ctx: MockContext, audit?: AuditTrail): ApprovalsMo
             'switches engaged after the restored backup and not engaged again are released.',
         };
       if (!KILL_SWITCH_ID.test(objectId)) problem('not_found', 'no such kill switch');
-      // The fleet mock holds the switch, which this mock cannot read: the choice to keep decoys
-      // paused is carried, what comes back is not listed.
+      // The fleet mock holds the switch, which this mock cannot read when the request is filed:
+      // the choice to keep decoys paused is carried, what comes back is not listed.
       const keep = change?.['keep_paused'];
       return {
         change: keep ? { keep_paused: keep } : {},
@@ -527,7 +528,9 @@ export function approvalsMock(ctx: MockContext, audit?: AuditTrail): ApprovalsMo
       if (status !== 'approved')
         problem('approval_not_approved', 'the request is not approved yet', { approvalId: r.id });
       const claimed = { ...r, executed_by: me, executed_at: iso(ctx.now) };
-      if (revisionOf(r.object_id) !== r.object_revision) {
+      // A release is bound to the switch being engaged, not to its revision: the rest of the
+      // record is bookkeeping.
+      if (r.kind !== 'killswitch.release' && revisionOf(r.object_id) !== r.object_revision) {
         save({ ...claimed, status: 'failed', failure: 'approval_stale' }, current.revision + 2);
         record(req.principal, 'executeApproval', 'POST /api/v1/approvals/{id}/execute', r, {
           status: 409,
@@ -537,6 +540,13 @@ export function approvalsMock(ctx: MockContext, audit?: AuditTrail): ApprovalsMo
         problem('approval_stale', 'the object changed after the request; file a new request', {
           approvalId: r.id,
         });
+      }
+      try {
+        ctx.executors.get(r.kind)?.(r, me);
+      } catch (error) {
+        if (error instanceof MockProblem)
+          save({ ...claimed, status: 'failed', failure: error.code }, current.revision + 2);
+        throw error;
       }
       revisions.set(r.object_id, revisionOf(r.object_id) + 1);
       const s = save({ ...claimed, status: 'executed' }, current.revision + 2);

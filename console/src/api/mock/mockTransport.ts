@@ -47,6 +47,7 @@ import { REAL_STREAM_CLOCK, type MockStreamClock } from './clock';
 import {
   MockProblem,
   type MockContext,
+  type MockFault,
   type MockHandler,
   type MockPrincipal,
   type MockRequest,
@@ -89,6 +90,8 @@ export interface MockTransportOptions {
   maxStreamsPerPrincipal?: number;
   /** Capabilities the mocked server does not have: their calls answer `not_configured`. */
   unconfigured?: readonly MockCapability[];
+  /** What goes wrong inside the mocked server (`MockFault`). */
+  faults?: readonly MockFault[];
 }
 
 export interface MockTransport extends Transport {
@@ -187,6 +190,8 @@ export function createMockTransportFrom(options: MockTransportOptions): MockTran
     catalogs: () => catalogs,
     objects: createObjectStore(),
     hasCapability: (name) => !unconfigured.has(name),
+    hasFault: (fault) => options.faults?.includes(fault) ?? false,
+    executors: new Map(),
   };
 
   const handlers = new Map<OperationId, MockHandler<OperationId>>();
