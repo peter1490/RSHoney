@@ -422,3 +422,64 @@ fn short_and_garbage_ciphertexts_fail_cleanly() {
         }
     }
 }
+
+/// PRF and KRB-FX-CF2 (RFC 6113 §5.1) against answers computed by MIT libkrb5
+/// (tests/fixtures/mit-1.22.5-prf-cf2.json records the generator).
+#[test]
+fn prf_and_fx_cf2_match_mit_known_answers() {
+    #[derive(serde::Deserialize)]
+    struct Prf {
+        etype: i32,
+        key: String,
+        input: String,
+        output: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Cf2 {
+        etype1: i32,
+        key1: String,
+        etype2: i32,
+        key2: String,
+        pepper1: String,
+        pepper2: String,
+        etype: i32,
+        output: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct File {
+        prf: Vec<Prf>,
+        cf2: Vec<Cf2>,
+    }
+    let text = include_str!("fixtures/mit-1.22.5-prf-cf2.json");
+    let v: File = serde_json::from_str(text).expect("fixture");
+    let key = |e: i32, h: &str| {
+        let e = Etype::from_id(e).expect("etype");
+        Key::from_bytes(e, &hex::decode(h).expect("hex")).expect("key")
+    };
+    assert_eq!(v.prf.len(), 5);
+    for c in &v.prf {
+        let out =
+            crypto::prf(&key(c.etype, &c.key), &hex::decode(&c.input).expect("hex")).expect("prf");
+        assert_eq!(hex::encode(out), c.output, "PRF of etype {}", c.etype);
+    }
+    assert_eq!(v.cf2.len(), 16);
+    for c in &v.cf2 {
+        let out = crypto::fx_cf2(
+            &key(c.etype1, &c.key1),
+            &key(c.etype2, &c.key2),
+            c.pepper1.as_bytes(),
+            c.pepper2.as_bytes(),
+        )
+        .expect("cf2");
+        assert_eq!(out.etype().id(), c.etype);
+        assert_eq!(
+            hex::encode(out.bytes()),
+            c.output,
+            "CF2 of etypes {} and {} with peppers {} / {}",
+            c.etype1,
+            c.etype2,
+            c.pepper1,
+            c.pepper2
+        );
+    }
+}

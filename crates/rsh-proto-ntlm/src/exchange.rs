@@ -14,8 +14,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
 use rsh_base::{
-    AuthDecision, AuthPolicy, ConnInfo, Env, Mechanism, TokenExchange, TokenExchangeFactory,
-    TokenStep,
+    AuthDecision, AuthPolicy, ConnInfo, Env, Mechanism, SecurityContext, TokenExchange,
+    TokenExchangeFactory, TokenStep,
 };
 
 use crate::checks::ChannelBindingSource;
@@ -23,9 +23,10 @@ use crate::error::{NtlmError, PersonaError};
 use crate::events::{NtlmEvent, NtlmObserver, Verification};
 use crate::krb::{is_kerberos_oid, is_kerberos_token, parse_kerberos_token};
 use crate::messages::{AnomalyKind, is_ntlmssp};
+use crate::negoex::{NegoExToken, is_negoex_token, parse_negoex};
 use crate::persona::{MechListMicPolicy, NtlmPersona};
 use crate::server::{AuthOutcome, NtlmServer, ServerStep};
-use crate::session::Role;
+use crate::session::{Protection, Role, SessionSecurity};
 use crate::spnego::{
     NegState, NegTokenResp, NegotiationToken, Oid, encode_neg_token_resp, neg_token_init2_hint,
     oids, parse_token,
@@ -144,6 +145,7 @@ impl NtlmFactory {
             server: self.server(service, conn, false),
             shared: self.shared(service, conn),
             keys: None,
+            handed_over: false,
         }
     }
 
@@ -156,6 +158,7 @@ impl NtlmFactory {
             server: self.server(service, conn, true),
             shared: self.shared(service, conn),
             keys: None,
+            handed_over: false,
         }
     }
 
@@ -167,6 +170,8 @@ impl NtlmFactory {
             state: SpState::Initial,
             first_resp_sent: false,
             keys: None,
+            mics: (0, 0),
+            handed_over: false,
         }
     }
 }
@@ -231,6 +236,8 @@ pub struct NtlmExchange {
     server: NtlmServer,
     shared: Shared,
     keys: Option<SessionKeys>,
+    /// The security context has been given out.
+    handed_over: bool,
 }
 
 impl NtlmExchange {
@@ -241,6 +248,16 @@ impl NtlmExchange {
 }
 
 impl TokenExchange for NtlmExchange {
+    fn security_context(&mut self) -> Option<Box<dyn SecurityContext>> {
+        if self.handed_over {
+            return None;
+        }
+        let session = self.keys.as_ref()?.session_security(Role::Server);
+        let context = Protection::negotiated(session)?;
+        self.handed_over = true;
+        Some(Box::new(context))
+    }
+
     fn step(&mut self, client_token: &[u8]) -> TokenStep {
         let r = self
             .server
@@ -287,12 +304,30 @@ pub struct SpnegoExchange {
     state: SpState,
     first_resp_sent: bool,
     keys: Option<SessionKeys>,
+    /// mechListMICs sent and verified.
+    mics: (u32, u32),
+    /// The security context has been given out.
+    handed_over: bool,
 }
 
 impl SpnegoExchange {
     /// Session keys and flags of an accepted honey-account authentication.
     pub fn session_keys(&self) -> Option<&SessionKeys> {
         self.keys.as_ref()
+    }
+
+    /// Signing and sealing state for what follows an accepted exchange: the RC4 streams
+    /// start again and the sequence numbers continue after the mechListMICs (see
+    /// [`SessionSecurity::after`]). A `SessionSecurity` built from [`Self::session_keys`]
+    /// starts at zero and does not match a peer that exchanged MICs.
+    pub fn session_security(&self) -> Option<SessionSecurity> {
+        let (sent, received) = self.mics;
+        Some(
+            self.keys
+                .as_ref()?
+                .session_security(Role::Server)
+                .after(sent, received),
+        )
     }
 
     fn ntlmssp_oid() -> Oid {
@@ -344,6 +379,10 @@ impl SpnegoExchange {
             self.state = SpState::Raw;
             return self.step_raw(token);
         }
+        if is_negoex_token(token) {
+            self.report_negoex(token, "NegoEx token on a Negotiate exchange");
+            return self.fail(NtlmError::NoAcceptableMechanism.to_string(), true);
+        }
         if is_kerberos_token(token) {
             self.report_kerberos(token, "Kerberos token on a Negotiate exchange");
             return self.fail(NtlmError::NoAcceptableMechanism.to_string(), true);
@@ -375,6 +414,16 @@ impl SpnegoExchange {
             raw: token.to_vec(),
         });
         let ntlm = Self::ntlmssp_oid();
+        // What an optimistic token for another mechanism says, whatever happens next.
+        if let Some(t) = &init.mech_token
+            && init.mech_types.first() != Some(&ntlm)
+        {
+            if is_negoex_token(t) {
+                self.report_negoex(t, "optimistic NegoEx token in NegTokenInit");
+            } else if init.mech_types.first().is_some_and(is_kerberos_oid) || is_kerberos_token(t) {
+                self.report_kerberos(t, "optimistic Kerberos token in NegTokenInit");
+            }
+        }
         let Some(idx) = init.mech_types.iter().position(|m| *m == ntlm) else {
             self.server.anomaly(
                 AnomalyKind::NoAcceptableMechanism,
@@ -388,15 +437,11 @@ impl SpnegoExchange {
         match (idx, init.mech_token) {
             (0, Some(t)) => self.step_inner(&t, None),
             (_, opt) => {
-                if let Some(t) = &opt {
+                if opt.is_some() {
                     self.server.anomaly(
                         AnomalyKind::OptimisticTokenIgnored,
                         "optimistic token for a mechanism other than NTLMSSP",
                     );
-                    let first_is_krb = init.mech_types.first().is_some_and(is_kerberos_oid);
-                    if first_is_krb || is_kerberos_token(t) {
-                        self.report_kerberos(t, "optimistic Kerberos token in NegTokenInit");
-                    }
                 }
                 let state = self.shared.persona.spnego.non_preferred_state;
                 let out = self.resp(state, None);
@@ -485,7 +530,23 @@ impl SpnegoExchange {
         self.step_inner(&inner, resp.mech_list_mic)
     }
 
+    /// Decodes a NegoEx token and reports it (event and anomaly). Never accepts it.
+    fn report_negoex(&mut self, token: &[u8], context: &str) {
+        if let Some(n) = parse_negoex(token, &self.shared.persona.limits) {
+            self.server
+                .anomaly(AnomalyKind::NegoExOffered, negoex_detail(&n, context));
+            self.server.push_event(NtlmEvent::NegoEx {
+                token: n,
+                raw: token.to_vec(),
+            });
+        }
+    }
+
     fn step_inner(&mut self, inner: &[u8], client_mic: Option<Vec<u8>>) -> TokenStep {
+        if is_negoex_token(inner) {
+            self.report_negoex(inner, "NegoEx token in a NegTokenResp");
+            return self.fail(NtlmError::NoAcceptableMechanism.to_string(), true);
+        }
         let r = self
             .server
             .step(inner, &*self.shared.policy, &self.shared.service);
@@ -538,6 +599,11 @@ impl SpnegoExchange {
             AuthDecision::Accept { .. } => {
                 if session_key.is_some() {
                     self.keys = o.keys.clone();
+                    // Both checked above: a wrong client MIC never gets here.
+                    self.mics = (
+                        u32::from(server_mic.is_some()),
+                        u32::from(client_mic.is_some()),
+                    );
                 }
                 Some(encode_neg_token_resp(&NegTokenResp {
                     neg_state: Some(NegState::AcceptCompleted.value()),
@@ -562,6 +628,15 @@ impl SpnegoExchange {
 }
 
 impl TokenExchange for SpnegoExchange {
+    fn security_context(&mut self) -> Option<Box<dyn SecurityContext>> {
+        if self.handed_over {
+            return None;
+        }
+        let context = Protection::negotiated(self.session_security()?)?;
+        self.handed_over = true;
+        Some(Box::new(context))
+    }
+
     fn step(&mut self, client_token: &[u8]) -> TokenStep {
         if client_token.len() > self.shared.persona.limits.max_token_len {
             self.server.anomaly(
@@ -583,6 +658,16 @@ impl TokenExchange for SpnegoExchange {
     }
 }
 
+fn negoex_detail(token: &NegoExToken, context: &str) -> String {
+    let cut = token.messages.iter().any(|m| m.truncated) || !token.complete;
+    format!(
+        "{context}: {} message(s), schemes {:?}{}",
+        token.messages.len(),
+        token.auth_schemes().collect::<Vec<_>>(),
+        if cut { " (not all of it decoded)" } else { "" }
+    )
+}
+
 /// Exchange for a mechanism this crate does not implement: fails on the first token. A
 /// Kerberos token is decoded and reported first.
 struct UnsupportedExchange {
@@ -592,6 +677,14 @@ struct UnsupportedExchange {
 
 impl TokenExchange for UnsupportedExchange {
     fn step(&mut self, client_token: &[u8]) -> TokenStep {
+        if client_token.len() <= self.shared.persona.limits.max_token_len
+            && let Some(token) = parse_negoex(client_token, &self.shared.persona.limits)
+        {
+            self.shared.emit(vec![NtlmEvent::NegoEx {
+                token,
+                raw: client_token.to_vec(),
+            }]);
+        }
         if client_token.len() <= self.shared.persona.limits.max_token_len
             && is_kerberos_token(client_token)
             && let Ok(token) = parse_kerberos_token(client_token, &self.shared.persona.limits)

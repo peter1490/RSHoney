@@ -21,6 +21,7 @@ use crate::events::{
     PadataDetail, PadataSummary, PresentedRecord, ReplyRecord, RequestKind, RequestRecord,
     TicketRecord, TicketRejection,
 };
+use crate::fast::FastState;
 use crate::handler::KdcHandler;
 use crate::heuristics::SignalKind;
 use crate::msg::error::encode_typed_data;
@@ -46,6 +47,8 @@ use crate::time::KerberosTime;
 /// Protocol name passed to `AuthPolicy`.
 pub const SERVICE: &str = "kerberos";
 
+/// Key usage of the AS-REQ checksum in the reply (RFC 6806 §11).
+const USAGE_AS_REQ_CHECKSUM: u32 = 56;
 /// NT-ENTERPRISE name type.
 const NT_ENTERPRISE: i32 = 10;
 /// Pre-authentication types that authenticate but that the façade does not implement
@@ -90,7 +93,12 @@ impl Ctx<'_> {
         self.emit(KdcEventKind::Anomaly(AnomalyRecord { kind, detail }));
     }
 
-    fn now(&self) -> (i64, u32) {
+    /// Whether `sname` in `realm` is this decoy's ticket-granting service.
+    pub(crate) fn is_our_tgs(&self, sname: &PrincipalName, realm: &[u8]) -> bool {
+        self.persona.realm_matches(realm) && is_krbtgt_for_us(self.persona, sname) == Some(true)
+    }
+
+    pub(crate) fn now(&self) -> (i64, u32) {
         match self.env.now().duration_since(UNIX_EPOCH) {
             Ok(d) => (
                 i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
@@ -130,6 +138,21 @@ impl Ctx<'_> {
         self.kstr(self.persona.realm.name.as_bytes())
     }
 
+    /// A client's name as a reply carries it. A KDC decodes a name and writes it again, so the
+    /// string type is the persona's and unknown fields are gone (MIT 1.22.5 does not echo
+    /// them); the request's own spelling stays in the events.
+    fn rewritten(&self, name: &PrincipalName) -> PrincipalName {
+        PrincipalName {
+            name_type: name.name_type,
+            components: name
+                .components
+                .iter()
+                .map(|c| self.kstr(&c.bytes))
+                .collect(),
+            extra: Vec::new(),
+        }
+    }
+
     fn krbtgt(&self) -> PrincipalName {
         let tag = self.persona.encoding.string_tag;
         PrincipalName {
@@ -157,7 +180,7 @@ impl Ctx<'_> {
         lo.saturating_add(u64::from(self.random_u32()) % span.saturating_add(1))
     }
 
-    fn decoder(&self) -> Decoder<'_> {
+    pub(crate) fn decoder(&self) -> Decoder<'_> {
         Decoder::new(
             &self.persona.decoding.limits,
             &self.persona.decoding.tolerances,
@@ -240,6 +263,10 @@ pub(crate) struct ErrCtx {
     crealm_override: Option<String>,
     subject: Option<HintSubject>,
     client_etypes: Vec<i32>,
+    /// The armor of an opened FAST request: errors and replies go inside it.
+    fast: Option<FastState>,
+    /// The AS-REQ as received, kept when a reply must carry its checksum.
+    raw_request: Option<Vec<u8>>,
 }
 
 /// Whose key material hints describe.
@@ -402,6 +429,10 @@ fn build_hints(
                 out.push(PaData::new(*pa_type, hex::decode(hex).unwrap_or_default()))
             }
             PaHint::Der { pa_type, value } => out.push(PaData::new(*pa_type, value.encode())),
+            // Placeholder filled once the reply key is known (see `build_rep`).
+            PaHint::ReqEncPaRep { pa_type } => out.push(PaData::new(*pa_type, Vec::new())),
+            // Only meaningful inside an armored error.
+            PaHint::FxError { .. } => {}
         }
     }
     out
@@ -454,7 +485,10 @@ pub(crate) fn error(ctx: &Ctx<'_>, ectx: &ErrCtx, outcome: Outcome) -> Answer {
         None
     };
     let sname = match layout.sname {
-        SnameSource::Request => ectx.sname.clone().unwrap_or_else(|| ctx.krbtgt()),
+        SnameSource::Request => ectx
+            .sname
+            .as_ref()
+            .map_or_else(|| ctx.krbtgt(), |n| ctx.rewritten(n)),
         SnameSource::Krbtgt => ctx.krbtgt(),
     };
     let (ctime, cusec) = match (&ectx.ctime, layout.echo_ctime) {
@@ -481,7 +515,7 @@ pub(crate) fn error(ctx: &Ctx<'_>, ectx: &ErrCtx, outcome: Outcome) -> Answer {
         EData::Der { value } => Some(value.encode()),
         EData::Raw { hex } => Some(hex::decode(hex).unwrap_or_default()),
     };
-    let err = KrbError {
+    let mut err = KrbError {
         pvno: 5,
         msg_type: i64::from(app::KRB_ERROR),
         ctime,
@@ -491,7 +525,7 @@ pub(crate) fn error(ctx: &Ctx<'_>, ectx: &ErrCtx, outcome: Outcome) -> Answer {
         error_code: spec.code,
         crealm,
         cname: if layout.cname {
-            ectx.cname.clone()
+            ectx.cname.as_ref().map(|n| ctx.rewritten(n))
         } else {
             None
         },
@@ -501,6 +535,10 @@ pub(crate) fn error(ctx: &Ctx<'_>, ectx: &ErrCtx, outcome: Outcome) -> Answer {
         e_data,
         extra: Vec::new(),
     };
+    if let (Some(cfg), Some(state)) = (&p.fast, &ectx.fast) {
+        let hints = |h: &[PaHint]| build_hints(ctx, h, ectx.subject.as_ref(), &ectx.client_etypes);
+        err.e_data = crate::fast::armor_error(ctx, cfg, state, outcome, &err, &hints);
+    }
     ans.bytes = Some(err.encode());
     ans
 }
@@ -823,13 +861,29 @@ pub(crate) async fn process(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize>)
                 deviations,
                 None,
             ))));
-            ectx.realm = Some(req.body.realm.bytes.clone());
-            ectx.crealm = Some(req.body.realm.bytes.clone());
-            ectx.cname = req.body.cname.clone();
-            ectx.sname = req.body.sname.clone();
-            ectx.client_etypes = req.body.etypes.clone();
+            ectx.set_request(&req.body);
             if kind == RequestKind::AsReq {
-                as_exchange(ctx, &req, &mut ectx).await
+                if wants_enc_pa_rep(ctx.persona) {
+                    ectx.raw_request = Some(raw.to_vec());
+                }
+                match ctx.persona.fast.as_ref() {
+                    Some(cfg) if req.padata_of(pa::PA_FX_FAST).is_some() => {
+                        match crate::fast::open_as(ctx, cfg, &req) {
+                            Ok((inner, state)) => {
+                                armored_event(ctx, &inner, true);
+                                ectx.set_request(&inner.body);
+                                ectx.fast = Some(state);
+                                let wants_rep = req.padata_of(pa::PA_REQ_ENC_PA_REP).is_some();
+                                as_exchange(ctx, &inner, wants_rep, &mut ectx).await
+                            }
+                            Err(o) => {
+                                armored_event(ctx, &req, false);
+                                error(ctx, &ectx, o)
+                            }
+                        }
+                    }
+                    _ => as_exchange(ctx, &req, false, &mut ectx).await,
+                }
             } else {
                 tgs_exchange(ctx, &req, &mut ectx).await
             }
@@ -852,6 +906,53 @@ pub(crate) async fn process(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize>)
         }
     };
     finish(ctx, &ectx, ans, max_reply)
+}
+
+impl ErrCtx {
+    /// The fields KRB-ERRORs echo from the request body (the armored one once it is open).
+    fn set_request(&mut self, body: &crate::msg::KdcReqBody) {
+        self.realm = Some(body.realm.bytes.clone());
+        self.crealm = Some(body.realm.bytes.clone());
+        self.cname = body.cname.clone();
+        self.sname = body.sname.clone();
+        self.client_etypes = body.etypes.clone();
+    }
+}
+
+fn wants_enc_pa_rep(p: &KdcPersona) -> bool {
+    p.as_exchange
+        .encrypted_pa_data
+        .as_ref()
+        .is_some_and(|h| h.iter().any(|h| matches!(h, PaHint::ReqEncPaRep { .. })))
+}
+
+/// Reports an armored request: whether it opened and what was inside.
+fn armored_event(ctx: &Ctx<'_>, request: &KdcReq, opened: bool) {
+    let detail = if opened {
+        format!(
+            "cname={} sname={} padata={:?}",
+            request
+                .body
+                .cname
+                .as_ref()
+                .map(PrincipalName::display)
+                .unwrap_or_default(),
+            request
+                .body
+                .sname
+                .as_ref()
+                .map(PrincipalName::display)
+                .unwrap_or_default(),
+            request.padata_types()
+        )
+    } else {
+        "armor not opened".to_owned()
+    };
+    ctx.emit(KdcEventKind::Extension(ExtensionRecord {
+        kind: "fast",
+        detail,
+        honoured: opened,
+    }));
 }
 
 /// Answer for a transport-level outcome (too large, high bit, rate limit).
@@ -973,7 +1074,10 @@ fn resolve_target(ctx: &Ctx<'_>, sname: &PrincipalName, from_as: bool) -> Result
         Some(false) => return Err(Outcome::CrossRealmRefused),
         None => {}
     }
-    if from_as && !p.as_exchange.service_tickets {
+    // Password-change clients get their `kadmin/changepw` ticket from the AS: without it
+    // there is no password change to serve.
+    let password_change = p.served.kpasswd && is_changepw(sname);
+    if from_as && !p.as_exchange.service_tickets && !password_change {
         return Err(Outcome::Policy);
     }
     let svc = ctx
@@ -1015,7 +1119,43 @@ struct EncTsInput<'a> {
     keys: Option<&'a PlantedKeys>,
 }
 
+/// Decrypts a PA-ENCRYPTED-CHALLENGE with each of the principal's keys (the challenge key mixes
+/// the armor key with the long-term key, so its etype does not say which one). Returns the
+/// plaintext, the long-term key that opened it, and its type.
+fn open_challenge<'k>(
+    armor: &Key,
+    keys: &'k PlantedKeys,
+    client_etypes: &[i32],
+    cipher: &[u8],
+) -> Option<(Vec<u8>, &'k Key)> {
+    let ordered = client_etypes
+        .iter()
+        .filter_map(|i| Etype::from_id(*i))
+        .chain(keys.etypes());
+    for e in ordered {
+        let Some(long_term) = keys.get(e) else {
+            continue;
+        };
+        let Some(k) = crate::fast::challenge_key(armor, long_term, b"clientchallengearmor") else {
+            continue;
+        };
+        if let Ok(pt) = crypto::decrypt(&k, crate::fast::USAGE_CHALLENGE_CLIENT, cipher) {
+            return Some((pt, long_term));
+        }
+    }
+    None
+}
+
 async fn eval_enc_ts(ctx: &Ctx<'_>, inp: EncTsInput<'_>, ectx: &mut ErrCtx) -> Preauth {
+    // Inside FAST the factor is the encrypted challenge; otherwise the encrypted timestamp.
+    let challenge = (inp.pa.padata_type == pa::PA_ENCRYPTED_CHALLENGE)
+        .then(|| ectx.fast.as_ref().map(|f| f.armor_key.clone()))
+        .flatten();
+    let factor = if challenge.is_some() {
+        "kerberos-pa-encrypted-challenge"
+    } else {
+        "kerberos-pa-enc-timestamp"
+    };
     let mut dec = ctx.decoder();
     let known = inp.principal.is_some();
     let honeytoken_id = inp
@@ -1028,12 +1168,12 @@ async fn eval_enc_ts(ctx: &Ctx<'_>, inp: EncTsInput<'_>, ectx: &mut ErrCtx) -> P
             ctx.anomaly(AnomalyKind::PreauthUndecodable, e.to_string());
             ctx.capture(CredentialRecord {
                 credential: CapturedCredential {
-                    mechanism: "kerberos-pa-enc-timestamp".to_owned(),
+                    mechanism: factor.to_owned(),
                     username: Some(inp.username.clone()),
                     domain: Some(inp.realm.clone()),
                     workstation: inp.workstation.clone(),
                     secret: CapturedSecret::ChallengeResponse {
-                        scheme: "kerberos-pa-enc-timestamp-undecodable".to_owned(),
+                        scheme: format!("{factor}-undecodable"),
                         challenge: Vec::new(),
                         response: inp.pa.value.clone(),
                         crackable: None,
@@ -1053,21 +1193,26 @@ async fn eval_enc_ts(ctx: &Ctx<'_>, inp: EncTsInput<'_>, ectx: &mut ErrCtx) -> P
             return Preauth::Undecodable;
         }
     };
-    let crack = crackable::pa_enc_timestamp(
-        enc.etype,
-        &inp.user_raw,
-        &inp.realm_raw,
-        &inp.subject.salt,
-        &enc.cipher,
-    );
+    // No cracker knows the encrypted challenge: the armor key is part of it.
+    let crack = if challenge.is_some() {
+        None
+    } else {
+        crackable::pa_enc_timestamp(
+            enc.etype,
+            &inp.user_raw,
+            &inp.realm_raw,
+            &inp.subject.salt,
+            &enc.cipher,
+        )
+    };
     let credential = CapturedCredential {
-        mechanism: "kerberos-pa-enc-timestamp".to_owned(),
+        mechanism: factor.to_owned(),
         username: Some(inp.username.clone()),
         domain: Some(inp.realm.clone()),
         workstation: inp.workstation.clone(),
         secret: CapturedSecret::ChallengeResponse {
             scheme: format!(
-                "kerberos-pa-enc-timestamp-{}",
+                "{factor}-{}",
                 Etype::from_id(enc.etype)
                     .map_or_else(|| format!("etype{}", enc.etype), |e| e.name().to_owned())
             ),
@@ -1078,36 +1223,47 @@ async fn eval_enc_ts(ctx: &Ctx<'_>, inp: EncTsInput<'_>, ectx: &mut ErrCtx) -> P
     };
     let (now, _) = ctx.now();
     let skew = i64::from(ctx.persona.clock_skew_secs);
+    // The timestamp inside either factor, once a planted key opened it.
+    let check_time = |plain: &[u8], ectx: &mut ErrCtx| {
+        let mut d2 = ctx.decoder();
+        match PaEncTsEnc::decode(&mut d2, plain) {
+            Err(_) => Preauth::Wrong,
+            Ok(ts) => {
+                ectx.ctime = Some((ts.patimestamp.clone(), ts.pausec));
+                if ts.patimestamp.unix.saturating_sub(now).saturating_abs() > skew {
+                    ctx.anomaly(
+                        AnomalyKind::ClockSkew,
+                        format!("{factor} {}", String::from_utf8_lossy(&ts.patimestamp.text)),
+                    );
+                    Preauth::Skewed
+                } else {
+                    Preauth::Verified
+                }
+            }
+        }
+    };
     let verdict = match (inp.principal, inp.keys) {
         (None, _) => Preauth::Unknown,
-        (Some(_), Some(keys)) => match Etype::from_id(enc.etype).and_then(|e| keys.get(e)) {
-            None => {
-                ctx.anomaly(AnomalyKind::PreauthEtype, format!("etype {}", enc.etype));
-                Preauth::Wrong
-            }
-            Some(k) => match crypto::decrypt(k, 1, &enc.cipher) {
-                Err(_) => Preauth::Wrong,
-                Ok(pt) => {
-                    let mut d2 = ctx.decoder();
-                    match PaEncTsEnc::decode(&mut d2, &pt) {
-                        Err(_) => Preauth::Wrong,
-                        Ok(ts) => {
-                            ectx.ctime = Some((ts.patimestamp.clone(), ts.pausec));
-                            if ts.patimestamp.unix.saturating_sub(now).saturating_abs() > skew {
-                                ctx.anomaly(
-                                    AnomalyKind::ClockSkew,
-                                    format!(
-                                        "pa-enc-timestamp {}",
-                                        String::from_utf8_lossy(&ts.patimestamp.text)
-                                    ),
-                                );
-                                Preauth::Skewed
-                            } else {
-                                Preauth::Verified
-                            }
-                        }
+        (Some(_), Some(keys)) => match &challenge {
+            Some(armor) => match open_challenge(armor, keys, &ectx.client_etypes, &enc.cipher) {
+                None => Preauth::Wrong,
+                Some((pt, long_term)) => {
+                    let long_term = long_term.clone();
+                    if let Some(f) = ectx.fast.as_mut() {
+                        f.challenge_key = Some(long_term);
                     }
+                    check_time(&pt, ectx)
                 }
+            },
+            None => match Etype::from_id(enc.etype).and_then(|e| keys.get(e)) {
+                None => {
+                    ctx.anomaly(AnomalyKind::PreauthEtype, format!("etype {}", enc.etype));
+                    Preauth::Wrong
+                }
+                Some(k) => match crypto::decrypt(k, 1, &enc.cipher) {
+                    Err(_) => Preauth::Wrong,
+                    Ok(pt) => check_time(&pt, ectx),
+                },
             },
         },
         (Some(_), None) => {
@@ -1166,7 +1322,12 @@ async fn eval_enc_ts(ctx: &Ctx<'_>, inp: EncTsInput<'_>, ectx: &mut ErrCtx) -> P
     verdict
 }
 
-async fn as_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer {
+async fn as_exchange(
+    ctx: &Ctx<'_>,
+    req: &KdcReq,
+    outer_wants_enc_pa_rep: bool,
+    ectx: &mut ErrCtx,
+) -> Answer {
     let p = ctx.persona;
     let body = &req.body;
     if !p.served.as_req {
@@ -1243,9 +1404,13 @@ async fn as_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer {
     } else {
         None
     };
-    let enc_ts = req.padata_of(pa::PA_ENC_TIMESTAMP);
+    let enc_ts = preauth_factor(req, ectx);
     let types = req.padata_types();
-    let unsupported_only = enc_ts.is_none() && types.iter().any(|t| UNSUPPORTED_AUTH.contains(t));
+    let unsupported_only = enc_ts.is_none()
+        && types.iter().any(|t| {
+            UNSUPPORTED_AUTH.contains(t)
+                && !(ectx.fast.is_some() && *t == pa::PA_ENCRYPTED_CHALLENGE)
+        });
     capture_pkinit(
         ctx,
         req,
@@ -1340,7 +1505,7 @@ async fn as_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer {
     let target = match resolve_target(ctx, sname, true) {
         Ok(t) => t,
         Err(o) => {
-            capture_without_verdict(ctx, req, cname, &username, &realm_disp, ws.clone(), &pr);
+            capture_without_verdict(ctx, req, ectx, &username, &realm_disp, ws.clone(), &pr);
             return error(ctx, ectx, o);
         }
     };
@@ -1351,7 +1516,7 @@ async fn as_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer {
         |e| pr.etypes.contains(&e),
     );
     let Some(reply_etype) = reply_etype else {
-        capture_without_verdict(ctx, req, cname, &username, &realm_disp, ws.clone(), &pr);
+        capture_without_verdict(ctx, req, ectx, &username, &realm_disp, ws.clone(), &pr);
         return error(ctx, ectx, Outcome::EtypeUnsupported);
     };
     let lockout = p.lockout.as_ref();
@@ -1364,7 +1529,10 @@ async fn as_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer {
     } else {
         pr.state
     };
-    let st = state_outcome(eff_state);
+    // An expired password does not stop the one ticket that lets it be changed.
+    let st = state_outcome(eff_state).filter(|o| {
+        !(*o == Outcome::PasswordExpired && p.kpasswd.ticket.expired_password && is_changepw(sname))
+    });
 
     let keys = principal_keys(ctx, &pr);
     let verdict = match enc_ts {
@@ -1445,6 +1613,7 @@ async fn as_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer {
     let Some(client_key) = keys.get(reply_etype) else {
         return error(ctx, ectx, Outcome::ClientWithoutKey);
     };
+    let enc_pa_rep = outer_wants_enc_pa_rep || req.padata_of(pa::PA_REQ_ENC_PA_REP).is_some();
     issue_as(
         ctx,
         req,
@@ -1455,7 +1624,17 @@ async fn as_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer {
         target,
         preauthenticated,
         canonicalize,
+        enc_pa_rep,
     )
+}
+
+/// The pre-authentication the AS evaluates: the encrypted challenge inside FAST, else the
+/// encrypted timestamp.
+fn preauth_factor<'a>(req: &'a KdcReq, ectx: &ErrCtx) -> Option<&'a PaData> {
+    ectx.fast
+        .as_ref()
+        .and_then(|_| req.padata_of(pa::PA_ENCRYPTED_CHALLENGE))
+        .or_else(|| req.padata_of(pa::PA_ENC_TIMESTAMP))
 }
 
 /// Records a no-secret attempt (user-name probe or AS-REQ without pre-authentication).
@@ -1490,33 +1669,41 @@ fn probe(
 fn capture_without_verdict(
     ctx: &Ctx<'_>,
     req: &KdcReq,
-    cname: &PrincipalName,
+    ectx: &ErrCtx,
     username: &str,
     realm: &str,
     ws: Option<String>,
     pr: &Principal,
 ) {
     let hid = pr.bait.as_ref().map(|b| b.honeytoken_id.clone());
-    let Some(pa_ts) = req.padata_of(pa::PA_ENC_TIMESTAMP) else {
+    let Some(pa_ts) = preauth_factor(req, ectx) else {
         probe(ctx, username, realm, ws, true, hid);
         return;
+    };
+    let factor = if pa_ts.padata_type == pa::PA_ENCRYPTED_CHALLENGE {
+        "kerberos-pa-encrypted-challenge"
+    } else {
+        "kerberos-pa-enc-timestamp"
     };
     let mut dec = ctx.decoder();
     let (etype, cipher) = match pa::decode_encrypted(&mut dec, &pa_ts.value) {
         Ok(e) => (Some(e.etype), e.cipher),
         Err(_) => (None, pa_ts.value.clone()),
     };
-    let crack = etype.and_then(|e| {
-        crackable::pa_enc_timestamp(e, &joined(cname), &req.body.realm.bytes, &pr.salt, &cipher)
-    });
+    let crack = etype
+        .filter(|_| pa_ts.padata_type == pa::PA_ENC_TIMESTAMP)
+        .and_then(|e| {
+            let user = req.body.cname.as_ref().map(joined).unwrap_or_default();
+            crackable::pa_enc_timestamp(e, &user, &req.body.realm.bytes, &pr.salt, &cipher)
+        });
     ctx.capture(CredentialRecord {
         credential: CapturedCredential {
-            mechanism: "kerberos-pa-enc-timestamp".to_owned(),
+            mechanism: factor.to_owned(),
             username: Some(username.to_owned()),
             domain: Some(realm.to_owned()),
             workstation: ws,
             secret: CapturedSecret::ChallengeResponse {
-                scheme: "kerberos-pa-enc-timestamp-unevaluated".to_owned(),
+                scheme: format!("{factor}-unevaluated"),
                 challenge: pr.salt.clone(),
                 response: cipher,
                 crackable: crack,
@@ -1595,8 +1782,31 @@ struct Issue<'a> {
     padata: Vec<PaData>,
     encrypted_pa_data: Option<Vec<PaData>>,
     key_expiration: Option<i64>,
-    /// The PAC to build into the ticket, when the persona and the directory provide one.
-    pac: Option<PacFor>,
+    /// The PAC to put into the ticket, when the persona and the directory provide one.
+    pac: Option<PacSource>,
+    /// The padata type and the AS-REQ whose checksum `encrypted_pa_data` carries.
+    enc_pa_rep: Option<(i32, Vec<u8>)>,
+    /// The armor the reply goes into.
+    fast: Option<FastState>,
+}
+
+fn enc_pa_rep_type(p: &KdcPersona) -> Option<i32> {
+    p.as_exchange
+        .encrypted_pa_data
+        .as_ref()?
+        .iter()
+        .find_map(|h| match h {
+            PaHint::ReqEncPaRep { pa_type } => Some(*pa_type),
+            _ => None,
+        })
+}
+
+/// Where the PAC of a new ticket comes from.
+enum PacSource {
+    /// Built from the directory (the AS exchange).
+    Build(PacFor),
+    /// The verified PAC of the presented ticket-granting ticket (the TGS exchange).
+    Copy(Vec<u8>),
 }
 
 /// The client of a ticket that gets a PAC.
@@ -1635,48 +1845,123 @@ fn pac_for(
     })
 }
 
-/// The signed PAC as authorization data, keyed with the ticket key and the decoy's
-/// ticket-granting key.
-fn pac_entry(ctx: &Ctx<'_>, pf: &PacFor, ticket_key: &Key, authtime: i64) -> Option<AuthDataEntry> {
-    let cfg = ctx.persona.tickets.pac.as_ref()?;
-    let identity = pf.principal.pac.as_ref()?;
+/// The ticket-granting key that signs PACs (the KDC, ticket and full signatures): the decoy's
+/// key of the first supported type, as a KDC signs with its `krbtgt`'s first key.
+fn pac_kdc_key<'a>(ctx: &'a Ctx<'_>) -> Option<&'a Key> {
     let secrets = ctx.handler.state().secrets();
-    let kdc_key = secrets
-        .tgt_key(ticket_key.etype())
-        .or_else(|| secrets.etypes().first().and_then(|e| secrets.tgt_key(*e)))?;
-    let client_name = pf.principal.display();
-    let subject = crate::pac::PacSubject {
-        identity,
-        client_name: &client_name,
-        authtime,
-        requested: pf.requested,
+    ctx.persona
+        .encryption
+        .supported
+        .iter()
+        .find_map(|e| secrets.tgt_key(*e))
+}
+
+/// Whether a ticket for `sname` carries the ticket and full PAC signatures: every service
+/// ticket, but not `krbtgt/*` or `kadmin/changepw`, which only the KDC reads.
+fn signs_ticket(sname: &PrincipalName) -> bool {
+    let is_krbtgt = matches!(
+        sname.parts().as_slice(),
+        [a, _] if a.eq_ignore_ascii_case(b"krbtgt")
+    );
+    !is_krbtgt && !is_changepw(sname)
+}
+
+/// Whether a decrypted ticket may not be used yet: flagged INVALID (postdated, awaiting
+/// validation) or starting beyond the clock skew (RFC 4120 §3.3.3).
+pub(crate) fn not_yet_valid(etp: &EncTicketPart, now: i64, skew: i64) -> bool {
+    etp.flags.has(flags::INVALID)
+        || etp
+            .starttime
+            .as_ref()
+            .is_some_and(|s| s.unix > now.saturating_add(skew))
+}
+
+/// Longest life of a new ticket for `sname`, in seconds.
+fn ticket_lifetime(p: &KdcPersona, sname: Option<&PrincipalName>, is_tgt: bool) -> u32 {
+    if is_tgt {
+        return p.tickets.tgt_lifetime_secs;
+    }
+    p.kpasswd
+        .ticket
+        .lifetime_secs
+        .filter(|_| sname.is_some_and(is_changepw))
+        .unwrap_or(p.tickets.service_lifetime_secs)
+}
+
+/// Whether `sname` is the password-change service of RFC 3244.
+fn is_changepw(sname: &PrincipalName) -> bool {
+    matches!(
+        sname.parts().as_slice(),
+        [a, b] if a.eq_ignore_ascii_case(b"kadmin") && b.eq_ignore_ascii_case(b"changepw")
+    )
+}
+
+/// The signed PAC as authorization data. `enc_ticket_part` is the ticket with a one-octet PAC,
+/// given for service tickets.
+fn pac_entry(
+    ctx: &Ctx<'_>,
+    source: &PacSource,
+    cname: &PrincipalName,
+    ticket_key: &Key,
+    authtime: i64,
+    enc_ticket_part: Option<&[u8]>,
+) -> Option<AuthDataEntry> {
+    let cfg = ctx.persona.tickets.pac.as_ref()?;
+    let kdc_key = pac_kdc_key(ctx)?;
+    let built = match source {
+        PacSource::Build(pf) => {
+            let identity = pf.principal.pac.as_ref()?;
+            // PAC_CLIENT_INFO names the client exactly as the ticket does.
+            let client_name = String::from_utf8_lossy(&joined(cname)).into_owned();
+            let subject = crate::pac::PacSubject {
+                identity,
+                client_name: &client_name,
+                authtime,
+                requested: pf.requested,
+            };
+            crate::pac::build_pac(cfg, &subject, ticket_key, kdc_key, enc_ticket_part)
+        }
+        PacSource::Copy(source) => {
+            crate::pac::resign_pac(cfg, source, ticket_key, kdc_key, enc_ticket_part)
+        }
     };
-    match crate::pac::build_pac(cfg, &subject, ticket_key, kdc_key) {
+    match built {
         Ok(bytes) => Some(crate::pac::pac_authorization_data(bytes)),
         Err(e) => {
-            tracing::warn!(error = %e, principal = %client_name, "PAC not built");
+            tracing::warn!(error = %e, client = %cname.display(), "PAC not built");
             None
         }
     }
 }
 
+/// Why a reply could not be written.
+struct ReplyFailed;
+
+impl From<crypto::CryptoError> for ReplyFailed {
+    fn from(_: crypto::CryptoError) -> Self {
+        ReplyFailed
+    }
+}
+
 /// Encodes the reply; returns it with the issued ticket's fingerprint (also recorded in the
 /// decoy's ticket store).
-fn build_rep(ctx: &Ctx<'_>, iss: Issue<'_>) -> Result<(Vec<u8>, String), crypto::CryptoError> {
+fn build_rep(ctx: &Ctx<'_>, iss: Issue<'_>) -> Result<(Vec<u8>, String), ReplyFailed> {
     let p = ctx.persona;
     let t = &p.tickets;
-    let mut auth_data: Vec<AuthDataEntry> = iss
-        .pac
-        .as_ref()
-        .and_then(|pf| pac_entry(ctx, pf, iss.ticket_key, iss.authtime))
-        .into_iter()
+    let planted: Vec<AuthDataEntry> = t
+        .authorization_data
+        .iter()
+        .map(|a| AuthDataEntry {
+            ad_type: a.ad_type,
+            ad_data: hex::decode(&a.hex).unwrap_or_default(),
+        })
         .collect();
-    auth_data.extend(t.authorization_data.iter().map(|a| AuthDataEntry {
-        ad_type: a.ad_type,
-        ad_data: hex::decode(&a.hex).unwrap_or_default(),
-    }));
-    let flags = KerberosFlags::from_u32(iss.flags);
-    let etp = EncTicketPart {
+    let mut flags_value = iss.flags;
+    if iss.enc_pa_rep.is_some() {
+        flags_value |= bit(flags::ENC_PA_REP);
+    }
+    let flags = KerberosFlags::from_u32(flags_value);
+    let mut etp = EncTicketPart {
         flags: flags.clone(),
         key: EncryptionKey::from_key(&iss.session),
         crealm: iss.crealm.clone(),
@@ -1690,13 +1975,29 @@ fn build_rep(ctx: &Ctx<'_>, iss: Issue<'_>) -> Result<(Vec<u8>, String), crypto:
         endtime: ctx.time(iss.endtime),
         renew_till: iss.renew_till.map(|r| ctx.time(r)),
         caddr: iss.caddr.clone(),
-        authorization_data: if auth_data.is_empty() {
-            None
-        } else {
-            Some(auth_data)
-        },
+        authorization_data: (!planted.is_empty()).then(|| planted.clone()),
         extra: Vec::new(),
     };
+    if let Some(source) = &iss.pac {
+        // The ticket signature covers the ticket with a one-octet stand-in for the PAC.
+        let for_signature = signs_ticket(&iss.sname).then(|| {
+            let mut stand_in = vec![crate::pac::pac_authorization_data(vec![0])];
+            stand_in.extend(planted.iter().cloned());
+            etp.authorization_data = Some(stand_in);
+            etp.encode()
+        });
+        let entry = pac_entry(
+            ctx,
+            source,
+            &iss.cname,
+            iss.ticket_key,
+            iss.authtime,
+            for_signature.as_deref(),
+        );
+        let mut auth_data: Vec<AuthDataEntry> = entry.into_iter().collect();
+        auth_data.extend(planted);
+        etp.authorization_data = (!auth_data.is_empty()).then_some(auth_data);
+    }
     let ticket_cipher = crypto::encrypt_with_env(iss.ticket_key, 2, &etp.encode(), ctx.env)?;
     let fingerprint = ticket_fingerprint(&ticket_cipher);
     ctx.handler.state().record_ticket(&IssuedTicket {
@@ -1720,6 +2021,37 @@ fn build_rep(ctx: &Ctx<'_>, iss: Issue<'_>) -> Result<(Vec<u8>, String), crypto:
         },
         extra: Vec::new(),
     };
+
+    // Inside FAST the reply key can be strengthened with a key the armor protects.
+    let strengthen = match (&iss.fast, &p.fast) {
+        (Some(_), Some(cfg)) if cfg.strengthen_key => {
+            Some(Key::random(iss.reply_key.etype(), ctx.env))
+        }
+        _ => None,
+    };
+    let reply_key = match &strengthen {
+        Some(k) => crypto::fx_cf2(k, iss.reply_key, b"strengthenkey", b"replykey")?,
+        None => iss.reply_key.clone(),
+    };
+    let mut encrypted_pa_data = iss.encrypted_pa_data;
+    if let Some((pa_type, request)) = &iss.enc_pa_rep {
+        let sum = crate::msg::Checksum {
+            cksumtype: reply_key.etype().checksum_type(),
+            checksum: crypto::checksum(
+                reply_key.etype().checksum_type(),
+                &reply_key,
+                USAGE_AS_REQ_CHECKSUM,
+                request,
+            )?,
+            extra: Vec::new(),
+        };
+        for d in encrypted_pa_data.iter_mut().flatten() {
+            if d.padata_type == *pa_type && d.value.is_empty() {
+                d.value = sum.encode();
+            }
+        }
+    }
+
     let last_req = t
         .last_req
         .iter()
@@ -1745,24 +2077,76 @@ fn build_rep(ctx: &Ctx<'_>, iss: Issue<'_>) -> Result<(Vec<u8>, String), crypto:
         srealm: ctx.realm(),
         sname: iss.sname,
         caddr: iss.caddr,
-        encrypted_pa_data: iss.encrypted_pa_data,
+        encrypted_pa_data,
         extra: Vec::new(),
     };
-    let enc = crypto::encrypt_with_env(iss.reply_key, iss.reply_usage, &part.encode(), ctx.env)?;
+    let enc = crypto::encrypt_with_env(&reply_key, iss.reply_usage, &part.encode(), ctx.env)?;
+
+    let mut padata = iss.padata;
+    if let Some(state) = &iss.fast {
+        if let Some(long_term) = &state.challenge_key {
+            // The KDC's half of the encrypted challenge.
+            let kdc_key =
+                crate::fast::challenge_key(&state.armor_key, long_term, b"kdcchallengearmor")
+                    .ok_or(ReplyFailed)?;
+            let (now, micros) = ctx.now();
+            let ts = PaEncTsEnc {
+                patimestamp: ctx.time(now),
+                pausec: Some(micros),
+            };
+            let cipher = crypto::encrypt_with_env(
+                &kdc_key,
+                crate::fast::USAGE_CHALLENGE_KDC,
+                &ts.encode(),
+                ctx.env,
+            )?;
+            padata.push(PaData::new(
+                pa::PA_ENCRYPTED_CHALLENGE,
+                EncryptedData {
+                    etype: kdc_key.etype().id(),
+                    kvno: None,
+                    cipher,
+                    extra: Vec::new(),
+                }
+                .encode(),
+            ));
+        }
+        let armor = &state.armor_key;
+        let (now, micros) = ctx.now();
+        let response = crate::msg::fast::FastResponse {
+            padata,
+            strengthen_key: strengthen.as_ref().map(EncryptionKey::from_key),
+            finished: Some(crate::msg::fast::FastFinished {
+                timestamp: ctx.time(now),
+                usec: micros,
+                crealm: iss.crealm.clone(),
+                cname: iss.cname.clone(),
+                ticket_checksum: crate::msg::Checksum {
+                    cksumtype: armor.etype().checksum_type(),
+                    checksum: crypto::checksum(
+                        armor.etype().checksum_type(),
+                        armor,
+                        crate::fast::USAGE_FAST_FINISHED,
+                        &ticket.encode(),
+                    )?,
+                    extra: Vec::new(),
+                },
+            }),
+            nonce: state.nonce,
+        };
+        let reply = crate::fast::seal(ctx, state, &response).ok_or(ReplyFailed)?;
+        padata = vec![PaData::new(pa::PA_FX_FAST, reply)];
+    }
     let rep = KdcRep {
         app_tag: iss.rep_tag,
         pvno: 5,
         msg_type: i64::from(iss.rep_tag),
-        padata: if iss.padata.is_empty() {
-            None
-        } else {
-            Some(iss.padata)
-        },
+        padata: (!padata.is_empty()).then_some(padata),
         crealm: iss.crealm,
         cname: iss.cname,
         ticket,
         enc_part: EncryptedData {
-            etype: iss.reply_key.etype().id(),
+            etype: reply_key.etype().id(),
             kvno: iss.reply_kvno,
             cipher: enc,
             extra: Vec::new(),
@@ -1841,6 +2225,7 @@ fn issue_as(
     target: Target,
     preauthenticated: bool,
     canonicalize: bool,
+    enc_pa_rep: bool,
 ) -> Answer {
     let p = ctx.persona;
     let body = &req.body;
@@ -1867,11 +2252,7 @@ fn issue_as(
         return error(ctx, ectx, Outcome::EtypeUnsupported);
     };
     let (now, _) = ctx.now();
-    let lifetime = if is_tgt {
-        p.tickets.tgt_lifetime_secs
-    } else {
-        p.tickets.service_lifetime_secs
-    };
+    let lifetime = ticket_lifetime(p, body.sname.as_ref(), is_tgt);
     let till = infinite(&body.till);
     let endtime = till.min(now.saturating_add(i64::from(lifetime)));
     if endtime <= now {
@@ -1929,9 +2310,9 @@ fn issue_as(
         Issue {
             rep_tag: app::AS_REP,
             enc_part_tag: p.encoding.enc_as_rep_part_tag,
-            cname: reply_cname.clone(),
+            cname: ctx.rewritten(&reply_cname),
             crealm: ctx.realm(),
-            sname: sname.clone(),
+            sname: ctx.rewritten(&sname),
             ticket_key,
             ticket_kvno: svc.kvno(ctx),
             session,
@@ -1949,23 +2330,32 @@ fn issue_as(
                 None
             },
             nonce: body.nonce,
-            padata: build_hints(
-                ctx,
-                &p.as_exchange.reply_padata,
-                Some(&subject),
-                &[reply_etype.id()],
-            ),
-            encrypted_pa_data: p
-                .as_exchange
-                .encrypted_pa_data
-                .as_ref()
-                .map(|h| build_hints(ctx, h, Some(&subject), &body.etypes)),
+            padata: {
+                let mut hints = p.as_exchange.reply_padata.clone();
+                if let (Some(_), Some(cfg)) = (&ectx.fast, &p.fast) {
+                    hints.extend(cfg.reply_padata.iter().cloned());
+                }
+                build_hints(ctx, &hints, Some(&subject), &[reply_etype.id()])
+            },
+            encrypted_pa_data: p.as_exchange.encrypted_pa_data.as_ref().map(|h| {
+                // The checksum entry is written only for clients that asked for it.
+                let hints: Vec<PaHint> = h
+                    .iter()
+                    .filter(|h| enc_pa_rep || !matches!(h, PaHint::ReqEncPaRep { .. }))
+                    .cloned()
+                    .collect();
+                build_hints(ctx, &hints, Some(&subject), &body.etypes)
+            }),
+            enc_pa_rep: enc_pa_rep
+                .then(|| enc_pa_rep_type(p).zip(ectx.raw_request.clone()))
+                .flatten(),
+            fast: ectx.fast.clone(),
             key_expiration: match p.tickets.key_expiration {
                 KeyExpiration::Omit => None,
                 KeyExpiration::Fixed(t) => Some(t),
                 KeyExpiration::AfterSecs(s) => Some(now.saturating_add(i64::from(s))),
             },
-            pac: pac_for(ctx, pr, is_tgt, pac_request(ctx, req)),
+            pac: pac_for(ctx, pr, is_tgt, pac_request(ctx, req)).map(PacSource::Build),
         },
     );
     let (built, fingerprint) = match built {
@@ -2025,6 +2415,7 @@ fn reject_ticket(ctx: &Ctx<'_>, mut rec: PresentedRecord, why: TicketRejection) 
 
 async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer {
     let p = ctx.persona;
+    let outer = req;
     let body = &req.body;
     if !p.served.tgs_req {
         return error(ctx, ectx, Outcome::ServiceNotServed);
@@ -2090,6 +2481,10 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
         reject_ticket(ctx, rec, TicketRejection::Expired);
         return error(ctx, ectx, Outcome::TicketExpired);
     }
+    if not_yet_valid(&etp, now, skew) {
+        reject_ticket(ctx, rec, TicketRejection::NotYetValid);
+        return error(ctx, ectx, Outcome::TicketInvalid);
+    }
     rec.verified = true;
     ctx.emit(KdcEventKind::TicketPresented(rec));
 
@@ -2147,6 +2542,29 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
         Some(k) => (k, 9),
         None => (&skey, 8),
     };
+
+    // An armored request: from here on the body and padata are the ones inside the armor.
+    let armored = match p.fast.as_ref() {
+        Some(cfg) if cfg.tgs && outer.padata_of(pa::PA_FX_FAST).is_some() => {
+            match crate::fast::open_tgs(ctx, cfg, outer, &pa_tgs.value, &skey, subkey.as_ref()) {
+                Ok((inner, state)) => {
+                    armored_event(ctx, &inner, true);
+                    ectx.set_request(&inner.body);
+                    ectx.cname = Some(etp.cname.clone());
+                    ectx.crealm = Some(etp.crealm.bytes.clone());
+                    ectx.fast = Some(state);
+                    Some(inner)
+                }
+                Err(o) => {
+                    armored_event(ctx, outer, false);
+                    return error(ctx, ectx, o);
+                }
+            }
+        }
+        _ => None,
+    };
+    let req = armored.as_ref().unwrap_or(outer);
+    let body = &req.body;
 
     // Extensions: recorded, answered per persona, never implemented.
     let ext = |kind: &'static str, detail: String, honoured: bool| {
@@ -2224,11 +2642,35 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
         return error(ctx, ectx, Outcome::Malformed);
     };
     ctx.signal(SignalKind::TgsRequest, &sname.display());
+    let mut referral = None;
     let target = match resolve_target(ctx, sname, false) {
         Ok(t) => t,
+        Err(o @ (Outcome::ServerUnknown | Outcome::CrossRealmRefused)) => {
+            match referral_for(ctx, sname, opts.has(flags::CANONICALIZE)) {
+                Some((name, trust)) => {
+                    ctx.emit(KdcEventKind::Extension(ExtensionRecord {
+                        kind: "cross_realm_referral",
+                        detail: format!("{} -> {}", sname.display(), name.display()),
+                        honoured: true,
+                    }));
+                    referral = Some(name);
+                    Target::Service(trust)
+                }
+                None => return error(ctx, ectx, o),
+            }
+        }
         Err(o) => return error(ctx, ectx, o),
     };
+    let sname = referral.as_ref().unwrap_or(sname);
+    if !renew
+        && is_changepw(sname)
+        && let Some(o) = p.kpasswd.ticket.tgs
+    {
+        return error(ctx, ectx, o);
+    }
+    // A ticket-granting ticket of this realm, or of a trusted one (a referral).
     let is_tgt = matches!(target, Target::Tgt);
+    let is_tgs_ticket = is_tgt || referral.is_some();
     let svc = match service_keys(ctx, target) {
         Ok(s) => s,
         Err(o) => return error(ctx, ectx, o),
@@ -2249,11 +2691,7 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     };
 
     // Times.
-    let lifetime = i64::from(if is_tgt {
-        p.tickets.tgt_lifetime_secs
-    } else {
-        p.tickets.service_lifetime_secs
-    });
+    let lifetime = i64::from(ticket_lifetime(p, Some(sname), is_tgt));
     let till = infinite(&body.till);
     let (endtime, renew_till) = if renew {
         let start = etp.starttime.as_ref().unwrap_or(&etp.authtime).unix;
@@ -2315,22 +2753,8 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     if renew_till.is_none() {
         fl &= !bit(flags::RENEWABLE);
     }
-    // A PAC follows the TGT's: rebuilt from the directory for the ticket's client.
-    let tgs_pac = {
-        let mut dec = ctx.decoder();
-        let had_pac = etp
-            .authorization_data
-            .as_deref()
-            .is_some_and(|ad| crate::pac::has_pac(&mut dec, ad));
-        if had_pac {
-            ctx.handler
-                .principals()
-                .find(&etp.cname.parts(), Lookup::Client, p.names.case_insensitive)
-                .and_then(|pr| pac_for(ctx, &pr, is_tgt, None))
-        } else {
-            None
-        }
-    };
+    // The PAC of the new ticket is the presented TGT's, signed again for the new ticket.
+    let tgs_pac = copy_pac(ctx, &etp, tgt_key, is_tgs_ticket);
     let session = Key::random(session_etype, ctx.env);
     let built = build_rep(
         ctx,
@@ -2339,7 +2763,7 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
             enc_part_tag: app::ENC_TGS_REP_PART,
             cname: etp.cname.clone(),
             crealm: etp.crealm.clone(),
-            sname: sname.clone(),
+            sname: ctx.rewritten(sname),
             ticket_key,
             ticket_kvno: svc.kvno(ctx),
             session,
@@ -2370,13 +2794,17 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
                 .map(|h| build_hints(ctx, h, None, &body.etypes)),
             key_expiration: None,
             pac: tgs_pac,
+            enc_pa_rep: None,
+            fast: ectx.fast.clone(),
         },
     );
     let (built, fingerprint) = match built {
         Ok(b) => b,
         Err(_) => return error(ctx, ectx, Outcome::EtypeUnsupported),
     };
-    let kind = if renew {
+    let kind = if referral.is_some() {
+        IssuedKind::Referral
+    } else if renew {
         IssuedKind::Renewed
     } else if forwarded || proxy {
         IssuedKind::Forwarded
@@ -2406,6 +2834,102 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
         }));
     }
     Answer::success(built, "tgs_rep", on_sent)
+}
+
+/// The presented TGT's PAC, when the new ticket is to carry one and the TGT's verifies.
+fn copy_pac(
+    ctx: &Ctx<'_>,
+    tgt: &EncTicketPart,
+    tgt_key: &Key,
+    is_tgs_ticket: bool,
+) -> Option<PacSource> {
+    let cfg = ctx.persona.tickets.pac.as_ref()?;
+    let wanted = if is_tgs_ticket {
+        cfg.in_tgt
+    } else {
+        cfg.in_service_tickets
+    };
+    if !wanted {
+        return None;
+    }
+    let mut dec = ctx.decoder();
+    let pac = crate::pac::find_pac(&mut dec, tgt.authorization_data.as_deref()?)?;
+    let kdc_key = pac_kdc_key(ctx)?;
+    match crate::pac::verify_pac(&pac, tgt_key, kdc_key, None) {
+        Ok(true) => Some(PacSource::Copy(pac)),
+        _ => {
+            // Only a PAC planted verbatim by the persona can end up here.
+            ctx.anomaly(
+                AnomalyKind::Deviation,
+                "TGT PAC does not verify: not copied",
+            );
+            None
+        }
+    }
+}
+
+/// The referral ticket for a service of a trusted realm: its name (`krbtgt/<realm>`) and the
+/// directory principal holding the trust's planted key.
+fn referral_for(
+    ctx: &Ctx<'_>,
+    sname: &PrincipalName,
+    canonicalize: bool,
+) -> Option<(PrincipalName, Arc<Principal>)> {
+    let p = ctx.persona;
+    let referrals = &p.tgs_exchange.referrals;
+    let parts = sname.parts();
+    let realm = match is_krbtgt_for_us(p, sname) {
+        // `krbtgt/<trusted realm>` asked for by name.
+        Some(false) => {
+            let wanted = parts.get(1)?;
+            referrals
+                .iter()
+                .find(|r| r.realm.as_bytes() == *wanted)
+                .map(|r| r.realm.as_str())?
+        }
+        Some(true) => return None,
+        // A host of the trusted realm's DNS domain, when the client accepts another name.
+        None => {
+            if !canonicalize || parts.len() < 2 {
+                return None;
+            }
+            let host = parts.get(1)?;
+            let host = host.split(|b| *b == b':').next().unwrap_or_default();
+            referrals
+                .iter()
+                .find(|r| in_domain(host, r.domain.as_bytes()))
+                .map(|r| r.realm.as_str())?
+        }
+    };
+    let trust = ctx.handler.principals().find(
+        &[b"krbtgt", realm.as_bytes()],
+        Lookup::Service {
+            by_account_name: false,
+        },
+        p.names.case_insensitive,
+    )?;
+    if trust.state != PrincipalState::Active || trust.kind == PrincipalKind::TicketGranting {
+        return None;
+    }
+    let tag = p.encoding.string_tag;
+    let name = PrincipalName {
+        name_type: p.names.krbtgt_name_type,
+        components: vec![
+            KString::with_tag(tag, b"krbtgt"),
+            KString::with_tag(tag, realm.as_bytes()),
+        ],
+        extra: Vec::new(),
+    };
+    Some((name, trust))
+}
+
+/// Whether `host` is `domain` or a name below it (ASCII case ignored).
+fn in_domain(host: &[u8], domain: &[u8]) -> bool {
+    let Some(cut) = host.len().checked_sub(domain.len()) else {
+        return false;
+    };
+    let (head, tail) = host.split_at(cut);
+    tail.eq_ignore_ascii_case(domain) && (head.is_empty() || head.ends_with(b"."))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2480,16 +3004,29 @@ pub(crate) fn process_kpasswd(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize
                     // Only tickets this decoy could have issued can verify: its own keys.
                     let etp = kpasswd_ticket(ctx, &ap);
                     record.verified = etp.is_some();
-                    if !record.verified {
+                    record.client = etp
+                        .as_ref()
+                        .map(|e| format!("{}@{}", e.cname.display(), e.crealm.display()));
+                    // A real server takes a ticket for `kadmin/changepw` only (RFC 3244 §2), not
+                    // even the ticket-granting ticket.
+                    let changepw = is_changepw(&t.sname);
+                    if !changepw {
+                        ctx.anomaly(
+                            AnomalyKind::Deviation,
+                            format!("kpasswd AP-REQ with a ticket for {}", t.sname.display()),
+                        );
+                    }
+                    if !record.verified || !changepw {
                         ctx.signal(SignalKind::TicketRejected, &t.sname.display());
                     }
                     result = &k.auth_error;
-                    if let (Some(change), Some(etp)) = (&k.change, etp) {
-                        record.client =
-                            Some(format!("{}@{}", etp.cname.display(), etp.crealm.display()));
+                    if let (Some(change), Some(etp)) = (&k.change, etp.filter(|_| changepw)) {
                         let (now, _) = ctx.now();
-                        if etp.endtime.unix < now.saturating_sub(i64::from(p.clock_skew_secs)) {
+                        let skew = i64::from(p.clock_skew_secs);
+                        if etp.endtime.unix < now.saturating_sub(skew) {
                             ctx.anomaly(AnomalyKind::ClockSkew, "kpasswd ticket expired");
+                        } else if not_yet_valid(&etp, now, skew) {
+                            ctx.anomaly(AnomalyKind::Deviation, "kpasswd ticket not yet valid");
                         } else {
                             match kpasswd_change(ctx, &frame, &ap, &etp) {
                                 Ok(ch) => {
@@ -2564,7 +3101,10 @@ pub(crate) fn process_kpasswd(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize
         crealm: None,
         cname: None,
         realm: ctx.realm(),
-        sname: ectx.sname.clone().unwrap_or_else(|| ctx.krbtgt()),
+        sname: ectx
+            .sname
+            .as_ref()
+            .map_or_else(|| ctx.krbtgt(), |n| ctx.rewritten(n)),
         e_text: k.error_text.as_ref().map(|t| ctx.kstr(t.as_bytes())),
         e_data: Some(crate::msg::kpasswd::result_data(
             result.code,
@@ -2622,7 +3162,7 @@ struct ChangeRequest {
 }
 
 /// The ticket of a password-change AP-REQ, decrypted with the decoy's ticket-granting key or
-/// with the planted key of its service (for example `kadmin/changepw`).
+/// with the planted key of its service. Whether it may change a password is up to the caller.
 fn kpasswd_ticket(ctx: &Ctx<'_>, ap: &ApReq) -> Option<EncTicketPart> {
     let t = &ap.ticket;
     let e = Etype::from_id(t.enc_part.etype)?;
@@ -2854,6 +3394,16 @@ fn capture_pkinit(
         }
     };
     for cert in summary.certificates {
+        // Who the certificate claims to be: a subject or UPN other than the client name is
+        // the sign of a certificate obtained for someone else.
+        ctx.emit(KdcEventKind::Extension(ExtensionRecord {
+            kind: "pkinit",
+            detail: format!(
+                "subject={:?} issuer={:?} serial={} upns={:?} emails={:?}",
+                cert.subject, cert.issuer, cert.serial, cert.upns, cert.emails
+            ),
+            honoured: false,
+        }));
         ctx.capture(CredentialRecord {
             credential: CapturedCredential {
                 mechanism: "kerberos-pkinit".to_owned(),
@@ -2878,7 +3428,7 @@ fn capture_pkinit(
 
 /// Reports the armor ticket of a FAST request as a presented ticket, verified against the
 /// decoy's own keys.
-fn capture_fast_armor(ctx: &Ctx<'_>, req: &KdcReq) {
+pub(crate) fn capture_fast_armor(ctx: &Ctx<'_>, req: &KdcReq) {
     let Some(fx) = req.padata_of(pa::PA_FX_FAST) else {
         return;
     };

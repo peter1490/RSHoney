@@ -24,8 +24,8 @@ use crate::msg::{
 };
 use crate::octets::Octets;
 use crate::persona::{
-    CldapDirectory, CldapPolicy, LdapPersona, MatchedDn, Outcome, PersonaError, TemplatePart,
-    expand_template,
+    CldapDirectory, CldapPolicy, ControlKind, LdapPersona, MatchedDn, Outcome, PersonaError,
+    TemplatePart, expand_template,
 };
 use crate::store::{Attribute, DirectoryStore, Entry, EntryId, Value};
 
@@ -591,10 +591,24 @@ impl CldapResponder {
         let mut tokens = Vec::new();
         let mut outcome = Outcome::Success;
         let mut sent = 0usize;
+        // Subentries show to base-object searches only (RFC 3672 §3).
+        let subentry_class = p.controls.iter().find_map(|s| match &s.kind {
+            ControlKind::Subentries { object_class } if req.scope != 0 => Some(object_class),
+            _ => None,
+        });
         let examine = p.limits.max_examined_entries as usize;
         for eid in cands.into_iter().take(examine) {
             let Some(e) = store.entry(eid) else { continue };
             if hidden_entry(e, eid) {
+                continue;
+            }
+            if let Some(class) = subentry_class
+                && e.get("objectclass").is_some_and(|a| {
+                    a.values
+                        .iter()
+                        .any(|v| v.bytes.eq_ignore_ascii_case(class.as_bytes()))
+                })
+            {
                 continue;
             }
             match ev.eval(

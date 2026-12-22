@@ -80,6 +80,16 @@ pub(super) fn decrypt(key: &[u8], usage: u32, ciphertext: &[u8]) -> Result<Vec<u
     Ok(p.get(16..).unwrap_or_default().to_vec())
 }
 
+/// PRF of the simplified profile: E(DK(key, "prf"), SHA-1(input) cut to one block).
+pub(super) fn prf(key: &[u8], input: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    use sha1::Digest;
+    let h = Sha1::digest(input);
+    let mut block = [0u8; 16];
+    block.copy_from_slice(h.get(..16).ok_or(CryptoError::Length)?);
+    let kp = zeroize::Zeroizing::new(dk(key, b"prf")?);
+    Ok(cts::aes_block(&kp, &block)?.to_vec())
+}
+
 pub(super) fn checksum(key: &[u8], usage: u32, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let kc = zeroize::Zeroizing::new(usage_key(key, usage, 0x99)?);
     let mac = hmac(&kc, &[data])?;

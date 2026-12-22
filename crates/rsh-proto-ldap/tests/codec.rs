@@ -10,8 +10,8 @@ use rsh_proto_ldap::ber::{
 use rsh_proto_ldap::filter::{Ava, Extensible, Filter, SubstringPart, Substrings};
 use rsh_proto_ldap::msg::{
     AddRequest, BindAuth, BindRequest, Change, CompareRequest, Control, EncodingStyle, LdapResult,
-    ModifyDnRequest, ModifyRequest, PartialAttribute, SearchRequest, SearchResultEntry,
-    decode_message, encode_message, encode_minimal,
+    ModifyDnRequest, ModifyRequest, PartialAttribute, SearchRequest, SearchResultEntry, Surplus,
+    SurplusSite, decode_message, encode_message, encode_minimal,
 };
 use rsh_proto_ldap::{LdapMessage, Octets, ProtocolOp};
 
@@ -161,7 +161,7 @@ fn every_operation() -> Vec<LdapMessage> {
                 rule: None,
                 attribute: Some(Octets::from("a")),
                 value: Octets::from("v"),
-                dn_attributes: false,
+                dn_attributes: None,
             }))),
             attributes: vec![Octets::from("*"), Octets::from("+")],
         }),
@@ -334,6 +334,170 @@ fn unknown_operations_and_trailing_elements_are_preserved() {
     .unwrap();
     assert_eq!(ok.message.trailing, vec![Octets(extra.clone())]);
     assert_eq!(encode_minimal(&ok.message), wire);
+}
+
+/// Every known element keeps what it carries beyond its grammar, at the place it was.
+#[test]
+fn surplus_elements_are_kept_where_they_were() {
+    let null = vec![0x05, 0x00];
+    let extra = |sites: &[SurplusSite]| -> Vec<Surplus> {
+        sites
+            .iter()
+            .map(|&site| Surplus {
+                site,
+                elements: vec![Octets(null.clone())],
+            })
+            .collect()
+    };
+    let ava = |a: &[u8], v: &[u8]| cat(&[&tlv(0x04, a), &tlv(0x04, v)]);
+    let message = |parts: &[&[u8]]| tlv(0x30, &cat(&[&tlv(0x02, &[1]), &cat(parts)]));
+
+    // and(equality, not(present), substrings, extensible): nodes 0..=5 in pre-order.
+    let equality = tlv(0xa3, &cat(&[&ava(b"cn", b"a"), &null]));
+    let not = tlv(0xa2, &cat(&[&tlv(0x87, b"sn"), &null]));
+    let substrings = tlv(
+        0xa4,
+        &cat(&[&tlv(0x04, b"cn"), &tlv(0x30, &tlv(0x80, b"a")), &null]),
+    );
+    let extensible = tlv(
+        0xa9,
+        &cat(&[&tlv(0x82, b"cn"), &tlv(0x83, b"x"), &tlv(0x84, &[0]), &null]),
+    );
+    let filter = tlv(0xa0, &cat(&[&equality, &not, &substrings, &extensible]));
+    let search = tlv(
+        0x63,
+        &cat(&[
+            &tlv(0x04, b""),
+            &tlv(0x0a, &[2]),
+            &tlv(0x0a, &[0]),
+            &tlv(0x02, &[0]),
+            &tlv(0x02, &[0]),
+            &tlv(0x01, &[0]),
+            &filter,
+            &tlv(0x30, b""),
+            &null,
+        ]),
+    );
+    let control = tlv(0x30, &cat(&[&tlv(0x04, b"1.2.3"), &null]));
+    let plain_control = tlv(0x30, &tlv(0x04, b"1.2.4"));
+    let search = message(&[&search, &tlv(0xa0, &cat(&[&plain_control, &control]))]);
+
+    // Change 1 carries something after its attribute, and its attribute after the values.
+    let attribute = |more: &[u8]| {
+        tlv(
+            0x30,
+            &cat(&[&tlv(0x04, b"sn"), &tlv(0x31, &tlv(0x04, b"v")), more]),
+        )
+    };
+    let first = tlv(0x30, &cat(&[&tlv(0x0a, &[0]), &attribute(&[])]));
+    let second = tlv(0x30, &cat(&[&tlv(0x0a, &[2]), &attribute(&null), &null]));
+    let modify = tlv(
+        0x66,
+        &cat(&[&tlv(0x04, b"cn=a"), &tlv(0x30, &cat(&[&first, &second]))]),
+    );
+    let modify = message(&[&modify]);
+
+    let compare = tlv(
+        0x6e,
+        &cat(&[
+            &tlv(0x04, b"cn=a"),
+            &tlv(0x30, &cat(&[&ava(b"sn", b"v"), &null])),
+        ]),
+    );
+    let compare = message(&[&compare]);
+
+    let sasl = tlv(0xa3, &cat(&[&tlv(0x04, b"PLAIN"), &tlv(0x04, b"c"), &null]));
+    let bind = tlv(0x60, &cat(&[&tlv(0x02, &[3]), &tlv(0x04, b""), &sasl]));
+    let bind = message(&[&bind]);
+
+    let add = tlv(
+        0x68,
+        &cat(&[&tlv(0x04, b"cn=a"), &tlv(0x30, &attribute(&null))]),
+    );
+    let add = message(&[&add]);
+
+    let unbind = message(&[&tlv(0x42, &[1, 2, 3])]);
+
+    use SurplusSite::{Assertion, Attribute, Change as ChangeSite, Operation, Sasl};
+    let node = SurplusSite::Filter;
+    for (wire, sites) in [
+        (
+            search,
+            extra(&[
+                node(1),
+                node(2),
+                node(4),
+                node(5),
+                Operation,
+                SurplusSite::Control(1),
+            ]),
+        ),
+        (modify, extra(&[Attribute(1), ChangeSite(1)])),
+        (compare, extra(&[Assertion])),
+        (bind, extra(&[Sasl])),
+        (add, extra(&[Attribute(0)])),
+        (
+            unbind,
+            vec![Surplus {
+                site: Operation,
+                elements: vec![Octets(vec![1, 2, 3])],
+            }],
+        ),
+    ] {
+        let refused = decode_message(&wire, DecodeLimits::default(), strict()).unwrap_err();
+        assert!(
+            matches!(
+                refused.error,
+                BerError::Rejected {
+                    deviation: Deviation::TrailingData
+                }
+            ),
+            "{refused:?}"
+        );
+        let m = dec_lenient(&wire);
+        assert_eq!(m.surplus, sites, "{wire:02x?}");
+        assert_eq!(encode_minimal(&m), wire, "{wire:02x?}");
+        assert_eq!(dec_lenient(&encode_minimal(&m)), m);
+    }
+}
+
+/// `dnAttributes FALSE` sent explicitly is legal, and stays distinct from its absence.
+#[test]
+fn explicit_dn_attributes_false_is_kept() {
+    let body = |dn: &[u8]| {
+        let filter = tlv(0xa9, &cat(&[&tlv(0x82, b"cn"), &tlv(0x83, b"x"), dn]));
+        let search = tlv(
+            0x63,
+            &cat(&[
+                &tlv(0x04, b""),
+                &tlv(0x0a, &[0]),
+                &tlv(0x0a, &[0]),
+                &tlv(0x02, &[0]),
+                &tlv(0x02, &[0]),
+                &tlv(0x01, &[0]),
+                &filter,
+                &tlv(0x30, b""),
+            ]),
+        );
+        tlv(0x30, &cat(&[&tlv(0x02, &[1]), &search]))
+    };
+    for (element, want) in [
+        (Vec::new(), None),
+        (tlv(0x84, &[0]), Some(false)),
+        (tlv(0x84, &[0xff]), Some(true)),
+    ] {
+        let wire = body(&element);
+        let m = dec(&wire);
+        let ProtocolOp::SearchRequest(s) = &m.op else {
+            panic!("{m:?}");
+        };
+        let Filter::Extensible(e) = &s.filter else {
+            panic!("{s:?}");
+        };
+        assert_eq!(e.dn_attributes, want);
+        assert_eq!(s.filter.to_string().contains(":dn"), want == Some(true));
+        assert_eq!(encode_minimal(&m), wire);
+    }
 }
 
 /// (bytes, deviation it exhibits).

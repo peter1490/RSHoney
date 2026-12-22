@@ -114,10 +114,12 @@ pub enum Deviation {
     NegativeMessageId,
     /// A filter element that is not context-specific, kept as an unknown filter.
     NonContextFilter,
+    /// A substrings filter with no substrings (RFC 4511 asks for at least one).
+    EmptySubstrings,
 }
 
 impl Deviation {
-    const ALL: [Deviation; 9] = [
+    const ALL: [Deviation; 10] = [
         Deviation::NonMinimalLength,
         Deviation::IndefiniteLength,
         Deviation::HighTagForm,
@@ -127,6 +129,7 @@ impl Deviation {
         Deviation::TrailingData,
         Deviation::NegativeMessageId,
         Deviation::NonContextFilter,
+        Deviation::EmptySubstrings,
     ];
 
     fn bit(self) -> u16 {
@@ -147,6 +150,7 @@ pub struct Tolerance {
     pub trailing_data: bool,
     pub negative_message_id: bool,
     pub non_context_filter: bool,
+    pub empty_substrings: bool,
 }
 
 impl Tolerance {
@@ -162,6 +166,7 @@ impl Tolerance {
             Deviation::TrailingData => self.trailing_data,
             Deviation::NegativeMessageId => self.negative_message_id,
             Deviation::NonContextFilter => self.non_context_filter,
+            Deviation::EmptySubstrings => self.empty_substrings,
         }
     }
 
@@ -177,6 +182,7 @@ impl Tolerance {
             trailing_data: true,
             negative_message_id: true,
             non_context_filter: true,
+            empty_substrings: true,
         }
     }
 }
@@ -545,14 +551,20 @@ impl<'a, 'c> Reader<'a, 'c> {
 
     /// Declares the end of a constructed element: remaining elements are a deviation.
     pub fn finish(&mut self) -> Result<(), BerError> {
+        self.surplus().map(drop)
+    }
+
+    /// Like [`Reader::finish`], returning the remaining elements exactly as received.
+    pub fn surplus(&mut self) -> Result<Vec<&'a [u8]>, BerError> {
+        let mut rest = Vec::new();
         if !self.is_empty() {
             self.ctx.deviate(Deviation::TrailingData)?;
-            // Still walk them, so they are bounded and well-formed.
+            // Walked one by one, so they are bounded and well-formed.
             while !self.is_empty() {
-                self.read()?;
+                rest.push(self.read()?.raw);
             }
         }
-        Ok(())
+        Ok(rest)
     }
 
     /// Contents of an OCTET STRING-like element (any tag), reassembling a constructed string

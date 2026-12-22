@@ -2,6 +2,8 @@
 //! and helpers to inspect events.
 #![allow(dead_code)]
 
+pub mod docker;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -17,6 +19,8 @@ use rsh_proto_kerberos::msg::{
     KdcReq, KdcReqBody, KerberosFlags, KrbError, Message, PaData, PrincipalName, Ticket, app,
     decode_message,
 };
+use rsh_proto_kerberos::persona::PacConfig;
+use rsh_proto_kerberos::principal::{DirectoryDescriptor, PrincipalDescriptor};
 use rsh_proto_kerberos::time::{KerberosTime, TimePrecision};
 use rsh_proto_kerberos::{
     DatagramAction, DecoyState, EventLog, HeuristicTable, KdcDatagram, KdcHandler, KdcPersona,
@@ -110,6 +114,16 @@ impl Decoy {
     }
 
     pub fn build(persona: KdcPersona, policy: Arc<dyn AuthPolicy>, seed: u64) -> Self {
+        Self::over(directory(), persona, policy, seed)
+    }
+
+    /// Like `build`, over `principals`.
+    pub fn over(
+        principals: Arc<MemoryPrincipalStore>,
+        persona: KdcPersona,
+        policy: Arc<dyn AuthPolicy>,
+        seed: u64,
+    ) -> Self {
         let env = Arc::new(TestEnv::new(1_767_225_600, seed));
         let persona = Arc::new(persona);
         let state = Arc::new(DecoyState::new(
@@ -118,7 +132,7 @@ impl Decoy {
             HeuristicTable::shipped(),
         ));
         let log = EventLog::new(100_000);
-        let services = KdcServices::new(directory(), state)
+        let services = KdcServices::new(principals, state)
             .with_observer(Arc::new(log.clone()))
             .with_auth_policy(policy);
         let handler: Arc<dyn KdcHandler> = Arc::new(services.clone());
@@ -177,6 +191,87 @@ pub fn peer() -> SocketAddr {
 
 pub fn local() -> SocketAddr {
     "198.51.100.5:88".parse().unwrap_or_else(|e| panic!("{e}"))
+}
+
+pub const CHILD: &str = "CHILD.CORP.EXAMPLE.ORG";
+pub const CHANGEPW_PW: &str = "Illustrative-Changepw-Pw4";
+pub const TRUST_PW: &str = "Illustrative-Trust-Pw5";
+
+pub fn yaml<T: serde::de::DeserializeOwned>(text: &str) -> T {
+    serde_yaml_ng::from_str(text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+}
+
+/// The shared directory plus the principals these tests need.
+pub fn directory_descriptor() -> DirectoryDescriptor {
+    let mut d: DirectoryDescriptor = yaml(&fixture_text("illustrative-directory.yaml"));
+    for p in &mut d.principals {
+        match p.name.first().map(String::as_str) {
+            // The same types the persona generates ticket-granting keys for.
+            Some("krbtgt") => p.etypes = vec![Etype::Aes256Sha384, Etype::Aes256Sha1],
+            Some("backup.operator") => {
+                p.pac = Some(yaml(
+                    "{ user_rid: 1105, primary_group_rid: 513, group_rids: [1110, 1111], \
+                      extra_sids: [S-1-18-1], full_name: Backup Operator, logon_count: 7, \
+                      bad_password_count: 1, user_account_control: 16, \
+                      password_last_set: 1700000000 }",
+                ));
+            }
+            _ => {}
+        }
+    }
+    let extra: Vec<PrincipalDescriptor> = yaml(&format!(
+        r#"
+- {{ name: [kadmin, changepw], name_type: 2, kind: service, state: active, preauth_required: true,
+    etypes: [18, 17], kvno: 2,
+    bait: {{ role: roastable, honeytoken_id: ht-krb-changepw-01, password: "{CHANGEPW_PW}" }} }}
+- {{ name: [krbtgt, {CHILD}], name_type: 2, kind: service, state: active, preauth_required: true,
+    etypes: [18, 17], kvno: 4,
+    bait: {{ role: roastable, honeytoken_id: ht-krb-trust-01, password: "{TRUST_PW}" }} }}
+"#
+    ));
+    d.principals.extend(extra);
+    d
+}
+
+pub fn store_of(d: &DirectoryDescriptor) -> Arc<MemoryPrincipalStore> {
+    Arc::new(MemoryPrincipalStore::from_descriptor(d).unwrap_or_else(|e| panic!("{e}")))
+}
+
+/// A PAC section with every buffer the engine writes.
+///
+/// UNVERIFIED — not captured from a reference system: invented values.
+pub fn pac_config() -> PacConfig {
+    yaml(
+        r#"
+in_tgt: true
+in_service_tickets: true
+honour_pac_request: true
+version: 0
+buffers:
+  - logon_info
+  - client_info
+  - upn_dns_info
+  - attributes
+  - requestor
+  - server_checksum
+  - kdc_checksum
+  - ticket_checksum
+  - full_checksum
+domain_sid: S-1-5-21-1111111111-2222222222-3333333333
+logon_domain_name: CORP
+logon_server: DC01
+dns_domain_name: corp.example.org
+upn_dns_flags: 2
+logon:
+  user_flags: 0
+  group_attributes: 7
+  extra_sid_attributes: 7
+  logoff_time: 9223372036854775807
+  kickoff_time: 9223372036854775807
+  password_must_change: 9223372036854775807
+  password_can_change_after_secs: 86400
+"#,
+    )
 }
 
 // ---------------------------------------------------------------------------------------------

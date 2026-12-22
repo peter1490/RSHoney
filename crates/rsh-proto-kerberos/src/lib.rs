@@ -25,6 +25,7 @@ pub mod crypto;
 pub mod datagram;
 pub mod der;
 pub mod events;
+pub(crate) mod fast;
 pub mod handler;
 pub mod heuristics;
 pub(crate) mod kdc;

@@ -1,8 +1,10 @@
 //! The stream engine: framing, dispatch, reactions, responses.
 
 mod bind;
+mod layer;
 mod ops;
 mod persist;
+mod plan;
 mod search;
 
 use std::collections::{HashSet, VecDeque};
@@ -13,7 +15,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use rsh_base::{BoxedIo, ConnInfo, Env, Io, TokenExchange, random_array};
+use rsh_base::{BoxedIo, ConnInfo, Env, Io, SecurityContext, TokenExchange, random_array};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::ber::{self, BerError, Class, DecodeCtx, Tag};
@@ -24,11 +26,14 @@ use crate::msg::{
     self, Control, DecodeFailure, Decoded, LdapMessage, LdapResult, ProtocolOp, encode_message,
 };
 use crate::octets::Octets;
+use crate::overlay::PrincipalView;
 use crate::persona::{
     ClassPolicy, ControlKind, Delay, LdapPersona, MatchedDn, MethodMatch, Outcome, PersonaError,
-    Reaction, TokenField, TransportMatch, expand_template,
+    Reaction, Situation, TokenField, TransportMatch, expand_template,
 };
+use crate::store::DirectoryStore;
 use crate::store::{Entry, EntryId};
+use layer::Opened;
 
 /// Why [`serve_connection`] could not start.
 #[derive(Debug, thiserror::Error)]
@@ -62,9 +67,14 @@ pub async fn serve_connection(
         inbuf: Vec::new(),
         queue: VecDeque::new(),
         eof: false,
+        muted: false,
+        waited: false,
+        zero_cookie_given: false,
         identity: Identity::Anonymous,
         sasl: None,
         layer_possible: false,
+        layer: None,
+        next_layer: None,
         tls,
         pages: Vec::new(),
         cookie_counter: 0,
@@ -217,6 +227,13 @@ pub(crate) struct Tpl {
     pub mechanism: String,
     pub op: String,
     pub matched: String,
+    /// What the persona may answer differently from the outcome alone, with the variables
+    /// only its message has.
+    pub situation: Option<Situation>,
+    pub index: usize,
+    pub class: String,
+    pub other: String,
+    pub change: &'static str,
 }
 
 pub(crate) enum Incoming {
@@ -255,9 +272,19 @@ pub(crate) struct Conn {
     inbuf: Vec<u8>,
     queue: VecDeque<Incoming>,
     eof: bool,
+    /// The search being served was given up before it started: nothing is sent for it.
+    pub(crate) muted: bool,
+    /// The request being served had arrived before the one ahead of it was done with.
+    waited: bool,
+    /// A page size of 0 has been answered with the persona's cookie.
+    pub(crate) zero_cookie_given: bool,
     pub identity: Identity,
     pub sasl: Option<SaslState>,
     pub layer_possible: bool,
+    /// The security layer in place, when the mechanism gave the engine its context.
+    layer: Option<layer::Layer>,
+    /// The context of the bind being answered: it takes over after the response.
+    pub(crate) next_layer: Option<Box<dyn SecurityContext>>,
     pub tls: bool,
     pub pages: Vec<PageState>,
     pub cookie_counter: u64,
@@ -436,7 +463,13 @@ impl Conn {
             };
         };
         let principal = self.identity.principal().unwrap_or_default().to_owned();
-        let code = spec.code.to_string();
+        let diagnostic = t.situation.and_then(|s| self.p.diagnostics.get(&s));
+        let (result_code, message) = match diagnostic {
+            Some(d) => (d.code.unwrap_or(spec.code), &d.message),
+            None => (spec.code, &spec.message),
+        };
+        let index = t.index.to_string();
+        let code = result_code.to_string();
         let vars = |n: &str| -> Option<String> {
             Some(match n {
                 "dn" => t.dn.clone(),
@@ -446,18 +479,23 @@ impl Conn {
                 "mechanism" => t.mechanism.clone(),
                 "op" => t.op.clone(),
                 "code" => code.clone(),
+                "index" => index.clone(),
+                "class" => t.class.clone(),
+                "other" => t.other.clone(),
+                "change" => t.change.to_owned(),
                 "principal" => principal.clone(),
                 _ => return None,
             })
         };
         LdapResult {
-            code: spec.code,
+            code: result_code,
             matched_dn: Octets::from(match spec.matched_dn {
+                _ if diagnostic.is_some_and(|d| d.no_matched_dn) => String::new(),
                 MatchedDn::Empty => String::new(),
                 MatchedDn::Closest => t.matched.clone(),
                 MatchedDn::Request => t.dn.clone(),
             }),
-            message: Octets::from(expand_template(&spec.message, &vars)),
+            message: Octets::from(expand_template(message, &vars)),
             referral: spec.referral.as_ref().map(|urls| {
                 urls.iter()
                     .map(|u| Octets::from(expand_template(u, &vars)))
@@ -466,7 +504,12 @@ impl Conn {
         }
     }
 
-    async fn send(&mut self, bytes: &[u8]) -> Result<(), EndReason> {
+    async fn send(&mut self, message: &[u8]) -> Result<(), EndReason> {
+        let sealed = match self.layer.as_mut() {
+            Some(l) => l.seal(message).ok_or(EndReason::SaslLayer)?,
+            None => message.into(),
+        };
+        let bytes: &[u8] = &sealed;
         let idle = Duration::from_secs(self.p.connection.idle_timeout_secs);
         let io = self.io.as_mut().ok_or(EndReason::Io {
             error: "stream gone".into(),
@@ -494,14 +537,42 @@ impl Conn {
         op: ProtocolOp,
         controls: Option<Vec<Control>>,
     ) -> Result<(), EndReason> {
+        if self.muted {
+            return Ok(());
+        }
         let m = LdapMessage {
             message_id: id,
             op,
             controls,
             trailing: Vec::new(),
+            surplus: Vec::new(),
         };
+        let more = matches!(
+            m.op,
+            ProtocolOp::SearchResultEntry(_)
+                | ProtocolOp::SearchResultReference(_)
+                | ProtocolOp::IntermediateResponse { .. }
+        );
         let bytes = encode_message(&m, &self.p.encoding.lengths);
-        self.send(&bytes).await
+        let room = self.p.sasl.response_buffer_bytes;
+        match self.layer.as_mut() {
+            Some(l) if room > 0 && l.active() => {
+                l.gathered.extend_from_slice(&bytes);
+                if more && l.gathered.len() < room {
+                    return Ok(());
+                }
+                self.send_gathered().await
+            }
+            _ => self.send(&bytes).await,
+        }
+    }
+
+    /// Writes what was gathered for the next buffer of the security layer.
+    async fn send_gathered(&mut self) -> Result<(), EndReason> {
+        match self.layer.as_mut().map(|l| std::mem::take(&mut l.gathered)) {
+            Some(bytes) if !bytes.is_empty() => self.send(&bytes).await,
+            _ => Ok(()),
+        }
     }
 
     pub async fn send_notice(&mut self, o: Outcome) -> Result<(), EndReason> {
@@ -567,6 +638,30 @@ impl Conn {
         }
     }
 
+    /// An evaluator that computes constructed values as the principal with `view` sees
+    /// them, with a request's step budget.
+    pub(crate) fn seeing<'a>(
+        &self,
+        store: &'a dyn DirectoryStore,
+        p: &'a LdapPersona,
+        hidden: &'a (dyn Fn(&str) -> bool + Sync),
+        view: Option<&'a PrincipalView>,
+    ) -> Evaluator<'a> {
+        Evaluator::new(
+            store,
+            &p.matching,
+            hidden,
+            self.env.now(),
+            p.limits.max_filter_steps,
+        )
+        .with_overlay(view)
+    }
+
+    /// Whether the persona has an answer for `s`, and so wants the check behind it.
+    pub(crate) fn enforces(&self, s: Situation) -> bool {
+        self.p.diagnostics.contains_key(&s)
+    }
+
     /// Evaluates `f` on an entry without access restrictions (persona rules).
     pub fn eval_plain(&self, f: &Filter, entry: &Entry, id: Option<EntryId>) -> bool {
         let h = Arc::clone(&self.h);
@@ -581,6 +676,19 @@ impl Conn {
         matches!(ev.eval(f, EntryView { entry, id }), Ok(Tri::True))
     }
 
+    /// What is wrong with a ManageDsaIT control, where the persona checks it; `again`
+    /// when the request carried one already.
+    pub(crate) fn manage_dsa_it_fault(&self, c: &Control, again: bool) -> Option<Situation> {
+        let fault = if c.value.is_some() {
+            Situation::ManageDsaItValue
+        } else if again {
+            Situation::ManageDsaItRepeated
+        } else {
+            return None;
+        };
+        self.enforces(fault).then_some(fault)
+    }
+
     /// Checks controls: unknown ones are reported; an unrecognised critical control, or a
     /// critical control that does not apply to this operation, gives the outcome to answer.
     pub fn check_controls(
@@ -590,6 +698,7 @@ impl Conn {
         applies: &dyn Fn(&ControlKind) -> bool,
         tpl: &mut Tpl,
     ) -> Option<Outcome> {
+        let mut manage = false;
         for c in controls {
             let oid = lossy(&c.oid);
             match self
@@ -615,7 +724,15 @@ impl Conn {
                 Some(k) => {
                     if !applies(&k) && !matches!(k, ControlKind::Ignore) && c.critical() {
                         tpl.oid = oid;
+                        tpl.situation = Some(Situation::ControlNotApplicable);
                         return Some(Outcome::UnavailableCriticalExtension);
+                    }
+                    if k == ControlKind::ManageDsaIt && applies(&k) {
+                        if let Some(situation) = self.manage_dsa_it_fault(c, manage) {
+                            tpl.situation = Some(situation);
+                            return Some(Outcome::ProtocolError);
+                        }
+                        manage = true;
                     }
                 }
             }
@@ -645,11 +762,25 @@ impl Conn {
     // -----------------------------------------------------------------------------------------
 
     fn try_frame(&mut self) -> Option<Incoming> {
-        if self.inbuf.is_empty() {
-            return None;
-        }
         let cap = self.p.limits.max_event_bytes;
-        if self.layer_possible && self.inbuf.first() != Some(&0x30) {
+        let limits = self.decode_limits();
+        let tolerance = self.p.tolerance;
+        if let Some(layer) = self.layer.as_mut() {
+            loop {
+                if let Some(incoming) = frame(&mut layer.plain, limits, tolerance, cap) {
+                    return Some(incoming);
+                }
+                if !layer.reads(&self.inbuf) {
+                    break;
+                }
+                match layer.open(&mut self.inbuf, limits.max_message_bytes, cap) {
+                    Opened::Buffer => {}
+                    Opened::More => return None,
+                    Opened::Bad(raw) => return Some(Incoming::Wrapped { raw }),
+                }
+            }
+        } else if self.layer_possible && self.inbuf.first().is_some_and(|b| *b != 0x30) {
+            // A layer was negotiated by a mechanism that gave no context.
             let raw = self
                 .inbuf
                 .get(..self.inbuf.len().min(cap))
@@ -658,34 +789,14 @@ impl Conn {
             self.inbuf.clear();
             return Some(Incoming::Wrapped { raw });
         }
-        let limits = self.decode_limits();
-        let ctx = DecodeCtx::new(limits, self.p.tolerance);
-        match ber::frame_len(&self.inbuf, &ctx) {
-            Ok(Some(n)) => {
-                let frame: Vec<u8> = self.inbuf.drain(..n.min(self.inbuf.len())).collect();
-                Some(
-                    match msg::decode_message(&frame, limits, self.p.tolerance) {
-                        Ok(d) => Incoming::Msg {
-                            decoded: Box::new(d),
-                            raw: frame,
-                        },
-                        Err(failure) => Incoming::Bad {
-                            failure,
-                            raw: frame,
-                        },
-                    },
-                )
-            }
-            Ok(None) => None,
-            Err(error) => {
-                let raw = self
-                    .inbuf
-                    .get(..self.inbuf.len().min(cap))
-                    .unwrap_or_default()
-                    .to_vec();
-                self.inbuf.clear();
-                Some(Incoming::Unframeable { error, raw })
-            }
+        frame(&mut self.inbuf, limits, tolerance, cap)
+    }
+
+    /// The layer of the bind just answered takes over.
+    pub(crate) fn install_layer(&mut self) {
+        if let Some(context) = self.next_layer.take() {
+            let plain = self.p.sasl.plain_until_first_buffer;
+            self.layer = Some(layer::Layer::replacing(context, self.layer.take(), plain));
         }
     }
 
@@ -702,6 +813,8 @@ impl Conn {
     }
 
     async fn read_more(&mut self) -> Result<(), EndReason> {
+        // Nothing stays gathered while the server waits.
+        self.send_gathered().await?;
         let lifetime = Duration::from_secs(self.p.connection.max_connection_secs);
         let remaining = lifetime
             .checked_sub(self.started.elapsed())
@@ -766,6 +879,8 @@ impl Conn {
     }
 
     async fn next_incoming(&mut self) -> Result<Option<Incoming>, EndReason> {
+        // Whether the next message was already here, behind the one just served.
+        self.waited = true;
         loop {
             if let Some(i) = self.queue.pop_front() {
                 return Ok(Some(i));
@@ -774,8 +889,13 @@ impl Conn {
                 return Ok(Some(i));
             }
             if self.eof {
-                if !self.inbuf.is_empty() {
-                    let raw = std::mem::take(&mut self.inbuf);
+                let mut raw = self
+                    .layer
+                    .as_mut()
+                    .map(|l| std::mem::take(&mut l.plain))
+                    .unwrap_or_default();
+                raw.append(&mut self.inbuf);
+                if !raw.is_empty() {
                     self.anomaly(
                         AnomalyKind::Unframeable,
                         None,
@@ -787,37 +907,39 @@ impl Conn {
                 return Ok(None);
             }
             self.read_more().await?;
+            self.waited = false;
         }
     }
 
-    /// Reads what is available without waiting, frames it into the queue, and reports
-    /// whether the client abandoned `target` or asked to stop (unbind, close).
-    pub async fn poll_interrupt(&mut self, target: i64) -> Interrupt {
+    /// Reads what is available without waiting and frames it into the queue, within
+    /// `connection.max_read_ahead` messages.
+    async fn read_ahead(&mut self) {
         let max = self.p.connection.max_read_ahead as usize;
-        if !self.eof
+        while !self.eof
             && self.queue.len() < max
             && self.inbuf.len() < self.decode_limits().max_message_bytes
         {
-            if let Some(io) = self.io.as_mut() {
-                let mut tmp = [0u8; 4096];
-                let res = poll_fn(|cx| {
-                    let mut rb = ReadBuf::new(&mut tmp);
-                    match Pin::new(&mut *io).poll_read(cx, &mut rb) {
-                        Poll::Ready(Ok(())) => Poll::Ready(Some(Ok(rb.filled().len()))),
-                        Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
-                        Poll::Pending => Poll::Ready(None),
-                    }
-                })
-                .await;
-                match res {
-                    Some(Ok(0)) | Some(Err(_)) => self.eof = true,
-                    Some(Ok(n)) => {
-                        self.summary.bytes_in = self.summary.bytes_in.saturating_add(n as u64);
-                        self.inbuf
-                            .extend_from_slice(tmp.get(..n).unwrap_or_default());
-                    }
-                    None => {}
+            let Some(io) = self.io.as_mut() else {
+                break;
+            };
+            let mut tmp = [0u8; 4096];
+            let res = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut tmp);
+                match Pin::new(&mut *io).poll_read(cx, &mut rb) {
+                    Poll::Ready(Ok(())) => Poll::Ready(Some(Ok(rb.filled().len()))),
+                    Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
+                    Poll::Pending => Poll::Ready(None),
                 }
+            })
+            .await;
+            match res {
+                Some(Ok(0)) | Some(Err(_)) => self.eof = true,
+                Some(Ok(n)) => {
+                    self.summary.bytes_in = self.summary.bytes_in.saturating_add(n as u64);
+                    self.inbuf
+                        .extend_from_slice(tmp.get(..n).unwrap_or_default());
+                }
+                None => break,
             }
             while self.queue.len() < max {
                 match self.try_frame() {
@@ -826,6 +948,35 @@ impl Conn {
                 }
             }
         }
+        while self.queue.len() < max {
+            match self.try_frame() {
+                Some(i) => self.queue.push_back(i),
+                None => break,
+            }
+        }
+    }
+
+    /// Whether the client has already sent an unbind or a bind behind the request about to
+    /// be served, which gives it up (RFC 4511 §4.2.1: outstanding operations are
+    /// abandoned).
+    async fn superseded(&mut self) -> bool {
+        self.read_ahead().await;
+        self.queue.iter().any(|inc| {
+            matches!(
+                inc,
+                Incoming::Msg { decoded, .. }
+                    if matches!(
+                        decoded.message.op,
+                        ProtocolOp::UnbindRequest | ProtocolOp::BindRequest(_)
+                    )
+            )
+        })
+    }
+
+    /// Reads what is available without waiting, frames it into the queue, and reports
+    /// whether the client abandoned `target` or asked to stop (unbind, close).
+    pub async fn poll_interrupt(&mut self, target: i64) -> Interrupt {
+        self.read_ahead().await;
         if self.eof && self.inbuf.is_empty() && self.queue.is_empty() {
             return Interrupt::Stop;
         }
@@ -915,7 +1066,13 @@ impl Conn {
                         &[],
                     );
                 }
-                self.dispatch(*decoded, raw).await
+                self.muted = self.p.connection.cancels_waiting
+                    && self.waited
+                    && matches!(decoded.message.op, ProtocolOp::SearchRequest(_))
+                    && self.superseded().await;
+                let served = self.dispatch(*decoded, raw).await;
+                self.muted = false;
+                served
             }
             Incoming::Bad { failure, raw } => {
                 let by_part = failure.part.and_then(|pt| {
@@ -1079,4 +1236,38 @@ fn op_tag(op: &ProtocolOp) -> Option<Tag> {
             ProtocolOp::UnbindRequest | ProtocolOp::AbandonRequest(_)
         ),
     ))
+}
+
+/// The next message at the start of `buf`, once it is whole.
+fn frame(
+    buf: &mut Vec<u8>,
+    limits: ber::DecodeLimits,
+    tolerance: ber::Tolerance,
+    cap: usize,
+) -> Option<Incoming> {
+    if buf.is_empty() {
+        return None;
+    }
+    let ctx = DecodeCtx::new(limits, tolerance);
+    match ber::frame_len(buf, &ctx) {
+        Ok(Some(n)) => {
+            let frame: Vec<u8> = buf.drain(..n.min(buf.len())).collect();
+            Some(match msg::decode_message(&frame, limits, tolerance) {
+                Ok(d) => Incoming::Msg {
+                    decoded: Box::new(d),
+                    raw: frame,
+                },
+                Err(failure) => Incoming::Bad {
+                    failure,
+                    raw: frame,
+                },
+            })
+        }
+        Ok(None) => None,
+        Err(error) => {
+            let raw = buf.get(..buf.len().min(cap)).unwrap_or_default().to_vec();
+            buf.clear();
+            Some(Incoming::Unframeable { error, raw })
+        }
+    }
 }

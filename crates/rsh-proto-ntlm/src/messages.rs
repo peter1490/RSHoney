@@ -94,6 +94,8 @@ pub enum AnomalyKind {
     SingleHostLocalMachine,
     /// A Kerberos token was offered where only NTLM can be accepted.
     KerberosOffered,
+    /// The client offered NegoEx, which is never accepted.
+    NegoExOffered,
 }
 
 /// One irregularity observed while decoding or processing a token.
@@ -465,10 +467,9 @@ pub fn parse_challenge_with(
     let tn_f = FieldRef::read(token, 12).ok_or(NtlmError::Truncated("target name"))?;
     let flags = NegotiateFlags(u32_at(token, 20).ok_or(NtlmError::Truncated("flags"))?);
     let server_challenge = array_at::<8>(token, 24).ok_or(NtlmError::Truncated("challenge"))?;
-    let reserved = array_at::<8>(token, 32).unwrap_or_default();
     let ti_f = FieldRef::read(token, 40);
     let fields: Vec<FieldRef> = [Some(tn_f), ti_f].into_iter().flatten().collect();
-    let start = payload_start(token, &fields, 40);
+    let start = payload_start(token, &fields, 32);
     let ti_f = ti_f.filter(|_| start >= 48);
     let header_len = if start >= 56 && token.len() >= 56 {
         56
@@ -476,6 +477,12 @@ pub fn parse_challenge_with(
         48
     } else {
         start.min(40)
+    };
+    // The 32-byte header ends before the reserved field: what follows is payload.
+    let reserved = if header_len >= 40 {
+        array_at::<8>(token, 32).unwrap_or_default()
+    } else {
+        [0; 8]
     };
     let unicode = flags.contains(NegotiateFlags::NEGOTIATE_UNICODE);
     let ctx = StringCtx {

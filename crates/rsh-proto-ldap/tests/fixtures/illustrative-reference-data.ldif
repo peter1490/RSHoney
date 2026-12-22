@@ -1,0 +1,172 @@
+# UNVERIFIED — not captured from a reference system.
+# An invented organisation, loaded both into slapd (slapadd) and into the engine by
+# tests/docker_ref.rs, so that the same operations can be compared. The operational
+# attributes are the ones slapadd gave these entries, fixed here so both sides hold them.
+dn: dc=example,dc=org
+objectClass: dcObject
+objectClass: organization
+dc: example
+o: Example Org
+entryUUID: 6b1c2a10-0000-4000-8000-000000000001
+structuralObjectClass: organization
+creatorsName: cn=admin,dc=example,dc=org
+createTimestamp: 20261221225415Z
+entryCSN: 20261221225415.294179Z#000000#000#000000
+modifiersName: cn=admin,dc=example,dc=org
+modifyTimestamp: 20261221225415Z
+
+dn: ou=people,dc=example,dc=org
+objectClass: organizationalUnit
+ou: people
+entryUUID: 6b1c2a10-0000-4000-8000-000000000002
+structuralObjectClass: organizationalUnit
+creatorsName: cn=admin,dc=example,dc=org
+createTimestamp: 20261221225415Z
+entryCSN: 20261221225415.311091Z#000000#000#000000
+modifiersName: cn=admin,dc=example,dc=org
+modifyTimestamp: 20261221225415Z
+
+dn: ou=groups,dc=example,dc=org
+objectClass: organizationalUnit
+ou: groups
+entryUUID: 6b1c2a10-0000-4000-8000-000000000003
+structuralObjectClass: organizationalUnit
+creatorsName: cn=admin,dc=example,dc=org
+createTimestamp: 20261221225415Z
+entryCSN: 20261221225415.325383Z#000000#000#000000
+modifiersName: cn=admin,dc=example,dc=org
+modifyTimestamp: 20261221225415Z
+
+dn: ou=aliases,dc=example,dc=org
+objectClass: organizationalUnit
+ou: aliases
+entryUUID: 6b1c2a10-0000-4000-8000-000000000004
+structuralObjectClass: organizationalUnit
+creatorsName: cn=admin,dc=example,dc=org
+createTimestamp: 20261221225415Z
+entryCSN: 20261221225415.347076Z#000000#000#000000
+modifiersName: cn=admin,dc=example,dc=org
+modifyTimestamp: 20261221225415Z
+
+dn: uid=alice,ou=people,dc=example,dc=org
+objectClass: inetOrgPerson
+uid: alice
+cn: Alice Example
+sn: Anders
+mail: alice@example.org
+employeeNumber: 1001
+userPassword: Alice-Pass-1
+entryUUID: 6b1c2a10-0000-4000-8000-000000000005
+structuralObjectClass: inetOrgPerson
+creatorsName: cn=admin,dc=example,dc=org
+createTimestamp: 20261221225415Z
+entryCSN: 20261221225415.356533Z#000000#000#000000
+modifiersName: cn=admin,dc=example,dc=org
+modifyTimestamp: 20261221225415Z
+
+dn: uid=bob,ou=people,dc=example,dc=org
+objectClass: inetOrgPerson
+uid: bob
+cn: Bob Example
+sn: Zuniga
+employeeNumber: 1002
+entryUUID: 6b1c2a10-0000-4000-8000-000000000006
+structuralObjectClass: inetOrgPerson
+creatorsName: cn=admin,dc=example,dc=org
+createTimestamp: 20261221225415Z
+entryCSN: 20261221225415.371456Z#000000#000#000000
+modifiersName: cn=admin,dc=example,dc=org
+modifyTimestamp: 20261221225415Z
+
+dn: uid=carol,ou=people,dc=example,dc=org
+objectClass: inetOrgPerson
+uid: carol
+cn: Carol Example
+sn: Meyer
+employeeNumber: 1003
+entryUUID: 6b1c2a10-0000-4000-8000-000000000007
+structuralObjectClass: inetOrgPerson
+creatorsName: cn=admin,dc=example,dc=org
+createTimestamp: 20261221225415Z
+entryCSN: 20261221225415.382075Z#000000#000#000000
+modifiersName: cn=admin,dc=example,dc=org
+modifyTimestamp: 20261221225415Z
+
+dn: uid=dave,ou=people,dc=example,dc=org
+objectClass: inetOrgPerson
+uid: dave
+cn: Dave Example
+sn: Brown
+employeeNumber: 1004
+entryUUID: 6b1c2a10-0000-4000-8000-000000000008
+structuralObjectClass: inetOrgPerson
+creatorsName: cn=admin,dc=example,dc=org
+createTimestamp: 20261221225415Z
+entryCSN: 20261221225415.393444Z#000000#000#000000
+modifiersName: cn=admin,dc=example,dc=org
+modifyTimestamp: 20261221225415Z
+
+dn: uid=erin,ou=people,dc=example,dc=org
+objectClass: inetOrgPerson
+uid: erin
+cn: Erin Example
+sn: Lindqvist
+employeeNumber: 1005
+entryUUID: 6b1c2a10-0000-4000-8000-000000000009
+structuralObjectClass: inetOrgPerson
+creatorsName: cn=admin,dc=example,dc=org
+createTimestamp: 20261221225415Z
+entryCSN: 20261221225415.403520Z#000000#000#000000
+modifiersName: cn=admin,dc=example,dc=org
+modifyTimestamp: 20261221225415Z
+
+dn: cn=team,ou=groups,dc=example,dc=org
+objectClass: groupOfNames
+cn: team
+member: uid=alice,ou=people,dc=example,dc=org
+member: uid=bob,ou=people,dc=example,dc=org
+entryUUID: 6b1c2a10-0000-4000-8000-00000000000a
+structuralObjectClass: groupOfNames
+creatorsName: cn=admin,dc=example,dc=org
+createTimestamp: 20261221225415Z
+entryCSN: 20261221225415.423686Z#000000#000#000000
+modifiersName: cn=admin,dc=example,dc=org
+modifyTimestamp: 20261221225415Z
+
+dn: uid=al,ou=aliases,dc=example,dc=org
+objectClass: alias
+objectClass: extensibleObject
+uid: al
+aliasedObjectName: uid=alice,ou=people,dc=example,dc=org
+entryUUID: 6b1c2a10-0000-4000-8000-00000000000b
+structuralObjectClass: alias
+creatorsName: cn=admin,dc=example,dc=org
+createTimestamp: 20261221225415Z
+entryCSN: 20261221225415.437089Z#000000#000#000000
+modifiersName: cn=admin,dc=example,dc=org
+modifyTimestamp: 20261221225415Z
+
+dn: uid=gone,ou=aliases,dc=example,dc=org
+objectClass: alias
+objectClass: extensibleObject
+uid: gone
+aliasedObjectName: uid=nobody,ou=people,dc=example,dc=org
+entryUUID: 6b1c2a10-0000-4000-8000-00000000000c
+structuralObjectClass: alias
+creatorsName: cn=admin,dc=example,dc=org
+createTimestamp: 20261221225415Z
+entryCSN: 20261221225415.456960Z#000000#000#000000
+modifiersName: cn=admin,dc=example,dc=org
+modifyTimestamp: 20261221225415Z
+
+dn: cn=policy,dc=example,dc=org
+objectClass: subentry
+cn: policy
+subtreeSpecification: {}
+entryUUID: 6b1c2a10-0000-4000-8000-00000000000d
+structuralObjectClass: subentry
+creatorsName: cn=admin,dc=example,dc=org
+createTimestamp: 20261221225415Z
+entryCSN: 20261221225415.472042Z#000000#000#000000
+modifiersName: cn=admin,dc=example,dc=org
+modifyTimestamp: 20261221225415Z

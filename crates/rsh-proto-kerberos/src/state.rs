@@ -3,7 +3,7 @@
 //! cache of keys derived from passwords the auth policy plants.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -371,6 +371,9 @@ impl RateBudgets {
 struct RateWindow {
     start_ms: u64,
     suppressed: u64,
+    /// Source and destination of the datagram that opened the window.
+    peer: SocketAddr,
+    local: SocketAddr,
 }
 
 #[derive(Debug, Default)]
@@ -389,6 +392,9 @@ pub struct RateSummary {
     pub suppressed: u64,
     /// The window length.
     pub window_ms: u64,
+    /// Source and destination of the datagram that opened the window.
+    pub peer: SocketAddr,
+    pub local: SocketAddr,
 }
 
 impl RateEvents {
@@ -402,6 +408,8 @@ impl RateEvents {
                     answered: *answered,
                     suppressed: w.suppressed,
                     window_ms,
+                    peer: w.peer,
+                    local: w.local,
                 });
             }
             !elapsed
@@ -532,6 +540,7 @@ impl DecoyState {
         now_ms: u64,
         scope: OverBudgetScope,
         answered: bool,
+        (peer, local): (SocketAddr, SocketAddr),
     ) -> (bool, Vec<RateSummary>) {
         if window_ms == 0 {
             return (true, Vec::new());
@@ -549,6 +558,8 @@ impl DecoyState {
                     RateWindow {
                         start_ms: now_ms,
                         suppressed: 0,
+                        peer,
+                        local,
                     },
                 );
                 true
@@ -557,7 +568,18 @@ impl DecoyState {
         (emit, summaries)
     }
 
-    /// Summaries of aggregation windows that have ended (checked on admitted datagrams).
+    /// The monotonic millisecond at which the earliest window that folded events ends.
+    pub fn next_rate_summary(&self, window_ms: u64) -> Option<u64> {
+        lock(&self.rate_events)
+            .windows
+            .values()
+            .filter(|w| w.suppressed > 0)
+            .map(|w| w.start_ms.saturating_add(window_ms))
+            .min()
+    }
+
+    /// Summaries of aggregation windows that have ended (checked on admitted datagrams and by
+    /// [`crate::KdcDatagram::handle_timeout`]).
     pub fn rate_summaries(&self, window_ms: u64, now_ms: u64) -> Vec<RateSummary> {
         if window_ms == 0 {
             return Vec::new();

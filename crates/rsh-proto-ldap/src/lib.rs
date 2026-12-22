@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ber;
+pub mod binding;
 pub mod cldap;
 pub mod dn;
 pub mod eval;
@@ -38,6 +39,7 @@ pub mod store;
 pub mod values;
 mod yaml;
 
+pub use binding::ChannelBinding;
 pub use cldap::{CldapAction, CldapResponder};
 pub use eval::{MatchingPolicy, Tri};
 pub use events::{

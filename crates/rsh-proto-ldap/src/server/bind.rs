@@ -7,6 +7,7 @@ use std::time::Duration;
 use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret, Mechanism, TokenStep};
 
 use super::{Conn, Identity, SaslState, Tpl, lossy};
+use crate::binding::{self, ChannelBinding};
 use crate::events::EndReason;
 use crate::events::{AnomalyKind, BindEvent, IdentityClass, LdapEvent};
 use crate::msg::{BindAuth, BindRequest, Control, ProtocolOp};
@@ -32,6 +33,7 @@ struct BindFacts {
     field: TokenField,
     /// The exchange continues with the next bind request.
     keep_exchange: bool,
+    binding: Option<ChannelBinding>,
 }
 
 impl BindFacts {
@@ -48,6 +50,7 @@ impl BindFacts {
             token: None,
             field: TokenField::ServerSaslCreds,
             keep_exchange: false,
+            binding: None,
         }
     }
 }
@@ -226,6 +229,7 @@ impl Conn {
         let Some(spec) = spec else {
             self.sasl = None;
             if let Some(c) = &creds {
+                f.binding = self.channel_binding(Some(&mech), c);
                 f.credential = Some(CapturedCredential {
                     mechanism: format!("sasl-{}", mech.to_ascii_lowercase()),
                     username: None,
@@ -245,6 +249,9 @@ impl Conn {
             SaslBehaviour::Refuse { outcome } => {
                 self.sasl = None;
                 f.outcome = outcome;
+                if let Some(c) = &creds {
+                    f.binding = self.channel_binding(Some(&mech), c);
+                }
                 f.credential = Some(CapturedCredential {
                     mechanism: format!("sasl-{}", mech.to_ascii_lowercase()),
                     username: None,
@@ -369,6 +376,7 @@ impl Conn {
                 mechanism,
                 continue_outcome,
                 field,
+                may_negotiate_layer,
             } => {
                 self.sasl = None;
                 self.exchange_step(
@@ -377,7 +385,7 @@ impl Conn {
                     ExchangeStart {
                         key: "other".into(),
                         mechanism,
-                        layer: false,
+                        layer: may_negotiate_layer,
                         field,
                         continue_outcome,
                         label: format!("tag-{tag}"),
@@ -466,6 +474,8 @@ impl Conn {
             return self.finish_bind(id, req, f, tpl, t0).await;
         }
         let step = state.exchange.step(&token);
+        let sasl_mechanism = (start.method == "sasl").then_some(start.label.as_str());
+        f.binding = self.channel_binding(sasl_mechanism, &token);
         match step {
             TokenStep::Continue(out) => {
                 f.outcome = start.continue_outcome;
@@ -479,7 +489,7 @@ impl Conn {
                 decision,
                 ..
             } => {
-                self.sasl = None;
+                let done = self.sasl.take();
                 let name = match (&credential.domain, &credential.username) {
                     (Some(d), Some(u)) if !d.is_empty() => format!("{d}\\{u}"),
                     (_, Some(u)) => u.clone(),
@@ -493,6 +503,7 @@ impl Conn {
                 let (outcome, principal) = self.decide(&decision, entry, invalid);
                 if outcome == Outcome::BindSuccess && layer {
                     self.layer_possible = true;
+                    self.next_layer = done.and_then(|mut s| s.exchange.security_context());
                 }
                 f.credential = Some(credential);
                 f.decision = Some(decision);
@@ -515,6 +526,17 @@ impl Conn {
                 self.finish_bind(id, req, f, tpl, t0).await
             }
         }
+    }
+
+    /// What `token` says about channel binding, judged against this connection's
+    /// certificate when the handler knows it.
+    fn channel_binding(&self, mechanism: Option<&str>, token: &[u8]) -> Option<ChannelBinding> {
+        let hash = self
+            .conn
+            .tls
+            .as_ref()
+            .and_then(|_| self.h.tls_server_end_point(&self.conn));
+        binding::inspect(mechanism, token, hash.as_deref())
     }
 
     /// Maps the policy verdict and the account state to an outcome.
@@ -687,8 +709,9 @@ impl Conn {
             }
             _ => {
                 self.identity = Identity::Anonymous;
+                // A layer already in place outlives a failed bind (RFC 4513 §4).
                 if !success {
-                    self.layer_possible = false;
+                    self.layer_possible = self.layer.is_some();
                 }
             }
         }
@@ -716,6 +739,8 @@ impl Conn {
             principal: if success { f.principal } else { None },
             entry_dn,
             tls: self.tls,
+            channel_binding: f.binding,
+            layer: self.next_layer.as_ref().map(|c| c.protection()),
         }));
         self.pace(delay, t0).await;
         self.send_msg(
@@ -726,7 +751,10 @@ impl Conn {
             },
             None,
         )
-        .await
+        .await?;
+        // What follows the response is protected by what this bind negotiated.
+        self.install_layer();
+        Ok(())
     }
 
     fn class_for(&self, principal: &str, entry: Option<EntryId>) -> IdentityClass {

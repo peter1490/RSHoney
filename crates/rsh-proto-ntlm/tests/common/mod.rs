@@ -1,6 +1,9 @@
 //! Shared test helpers.
 #![allow(dead_code)]
 
+pub mod negoex;
+pub mod peer;
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

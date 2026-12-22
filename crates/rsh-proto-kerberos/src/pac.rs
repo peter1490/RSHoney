@@ -37,7 +37,22 @@ pub mod buffer_type {
     pub const ATTRIBUTES_INFO: u32 = 17;
     /// `PAC_REQUESTOR`.
     pub const REQUESTOR: u32 = 18;
+    /// Ticket signature (service tickets only).
+    pub const TICKET_CHECKSUM: u32 = 16;
+    /// Full PAC signature (service tickets only).
+    pub const FULL_CHECKSUM: u32 = 19;
+
+    /// Whether `t` is one of the four signature buffers.
+    pub(crate) fn is_signature(t: u32) -> bool {
+        matches!(
+            t,
+            SERVER_CHECKSUM | PRIVSVR_CHECKSUM | TICKET_CHECKSUM | FULL_CHECKSUM
+        )
+    }
 }
+
+/// Most buffers accepted in a parsed PAC.
+pub const MAX_PAC_BUFFERS: usize = 64;
 
 /// `LOGON_EXTRA_SIDS` in `UserFlags`.
 const LOGON_EXTRA_SIDS: u32 = 0x20;
@@ -112,6 +127,9 @@ pub enum PacError {
     /// Raw buffer hex does not decode.
     #[error("raw PAC buffer is not hex")]
     BadHex,
+    /// The bytes are not a well-formed PACTYPE.
+    #[error("malformed PAC: {0}")]
+    Malformed(&'static str),
 }
 
 /// A parsed SID.
@@ -439,37 +457,162 @@ fn upn_dns_info(cfg: &PacConfig, s: &PacSubject<'_>, user_sid: &Sid) -> Result<V
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&off.to_le_bytes());
     }
+    // The offsets above count from a header padded to eight octets.
+    out.resize(header_len, 0);
     out.extend_from_slice(&data);
     Ok(out)
 }
 
-fn signature_len(key: &Key) -> usize {
-    key.etype().mac_len()
+/// One buffer of a PAC being assembled.
+struct Buf {
+    ul_type: u32,
+    data: Vec<u8>,
 }
 
-/// Builds and signs a PAC. `server_key` keys the server checksum, `kdc_key` the KDC checksum.
+/// A zeroed `PAC_SIGNATURE_DATA` for `key`.
+fn empty_signature(ul_type: u32, key: &Key) -> Buf {
+    let mut data = key.etype().checksum_type().to_le_bytes().to_vec();
+    data.resize(4usize.saturating_add(key.etype().mac_len()), 0);
+    Buf { ul_type, data }
+}
+
+/// The signature buffer the persona entry asks for, when the ticket carries it: the ticket and
+/// full signatures exist only in service tickets.
+fn signature_buffer(
+    b: &PacBuffer,
+    server_key: &Key,
+    kdc_key: &Key,
+    service_ticket: bool,
+) -> Option<Buf> {
+    Some(match b {
+        PacBuffer::ServerChecksum => empty_signature(buffer_type::SERVER_CHECKSUM, server_key),
+        PacBuffer::KdcChecksum => empty_signature(buffer_type::PRIVSVR_CHECKSUM, kdc_key),
+        PacBuffer::TicketChecksum if service_ticket => {
+            empty_signature(buffer_type::TICKET_CHECKSUM, kdc_key)
+        }
+        PacBuffer::FullChecksum if service_ticket => {
+            empty_signature(buffer_type::FULL_CHECKSUM, kdc_key)
+        }
+        _ => return None,
+    })
+}
+
+/// Where each buffer's data is: type, offset, length.
+type Places = Vec<(u32, usize, usize)>;
+
+/// Lays out the PACTYPE header and the 8-aligned buffers. Returns the bytes and the places of
+/// their data.
+fn layout(version: u32, buffers: &[Buf]) -> Result<(Vec<u8>, Places), PacError> {
+    let count = u32::try_from(buffers.len()).map_err(|_| PacError::TooLong("buffer count"))?;
+    let mut offset = 8usize.saturating_add(buffers.len().saturating_mul(16));
+    offset = offset.saturating_add(7) & !7;
+    let mut header = Vec::new();
+    header.extend_from_slice(&count.to_le_bytes());
+    header.extend_from_slice(&version.to_le_bytes());
+    let mut body = Vec::new();
+    let mut places = Vec::with_capacity(buffers.len());
+    for b in buffers {
+        let size = u32::try_from(b.data.len()).map_err(|_| PacError::TooLong("buffer size"))?;
+        let at = offset.saturating_add(body.len());
+        header.extend_from_slice(&b.ul_type.to_le_bytes());
+        header.extend_from_slice(&size.to_le_bytes());
+        header.extend_from_slice(&u64::try_from(at).unwrap_or(0).to_le_bytes());
+        places.push((b.ul_type, at, b.data.len()));
+        body.extend_from_slice(&b.data);
+        while body.len() % 8 != 0 {
+            body.push(0);
+        }
+    }
+    header.resize(offset, 0);
+    header.extend_from_slice(&body);
+    Ok((header, places))
+}
+
+/// The signature octets (after the signature type) of the buffer of type `ul_type`.
+fn signature_range(places: &[(u32, usize, usize)], ul_type: u32) -> Option<std::ops::Range<usize>> {
+    places
+        .iter()
+        .find(|(t, _, _)| *t == ul_type)
+        .map(|(_, at, len)| at.saturating_add(4)..at.saturating_add(*len))
+}
+
+fn pac_checksum(key: &Key, data: &[u8]) -> Result<Vec<u8>, PacError> {
+    Ok(crypto::checksum(
+        key.etype().checksum_type(),
+        key,
+        PAC_SIGNATURE_USAGE,
+        data,
+    )?)
+}
+
+fn fill(pac: &mut [u8], range: std::ops::Range<usize>, value: &[u8]) {
+    if let Some(dst) = pac.get_mut(range) {
+        for (d, s) in dst.iter_mut().zip(value) {
+            *d = *s;
+        }
+    }
+}
+
+/// Signs an assembled PAC in the order verifiers expect ([MS-PAC] 2.8): the ticket signature
+/// over `enc_ticket_part`, the full signature over the whole PAC, the server signature (which
+/// covers both) and the KDC signature over the server signature.
+fn sign(
+    version: u32,
+    buffers: &[Buf],
+    server_key: &Key,
+    kdc_key: &Key,
+    enc_ticket_part: Option<&[u8]>,
+) -> Result<Vec<u8>, PacError> {
+    let (mut pac, places) = layout(version, buffers)?;
+    if let (Some(range), Some(ticket)) = (
+        signature_range(&places, buffer_type::TICKET_CHECKSUM),
+        enc_ticket_part,
+    ) {
+        let sum = pac_checksum(kdc_key, ticket)?;
+        fill(&mut pac, range, &sum);
+    }
+    if let Some(range) = signature_range(&places, buffer_type::FULL_CHECKSUM) {
+        let sum = pac_checksum(kdc_key, &pac)?;
+        fill(&mut pac, range, &sum);
+    }
+    if let Some(range) = signature_range(&places, buffer_type::SERVER_CHECKSUM) {
+        let sum = pac_checksum(server_key, &pac)?;
+        fill(&mut pac, range.clone(), &sum);
+        if let Some(kdc) = signature_range(&places, buffer_type::PRIVSVR_CHECKSUM) {
+            let server = pac.get(range).unwrap_or_default().to_vec();
+            let sum = pac_checksum(kdc_key, &server)?;
+            fill(&mut pac, kdc, &sum);
+        }
+    }
+    Ok(pac)
+}
+
+/// Builds and signs a PAC. `server_key` keys the server signature, `kdc_key` the KDC's.
+///
+/// `enc_ticket_part` is given for service tickets only: the DER of the EncTicketPart in which
+/// the PAC is replaced by one zero octet. It is what the ticket signature covers, and without it
+/// neither the ticket nor the full signature is written.
 pub fn build_pac(
     cfg: &PacConfig,
     subject: &PacSubject<'_>,
     server_key: &Key,
     kdc_key: &Key,
+    enc_ticket_part: Option<&[u8]>,
 ) -> Result<Vec<u8>, PacError> {
     let domain = Sid::parse(&cfg.domain_sid)?;
     let user_sid = domain.with_rid(subject.identity.user_rid)?;
-    // (type, data, signature key) per buffer.
-    let mut buffers: Vec<(u32, Vec<u8>, Option<bool>)> = Vec::with_capacity(cfg.buffers.len());
+    let mut buffers = Vec::with_capacity(cfg.buffers.len());
     for b in &cfg.buffers {
-        let entry = match b {
-            PacBuffer::LogonInfo => (
-                buffer_type::LOGON_INFO,
-                logon_info(cfg, subject, &domain)?,
-                None,
-            ),
-            PacBuffer::ClientInfo => (buffer_type::CLIENT_INFO, client_info(subject)?, None),
+        if let Some(sig) = signature_buffer(b, server_key, kdc_key, enc_ticket_part.is_some()) {
+            buffers.push(sig);
+            continue;
+        }
+        let (ul_type, data) = match b {
+            PacBuffer::LogonInfo => (buffer_type::LOGON_INFO, logon_info(cfg, subject, &domain)?),
+            PacBuffer::ClientInfo => (buffer_type::CLIENT_INFO, client_info(subject)?),
             PacBuffer::UpnDnsInfo => (
                 buffer_type::UPN_DNS_INFO,
                 upn_dns_info(cfg, subject, &user_sid)?,
-                None,
             ),
             PacBuffer::Attributes => {
                 let flags = match subject.requested {
@@ -478,89 +621,198 @@ pub fn build_pac(
                 };
                 let mut d = 2u32.to_le_bytes().to_vec();
                 d.extend_from_slice(&flags.to_le_bytes());
-                (buffer_type::ATTRIBUTES_INFO, d, None)
+                (buffer_type::ATTRIBUTES_INFO, d)
             }
-            PacBuffer::Requestor => (buffer_type::REQUESTOR, user_sid.to_bytes(), None),
-            PacBuffer::ServerChecksum => {
-                let mut d = server_key.etype().checksum_type().to_le_bytes().to_vec();
-                d.resize(4usize.saturating_add(signature_len(server_key)), 0);
-                (buffer_type::SERVER_CHECKSUM, d, Some(true))
+            PacBuffer::Requestor => (buffer_type::REQUESTOR, user_sid.to_bytes()),
+            PacBuffer::Raw { ul_type, hex: h } => {
+                (*ul_type, hex::decode(h).map_err(|_| PacError::BadHex)?)
             }
-            PacBuffer::KdcChecksum => {
-                let mut d = kdc_key.etype().checksum_type().to_le_bytes().to_vec();
-                d.resize(4usize.saturating_add(signature_len(kdc_key)), 0);
-                (buffer_type::PRIVSVR_CHECKSUM, d, Some(false))
-            }
-            PacBuffer::Raw { ul_type, hex: h } => (
-                *ul_type,
-                hex::decode(h).map_err(|_| PacError::BadHex)?,
-                None,
-            ),
+            // Signatures that this ticket does not carry.
+            PacBuffer::ServerChecksum
+            | PacBuffer::KdcChecksum
+            | PacBuffer::TicketChecksum
+            | PacBuffer::FullChecksum => continue,
         };
-        buffers.push(entry);
+        buffers.push(Buf { ul_type, data });
     }
-    let count = u32::try_from(buffers.len()).map_err(|_| PacError::TooLong("buffer count"))?;
-    let mut offset = 8usize.saturating_add(buffers.len().saturating_mul(16));
-    offset = offset.saturating_add(7) & !7;
-    let mut header = Vec::new();
-    header.extend_from_slice(&count.to_le_bytes());
-    header.extend_from_slice(&cfg.version.to_le_bytes());
-    let mut body = Vec::new();
-    // Positions (in the final PAC) of the server and KDC signature bytes.
-    let mut server_sig = None;
-    let mut kdc_sig = None;
-    for (t, data, sig) in &buffers {
-        let size = u32::try_from(data.len()).map_err(|_| PacError::TooLong("buffer size"))?;
-        let at = offset.saturating_add(body.len());
-        header.extend_from_slice(&t.to_le_bytes());
-        header.extend_from_slice(&size.to_le_bytes());
-        header.extend_from_slice(&u64::try_from(at).unwrap_or(0).to_le_bytes());
-        match sig {
-            Some(true) => server_sig = Some((at.saturating_add(4), data.len().saturating_sub(4))),
-            Some(false) => kdc_sig = Some((at.saturating_add(4), data.len().saturating_sub(4))),
-            None => {}
+    sign(cfg.version, &buffers, server_key, kdc_key, enc_ticket_part)
+}
+
+/// The PAC of a new ticket made from the PAC of the presented ticket-granting ticket: every
+/// information buffer is copied unchanged, in order, and the signatures the persona lists are
+/// written after them with the new ticket's keys (as [`build_pac`] does).
+pub fn resign_pac(
+    cfg: &PacConfig,
+    source: &[u8],
+    server_key: &Key,
+    kdc_key: &Key,
+    enc_ticket_part: Option<&[u8]>,
+) -> Result<Vec<u8>, PacError> {
+    let parsed = parse_pac(source)?;
+    let mut buffers: Vec<Buf> = parsed
+        .buffers
+        .iter()
+        .filter(|b| !buffer_type::is_signature(b.ul_type))
+        .map(|b| Buf {
+            ul_type: b.ul_type,
+            data: b.data.to_vec(),
+        })
+        .collect();
+    buffers.extend(
+        cfg.buffers
+            .iter()
+            .filter_map(|b| signature_buffer(b, server_key, kdc_key, enc_ticket_part.is_some())),
+    );
+    sign(
+        parsed.version,
+        &buffers,
+        server_key,
+        kdc_key,
+        enc_ticket_part,
+    )
+}
+
+/// One buffer of a parsed PAC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacEntry<'a> {
+    /// `ulType`.
+    pub ul_type: u32,
+    /// Where the data starts in the PAC.
+    pub offset: usize,
+    /// The data.
+    pub data: &'a [u8],
+}
+
+/// A PACTYPE split into its buffers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedPac<'a> {
+    /// `Version`.
+    pub version: u32,
+    /// The buffers, in header order.
+    pub buffers: Vec<PacEntry<'a>>,
+}
+
+impl<'a> ParsedPac<'a> {
+    /// The first buffer of type `ul_type`.
+    pub fn buffer(&self, ul_type: u32) -> Option<&'a [u8]> {
+        self.buffers
+            .iter()
+            .find(|b| b.ul_type == ul_type)
+            .map(|b| b.data)
+    }
+}
+
+/// Splits a PAC. Bounded: at most [`MAX_PAC_BUFFERS`] buffers, each inside the input.
+pub fn parse_pac(bytes: &[u8]) -> Result<ParsedPac<'_>, PacError> {
+    let le32 = |at: usize| -> Option<u32> {
+        bytes
+            .get(at..at.checked_add(4)?)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+    };
+    let le64 = |at: usize| -> Option<u64> {
+        bytes
+            .get(at..at.checked_add(8)?)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+    };
+    let count = le32(0).ok_or(PacError::Malformed("short header"))?;
+    let version = le32(4).ok_or(PacError::Malformed("short header"))?;
+    let count = usize::try_from(count).map_err(|_| PacError::Malformed("buffer count"))?;
+    if count > MAX_PAC_BUFFERS {
+        return Err(PacError::Malformed("too many buffers"));
+    }
+    let data_start = 8usize.saturating_add(count.saturating_mul(16));
+    let mut buffers = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = 8usize.saturating_add(i.saturating_mul(16));
+        let ul_type = le32(at).ok_or(PacError::Malformed("short buffer table"))?;
+        let size = le32(at.saturating_add(4)).ok_or(PacError::Malformed("short buffer table"))?;
+        let offset = le64(at.saturating_add(8)).ok_or(PacError::Malformed("short buffer table"))?;
+        let offset = usize::try_from(offset).map_err(|_| PacError::Malformed("buffer offset"))?;
+        let size = usize::try_from(size).map_err(|_| PacError::Malformed("buffer size"))?;
+        if offset < data_start {
+            return Err(PacError::Malformed("buffer overlaps the header"));
         }
-        body.extend_from_slice(data);
-        while body.len() % 8 != 0 {
-            body.push(0);
+        let data = offset
+            .checked_add(size)
+            .and_then(|end| bytes.get(offset..end))
+            .ok_or(PacError::Malformed("buffer outside the PAC"))?;
+        buffers.push(PacEntry {
+            ul_type,
+            offset,
+            data,
+        });
+    }
+    Ok(ParsedPac { version, buffers })
+}
+
+/// Whether the signatures of `pac` verify: the server and KDC signatures must be present, and
+/// the full and ticket signatures must verify when present. A ticket signature can only be
+/// checked with `enc_ticket_part` (see [`build_pac`]); without it, its presence fails.
+pub fn verify_pac(
+    pac: &[u8],
+    server_key: &Key,
+    kdc_key: &Key,
+    enc_ticket_part: Option<&[u8]>,
+) -> Result<bool, PacError> {
+    let parsed = parse_pac(pac)?;
+    let places: Places = parsed
+        .buffers
+        .iter()
+        .map(|b| (b.ul_type, b.offset, b.data.len()))
+        .collect();
+    let (Some(server), Some(kdc)) = (
+        signature_range(&places, buffer_type::SERVER_CHECKSUM),
+        signature_range(&places, buffer_type::PRIVSVR_CHECKSUM),
+    ) else {
+        return Ok(false);
+    };
+    // Every signature buffer must name the checksum type of the key that signs it.
+    for b in &parsed.buffers {
+        let key = match b.ul_type {
+            buffer_type::SERVER_CHECKSUM => server_key,
+            t if buffer_type::is_signature(t) => kdc_key,
+            _ => continue,
+        };
+        let declared = b
+            .data
+            .get(..4)
+            .and_then(|d| d.try_into().ok())
+            .map(i32::from_le_bytes);
+        if declared != Some(key.etype().checksum_type()) {
+            return Ok(false);
         }
     }
-    while header.len() < offset {
-        header.push(0);
+    let same = |range: std::ops::Range<usize>, sum: &[u8]| {
+        pac.get(range).is_some_and(|got| crypto::ct_eq(got, sum))
+    };
+    let mut zeroed = pac.to_vec();
+    let zero = vec![0u8; 64];
+    fill(&mut zeroed, server.clone(), &zero);
+    fill(&mut zeroed, kdc.clone(), &zero);
+    if !same(server.clone(), &pac_checksum(server_key, &zeroed)?) {
+        return Ok(false);
     }
-    let mut pac = header;
-    pac.extend_from_slice(&body);
-    // Server checksum over the whole PAC with both signatures zero, then the KDC checksum
-    // over the server signature.
-    if let Some((at, len)) = server_sig {
-        let sum = crypto::checksum(
-            server_key.etype().checksum_type(),
-            server_key,
-            PAC_SIGNATURE_USAGE,
-            &pac,
-        )?;
-        let end = at.saturating_add(len);
-        if let Some(dst) = pac.get_mut(at..end) {
-            for (d, s) in dst.iter_mut().zip(sum.iter()) {
-                *d = *s;
-            }
-        }
-        if let Some((kat, klen)) = kdc_sig {
-            let server_bytes = pac.get(at..end).unwrap_or_default().to_vec();
-            let ksum = crypto::checksum(
-                kdc_key.etype().checksum_type(),
-                kdc_key,
-                PAC_SIGNATURE_USAGE,
-                &server_bytes,
-            )?;
-            if let Some(dst) = pac.get_mut(kat..kat.saturating_add(klen)) {
-                for (d, s) in dst.iter_mut().zip(ksum.iter()) {
-                    *d = *s;
-                }
-            }
+    let server_bytes = pac.get(server).unwrap_or_default();
+    if !same(kdc, &pac_checksum(kdc_key, server_bytes)?) {
+        return Ok(false);
+    }
+    if let Some(full) = signature_range(&places, buffer_type::FULL_CHECKSUM) {
+        fill(&mut zeroed, full.clone(), &zero);
+        if !same(full, &pac_checksum(kdc_key, &zeroed)?) {
+            return Ok(false);
         }
     }
-    Ok(pac)
+    if let Some(ticket) = signature_range(&places, buffer_type::TICKET_CHECKSUM) {
+        let Some(input) = enc_ticket_part else {
+            return Ok(false);
+        };
+        if !same(ticket, &pac_checksum(kdc_key, input)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The PAC wrapped as ticket authorization data (`AD-IF-RELEVANT` holding `AD-WIN2K-PAC`).
@@ -574,15 +826,23 @@ pub fn pac_authorization_data(pac: Vec<u8>) -> AuthDataEntry {
     }
 }
 
-/// Whether ticket authorization data carries a PAC.
-pub fn has_pac(dec: &mut crate::der::Decoder<'_>, entries: &[AuthDataEntry]) -> bool {
-    entries.iter().any(|e| {
-        e.ad_type == AD_WIN2K_PAC
-            || (e.ad_type == AD_IF_RELEVANT
-                && dec
-                    .single(&e.ad_data, 0, "AD-IF-RELEVANT")
-                    .ok()
-                    .and_then(|t| decode_auth_data(dec, &t, 1).ok())
-                    .is_some_and(|inner| inner.iter().any(|i| i.ad_type == AD_WIN2K_PAC)))
-    })
+/// The PAC carried in ticket authorization data, if any.
+pub fn find_pac(dec: &mut crate::der::Decoder<'_>, entries: &[AuthDataEntry]) -> Option<Vec<u8>> {
+    for e in entries {
+        if e.ad_type == AD_WIN2K_PAC {
+            return Some(e.ad_data.clone());
+        }
+        if e.ad_type == AD_IF_RELEVANT {
+            let inner = dec
+                .single(&e.ad_data, 0, "AD-IF-RELEVANT")
+                .ok()
+                .and_then(|t| decode_auth_data(dec, &t, 1).ok());
+            if let Some(found) =
+                inner.and_then(|v| v.into_iter().find(|i| i.ad_type == AD_WIN2K_PAC))
+            {
+                return Some(found.ad_data);
+            }
+        }
+    }
+    None
 }

@@ -3,12 +3,20 @@
 //! the FAST armor ticket and the encrypted request's type, the PKINIT certificates (subject,
 //! issuer, serial, UPN, fingerprint) and the AuthPack fields. Nothing is decrypted or
 //! verified here.
+//!
+//! The inner FAST structures (RFC 6113 §5.4) are also here, for the KDC to read and write once
+//! it has the armor key.
 
 use serde::Serialize;
 
 use super::ap::ApReq;
-use super::types::{Checksum, EncryptedData};
-use crate::der::{CLASS_CONTEXT, CLASS_UNIVERSAL, DecodeError, Decoder, Tlv};
+use super::kdc::KdcReqBody;
+use super::types::{
+    Checksum, EncryptedData, EncryptionKey, KString, KerberosFlags, PaData, PrincipalName,
+    decode_padata, encode_padata,
+};
+use crate::der::{self, CLASS_CONTEXT, CLASS_UNIVERSAL, DecodeError, Decoder, Tlv};
+use crate::time::KerberosTime;
 
 /// `FX_FAST_ARMOR_AP_REQUEST`.
 pub const FX_FAST_ARMOR_AP_REQUEST: i32 = 1;
@@ -75,6 +83,188 @@ pub fn decode_fast_request(
         req_checksum: Checksum::decode(dec, &f.req(1)?, 4)?,
         enc_fast_req: EncryptedData::decode(dec, &f.req(2)?, 4)?,
     })
+}
+
+impl FastArmoredReq {
+    /// The PA-FX-FAST-REQUEST value (`armored-data` choice).
+    pub fn encode(&self) -> Vec<u8> {
+        let armor = self.armor.as_ref().map(|a| {
+            der::explicit_sequence(
+                &[
+                    (0, Some(der::integer(i64::from(a.armor_type)))),
+                    (1, Some(der::octet_string(&a.armor_value))),
+                ],
+                &[],
+            )
+        });
+        let inner = der::explicit_sequence(
+            &[
+                (0, armor),
+                (1, Some(self.req_checksum.encode())),
+                (2, Some(self.enc_fast_req.encode())),
+            ],
+            &[],
+        );
+        der::tlv(der::Tag::context(0), &inner)
+    }
+}
+
+/// `KrbFastReq`: what the client put inside the armor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FastReq {
+    /// fast-options.
+    pub options: KerberosFlags,
+    /// The inner PA-DATA.
+    pub padata: Vec<PaData>,
+    /// The request body that replaces the outer one.
+    pub body: KdcReqBody,
+}
+
+impl FastReq {
+    /// DER element.
+    pub fn encode(&self) -> Vec<u8> {
+        der::explicit_sequence(
+            &[
+                (0, Some(self.options.encode())),
+                (1, Some(encode_padata(&self.padata))),
+                (2, Some(self.body.encode())),
+            ],
+            &[],
+        )
+    }
+
+    /// Decodes the plaintext of enc-fast-req.
+    pub fn decode(dec: &mut Decoder<'_>, bytes: &[u8]) -> Result<Self, DecodeError> {
+        const AT: &str = "KrbFastReq";
+        let seq = dec.single(bytes, 0, AT)?;
+        let f = dec.fields(&seq, 1, AT, &[0, 1, 2])?;
+        // An empty padata list is normal here: it must not count as a deviation.
+        let pa = f.req(1)?;
+        let padata = if pa.value.is_empty() {
+            Vec::new()
+        } else {
+            decode_padata(dec, &pa, 3, AT)?
+        };
+        Ok(Self {
+            options: KerberosFlags::decode(dec, &f.req(0)?, AT)?,
+            padata,
+            body: KdcReqBody::decode(dec, &f.req(2)?, 3)?,
+        })
+    }
+}
+
+/// `KrbFastFinished`: proof that the KDC saw the armored request and issued this ticket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FastFinished {
+    /// timestamp and usec.
+    pub timestamp: KerberosTime,
+    pub usec: u32,
+    /// The client of the issued ticket.
+    pub crealm: KString,
+    pub cname: PrincipalName,
+    /// Checksum of the ticket with the armor key.
+    pub ticket_checksum: Checksum,
+}
+
+impl FastFinished {
+    fn encode(&self) -> Vec<u8> {
+        der::explicit_sequence(
+            &[
+                (0, Some(self.timestamp.encode())),
+                (1, Some(der::integer(i64::from(self.usec)))),
+                (2, Some(self.crealm.encode())),
+                (3, Some(self.cname.encode())),
+                (4, Some(self.ticket_checksum.encode())),
+            ],
+            &[],
+        )
+    }
+
+    fn decode(dec: &mut Decoder<'_>, tlv: &Tlv<'_>) -> Result<Self, DecodeError> {
+        const AT: &str = "KrbFastFinished";
+        let f = dec.fields(tlv, 2, AT, &[0, 1, 2, 3, 4])?;
+        Ok(Self {
+            timestamp: KerberosTime::decode(dec, &f.req(0)?, AT)?,
+            usec: dec.uint32(&f.req(1)?, AT)?,
+            crealm: KString::decode(dec, &f.req(2)?, AT)?,
+            cname: PrincipalName::decode(dec, &f.req(3)?, 4)?,
+            ticket_checksum: Checksum::decode(dec, &f.req(4)?, 4)?,
+        })
+    }
+}
+
+/// `KrbFastResponse`: the armored part of a KDC reply or error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastResponse {
+    /// The PA-DATA moved inside the armor.
+    pub padata: Vec<PaData>,
+    /// Key mixed into the reply key.
+    pub strengthen_key: Option<EncryptionKey>,
+    /// Present in successful replies.
+    pub finished: Option<FastFinished>,
+    /// The nonce of the armored request.
+    pub nonce: u32,
+}
+
+impl FastResponse {
+    /// DER element.
+    pub fn encode(&self) -> Vec<u8> {
+        der::explicit_sequence(
+            &[
+                (0, Some(encode_padata(&self.padata))),
+                (1, self.strengthen_key.as_ref().map(EncryptionKey::encode)),
+                (2, self.finished.as_ref().map(FastFinished::encode)),
+                (3, Some(der::integer(i64::from(self.nonce)))),
+            ],
+            &[],
+        )
+    }
+
+    /// Decodes the plaintext of enc-fast-rep.
+    pub fn decode(dec: &mut Decoder<'_>, bytes: &[u8]) -> Result<Self, DecodeError> {
+        const AT: &str = "KrbFastResponse";
+        let seq = dec.single(bytes, 0, AT)?;
+        let f = dec.fields(&seq, 1, AT, &[0, 1, 2, 3])?;
+        let pa = f.req(0)?;
+        let padata = if pa.value.is_empty() {
+            Vec::new()
+        } else {
+            decode_padata(dec, &pa, 3, AT)?
+        };
+        Ok(Self {
+            padata,
+            strengthen_key: f
+                .get(1)
+                .map(|t| EncryptionKey::decode(dec, &t, 3))
+                .transpose()?,
+            finished: f
+                .get(2)
+                .map(|t| FastFinished::decode(dec, &t))
+                .transpose()?,
+            nonce: dec.uint32(&f.req(3)?, AT)?,
+        })
+    }
+}
+
+/// The PA-FX-FAST-REPLY value carrying `enc_fast_rep`.
+pub fn encode_fast_reply(enc_fast_rep: &EncryptedData) -> Vec<u8> {
+    let armored = der::explicit_sequence(&[(0, Some(enc_fast_rep.encode()))], &[]);
+    der::tlv(der::Tag::context(0), &armored)
+}
+
+/// The enc-fast-rep of a PA-FX-FAST-REPLY value.
+pub fn decode_fast_reply(
+    dec: &mut Decoder<'_>,
+    bytes: &[u8],
+) -> Result<EncryptedData, DecodeError> {
+    const AT: &str = "PA-FX-FAST-REPLY";
+    let choice = dec.single(bytes, 0, AT)?;
+    if choice.tag.class != CLASS_CONTEXT || choice.tag.number != 0 {
+        return Err(DecodeError::Malformed("PA-FX-FAST-REPLY choice"));
+    }
+    let seq = dec.inner(&choice, 0, AT)?;
+    let f = dec.fields(&seq, 2, AT, &[0])?;
+    EncryptedData::decode(dec, &f.req(0)?, 4)
 }
 
 /// Dotted text of an OBJECT IDENTIFIER's contents.

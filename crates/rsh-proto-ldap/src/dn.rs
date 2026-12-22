@@ -260,6 +260,66 @@ fn escape_norm_value(out: &mut String, v: &[u8]) {
     }
 }
 
+/// The DN `s` as a directory writes it back: attribute types as `name` gives them, no spaces
+/// around separators, the AVAs of one RDN ordered by type, special characters as `\XX`.
+/// Values keep their case.
+pub fn pretty_with(s: &[u8], name: &dyn Fn(&str) -> String) -> Result<String, DnError> {
+    let dn = Dn::parse(s)?;
+    let mut out = String::new();
+    for (i, rdn) in dn.rdns.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let mut parts: Vec<(String, String)> = rdn
+            .iter()
+            .map(|a| {
+                let mut value = String::new();
+                escape_hex_value(&mut value, &a.value);
+                (name(&a.attr), value)
+            })
+            .collect();
+        parts.sort_by_key(|(n, _)| n.to_ascii_lowercase());
+        for (j, (n, v)) in parts.iter().enumerate() {
+            if j > 0 {
+                out.push('+');
+            }
+            out.push_str(n);
+            out.push('=');
+            out.push_str(v);
+        }
+    }
+    Ok(out)
+}
+
+fn escape_hex_value(out: &mut String, v: &[u8]) {
+    let Ok(s) = std::str::from_utf8(v) else {
+        for b in v {
+            if b.is_ascii_alphanumeric() {
+                out.push(char::from(*b));
+            } else {
+                let _ = write!(out, "\\{b:02X}");
+            }
+        }
+        return;
+    };
+    // A `#hex` value is kept as it is.
+    if s.starts_with('#') && s.len() > 1 && s.bytes().skip(1).all(|b| b.is_ascii_hexdigit()) {
+        out.push_str(s);
+        return;
+    }
+    let n = s.chars().count();
+    for (i, ch) in s.chars().enumerate() {
+        let special = matches!(ch, ',' | '+' | '"' | '\\' | '<' | '>' | ';' | '\0')
+            || (i == 0 && (ch == ' ' || ch == '#'))
+            || (i + 1 == n && ch == ' ');
+        if special {
+            let _ = write!(out, "\\{:02X}", u32::from(ch));
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
 /// Normalises `s`, mapping types through `canon`.
 pub fn normalize_with(s: &[u8], canon: &dyn Fn(&str) -> String) -> Result<String, DnError> {
     Dn::parse(s).map(|d| d.norm_with(canon))

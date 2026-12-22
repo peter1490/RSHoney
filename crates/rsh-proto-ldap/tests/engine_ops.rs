@@ -683,3 +683,52 @@ async fn unbind_and_response_from_client() {
     assert!(c.drain().await.is_empty());
     assert_eq!(task.await.unwrap().end, EndReason::Malformed);
 }
+
+/// The overlay is bounded in octets as well as in entries: many small writes and one large
+/// one both stop at `max_bytes_per_principal`, and a refused write leaves nothing behind.
+#[tokio::test]
+async fn a_principals_writes_are_bounded_in_octets() {
+    let mut s = Setup::new("alpha");
+    let persona = Arc::make_mut(&mut s.persona);
+    persona.writes.max_entries_per_principal = 1000;
+    persona.writes.max_bytes_per_principal = 4096;
+    let (mut c, task) = s.start();
+    c.bind("uid=judy,ou=people,dc=corp,dc=example", "Judy-Pass-1")
+        .await;
+    let entry = |i: usize, size: usize| {
+        add(
+            &format!("uid=big{i},ou=people,dc=corp,dc=example"),
+            vec![pa("uid", &["b"]), pa("description", &[&"x".repeat(size)])],
+        )
+    };
+    let mut accepted = 0;
+    for i in 0..50 {
+        let r = c.request(entry(i, 600), None).await;
+        match result_of(&r[0]).0 {
+            0 => accepted += 1,
+            code => {
+                assert_eq!(code, 51, "alpha: busy");
+                break;
+            }
+        }
+    }
+    assert!(
+        (2..=6).contains(&accepted),
+        "{accepted} entries of 600 octets"
+    );
+    // One entry larger than the whole allowance, on an empty view.
+    let (mut other, other_task) = s.start();
+    other.bind(ALICE, "Alice-Pass-1").await;
+    let r = other.request(entry(90, 8192), None).await;
+    assert_eq!(result_of(&r[0]).0, 51);
+    let r = other
+        .search(search(BASE, 2, "(uid=b)", &["1.1"]), None)
+        .await;
+    assert_eq!(r.entries.len(), 0, "nothing of a refused write is kept");
+    // Judy's view holds what was accepted, and no more.
+    let r = c.search(search(BASE, 2, "(uid=b)", &["1.1"]), None).await;
+    assert_eq!(r.entries.len(), accepted);
+    drop((c, other));
+    task.await.unwrap();
+    other_task.await.unwrap();
+}

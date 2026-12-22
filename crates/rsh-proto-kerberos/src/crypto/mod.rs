@@ -358,6 +358,50 @@ pub fn verify_checksum(
     Ok(ct_eq(&got, expected))
 }
 
+/// The pseudo-random function of the key's encryption type (RFC 3961 §5.3 and RFC 3962 for
+/// the SHA-1 types, RFC 8009 §5 for the SHA-2 types; HMAC-SHA1 for rc4-hmac, as MIT does).
+pub fn prf(key: &Key, input: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    match key.etype {
+        Etype::Aes128Sha1 | Etype::Aes256Sha1 => aes_sha1::prf(key.bytes(), input),
+        Etype::Aes128Sha256 | Etype::Aes256Sha384 => aes_sha2::prf(key.etype, key.bytes(), input),
+        Etype::Rc4Hmac => rc4hmac::prf(key.bytes(), input),
+    }
+}
+
+/// PRF+ of RFC 6113 §5.1: `len` octets of PRF(key, n || pepper) for n = 1, 2, …
+fn prf_plus(key: &Key, pepper: &[u8], len: usize) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    let mut out = Zeroizing::new(Vec::with_capacity(len.saturating_add(64)));
+    let mut input = Vec::with_capacity(pepper.len().saturating_add(1));
+    input.push(1u8);
+    input.extend_from_slice(pepper);
+    while out.len() < len {
+        out.extend_from_slice(&prf(key, &input)?);
+        match input.first_mut() {
+            Some(n) if *n < u8::MAX => *n += 1,
+            _ => return Err(CryptoError::Length),
+        }
+    }
+    out.truncate(len);
+    Ok(out)
+}
+
+/// KRB-FX-CF2 (RFC 6113 §5.1): the key of `first`'s type combining both keys, each bound to its
+/// pepper. FAST derives its armor, challenge and strengthened reply keys with it.
+pub fn fx_cf2(
+    first: &Key,
+    second: &Key,
+    pepper1: &[u8],
+    pepper2: &[u8],
+) -> Result<Key, CryptoError> {
+    let n = first.etype.key_len();
+    let mut a = prf_plus(first, pepper1, n)?;
+    let b = prf_plus(second, pepper2, n)?;
+    for (x, y) in a.iter_mut().zip(b.iter()) {
+        *x ^= y;
+    }
+    Key::from_bytes(first.etype, &a)
+}
+
 /// The unkeyed rsa-md5 checksum type.
 pub const RSA_MD5: i32 = 7;
 

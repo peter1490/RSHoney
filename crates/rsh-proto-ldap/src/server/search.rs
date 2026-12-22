@@ -11,24 +11,27 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
+use indexmap::IndexMap;
+
 use rsh_base::random_array;
 
 use super::persist::{self, PersistMode, Persistent, SyncParams, SyncRequest};
+use super::plan::plan;
 use super::{Conn, Interrupt, PageState, Tpl, class_index, lossy};
 use crate::ber::{self, DecodeCtx, Reader, Tag};
 use crate::dn;
-use crate::eval::{EntryView, Evaluator, Tri};
+use crate::eval::{AttributeOptions, EntryView, Evaluator, Tri};
 use crate::events::{AnomalyKind, EndReason, IdentityClass, LdapEvent, SearchEvent};
-use crate::filter::{Filter, SubstringPart};
+use crate::filter::Filter;
 use crate::msg::{Control, PartialAttribute, ProtocolOp, SearchRequest, SearchResultEntry};
 use crate::octets::Octets;
 use crate::overlay::{OverlayEntry, PrincipalView};
 use crate::persona::{
     AliasPolicy, AttributeOrder, ControlKind, CookieFormat, DeclaredResponse, NameCase, Outcome,
-    OutsideMode, TemplateInput,
+    OutsideMode, Situation, TemplateInput,
 };
 use crate::schema::{self, RuleKind, Schema};
-use crate::store::{Attribute, DirectoryStore, Entry, EntryId, IndexQuery};
+use crate::store::{Attribute, DirectoryStore, Entry, EntryId};
 
 /// A candidate entry: in the store, or added to the principal's overlay.
 #[derive(Clone, Debug)]
@@ -37,11 +40,15 @@ pub(crate) enum Cand {
     Added(String),
 }
 
+/// A search gives way to other work after this many entries examined, or this many filter
+/// steps, whichever comes first.
+const YIELD_ENTRIES: u64 = 256;
+const YIELD_STEPS: u64 = 16_384;
+
 /// One requested attribute description.
 #[derive(Clone, Debug)]
 struct Requested {
     base_raw: String,
-    key: String,
     range: Option<(usize, Option<usize>)>,
 }
 
@@ -49,12 +56,13 @@ struct Requested {
 pub(super) struct Selection {
     all_user: bool,
     all_op: bool,
-    explicit: Vec<Requested>,
+    /// By key, in request order; the first description of a key counts.
+    explicit: IndexMap<String, Requested>,
 }
 
 impl Selection {
     fn find(&self, key: &str) -> Option<&Requested> {
-        self.explicit.iter().find(|r| r.key == key)
+        self.explicit.get(key)
     }
 }
 
@@ -294,6 +302,35 @@ fn is_alias(e: &Entry, ap: &AliasPolicy) -> bool {
     })
 }
 
+/// What is wrong with the first attribute description of `f` that is not one (RFC 4512
+/// §2.5). The filter's depth is bounded by the decoding limits.
+fn description_fault(f: &Filter) -> Option<Situation> {
+    let text = |d: &[u8]| {
+        if d.is_empty() {
+            Some(Situation::FilterAttributeEmpty)
+        } else if d
+            .iter()
+            .any(|b| !b.is_ascii_alphanumeric() && !b"-;.=*".contains(b))
+        {
+            Some(Situation::FilterAttributeInvalid)
+        } else {
+            None
+        }
+    };
+    match f {
+        Filter::And(items) | Filter::Or(items) => items.iter().find_map(description_fault),
+        Filter::Not(inner) => description_fault(inner),
+        Filter::Equality(a)
+        | Filter::GreaterOrEqual(a)
+        | Filter::LessOrEqual(a)
+        | Filter::Approx(a) => text(&a.attribute),
+        Filter::Present(a) => text(a),
+        Filter::Substrings(s) => text(&s.attribute),
+        Filter::Extensible(e) => e.attribute.as_deref().and_then(text),
+        Filter::Unknown { .. } => None,
+    }
+}
+
 /// The position number of a candidate: 1-based load order for stored entries, then the
 /// principal's added entries in write order.
 fn cand_number(c: &Cand, view: Option<&PrincipalView>, store_len: u64) -> u64 {
@@ -332,50 +369,6 @@ fn encode_number_cookie(n: u64, length: u8, little_endian: bool) -> Vec<u8> {
     }
 }
 
-/// Index-assisted candidate ids for `f`, `None` when no index narrows it.
-fn plan(f: &Filter, store: &dyn DirectoryStore) -> Option<Vec<EntryId>> {
-    let schema = store.schema();
-    match f {
-        Filter::Equality(a) => {
-            let key = schema.canonical(&lossy(&a.attribute));
-            let norm = schema.normalize(&key, &a.value)?;
-            store.index_lookup(&key, IndexQuery::Equal(&norm))
-        }
-        Filter::Substrings(s) => {
-            let key = schema.canonical(&lossy(&s.attribute));
-            let syntax = schema.syntax(&key);
-            if !matches!(
-                syntax,
-                schema::Syntax::CaseIgnore | schema::Syntax::CaseExact | schema::Syntax::Octet
-            ) {
-                return None;
-            }
-            let SubstringPart::Initial(init) = s.parts.first()? else {
-                return None;
-            };
-            let norm = schema.normalize_syntax(syntax, init)?;
-            if norm.is_empty() || norm.ends_with(b" ") {
-                return None;
-            }
-            store.index_lookup(&key, IndexQuery::Prefix(&norm))
-        }
-        Filter::And(items) => items
-            .iter()
-            .filter_map(|i| plan(i, store))
-            .min_by_key(Vec::len),
-        Filter::Or(items) if !items.is_empty() => {
-            let mut all = Vec::new();
-            for i in items {
-                all.extend(plan(i, store)?);
-            }
-            all.sort_unstable();
-            all.dedup();
-            Some(all)
-        }
-        _ => None,
-    }
-}
-
 /// Where an attribute's values come from.
 pub(super) enum Src<'e> {
     Stored(&'e Attribute),
@@ -393,8 +386,8 @@ pub(super) struct AttrRef<'e> {
 /// What rendering one entry revealed.
 #[derive(Default)]
 pub(super) struct Revealed {
-    tokens: Vec<(String, Option<String>)>,
-    sensitive: Vec<String>,
+    pub(super) tokens: Vec<(String, Option<String>)>,
+    pub(super) sensitive: Vec<String>,
 }
 
 impl Conn {
@@ -472,15 +465,36 @@ impl Conn {
                 s.all_user = true;
             } else if sel.all_operational.as_deref() == Some(text.as_str()) {
                 s.all_op = true;
+            } else if let Some(class) = sel
+                .object_class_prefix
+                .as_deref()
+                .and_then(|prefix| text.strip_prefix(prefix))
+                .filter(|class| schema.object_class(class).is_some())
+            {
+                // The attributes the class and its superclasses require or allow.
+                let requirements = schema.requirements(&[class.as_bytes()]);
+                s.all_user |= requirements.open;
+                for key in requirements.may {
+                    let base_raw = schema
+                        .attr(&key)
+                        .map_or_else(|| key.clone(), |a| a.name.clone());
+                    s.explicit.entry(key).or_insert(Requested {
+                        base_raw,
+                        range: None,
+                    });
+                }
             } else {
+                if self.p.matching.attribute_options == AttributeOptions::Distinct
+                    && schema::has_tagging_option(&text)
+                {
+                    continue;
+                }
                 let mut parts = text.split(';');
                 let base_raw = parts.next().unwrap_or_default().to_owned();
                 let range = parts.find_map(parse_range);
-                s.explicit.push(Requested {
-                    key: schema.canonical(&base_raw),
-                    base_raw,
-                    range,
-                });
+                s.explicit
+                    .entry(schema.canonical(&base_raw))
+                    .or_insert(Requested { base_raw, range });
             }
         }
         let _ = only_none;
@@ -492,7 +506,6 @@ impl Conn {
         &self,
         store: &'e dyn DirectoryStore,
         entry: &'e Entry,
-        id: Option<EntryId>,
     ) -> Vec<AttrRef<'e>> {
         let schema = store.schema();
         let mut out: Vec<AttrRef<'e>> = entry
@@ -505,7 +518,7 @@ impl Conn {
                 src: Src::Stored(a),
             })
             .collect();
-        if id.is_some() {
+        {
             for (ri, r) in store.constructed_rules().iter().enumerate() {
                 let key = schema.canonical(r.attribute());
                 if out.iter().any(|x| x.key == key) {
@@ -535,19 +548,28 @@ impl Conn {
         dn_text: &str,
         ndn: &str,
         refs: Vec<AttrRef<'_>>,
-        id: Option<EntryId>,
+        // The entry rendered (with its stored id), and the principal's writes; `None` for
+        // the root entry, which has no constructed attributes.
+        source: Option<(&Entry, Option<EntryId>)>,
+        // What computes constructed values, and whose budget they are charged to: once it
+        // is exhausted the entry is incomplete and must not be sent.
+        seen: Option<&Evaluator<'_>>,
         sel: &Selection,
         types_only: bool,
         root_values: &[Vec<(Vec<u8>, Option<String>)>],
     ) -> (SearchResultEntry, Revealed) {
         let mut rev = Revealed::default();
-        let now = self.env.now();
         let schema = store.schema();
         let selected = |r: &AttrRef<'_>| -> bool {
             if self.hidden_attr_on(&r.key, ndn) {
                 return false;
             }
-            if sel.find(&r.key).is_some() {
+            if sel.find(&r.key).is_some()
+                || schema
+                    .supertypes(&r.key)
+                    .iter()
+                    .any(|k| sel.find(k).is_some())
+            {
                 return true;
             }
             if r.operational {
@@ -558,12 +580,7 @@ impl Conn {
         };
         let mut chosen: Vec<&AttrRef<'_>> = refs.iter().filter(|r| selected(r)).collect();
         if self.p.search.attribute_order == AttributeOrder::Request {
-            let pos = |r: &AttrRef<'_>| {
-                sel.explicit
-                    .iter()
-                    .position(|x| x.key == r.key)
-                    .unwrap_or(usize::MAX)
-            };
+            let pos = |r: &AttrRef<'_>| sel.explicit.get_index_of(&r.key).unwrap_or(usize::MAX);
             chosen.sort_by_key(|r| pos(r));
         }
         let mut attrs = Vec::new();
@@ -574,13 +591,13 @@ impl Conn {
                     .iter()
                     .map(|v| (v.bytes.to_vec(), v.token.as_deref().map(str::to_owned)))
                     .collect(),
-                Src::Constructed(ri) => match id {
-                    Some(id) => store
-                        .constructed_values(id, *ri, now)
+                Src::Constructed(ri) => match (source, seen) {
+                    (Some((entry, id)), Some(seen)) => seen
+                        .constructed(entry, id, *ri)
                         .into_iter()
                         .map(|v| (v, None))
                         .collect(),
-                    None => Vec::new(),
+                    _ => Vec::new(),
                 },
                 Src::Root(i) => root_values.get(*i).cloned().unwrap_or_default(),
             };
@@ -950,17 +967,50 @@ impl Conn {
                         fail = Some(Outcome::UnavailableCriticalExtension);
                     }
                 }
-                Some(ControlKind::PagedResults) => match value.and_then(|v| parse_paged(v, &ctx)) {
-                    Some((size, cookie)) if size >= 0 => paged = Some((size, cookie, oid.clone())),
-                    _ => fail = Some(Outcome::PagingBadValue),
-                },
+                Some(ControlKind::PagedResults) => {
+                    if paged.is_some() && self.enforces(Situation::PagedRepeated) {
+                        tpl.situation = Some(Situation::PagedRepeated);
+                        fail = Some(Outcome::ProtocolError);
+                    } else {
+                        match value.and_then(|v| parse_paged(v, &ctx)) {
+                            Some((size, cookie)) if size >= 0 => {
+                                paged = Some((size, cookie, oid.clone()))
+                            }
+                            other => {
+                                tpl.situation = match other {
+                                    Some(_) => Some(Situation::PagedSizeInvalid),
+                                    None if value.is_none() => Some(Situation::PagedValueAbsent),
+                                    None => None,
+                                };
+                                fail = Some(Outcome::PagingBadValue);
+                            }
+                        }
+                    }
+                }
                 Some(k @ ControlKind::ServerSort { .. }) => {
                     match value.and_then(|v| parse_sort(v, &ctx, schema)) {
                         Some(keys) => sort = Some((keys, k, oid.clone(), c.critical())),
-                        None => fail = Some(Outcome::ProtocolError),
+                        None => {
+                            tpl.situation = Some(Situation::SortUndecodable);
+                            fail = Some(Outcome::ProtocolError);
+                        }
                     }
                 }
-                Some(ControlKind::ManageDsaIt) => manage = true,
+                Some(ControlKind::ManageDsaIt) => match self.manage_dsa_it_fault(c, manage) {
+                    Some(situation) => {
+                        tpl.situation = Some(situation);
+                        fail = Some(Outcome::ProtocolError);
+                    }
+                    None => manage = true,
+                },
+                // They belong to writes.
+                Some(ControlKind::PreRead | ControlKind::PostRead) => {
+                    if c.critical() {
+                        tpl.oid = oid.clone();
+                        tpl.situation = Some(Situation::ControlNotApplicable);
+                        fail = Some(Outcome::UnavailableCriticalExtension);
+                    }
+                }
                 Some(ControlKind::Ignore) => {}
                 Some(ControlKind::Subentries { object_class }) => {
                     match value.and_then(|v| parse_boolean(v, &ctx)) {
@@ -996,6 +1046,7 @@ impl Conn {
                     uuid_attribute,
                     cookie_template,
                     max_per_connection,
+                    refresh_deletes,
                 }) => match value.and_then(|v| persist::parse_sync_request(v, &ctx)) {
                     Some(r) => {
                         sync = Some((
@@ -1004,6 +1055,7 @@ impl Conn {
                                 state_oid,
                                 done_oid,
                                 info_name,
+                                refresh_deletes,
                                 uuid_attribute,
                                 cookie_template,
                             },
@@ -1051,6 +1103,14 @@ impl Conn {
             if let Some(o) = fail {
                 return self.search_done(id, o, &tpl, ev, None, t0, None).await;
             }
+        }
+        // RFC 3672 §3: without the control, a server that has subentries shows them to
+        // base-object searches only.
+        if subentries.is_none() && req.scope != 0 {
+            subentries = p.controls.iter().find_map(|s| match &s.kind {
+                ControlKind::Subentries { object_class } => Some((object_class.clone(), false)),
+                _ => None,
+            });
         }
         let sel = self.selection(&req.attributes, schema);
         // Root entry.
@@ -1152,7 +1212,8 @@ impl Conn {
             self.env.now(),
             p.limits.max_filter_steps,
         )
-        .with_entry_hidden(&entry_rule);
+        .with_entry_hidden(&entry_rule)
+        .with_overlay(view.as_ref());
         if let Some(f) = &assertion
             && !matches!(
                 evaluator.eval(
@@ -1195,10 +1256,12 @@ impl Conn {
         };
         if let Some((sr, sp, _)) = &sync
             && let Some(cookie) = &sr.cookie
+            // A cookie that cannot be used, with reloadHint: the full content below.
+            && let usable = persist::parse_cookie(&sp.cookie_template, cookie)
+                .filter(|s| self.sync_cookie_usable(*s))
+            && (usable.is_some() || !sr.reload_hint)
         {
-            let since = persist::parse_cookie(&sp.cookie_template, cookie)
-                .filter(|s| self.sync_cookie_usable(*s));
-            let Some(since) = since else {
+            let Some(since) = usable else {
                 return self
                     .search_done(id, Outcome::SyncRefreshRequired, &tpl, ev, None, t0, None)
                     .await;
@@ -1222,7 +1285,8 @@ impl Conn {
                 id,
                 ProtocolOp::IntermediateResponse {
                     name: sp.info_name.as_deref().map(Octets::from),
-                    value: Some(Octets(persist::sync_info_refresh_done(&cookie_now))),
+                    // Changes since the cookie are a delete phase.
+                    value: Some(Octets(persist::sync_info_refresh_done(&cookie_now, true))),
                 },
                 None,
             )
@@ -1254,9 +1318,14 @@ impl Conn {
                 .as_ref()
                 .and_then(|pp| pp.zero_size_cookie.as_deref())
                 .and_then(|h| hex::decode(h).ok());
+            // Where cookies are entry numbers, the one for a page size of 0 is a
+            // cookie like any other until this connection has been given it.
+            let signed = paging.as_ref().is_some_and(|pp| pp.signed_entry_cookie);
             if let Some(z) = &zero_cookie
-                && ((*size == 0 && cookie.is_empty()) || z == cookie)
+                && ((*size == 0 && cookie.is_empty())
+                    || (z == cookie && (!signed || self.zero_cookie_given)))
             {
+                self.zero_cookie_given = true;
                 return self
                     .search_done(
                         id,
@@ -1269,7 +1338,25 @@ impl Conn {
                     )
                     .await;
             }
-            if !cookie.is_empty() {
+            // A cookie that carries an entry number: zero starts the search and a number
+            // with the top bit set is none.
+            let mut starts = cookie.is_empty();
+            let mut refused = false;
+            if let Some((length, le)) = entry_id_cookie
+                && paging.as_ref().is_some_and(|pp| pp.signed_entry_cookie)
+                && cookie.len() == usize::from(length)
+            {
+                let number = cookie_number(cookie, le);
+                let top = u32::from(length.clamp(1, 8)) * 8 - 1;
+                starts = number == 0;
+                refused = (number >> top) & 1 == 1;
+            }
+            if refused {
+                return self
+                    .search_done(id, Outcome::PagingInvalidCookie, &tpl, ev, None, t0, None)
+                    .await;
+            }
+            if !starts {
                 match self.pages.iter().position(|s| s.cookie == *cookie) {
                     None => {
                         let old = entry_id_cookie.is_some_and(|(_, le)| {
@@ -1388,7 +1475,6 @@ impl Conn {
                 if let OverlayEntry::Present(_) = e
                     && store.lookup(k).is_none()
                     && Self::in_scope(k, &base_ndn, req.scope)
-                    && !cands.iter().any(|c| matches!(c, Cand::Added(x) if x == k))
                 {
                     cands.push(Cand::Added(k.clone()));
                 }
@@ -1425,11 +1511,14 @@ impl Conn {
                 criticality: None,
                 value: Some(Octets(encode_vlv(target, count, result, ctxid))),
             };
+        if vlv.is_some() && sort.is_some() && paged.is_some() {
+            return self
+                .search_done(id, Outcome::UnwillingToPerform, &tpl, ev, None, t0, None)
+                .await;
+        }
         if let Some((vr, spec)) = &vlv {
             let problem = if sort.is_none() {
                 Some(spec.sort_missing_result)
-            } else if paged.is_some() {
-                Some(spec.offset_range_result)
             } else if vr.before.saturating_add(vr.after) > i64::from(spec.max_window)
                 || vr.before < 0
                 || vr.after < 0
@@ -1468,8 +1557,13 @@ impl Conn {
         {
             let mut matched = Vec::new();
             let mut too_many = false;
+            let mut next_yield = YIELD_STEPS;
             for c in &cands {
                 examined += 1;
+                if examined.is_multiple_of(YIELD_ENTRIES) || evaluator.steps() >= next_yield {
+                    next_yield = evaluator.steps().saturating_add(YIELD_STEPS);
+                    tokio::task::yield_now().await;
+                }
                 let Some((e, eid)) = self.resolve(store, view.as_ref(), c) else {
                     continue;
                 };
@@ -1489,12 +1583,38 @@ impl Conn {
                     break;
                 }
             }
+            // A server that refuses the request for a key it cannot sort by.
+            let refusal = keys.iter().find_map(|k| {
+                if !schema.is_known(&k.key) {
+                    Some(Situation::SortAttributeUnknown)
+                } else if k.rule.is_none() && !schema.has_ordering(&k.key) {
+                    Some(Situation::SortNoOrdering)
+                } else {
+                    None
+                }
+            });
+            if let Some(situation) = refusal.filter(|s| self.enforces(*s)) {
+                tpl.situation = Some(situation);
+                return self
+                    .search_done(
+                        id,
+                        Outcome::UnavailableCriticalExtension,
+                        &tpl,
+                        ev,
+                        None,
+                        t0,
+                        None,
+                    )
+                    .await;
+            }
             let mut code = 0i64;
             let mut bad_attr = None;
             for k in keys {
-                if let Some(r) = &k.rule
-                    && schema.rule(r).is_none()
-                {
+                let unusable = match &k.rule {
+                    Some(r) => schema.rule(r).is_none(),
+                    None => !schema.has_ordering(&k.key),
+                };
+                if unusable {
                     code = *bad_key_result;
                     bad_attr = Some(k.key.clone());
                 }
@@ -1584,7 +1704,14 @@ impl Conn {
                     offset,
                     content_count,
                 } => {
-                    if *offset < 0 || *content_count < 0 {
+                    // Out of range: negative, or past the end of the list as the
+                    // client counts it (as this server counts it, when it sent no count).
+                    let end = if *content_count == 0 {
+                        n_i.max(1)
+                    } else {
+                        *content_count
+                    };
+                    if *offset < 0 || *content_count < 0 || *offset > end {
                         let ctl = vlv_ctl(
                             spec,
                             0,
@@ -1596,16 +1723,18 @@ impl Conn {
                             .search_done(id, Outcome::VlvError, &tpl, ev, Some(vec![ctl]), t0, None)
                             .await;
                     }
-                    let off = (*offset).max(1);
-                    let t = if *content_count > 0 && n_i > 0 {
-                        let scaled = (i128::from(off) - 1) * i128::from(n_i)
-                            / i128::from(*content_count)
-                            + 1;
-                        i64::try_from(scaled).unwrap_or(i64::MAX)
+                    // The client's position scaled to this list: Si = Sc * (Ci / Cc),
+                    // its last position being the last entry.
+                    let t = if *offset == *content_count {
+                        n_i
+                    } else if *content_count == 0 || *offset <= 1 {
+                        *offset
                     } else {
-                        off
+                        let scaled =
+                            i128::from(n_i) * i128::from(*offset) / i128::from(*content_count);
+                        i64::try_from(scaled).unwrap_or(i64::MAX)
                     };
-                    t.min(n_i.max(1))
+                    t.clamp(1, n_i.max(1))
                 }
                 VlvTarget::Value(v) => {
                     let key = sort
@@ -1617,11 +1746,16 @@ impl Conn {
                         let syntax = schema.syntax(&k);
                         if let Some(want) = schema.normalize_syntax(syntax, v) {
                             for (i, fk) in first_keys.iter().enumerate() {
-                                let past = fk.as_ref().is_some_and(|x| {
-                                    let o = schema::compare_normalized(syntax, x, &want)
-                                        .unwrap_or(Ordering::Less);
-                                    if reverse { o.is_le() } else { o.is_ge() }
-                                });
+                                // An entry without the attribute sorts above every
+                                // value (RFC 2891 §2.2).
+                                let past = match fk {
+                                    Some(x) => {
+                                        let o = schema::compare_normalized(syntax, x, &want)
+                                            .unwrap_or(Ordering::Less);
+                                        if reverse { o.is_le() } else { o.is_ge() }
+                                    }
+                                    None => !reverse,
+                                };
                                 if past {
                                     pos = i64::try_from(i).unwrap_or(i64::MAX) + 1;
                                     break;
@@ -1662,10 +1796,35 @@ impl Conn {
         let mut matched_total: u64 = 0;
         if outcome == Outcome::Success && stream {
             let mut idx = start;
+            let mut next_yield = YIELD_STEPS;
             while let Some(c) = cands.get(idx) {
+                // Given up by what the client sent after it: nothing is examined.
+                if self.muted {
+                    ev.abandoned = true;
+                    stopped = true;
+                    break;
+                }
                 let c = c.clone();
                 idx += 1;
                 examined += 1;
+                // A scan that sends nothing still lets other connections run, and still
+                // sees an abandon.
+                if examined.is_multiple_of(YIELD_ENTRIES) || evaluator.steps() >= next_yield {
+                    next_yield = evaluator.steps().saturating_add(YIELD_STEPS);
+                    tokio::task::yield_now().await;
+                    match self.poll_interrupt(id).await {
+                        Interrupt::None => {}
+                        Interrupt::Abandoned => {
+                            ev.abandoned = true;
+                            stopped = true;
+                            break;
+                        }
+                        Interrupt::Stop => {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                }
                 if examined > p.limits.max_examined_entries {
                     outcome = p.search.work_exhausted;
                     self.anomaly(
@@ -1716,9 +1875,29 @@ impl Conn {
                     next_offset = Some(idx - 1);
                     break;
                 }
-                let refs = self.attr_refs(store, &e, eid);
-                let (entry_msg, rev) =
-                    self.render(store, &e.dn, &e.ndn, refs, eid, &sel, req.types_only, &[]);
+                let refs = self.attr_refs(store, &e);
+                let (entry_msg, rev) = self.render(
+                    store,
+                    &e.dn,
+                    &e.ndn,
+                    refs,
+                    Some((&e, eid)),
+                    Some(&evaluator),
+                    &sel,
+                    req.types_only,
+                    &[],
+                );
+                if evaluator.within_budget().is_err() {
+                    outcome = p.search.work_exhausted;
+                    self.anomaly(
+                        AnomalyKind::WorkExhausted,
+                        Some(id),
+                        "filter steps",
+                        Vec::new(),
+                        &[],
+                    );
+                    break;
+                }
                 // Facts.
                 if let Some(oc) = e.get("objectclass") {
                     for v in &oc.values {
@@ -1782,6 +1961,7 @@ impl Conn {
         // Persistent search: stays open after the initial results.
         if let Some(ps) = &psearch
             && outcome == Outcome::Success
+            && !self.muted
         {
             let entry = open_entry(PersistMode::Psearch {
                 change_types: ps.types,
@@ -1842,14 +2022,18 @@ impl Conn {
             let total = if p.paging.as_ref().is_some_and(|pp| pp.report_total) {
                 let mut n = start as u64 + matched_total;
                 if next_offset.is_some() {
-                    n = self.count_matches(
-                        store,
-                        view.as_ref(),
-                        &cands,
-                        &req.filter,
-                        &evaluator,
-                        pre_evaluated,
-                    );
+                    n = if pre_evaluated {
+                        cands.len() as u64
+                    } else {
+                        self.count_matches(
+                            store,
+                            view.as_ref(),
+                            &cands,
+                            &req.filter,
+                            &evaluator,
+                            subentries.as_ref(),
+                        )
+                    };
                 }
                 i64::try_from(n).unwrap_or(i64::MAX)
             } else {
@@ -1878,7 +2062,10 @@ impl Conn {
                     id,
                     ProtocolOp::IntermediateResponse {
                         name: sp.info_name.as_deref().map(Octets::from),
-                        value: Some(Octets(persist::sync_info_refresh_done(&cookie_now))),
+                        value: Some(Octets(persist::sync_info_refresh_done(
+                            &cookie_now,
+                            sp.refresh_deletes,
+                        ))),
                     },
                     None,
                 )
@@ -1891,10 +2078,14 @@ impl Conn {
             resp.push(Control {
                 oid: Octets::from(sp.done_oid.as_str()),
                 criticality: None,
-                value: Some(Octets(persist::sync_done(&cookie_now, false))),
+                value: Some(Octets(persist::sync_done(&cookie_now, sp.refresh_deletes))),
             });
         }
         let resp = (!resp.is_empty()).then_some(resp);
+        // A description no attribute can have matches nothing, which some servers say.
+        if outcome == Outcome::Success {
+            tpl.situation = description_fault(&req.filter).filter(|s| self.enforces(*s));
+        }
         self.search_done(id, outcome, &tpl, ev, resp, t0, None)
             .await
     }
@@ -1906,11 +2097,8 @@ impl Conn {
         cands: &[Cand],
         filter: &Filter,
         ev: &Evaluator<'_>,
-        pre: bool,
+        subentries: Option<&(String, bool)>,
     ) -> u64 {
-        if pre {
-            return cands.len() as u64;
-        }
         let mut n = 0;
         for c in cands
             .iter()
@@ -1918,6 +2106,7 @@ impl Conn {
         {
             if let Some((e, eid)) = self.resolve(store, view, c)
                 && !self.entry_hidden(&e, eid)
+                && !subentry_skip(subentries, &e)
                 && matches!(
                     ev.eval(filter, EntryView { entry: &e, id: eid }),
                     Ok(Tri::True)
@@ -2028,7 +2217,17 @@ impl Conn {
                     src: Src::Root(i),
                 })
                 .collect();
-            let (msg, rev) = self.render(store, "", "", refs, None, sel, req.types_only, &values);
+            let (msg, rev) = self.render(
+                store,
+                "",
+                "",
+                refs,
+                None,
+                None,
+                sel,
+                req.types_only,
+                &values,
+            );
             for (tok, attr) in rev.tokens {
                 ev.honeytokens.insert(tok.clone());
                 self.emit(LdapEvent::HoneytokenRead {

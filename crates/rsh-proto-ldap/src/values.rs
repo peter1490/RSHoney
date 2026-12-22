@@ -41,7 +41,8 @@ pub enum ValueRule {
         honeytoken: Option<String>,
     },
     /// Current UTC time rendered with `format`: `%Y %m %d %H %M %S` (zero-padded), `%y`
-    /// (two-digit year), `%3` (milliseconds), `%7` (100-nanosecond units), `%%`.
+    /// (two-digit year), `%3` (milliseconds), `%6` (microseconds), `%7` (100-nanosecond
+    /// units), `%%`.
     Time {
         format: String,
         #[serde(default)]
@@ -115,6 +116,7 @@ pub fn format_time(format: &str, now: SystemTime, offset_secs: i64) -> String {
             Some('M') => out.push_str(&format!("{:02}", (sod / 60) % 60)),
             Some('S') => out.push_str(&format!("{:02}", sod % 60)),
             Some('3') => out.push_str(&format!("{:03}", nanos / 1_000_000)),
+            Some('6') => out.push_str(&format!("{:06}", nanos / 1_000)),
             Some('7') => out.push_str(&format!("{:07}", nanos / 100)),
             Some('%') => out.push('%'),
             Some(other) => {
@@ -146,8 +148,9 @@ impl ValueSpec {
                     while let Some(c) = chars.next() {
                         if c == '%' {
                             match chars.next() {
-                                Some('Y' | 'y' | 'm' | 'd' | 'H' | 'M' | 'S' | '3' | '7' | '%') => {
-                                }
+                                Some(
+                                    'Y' | 'y' | 'm' | 'd' | 'H' | 'M' | 'S' | '3' | '6' | '7' | '%',
+                                ) => {}
                                 other => {
                                     return Err(ValueError(format!(
                                         "unknown time token %{}",

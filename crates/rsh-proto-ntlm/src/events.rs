@@ -7,6 +7,7 @@ use crate::checks::{ChannelBindingReport, SingleHostReport, TimestampReport};
 use crate::flags::NegotiateFlags;
 use crate::krb::KerberosToken;
 use crate::messages::{Anomaly, AuthenticateMessage, NegotiateMessage};
+use crate::negoex::NegoExToken;
 use crate::spnego::{NegTokenInit, NegTokenResp};
 use crate::verify::{MicStatus, ResponseScheme, VerifyFailure};
 use crate::wire::hex_serde;
@@ -74,6 +75,13 @@ pub enum NtlmEvent {
     /// and encryption types of the presented ticket.
     KerberosToken {
         token: KerberosToken,
+        #[serde(with = "hex_serde")]
+        raw: Vec<u8>,
+    },
+    /// A NegoEx token the acceptor recognised (and did not accept): the authentication
+    /// schemes and messages the client sent.
+    NegoEx {
+        token: NegoExToken,
         #[serde(with = "hex_serde")]
         raw: Vec<u8>,
     },

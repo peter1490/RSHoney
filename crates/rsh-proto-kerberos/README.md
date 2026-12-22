@@ -14,9 +14,10 @@ The crate never binds or listens. Streams use `serve_connection`. Datagrams use 
 | Only this decoy's tickets verify | TGS validation decrypts with this decoy's own keys only. | `exchanges::ticket_from_one_decoy_is_refused_by_another` |
 | No delegation material | S4U2self, S4U2proxy, user-to-user and forwarding without persona permission are recorded and refused. A PAC, when the persona asks for one, describes a directory principal of this decoy and is signed with this decoy's keys only. | `safety`, `outcomes` |
 | No derivation from request data at serving time | `derivation_count` stays the same while the decoy serves hostile traffic. | `safety` |
-| kpasswd never changes anything | Without `kpasswd.change` it answers an error from the persona; with it, the request is decrypted, the new password captured, and the persona's result sent (success included), but nothing is changed. | `transport::kpasswd_is_recorded_and_refused` |
+| kpasswd never changes anything | Without `kpasswd.change` it answers an error from the persona; with it, the request is decrypted, the new password captured, and the persona's result sent (success included), but nothing is changed. | `transport::kpasswd_is_recorded_and_refused`, `protocol::only_a_current_changepw_ticket_changes_a_password` |
 | Bounded datagram replies | Each reply is at most `min(max_reply_bytes, request_len × max_amplification_percent / 100)`. A larger reply becomes `response_too_big` (the client retries over TCP) or is dropped. A replaced reply is not reported as issued. | `transport`, `outcomes`, `fuzz` |
 | Rate budgets on datagrams | A per-source and a global token bucket. Over budget, the persona chooses between silence and an error. | `transport::rate_budgets_hold_under_spoofed_flood` |
+| Only this decoy's ticket-granting ticket can be FAST armor | The armor ticket is decrypted with this decoy's own keys; a foreign, expired, not yet valid or service ticket, a missing subkey or a bad request checksum get the persona's `invalid_armor` outcome. | `protocol::unusable_armor_is_refused`, `protocol::an_invalid_flagged_ticket_is_neither_armor_nor_a_tgt` |
 
 ## Public API
 
@@ -47,7 +48,13 @@ pub trait TicketStore: Send + Sync + 'static {         // sealed TGS keys and is
     fn find_ticket(&self, decoy_id: &str, fingerprint: &str) -> Option<IssuedTicket> { None }
 }
 DecoyState::with_store(env, &persona, heuristics, store: Arc<dyn TicketStore>, decoy_id) // MemoryTicketStore by default
-pac::{build_pac, PacIdentity, Sid}; msg::fast::{decode_fast_request, decode_pk_as_req}
+impl KdcDatagram {   // flood reports without waiting for traffic
+    pub fn next_timeout(&self) -> Option<Duration>;    // on the caller's monotonic clock
+    pub fn handle_timeout(&self, now: Duration);
+}
+pac::{build_pac, resign_pac, parse_pac, verify_pac, find_pac, pac_authorization_data, PacIdentity, Sid}
+msg::fast::{decode_fast_request, decode_pk_as_req, FastReq, FastResponse, encode_fast_reply, decode_fast_reply}
+crypto::{prf, fx_cf2}                                  // RFC 3961 pseudo-random, RFC 6113 KRB-FX-CF2
 pub trait PrincipalStore: Send + Sync + 'static {
     fn find(&self, components: &[&[u8]], lookup: Lookup, case_insensitive: bool) -> Option<Arc<Principal>>;
     fn ticket_granting(&self) -> Option<Arc<Principal>>;
@@ -69,7 +76,7 @@ der, msg::*                                                      // lossless bou
 
 | Section | What it fixes |
 |---|---|
-| `realm` | The canonical name, other accepted spellings, case sensitivity and referrals (`realm` → `target`, answered with `wrong_realm_referral`). |
+| `realm` | The canonical name, other accepted spellings, case sensitivity and client referrals (`realm` → `target`, answered with `wrong_realm_referral`). |
 | `served` | `as_req`, `tgs_req`, `kpasswd`. Anything not served gets `service_not_served`. |
 | `encoding` | GeneralString/UTF8String tag, the time precision, the `susec` mode (`zero`, `random`, `clock`), the EncASRepPart application tag (25 per RFC 4120; configurable, to be set from a capture), and which kvno fields appear. |
 | `decoding` | Limits (depth, sizes, counts) and tolerances: non-minimal lengths, unknown fields, indefinite length, pvno. |
@@ -77,15 +84,18 @@ der, msg::*                                                      // lossless bou
 | `names` | Case, enterprise names, service lookup by account name, `unknown_client: distinguishable \| indistinguishable` plus the `phantom` (etypes and iterations shown for names that do not exist), `reply_cname`, and the krbtgt name type. |
 | `clock_skew_secs` | Tolerance for pre-authentication and authenticator times. |
 | `as_exchange` | `state_check: before_preauth \| after_preauth`, the outcome for unsupported pre-authentication (and optionally `fast` and `pkinit` outcomes for FAST-armored and PKINIT requests), whether the AS issues service tickets, and the padata hints in replies and in the encrypted part. |
-| `tickets` | TGT and service lifetimes, maximum renewal, flag rules (`always`, `on_request`, `on_preauth`, `on_canonicalize`), starttime, caddr, opaque authorization-data blobs, transited, last-req, and key expiration (`omit`, `!after_secs N`, `!fixed T`). Optional `pac`: `in_tgt`, `in_service_tickets`, `honour_pac_request`, `version`, `buffers` (`logon_info`, `client_info`, `upn_dns_info`, `attributes`, `requestor`, `server_checksum`, `kdc_checksum`, `!raw {ul_type, hex}`), `domain_sid`, `logon_domain_name`, `logon_server`, `dns_domain_name`, `upn_dns_flags`, `logon: {user_flags, group_attributes, extra_sid_attributes, logoff_time, kickoff_time, password_must_change, password_can_change_after_secs?}`. |
-| `tgs_exchange` | `renew`/`forward`: `refuse \| allow`; whether a checksum is required; whether an unverifiable one is accepted; padata hints. |
+| `tickets` | TGT and service lifetimes, maximum renewal, flag rules (`always`, `on_request`, `on_preauth`, `on_canonicalize`), starttime, caddr, opaque authorization-data blobs, transited, last-req, and key expiration (`omit`, `!after_secs N`, `!fixed T`). Optional `pac`: `in_tgt`, `in_service_tickets`, `honour_pac_request`, `version`, `buffers` (`logon_info`, `client_info`, `upn_dns_info`, `attributes`, `requestor`, `server_checksum`, `kdc_checksum`, `ticket_checksum`, `full_checksum`, `!raw {ul_type, hex}`; the last two signatures are written in service tickets only), `domain_sid`, `logon_domain_name`, `logon_server`, `dns_domain_name`, `upn_dns_flags`, `logon: {user_flags, group_attributes, extra_sid_attributes, logoff_time, kickoff_time, password_must_change, password_can_change_after_secs?}`. |
+| `tgs_exchange` | `renew`/`forward`: `refuse \| allow`; whether a checksum is required; whether an unverifiable one is accepted; padata hints. `referrals: [{domain, realm}]` (default none): a service of `domain` asked with canonicalize, or `krbtgt/<realm>`, gets a ticket for `krbtgt/<realm>` under the planted key of that directory principal. |
+| `fast` (absent by default) | Serves FX-FAST. `error_padata` (one `{kind: fx_error}` entry marks PA-FX-ERROR), `preauth_padata`, `reply_padata`, `strengthen_key`, `tgs` (serve armoured TGS requests), `invalid_armor` and `unsupported_option` (outcomes). MIT only uses FAST when the armor ticket was issued with `as_exchange.encrypted_pa_data: [{kind: req_enc_pa_rep, pa_type: 149}, {kind: empty, pa_type: 136}]`, and picks the encrypted challenge when `preauth_padata` offers type 138. |
 | `errors` | A default `layout` (echo ctime, crealm, cname, the sname and realm sources) and an `outcomes` table with **one entry per `Outcome`** (`validate()` refuses a missing one). Each entry gives the code, optional e-text, e-data (`none`, method data from hints, typed data, a DER template or raw hex), an `action` (`reply`, `reply_close`, `close`, `silence`), and an optional layout override. |
 | `transport` | Stream: maximum record, idle and session timeouts, `max_requests`, `close_after_reply`. Datagram: maximum request and reply, `max_amplification_percent`, rate buckets (`per_source`, `global`, `max_sources`, `over_budget: silence \| error`, `event_window_ms`: one `RateLimited` event per window and budget, the rest counted in a `rate_limited_summary` anomaly; 0 = one per datagram). |
 | `pacing` | Delay ranges per outcome, drawn from `Env`. |
 | `lockout` | Optional threshold, window and duration, applied to failed pre-authentication. |
-| `kpasswd` | Framed or bare replies, the result code and text. Optional `change: {result, reply: priv \| error, s_address, undecryptable}` for requests whose ticket verifies (TGS key or the planted key of the ticket's service). |
+| `kpasswd` | Framed or bare replies, the result code and text. Optional `change: {result, reply: priv \| error, s_address, undecryptable}` for requests whose ticket verifies: a ticket for `kadmin/changepw`, under the TGS key or that principal's planted key. The AS issues that ticket whenever kpasswd is served, whatever `as_exchange.service_tickets` says. `s_address` defaults to true; RFC 4120 requires the field and MIT rejects a reply without it. Optional `ticket` (each part off by default): `tgs` (outcome of a TGS request for `kadmin/changepw`; renewal of the ticket itself is not concerned), `expired_password` (the AS issues it to a principal whose password has expired), `lifetime_secs` (its longest lifetime; 0 is refused). MIT 1.22.5 is `{tgs: policy, expired_password: true, lifetime_secs: 300}`. |
 
 There are 41 outcomes, listed in the `persona::Outcome` docs. Among them are `client_unknown`, `preauth_required`, `preauth_failed`, `client_without_key`, `ticket_invalid`, `response_too_big`, `rate_limited` and `length_high_bit`.
+
+A ticket with the INVALID flag, or a start time later than now plus the clock skew, is refused: at the TGS as `ticket_invalid`, by kpasswd (anomaly), and as FAST armor. A client's name echoed in a reply or an error is rewritten with the persona's string tag and without the unknown fields the request carried.
 
 **YAML note.** serde_yaml_ng expects enum variants that carry data as YAML tags, for example `key_expiration: !after_secs 31536000`. A map such as `{ after_secs: … }` is rejected.
 
@@ -100,48 +110,52 @@ The event kinds are `SessionStart`, `Request`, `Credential`, `Honeytoken`, `Tick
 - **`Request`** carries the raw request bytes, a tool-fingerprint `shape` string (options, etype order, padata types, name types, string tag, till format, nonce length, …) and the decoded fields.
 - **`Credential`** embeds a `rsh_base::CapturedCredential`. For pre-authentication it uses `ChallengeResponse { scheme: "kerberos-pa-enc-timestamp-<etype>", challenge: salt, response: cipher, crackable }`. The verdict is one of `Verified`, `Wrong`, `PolicyRejected`, `PolicyAcceptedWithoutKey`, `UnknownPrincipal`, `Probe` or `Skewed`.
 - New credential verdicts: `PasswordChange` (the new password of a kpasswd request, `kpasswd-new-password`, clear text) and `CertificateOffered` (each PKINIT certificate as `PublicKey { algorithm: "x509:<oid>", fingerprint_sha256, blob }`).
-- `TicketIssued` carries the ticket `fingerprint`; `TicketPresented` (also emitted for FAST armor tickets) and `Kpasswd` carry `issued`, the store's record of the issuing session. `Kpasswd` also has `client`, `target`, `password_captured`, `answered_with_priv`. Request padata details now include `fast_armored` and `pk_as_req` (certificate subjects, issuers, serials, UPNs, AuthPack fields).
+- `Extension` also reports `fast` (each armoured request; `honoured` says whether the armor opened), `cross_realm_referral`, and `pkinit` (subject, issuer, serial, UPNs and addresses of each certificate offered). `TicketIssued` can be of kind `Referral`. Inside FAST, pre-authentication is captured as `kerberos-pa-encrypted-challenge` (no crackable line: its key is mixed with the armor key).
+- `TicketIssued` carries the ticket `fingerprint`; `TicketPresented` (also emitted for FAST armor tickets) and `Kpasswd` carry `issued`, the store's record of the issuing session. `Kpasswd` also has `client`, `target`, `password_captured`, `answered_with_priv`. A rejected ticket says why (`TicketRejection`, `NotYetValid` included). Request padata details include `fast_armored` and `pk_as_req` (certificate subjects, issuers, serials, UPNs, AuthPack fields).
 - **`Honeytoken`** reports `AsRepIssued`, `ServiceTicketIssued` or `PasswordUsed`, with the token id. It is emitted only when the bytes were actually sent.
 
 Crackable lines use the hashcat-style families `$krb5pa$`, `$krb5asrep$` and `$krb5tgs$`, for RC4 and AES. Fields are escaped as `\xNN` for `$ : * @ \` and non-printable characters.
 
 ## What is verified, and what is assumed
 
-**Verified**
-- Crypto against the published vectors of RFC 3961 (n-fold), RFC 3962 (PBKDF2 string-to-key, AES-CTS), RFC 8009 (key derivation, string-to-key, encryption and checksums) and RFC 4757 (RC4-HMAC). See `tests/crypto_vectors.rs`.
-- The DER PrincipalName encoding against a hand-checked RFC 4120 encoding.
-- Interoperability with **MIT Kerberos 1.22.4 client tools** (alpine 3.23 `krb5`) in `tests/docker_mit.rs`:
-  - `kinit` with a wrong password is refused ("Password incorrect").
-  - `kinit` with the honey password gets a TGT, shown by `klist -e` as aes256-sha384.
-  - `kvno` for the bait SPN gets a service ticket (kvno 5).
-  - A keytab of the planted password opens that ticket ("keytab entry valid"), and a keytab of any other password does not.
-  - A keyless SPN is refused.
-  - The default configuration made MIT use UDP. A second run with `udp_preference_limit = 1` repeats `kinit` and `kvno` over TCP.
-  - A decoy with `max_amplification_percent: 100` answers MIT's UDP request with `response_too_big`. MIT then retries over TCP and gets its TGT: the real-client fallback.
+**Verified against published vectors** (`tests/crypto_vectors.rs`): RFC 3961 n-fold, RFC 3962 string-to-key and AES-CTS, RFC 8009, RFC 4757. The pseudo-random function and KRB-FX-CF2 of all five types match answers generated by MIT libkrb5 1.22.5 (`tests/fixtures/mit-1.22.5-prf-cf2.json`).
+
+**Verified against MIT Kerberos 1.22.5 client tools** (`tests/docker_mit.rs`, alpine 3.23): wrong password refused; `kinit`, `klist`, `kvno` with the honey account over UDP and TCP; the planted password's keytab opens the service ticket and no other does; a keyless SPN is refused; `response_too_big` makes MIT fall back to TCP.
+
+**Verified against the reference container** (`tests/docker_ref.rs`, alpine 3.24.4: MIT 1.22.5, Samba 4.23.14 `ndrdump`, OpenSSL 3.5):
+
+- PAC: MIT libkrb5 (`krb5_kdc_verify_ticket`, `krb5_pac_verify`) accepts the server, KDC, ticket and full signatures of a TGS-issued and an AS-issued service ticket, and the TGT's two signatures; with a wrong KDC key it refuses. `ndrdump krb5pac` decodes logon info, client info, UPN and DNS information, attributes, requestor SID and the four signatures with the expected values. `kinit --no-request-pac` gets no PAC.
+- FAST: `kinit -T` with an armor cache of this decoy succeeds (encrypted challenge, cookie, strengthen key, finished checksum), a wrong password is refused, and `kvno` armours its TGS request.
+- kpasswd: `kpasswd` reports "Password changed." for the persona's success and prints the persona's text for a failure; `krb5_set_password` (version 0xFF80) is accepted. The new password and the set target are captured.
+- PKINIT: `kinit -X X509_user_identity=…` offers its certificate, which is captured (its digest equals OpenSSL's) with its subject, issuer and UPN, and refused.
+- Referrals: MIT follows the referral ticket to the second realm; a keytab of the planted trust key opens it.
+- The password-change ticket: a MIT 1.22.5 KDC and the engine (with the `kpasswd.ticket` values above) give the same eight results to the same MIT client steps: the AS issues it for 300 s; a TGS request for it is refused with error 12; a user with an expired password gets it, changes the password with `kpasswd`, and is told "expired" for a TGT.
+
+**Verified without a reference** (`tests/protocol.rs`, `tests/transport.rs`): armor refusals; every altered bit of a PAC is noticed, and the full signature is checked by itself (outer signatures remade after the alteration); tickets and the TGT's PAC survive a restart through a `TicketStore`; an altered sealed blob is replaced; a ticket-granting ticket is refused by kpasswd; the last window of a flood is reported by `handle_timeout`.
 
 **Assumed (not checked against a real KDC)**
 - The fixture personas are illustrative and invented. No real product's behaviour (error codes per situation, ordering, e-data, flags, texts, timings) has been captured yet.
-- The crackable line formats are believed to match hashcat and john. No cracker was run against them; they were only recomputed in tests.
-- These engine choices are fixed in code:
-  - Postdating is answered with `bad_option`.
-  - Pre-authentication with an etype the principal lacks gives `preauth_failed` plus a `PreauthEtype` anomaly.
-  - Renewal issues a fresh session key.
-  - The TGS-REP enc-part kvno is the kvno of the TGS principal.
-  - A `till` of 0 or less means infinite.
-  - An end time at or before now gives `never_valid`.
-- kpasswd: a "verified" request is one whose ticket decrypts with this decoy's TGT key. The reply is always an error.
+- No Windows client has been tried: PAC contents, the KDC signature key choice (the first supported type's key) and the referral behaviour follow the specifications and MIT.
+- The crackable line formats are believed to match hashcat and john. No cracker was run against them.
+- These engine choices are fixed in code: postdating is `bad_option`; pre-authentication with an etype the principal lacks is `preauth_failed`; renewal issues a fresh session key; the TGS-REP enc-part kvno is the TGS principal's; a `till` of 0 or less means infinite; an end time at or before now is `never_valid`.
 
 ## Known gaps
 
-- No cross-realm trust or postdated tickets. FAST and PKINIT are parsed, captured and answered with a persona outcome, but never completed: the FAST request is not decrypted (no KRB-FX-CF2 armor key) and no PA-PK-AS-REP is built.
-- The PAC has no ticket signature (type 16), full PAC checksum (type 19) or claims buffers built by the engine (claims can be planted as `raw`). The TGS rebuilds the PAC from the directory instead of copying the TGT's.
-- None of this round's additions (PAC, ticket store, kpasswd change, FAST/PKINIT parsing, aggregated rate events) has tests yet; the PAC NDR layout and the kpasswd reply keying are written from the specifications, unverified against a Windows or MIT client.
-- No reply over TCP for a request that arrived over UDP, other than the client retrying after `response_too_big`.
-- Persistence needs a durable `TicketStore` from the caller; the shipped `MemoryTicketStore` keeps nothing across restarts. An aggregation window's summary is reported on the next datagram after the window ends, so the last window of a flood stays unreported until traffic resumes.
+- Referrals are issued, but a referral ticket from another realm is not accepted: there is no inbound cross-realm trust. No postdated tickets.
+- PKINIT is recorded and answered with a persona outcome, never completed (no PA-PK-AS-REP). FAST is completed only with an armor ticket of this decoy; anonymous PKINIT armor is not.
+- The PAC has no claims buffers built by the engine (claims can be planted as `raw`).
 - No personas have been captured from real Active Directory or MIT/Heimdal KDCs yet. The persona format is designed to hold them (see `docs/`).
+- Persistence needs a durable `TicketStore` from the caller; the shipped `MemoryTicketStore` keeps nothing across restarts.
 
 ## Tests
 
-Run `cargo test` in this directory. The suites are unit, `codec`, `crypto_vectors`, `persona`, `exchanges`, `outcomes`, `safety`, `transport`, `fuzz` (proptest on both transports) and `docker_mit`.
+Run `cargo test` in this directory. The suites are unit, `codec`, `crypto_vectors`, `persona`, `exchanges`, `outcomes`, `protocol`, `safety`, `transport`, `fuzz` (property tests on both transports and on the inner parsers), `docker_mit` and `docker_ref`.
 
-`docker_mit` skips without Docker or the image. Build the image once with `docker build -t rsh-proto-kerberos-mitkrb5:1 crates/rsh-proto-kerberos/tests/docker`. The containers are named `rsh-proto-kerberos-mit-<pid>`, run with `--rm --memory 128m`, and the test needs no internet.
+The two Docker suites skip without Docker or their image; they need no internet at test time. Build the images once (rebuild an older `rsh-proto-kerberos-ref:1`: the KDC comparison needs `krb5-server`, and skips without it):
+
+```sh
+docker build -t rsh-proto-kerberos-mitkrb5:1 crates/rsh-proto-kerberos/tests/docker
+docker build -t rsh-proto-kerberos-ref:1 crates/rsh-proto-kerberos/tests/docker/ref
+```
+
+Containers are named `rsh-proto-kerberos-<test>-<pid>` and run with `--rm`, a memory limit and, on Linux, `--network host` so that they reach the loopback listeners (the container holding the MIT KDC has `--network none`). One runs at a time.

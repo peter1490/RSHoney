@@ -15,7 +15,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::dn;
-use crate::schema::{Schema, SchemaDescriptor, SchemaError, Syntax};
+use crate::schema::{OBJECT_CLASS_KEY, Schema, SchemaDescriptor, SchemaError, Syntax};
 use crate::values::ValueSpec;
 
 /// Identifier of an entry inside one store (load order).
@@ -24,7 +24,7 @@ pub type EntryId = u32;
 /// Most entries a [`MemDirectory`] accepts.
 pub const MAX_ENTRIES: usize = 2_000_000;
 /// Most nodes visited when computing one transitive constructed attribute.
-pub const MAX_TRANSITIVE_NODES: usize = 10_000;
+pub(crate) const MAX_TRANSITIVE_NODES: usize = 10_000;
 
 /// One attribute value, optionally marked as a honeytoken.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -509,13 +509,31 @@ impl MemDirectoryBuilder {
                 dir.backlinks.insert(ri, map);
             }
         }
-        // Indexes.
+        // Indexes. They hold what an entry stores, and an index may only narrow a search: an
+        // attribute that has constructed values as well is not indexed.
         for key in self.index_keys {
+            if dir
+                .constructed
+                .iter()
+                .any(|r| dir.schema.canonical(r.attribute()) == key)
+            {
+                continue;
+            }
             let mut idx: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
             for (i, e) in dir.entries.iter().enumerate() {
                 if let Some(a) = e.get(&key) {
-                    for v in &a.values {
-                        if let Some(nv) = dir.schema.normalize(&key, &v.bytes) {
+                    let listed: Vec<&[u8]> = a.values.iter().map(|v| &*v.bytes).collect();
+                    // An entry has the superclasses of its classes, listed or not.
+                    let implied = if key == OBJECT_CLASS_KEY {
+                        dir.schema.implied_classes(&listed)
+                    } else {
+                        Vec::new()
+                    };
+                    for v in listed
+                        .into_iter()
+                        .chain(implied.iter().map(|c| c.as_bytes()))
+                    {
+                        if let Some(nv) = dir.schema.normalize(&key, v) {
                             let list = idx.entry(nv).or_default();
                             if list.last() != Some(&(i as u32)) {
                                 list.push(i as u32);

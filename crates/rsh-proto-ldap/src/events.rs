@@ -7,12 +7,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use rsh_base::{
-    AuthDecision, AuthPolicy, CapturedCredential, ConnInfo, TlsSummary, TlsUpgrader,
-    TokenExchangeFactory,
+    AuthDecision, AuthPolicy, CapturedCredential, ConnInfo, MessageProtection, TlsSummary,
+    TlsUpgrader, TokenExchangeFactory,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::ber::Deviation;
+use crate::binding::ChannelBinding;
 use crate::filter::Filter;
 use crate::msg::{Control, PartialAttribute};
 use crate::octets::Octets;
@@ -90,6 +91,12 @@ pub struct BindEvent {
     /// DN of the directory entry the name resolved to.
     pub entry_dn: Option<String>,
     pub tls: bool,
+    /// What this request's token says about channel binding, when it says anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_binding: Option<ChannelBinding>,
+    /// The security layer this bind negotiated: what follows is signed or sealed.
+    #[serde(default)]
+    pub layer: Option<MessageProtection>,
 }
 
 /// Facts about one search: enough to tell what the client learnt.
@@ -150,6 +157,12 @@ pub struct WriteEvent {
     pub outcome: Outcome,
     pub result_code: i64,
     pub principal: Option<String>,
+    /// Request controls as received.
+    #[serde(default)]
+    pub controls: Vec<Control>,
+    /// Attributes the schema calls sensitive that a pre-read or post-read disclosed.
+    #[serde(default)]
+    pub sensitive_attributes: BTreeSet<String>,
 }
 
 /// One thing that happened on a connection.
@@ -313,6 +326,11 @@ pub trait LdapHandler: Send + Sync + 'static {
     fn token_exchange(&self) -> Option<&dyn TokenExchangeFactory>;
     /// TLS for StartTLS (`None`: not offered).
     fn tls_upgrader(&self) -> Option<&dyn TlsUpgrader>;
+    /// The `tls-server-end-point` hash (RFC 5929) of the certificate presented to this
+    /// connection, to judge channel-binding tokens against (`None`: not judged).
+    fn tls_server_end_point(&self, _conn: &ConnInfo) -> Option<Vec<u8>> {
+        None
+    }
     /// Per-principal write overlay shared across connections (`None`: writes refused).
     fn overlay(&self) -> Option<&WriteOverlay>;
     /// Enumeration-shape table (`None`: no recognition).
@@ -328,6 +346,7 @@ pub struct BasicHandler {
     auth: Arc<dyn AuthPolicy>,
     tokens: Option<Arc<dyn TokenExchangeFactory>>,
     tls: Option<Arc<dyn TlsUpgrader>>,
+    tls_end_point: Option<Vec<u8>>,
     overlay: Option<Arc<WriteOverlay>>,
     shapes: Option<Arc<EnumerationShapes>>,
     sink: EventSink,
@@ -352,6 +371,7 @@ impl BasicHandler {
             auth,
             tokens: None,
             tls: None,
+            tls_end_point: None,
             overlay: None,
             shapes: None,
             sink: Arc::new(|_, _| {}),
@@ -367,6 +387,13 @@ impl BasicHandler {
     /// Offers StartTLS.
     pub fn with_tls(mut self, t: Arc<dyn TlsUpgrader>) -> Self {
         self.tls = Some(t);
+        self
+    }
+
+    /// Judges channel-binding tokens against `hash`, the `tls-server-end-point` hash of the
+    /// certificate the decoy presents.
+    pub fn with_tls_server_end_point(mut self, hash: Vec<u8>) -> Self {
+        self.tls_end_point = Some(hash);
         self
     }
 
@@ -396,6 +423,10 @@ impl LdapHandler for BasicHandler {
 
     fn directory(&self) -> &dyn DirectoryStore {
         self.directory.as_ref()
+    }
+
+    fn tls_server_end_point(&self, _conn: &ConnInfo) -> Option<Vec<u8>> {
+        self.tls_end_point.clone()
     }
 
     fn auth_policy(&self) -> &dyn AuthPolicy {

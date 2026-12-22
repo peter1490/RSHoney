@@ -3,7 +3,8 @@
 # directory: entries and attribute order from scenario admin-dump (bound as the rootDN), the
 # subschema entry from schema-star-plus, and the schema below parsed from that entry's
 # attributeTypes, objectClasses and matchingRules values. Syntax, equality, ordering and
-# substring support follow each type's EQUALITY/ORDERING/SUBSTR/SYNTAX (inherited through SUP).
+# substring support follow each type's EQUALITY/ORDERING/SUBSTR/SYNTAX (inherited through SUP);
+# `sup` is the SUP of the type itself.
 # Persona values are those of the fictional lab persona Northwind Trading.
 schema:
   default_syntax: case_ignore
@@ -40,14 +41,14 @@ schema:
     - { name: "dynamicSubtrees", oid: "1.3.6.1.4.1.1466.101.119.4", syntax: dn, operational: true, no_user_modification: true, equality: false, ordering: false, substrings: false }
     - { name: "distinguishedName", oid: "2.5.4.49", syntax: dn, ordering: false, substrings: false }
     - { name: "name", oid: "2.5.4.41", syntax: case_ignore, ordering: false }
-    - { name: "cn", aliases: ["commonName"], oid: "2.5.4.3", syntax: case_ignore, ordering: false }
+    - { name: "cn", aliases: ["commonName"], oid: "2.5.4.3", sup: "name", syntax: case_ignore, ordering: false }
     - { name: "uid", aliases: ["userid"], oid: "0.9.2342.19200300.100.1.1", syntax: case_ignore, ordering: false }
     - { name: "uidNumber", oid: "1.3.6.1.1.1.1.0", syntax: integer, single_valued: true, substrings: false }
     - { name: "gidNumber", oid: "1.3.6.1.1.1.1.1", syntax: integer, single_valued: true, substrings: false }
     - { name: "userPassword", oid: "2.5.4.35", syntax: octet, sensitive: true, password: plain, ordering: false, substrings: false }
     - { name: "labeledURI", oid: "1.3.6.1.4.1.250.1.57", syntax: case_exact, ordering: false, substrings: false }
     - { name: "description", oid: "2.5.4.13", syntax: case_ignore, ordering: false }
-    - { name: "seeAlso", oid: "2.5.4.34", syntax: dn, ordering: false, substrings: false }
+    - { name: "seeAlso", oid: "2.5.4.34", sup: "distinguishedName", syntax: dn, ordering: false, substrings: false }
     - { name: "pKCS8PrivateKey", oid: "1.3.6.1.4.1.4203.666.1.60", syntax: case_ignore, ordering: false, substrings: false }
     - { name: "pwdLastSuccess", oid: "1.3.6.1.4.1.42.2.27.8.1.29", syntax: generalized_time, single_valued: true, operational: true, no_user_modification: true, substrings: false }
     - { name: "olcConfigFile", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.78", syntax: case_exact, single_valued: true, ordering: false, substrings: false }
@@ -65,7 +66,7 @@ schema:
     - { name: "olcConcurrency", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.10", syntax: integer, single_valued: true, ordering: false, substrings: false }
     - { name: "olcConnMaxPending", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.11", syntax: integer, single_valued: true, ordering: false, substrings: false }
     - { name: "olcConnMaxPendingAuth", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.12", syntax: integer, single_valued: true, ordering: false, substrings: false }
-    - { name: "olcDatabase", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.13", syntax: case_ignore, single_valued: true, ordering: false, substrings: false }
+    - { name: "olcDatabase", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.13", sup: "olcBackend", syntax: case_ignore, single_valued: true, ordering: false, substrings: false }
     - { name: "olcDefaultSearchBase", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.14", syntax: dn, single_valued: true, ordering: false, substrings: false }
     - { name: "olcDisabled", oid: "1.3.6.1.4.1.4203.1.12.2.3.2.0.21", syntax: boolean, single_valued: true, ordering: false, substrings: false }
     - { name: "olcDisallows", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.15", syntax: case_ignore, ordering: false, substrings: false }
@@ -74,7 +75,7 @@ schema:
     - { name: "olcGentleHUP", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.17", syntax: boolean, single_valued: true, ordering: false, substrings: false }
     - { name: "olcHidden", oid: "1.3.6.1.4.1.4203.1.12.2.3.2.0.17", syntax: boolean, single_valued: true, ordering: false, substrings: false }
     - { name: "olcIdleTimeout", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.18", syntax: integer, single_valued: true, ordering: false, substrings: false }
-    - { name: "olcInclude", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.19", syntax: case_exact, ordering: false, substrings: false }
+    - { name: "olcInclude", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.19", sup: "labeledURI", syntax: case_exact, ordering: false, substrings: false }
     - { name: "olcIndexHash64", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.94", syntax: boolean, single_valued: true, ordering: false, substrings: false }
     - { name: "olcIndexSubstrIfMinLen", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.20", syntax: integer, single_valued: true, ordering: false, substrings: false }
     - { name: "olcIndexSubstrIfMaxLen", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.21", syntax: integer, single_valued: true, ordering: false, substrings: false }
@@ -101,15 +102,15 @@ schema:
     - { name: "olcMonitoring", oid: "1.3.6.1.4.1.4203.1.12.2.3.2.0.18", syntax: boolean, single_valued: true, ordering: false, substrings: false }
     - { name: "olcObjectClasses", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.32", syntax: case_ignore, ordering: false }
     - { name: "olcObjectIdentifier", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.33", syntax: case_ignore, ordering: false }
-    - { name: "olcOverlay", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.34", syntax: case_ignore, single_valued: true, ordering: false, substrings: false }
+    - { name: "olcOverlay", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.34", sup: "olcDatabase", syntax: case_ignore, single_valued: true, ordering: false, substrings: false }
     - { name: "olcPasswordCryptSaltFormat", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.35", syntax: case_ignore, single_valued: true, ordering: false, substrings: false }
     - { name: "olcPasswordHash", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.36", syntax: case_ignore, ordering: false, substrings: false }
     - { name: "olcPidFile", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.37", syntax: case_exact, single_valued: true, ordering: false, substrings: false }
     - { name: "olcPlugin", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.38", syntax: case_ignore, ordering: false, substrings: false }
     - { name: "olcPluginLogFile", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.39", syntax: case_exact, single_valued: true, ordering: false, substrings: false }
     - { name: "olcReadOnly", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.40", syntax: boolean, single_valued: true, ordering: false, substrings: false }
-    - { name: "olcReferral", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.41", syntax: case_exact, single_valued: true, ordering: false, substrings: false }
-    - { name: "olcReplica", oid: "1.3.6.1.4.1.4203.1.12.2.3.2.0.7", syntax: case_ignore, ordering: false, substrings: false }
+    - { name: "olcReferral", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.41", sup: "labeledURI", syntax: case_exact, single_valued: true, ordering: false, substrings: false }
+    - { name: "olcReplica", oid: "1.3.6.1.4.1.4203.1.12.2.3.2.0.7", sup: "labeledURI", syntax: case_ignore, ordering: false, substrings: false }
     - { name: "olcReplicaArgsFile", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.43", syntax: case_ignore, single_valued: true, equality: false, ordering: false, substrings: false }
     - { name: "olcReplicaPidFile", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.44", syntax: case_ignore, single_valued: true, equality: false, ordering: false, substrings: false }
     - { name: "olcReplicationInterval", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.45", syntax: integer, single_valued: true, equality: false, ordering: false, substrings: false }
@@ -159,7 +160,7 @@ schema:
     - { name: "olcTLSProtocolMin", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.87", syntax: case_exact, single_valued: true, ordering: false, substrings: false }
     - { name: "olcToolThreads", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.80", syntax: integer, single_valued: true, ordering: false, substrings: false }
     - { name: "olcUpdateDN", oid: "1.3.6.1.4.1.4203.1.12.2.3.2.0.12", syntax: dn, single_valued: true, ordering: false, substrings: false }
-    - { name: "olcUpdateRef", oid: "1.3.6.1.4.1.4203.1.12.2.3.2.0.13", syntax: case_ignore, ordering: false, substrings: false }
+    - { name: "olcUpdateRef", oid: "1.3.6.1.4.1.4203.1.12.2.3.2.0.13", sup: "labeledURI", syntax: case_ignore, ordering: false, substrings: false }
     - { name: "olcWriteTimeout", oid: "1.3.6.1.4.1.4203.1.12.2.3.0.88", syntax: integer, single_valued: true, ordering: false, substrings: false }
     - { name: "olcDbDirectory", oid: "1.3.6.1.4.1.4203.1.12.2.3.2.0.1", syntax: case_ignore, single_valued: true, ordering: false, substrings: false }
     - { name: "olcBkMdbIdlExp", oid: "1.3.6.1.4.1.4203.1.12.2.3.1.12.1", syntax: integer, single_valued: true, ordering: false, substrings: false }
@@ -175,15 +176,15 @@ schema:
     - { name: "olcDbRtxnSize", oid: "1.3.6.1.4.1.4203.1.12.2.3.2.12.5", syntax: integer, single_valued: true, ordering: false, substrings: false }
     - { name: "olcDbSearchStack", oid: "1.3.6.1.4.1.4203.1.12.2.3.2.1.9", syntax: integer, single_valued: true, ordering: false, substrings: false }
     - { name: "knowledgeInformation", oid: "2.5.4.2", syntax: case_ignore, ordering: false, substrings: false }
-    - { name: "sn", aliases: ["surname"], oid: "2.5.4.4", syntax: case_ignore, ordering: false }
+    - { name: "sn", aliases: ["surname"], oid: "2.5.4.4", sup: "name", syntax: case_ignore, ordering: false }
     - { name: "serialNumber", oid: "2.5.4.5", syntax: case_ignore, ordering: false }
-    - { name: "c", aliases: ["countryName"], oid: "2.5.4.6", syntax: case_ignore, single_valued: true, ordering: false }
-    - { name: "l", aliases: ["localityName"], oid: "2.5.4.7", syntax: case_ignore, ordering: false }
-    - { name: "st", aliases: ["stateOrProvinceName"], oid: "2.5.4.8", syntax: case_ignore, ordering: false }
+    - { name: "c", aliases: ["countryName"], oid: "2.5.4.6", sup: "name", syntax: case_ignore, single_valued: true, ordering: false }
+    - { name: "l", aliases: ["localityName"], oid: "2.5.4.7", sup: "name", syntax: case_ignore, ordering: false }
+    - { name: "st", aliases: ["stateOrProvinceName"], oid: "2.5.4.8", sup: "name", syntax: case_ignore, ordering: false }
     - { name: "street", aliases: ["streetAddress"], oid: "2.5.4.9", syntax: case_ignore, ordering: false }
-    - { name: "o", aliases: ["organizationName"], oid: "2.5.4.10", syntax: case_ignore, ordering: false }
-    - { name: "ou", aliases: ["organizationalUnitName"], oid: "2.5.4.11", syntax: case_ignore, ordering: false }
-    - { name: "title", oid: "2.5.4.12", syntax: case_ignore, ordering: false }
+    - { name: "o", aliases: ["organizationName"], oid: "2.5.4.10", sup: "name", syntax: case_ignore, ordering: false }
+    - { name: "ou", aliases: ["organizationalUnitName"], oid: "2.5.4.11", sup: "name", syntax: case_ignore, ordering: false }
+    - { name: "title", oid: "2.5.4.12", sup: "name", syntax: case_ignore, ordering: false }
     - { name: "searchGuide", oid: "2.5.4.14", syntax: case_ignore, equality: false, ordering: false, substrings: false }
     - { name: "businessCategory", oid: "2.5.4.15", syntax: case_ignore, ordering: false }
     - { name: "postalAddress", oid: "2.5.4.16", syntax: case_ignore, ordering: false }
@@ -196,22 +197,22 @@ schema:
     - { name: "facsimileTelephoneNumber", aliases: ["fax"], oid: "2.5.4.23", syntax: case_ignore, equality: false, ordering: false, substrings: false }
     - { name: "x121Address", oid: "2.5.4.24", syntax: numeric, ordering: false }
     - { name: "internationaliSDNNumber", oid: "2.5.4.25", syntax: numeric, ordering: false }
-    - { name: "registeredAddress", oid: "2.5.4.26", syntax: case_ignore, ordering: false }
+    - { name: "registeredAddress", oid: "2.5.4.26", sup: "postalAddress", syntax: case_ignore, ordering: false }
     - { name: "destinationIndicator", oid: "2.5.4.27", syntax: case_ignore, ordering: false }
     - { name: "preferredDeliveryMethod", oid: "2.5.4.28", syntax: case_ignore, single_valued: true, equality: false, ordering: false, substrings: false }
     - { name: "presentationAddress", oid: "2.5.4.29", syntax: octet, single_valued: true, ordering: false, substrings: false }
     - { name: "supportedApplicationContext", oid: "2.5.4.30", syntax: case_ignore, ordering: false, substrings: false }
-    - { name: "member", oid: "2.5.4.31", syntax: dn, ordering: false, substrings: false }
-    - { name: "owner", oid: "2.5.4.32", syntax: dn, ordering: false, substrings: false }
-    - { name: "roleOccupant", oid: "2.5.4.33", syntax: dn, ordering: false, substrings: false }
+    - { name: "member", oid: "2.5.4.31", sup: "distinguishedName", syntax: dn, ordering: false, substrings: false }
+    - { name: "owner", oid: "2.5.4.32", sup: "distinguishedName", syntax: dn, ordering: false, substrings: false }
+    - { name: "roleOccupant", oid: "2.5.4.33", sup: "distinguishedName", syntax: dn, ordering: false, substrings: false }
     - { name: "userCertificate", oid: "2.5.4.36", syntax: octet, ordering: false, substrings: false }
     - { name: "cACertificate", oid: "2.5.4.37", syntax: octet, ordering: false, substrings: false }
     - { name: "authorityRevocationList", oid: "2.5.4.38", syntax: case_ignore, equality: false, ordering: false, substrings: false }
     - { name: "certificateRevocationList", oid: "2.5.4.39", syntax: case_ignore, equality: false, ordering: false, substrings: false }
     - { name: "crossCertificatePair", oid: "2.5.4.40", syntax: case_ignore, equality: false, ordering: false, substrings: false }
-    - { name: "givenName", aliases: ["gn"], oid: "2.5.4.42", syntax: case_ignore, ordering: false }
-    - { name: "initials", oid: "2.5.4.43", syntax: case_ignore, ordering: false }
-    - { name: "generationQualifier", oid: "2.5.4.44", syntax: case_ignore, ordering: false }
+    - { name: "givenName", aliases: ["gn"], oid: "2.5.4.42", sup: "name", syntax: case_ignore, ordering: false }
+    - { name: "initials", oid: "2.5.4.43", sup: "name", syntax: case_ignore, ordering: false }
+    - { name: "generationQualifier", oid: "2.5.4.44", sup: "name", syntax: case_ignore, ordering: false }
     - { name: "x500UniqueIdentifier", oid: "2.5.4.45", syntax: octet, ordering: false, substrings: false }
     - { name: "dnQualifier", oid: "2.5.4.46", syntax: case_ignore }
     - { name: "enhancedSearchGuide", oid: "2.5.4.47", syntax: case_ignore, equality: false, ordering: false, substrings: false }
@@ -220,8 +221,8 @@ schema:
     - { name: "houseIdentifier", oid: "2.5.4.51", syntax: case_ignore, ordering: false }
     - { name: "supportedAlgorithms", oid: "2.5.4.52", syntax: case_ignore, equality: false, ordering: false, substrings: false }
     - { name: "deltaRevocationList", oid: "2.5.4.53", syntax: case_ignore, equality: false, ordering: false, substrings: false }
-    - { name: "dmdName", oid: "2.5.4.54", syntax: case_ignore, ordering: false }
-    - { name: "pseudonym", oid: "2.5.4.65", syntax: case_ignore, ordering: false }
+    - { name: "dmdName", oid: "2.5.4.54", sup: "name", syntax: case_ignore, ordering: false }
+    - { name: "pseudonym", oid: "2.5.4.65", sup: "name", syntax: case_ignore, ordering: false }
     - { name: "mail", aliases: ["rfc822Mailbox"], oid: "0.9.2342.19200300.100.1.3", syntax: case_ignore, ordering: false }
     - { name: "dc", aliases: ["domainComponent"], oid: "0.9.2342.19200300.100.1.25", syntax: case_ignore, single_valued: true, ordering: false }
     - { name: "associatedDomain", oid: "0.9.2342.19200300.100.1.37", syntax: case_ignore, ordering: false }
@@ -281,7 +282,7 @@ schema:
     - { name: "memberNisNetgroup", oid: "1.3.6.1.1.1.1.13", syntax: case_exact, ordering: false }
     - { name: "nisNetgroupTriple", oid: "1.3.6.1.1.1.1.14", syntax: case_ignore, equality: false, ordering: false, substrings: false }
     - { name: "ipServicePort", oid: "1.3.6.1.1.1.1.15", syntax: integer, single_valued: true, ordering: false, substrings: false }
-    - { name: "ipServiceProtocol", oid: "1.3.6.1.1.1.1.16", syntax: case_ignore, ordering: false }
+    - { name: "ipServiceProtocol", oid: "1.3.6.1.1.1.1.16", sup: "name", syntax: case_ignore, ordering: false }
     - { name: "ipProtocolNumber", oid: "1.3.6.1.1.1.1.17", syntax: integer, single_valued: true, ordering: false, substrings: false }
     - { name: "oncRpcNumber", oid: "1.3.6.1.1.1.1.18", syntax: integer, single_valued: true, ordering: false, substrings: false }
     - { name: "ipHostNumber", oid: "1.3.6.1.1.1.1.19", syntax: case_ignore, ordering: false, substrings: false }
@@ -290,7 +291,7 @@ schema:
     - { name: "macAddress", oid: "1.3.6.1.1.1.1.22", syntax: case_ignore, ordering: false, substrings: false }
     - { name: "bootParameter", oid: "1.3.6.1.1.1.1.23", syntax: case_ignore, equality: false, ordering: false, substrings: false }
     - { name: "bootFile", oid: "1.3.6.1.1.1.1.24", syntax: case_exact, ordering: false, substrings: false }
-    - { name: "nisMapName", oid: "1.3.6.1.1.1.1.26", syntax: case_ignore, ordering: false }
+    - { name: "nisMapName", oid: "1.3.6.1.1.1.1.26", sup: "name", syntax: case_ignore, ordering: false }
     - { name: "nisMapEntry", oid: "1.3.6.1.1.1.1.27", syntax: case_exact, single_valued: true, ordering: false }
     - { name: "carLicense", oid: "2.16.840.1.113730.3.1.1", syntax: case_ignore, ordering: false }
     - { name: "departmentNumber", oid: "2.16.840.1.113730.3.1.2", syntax: case_ignore, ordering: false }

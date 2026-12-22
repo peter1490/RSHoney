@@ -206,6 +206,7 @@ referrals:
   outside: { mode: no_such_object }
 writes:
   mode: overlay
+  access: { denied: insufficient_access, rules: [ { who: [anyone] } ] }
   anonymous: anonymous_denied
   max_entries_per_principal: 8
   max_bytes_per_principal: 65536

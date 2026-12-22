@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::dn::Dn;
 use crate::filter::{Ava, Extensible, Filter, SubstringPart, Substrings};
-use crate::schema::{self, RuleKind, Schema, Syntax, base_name};
+use crate::overlay::{OverlayEntry, PrincipalView, Sight, ViewCache, constructed_in_view};
+use crate::schema::{self, OBJECT_CLASS_KEY, RuleKind, Schema, Syntax, base_name};
 use crate::store::{DirectoryStore, Entry, EntryId};
 
 /// Three-valued filter result.
@@ -34,13 +35,25 @@ impl Tri {
 }
 
 /// How an assertion on an attribute the schema does not know evaluates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnknownEval {
     Undefined,
     False,
     /// Compare under the schema's default syntax, as for a known attribute.
+    #[default]
     Evaluate,
+}
+
+/// Attribute description options. The directory does not store them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributeOptions {
+    /// Ignored: the description names the attribute.
+    #[default]
+    Ignored,
+    /// A description with options names no values (filters, compare, attribute lists).
+    Distinct,
 }
 
 /// Matching behaviour as data. Persona section `matching`.
@@ -62,11 +75,53 @@ pub struct MatchingPolicy {
     pub max_chain_depth: u32,
     /// Maximum entries visited by one in-chain match.
     pub max_chain_nodes: u32,
+    /// Equality assertions on objectClass naming a class the schema does not define (only
+    /// where the schema defines classes). Undefined stays Undefined under NOT.
+    #[serde(default)]
+    pub unknown_object_class: UnknownEval,
+    /// What an attribute description with options (`cn;lang-en`) names.
+    #[serde(default)]
+    pub attribute_options: AttributeOptions,
 }
 
 /// The work budget ran out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exhausted;
+
+/// The work done for one request, against its step budget. Once over it, it stays over.
+#[derive(Debug)]
+pub(crate) struct Meter {
+    used: Cell<u64>,
+    max: u64,
+}
+
+impl Meter {
+    pub(crate) fn new(max: u64) -> Self {
+        Self {
+            used: Cell::new(0),
+            max,
+        }
+    }
+
+    pub(crate) fn charge(&self, n: u64) -> Result<(), Exhausted> {
+        let used = self.used.get().saturating_add(n);
+        self.used.set(used);
+        if used > self.max {
+            Err(Exhausted)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Charges the handling of one value: a step, and one more for every 256 bytes of it.
+    pub(crate) fn value(&self, v: &[u8]) -> Result<(), Exhausted> {
+        self.charge(1 + v.len() as u64 / 256)
+    }
+
+    pub(crate) fn used(&self) -> u64 {
+        self.used.get()
+    }
+}
 
 /// An entry as seen by the evaluator: a stored entry (with id, so constructed attributes
 /// apply) or an overlay/root entry without one.
@@ -88,8 +143,9 @@ pub struct Evaluator<'a> {
     /// Canonical keys hidden from the requester on a given entry (self-only attributes).
     pub entry_hidden: Option<&'a EntryHiddenFn<'a>>,
     pub now: SystemTime,
-    steps: Cell<u64>,
-    max_steps: u64,
+    overlay: Option<&'a PrincipalView>,
+    cache: ViewCache,
+    meter: Meter,
 }
 
 impl<'a> Evaluator<'a> {
@@ -105,10 +161,19 @@ impl<'a> Evaluator<'a> {
             policy,
             hidden,
             entry_hidden: None,
+            overlay: None,
             now,
-            steps: Cell::new(0),
-            max_steps,
+            cache: ViewCache::default(),
+            meter: Meter::new(max_steps),
         }
+    }
+
+    /// Matches as the principal with this write overlay sees the directory: constructed
+    /// values follow its writes.
+    pub fn with_overlay(mut self, view: Option<&'a PrincipalView>) -> Self {
+        self.overlay = view;
+        self.cache = ViewCache::default();
+        self
     }
 
     /// Adds a per-entry hiding rule.
@@ -123,7 +188,7 @@ impl<'a> Evaluator<'a> {
 
     /// Steps used so far.
     pub fn steps(&self) -> u64 {
-        self.steps.get()
+        self.meter.used()
     }
 
     fn schema(&self) -> &Schema {
@@ -131,13 +196,35 @@ impl<'a> Evaluator<'a> {
     }
 
     fn step(&self, n: u64) -> Result<(), Exhausted> {
-        let s = self.steps.get().saturating_add(n);
-        self.steps.set(s);
-        if s > self.max_steps {
-            Err(Exhausted)
-        } else {
-            Ok(())
-        }
+        self.meter.charge(n)
+    }
+
+    /// The values of constructed rule `rule` for an entry, as the requester's view has
+    /// them, charged to this evaluation's budget (see [`Evaluator::within_budget`]).
+    pub(crate) fn constructed(
+        &self,
+        entry: &Entry,
+        id: Option<EntryId>,
+        rule: usize,
+    ) -> Vec<Vec<u8>> {
+        constructed_in_view(
+            &Sight {
+                store: self.store,
+                view: self.overlay,
+                cache: &self.cache,
+                meter: &self.meter,
+                now: self.now,
+            },
+            entry,
+            id,
+            rule,
+        )
+    }
+
+    /// Whether the budget still holds. [`Evaluator::values`] returns less than everything
+    /// once it does not.
+    pub fn within_budget(&self) -> Result<(), Exhausted> {
+        self.meter.charge(0)
     }
 
     /// All values of canonical `key` on `view`: stored values, then constructed ones.
@@ -146,13 +233,35 @@ impl<'a> Evaluator<'a> {
         if let Some(a) = view.entry.get(key) {
             out.extend(a.values.iter().map(|v| Cow::Borrowed(&*v.bytes)));
         }
-        if let Some(id) = view.id {
-            let schema = self.schema();
+        let schema = self.schema();
+        // A type stands for its subtypes too.
+        let subtypes = schema.subtypes(key);
+        if !subtypes.is_empty() {
+            // Over budget shows in `within_budget`.
+            let _ = self.meter.charge(subtypes.len() as u64);
+            for sub in subtypes {
+                if !self.is_hidden(sub, view)
+                    && let Some(a) = view.entry.get(sub)
+                {
+                    out.extend(a.values.iter().map(|v| Cow::Borrowed(&*v.bytes)));
+                }
+            }
+        }
+        // An entry has the superclasses of its classes, listed or not.
+        if key == OBJECT_CLASS_KEY && schema.has_object_classes() {
+            let listed: Vec<&[u8]> = out.iter().map(|v| &**v).collect();
+            let implied: Vec<Vec<u8>> = schema
+                .implied_classes(&listed)
+                .into_iter()
+                .map(|c| c.as_bytes().to_vec())
+                .collect();
+            out.extend(implied.into_iter().map(Cow::Owned));
+        }
+        if view.id.is_some() || self.overlay.is_some() {
             for (ri, r) in self.store.constructed_rules().iter().enumerate() {
                 if schema.canonical(r.attribute()) == key {
                     out.extend(
-                        self.store
-                            .constructed_values(id, ri, self.now)
+                        self.constructed(view.entry, view.id, ri)
                             .into_iter()
                             .map(Cow::Owned),
                     );
@@ -164,7 +273,13 @@ impl<'a> Evaluator<'a> {
 
     /// Evaluates `f` on `view`.
     pub fn eval(&self, f: &Filter, view: EntryView<'_>) -> Result<Tri, Exhausted> {
-        self.step(1)?;
+        let t = self.node(f, view)?;
+        self.within_budget()?;
+        Ok(t)
+    }
+
+    fn node(&self, f: &Filter, view: EntryView<'_>) -> Result<Tri, Exhausted> {
+        self.step(1 + named_octets(f) / 256)?;
         Ok(match f {
             Filter::And(items) => {
                 let mut acc = Tri::True;
@@ -204,6 +319,17 @@ impl<'a> Evaluator<'a> {
         })
     }
 
+    /// Charges one comparison against an entry's `values`: `each` steps per value, and one
+    /// for every 256 bytes of them. Whoever handles the assertion charges that before.
+    fn compared(&self, values: &[Cow<'_, [u8]>], each: u64) -> Result<(), Exhausted> {
+        let bytes: u64 = values.iter().map(|v| v.len() as u64 / 256).sum();
+        self.step(
+            (values.len() as u64)
+                .saturating_mul(each)
+                .saturating_add(bytes),
+        )
+    }
+
     /// Resolves an attribute description to its key, or the early result when the
     /// attribute is hidden or unknown.
     fn key_for(&self, desc: &[u8], view: EntryView<'_>) -> Result<String, Tri> {
@@ -225,13 +351,26 @@ impl<'a> Evaluator<'a> {
                 UnknownEval::Evaluate => {}
             }
         }
+        if self.tagged(&text) {
+            return Err(Tri::False);
+        }
         Ok(key)
+    }
+
+    /// Whether `desc` names a tagged variant the directory holds no values of.
+    fn tagged(&self, desc: &str) -> bool {
+        self.policy.attribute_options == AttributeOptions::Distinct
+            && schema::has_tagging_option(desc)
     }
 
     fn present(&self, desc: &[u8], view: EntryView<'_>) -> Tri {
         let schema = self.schema();
-        let key = schema.canonical(&String::from_utf8_lossy(desc));
-        if key == "objectclass" && self.policy.objectclass_always_present {
+        let text = String::from_utf8_lossy(desc);
+        if self.tagged(&text) {
+            return Tri::False;
+        }
+        let key = schema.canonical(&text);
+        if key == OBJECT_CLASS_KEY && self.policy.objectclass_always_present {
             return Tri::True;
         }
         if self.policy.hidden_is_undefined && self.is_hidden(&key, view) {
@@ -252,6 +391,19 @@ impl<'a> Evaluator<'a> {
         if !self.schema().has_equality(&key) {
             return Ok(Tri::Undefined);
         }
+        if key == OBJECT_CLASS_KEY && self.schema().has_object_classes() {
+            self.step(a.value.len() as u64 / 256)?;
+        }
+        if key == OBJECT_CLASS_KEY
+            && self.schema().has_object_classes()
+            && self.schema().class_key(&a.value).is_none()
+        {
+            match self.policy.unknown_object_class {
+                UnknownEval::Undefined => return Ok(Tri::Undefined),
+                UnknownEval::False => return Ok(Tri::False),
+                UnknownEval::Evaluate => {}
+            }
+        }
         let syntax = self.schema().syntax(&key);
         self.match_syntax(syntax, &key, &a.value, view)
     }
@@ -263,14 +415,15 @@ impl<'a> Evaluator<'a> {
         assertion: &[u8],
         view: EntryView<'_>,
     ) -> Result<Tri, Exhausted> {
-        let Some(want) = self.schema().normalize_syntax(syntax, assertion) else {
+        self.step(assertion.len() as u64 / 256)?;
+        let Some(want) = self.schema().normalize_value_of(key, syntax, assertion) else {
             return Ok(Tri::Undefined);
         };
         let values = self.values(view, key);
-        self.step(values.len() as u64)?;
+        self.compared(&values, 1)?;
         let mut acc = Tri::False;
         for v in values {
-            match self.schema().normalize_syntax(syntax, &v) {
+            match self.schema().normalize_value_of(key, syntax, &v) {
                 Some(n) if n == want => return Ok(Tri::True),
                 Some(_) => {}
                 None => acc = Tri::Undefined,
@@ -299,11 +452,12 @@ impl<'a> Evaluator<'a> {
         view: EntryView<'_>,
         ge: bool,
     ) -> Result<Tri, Exhausted> {
+        self.step(assertion.len() as u64 / 256)?;
         let Some(want) = self.schema().normalize_syntax(syntax, assertion) else {
             return Ok(Tri::Undefined);
         };
         let values = self.values(view, key);
-        self.step(values.len() as u64)?;
+        self.compared(&values, 1)?;
         let mut acc = Tri::False;
         for v in values {
             let Some(n) = self.schema().normalize_syntax(syntax, &v) else {
@@ -328,7 +482,8 @@ impl<'a> Evaluator<'a> {
             return Ok(Tri::Undefined);
         }
         let syntax = self.schema().syntax(&key);
-        if !schema::supports_substrings(syntax) {
+        // No substrings at all (tolerated by some servers) asserts nothing.
+        if !schema::supports_substrings(syntax) || s.parts.is_empty() {
             return Ok(Tri::Undefined);
         }
         // Validate ordering: initial first, final last, at most one each.
@@ -370,7 +525,7 @@ impl<'a> Evaluator<'a> {
             }
         }
         let values = self.values(view, &key);
-        self.step(values.len() as u64 * (anys.len() as u64 + 1))?;
+        self.compared(&values, anys.len() as u64 + 1)?;
         for v in values {
             let Some(nv) = self.schema().normalize_syntax(syntax, &v) else {
                 continue;
@@ -392,7 +547,7 @@ impl<'a> Evaluator<'a> {
             let mut ok = true;
             for a in &anys {
                 let hay = nv.get(pos..end).unwrap_or_default();
-                match find(hay, a) {
+                match memchr::memmem::find(hay, a) {
                     Some(at) => pos += at + a.len(),
                     None => {
                         ok = false;
@@ -456,7 +611,7 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        if e.dn_attributes
+        if e.dn_attributes == Some(true)
             && let Ok(dn) = Dn::parse(view.entry.dn.as_bytes())
         {
             let want_key = e
@@ -473,7 +628,7 @@ impl<'a> Evaluator<'a> {
                         Some(RuleKind::Equality(s)) => s,
                         _ => self.schema().syntax(&k),
                     };
-                    self.step(1)?;
+                    self.step(1 + (ava.value.len() as u64 + e.value.len() as u64) / 256)?;
                     if let (Some(a), Some(b)) = (
                         self.schema().normalize_syntax(syntax, &ava.value),
                         self.schema().normalize_syntax(syntax, &e.value),
@@ -502,11 +657,12 @@ impl<'a> Evaluator<'a> {
             Some(RuleKind::Equality(s)) => self.match_syntax(s, key, assertion, view),
             Some(RuleKind::Ordering(s)) => self.order_values(s, key, assertion, view, true),
             Some(RuleKind::BitAnd) | Some(RuleKind::BitOr) => {
+                self.step(assertion.len() as u64 / 256)?;
                 let Some(want) = schema::parse_int(assertion) else {
                     return Ok(Tri::Undefined);
                 };
                 let values = self.values(view, key);
-                self.step(values.len() as u64)?;
+                self.compared(&values, 1)?;
                 let mut acc = Tri::False;
                 for v in values {
                     let Some(n) = schema::parse_int(&v) else {
@@ -528,8 +684,21 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// The entry `ndn` as the requester's view has it: added and modified entries as
+    /// written, deleted ones gone.
+    fn entry_in_view(&self, ndn: &str) -> Option<EntryView<'a>> {
+        let id = self.store.lookup(ndn);
+        let entry = match self.overlay.and_then(|v| v.get(ndn)) {
+            Some(OverlayEntry::Deleted) => return None,
+            Some(OverlayEntry::Present(e)) => e,
+            None => self.store.entry(id?)?,
+        };
+        Some(EntryView { entry, id })
+    }
+
     fn in_chain(&self, key: &str, assertion: &[u8], view: EntryView<'_>) -> Result<Tri, Exhausted> {
         let schema = self.schema();
+        self.step(assertion.len() as u64 / 256)?;
         let Ok(target) = schema.normalize_dn(assertion) else {
             return Ok(Tri::Undefined);
         };
@@ -553,13 +722,7 @@ impl<'a> Evaluator<'a> {
                 if seen.len() >= self.policy.max_chain_nodes as usize || !seen.insert(n.clone()) {
                     continue;
                 }
-                if let Some(id) = self.store.lookup(&n)
-                    && let Some(entry) = self.store.entry(id)
-                {
-                    let child = EntryView {
-                        entry,
-                        id: Some(id),
-                    };
+                if let Some(child) = self.entry_in_view(&n) {
                     next.extend(self.values(child, key).into_iter().map(Cow::into_owned));
                 }
             }
@@ -570,11 +733,27 @@ impl<'a> Evaluator<'a> {
     }
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    hay.windows(needle.len()).position(|w| w == needle)
+/// The octets of the attribute descriptions, matching rule and substrings `f` itself holds:
+/// they are handled again for every entry.
+fn named_octets(f: &Filter) -> u64 {
+    let n = match f {
+        Filter::Equality(a)
+        | Filter::Approx(a)
+        | Filter::GreaterOrEqual(a)
+        | Filter::LessOrEqual(a) => a.attribute.len(),
+        Filter::Present(a) => a.len(),
+        Filter::Substrings(s) => s.parts.iter().fold(s.attribute.len(), |n, p| match p {
+            SubstringPart::Initial(v) | SubstringPart::Any(v) | SubstringPart::Final(v) => {
+                n.saturating_add(v.len())
+            }
+        }),
+        Filter::Extensible(e) => {
+            let len = |o: &Option<crate::octets::Octets>| o.as_ref().map_or(0, |v| v.len());
+            len(&e.rule).saturating_add(len(&e.attribute))
+        }
+        Filter::And(_) | Filter::Or(_) | Filter::Not(_) | Filter::Unknown { .. } => 0,
+    };
+    n as u64
 }
 
 /// Canonical key of an attribute description (options removed).

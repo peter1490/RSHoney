@@ -79,6 +79,14 @@ pub(super) fn decrypt(key: &[u8], usage: u32, ciphertext: &[u8]) -> Result<Vec<u
     Ok(data.get(8..).unwrap_or_default().to_vec())
 }
 
+/// The rc4-hmac PRF as MIT implements it: HMAC-SHA1(key, input).
+pub(super) fn prf(key: &[u8], input: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let mut m =
+        <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+    m.update(input);
+    Ok(m.finalize().into_bytes().to_vec())
+}
+
 /// KERB_CHECKSUM_HMAC_MD5 (-138).
 pub(super) fn checksum(key: &[u8], usage: u32, data: &[u8]) -> Vec<u8> {
     let ksign = zeroize::Zeroizing::new(hmac_md5(key, &[b"signaturekey\0"]));

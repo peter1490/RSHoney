@@ -130,11 +130,12 @@ sasl:
     - tag: 9
       role: { role: discovery, packages: "X-PKG-A;X-PKG-B", outcome: success, field: matched_dn }
     - tag: 10
-      role: { role: negotiate, mechanism: ntlm, continue_outcome: success, field: matched_dn }
+      role: { role: negotiate, mechanism: ntlm, continue_outcome: success, field: matched_dn, may_negotiate_layer: true }
     - tag: 11
       role: { role: response }
   on_wrapped_traffic: { action: close }
   max_legs: 4
+  response_buffer_bytes: 65536
 controls:
   - { oid: 1.2.840.113556.1.4.319, kind: paged_results }
   - oid: 1.2.840.113556.1.4.473
@@ -204,6 +205,7 @@ referrals:
   outside: { mode: no_such_object }
 writes:
   mode: overlay
+  access: { denied: insufficient_access, rules: [ { who: [anyone] } ] }
   anonymous: anonymous_denied
   max_entries_per_principal: 8
   max_bytes_per_principal: 65536

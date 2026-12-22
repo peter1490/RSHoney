@@ -170,14 +170,59 @@ impl KdcDatagram {
         Self::actions(peer, ans)
     }
 
+    /// The monotonic time at which [`Self::handle_timeout`] has a summary to report: the end of
+    /// the earliest aggregation window that folded events. `None`: nothing is waiting. Ask
+    /// again after every datagram.
+    pub fn next_timeout(&self) -> Option<Duration> {
+        let window = self.persona.transport.datagram.rate.event_window_ms;
+        if window == 0 {
+            return None;
+        }
+        self.handler
+            .state()
+            .next_rate_summary(window)
+            .map(Duration::from_millis)
+    }
+
+    /// Reports the aggregation windows that have ended at `now`, so the last window of a flood
+    /// is reported although no further datagram arrives.
+    pub fn handle_timeout(&self, now: Duration) {
+        let window = self.persona.transport.datagram.rate.event_window_ms;
+        let now_ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
+        for summary in self.handler.state().rate_summaries(window, now_ms) {
+            // The event is attributed to the source that opened the window.
+            let conn = ConnInfo {
+                peer: summary.peer,
+                local: summary.local,
+                transport: Transport::Udp,
+                decoy_id: self.decoy_id.clone(),
+                session_id: format!("{}-udp-rate", self.decoy_id),
+                tls: None,
+            };
+            let credentials = AtomicU32::new(0);
+            let ctx = Ctx {
+                persona: &self.persona,
+                handler: self.handler.as_ref(),
+                env: self.env.as_ref(),
+                conn: &conn,
+                mono: now,
+                credentials: &credentials,
+            };
+            Self::report_summary(&ctx, summary);
+        }
+    }
+
     /// Emits the `RateLimited` event of an over-budget datagram, aggregated per the persona's
     /// window, and the summaries of windows that ended.
     fn rate_event(&self, ctx: &Ctx<'_>, now_ms: u64, scope: OverBudgetScope, answered: bool) {
         let window = self.persona.transport.datagram.rate.event_window_ms;
-        let (emit, summaries) = self
-            .handler
-            .state()
-            .rate_limited(window, now_ms, scope, answered);
+        let (emit, summaries) = self.handler.state().rate_limited(
+            window,
+            now_ms,
+            scope,
+            answered,
+            (ctx.conn.peer, ctx.conn.local),
+        );
         for s in summaries {
             Self::report_summary(ctx, s);
         }

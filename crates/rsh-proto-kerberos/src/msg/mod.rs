@@ -115,6 +115,8 @@ pub mod flags {
     pub const RENEW: u32 = 30;
     /// validate.
     pub const VALIDATE: u32 = 31;
+    /// enc-pa-rep (ticket flag, RFC 6806; the same bit as the canonicalize option).
+    pub const ENC_PA_REP: u32 = 15;
 
     /// Names of set KDC options, for telemetry.
     pub fn kdc_option_names(v: u32) -> Vec<&'static str> {

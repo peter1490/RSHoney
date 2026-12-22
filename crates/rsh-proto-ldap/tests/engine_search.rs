@@ -896,3 +896,68 @@ async fn honeytoken_reads_raise_events() {
     assert!(ev[0].honeytokens.is_empty(), "types only reveals no value");
     assert_eq!(ev[0].outcome, Outcome::Success);
 }
+
+/// What the principal wrote is found with and without an index: an entry it changed is a
+/// candidate whatever the index of the stored directory says.
+#[tokio::test]
+async fn written_values_are_found_whatever_is_indexed() {
+    let text = fixture("illustrative-directory.yaml");
+    let line = "indexes: [objectClass, uid, cn, mail, userPrincipal, member]";
+    assert!(text.contains(line));
+    for indexes in [line, "indexes: []"] {
+        let mut s = Setup::new("alpha");
+        s.directory = Arc::new(
+            rsh_proto_ldap::MemDirectory::from_yaml(&text.replace(line, indexes)).unwrap(),
+        );
+        let (mut c, _t) = s.start();
+        assert_eq!(c.bind("alice", "Alice-Pass-1").await.code, 0);
+        let change = ProtocolOp::ModifyRequest(rsh_proto_ldap::msg::ModifyRequest {
+            dn: Octets::from("uid=bob,ou=people,dc=corp,dc=example"),
+            changes: vec![rsh_proto_ldap::msg::Change {
+                operation: 2,
+                modification: rsh_proto_ldap::msg::PartialAttribute {
+                    name: Octets::from("cn"),
+                    values: vec![Octets::from("Renamed")],
+                },
+            }],
+        });
+        let r = c.request(change, None).await;
+        assert!(matches!(&r[0].op, ProtocolOp::ModifyResponse(r) if r.code == 0));
+        for (filter, count) in [
+            ("(cn=renamed)", 1),
+            ("(cn=ren*)", 1),
+            ("(cn=Bob Example)", 0),
+            ("(&(objectClass=person)(cn=renamed))", 1),
+        ] {
+            let out = c.search(search(BASE, 2, filter, &["1.1"]), None).await;
+            assert_eq!(out.entries.len(), count, "{indexes} {filter}");
+        }
+    }
+}
+
+/// A search that finds nothing for a long time lets other connections run meanwhile.
+#[tokio::test]
+async fn a_long_scan_gives_way() {
+    let mut s = Setup::new("alpha");
+    s.directory = Arc::new(generated(5_000, 0));
+    let (mut c, _t) = s.start();
+    assert_eq!(c.bind("alice", "Alice-Pass-1").await.code, 0);
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&turns);
+    let other = tokio::spawn(async move {
+        loop {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::task::yield_now().await;
+        }
+    });
+    let mut taken = Vec::new();
+    for filter in ["(uid=nobody)", "(employeeNumber=-1)"] {
+        let before = turns.load(std::sync::atomic::Ordering::Relaxed);
+        let out = c.search(search(BASE, 2, filter, &["1.1"]), None).await;
+        assert_eq!((out.code(), out.entries.len()), (0, 0));
+        taken.push(turns.load(std::sync::atomic::Ordering::Relaxed) - before);
+    }
+    other.abort();
+    // The first is answered from the index, the second looks at every entry.
+    assert!(taken[1] >= taken[0] + 5_000 / 256 - 1, "{taken:?}");
+}
