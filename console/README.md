@@ -183,6 +183,9 @@ Verified by tests in this directory:
   their own for it.
 - A page reopened on an old reading says "Reading again…" and raises no alarm until the read
   fails or ages. A tab looked at again reads the switches at once.
+- A state the server did not confirm is not shown as done: a change stored but not published, a
+  node that refuses its document or is leaving, an alerting configuration the engines refuse, a
+  lab job nobody has taken (waiting, not running), a lab score (never a pass).
 - Overview figures agree with the session searches their tiles link to.
 - No dead ends across modules (`src/app/links.test.tsx`): every identifier a mock answer names
   resolves in the module that owns it, every link a crawled page shows leads to a record its
@@ -217,11 +220,16 @@ captured from a reference system`). Documentation address ranges only, `.example
   puts back, whether an address makes a decoy Internet-facing, and the template preview.
 - `COVERAGE.md` is read from the source, not from a browser. A call inside a shared hook counts
   for every page that uses the hook, and it does not say which roles may use it there.
+- Node content reports, leaving nodes, refused configurations, the lab's jobs, keys and
+  results: tested on mocks written from the handlers, not against a running server, farm node or
+  lab worker.
 - **Accessibility:** no automated axe or browser end-to-end run. The kill-switch flow is tested
   by roles, names and keyboard in jsdom only.
 
 ## Known gaps
 
+- Retention preview, legal holds, audit forwarding and `listCapabilities` are not in this
+  contract round: the console has no page for them.
 - Silent renewal after a reload needs the deployed CSP to allow it: `frame-src` for the
   identity provider's origin, and `frame-ancestors 'self'` on `/oidc-callback.html`
   (`deploy/docker/console/sws.toml` sends `default-src 'none'` and `frame-ancestors 'none'`).

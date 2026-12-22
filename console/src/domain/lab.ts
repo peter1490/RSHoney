@@ -22,7 +22,7 @@ export function labPresenceText(
   const seen = presence.worker_last_seen;
   return seen
     ? `A lab worker last called ${formatRelative(seen, now)}. A queued job waits until a worker takes it.`
-    : 'No lab worker has called: queued jobs wait until one does, and nothing is running.';
+    : 'No worker with a valid key has called: queued jobs wait until one does.';
 }
 
 export type LabTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
@@ -56,7 +56,7 @@ export function labJobStanding(
         ? {
             label: 'Lease lapsed, waiting',
             tone: 'warning',
-            detail: `${holder} stopped renewing it: another try follows`,
+            detail: `${holder} stopped renewing it: it is tried again, or fails after its last try`,
           }
         : {
             label: 'Held by a worker',

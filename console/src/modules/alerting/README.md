@@ -30,9 +30,14 @@ Links (`src/app/paths.ts`): `paths.alerting`, `alertsQuery(q)`, `alert(id)`, `al
 `ruleDraftFromSession(sessionId)`, `case(id)`, `casesWithItem('alert', id)` (the cases module's
 `attach=` link).
 
-A rule whose revision the engine has not reported running (`enforced` false) reads "Revision not
-running" in the list and on its page: an earlier revision may still run. `report.ready` is one of the
-webhook events.
+A rule whose revision the engine has not reported running (`enforced` false) reads "Enabled, not
+running" (state) and "Revision not running" (engine) in the list and on its page: an earlier
+revision may still run. `report.ready` is one of the webhook events.
+
+When the engines refuse the console's configuration (`refused`, the same on every record), one
+banner says why on the rules and routing pages, and no row reads as active: "Enabled (stored)".
+A route the server says it cannot use shows its refusal; a saved route that silences every
+destination shows the server's warning.
 
 Access: reads need `data.read`; triage needs `cases.write`; rules, routes, suppressions, scanners,
 windows and drafts need `detection.write`; webhooks need `admin.manage`. A control the caller cannot

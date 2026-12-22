@@ -186,12 +186,15 @@ export function useSetVulnPacks() {
 
 // --- Fidelity lab --------------------------------------------------------------------------
 
-/** The lab's queue: open and finished jobs. Read again while jobs may still move. */
-export function useLabJobs({ q, sort }: ListArgs, live: boolean) {
+/** How often the lab's queue is read again: jobs move without the console being told. */
+const LAB_REFRESH_MS = 15_000;
+
+/** The lab's queue: open and finished jobs. */
+export function useLabJobs({ q, sort }: ListArgs) {
   return useApiInfiniteList(
     'listLabJobs',
     { query: { q: q || undefined, sort } },
-    { limit: STUDIO_PAGE_SIZE, ...(live ? { refetchInterval: 15_000 } : {}) },
+    { limit: STUDIO_PAGE_SIZE, refetchInterval: LAB_REFRESH_MS },
   );
 }
 
@@ -200,6 +203,8 @@ export function useLabJob(id: string) {
   const q = useApiQuery(
     'listLabJobs',
     id ? { query: { q: `id:${quoteValue(id)}`, limit: 1 } } : null,
+    // As often as the list, so the open job never says less than its row.
+    { refetchInterval: LAB_REFRESH_MS },
   );
   return { ...q, job: q.data?.items.find((j) => j.id === id) ?? null };
 }

@@ -32,6 +32,10 @@ declares `approval_required`; if the API answers it anyway, `approval.tsx` files
 (`createApproval`, kinds `feed.external_publication` / `intel.disclosure`, or uses the one the API
 names) and links to `paths.approval(id)`.
 
+When the workers cannot read part of the known-scanner or allow lists (`lists_refused` on the
+entries and feeds), a banner on the allow-list, feeds and feed pages says that values are held
+back from the feeds the pipeline fills; the server keeps serving what is published.
+
 ## Links in
 
 Links (`src/app/paths.ts`): `paths.sharing`, `sharingTab(tab)`, `feed(id)`, `disclosure(id)`,

@@ -106,7 +106,7 @@ describe('Lab jobs', () => {
     await revokeEveryKey(rt);
     renderApp({ path: '/profiles?view=jobs', runtime: rt });
     expect(await screen.findByRole('alert', { name: 'Lab worker' })).toHaveTextContent(
-      'No lab worker has called: queued jobs wait until one does, and nothing is running.',
+      'No worker with a valid key has called: queued jobs wait until one does.',
     );
   });
 });

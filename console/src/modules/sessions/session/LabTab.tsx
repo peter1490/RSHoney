@@ -51,7 +51,7 @@ const COMPARISON_TONE: Record<LabComparison, BadgeTone> = {
 };
 
 const REPLAY_LABEL: Record<LabReplayStatus, string> = {
-  queued: 'Queued',
+  queued: 'Waiting for the lab',
   running: 'Running',
   completed: 'Completed',
   failed: 'Failed',

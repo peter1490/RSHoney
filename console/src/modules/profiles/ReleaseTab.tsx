@@ -195,6 +195,7 @@ function PendingOverride({ name, override }: { name: string; override: S.GateOve
         {override.requested_by}. A second person must approve and execute it before{' '}
         {formatTimestamp(override.expires_at)}.
       </p>
+      <p>Reason given: “{override.reason}”</p>
       <p>It bypasses:</p>
       <ul className={styles.list}>
         {override.blockers.map((b) => (
@@ -386,10 +387,44 @@ function PromoteDialog({
   );
 }
 
+/** What the second person is asked to approve: who asked, why, what it bypasses, until when. */
+function AskedOverride({ override }: { override: S.GateOverride | null }) {
+  const { now } = useTimeRange();
+  if (!override)
+    return (
+      <p className={styles.warning}>
+        This is not the version’s latest override request, so its reason cannot be shown here. Read
+        it before you approve it.
+      </p>
+    );
+  const over =
+    override.status === 'executed'
+      ? 'It was already executed.'
+      : override.status === 'failed'
+        ? 'It failed when executed.'
+        : Date.parse(override.expires_at) <= now
+          ? 'It has expired.'
+          : `It expires on ${formatTimestamp(override.expires_at)}.`;
+  return (
+    <div className={styles.notice} role="group" aria-label="The request">
+      <p>
+        Requested by {override.requested_by} on {formatTimestamp(override.requested_at)}: “
+        {override.reason}”. {over}
+      </p>
+      <p>It was filed to bypass:</p>
+      <ul className={styles.list}>
+        {override.blockers.map((b) => (
+          <li key={b}>{b}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 /**
- * The second person's view of a pending gate override (from the shared link): what it
- * bypasses today, a comment, and "Approve and promote". The API refuses the requester, a stale
- * request (version or gate result changed) and an expired one.
+ * The second person's view of a pending gate override (from the shared link): the request and
+ * its reason, what blocks the version today, a comment, and "Approve and promote". The API
+ * refuses the requester, a stale request (version or gate result changed) and an expired one.
  */
 function ExecuteOverride({
   name,
@@ -397,6 +432,7 @@ function ExecuteOverride({
   version,
   to,
   check,
+  record,
   onDone,
 }: {
   name: string;
@@ -404,6 +440,8 @@ function ExecuteOverride({
   version: string;
   to: Forward;
   check: GateCheck;
+  /** The version's latest override, when it is the one asked about. */
+  record: S.GateOverride | null;
   onDone: () => void;
 }) {
   const ref = `${name}@${version}`;
@@ -440,6 +478,7 @@ function ExecuteOverride({
       actions={<ShieldAlert size={16} aria-hidden="true" />}
     >
       <div className={styles.form}>
+        <AskedOverride override={record} />
         <GateList check={check} />
         {check.hard.length > 0 && (
           <p className={styles.danger}>
@@ -596,6 +635,11 @@ export function ReleaseTab({
           version={versionParam}
           to={executeTo}
           check={gateCheck(executeRow?.summary, executeRow?.score)}
+          record={
+            [executeRow?.summary?.gate_override, executeRow?.score?.gate_override].find(
+              (o) => o?.id === request,
+            ) ?? null
+          }
           onDone={() => setParams({ override: null, to: null }, false)}
         />
       )}

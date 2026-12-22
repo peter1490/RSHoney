@@ -153,7 +153,8 @@ export function LabWorkersView() {
       </p>
       {!list.isPending && !list.isError && usable.length === 0 && (
         <Banner tone="warning" label="No valid key">
-          No lab worker key is valid: nothing can be asked of the lab, and jobs already queued wait.
+          No lab worker key is valid: nothing can be asked of the lab, and jobs already queued wait
+          (they fail after 7 days).
         </Banner>
       )}
       <Card title="New key">
@@ -227,7 +228,7 @@ export function LabWorkersView() {
       {target && (
         <ConfirmDialog
           title={`Revoke the key of ${target.name}?`}
-          description="The key takes no more jobs, and a job it holds is tried again when its lease lapses. What it already reported stays: ask for it again if the machine is not trusted."
+          description="The key takes no more jobs, and a job it holds lapses: it is tried again, or fails after its last try. What it already reported stays: ask for it again if the machine is not trusted."
           confirmLabel="Revoke the key"
           busy={revoke.isPending}
           error={revoke.error}

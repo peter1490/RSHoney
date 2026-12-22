@@ -120,7 +120,7 @@ export function ScorecardTab({ scorecard }: { scorecard: S.ProfileScorecard }) {
     <div className={styles.panel}>
       <section className={styles.tiles} aria-label="Misses of this profile">
         <StatTile label="Open misses" value={m.open} attentionWhenNonZero />
-        <StatTile label="In the lab" value={m.in_lab} />
+        <StatTile label="Replay pending or done" value={m.in_lab} />
         <StatTile label="Closed misses" value={m.closed} />
         <StatTile label="Requests without an exact answer" value={m.requests} />
         <StatTile

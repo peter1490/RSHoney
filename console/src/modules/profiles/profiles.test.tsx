@@ -269,6 +269,11 @@ describe('Profile page', () => {
       ),
     );
     await router.navigate(link);
+    await waitFor(() =>
+      expect(screen.getByRole('group', { name: 'The request' })).toHaveTextContent(
+        /Requested by .*Timing regression is lab noise/,
+      ),
+    );
     await user.click(await screen.findByRole('button', { name: 'Approve and promote' }));
     expect(
       await screen.findByText(/a second person must approve and execute it/),

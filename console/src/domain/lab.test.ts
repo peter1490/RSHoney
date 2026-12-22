@@ -7,7 +7,7 @@ const worker = { id: 'lbw_1', name: 'bench-1.example' };
 describe('labPresenceText', () => {
   it('never says a job runs when no worker has called', () => {
     expect(labPresenceText({ worker_last_seen: null }, NOW)).toBe(
-      'No lab worker has called: queued jobs wait until one does, and nothing is running.',
+      'No worker with a valid key has called: queued jobs wait until one does.',
     );
     expect(labPresenceText({ worker_last_seen: '2026-12-14T11:58:00Z' }, NOW)).toMatch(
       /^A lab worker last called 2 min ago\. A queued job waits/,

@@ -346,7 +346,7 @@ function MissQueueView() {
             options={[
               { value: 'all', label: 'Every state' },
               { value: 'open', label: 'Open' },
-              { value: 'lab', label: 'In the lab or replayed' },
+              { value: 'lab', label: 'Replay pending or done' },
               { value: 'closed', label: 'Closed' },
             ]}
           />

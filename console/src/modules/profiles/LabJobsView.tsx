@@ -323,7 +323,7 @@ export function LabJobsView() {
   const columns = jobColumns(now);
   const { sort } = useTableUrlState('j', columns, JOB_SORT);
   const fields = useStudioFields('listLabJobs');
-  const list = useLabJobs({ q, sort: formatSortParam(sort) ?? undefined }, true);
+  const list = useLabJobs({ q, sort: formatSortParam(sort) ?? undefined });
   const errors =
     isApiError(list.error) && list.error.code === 'invalid_filter' ? list.error.fieldErrors : [];
   const open = list.rows.filter((j) => j.state === 'queued' || j.state === 'leased');
