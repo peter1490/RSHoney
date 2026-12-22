@@ -16,10 +16,11 @@
 //!    details, with every session of all those alerts ([`Jobs::alert_sessions`]).
 //! 2. A delete of events reads those references when it runs, not when it was sent
 //!    ([`crate::events::Spare`]), and spares what was protected since it read the cases.
-//! 3. A step holds the rules lock: it reads the cases, sends one delete and waits until it is
-//!    finished, or stops it. Protection takes the same lock, finishes or stops every delete
-//!    under way, and only then records: from the moment it answers, nothing it protects is
-//!    deleted, or it answers an error.
+//! 3. A step holds the rules lock: it reads the cases, sends one delete and waits until no
+//!    delete is under way ([`crate::events::EventStore::pending_deletes`]), stopping it if it
+//!    must. A stopped delete is under way as long as the work it had started runs. Protection
+//!    takes the same lock, waits in the same way for every delete, and only then records: from
+//!    the moment it answers, nothing it protects is deleted, or it answers an error.
 //! 4. Data is released (a shorter period, the end of a legal period, a lifted hold) only once
 //!    the new state is stored, and then by a later pass, never by the call. A period shorter
 //!    than the last pass had is counted first ([`Jobs::expiry_preview`]).

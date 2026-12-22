@@ -677,25 +677,25 @@ impl StoreRetention {
     }
 
     /// Finishes or stops every delete of events under way, whoever sent it: a client that gave
-    /// up, a process that died, another replica.
+    /// up, a process that died, another replica. Returns only when none can remove a row any
+    /// more, the work a stopped one was doing included.
     async fn settle_deletes(&self, deadline: Instant) -> Result<(), String> {
         const WHAT: &str = "events store";
         let patience = deadline.min(Instant::now() + self.limits().settle);
         let mut pause = Duration::from_millis(10);
         loop {
-            if bounded(deadline, WHAT, self.events.pending_deletes()).await? == 0 {
+            let left = bounded(deadline, WHAT, self.events.pending_deletes()).await?;
+            if left == 0 {
                 return Ok(());
             }
+            if Instant::now() >= deadline {
+                return Err(format!("{left} delete(s) of events are still under way"));
+            }
             if Instant::now() >= patience {
-                break;
+                bounded(deadline, WHAT, self.events.cancel_deletes()).await?;
             }
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(Duration::from_millis(200));
-        }
-        bounded(deadline, WHAT, self.events.cancel_deletes()).await?;
-        match bounded(deadline, WHAT, self.events.pending_deletes()).await? {
-            0 => Ok(()),
-            n => Err(format!("{n} delete(s) of events are still under way")),
         }
     }
 

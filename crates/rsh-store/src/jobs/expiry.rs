@@ -117,19 +117,24 @@ impl CaptureWalk {
     }
 }
 
-/// Waits until no delete of events is unfinished; after `limit`, stops those left and says so.
+/// Waits until no delete of events can remove a row any more; after `limit`, stops those left,
+/// waits for what they were doing and says so.
 async fn finished(events: &dyn EventStore, limit: Duration) -> StoreResult<()> {
     let deadline = tokio::time::Instant::now() + limit;
     let mut pause = Duration::from_millis(20);
+    let mut stopped = false;
     while events.pending_deletes().await? > 0 {
-        if tokio::time::Instant::now() >= deadline {
+        if !stopped && tokio::time::Instant::now() >= deadline {
             events.cancel_deletes().await?;
-            return Err(StoreError::Unavailable(format!(
-                "a delete did not finish within {limit:?} and was stopped"
-            )));
+            stopped = true;
         }
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(Duration::from_millis(500));
+    }
+    if stopped {
+        return Err(StoreError::Unavailable(format!(
+            "a delete did not finish within {limit:?} and was stopped"
+        )));
     }
     Ok(())
 }

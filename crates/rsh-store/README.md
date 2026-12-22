@@ -182,9 +182,13 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   URL or form fields. A new set is written before the old one is removed. Entries of
   `protected` are removed after 24 hours.
 - **A delete is one mutation on one day partition** (`ALTER TABLE .. DELETE IN PARTITION ID`,
-  `mutations_sync = 0`). `pending_deletes` counts the unfinished delete mutations of the events
-  table, whoever sent them; `cancel_deletes` kills them (`KILL MUTATION .. SYNC`). Rows already
-  removed stay removed.
+  `mutations_sync = 0`). `pending_deletes` counts what can still remove a row of the events
+  table, whoever sent it: the unfinished delete mutations (`system.mutations`) and, when there
+  are none, the mutation tasks still running on the table (`system.merges`). `cancel_deletes`
+  kills the mutations (`KILL MUTATION .. SYNC`). A killed one leaves `system.mutations` at once,
+  while a running task of it goes on and commits, so whoever needs the rows waits for zero.
+  Zero is two looks 100 ms apart: the pause is for a part given to a delete whose task is not
+  listed yet. Rows already removed stay removed.
 - **Grants of the ClickHouse user** (on its database `<db>`):
   `SELECT, INSERT, ALTER, CREATE TABLE, CREATE VIEW ON <db>.*`, `SELECT ON system.mutations`,
   `SELECT ON system.merges`. `ALTER` covers the deletes, the TTL changes and `KILL MUTATION`.
@@ -347,8 +351,12 @@ These are the interpretations, and they are assumptions:
   - `retention_running_merge`: a merge that runs under a delete rule when the rule is removed
     is waited for; with too little time the answer is `Unavailable`.
   - `retention_delete_steps`: 20,000 references; a delete left pending (merges stopped) spares
-    what `add_protected` wrote after it was sent; a killed delete removes nothing more; a
-    preview set does not change what a pending delete reads; an erasure spares its own set.
+    what `add_protected` wrote after it was sent; a delete killed before it started removes
+    nothing; a preview set does not change what a pending delete reads; an erasure spares its
+    own set.
+  - A delete killed while it rewrites a part commits it some hundred milliseconds later. rsh-api
+    checks with `clickhouse_commits_nothing_after_a_protection_has_killed_a_running_delete`
+    that nothing commits once a protection has answered.
   - `retention_grants`: a user with only the grants listed above runs the whole flow.
   - A table without the client SYN columns gains them; old rows read as null, new ones read
     and filter as in the double.
@@ -397,7 +405,11 @@ These are the interpretations, and they are assumptions:
 
 Not verified: AWS S3 itself (SSE-KMS, object-lock compliance mode, lifecycle transitions),
 ClickHouse cold-volume moves (they need a storage policy). A replicated or sharded ClickHouse:
-`system.mutations` and `system.merges` are read on the server that answers only. An
+`system.mutations` and `system.merges` are read on the server that answers only. The 100 ms
+between the two looks of `pending_deletes` was not tried against a task held back between being
+chosen and being listed. It rests on `number_of_free_entries_in_pool_to_execute_mutation` at
+its default, 20: with less than half the pool set aside, a mutation can be chosen while no
+thread is free to list it. An
 `OPTIMIZE .. FINAL` typed by hand over several partitions while the rules are being removed
 might carry the old rules into the parts it has not reached yet: not tried.
 

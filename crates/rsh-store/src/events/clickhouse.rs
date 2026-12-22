@@ -93,6 +93,14 @@ const PROTECTED_KEPT_MICROS: u64 = 24 * 3_600 * 1_000_000;
 const REFERENCES_PER_INSERT: usize = 20_000;
 /// The scope of what was protected beside the sets.
 const PROTECTED: &str = "protected";
+/// The pause between the two looks that must both find no delete. It is for a part a delete
+/// has been given and whose task is not listed yet, and is far longer than that takes: the
+/// server gives a part to a mutation only when a thread is free for it (20 free slots of the
+/// pool's 32 on 16 threads, `number_of_free_entries_in_pool_to_execute_mutation`; on a server
+/// that lowered its pool to one thread for lack of memory, only while that thread is idle, as
+/// seen on 26.8), and the task's first act is to list itself. An operator who lowers that
+/// setting below half the pool breaks the first of these.
+const UNLISTED_PAUSE: Duration = Duration::from_millis(100);
 /// The unfinished mutations that delete rows.
 const DELETING: &str = "(`command` LIKE '%DELETE%' OR `command` LIKE '%_row_exists%')";
 
@@ -869,18 +877,47 @@ impl ClickHouseEventStore {
         Ok(n)
     }
 
-    async fn unfinished_deletes(&self) -> StoreResult<u64> {
+    /// One look for deletes that can still remove a row: the unfinished delete mutations,
+    /// else the mutation tasks still running. A killed mutation leaves the first list at once
+    /// while its task runs on and commits, and nothing says afterwards whose a task was: every
+    /// mutation task of the table counts. In that order: what has left the first list by the
+    /// time it is read is in the second until it is over.
+    async fn deletes_seen(&self) -> StoreResult<u64> {
         let mut b = Builder::new();
         let name = b.string(self.table());
         let sql = b.finish(format!(
             "SELECT count() FROM system.mutations WHERE `database` = currentDatabase() \
              AND `table` = {name} AND NOT `is_done` AND {DELETING}"
         ));
-        Ok(first_count(
+        let unfinished = first_count(
             &self
                 .select(&sql, &self.cfg.limits, 1, "pending_deletes")
                 .await?,
+        );
+        if unfinished > 0 {
+            return Ok(unfinished);
+        }
+        let mut b = Builder::new();
+        let name = b.string(self.table());
+        let sql = b.finish(format!(
+            "SELECT count() FROM system.merges WHERE `database` = currentDatabase() \
+             AND `table` = {name} AND `is_mutation`"
+        ));
+        Ok(first_count(
+            &self
+                .select(&sql, &self.cfg.limits, 1, "running_deletes")
+                .await?,
         ))
+    }
+
+    /// How many deletes can still remove a row; zero only after two looks in a row.
+    async fn unfinished_deletes(&self) -> StoreResult<u64> {
+        let seen = self.deletes_seen().await?;
+        if seen > 0 {
+            return Ok(seen);
+        }
+        tokio::time::sleep(UNLISTED_PAUSE).await;
+        self.deletes_seen().await
     }
 
     async fn kill_deletes(&self) -> StoreResult<()> {

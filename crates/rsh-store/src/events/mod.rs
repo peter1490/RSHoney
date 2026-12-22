@@ -413,7 +413,9 @@ pub trait EventStore: Send + Sync + 'static {
         Box::pin(async { no_retention() })
     }
 
-    /// How many deletes of event rows are not finished, whoever sent them.
+    /// How many deletes of event rows can still remove a row, whoever sent them: the
+    /// unfinished ones, and the work of stopped ones that still runs. Zero means that no delete
+    /// sent so far removes anything any more.
     fn pending_deletes<'a>(&'a self) -> BoxFuture<'a, StoreResult<u64>> {
         Box::pin(async { no_retention() })
     }

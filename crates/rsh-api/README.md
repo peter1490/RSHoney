@@ -256,13 +256,15 @@ because it deletes data; turn it on in one deployment only.
   day partition at a time, credential rows in batches, captures and pcaps a page at a time, the
   roll-ups past their periods, after rebuilding the settled ones.
 - **A step** holds the rules lock, reads the settings and the cases, sends one delete, waits
-  until ClickHouse says it is finished, and releases. It stops the delete (`KILL MUTATION`) and
-  confirms it is gone after 10 minutes, or 2 seconds after a protection asks for the lock. If the
+  until ClickHouse has nothing under way, and releases. It stops the delete (`KILL MUTATION`)
+  after 10 minutes, or 2 seconds after a protection asks for the lock, and then still waits for
+  the work the delete had started: a killed delete goes on for a moment and commits. If the
   settings changed since the pass began, the pass stops and the next one starts over.
 - **Protection before the answer.** Attaching an item, opening a case from a session, linking an
   alert, reopening (by hand or by the case tool) and holding take the rules lock, remove any rule
-  that deletes by itself, wait for or stop every unfinished delete of events whoever sent it (a
-  client that gave up, a dead process, the other replica), and only then store. All of it within
+  that deletes by itself, wait for or stop every delete of events under way whoever sent it (a
+  client that gave up, a dead process, the other replica), stopped ones whose work still runs
+  included, and only then store. All of it within
   20 seconds, else 503 and nothing is stored. A call that stored its change but could not then
   mark the stored objects answers 503 too; `holdCase` marks them again. An erasure's delete of
   events is stopped like any other: ClickHouse answers it with an error, so the request is not

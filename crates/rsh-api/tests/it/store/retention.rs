@@ -1644,6 +1644,107 @@ async fn clickhouse_loses_nothing_held_to_an_old_rule_or_a_delete_under_way() {
     drop(ch);
 }
 
+/// A delete killed while it rewrites parts goes on for a moment, and can commit after it has
+/// left the list of mutations. Nothing of it may commit after the protection is answered, and
+/// the pass counts what really went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clickhouse_commits_nothing_after_a_protection_has_killed_a_running_delete() {
+    const ROUNDS: u32 = 4;
+    const PARTS: u64 = 4;
+    const ROWS: u64 = 30_000;
+    // Long enough that writing a part again outlasts a protection.
+    const TEXT: u64 = 1500;
+    let _one = stack_lock().lock().await;
+    let now = rsh_base::unix_seconds(&SystemEnv::new());
+    let env = Arc::new(TestEnv::new(now, 35));
+    let Some((ch, store)) = clickhouse(env.clone()).await else {
+        return;
+    };
+    let bucket = || Arc::new(MemoryObjects::new(env.clone()));
+    let buckets = Buckets {
+        captures: bucket(),
+        artifacts: bucket(),
+        samples: bucket(),
+        profiles: bucket(),
+    };
+    let backend = Arc::new(StoreBackend::new(
+        Arc::new(MemoryStateStore::new(env.clone())),
+        store,
+        QueryLimits::default(),
+        buckets,
+        env.clone(),
+        BackendLimits::default(),
+    ));
+    let w = world_on(env, backend, |r| (Some(r.clone()), r)).await;
+    w.retention.set_limits(quick());
+    let sql = |q: &str| clickhouse_query(&ch, q);
+    let events = w.backend.events().clone();
+    w.counted(&w.lease()).await;
+    // No merge: every insert stays a part of its own, and every part is rewritten.
+    sql("ALTER TABLE rsh.events MODIFY SETTING max_bytes_to_merge_at_max_space_in_pool = 1");
+
+    let mut wrong = Vec::new();
+    let mut proved = 0;
+    for round in 0..ROUNDS {
+        sql("TRUNCATE TABLE rsh.events");
+        // Half of every part is the case's already, so that each part is written again; the
+        // other half is added to it while that happens.
+        let kept: SessionId = Id::generate(w.env.as_ref());
+        let session: SessionId = Id::generate(w.env.as_ref());
+        let at = w.ago(400).unix_seconds();
+        let inserts: Vec<String> = (0..PARTS)
+            .map(|part| {
+                format!(
+                    "INSERT INTO rsh.events (timestamp, store_event_key, event_id, \
+                     event_dataset, rshoney_session_id, store_text) \
+                     SELECT toDateTime64({at}, 9), concat('k{round}-{part}-', toString(number)), \
+                     concat('e{round}-{part}-', toString(number)), 'rshoney.http', \
+                     if(number % 2 = 0, '{kept}', '{session}'), randomPrintableASCII({TEXT}) \
+                     FROM numbers({ROWS})"
+                )
+            })
+            .collect();
+        sql(&inserts.join("; "));
+        let case = case_with(&w, &[("alert", &w.alert(kept).await)]).await;
+        let alert = w.alert(session).await;
+        // The pass lease of the round before has run out.
+        w.env.advance(Duration::from_secs(901));
+        let pass = w.spawn_pass();
+        w.until_pending().await;
+        w.attach_alert(&case, &alert).await;
+        let of_session = DeleteRequest {
+            range: TimeRange::new(w.ago(401), w.ago(399)),
+            filter: Filter::eq("rshoney_session_id", session.to_string()),
+        };
+        let answered = events.count_matching(&of_session).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let later = events.count_matching(&of_session).await.unwrap();
+        proved += u32::from(answered > 0);
+        if later != answered {
+            wrong.push(format!(
+                "round {round}: {} rows of the case went after the answer",
+                answered - later
+            ));
+        }
+        let record = pass.await.unwrap().unwrap();
+        let left: u64 = sql("SELECT count() FROM rsh.events").parse().unwrap();
+        let gone = PARTS * ROWS - left;
+        if record.events_deleted != gone {
+            wrong.push(format!(
+                "round {round}: the pass records {} of the {gone} events that went",
+                record.events_deleted
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(
+        proved > 0,
+        "every delete was over before the protection: nothing was tried"
+    );
+    drop(w);
+    drop(ch);
+}
+
 impl World {
     /// The capture of `session`, known to the state store.
     async fn capture(&self, session: SessionId) -> Sha256Digest {
@@ -1680,6 +1781,15 @@ impl World {
             .post(&path, &ada, json!({"reason": "police complaint"}))
             .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+
+    /// Attaches `alert` to `case`.
+    async fn attach_alert(&self, case: &str, alert: &str) {
+        let ana = self.h.token("ana", &["analyst"]);
+        let path = format!("/api/v1/cases/{case}/items");
+        let item = json!({"kind": "alert", "ref_id": alert});
+        let r = self.h.post(&path, &ana, item).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     }
 
     /// Attaches `session` to `case`.
