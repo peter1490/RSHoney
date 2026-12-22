@@ -2,6 +2,10 @@
 //! what it takes; what the client sent comes from the engine's events. When the connection
 //! ends, the bytes the command read are reported as the channel's input and the rest joins its
 //! refused data ([`RefusedData`]): each byte is in one of the two, once.
+//!
+//! What is kept of it, read or not, comes out of the connection's upload budget (the persona's
+//! `limits.max_buffered_uploads`), and so does what a command line holds of it
+//! ([`Holding`]).
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -10,6 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use parking_lot::Mutex;
+use rsh_clishell::hooks::InputAllowance;
+use rsh_proto_ssh::{UploadBudget, UploadReservation};
 use tokio::io::{AsyncRead, ReadBuf};
 
 use super::refused::RefusedData;
@@ -28,9 +34,12 @@ struct Sent {
     ends: Vec<u64>,
     messages: u64,
     /// What came when no command took input any more.
-    refused: Vec<u8>,
-    refused_bytes: u64,
-    refused_messages: u64,
+    late: Vec<u8>,
+    late_bytes: u64,
+    late_messages: u64,
+    /// A piece was not kept whole: nothing after it is kept, so that what is kept is the
+    /// start of what was sent.
+    cut: bool,
 }
 
 /// The input of one `exec` channel.
@@ -48,40 +57,40 @@ struct State {
     open: HashMap<u32, Arc<Input>>,
     /// Those whose number has been given to another channel.
     closed: Vec<Arc<Input>>,
-    /// Bytes kept over all of them: handed to a command, and refused.
+    /// Bytes kept over all of them, and their share of the upload budget.
     held: usize,
-    held_refused: usize,
+    share: Option<UploadReservation>,
     /// Message ends kept over all of them.
     ends: usize,
 }
 
-/// The `exec` inputs of one connection: the first `limit` bytes handed to commands are kept,
-/// and the first `refused_limit` bytes that came when none took them any more.
+/// The `exec` inputs of one connection: the first `limit` bytes sent to them are kept, as far
+/// as the upload budget allows.
 #[derive(Debug)]
 pub struct ExecInputs {
     limit: usize,
-    refused_limit: usize,
     state: Mutex<State>,
 }
 
 impl ExecInputs {
-    /// Nothing yet, with room for these bytes over all channels.
-    pub fn new(limit: usize, refused_limit: usize) -> Self {
+    /// Nothing yet, with room for `limit` bytes over all channels.
+    pub fn new(limit: usize) -> Self {
         Self {
             limit,
-            refused_limit,
             state: Mutex::default(),
         }
     }
 
-    /// A command is started on `channel`: what comes for it from now on is its input.
-    pub fn open(&self, channel: u32) -> Arc<Input> {
+    /// A command is started on `channel`: what comes for it from now on is its input, held
+    /// against the connection's `uploads`.
+    pub fn open(&self, channel: u32, uploads: &UploadBudget) -> Arc<Input> {
         let input = Arc::new(Input {
             channel,
             sent: Mutex::default(),
             read: AtomicU64::new(0),
         });
         let mut state = self.state.lock();
+        state.share.get_or_insert_with(|| uploads.reservation());
         if let Some(old) = state.open.insert(channel, input.clone()) {
             state.closed.push(old);
         }
@@ -99,23 +108,32 @@ impl ExecInputs {
     /// `data` came for `channel` (`refused`: the engine gave it to no program). Whether an
     /// input took it.
     pub fn add(&self, channel: u32, data: &[u8], refused: bool) -> bool {
-        let mut state = self.state.lock();
-        let Some(input) = state.open.get(&channel).cloned() else {
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        let Some(input) = state.open.get(&channel) else {
             return false;
         };
-        let room = if refused {
-            self.refused_limit.saturating_sub(state.held_refused)
+        let mut sent = input.sent.lock();
+        let wanted = if sent.cut {
+            0
         } else {
-            self.limit.saturating_sub(state.held)
-        }
-        .min(data.len());
+            self.limit.saturating_sub(state.held).min(data.len())
+        };
+        let total = state.held.saturating_add(wanted);
+        let room = state
+            .share
+            .as_mut()
+            .map_or(0, |share| share.grow_to(total))
+            .saturating_sub(state.held)
+            .min(wanted);
+        state.held = state.held.saturating_add(room);
+        sent.cut |= room < data.len();
         let kept = data.get(..room).unwrap_or_default();
         let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        let mut sent = input.sent.lock();
         if refused {
-            sent.refused.extend_from_slice(kept);
-            sent.refused_bytes = sent.refused_bytes.saturating_add(len);
-            sent.refused_messages = sent.refused_messages.saturating_add(1);
+            sent.late.extend_from_slice(kept);
+            sent.late_bytes = sent.late_bytes.saturating_add(len);
+            sent.late_messages = sent.late_messages.saturating_add(1);
         } else {
             sent.data.extend_from_slice(kept);
             sent.bytes = sent.bytes.saturating_add(len);
@@ -126,59 +144,80 @@ impl ExecInputs {
                 sent.ends.push(end);
             }
         }
-        let held = if refused {
-            &mut state.held_refused
-        } else {
-            &mut state.held
-        };
-        *held = held.saturating_add(room);
         true
     }
 
     /// Reports each channel's input and hands what was not read to `refused`, once. Waits
     /// for room in the queue.
     pub async fn report(&self, refused: &RefusedData, telemetry: &Telemetry) {
-        let (mut inputs, open) = {
+        let (mut inputs, open, _share) = {
             let mut state = self.state.lock();
-            (state.held, state.held_refused, state.ends) = (0, 0, 0);
+            (state.held, state.ends) = (0, 0);
             let mut open: Vec<_> = state.open.drain().map(|(_, i)| i).collect();
             open.sort_by_key(|i| i.channel);
-            (std::mem::take(&mut state.closed), open)
+            (std::mem::take(&mut state.closed), open, state.share.take())
         };
         inputs.extend(open);
         for input in inputs {
-            let sent = std::mem::take(&mut *input.sent.lock());
+            let mut sent = std::mem::take(&mut *input.sent.lock());
             let read = input.read.load(Ordering::Acquire).min(sent.bytes);
             let cut = usize::try_from(read)
                 .unwrap_or(usize::MAX)
                 .min(sent.data.len());
-            let (taken, left) = sent.data.split_at(cut);
+            let left = sent.data.split_off(cut);
             let unread = sent.bytes.saturating_sub(read);
             if unread > 0 {
                 let whole = sent.ends.partition_point(|end| *end <= read);
                 let messages = sent
                     .messages
                     .saturating_sub(u64::try_from(whole).unwrap_or(u64::MAX));
-                refused.add_counted(input.channel, left, unread, messages);
+                refused.add_held(input.channel, left, unread, messages);
             }
-            if sent.refused_bytes > 0 {
-                refused.add_counted(
+            if sent.late_bytes > 0 {
+                refused.add_held(
                     input.channel,
-                    &sent.refused,
-                    sent.refused_bytes,
-                    sent.refused_messages,
+                    sent.late,
+                    sent.late_bytes,
+                    sent.late_messages,
                 );
             }
             if read > 0 {
                 telemetry
                     .deliver(Note::ExecInput {
                         channel: input.channel,
-                        data: taken.to_vec(),
+                        data: sent.data,
                         bytes: read,
                     })
                     .await;
             }
         }
+    }
+}
+
+/// What one command line holds of the client's input, out of the connection's upload budget.
+#[derive(Debug)]
+pub struct Holding(UploadReservation);
+
+impl Holding {
+    /// Nothing held yet.
+    pub fn new(uploads: &UploadBudget) -> Self {
+        Self(uploads.reservation())
+    }
+}
+
+impl InputAllowance for Holding {
+    fn hold(&mut self, more: usize) -> bool {
+        let before = self.0.held();
+        let wanted = before.saturating_add(more);
+        let allowed = self.0.grow_to(wanted) >= wanted;
+        if !allowed {
+            self.0.shrink_to(before);
+        }
+        allowed
+    }
+
+    fn release(&mut self) {
+        self.0.shrink_to(0);
     }
 }
 
@@ -253,9 +292,10 @@ mod tests {
 
     #[tokio::test]
     async fn what_a_command_read_is_its_input_and_the_rest_is_refused() {
-        let inputs = ExecInputs::new(1024, 1024);
+        let budget = UploadBudget::new(1024);
+        let inputs = ExecInputs::new(1024);
         assert!(!inputs.add(0, b"before", false), "no command yet");
-        let input = inputs.open(0);
+        let input = inputs.open(0, &budget);
         assert!(inputs.add(0, b"abc", false));
         assert!(inputs.add(0, b"def", false));
         assert!(inputs.add(0, b"gh", false));
@@ -279,8 +319,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_number_given_again_starts_a_new_input_and_the_bytes_are_bounded() {
-        let inputs = ExecInputs::new(5, 2);
-        let first = inputs.open(1);
+        let budget = UploadBudget::new(1024);
+        let inputs = ExecInputs::new(5);
+        let first = inputs.open(1, &budget);
         assert!(inputs.add(1, b"one", false));
         let mut got = [0u8; 8];
         let mut reader = Recorded::new(&b"one"[..], first);
@@ -294,9 +335,10 @@ mod tests {
             !inputs.add(1, b"shell", false),
             "the new channel is not an exec"
         );
-        let second = inputs.open(1);
+        let second = inputs.open(1, &budget);
         assert!(inputs.add(1, b"two-and-more", false));
         assert!(inputs.add(1, b"after", true));
+        assert_eq!(budget.used(), 5, "what is kept is drawn from the budget");
         let mut reader = Recorded::new(&b"two-and-more"[..], second);
         let mut all = Vec::new();
         reader
@@ -308,9 +350,72 @@ mod tests {
             vec![
                 "input 1 \"one\" 3".to_owned(),
                 "input 1 \"tw\" 12".to_owned(),
-                "refused Some(1) \"af\" 5 1".to_owned(),
+                "refused Some(1) \"\" 5 1".to_owned(),
             ],
-            "five bytes of input and two refused kept in all, every one counted"
+            "five bytes kept in all, the start of what each was sent, every byte counted"
+        );
+        assert_eq!(budget.used(), 0, "given back once reported");
+    }
+
+    #[tokio::test]
+    async fn the_upload_budget_bounds_what_is_kept_and_what_is_held() {
+        let budget = UploadBudget::new(10);
+        let inputs = ExecInputs::new(1024);
+        inputs.open(0, &budget);
+        inputs.open(2, &budget);
+        let mut holding = Holding::new(&budget);
+        assert!(inputs.add(0, b"123456", false));
+        assert!(holding.hold(3));
+        assert!(!holding.hold(2), "one byte is left");
+        assert!(inputs.add(2, b"abcdef", false));
+        assert_eq!(budget.used(), 10);
+        holding.release();
+        assert!(
+            inputs.add(2, b"ghij", false),
+            "room again, but the start was cut"
+        );
+        assert!(holding.hold(3));
+        drop(holding);
+        assert_eq!(budget.used(), 7);
+        assert_eq!(
+            reported(&inputs).await,
+            vec![
+                "refused Some(0) \"123456\" 6 1".to_owned(),
+                "refused Some(2) \"a\" 10 2".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn what_nobody_read_is_reported_whole() {
+        let budget = UploadBudget::new(1 << 20);
+        let inputs = ExecInputs::new(1 << 20);
+        inputs.open(0, &budget);
+        let data = vec![b'x'; 200_000];
+        assert!(inputs.add(0, &data, false));
+        assert!(inputs.add(0, &data, true));
+        let refused = RefusedData::new(16);
+        refused.add(5, b"0123456789012345");
+        let (telemetry, mut rx) = Telemetry::new(64, 1 << 22);
+        inputs.report(&refused, &telemetry).await;
+        refused.report(&telemetry).await;
+        drop(telemetry);
+        let mut kept = Vec::new();
+        while let Some(n) = rx.recv().await {
+            if let Note::RefusedData {
+                channel,
+                data,
+                bytes,
+                ..
+            } = n
+            {
+                kept.push((channel, data.len(), bytes));
+            }
+        }
+        assert_eq!(
+            kept,
+            vec![(Some(0), 400_000, 400_000), (Some(5), 16, 16)],
+            "past the bound of what no command was ever given"
         );
     }
 }

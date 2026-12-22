@@ -738,3 +738,73 @@ async fn a_long_here_document_is_run_whole() {
         }
     }
 }
+
+/// An allowance of `limit` bytes a command line, counting how often it was released.
+#[derive(Debug)]
+struct Allow {
+    left: usize,
+    limit: usize,
+    released: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl rsh_clishell::hooks::InputAllowance for Allow {
+    fn hold(&mut self, more: usize) -> bool {
+        let fits = more <= self.left;
+        if fits {
+            self.left -= more;
+        }
+        fits
+    }
+    fn release(&mut self) {
+        self.left = self.limit;
+        self.released
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What the caller allows bounds every place input is held: a file in the making, a script.
+/// Tools that only measure it, and `cat` to the client, hold nothing.
+#[tokio::test]
+async fn input_held_is_accounted_to_the_caller() {
+    const ALLOWED: usize = 4096;
+    let script = b"echo a line of the script\n".repeat(400);
+    for (command, sent, killed) in [
+        ("cat > /tmp/x", vec![b'x'; 2000], false),
+        ("cat > /tmp/x", vec![b'x'; 10_000], true),
+        ("cat | cat > /tmp/x", vec![b'x'; 10_000], true),
+        ("tee /tmp/x > /dev/null", vec![b'x'; 10_000], true),
+        ("v=$(cat); echo ${#v}", vec![b'x'; 10_000], true),
+        ("sh", script.clone(), true),
+        ("wc -c", vec![b'x'; 10_000], false),
+        ("cat", vec![b'x'; 10_000], false),
+    ] {
+        let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = session();
+        s.allow_input(Box::new(Allow {
+            left: ALLOWED,
+            limit: ALLOWED,
+            released: released.clone(),
+        }));
+        let parts: Vec<&[u8]> = sent.chunks(512).collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let result = s
+            .exec_with_input(command.as_bytes(), blocks(&parts), &mut out, &mut err)
+            .await;
+        assert_eq!(
+            result.exit_status == 137,
+            killed,
+            "{command} of {}: {} {:?}",
+            sent.len(),
+            result.exit_status,
+            String::from_utf8_lossy(&err)
+        );
+        assert!(released.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        if let Some(written) = file_of_any_size(s, "/tmp/x") {
+            assert!(written.len() <= ALLOWED, "{command}: {}", written.len());
+        }
+        if command == "wc -c" {
+            assert_eq!(String::from_utf8_lossy(&out).trim(), "10000");
+        }
+    }
+}

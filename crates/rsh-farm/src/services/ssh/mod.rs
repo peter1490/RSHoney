@@ -39,7 +39,7 @@ use self::departed::Departed;
 use self::descriptor::{CaptureSpec, KIND_SSH_PERSONA, ServiceDescriptor};
 use self::files::ActorFiles;
 use self::forward::Forwarding;
-use self::input::{ExecInputs, Recorded};
+use self::input::{ExecInputs, Holding, Recorded};
 use self::refused::RefusedData;
 use self::shell::{CommandLine, ConnRuntime, RunEnd};
 use self::telemetry::{Note, Pump, PumpConfig, Telemetry};
@@ -217,10 +217,7 @@ impl SshInstance {
             None
         };
         let refused = Arc::new(RefusedData::new(self.capture.max_forward_bytes));
-        let inputs = Arc::new(ExecInputs::new(
-            self.capture.max_file_bytes,
-            self.capture.max_forward_bytes,
-        ));
+        let inputs = Arc::new(ExecInputs::new(self.capture.max_file_bytes));
         let left = Arc::new(Departed::default());
         let handler = Arc::new(Handler {
             refused: refused.clone(),
@@ -445,7 +442,7 @@ impl SessionBackend for Backend {
             }
             SessionKind::Exec { command } => {
                 // Before the engine hands the channel any data.
-                let input = self.inputs.open(channel);
+                let input = self.inputs.open(channel, &io.uploads);
                 let left = self.left.clone();
                 // A terminal's command is hung up with its client; another goes on.
                 let within = request.pty.is_none().then_some(self.gone_within);
@@ -456,6 +453,7 @@ impl SessionBackend for Backend {
                             stdin,
                             mut stdout,
                             mut stderr,
+                            uploads,
                             ..
                         } = io;
                         let pty = request.pty.as_ref().map(|p| TermSize {
@@ -470,6 +468,7 @@ impl SessionBackend for Backend {
                                 &command,
                                 pty,
                                 gone,
+                                Holding::new(&uploads),
                                 stdin,
                                 &mut stdout,
                                 &mut stderr,
@@ -493,6 +492,7 @@ impl SessionBackend for Backend {
                             stdin,
                             stdout,
                             mut signals,
+                            uploads,
                             ..
                         } = io;
                         let (wtx, wrx) =
@@ -510,7 +510,7 @@ impl SessionBackend for Backend {
                             std::future::pending::<()>().await;
                         };
                         tokio::select! {
-                            end = task_rt.interactive_outliving(channel, &user, pty, window, gone, stdin, stdout) => end,
+                            end = task_rt.interactive_outliving(channel, &user, pty, window, gone, Some(Holding::new(&uploads)), stdin, stdout) => end,
                             () = follow => Ok(RunEnd::Done(None)),
                         }
                     };

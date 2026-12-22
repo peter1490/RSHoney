@@ -100,6 +100,7 @@ capture:                        # not visible to the attacker; all optional
   queue: 4096
   max_queued_bytes: 33554432
 cancel_grace_ms: 2000           # time a cancelled session gets to save the actor's world
+client_gone_ms: 30000           # time a command line has once its client has left
 ```
 
 Catalogue kinds: `ssh-persona`, `telnet-persona`, `ssh-hostkey`, `shell-dialect`, `cli-dialect`,
@@ -146,11 +147,21 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
 - **Standard input of `exec`.** The command reads it as it arrives (`cat > x`, `sh < script`,
   see `rsh-clishell`), with a terminal's line discipline when the client asked for one. What
   the command read is one `rshoney.ssh` event a channel when the connection ends:
-  `input_bytes`, `input_truncated`, and the raw bytes (the first `capture.max_file_bytes` over
-  all channels) as the object `input_data`. What it did not read is the refused data above:
-  every byte is in one of the two, once. The object is not cut: a password typed to a CLI
-  dialect that asks for one is in it, as it is in the recording. A file the command wrote has
-  its own `rshoney.file` event, and the same bytes are stored once (objects are kept by hash).
+  `input_bytes`, `input_truncated`, and the raw bytes as the object `input_data`. What it did
+  not read, or what came after it ended, is the channel's refused data (`refused_bytes`,
+  `refused_truncated`, `refused_data`): every byte is counted in one of the two, once. Over
+  all channels, the first `capture.max_file_bytes` of `exec` input are kept, read or not, as
+  far as the upload budget allows (below). Past it, the counts go on and the `*_truncated`
+  flag is set; what is kept of a channel is always the start of what it was sent. The same
+  flag says that an object was refused over `capture.max_session_bytes`. A file the command
+  wrote has its own `rshoney.file` event, and the same bytes are stored once (objects are kept
+  by hash).
+- **A secret in raw input.** The `input_data` and `refused_data` objects are not cut: a
+  password typed to a command that asks for one is in them. The connection's recording of an
+  SSH session is ciphertext, so these objects are the one place where such a password is in
+  clear. They are raw captured bytes, as sensitive as uploads and recordings, and no event,
+  log or error text holds their content. The recorder has no access class to mark them with
+  yet; when it has one, `ssh-exec-input` and `ssh-refused-data` need it.
 - **Per-actor world.** The world is keyed by `ctx.actor` and falls back to `session:<id>`. It is
   saved through the node's `StateStore` (profile `rsh-farm/vfs`, decoy scope) as a JSON snapshot cut
   into 45 000-byte base64 chunks. A corrupt or oversized saved world is ignored and the base tree is
@@ -165,7 +176,8 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
   algorithms, HASSH, channel, forwarding, global and channel requests go to `rshoney.ssh`. Input
   that no program reads (`ssh host true < payload`, data for a channel that is not open) is one
   `rshoney.ssh` event a channel when the connection ends: `refused_bytes`, `refused_messages`,
-  and the first `capture.max_forward_bytes` as the object `refused_data`. Telnet
+  and the first `capture.max_forward_bytes` as the object `refused_data` (`exec` input: see
+  above). Telnet
   login-stage lines and the negotiation fingerprint go to `rshoney.line`. Engine anomalies go to
   `rshoney.anomaly`. A read of a honeytoken path or a served honeytoken goes to `rshoney.honeytoken`.
   Download attempts go to `rshoney.outbound`, as denied or simulated (nothing is fetched). The
@@ -180,6 +192,24 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
   unencrypted OpenSSH private keys.
 - **Hostile input.** No input-derived panics. All buffers, queues, captures and copies are bounded.
   Each command line runs on its own task, so a panic there ends only that session (with an anomaly).
+
+## What one source can make a node hold
+
+With the defaults, one connection holds at most:
+
+- 64 MiB of upload budget (the engine persona's `limits.max_buffered_uploads`): SFTP and SCP
+  captures, the `exec` input kept, and the input that command lines hold (a file being
+  written by `cat`, a script read from the input). A command line that would hold more than is
+  left is killed. SFTP and SCP uploads over it are accepted and left out of the capture;
+- 32 MiB of file content in the telemetry queue (`capture.max_queued_bytes`);
+- its copy of the actor's world (`filesystem.load.max_bytes`, plus what it writes, within the
+  filesystem's quota);
+- the memory budget of each command line that is running (`command_line.limits.max_line_memory`,
+  64 MiB), one a session channel, at most `max_channels` (10) of them.
+
+A source may have `limits.max_sessions_per_source` (64) connections, each with budgets of its
+own: 4 GiB of upload budget alone, if it fills them all. There is no budget over the node.
+On a small node, lower that limit, the persona's `max_buffered_uploads` or both.
 
 ## Verified against a real system, and what is not
 

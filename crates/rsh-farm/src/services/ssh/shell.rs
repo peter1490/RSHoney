@@ -34,6 +34,7 @@ use super::descriptor::{
     CaptureSpec, EngineChoice, KIND_CLI_CONFIG, KIND_CLI_DIALECT, KIND_CMD_DIALECT,
     KIND_SHELL_DIALECT, KIND_SHELL_FS, KIND_VFS_MANIFEST, ServiceDescriptor, parse_octal,
 };
+use super::input::Holding;
 use super::telemetry::{HoneytokenPaths, Note, Telemetry, TokenCtx};
 use crate::services::DecoyContext;
 use crate::shared::auth::HoneyAuth;
@@ -808,12 +809,13 @@ impl ConnRuntime {
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
-        self.interactive_outliving(channel, username, pty, window, None, input, output)
+        self.interactive_outliving(channel, username, pty, window, None, None, input, output)
             .await
     }
 
     /// [`ConnRuntime::interactive`] for a session that, with `gone`, outlives its client: it
-    /// is told when that has left and ends once it has read what the client sent.
+    /// is told when that has left and ends once it has read what the client sent. What it
+    /// holds of that is accounted in `held`.
     #[allow(clippy::too_many_arguments)]
     pub async fn interactive_outliving<R, W>(
         &self,
@@ -822,6 +824,7 @@ impl ConnRuntime {
         pty: Option<TermSize>,
         window: Option<watch::Receiver<TermSize>>,
         gone: Option<Gone>,
+        held: Option<Holding>,
         input: R,
         output: W,
     ) -> Result<RunEnd, String>
@@ -837,6 +840,9 @@ impl ConnRuntime {
         let mut session = Box::pin(self.open(channel, username, pty, window)).await?;
         if let Some(gone) = &gone {
             session.outlive(gone.left.clone());
+        }
+        if let Some(held) = held {
+            session.allow_input(Box::new(held));
         }
         let end = tokio::select! {
             _ = Box::pin(session.run(input, output)) => RunEnd::Done(None),
@@ -864,6 +870,7 @@ impl ConnRuntime {
         command: &[u8],
         pty: Option<TermSize>,
         gone: Option<Gone>,
+        held: Holding,
         input: R,
         stdout: &mut W1,
         stderr: &mut W2,
@@ -881,6 +888,7 @@ impl ConnRuntime {
         if let Some(gone) = &gone {
             session.outlive(gone.left.clone());
         }
+        session.allow_input(Box::new(held));
         let end = tokio::select! {
             r = Box::pin(session.exec_with_input(command, input, stdout, stderr)) => {
                 RunEnd::Done(Some(r.exit_status))

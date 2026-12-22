@@ -59,6 +59,8 @@ s.serve(io: impl rsh_base::Io).await -> SessionSummary
 s.exec(b"uname -a").await -> ExecResult            // SSH exec / webshell: stdout, stderr, status, timed chunks
 s.exec_with_input(b"cat > x", stdin, stdout, stderr).await -> ExecResult
                                                    // SSH exec with its input; writes the output itself
+s.outlive(departed_rx);                               // work on after the client left
+s.allow_input(Box::new(allowance));                   // account for the input held
 s.summary(); s.into_fs() -> Option<Box<dyn ShellFs>> // persist the actor's filesystem
 
 // Hooks (all async except honeytokens)
@@ -313,6 +315,7 @@ At the end of input, and at `^D` typed at a continuation prompt, the command is 
 - A command that reads nothing (`true`, `sh -c 'echo c'`) leaves the input untouched.
 - What a command takes is charged to the line's and the session's memory budget, and `cat` to the client stops reading once `max_output_bytes` is spent. An input without end ends the command.
 - A command holds at most `max_file_bytes` of input. From a longer one, `cat`, `tee`, `head` and `dd` fail where they write; anything else that would count, search or change a part of it ends as killed. `wc` and the checksum tools measure the bytes as they arrive and hold none, so their results are of everything or, past the memory budget, not given.
+- A caller that accounts for input across sessions passes an `InputAllowance` to `allow_input`: it is asked before input is held (a file in the making, a script, typed lines), and released when the command line ends. Refused, the line ends as killed. Tools that only measure, and `cat` to the client, ask for nothing.
 - With a pseudo-terminal, lines go through the line discipline (echo, `^C`, `^D`). The end of the client's bytes is a hang-up: the command reading keeps what it got and nothing after it runs.
 
 A write that fails ends no work. To keep a command's effects when the client leaves, end its input, call `outlive` with a signal and give it, and wait for the command instead of dropping its future: from then nothing is slept or written, and the work goes on under the same budgets. The caller bounds the time. The reference does this without a terminal, with one difference: there a builtin that writes after the client left kills the shell (`SIGPIPE`; an external command only dies itself), where here the rest of the script runs, because what the client started is what a decoy wants to see.

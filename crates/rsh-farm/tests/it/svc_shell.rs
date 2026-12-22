@@ -14,12 +14,15 @@ use std::time::Duration;
 use common::*;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
+use rsh_base::{Env, SystemEnv};
 use rsh_farm::NodeConfig;
 use rsh_farm::frontend::Endpoint;
 use rsh_farm::frontend::channel::ChannelFrontend;
+use rsh_proto_ssh::probe::{Probe, ProbeConfig, build, msg};
 use sha2::{Digest, Sha256};
 use svc_shell_support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 fn telnet_ep() -> Endpoint {
     Endpoint::tcp(decoy_addr(DECOY_IP, TELNET_PORT))
@@ -1060,4 +1063,171 @@ fn arbitrary_bytes_never_panic_and_every_session_ends() {
     );
     let mut farm = farm;
     rt.block_on(farm.stop());
+}
+
+/// The farm with the SSH surface alone, its engine persona given `limits`.
+async fn ssh_farm_with(limits: &str) -> (Farm, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let shared = crate_dir().join("../rsh-proto-ssh/tests/fixtures/illustrative-modern.yaml");
+    let text = std::fs::read_to_string(shared).unwrap_or_else(|e| panic!("{e}"));
+    let persona = dir.path().join("persona.yaml");
+    std::fs::write(&persona, format!("{text}{limits}")).unwrap_or_else(|e| panic!("{e}"));
+    let farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(move |c: &mut NodeConfig, _| {
+            shell_catalog(c);
+            c.catalog
+                .descriptors
+                .entry("ssh-persona".to_owned())
+                .or_default()
+                .insert("illustrative-modern".to_owned(), persona);
+        })),
+        decoys_from: Some(Box::new(|f: &Fleet| {
+            vec![f.decoy_with(&f.decoy, DECOY_IP, vec![surface(SSH_PORT, "ssh")])]
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    (farm, dir)
+}
+
+/// A scripted client logged in as the honey account, with `channels` sessions open: it and
+/// the server's numbers for them.
+async fn probed(farm: &Farm, channels: u32) -> (Probe, Vec<u32>) {
+    let stream = TcpStream::connect(farm.addr(DECOY_IP, SSH_PORT))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let mut probe = Probe::new(Box::new(stream), "farm", ProbeConfig::default(), env);
+    probe.handshake().await.unwrap_or_else(|e| panic!("{e}"));
+    assert!(probe.userauth_service().await);
+    let login = build::auth_password(USER, "ssh-connection", PASSWORD);
+    let answer = probe.userauth(&login).await;
+    assert_eq!(
+        answer.as_ref().and_then(|a| a.first()),
+        Some(&msg::USERAUTH_SUCCESS)
+    );
+    let mut peers = Vec::new();
+    for channel in 0..channels {
+        send(&mut probe, &build::open_session(channel, 2_097_152, 32_768)).await;
+        let open = probe
+            .recv_until(&[msg::CHANNEL_OPEN_CONFIRMATION], Duration::from_secs(10))
+            .await
+            .unwrap_or_else(|| panic!("no channel"));
+        peers.push(u32::from_be_bytes([open[5], open[6], open[7], open[8]]));
+    }
+    (probe, peers)
+}
+
+async fn send(probe: &mut Probe, packet: &[u8]) {
+    probe.send(packet).await.unwrap_or_else(|e| panic!("{e}"));
+}
+
+async fn start_exec(probe: &mut Probe, peer: u32, command: &str) {
+    send(probe, &build::exec(peer, command)).await;
+    probe
+        .recv_until(&[msg::CHANNEL_SUCCESS], Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|| panic!("{command} not started"));
+}
+
+/// The sum of a numeric field over the events that have it.
+fn total(events: &[serde_json::Value], pointer: &str) -> u64 {
+    events
+        .iter()
+        .filter_map(|e| e.pointer(pointer).and_then(serde_json::Value::as_u64))
+        .sum()
+}
+
+/// What `exec` input the farm keeps, and what its command lines hold of it, comes out of the
+/// persona's upload budget for the connection, over every channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exec_input_is_drawn_from_the_connections_upload_budget() {
+    const BUDGET: u64 = 65_536;
+    const EACH: u64 = 256 * 1024;
+    let (mut farm, _dir) = ssh_farm_with("limits:\n  max_buffered_uploads: 65536\n").await;
+    let (mut probe, peers) = probed(&farm, 4).await;
+    for (i, peer) in peers.iter().enumerate() {
+        start_exec(&mut probe, *peer, &format!("cat > /tmp/h{i}")).await;
+    }
+    let block = vec![b'h'; 16 * 1024];
+    for _ in 0..EACH / 16_384 {
+        for peer in &peers {
+            send(&mut probe, &build::data(*peer, &block)).await;
+        }
+        let _ = probe
+            .recv_idle(Duration::from_millis(10), Duration::from_millis(50))
+            .await;
+    }
+    for peer in &peers {
+        send(&mut probe, &build::eof(*peer)).await;
+    }
+    let _ = probe
+        .recv_idle(Duration::from_millis(500), Duration::from_secs(5))
+        .await;
+    probe.shutdown().await;
+    let events = farm.wait_summaries(1).await;
+    let files = total(&events, "/file/size");
+    assert!(files <= BUDGET, "{files} bytes written");
+    let kept = total(&events, "/rshoney/ssh/input_data/size")
+        + total(&events, "/rshoney/ssh/refused_data/size");
+    assert!(kept > 0 && kept <= BUDGET, "{kept} bytes kept");
+    assert_eq!(
+        total(&events, "/rshoney/ssh/input_bytes") + total(&events, "/rshoney/ssh/refused_bytes"),
+        4 * EACH,
+        "every byte is counted, kept or not"
+    );
+    farm.stop().await;
+}
+
+/// Input that comes when the command has ended is kept as far as a file could hold it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn input_no_command_read_is_kept_whole() {
+    const SENT: u64 = 300_000;
+    let (mut farm, _dir) = ssh_farm_with("").await;
+    let (mut probe, peers) = probed(&farm, 1).await;
+    start_exec(&mut probe, peers[0], "true").await;
+    probe
+        .recv_until(&[msg::CHANNEL_CLOSE], Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|| panic!("`true` did not end"));
+    for part in vec![b'u'; SENT as usize].chunks(16 * 1024) {
+        send(&mut probe, &build::data(peers[0], part)).await;
+    }
+    send(&mut probe, &build::eof(peers[0])).await;
+    let _ = probe
+        .recv_idle(Duration::from_millis(500), Duration::from_secs(5))
+        .await;
+    probe.shutdown().await;
+    let events = farm.wait_summaries(1).await;
+    let kept = total(&events, "/rshoney/ssh/input_data/size")
+        + total(&events, "/rshoney/ssh/refused_data/size");
+    assert_eq!(kept, SENT);
+    farm.stop().await;
+}
+
+/// `cat > x`, its data, and the client is gone without waiting for anything: the file is
+/// written whole, every time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_whose_client_does_not_wait_is_written_whole() {
+    const CLIENTS: usize = 12;
+    const SIZE: usize = 100_000;
+    let (mut farm, _dir) = ssh_farm_with("").await;
+    for i in 0..CLIENTS {
+        let (mut probe, peers) = probed(&farm, 1).await;
+        start_exec(&mut probe, peers[0], &format!("cat > /tmp/g{i}")).await;
+        for part in vec![b'x'; SIZE].chunks(16 * 1024) {
+            send(&mut probe, &build::data(peers[0], part)).await;
+        }
+        send(&mut probe, &build::close(peers[0])).await;
+        probe.shutdown().await;
+    }
+    let events = farm.wait_summaries(CLIENTS).await;
+    let whole = of_dataset(&events, "rshoney.file")
+        .iter()
+        .filter(|e| {
+            e.pointer("/file/size").and_then(serde_json::Value::as_u64) == Some(SIZE as u64)
+        })
+        .count();
+    assert_eq!(whole, CLIENTS);
+    farm.stop().await;
 }

@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::engine::{Interaction, Response};
 use crate::event::ShellEvent;
+use crate::hooks::InputAllowance;
 
 use super::engine::{Flow, Outcome, ShellEngine};
 use super::syntax;
@@ -202,6 +203,21 @@ fn may_finish(reason: &str, delimiter: &str, line: &[u8]) -> bool {
 }
 
 impl ShellEngine {
+    /// Accounts for the input held from now on in `allowance`.
+    pub(crate) fn allow_input(&mut self, allowance: Box<dyn InputAllowance>) {
+        self.allowance = Some(allowance);
+    }
+
+    /// Takes `more` bytes of the client's input into account before they are held; past what
+    /// the caller allows, the line is killed.
+    pub(super) fn hold(&mut self, more: usize) -> bool {
+        let allowed = self.allowance.as_mut().is_none_or(|a| a.hold(more));
+        if !allowed {
+            self.ctx.meter.overrun();
+        }
+        allowed
+    }
+
     /// Where the commands of the next line read from. Input received and not read is dropped.
     pub fn set_stdin(&mut self, kind: StdinKind) {
         self.stdin = Stdin {
@@ -321,8 +337,11 @@ impl ShellEngine {
                 break;
             };
             lines = lines.saturating_add(block.iter().filter(|b| **b == b'\n').count() as u64);
-            let room = max.saturating_sub(data.len());
-            data.extend_from_slice(block.get(..block.len().min(room)).unwrap_or_default());
+            let room = max.saturating_sub(data.len()).min(block.len());
+            if !self.hold(room) {
+                break;
+            }
+            data.extend_from_slice(block.get(..room).unwrap_or_default());
         }
         if let Want::Bytes(n) = want
             && let Ok(n) = usize::try_from(n)
@@ -401,6 +420,9 @@ impl ShellEngine {
             }
             let mut new = 0;
             if let Some(p) = piece {
+                if !self.hold(p.len()) {
+                    break;
+                }
                 hash.update(&p);
                 read = read.saturating_add(p.len() as u64);
                 new = p.len();

@@ -30,7 +30,7 @@ use crate::error::DialectError;
 use crate::event::{
     EngineKind, MissReason, ParsedCommand, ParsedLine, ResponseSource, ShellEvent, WriteCause,
 };
-use crate::hooks::{ExecKind, ExecOutcome, ExecRequest};
+use crate::hooks::{ExecKind, ExecOutcome, ExecRequest, InputAllowance};
 use crate::meter::{Exhausted, Meter};
 use crate::raw::RawText;
 use crate::template::to_value;
@@ -288,6 +288,8 @@ pub struct ShellEngine {
     writer: String,
     /// What `wc` or a checksum took from the client's stream as it arrived.
     pub(super) measured: Option<Measured>,
+    /// The caller's account of the input held.
+    pub(super) allowance: Option<Box<dyn InputAllowance>>,
     /// The pipeline element being started is the last one.
     last_element: bool,
     pub(super) pending: Vec<u8>,
@@ -424,6 +426,7 @@ impl ShellEngine {
             gathered: false,
             writer: String::new(),
             measured: None,
+            allowance: None,
             last_element: true,
             pending: Vec::new(),
             pending_doc: None,
@@ -1155,6 +1158,9 @@ impl ShellEngine {
         self.output_cut = false;
         self.alias_view = (!src.contains(&b'\n')).then(|| Arc::clone(&self.aliases));
         self.ctx.meter.begin_line();
+        if let Some(a) = &mut self.allowance {
+            a.release();
+        }
         self.ctx.meter.work(raw.len() as u64);
         let shell = self.d.dialect.shell_name.clone();
         for d in &report.heredoc_eof {
@@ -2805,13 +2811,18 @@ impl ShellEngine {
         })
     }
 
+    /// Whether what a command writes is kept for a file, a pipe or a substitution.
+    pub(super) fn gathers(&self) -> bool {
+        self.capture > 0 || self.gathered
+    }
+
     /// How much of what a command writes is held. What goes to the client is cut at
     /// `max_output_bytes`. What is gathered for a file, a pipe or a substitution is held up
     /// to one byte over `max_file_bytes`, so that what cannot be kept whole is seen to be
     /// too long rather than taken for all there was.
     pub(super) fn output_bound(&self) -> usize {
         let max = self.ctx.limits.max_output_bytes;
-        if self.capture == 0 && !self.gathered {
+        if !self.gathers() {
             return max;
         }
         max.max(self.ctx.limits.max_file_bytes.saturating_add(1))

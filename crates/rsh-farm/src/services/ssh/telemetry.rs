@@ -532,7 +532,10 @@ impl Pump {
             ..SshChannel::default()
         });
         d.extra.insert("input_bytes".into(), json!(bytes));
-        if u64::try_from(data.len()).unwrap_or(u64::MAX) < bytes {
+        // Cut before it got here, or no object for what did: over the session's storage
+        // budget, or the recorder failed.
+        let lost = object.is_none() && !data.is_empty();
+        if lost || u64::try_from(data.len()).unwrap_or(u64::MAX) < bytes {
             d.extra.insert("input_truncated".into(), json!(true));
         }
         if let Some(o) = object.and_then(|o| serde_json::to_value(o).ok()) {
@@ -551,6 +554,10 @@ impl Pump {
         });
         d.extra.insert("refused_bytes".into(), json!(bytes));
         d.extra.insert("refused_messages".into(), json!(messages));
+        let lost = object.is_none() && !data.is_empty();
+        if lost || u64::try_from(data.len()).unwrap_or(u64::MAX) < bytes {
+            d.extra.insert("refused_truncated".into(), json!(true));
+        }
         if let Some(o) = object.and_then(|o| serde_json::to_value(o).ok()) {
             d.extra.insert("refused_data".into(), o);
         }

@@ -737,6 +737,9 @@ impl ShellEngine {
             while let Some(block) = self.next_block(io).await {
                 // Past the output budget nothing more is read.
                 let max = self.output_bound();
+                if self.gathers() && !self.hold(block.len().min(max)) {
+                    break;
+                }
                 let room = out.push(Stream::Stdout, &block, 0, max);
                 if self.flush_out(out, io).await {
                     return Err(());
@@ -766,8 +769,14 @@ impl ShellEngine {
                             return Err(());
                         }
                     }
-                    let room = max.saturating_add(1).saturating_sub(data.len());
-                    data.extend_from_slice(l.get(..l.len().min(room)).unwrap_or_default());
+                    let room = max
+                        .saturating_add(1)
+                        .saturating_sub(data.len())
+                        .min(l.len());
+                    if !self.hold(room) {
+                        break;
+                    }
+                    data.extend_from_slice(l.get(..room).unwrap_or_default());
                     // One byte over says that this is not all there was.
                     if data.len() > max {
                         break;

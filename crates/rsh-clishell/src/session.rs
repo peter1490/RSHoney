@@ -20,7 +20,7 @@ use crate::cmd::{CmdEngine, CmdPersona, CompiledCmd};
 use crate::engine::{FlushResult, InputLine, Interaction, OutputChunk, Response, SessionCtx};
 use crate::error::DialectError;
 use crate::event::{EndReason, EngineKind, ResponseSource, ShellEvent, SignalKind, TermSize};
-use crate::hooks::Hooks;
+use crate::hooks::{Hooks, InputAllowance};
 use crate::limits::Limits;
 use crate::raw::RawText;
 use crate::shell::{CompiledShell, ShellEngine, ShellFs, ShellPersona, StdinKind};
@@ -376,6 +376,16 @@ impl ShellSession {
     /// its budgets allow; bounding the time is the caller's.
     pub fn outlive(&mut self, departed: watch::Receiver<bool>) {
         self.departed = Some(departed);
+    }
+
+    /// Accounts for the client's input the session holds: what `cat` gathers for a file, a
+    /// script read from standard input, lines typed for a command. A tool that only measures
+    /// its input, and one that passes it straight to the client, hold nothing. Only the
+    /// Unix-like shell reads input.
+    pub fn allow_input(&mut self, allowance: Box<dyn InputAllowance>) {
+        if let Engine::Shell(e) = &mut self.engine {
+            e.allow_input(allowance);
+        }
     }
 
     /// The engine (for inspection after the session).
