@@ -846,3 +846,139 @@ async fn standard_input_is_read_by_its_names() {
         ["4", "/dev/stdin"]
     );
 }
+
+/// What is read is charged to the line's memory budget, even by a tool that holds none of it:
+/// an input without end is not read without end, and no count is given of a part.
+#[tokio::test]
+async fn an_endless_input_is_not_read_without_end() {
+    let limits = Limits {
+        max_line_memory: 1 << 20,
+        ..Limits::default()
+    };
+    let mut s = session_with(
+        SessionOptions {
+            pty: None,
+            skip_delays: true,
+            window: None,
+        },
+        limits,
+    );
+    let mut endless = Endless {
+        block: &[b'x'; 1024],
+        sent: 0,
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let result = s
+        .exec_with_input(b"wc -c", &mut endless, &mut out, &mut err)
+        .await;
+    assert_eq!(result.exit_status, 137);
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    assert!(endless.sent < 1 << 22, "{} bytes read", endless.sent);
+}
+
+/// The work of reading a script is charged, whatever its lines do.
+#[tokio::test]
+async fn a_script_without_end_spends_the_work_budget() {
+    let limits = Limits {
+        max_line_work: 100_000,
+        ..Limits::default()
+    };
+    let mut s = session_with(
+        SessionOptions {
+            pty: None,
+            skip_delays: true,
+            window: None,
+        },
+        limits,
+    );
+    let mut endless = Endless {
+        block: &[b'\n'; 1024],
+        sent: 0,
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let result = s
+        .exec_with_input(b"sh", &mut endless, &mut out, &mut err)
+        .await;
+    assert_eq!(result.exit_status, 137);
+    assert!(endless.sent < 1 << 20, "{} bytes read", endless.sent);
+}
+
+/// A job put in the background does not read the client's input (as on the reference).
+#[tokio::test]
+async fn a_background_job_leaves_the_input_alone() {
+    let r = run("cat & wait; echo --; cat", &[b"abc\n"]).await;
+    assert_eq!(r.out(), "--\nabc\n");
+}
+
+/// `exec` sleeps the delays of what it writes, unless told not to.
+#[tokio::test(start_paused = true)]
+async fn delays_are_slept_between_what_is_written() {
+    let mut s = session_with(
+        SessionOptions {
+            pty: None,
+            skip_delays: false,
+            window: None,
+        },
+        Limits::default(),
+    );
+    let began = tokio::time::Instant::now();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    s.exec_with_input(b"echo a; sleep 3; echo b", blocks(&[]), &mut out, &mut err)
+        .await;
+    assert_eq!(out, b"a\nb\n");
+    assert!(
+        began.elapsed() >= std::time::Duration::from_secs(3),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+/// A client whose first write fails, and then takes the next ones.
+struct FailsOnce {
+    failed: bool,
+    taken: Vec<u8>,
+}
+
+impl AsyncWrite for FailsOnce {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if !std::mem::replace(&mut self.failed, true) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        self.taken.extend_from_slice(bytes);
+        Poll::Ready(Ok(bytes.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// After a failed write nothing more is written: what came next would follow a gap.
+#[tokio::test]
+async fn nothing_is_written_after_a_failed_write() {
+    let mut s = session();
+    let mut output = FailsOnce {
+        failed: false,
+        taken: Vec::new(),
+    };
+    let mut err = Vec::new();
+    s.exec_with_input(
+        b"echo first; read x; echo second",
+        blocks(&[b"line\n"]),
+        &mut output,
+        &mut err,
+    )
+    .await;
+    assert!(output.failed);
+    assert!(
+        output.taken.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.taken)
+    );
+}
