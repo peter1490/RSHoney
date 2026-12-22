@@ -245,8 +245,8 @@ No adapter is provided, on purpose, for:
 
 **Retention** (`[retention] apply = true`, off by default because it deletes data; run it from one
 deployment only). `backend::retention::StoreRetention` puts the settings of `getRetention` on the
-stores: ClickHouse TTLs (events table and roll-ups), the lifecycle rules of the event, capture and
-rrweb buckets (not of an overlaid single bucket), and the expiry jobs of `rsh-store` (events,
+stores: ClickHouse TTLs (events table and roll-ups), the lifecycle rules of the four buckets
+(captures, artifacts, samples, profiles), and the expiry jobs of `rsh-store` (events,
 captures and pcaps, credentials, downsampling after rebuilding the settled roll-ups). A change
 through the console applies the rules and then stores the settings, and wakes the runner once
 they are stored. The buckets take their rules first and the events table last. When a store
@@ -349,12 +349,14 @@ A partner without an entry answers `not_configured`; `[cti] producer_name` names
   marking definitions of STIX 2.1; TLP:AMBER+STRICT needs `amber_strict_marking` or is refused.
 - Sent: the sample's digests, size and type, and its names, family, addresses, domains, URLs and
   decoded-payload digests that pass the sharing module's guard (decoys, sensors, internal and
-  reserved ranges and names, the allow-list). What does not pass is left out and counted. Never
-  sent: who shared, why, the case, source addresses, and strings that are not known to be
-  file digests, addresses or names (password hashes, e-mail addresses, paths, keys).
+  reserved ranges and names, the allow-list). What does not pass is left out and counted. The
+  STIX objects and the MISP event never say who shared, why or for which case, nor give source
+  addresses or strings that are not known to be file digests, addresses or names (password
+  hashes, e-mail addresses, paths, keys). A sample sent with them does say more (below).
 - Samples go only when the partner `allows_samples` **and** the connector sets `send_samples`:
-  the platform's encrypted archive, whose custody record names the requester, the reason and
-  the case. Without it a share with `include_sample` is refused.
+  the platform's encrypted archive. **Its custody record gives the partner the requester
+  (`user:<subject>`), the reason typed for the share and the case**, as they are: the guard does
+  not run on them. Without it a share with `include_sample` is refused.
 - A share is recorded only when the server took it (TAXII status without failures, MISP answers
   with the event); `remote_reference` is `taxii:<status>` (` (pending)` while the server is still
   processing: it is not polled) or `misp:<uuid>`.
@@ -363,7 +365,9 @@ Verified against `rsh-publish`'s own TAXII server and a MISP stand-in over TLS; 
 third-party TAXII server or a MISP instance.
 
 **Case sync** (`[case_tool]`; `connectors::case_tool`, `modules::cases::sync`). `syncCase` and a
-poller exchange cases with the organisation's tool over HTTPS. No product is assumed: the
+poller exchange cases with the organisation's tool over HTTPS. **The case's title, description
+and notes reach the tool as they were written: the opsec filter does not run on them**, so
+decoy addresses, sensor names and internal names in them are sent too. No product is assumed: the
 operator writes `template_file`.
 
 ```yaml

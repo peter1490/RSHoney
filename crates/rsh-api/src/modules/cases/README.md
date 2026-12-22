@@ -58,6 +58,9 @@ filter (`sharing::opsec`); the manifest marks scrubbed files `redacted`.
   while the tool is being asked keeps the edit and still takes what the tool brought (the write is
   retried, at most 5 times); what was agreed is remembered only once the case holds it. One
   process polls at a time: it renews its 600 s lease before each case and stops if it lost it.
+- The case's title, description and notes are sent to the tool as they were written. The opsec
+  filter of the sharing module does not run on them: decoy addresses, sensor names and internal
+  names in them reach the tool.
 - A revision conflict on routes without `If-Match` answers 409 `conflict` (no silent retry, so
   each audit record matches one committed change), except the sync above. The export's timeline
   entry is informational and retried three times.

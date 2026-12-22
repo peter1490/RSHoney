@@ -69,6 +69,12 @@ impl Default for RetentionPolicy {
 }
 
 impl RetentionPolicy {
+    /// Whether `name` can name the cold volume: the rule [`Self::validate`] applies, for a
+    /// caller that checks a setting before it stores it.
+    pub fn is_volume_name(name: &str) -> bool {
+        crate::config::is_identifier(name)
+    }
+
     /// Consistency checks: hot within total, credentials within total, non-zero periods.
     pub fn validate(&self) -> Result<(), String> {
         let positive = [
@@ -103,9 +109,9 @@ impl RetentionPolicy {
             return Err("audit_min_days is at least 13 months (395 days)".into());
         }
         if let Some(v) = &self.events_cold_volume
-            && !crate::config::is_identifier(v)
+            && !Self::is_volume_name(v)
         {
-            return Err("events_cold_volume must match [a-z_][a-z0-9_]*".into());
+            return Err("events_cold_volume must match [a-z_][a-z0-9_]{0,62}".into());
         }
         if let Some(t) = &self.objects_transition
             && (t.storage_class.is_empty()

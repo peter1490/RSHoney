@@ -18,6 +18,7 @@ use http::StatusCode;
 use parking_lot::Mutex;
 use rsh_base::BoxFuture;
 use rsh_core::Timestamp;
+use rsh_store::RetentionPolicy;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -195,13 +196,12 @@ pub fn retention_problems(s: &RetentionSettings) -> Vec<FieldProblem> {
         ));
     }
     if let Some(v) = &s.events_cold_volume
-        && (v.is_empty()
-            || v.len() > 64
-            || !v
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        && !RetentionPolicy::is_volume_name(v)
     {
-        p.push(bad("events_cold_volume", "1 to 64 of `A-Za-z0-9_-`"));
+        p.push(bad(
+            "events_cold_volume",
+            "1 to 63 of `a-z0-9_`, not starting with a digit",
+        ));
     }
     if let Some(t) = &s.objects_transition {
         if t.days == 0 || t.days > 36_500 {
@@ -831,9 +831,30 @@ mod tests {
             below_floor(&s, &RetentionFloors::default()),
             vec!["events_hot_days"]
         );
-        let mut s = d;
+        let mut s = d.clone();
         s.events_hot_days = 500;
         assert!(!retention_problems(&s).is_empty());
+        // What is accepted here is what the store's policy accepts: a name it refused would
+        // stop every retention pass.
+        for (name, ok) in [
+            ("cold", true),
+            ("_cold_2", true),
+            ("Cold", false),
+            ("cold-1", false),
+            ("2cold", false),
+            ("", false),
+            (&"c".repeat(63), true),
+            (&"c".repeat(64), false),
+        ] {
+            let mut s = d.clone();
+            s.events_cold_volume = Some(name.to_owned());
+            assert_eq!(retention_problems(&s).is_empty(), ok, "{name}");
+            let policy = rsh_store::RetentionPolicy {
+                events_cold_volume: Some(name.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(policy.validate().is_ok(), ok, "{name}");
+        }
     }
 
     #[test]
