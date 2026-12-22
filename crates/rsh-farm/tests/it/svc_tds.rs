@@ -453,6 +453,53 @@ async fn an_attackers_password_is_in_its_credential_event_only() {
     farm.stop().await;
 }
 
+/// Past the passwords one request gets credential events for, the request says how many
+/// were left: a password repeated counts once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_says_how_many_passwords_it_left_without_a_credential() {
+    let mut farm = tds_farm(ALPHA_SERVICE).await;
+    let mut c = connect(&farm).await;
+    assert!(logged(&c.logged_in(SA.0, SA.1).await));
+    let logins = |from: u32, to: u32| -> String {
+        (from..to)
+            .map(|i| format!("CREATE LOGIN u{i} WITH PASSWORD = 'Many-{i:02}-x';\n"))
+            .collect()
+    };
+    // Sixteen, one of them written twice; then twenty.
+    let _ = c.batch(&(logins(0, 16) + &logins(3, 4))).await;
+    let _ = c.batch(&logins(100, 120)).await;
+    drop(c);
+
+    let _ = farm.wait_summaries(1).await;
+    let events = farm
+        .wait_for("both batches", |v| db_commands(v, "SQLBatch").len() == 2)
+        .await;
+    assert_events_valid(&events);
+    let reported = of_dataset(&events, "rshoney.credential")
+        .into_iter()
+        .filter(|e| str_at(e, "/rshoney/credential/mechanism") == Some("tds_statement"))
+        .count();
+    assert_eq!(reported, 32);
+    let [first, second] = db_commands(&events, "SQLBatch")[..] else {
+        panic!("two batches");
+    };
+    assert!(
+        first
+            .pointer("/rshoney/db/passwords_not_reported")
+            .is_none()
+    );
+    assert_eq!(
+        second.pointer("/rshoney/db/passwords_not_reported"),
+        Some(&serde_json::json!(4)),
+        "{second}"
+    );
+    // The four without a credential were not cut: the statement still holds them.
+    let text = str_at(second, "/rshoney/db/statement").unwrap_or_default();
+    assert!(text.contains("'Many-119-x'"), "{text}");
+    assert!(!text.contains("'Many-100-x'"), "{text}");
+    farm.stop().await;
+}
+
 /// A decoy password at the end of a text the engine cuts leaves none of its characters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_statement_keeps_no_start_of_a_honey_password() {

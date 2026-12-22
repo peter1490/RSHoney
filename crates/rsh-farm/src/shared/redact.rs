@@ -412,6 +412,8 @@ pub struct Written {
     dialect: Dialect,
     transact_sql: bool,
     max_tokens: usize,
+    /// Some password was read and not kept: there were more than a request keeps.
+    more: bool,
 }
 
 impl Written {
@@ -438,6 +440,7 @@ impl Written {
             dialect,
             transact_sql,
             max_tokens,
+            more: false,
         }
     }
 
@@ -483,9 +486,20 @@ impl Written {
         let known = self.found.secrets.iter().any(|s| {
             s.value == secret.value && s.account == secret.account && s.variable == secret.variable
         });
-        if !known && self.found.secrets.len() < MAX_WRITTEN {
-            self.found.secrets.push(secret);
+        if known {
+            return;
         }
+        if self.found.secrets.len() < MAX_WRITTEN {
+            self.found.secrets.push(secret);
+        } else {
+            self.more = true;
+        }
+    }
+
+    /// Whether the request holds passwords that [`Written::secrets`] does not list, past
+    /// what is kept or looked up for one request.
+    pub fn holds_more(&self) -> bool {
+        self.more
     }
 
     /// Whether `value` is exactly one of the passwords.
@@ -510,17 +524,23 @@ impl Written {
         let mut bytes = 0usize;
         for mut secret in std::mem::take(&mut self.found.secrets) {
             if self.found.secrets.len() >= MAX_WRITTEN {
+                self.more = true;
                 break;
             }
             if let Some(name) = &secret.variable {
-                if looked_up.len() >= MAX_VARIABLES
-                    || !looked_up.insert((name.clone(), secret.account.clone()))
-                {
+                let key = (name.clone(), secret.account.clone());
+                if looked_up.contains(&key) {
                     continue;
                 }
+                if looked_up.len() >= MAX_VARIABLES {
+                    self.more = true;
+                    continue;
+                }
+                looked_up.insert(key);
                 match lookup(name) {
                     Some(value) => {
                         if bytes > 0 && bytes.saturating_add(value.len()) > MAX_RESOLVED_BYTES {
+                            self.more = true;
                             continue;
                         }
                         bytes = bytes.saturating_add(value.len());
@@ -1443,6 +1463,27 @@ mod tests {
                 "{taken} steps for {call}"
             );
         }
+    }
+
+    #[test]
+    fn a_request_says_when_it_holds_more_passwords_than_are_kept() {
+        let mut written = Written::in_transact_sql(b"", SQL_TOKENS);
+        for i in 0..MAX_WRITTEN {
+            written.add(&format!("Kept-{i}"));
+        }
+        written.add("Kept-0");
+        assert!(!written.holds_more(), "a password known already");
+        written.add("One-too-many");
+        assert!(written.holds_more());
+        assert_eq!(written.secrets().len(), MAX_WRITTEN);
+
+        // Variables past those that are looked up.
+        let sql: String = (0..=MAX_VARIABLES)
+            .map(|i| format!("x password = @p{i}; "))
+            .collect();
+        let mut written = Written::in_transact_sql(sql.as_bytes(), SQL_TOKENS);
+        written.resolve_variables(|name| Some(format!("value-of-{name}")));
+        assert!(written.holds_more());
     }
 
     #[test]

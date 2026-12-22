@@ -577,8 +577,9 @@ impl Bridge {
                     full.as_deref().unwrap_or(text).as_bytes(),
                     SQL_TOKENS,
                 );
-                self.report_written(&written);
+                let left_out = self.report_written(&written);
                 let mut d = self.db("SQLBatch");
+                mark_left_out(&mut d, left_out, &written);
                 let text = self.whole(text);
                 let reported = self.ctx.emitter.reported();
                 let cut = written.statement(&text, reported);
@@ -607,9 +608,10 @@ impl Bridge {
             } => {
                 let full = self.stash.take();
                 let (written, read) = written_by_calls(&full, calls);
-                self.report_written(&written);
+                let left_out = self.report_written(&written);
                 self.release_misses();
                 let mut d = self.db("RPC");
+                mark_left_out(&mut d, left_out, &written);
                 let (calls, honey, wrote) = self.redact_calls(calls, &written, &read);
                 d.statement = Some(capped(
                     &calls
@@ -858,7 +860,8 @@ impl Bridge {
     }
 
     /// One credential per password a request writes, as the SQL engines report theirs.
-    fn report_written(&self, written: &Written) {
+    /// Returns how many were left without one, past [`MAX_WRITTEN_CREDENTIALS`].
+    fn report_written(&self, written: &Written) -> usize {
         let all = written.secrets();
         // One credential per password and account; a password read both with and without its
         // account is reported once, with it.
@@ -873,8 +876,9 @@ impl Bridge {
             .filter(|s| s.is_written() && !s.value.is_empty())
             .filter(|s| s.account.is_some() || !with_account.contains(s.value.as_slice()))
             .filter(|s| seen.insert((s.value.as_slice(), s.account.as_deref())))
-            .take(MAX_WRITTEN_CREDENTIALS);
-        for s in secrets {
+            .collect::<Vec<_>>();
+        let left_out = secrets.len().saturating_sub(MAX_WRITTEN_CREDENTIALS);
+        for s in secrets.into_iter().take(MAX_WRITTEN_CREDENTIALS) {
             let mut value = s.value.clone();
             value.truncate(MAX_PASSWORD_BYTES);
             let secret = match (&s.scheme, String::from_utf8(value)) {
@@ -904,6 +908,7 @@ impl Bridge {
                 .event(&self.ctx, &credential, Some(&AuthDecision::Reject));
             self.pump.push(e);
         }
+        left_out
     }
 
     /// The calls with their passwords cut (`read`: the arguments one was read from); whether
@@ -1064,6 +1069,18 @@ fn marked_object(stored: &StoredObject, holds: bool) -> Value {
 }
 
 /// Says in the event that a password was cut from it, and which kind.
+fn mark_left_out(d: &mut DatabaseDetail, left_out: usize, written: &Written) {
+    // Those without a credential event are not cut: they stay in the statement.
+    if left_out > 0 {
+        d.extra
+            .insert("passwords_not_reported".into(), json!(left_out));
+    }
+    // There were more than were even counted.
+    if written.holds_more() {
+        d.extra.insert("passwords_uncounted".into(), json!(true));
+    }
+}
+
 fn mark_redacted(d: &mut DatabaseDetail, honey: bool, wrote: bool) {
     let what = if honey {
         "account_password"
