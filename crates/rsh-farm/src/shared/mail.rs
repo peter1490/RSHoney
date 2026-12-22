@@ -167,8 +167,9 @@ pub fn credential_event(
 // ---------------------------------------------------------------------------------------------
 
 /// The anomaly event of a protocol anomaly. `code` is the engine's anomaly kind. Its excerpt
-/// is `raw` as it is: hold the event in [`crate::shared::redact::Held`], which cuts the
-/// passwords the command reports out of it.
+/// is `raw` as it is. The SMTP engine gives no bytes of a line that can hold a secret; IMAP
+/// holds the event in [`crate::shared::redact::Held`], which cuts the passwords the command
+/// reports out of it.
 pub fn anomaly_event(
     ctx: &SessionCtx,
     protocol: &str,

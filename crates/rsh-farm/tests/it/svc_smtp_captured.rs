@@ -14,6 +14,7 @@ mod scenario;
 #[path = "../../../rsh-proto-smtp/tests/parity/tls.rs"]
 mod tls;
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -41,6 +42,14 @@ const LAST_PIECE_MAY_BE_LOST: [&str; 2] = ["long-line-rset-8193", "long-line-rse
 /// reference was recorded through a `socat` gateway, which turns its server's reset into a
 /// plain close, so an end of stream there may be a reset here.
 const GATEWAY_HIDES_RESET: [&str; 3] = ["junk-noop", "junk-mixed", "junk-after-noop-etrn"];
+
+/// The reference's own address: an address literal of it is one of the server's own
+/// (`addr-literals`). The farm's server has the decoy's address, which stands for it both ways.
+const REFERENCE_LITERAL: &str = "[10.231.8.10]";
+
+fn decoy_literal() -> String {
+    format!("[{}]", IpAddr::from(DECOY_IP))
+}
 
 fn captured(name: &str) -> String {
     let path = crate_dir()
@@ -165,6 +174,14 @@ async fn the_farm_answers_the_postfix_reference_scenarios() {
             step.grace_ms = Some(150);
         }
     }
+    let decoy = decoy_literal();
+    for text in scenarios
+        .iter_mut()
+        .flat_map(|s| &mut s.steps)
+        .filter_map(|step| step.send.as_mut())
+    {
+        *text = text.replace(REFERENCE_LITERAL, &decoy);
+    }
     let mut farm = farm().await;
     let addr = farm.addr(DECOY_IP, SMTP);
     let client = Arc::new(tls::ObservingClient::new("mail.northwind-trading.example"));
@@ -188,6 +205,9 @@ async fn the_farm_answers_the_postfix_reference_scenarios() {
         let Some(theirs) = recorded.transcripts.iter().find(|r| r.id == ours.id) else {
             panic!("{}: not in the reference capture", ours.id);
         };
+        for line in ours.reads.iter_mut().flat_map(|r| &mut r.lines) {
+            line.text = line.text.replace(&decoy, REFERENCE_LITERAL);
+        }
         let mut theirs = without_arrival_times(theirs.clone());
         cut_alike(&mut theirs, &mut ours);
         drop_lost_piece(&theirs, &mut ours);

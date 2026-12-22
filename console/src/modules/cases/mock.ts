@@ -24,7 +24,7 @@ import { HOSTILE } from '@/api/mock/hostile';
 import { illustrativeDocument } from '@/api/mock/objects';
 import type * as S from '@/api/schemas';
 import type { Rng } from '@/lib/random';
-import { CASE_CATALOG } from './catalog';
+import { CASE_CATALOG, EVIDENCE_EXPORT_CATALOG } from './catalog';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -393,6 +393,17 @@ function registerPackage(
   });
 }
 
+const EXPORT_SPEC: ListSpec<S.EvidenceExport> = {
+  catalog: EVIDENCE_EXPORT_CATALOG,
+  fields: {
+    id: (e) => e.id,
+    requested_by: (e) => e.requested_by,
+    requested_at: (e) => e.requested_at,
+  },
+  freeText: (e) => [e.reason],
+  id: (e) => e.id,
+};
+
 function caseSpec(store: Map<string, CaseRecord>): ListSpec<S.CaseRow> {
   const items = (r: S.CaseRow) => store.get(r.id)?.value.items ?? [];
   return {
@@ -456,9 +467,21 @@ export default defineMock((ctx) => {
   const by = (p: { id: string } | null) => p?.id ?? 'unknown';
 
   return {
-    catalogs: { listCases: CASE_CATALOG },
+    catalogs: { listCases: CASE_CATALOG, listCaseEvidenceExports: EVIDENCE_EXPORT_CATALOG },
     handlers: {
       listCases: (req) => listPage(req, [...store.values()].map(rowOf), spec),
+
+      listCaseEvidenceExports: (req) => {
+        const rec = load(req.path.id);
+        const rows = [...exports.values()]
+          .map((e) => e.view)
+          .filter((v) => v.case_id === rec.value.id)
+          .map(({ status: _status, ...row }) => {
+            void _status;
+            return row;
+          });
+        return listPage(req, rows, EXPORT_SPEC);
+      },
 
       createCase: (req) => {
         const b = req.body;

@@ -32,7 +32,6 @@ use crate::shared::mail::{
     anomaly_event, count_request, credential_event, file_event, jsonify, label, line_event,
     lossy_capped, parse_head, split_command,
 };
-use crate::shared::redact::{Held, is_auth_verb};
 
 /// Engine service name (persona accounts list it).
 const SERVICE: &str = rsh_proto_smtp::SERVICE;
@@ -172,8 +171,6 @@ struct State {
     /// attached to its `rshoney.line` event.
     pending: Map<String, Value>,
     profile: Profile,
-    /// Anomalies of the command being read.
-    held: Held,
 }
 
 /// The mail sink of one session: messages stream into the recording; accepted ones for
@@ -310,7 +307,6 @@ impl SmtpSession {
 
     /// Emits the client profile (fingerprint material) gathered over the session.
     pub(crate) fn finish(&self) {
-        self.release(false);
         let st = self.state.lock();
         if st.profile.is_empty() {
             return;
@@ -326,13 +322,6 @@ impl SmtpSession {
         self.pump.push(line_event(&self.ctx, line, None));
     }
 
-    /// Publishes the held anomalies; `secret`: their command carried a password.
-    fn release(&self, secret: bool) {
-        let reported = self.ctx.emitter.reported();
-        let held = self.state.lock().held.release(secret, reported);
-        held.into_iter().for_each(|e| self.pump.push(e));
-    }
-
     fn command(
         &self,
         verb: &str,
@@ -342,7 +331,6 @@ impl SmtpSession {
         replies: &[u16],
     ) {
         count_request(&self.ctx);
-        self.release(redacted || is_auth_verb(verb));
         let (sent, argument) = split_command(raw, 0, 1);
         let mut st = self.state.lock();
         let seq = st.sequence;
@@ -589,16 +577,10 @@ impl SmtpSession {
             }
             SmtpEventKind::Anomaly { kind, detail, raw } => {
                 let code = label(kind);
-                let event = anomaly_event(ctx, SERVICE, &code, detail, raw.as_deref());
-                let now = {
-                    let mut st = self.state.lock();
-                    push_distinct(&mut st.profile.anomalies, code);
-                    st.held
-                        .hold(event, raw.as_deref(), self.ctx.emitter.reported())
-                };
-                if let Some(e) = now {
-                    self.pump.push(e);
-                }
+                push_distinct(&mut self.state.lock().profile.anomalies, code.clone());
+                // The engine withholds the bytes of a line that can hold a secret.
+                self.pump
+                    .push(anomaly_event(ctx, SERVICE, &code, detail, raw.as_deref()));
             }
             SmtpEventKind::ErrorLimitReached { errors } => {
                 self.pump.push(anomaly_event(

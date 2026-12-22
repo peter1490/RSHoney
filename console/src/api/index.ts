@@ -5,7 +5,18 @@
  *   import type { SessionSummary } from '@/api/schemas';
  */
 
-export { ApiError, fieldErrorsOf, fieldProblemsOf, isApiError, type ApiErrorCode } from './errors';
+export {
+  ANSWER_TIMEOUT_MS,
+  ApiError,
+  errorSentence,
+  fieldErrorsOf,
+  fieldProblemsOf,
+  isApiError,
+  isChange,
+  mayHaveBeenDone,
+  outcomeUnknown,
+  type ApiErrorCode,
+} from './errors';
 export {
   OPERATIONS,
   operation,
@@ -53,4 +64,5 @@ export { useDownload, useDownloadHref, useExport } from './download';
 export { rangeParams, sortParam } from './params';
 export { SECRET_OPERATIONS, isSecretOperation, type SecretOperationId } from './secrets';
 export { TransportProvider, useTransport } from './TransportProvider';
+export { useNotConfigured, notConfiguredKey, type NotConfigured } from './notConfigured';
 export type { FileResult, Transport } from './transport';

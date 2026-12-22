@@ -19,7 +19,7 @@ use crate::files::{
     parent_of, resolve_named,
 };
 use crate::persona::{HandleEncoding, SftpPersona, SftpStatusReply};
-use crate::transfer::{Capture, FileService, expand, longname};
+use crate::transfer::{Capture, FileService, Upload, Work, expand, longname};
 use crate::wire::{Reader, Writer};
 
 mod fx {
@@ -76,6 +76,8 @@ const MAX_DOTS: usize = 32;
 const MAX_PASSWD: u32 = 64 * 1024;
 /// How much a `copy-data` moves at a time when the persona says nothing about it.
 const COPY_PIECE: u64 = 64 * 1024;
+/// Names of a path followed one by one between two yields to the runtime's other tasks.
+const COMPONENTS_PER_YIELD: usize = 64;
 
 /// Status code for a file-system failure: the persona's, else the protocol's natural one.
 pub(crate) fn error_code(p: &SftpPersona, e: FsError) -> u32 {
@@ -99,8 +101,34 @@ enum Handle {
     },
     Dir {
         path: String,
-        pending: Option<VecDeque<(String, FileAttributes)>>,
+        /// `None` until the first READDIR reads the directory.
+        pending: Option<Listing>,
     },
+}
+
+/// What is left to send of a directory's entries.
+struct Listing {
+    entries: VecDeque<(String, FileAttributes)>,
+    /// Their share of `limits.max_buffered_listings`, given back when the last is sent or
+    /// the handle closes.
+    held: UploadReservation,
+}
+
+/// What an entry waiting to be sent takes in memory.
+fn listing_cost(name: &str, a: &FileAttributes) -> usize {
+    let text = |t: &Option<String>| t.as_ref().map_or(0, String::len);
+    let extended = a.extended.iter().map(|(n, d)| {
+        size_of::<(String, Vec<u8>)>()
+            .saturating_add(n.len())
+            .saturating_add(d.len())
+    });
+    extended.fold(
+        size_of::<(String, FileAttributes)>()
+            .saturating_add(name.len())
+            .saturating_add(text(&a.owner))
+            .saturating_add(text(&a.group)),
+        usize::saturating_add,
+    )
 }
 
 /// A file that has no name any more, as it was when it lost it.
@@ -152,11 +180,13 @@ struct Sftp {
     next_handle: u32,
     /// Numbers of closed handles, the last closed last.
     free_handles: Vec<u32>,
+    /// Filled, copied and hashed since the last turn given to the rest of the connection.
+    work: Work,
 }
 
 impl Drop for Sftp {
     fn drop(&mut self) {
-        self.finish_handles(false);
+        self.finish_handles();
     }
 }
 
@@ -302,7 +332,10 @@ pub(crate) async fn serve(
         home,
         version: 0,
         handles: HashMap::new(),
+        work: Work::default(),
     };
+    // Set once a reply cannot be sent: what the client had sent is still taken.
+    let mut muted = false;
     loop {
         let packet = match read_packet(&mut stdin, s.p.limits.max_packet).await {
             Ok(Some(p)) => p,
@@ -318,12 +351,14 @@ pub(crate) async fn serve(
                 break;
             }
         };
+        // Nothing is read for a client that will never get it.
+        if stdout.is_closing() && matches!(packet.first(), Some(&fx::READ | &fx::READDIR)) {
+            continue;
+        }
         let reply = s.request(&packet).await;
         match reply {
             Ok(Some(payload)) => {
-                if write_packet(&mut stdout, &payload).await.is_err() {
-                    break;
-                }
+                muted = muted || write_packet(&mut stdout, &payload).await.is_err();
             }
             Ok(None) => {}
             Err(()) => {
@@ -332,7 +367,16 @@ pub(crate) async fn serve(
             }
         }
     }
-    s.finish_handles(false);
+    // One at a time, hashed in slices; dropped meanwhile, the rest goes as `drop` has it.
+    while let Some(key) = s.handles.keys().next().cloned() {
+        if let Some(upload) = s
+            .handles
+            .remove(&key)
+            .and_then(|h| closed(&s.svc, h, false))
+        {
+            s.svc.record(upload, &mut s.work).await;
+        }
+    }
     let _ = stdout.shutdown().await;
     let exit = ended_badly.unwrap_or(exit);
     exit.map_or(ExitStatus::None, |code| ExitStatus::Code { code })
@@ -389,7 +433,14 @@ impl Sftp {
             self.home.clone()
         };
         let mut components = text.split('/').peekable();
+        let mut walked = 0usize;
         while let Some(component) = components.next() {
+            // A long path asks the file system once for each of its names: other tasks
+            // get a turn, though it may answer at once.
+            walked = walked.wrapping_add(1);
+            if walked.is_multiple_of(COMPONENTS_PER_YIELD) {
+                tokio::task::yield_now().await;
+            }
             match (component, rules) {
                 ("", _) | (".", Rules::Realpath) => {}
                 // The operating system takes `.` and `..` of directories only.
@@ -449,6 +500,16 @@ impl Sftp {
             Ok(a) if a.is_dir() => Ok(()),
             Ok(_) => self.fail(op, path, None, FsError::NotADirectory),
             Err(e) => self.fail(op, path, None, e),
+        }
+    }
+
+    /// What `open(2)` answers when a name with a `/` after it is to be created: the
+    /// directory that would hold it is looked up first.
+    async fn creating_a_directory(&self, path: &str) -> FsError {
+        match self.look(&parent_of(path), true).await {
+            Ok(a) if a.is_dir() => FsError::IsADirectory,
+            Ok(_) => FsError::NotADirectory,
+            Err(e) => e,
         }
     }
 
@@ -530,15 +591,33 @@ impl Sftp {
         }
     }
 
-    /// `a`, the attributes of `path`, with the size an upload in progress has given it.
-    fn with_pending(&self, path: &str, mut a: FileAttributes) -> FileAttributes {
-        if a.is_regular()
-            && let Some(c) = self.writer(path)
-        {
-            a.size = Some(c.length());
-            change_mode(&mut a, c.chmod);
+    /// The upload [`Sftp::writer`] finds for each path that has one, looked up once: a
+    /// listing asks for every name, and there may be a thousand handles.
+    fn writers(&self) -> HashMap<&str, &Capture> {
+        let mut writers: HashMap<&str, &Capture> = HashMap::new();
+        if !self.p.posix_files {
+            return writers;
         }
-        a
+        for h in self.handles.values() {
+            if let Handle::File {
+                path,
+                capture: Some(c),
+                gone: None,
+                ..
+            } = h
+                && writers
+                    .get(path.as_str())
+                    .is_none_or(|other| other.length() <= c.length())
+            {
+                writers.insert(path, c);
+            }
+        }
+        writers
+    }
+
+    /// `a`, the attributes of `path`, with the size an upload in progress has given it.
+    fn with_pending(&self, path: &str, a: FileAttributes) -> FileAttributes {
+        shown_while_written(self.writer(path), a)
     }
 
     /// What a read through handle `key` finds: the file (as it was, if it lost its name),
@@ -569,8 +648,20 @@ impl Sftp {
         Ok(data.slice(..data.len().min(usize::try_from(len).unwrap_or(usize::MAX))))
     }
 
+    /// How long what a read through handle `key` finds is.
+    async fn length_of(&self, key: &[u8], path: &str) -> u64 {
+        if let Some(c) = self.seen_by(key) {
+            return c.length();
+        }
+        if let Some(g) = self.gone(key) {
+            return u64::try_from(g.data.len()).unwrap_or(u64::MAX);
+        }
+        let found = self.look(path, true).await.ok();
+        found.and_then(|a| a.size).unwrap_or(0)
+    }
+
     /// What the handles on `path` must keep before it loses its name.
-    async fn losing(&self, path: &str) -> Option<Lost> {
+    async fn losing(&mut self, path: &str) -> Option<Lost> {
         let open = |h: &Handle| matches!(h, Handle::File { path: p, gone: None, .. } if p == path);
         if !self.p.posix_files || !self.handles.values().any(open) {
             return None;
@@ -585,7 +676,12 @@ impl Sftp {
         let limit = self.p.limits.max_buffered_capture;
         let size = usize::try_from(attributes.size.unwrap_or(0)).unwrap_or(limit);
         let mut held = self.svc.uploads.reservation();
-        let room = held.grow_to(size.min(limit));
+        let mut room = held.grow_to(size.min(limit));
+        // The client sent none of it: past the allowance, nothing is kept.
+        if !self.svc.allowance.take(room) {
+            held.shrink_to(0);
+            room = 0;
+        }
         let mut data = Vec::new();
         while data.len() < room {
             let left = u32::try_from(room.saturating_sub(data.len())).unwrap_or(u32::MAX);
@@ -596,10 +692,15 @@ impl Sftp {
                 Ok(part) if !part.is_empty() => {
                     let take = part.len().min(usize::try_from(want).unwrap_or(0));
                     data.extend_from_slice(part.get(..take).unwrap_or(&[]));
+                    self.work.spent(take).await;
                 }
                 _ => break,
             }
         }
+        self.svc
+            .allowance
+            .give_back(room.saturating_sub(data.len()));
+        held.shrink_to(data.len());
         Some(Lost::File(Arc::new(Gone {
             data: Bytes::from(data),
             attributes,
@@ -659,10 +760,12 @@ impl Sftp {
         }
     }
 
-    /// Finalises every open upload (`complete` says whether the client closed it).
-    fn finish_handles(&mut self, complete: bool) {
+    /// Finalises every open upload, none of which the client closed, without giving a turn.
+    fn finish_handles(&mut self) {
         for (_, h) in self.handles.drain() {
-            finish_handle(&self.svc, h, complete);
+            if let Some(upload) = closed(&self.svc, h, false) {
+                self.svc.record_now(upload);
+            }
         }
     }
 
@@ -766,9 +869,9 @@ impl Sftp {
         }
         match t {
             fx::OPEN => self.open(id, r).await,
-            fx::CLOSE => self.close(id, r),
+            fx::CLOSE => self.close(id, r).await,
             fx::READ => self.read(id, r).await,
-            fx::WRITE => self.write(id, r),
+            fx::WRITE => self.write(id, r).await,
             fx::LSTAT | fx::STAT => {
                 let raw = r.string()?;
                 let path = self.path(raw).await?;
@@ -1098,9 +1201,13 @@ impl Sftp {
         } else {
             if directory {
                 let error = if flags.create {
-                    FsError::IsADirectory
+                    self.creating_a_directory(&path).await
                 } else {
-                    FsError::NotADirectory
+                    match self.look(&path, true).await {
+                        Ok(a) if a.is_dir() => FsError::IsADirectory,
+                        Ok(_) => FsError::NotADirectory,
+                        Err(e) => e,
+                    }
                 };
                 return self.fail("open", &path, None, error);
             }
@@ -1173,7 +1280,7 @@ impl Sftp {
     ) -> Result<(), FsError> {
         let changes = self.p.posix_paths && (flags.create || flags.truncate);
         if changes && directory && flags.create {
-            return Err(FsError::IsADirectory);
+            return Err(self.creating_a_directory(path).await);
         }
         let found = self.look(path, true).await;
         let make = match &found {
@@ -1196,7 +1303,7 @@ impl Sftp {
         }
     }
 
-    fn close(&mut self, id: u32, r: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
+    async fn close(&mut self, id: u32, r: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
         let key = r.string()?;
         let Some(h) = self.handles.remove(key) else {
             return Err(Fail::Status(self.bad_descriptor()));
@@ -1210,7 +1317,9 @@ impl Sftp {
             };
             self.free_handles.extend(number);
         }
-        finish_handle(&self.svc, h, true);
+        if let Some(upload) = closed(&self.svc, h, true) {
+            self.svc.record(upload, &mut self.work).await;
+        }
         Ok(self.status(id, STATUS_OK))
     }
 
@@ -1265,7 +1374,7 @@ impl Sftp {
         self.p.limits.max_buffered_capture.saturating_sub(others)
     }
 
-    fn write(&mut self, id: u32, r: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
+    async fn write(&mut self, id: u32, r: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
         let key = r.string()?.to_vec();
         let offset = r.u64()?;
         let data = r.string()?;
@@ -1280,6 +1389,9 @@ impl Sftp {
             }) => {
                 fits?;
                 let at = if *append { c.size } else { offset };
+                let allowance = &self.svc.allowance;
+                c.fill_to(at, data.len(), room, allowance, &mut self.work)
+                    .await;
                 c.write_within(at, data, room);
                 Ok(self.status(id, STATUS_OK))
             }
@@ -1395,6 +1507,9 @@ impl Sftp {
             _ => return Err(Fail::Status(bad)),
         };
         if !loaded {
+            // Each load gets a poll of its own: a directory may hold thousands of names,
+            // and a client may ask for any number of listings at once.
+            tokio::task::yield_now().await;
             let mut entries = VecDeque::new();
             let list = match self
                 .svc
@@ -1417,31 +1532,48 @@ impl Sftp {
                     }
                 }
             }
+            let writers = self.writers();
             for e in list.into_iter().take(self.p.limits.max_dir_entries) {
                 if !e.name.is_empty() && !e.name.contains('/') {
                     let child = format!("{}/{}", path.trim_end_matches('/'), e.name);
-                    let attributes = self.with_pending(&child, e.attributes);
+                    let writer = writers.get(child.as_str()).copied();
+                    let attributes = shown_while_written(writer, e.attributes);
                     entries.push_back((e.name, attributes));
                 }
             }
+            let cost = entries
+                .iter()
+                .map(|(name, a)| listing_cost(name, a))
+                .fold(0, usize::saturating_add);
+            let mut held = self.svc.listings.reservation();
+            if held.grow_to(cost) < cost {
+                let failure = FsError::Failure;
+                return self.fail("readdir:listing-limit", &path, None, failure);
+            }
             self.svc.operation("readdir", &path, None, None, None);
+            entries.shrink_to_fit();
             if let Some(Handle::Dir { pending, .. }) = self.handles.get_mut(&key) {
-                *pending = Some(entries);
+                *pending = Some(Listing { entries, held });
             }
         }
         let batch = usize::try_from(self.p.readdir_batch).unwrap_or(1).max(1);
         let now = i64::try_from(rsh_base::unix_seconds(self.svc.env.as_ref())).unwrap_or(0);
         let mut out = Vec::new();
         if let Some(Handle::Dir {
-            pending: Some(queue),
+            pending: Some(listing),
             ..
         }) = self.handles.get_mut(&key)
         {
             while out.len() < batch {
-                let Some((name, a)) = queue.pop_front() else {
+                let Some((name, a)) = listing.entries.pop_front() else {
                     break;
                 };
                 out.push((name, a));
+            }
+            if listing.entries.is_empty() {
+                // The emptied queue's memory goes back too.
+                listing.entries = VecDeque::new();
+                listing.held.shrink_to(0);
             }
         }
         if out.is_empty() {
@@ -1729,6 +1861,9 @@ impl Sftp {
         let limit = u64::try_from(self.p.limits.max_upload_capture).unwrap_or(u64::MAX);
         let mut left = if to_the_end { u64::MAX } else { len };
         let mut copied = 0u64;
+        // Set once the connection's allowance is spent, to how long the source is: nothing
+        // more is read from it, only counted, and the replies stay as they would be.
+        let mut uncopied: Option<u64> = None;
         // What is read is asked for a piece at a time; the last piece of a stated length may
         // come up empty or fail without a word of it.
         let failed = loop {
@@ -1749,17 +1884,43 @@ impl Sftp {
                 let want = u32::try_from(most)
                     .unwrap_or(u32::MAX)
                     .min(self.p.limits.max_read);
-                let data = match self.contents(&src, &src_path, offset, want).await {
-                    Ok(d) => d,
-                    Err(e) => {
-                        self.svc.operation(op, &src_path, None, Some(e), None);
-                        break Some(self.code(e));
+                let taken = usize::try_from(want).unwrap_or(usize::MAX);
+                if uncopied.is_none() && !self.svc.allowance.take(taken) {
+                    // One byte, to fail where the read would.
+                    match self.contents(&src, &src_path, offset, 1).await {
+                        Ok(first) => {
+                            let length = self.length_of(&src, &src_path).await;
+                            let at_least = offset.saturating_add(u64::from(!first.is_empty()));
+                            uncopied = Some(length.max(at_least));
+                        }
+                        Err(e) => {
+                            self.svc.operation(op, &src_path, None, Some(e), None);
+                            break Some(self.code(e));
+                        }
+                    }
+                }
+                let data = match uncopied {
+                    Some(_) => Bytes::new(),
+                    None => match self.contents(&src, &src_path, offset, want).await {
+                        Ok(d) => d,
+                        Err(e) => {
+                            self.svc.operation(op, &src_path, None, Some(e), None);
+                            break Some(self.code(e));
+                        }
+                    },
+                };
+                let n = match uncopied {
+                    Some(length) => length.saturating_sub(offset).min(u64::from(want)),
+                    None => {
+                        self.svc
+                            .allowance
+                            .give_back(taken.saturating_sub(data.len()));
+                        u64::try_from(data.len()).unwrap_or(u64::MAX)
                     }
                 };
-                if data.is_empty() {
+                if n == 0 {
                     break (got == 0 && !to_the_end).then_some(STATUS_EOF);
                 }
-                let n = u64::try_from(data.len()).unwrap_or(u64::MAX);
                 let room = self.capture_room(&dst);
                 if let Some(Handle::File {
                     capture: Some(c),
@@ -1768,8 +1929,16 @@ impl Sftp {
                 }) = self.handles.get_mut(&dst)
                 {
                     let at = if *append { c.size } else { write_offset };
-                    c.write_within(at, &data, room);
+                    if uncopied.is_some() {
+                        c.skip(at, n);
+                    } else {
+                        let allowance = &self.svc.allowance;
+                        c.fill_to(at, data.len(), room, allowance, &mut self.work)
+                            .await;
+                        c.write_within(at, &data, room);
+                    }
                 }
+                self.work.spent(data.len()).await;
                 offset = offset.saturating_add(n);
                 write_offset = write_offset.saturating_add(n);
                 got = got.saturating_add(n);
@@ -1789,6 +1958,17 @@ impl Sftp {
             .operation(op, &src_path, Some(&dst_path), None, Some(code));
         Ok(self.status(id, code))
     }
+}
+
+/// `a` as it shows while `writer` is uploading to the file.
+fn shown_while_written(writer: Option<&Capture>, mut a: FileAttributes) -> FileAttributes {
+    if a.is_regular()
+        && let Some(c) = writer
+    {
+        a.size = Some(c.length());
+        change_mode(&mut a, c.chmod);
+    }
+    a
 }
 
 /// Shows the permission bits set on a file that is being uploaded.
@@ -1822,28 +2002,31 @@ fn apply(c: &mut Capture, a: &FileAttributes) {
     }
 }
 
-/// Reports a closed handle: downloads as such, uploads to the sink.
-fn finish_handle(svc: &FileService, h: Handle, complete: bool) {
-    if let Handle::File {
+/// Reports what was read through a handle that is closing, and returns its upload, to be
+/// recorded (`complete`: the client closed it).
+fn closed(svc: &FileService, h: Handle, complete: bool) -> Option<Upload> {
+    let Handle::File {
         path,
         capture,
         read_bytes,
         gone,
         ..
     } = h
-    {
-        if read_bytes > 0 {
-            svc.emit(FileEvent::Download {
-                channel: svc.ctx.channel,
-                protocol: FileProtocol::Sftp,
-                path: path.clone(),
-                bytes: read_bytes,
-            });
-        }
-        if let Some(c) = capture {
-            let mut file = c.finish(FileProtocol::Sftp, complete);
-            file.unlinked = gone.is_some();
-            svc.store(&file);
-        }
+    else {
+        return None;
+    };
+    if read_bytes > 0 {
+        svc.emit(FileEvent::Download {
+            channel: svc.ctx.channel,
+            protocol: FileProtocol::Sftp,
+            path,
+            bytes: read_bytes,
+        });
     }
+    capture.map(|capture| Upload {
+        capture,
+        protocol: FileProtocol::Sftp,
+        complete,
+        unlinked: gone.is_some(),
+    })
 }

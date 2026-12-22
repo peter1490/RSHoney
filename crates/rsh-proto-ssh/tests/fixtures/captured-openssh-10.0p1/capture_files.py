@@ -6,6 +6,10 @@
 Needs the reference on 127.0.0.1:18120 and the `ssh` client. Writes `sftp-exchanges.json` and
 `scp-transcripts.json`; `captured_files.rs` replays both against the engine. Everything is
 sent as the account `jsmith` of the lab (lab/refs/openssh-10.0p1), in its own home directory.
+
+To compare a running engine with the reference, send the same requests to it and write them
+elsewhere: `capture_files.py <directory> --port 18129 --prepared` talks to
+`examples/lab_candidate --reference-fs`, which already holds the files (no shell to set them up).
 """
 
 import json
@@ -19,6 +23,8 @@ import tempfile
 import time
 
 OUT = pathlib.Path(sys.argv[1])
+PORT = sys.argv[sys.argv.index("--port") + 1] if "--port" in sys.argv else "18120"
+PREPARED = "--prepared" in sys.argv
 DEST = "jsmith@127.0.0.1"
 PASSWORD = "Northwind2026!"  # lab-only, listed in the reference's Dockerfile
 
@@ -27,7 +33,7 @@ askpass = tmp / "askpass"
 askpass.write_text("#!/bin/sh\necho '%s'\n" % PASSWORD)
 askpass.chmod(0o700)
 ENV = dict(os.environ, SSH_ASKPASS=str(askpass), SSH_ASKPASS_REQUIRE="force")
-SSH = ["ssh", "-F", "/dev/null", "-p", "18120"]
+SSH = ["ssh", "-F", "/dev/null", "-p", PORT]
 for option in (
     "StrictHostKeyChecking=no",
     "UserKnownHostsFile=/dev/null",
@@ -58,11 +64,34 @@ touch -d '-182 days' age/d182
 touch -d '-183 days' age/d183
 touch -d '-15767400 seconds' age/inside
 touch -d '-15768600 seconds' age/outside
+touch -a -d '2026-01-01 00:00:00 UTC' .
 date +%s
+"""
+
+# The files of the probe session and of the endings: SETUP's `cap`, a ten-byte file, a
+# directory and links to them.
+PROBE_SETUP = r"""
+set -e
+umask 022
+rm -rf cap ten ten2 d dlink flink gone made copy notes new s "$(printf 'n\377\376\364\217\277\277')"
+mkdir -p cap/docs d/sub
+printf 'first line\nsecond line\n' > cap/notes.txt
+printf A > cap/docs/a.txt
+ln -s notes.txt cap/link
+printf 0123456789 > ten
+ln -s d/sub dlink
+ln -s ten flink
+date +%s
+"""
+
+PROBE_CLEANUP = r"""
+rm -rf cap ten ten2 d dlink flink gone made copy notes new s "$(printf 'n\377\376\364\217\277\277')"
 """
 
 
 def remote(command):
+    if PREPARED:
+        return str(int(time.time()))
     return subprocess.run(
         SSH + [DEST, command], env=ENV, stdin=subprocess.DEVNULL, capture_output=True, check=True
     ).stdout.decode()
@@ -263,6 +292,171 @@ def files_session():
     return x.end()
 
 
+def probe_session():
+    """Behaviour beyond the ordinary requests: open files that are renamed, removed or still
+    being written, opens for reading that create, names with a slash after them, copy-data,
+    path resolution, a name that is not UTF-8 and other users' homes."""
+    x = Session()
+    q = x.request
+
+    def opened(label, path, flags, *attrs):
+        return x.handle(label, OPEN, s(path), u32(flags), *(attrs or (NO_ATTRS,)))
+
+    x.raw("init", INIT, u32(3))
+    h = opened("open ten", "ten", READF)
+    q("rename an open file", RENAME, s("ten"), s("ten2"))
+    q("read after rename", READ, s(h), u64(0), u32(20))
+    q("remove an open file", REMOVE, s("ten2"))
+    q("read after remove", READ, s(h), u64(4), u32(3))
+    q("fstat after remove", FSTAT, s(h))
+    n = opened("open the old name anew", "ten2", WRITEF | CREAT | TRUNC, mode(0o644))
+    q("write the new file", WRITE, s(n), u64(0), s("new"))
+    q("close the new file", CLOSE, s(n))
+    q("fsetstat a removed file", FSETSTAT, s(h), mode(0o600))
+    q("stat the new file", STAT, s("ten2"))
+    q("close removed", CLOSE, s(h))
+    h = opened("open gone", "gone", READF | WRITEF | CREAT | TRUNC)
+    q("write gone", WRITE, s(h), u64(0), s("a"))
+    q("remove gone", REMOVE, s("gone"))
+    q("write a removed file", WRITE, s(h), u64(1), s("b"))
+    q("read a removed file", READ, s(h), u64(0), u32(5))
+    q("fstat a removed file", FSTAT, s(h))
+    q("close gone", CLOSE, s(h))
+    q("stat gone", STAT, s("gone"))
+
+    w = opened("open ten for writing", "ten", WRITEF | CREAT | TRUNC)
+    q("stat while written", STAT, s("ten"))
+    r = opened("open ten for reading", "ten", READF)
+    q("read the empty file", READ, s(r), u64(0), u32(20))
+    q("write abc", WRITE, s(w), u64(0), s("abc"))
+    q("lstat while written", LSTAT, s("ten"))
+    q("read what is written", READ, s(r), u64(0), u32(20))
+    q("fsetstat the writer", FSETSTAT, s(w), mode(0o640))
+    q("fstat the writer", FSTAT, s(w))
+    q("close the writer", CLOSE, s(w))
+    q("close the reader", CLOSE, s(r))
+
+    h = opened("create for reading", "made", CREAT)
+    q("write a handle that created for reading", WRITE, s(h), u64(0), s("x"))
+    q("close made", CLOSE, s(h))
+    q("stat made", STAT, s("made"))
+    h = opened("truncate for reading", "ten", TRUNC)
+    q("read truncated", READ, s(h), u64(0), u32(5))
+    q("stat truncated", STAT, s("ten"))
+    q("close truncated", CLOSE, s(h))
+    q("open exclusive for reading", OPEN, s("ten"), u32(CREAT | EXCL), NO_ATTRS)
+
+    for label, path, flags in (
+        ("create below a missing directory, slash", "nope/nope/", WRITEF | CREAT),
+        ("create missing, slash", "cap/nope/", WRITEF | CREAT),
+        ("create directory, slash", "cap/", WRITEF | CREAT),
+        ("create file, slash", "cap/notes.txt/", WRITEF | CREAT),
+        ("write directory, slash", "cap/docs/", WRITEF),
+        ("write below a missing directory, slash", "nope/x/", WRITEF),
+        ("write file, slash", "cap/notes.txt/", WRITEF),
+        ("read-create below a missing directory, slash", "nope/nope/", CREAT),
+        ("read-create missing, slash", "cap/nope/", CREAT),
+        ("create below a file", "cap/notes.txt/x", WRITEF | CREAT),
+        ("create below a file, slash", "cap/notes.txt/x/", WRITEF | CREAT),
+    ):
+        q(label, OPEN, s(path), u32(flags), NO_ATTRS)
+
+    w = opened("open ten to refill", "ten", WRITEF | CREAT | TRUNC)
+    q("refill ten", WRITE, s(w), u64(0), s("0123456789"))
+    q("close ten", CLOSE, s(w))
+    ten = opened("open ten to copy", "ten", READF)
+    other = opened("open a handle for writing only", "notes", WRITEF | CREAT | TRUNC)
+    writer = opened("open the copy", "copy", WRITEF | CREAT | TRUNC)
+    reader = opened("open a handle for reading only", "cap/notes.txt", READF)
+
+    def copy(label, source, at, length, target):
+        q(label, EXTENDED, s("copy-data"), s(source), u64(at), u64(length), s(target), u64(0))
+
+    copy("copy-data past the end, short", ten, 100, 65536, writer)
+    copy("copy-data from a write handle, short", other, 0, 65536, writer)
+    copy("copy-data into a read handle, short", ten, 0, 65536, reader)
+    copy("copy-data past the end", ten, 10, 65537, writer)
+    copy("copy-data from a write handle", other, 0, 0, writer)
+    copy("copy-data into a read handle", ten, 0, 65537, reader)
+    copy("copy-data onto itself", ten, 0, 5, ten)
+    copy("copy-data the rest", ten, 2, 0, writer)
+    q("close the copy", CLOSE, s(writer))
+    c = opened("open the copy to read", "copy", READF)
+    q("read the copy", READ, s(c), u64(0), u32(100))
+    for label, handle in (("c", c), ("ten", ten), ("other", other), ("reader", reader)):
+        q("close " + label, CLOSE, s(handle))
+
+    for path in ("ten/.", "ten/..", "ten/", "dlink/..", "flink/..",
+                 "nope/.", "nope/..", "nope/", "ten/x"):
+        q("realpath " + path, REALPATH, s(path))
+    for path in ("ten/.", "ten/..", "flink/..", "nope/../ten", "ten/"):
+        q("stat " + path, STAT, s(path))
+    q("lstat dlink/.", LSTAT, s("dlink/."))
+    q("remove ten/", REMOVE, s("ten/"))
+    q("rmdir d/sub/.", RMDIR, s("d/sub/."))
+    q("mkdir new/.", MKDIR, s("new/."), NO_ATTRS)
+    q("symlink with an empty target", SYMLINK, s(""), s("s"))
+    q("readlink dlink/", READLINK, s("dlink/"))
+    q("setstat nothing on nothing", SETSTAT, s("nope"), u32(0))
+    q("lsetstat a link", EXTENDED, s("lsetstat@openssh.com"), s("flink"), mode(0o600))
+    q("stat its target", STAT, s("ten"))
+
+    raw = b"n\xff\xfe\xf4\x8f\xbf\xbf"
+    h = opened("open a name that is not UTF-8", raw, WRITEF | CREAT | TRUNC)
+    q("close it", CLOSE, s(h))
+    q("realpath the name", REALPATH, s(raw))
+
+    q("expand ~root", EXTENDED, s("expand-path@openssh.com"), s("~root"))
+    q("expand a user who does not exist", EXTENDED, s("expand-path@openssh.com"), s("~nosuch"))
+    q("home-directory of root", EXTENDED, s("home-directory"), s("root"))
+    q("home-directory of nobody there", EXTENDED, s("home-directory"), s("nosuch"))
+    return x.end()
+
+
+def endings():
+    """Sessions that end by a packet length or go on past a second INIT: what is sent at once,
+    everything received while the input stays open, then after it closes, and the exit
+    status. (The server drops what it has not written when its input ends, so the input is
+    closed only once the server has had time to answer.)"""
+
+    def packet(body):
+        return u32(len(body)) + body
+
+    hello = packet(bytes([INIT]) + u32(3))
+    cases = []
+    for label, data in (
+        ("second INIT", hello + hello),
+        ("packet length 0, then a byte", hello + u32(0) + b"x"),
+        ("packet length above 256 KiB, then a byte", hello + u32(262145) + b"x"),
+        ("a length alone", hello + u32(0xFFFFFFFF)),
+    ):
+        p = subprocess.Popen(
+            SSH + ["-s", DEST, "sftp"],
+            env=ENV,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+        )
+        p.stdin.write(data)
+        out = b""
+        wait = 10
+        while select.select([p.stdout], [], [], wait)[0]:
+            got = os.read(p.stdout.fileno(), 65536)
+            if not got:
+                break
+            out += got
+            wait = 1
+        try:
+            p.stdin.close()
+        except BrokenPipeError:
+            pass
+        out += p.stdout.read()
+        cases.append(
+            {"label": label, "send": data.hex(), "recv": out.hex(), "exit": p.wait(timeout=20)}
+        )
+    return cases
+
+
 def older_client():
     x = Session()
     x.raw("init 2", INIT, u32(2))
@@ -345,6 +539,10 @@ def scp_cases():
         source("source a device", "scp -f /dev/null", 1),
         source("source two, one missing", "scp -f nope cap/docs/a.txt", 3),
         source("source a quoted wildcard", "scp -f 'cap/*.none'", 1),
+        source("source a wildcard in a directory", "scp -f cap/d*/a.txt", 3),
+        source("source wildcards in two components", "scp -f c*/d?cs/[a]*", 3),
+        source("source a wildcard directory, name missing", "scp -f cap/d*/none", 1),
+        source("source a wildcard ending in a slash", "scp -r -f cap/*/", 5),
         scp("source refused by the client", "scp -f cap/notes.txt", [OK, R, b"\x01no thanks\n", R]),
         scp("sink a file", "scp -t cap/put", [R, b"C0600 3 put\n", R, b"hi\n", OK, R]),
         sink("sink into forbidden", b"C0644 1 nope\n", command="scp -t /etc/nope"),
@@ -394,13 +592,23 @@ def main():
     old = older_client()
     sftp = {"captured_at": now, "session": session, "older_client": old}
     (OUT / "sftp-exchanges.json").write_text(json.dumps(sftp, indent=1) + "\n")
-    remote(SETUP)
+    probed_at = now
+    if not PREPARED:
+        probed_at = int(remote(PROBE_SETUP).split()[-1])
+    sftp["probed_at"] = probed_at
+    sftp["probes"] = probe_session()
+    sftp["endings"] = endings()
+    if not PREPARED:
+        remote(PROBE_CLEANUP)
+    (OUT / "sftp-exchanges.json").write_text(json.dumps(sftp, indent=1) + "\n")
+    # The files are made again: their times, and the transcripts', start from here.
+    scp_now = int(remote(SETUP).split()[-1])
     cases = []
     for case in scp_cases():
         cases.append(case)
         print(case["label"], case["exit"])
         remote("rm -rf cap/put cap/tree cap/timed cap/nope cap/x")
-    transcripts = {"captured_at": now, "cases": cases}
+    transcripts = {"captured_at": scp_now, "cases": cases}
     (OUT / "scp-transcripts.json").write_text(json.dumps(transcripts, indent=1) + "\n")
     remote("rm -rf cap cap2 many age")
     print("sftp:", len(session["exchanges"]), "exchanges, exit", session["exit"])

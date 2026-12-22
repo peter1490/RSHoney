@@ -108,6 +108,7 @@ chunk and path lengths from `config.limits` and the manifest's rules.
 | `rshoney.credential` | every authentication attempt | user, domain, workstation, NTLM scheme, response material in cracking-tool form, result, principal, `honey_account`, `outcome` (anonymous/guest/authenticated/rejected), `wrapper` (ntlm/spnego), `signing`; failed exchanges with `failure` |
 | `rshoney.smb` `TREE_CONNECT` | every tree connect | share, UNC as sent, server name, accepted, status |
 | `rshoney.smb` `CREATE`, `READ`, `WRITE`, `QUERY_DIRECTORY`, `SET_INFO`, `CLOSE`, `IOCTL` | file activity | share, path, status (hex NTSTATUS), access, disposition, offsets, lengths, first 64 bytes written; repeated operations on one path reported once |
+| `rshoney.smb` `LOCK` | first byte-range lock request per file and status (an unlock that also succeeds is not shown again) | share, path, status, number of ranges, the first 16 ranges |
 | `rshoney.smb` `CREATE` (`pipe`), `RPC_BIND`, `RPC` | named pipes | pipe, interfaces, operation (`NetrShareEnum`…), level and arguments, result |
 | `rshoney.file` | close of a file the client wrote | name, path, size, SHA-256 of the whole content, `rshoney.artifact` (origin `upload`, via `smb`, stored object) |
 | `rshoney.honeytoken` | first open and first read of a manifest honey file per session | token id and kind, value hash, `planted_in` `smb:\\share\path`, access |

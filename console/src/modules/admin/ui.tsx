@@ -93,6 +93,20 @@ export const SECTIONS: readonly {
     operation: 'getSsoSettings',
     description: 'Identity provider, groups and their roles (read-only here).',
   },
+  {
+    id: 'roles',
+    label: 'Role matrix',
+    path: paths.roleMatrix,
+    operation: 'getRoleMatrix',
+    description: 'What each role may do, as the server applies it.',
+  },
+  {
+    id: 'maintenance',
+    label: 'Maintenance',
+    path: paths.maintenance,
+    operation: 'listQuarantines',
+    description: 'Quarantined events, roll-up rebuild, secrets after a key rotation.',
+  },
 ];
 
 /** Links to the sections; one the caller cannot open is shown with the reason. */

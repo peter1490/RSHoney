@@ -123,6 +123,35 @@ describe('alert queue', () => {
   });
 });
 
+describe('acknowledging several alerts', () => {
+  it('does not say one stayed open when its answer is lost', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime({ roles: ['analyst'] });
+    renderApp({ path: paths.alerting, runtime });
+    const grid = await screen.findByRole('grid', { name: 'Alerts' });
+    await waitFor(() => expect(within(grid).getAllByRole('row').length).toBeGreaterThan(2));
+    const boxes = within(grid).getAllByRole('checkbox', { name: /Select row/ });
+    await user.click(boxes[0]!);
+    await user.click(boxes[1]!);
+    const failure = (status: number, code: 'network' | 'precondition_failed') =>
+      new ApiError({ status, code, title: 'Failed', operationId: 'acknowledgeAlert' });
+    const real = runtime.transport.call.bind(runtime.transport) as unknown as (
+      ...a: unknown[]
+    ) => Promise<unknown>;
+    // The first answer is lost, the second is a refusal.
+    const failures = [failure(0, 'network'), failure(412, 'precondition_failed')];
+    vi.spyOn(runtime.transport, 'call').mockImplementation(((...args: unknown[]) =>
+      args[0] === 'acknowledgeAlert'
+        ? Promise.reject(failures.shift())
+        : real(...args)) as typeof runtime.transport.call);
+    await user.click(screen.getByRole('button', { name: 'Acknowledge' }));
+    const notes = screen.getByRole('region', { name: 'Notifications' });
+    expect(await within(notes).findByText('1 of 2 alerts: outcome unknown')).toBeInTheDocument();
+    expect(notes).toHaveTextContent('read the queue again before trying again');
+    expect(notes).toHaveTextContent('1 more could not be acknowledged.');
+  });
+});
+
 describe('one alert', () => {
   it('explains the severity and shows the internal-decoy call-out (W3)', async () => {
     const runtime = testRuntime({ roles: ['viewer'] });

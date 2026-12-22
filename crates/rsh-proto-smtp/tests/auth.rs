@@ -161,7 +161,17 @@ async fn cancel_and_bad_base64() {
     c.send("QUIT\r\n").await;
     c.expect("221 2.0.0 Bye\r\n").await;
     let (summary, events, _) = h.finish().await;
-    assert_eq!(summary.credentials, 0);
+    // A response that is not base64 is kept as sent; it was never offered to the policy.
+    assert_eq!(summary.credentials, 1);
+    let creds = credentials(&events);
+    assert_eq!(creds[0].0.mechanism, "plain");
+    assert_eq!(
+        creds[0].0.secret,
+        CapturedSecret::PlaintextBytes {
+            password: b"!!!notbase64".to_vec()
+        }
+    );
+    assert_eq!(creds[0].2, AuthDecision::Reject);
     assert_eq!(
         kinds(&events, |k| matches!(k, SmtpEventKind::AuthAborted { .. })),
         vec![SmtpEventKind::AuthAborted {
@@ -169,15 +179,20 @@ async fn cancel_and_bad_base64() {
             username: Some("bob".into())
         }]
     );
-    assert!(
-        !kinds(&events, |k| matches!(
+    // The anomaly says how long it was, not what it was.
+    let malformed = kinds(&events, |k| {
+        matches!(
             k,
             SmtpEventKind::Anomaly {
                 kind: AnomalyKind::MalformedSasl,
                 ..
             }
-        ))
-        .is_empty()
+        )
+    });
+    assert!(
+        matches!(&malformed[..], [SmtpEventKind::Anomaly { raw: None, detail, .. }]
+            if detail == "initial response is not base64 (12 bytes withheld)"),
+        "{malformed:?}"
     );
 }
 

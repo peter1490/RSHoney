@@ -502,9 +502,16 @@ async fn oauth_cancellation_and_malformed_responses() {
     );
     let events = done(h).await;
     assert_eq!(anomalies(&events, AnomalyKind::MalformedSasl), 2);
+    // What did not decode at all is kept too, as sent.
+    let undecoded = CapturedSecret::PlaintextBytes {
+        password: b"!!!".to_vec(),
+    };
     assert_eq!(
         credentials(&events),
-        [("xoauth2".into(), None, plaintext("just bytes"))]
+        [
+            ("xoauth2".into(), None, undecoded),
+            ("xoauth2".into(), None, plaintext("just bytes"))
+        ]
     );
 }
 
@@ -607,6 +614,8 @@ fn proxy_rules(allowed: bool, attributes: &[&str], ok: Reply) -> ProxyCommandCon
         bad_value: None,
         max_value_length: None,
         value_too_long: None,
+        values_end_at_nul: false,
+        value_mask: None,
         effects: None,
     }
 }
@@ -968,6 +977,25 @@ async fn the_captured_persona_refuses_proxy_attributes_as_the_reference_did() {
             bad("SOURCE", "[TEMPUNAVAIL]"),
         ),
         ("XFORWARD PORT=x".into(), bad("PORT", "x")),
+        // How the reference shows a refused value: which characters become `?`, and that a
+        // decoded NUL ends the value.
+        ("XFORWARD NAME=a+20b".into(), bad("NAME", "a?b")),
+        (
+            "XFORWARD ADDR=a+20+22+28+29+3B+3C+3E+40+5B+5C+5D+2C+3A+3D+01-".into(),
+            bad("ADDR", "a????????[?],:=?-"),
+        ),
+        (
+            "XCLIENT DESTADDR=a+20+22+28+29+3B+3C+3E+40+5B+5C+5D+2C+3A+3D+01-".into(),
+            bad("DESTADDR", "a????????[?],:=?-"),
+        ),
+        ("XFORWARD PORT=a+20+22-".into(), bad("PORT", "a \"-")),
+        ("XCLIENT PORT=+C3+A9+80".into(), bad("PORT", "\u{e9}?")),
+        ("XCLIENT NAME=a+80-".into(), bad("NAME", "a?-")),
+        ("XCLIENT NAME=a+C3+28".into(), bad("NAME", "a?(")),
+        ("XFORWARD NAME=a+C2+85b".into(), bad("NAME", "a\u{85}b")),
+        ("XCLIENT NAME=+00abc".into(), bad("NAME", "")),
+        ("XCLIENT NAME=A+00B".into(), ok.to_owned()),
+        ("XFORWARD NAME=a+00-".into(), done.to_owned()),
     ]);
     // Accepted XCLIENT claims are kept between cases, so each gets its own session.
     for (line, expected) in cases {
@@ -979,6 +1007,34 @@ async fn the_captured_persona_refuses_proxy_attributes_as_the_reference_did() {
             assert_eq!(answer, format!("{expected}\r\n"), "{line}");
         }
     }
+}
+
+/// The reference refused input that was there when it accepted the connection, and greeted a
+/// client that sent 0.5 ms later (measured inside its container, 20 connections each).
+#[tokio::test(start_paused = true)]
+async fn the_captured_persona_checks_for_early_input_at_once() {
+    let p: SmtpPersona = serde_yaml_ng::from_str(include_str!(
+        "fixtures/captured-postfix-3.10.13/persona.yaml"
+    ))
+    .expect("captured persona");
+    let mut h = start(p.clone());
+    h.client.send("EHLO eager.test\r\n").await;
+    h.client
+        .expect("554 5.5.0 Error: SMTP protocol synchronization\r\n")
+        .await;
+    h.client.expect_closed().await;
+
+    let t0 = tokio::time::Instant::now();
+    let mut h = start(p);
+    let banner = h.client.read_reply().await;
+    assert!(banner.starts_with("220 "), "{banner}");
+    assert!(
+        t0.elapsed() <= std::time::Duration::from_millis(2),
+        "{:?}",
+        t0.elapsed()
+    );
+    h.client.send("QUIT\r\n").await;
+    h.client.expect("221 2.0.0 Bye\r\n").await;
 }
 
 // ---------------------------------------------------------------------------------------------

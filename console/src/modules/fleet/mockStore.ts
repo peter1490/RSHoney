@@ -18,6 +18,7 @@ import { PRODUCT_BY_KEY, type MockPersona } from '@/api/mock/world';
 import type * as S from '@/api/schemas';
 import type { Rng } from '@/lib/random';
 import { isDeployedState, isExposedState, isInternetFacing } from './vocab';
+import { nodeNames, seedReports, type NodeReport } from './killSwitchMock';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -93,6 +94,9 @@ export interface DecoyTelemetryRow {
   tags: string[];
 }
 
+/** Generation of the kill list the seeded nodes report. */
+const SEEDED_KILL_LIST = 4;
+
 export interface NodeTelemetryRow {
   lastReport: number | null;
   applied: number | null;
@@ -109,6 +113,9 @@ export interface FleetStore {
   versions: Table<S.ProfileVersion>;
   credentials: Map<string, CredentialRecord>;
   killSwitches: Map<string, S.KillSwitch>;
+  /** Generation of the published kill list, and what each node last reported of it. */
+  killGeneration: number;
+  nodeReports: Map<string, NodeReport>;
   templates: Map<string, S.CampaignTemplate>;
   publication: Publication | null;
   decoyTelemetry: Map<string, DecoyTelemetryRow>;
@@ -215,6 +222,8 @@ export function createFleetStore(ctx: MockContext): FleetStore {
     killSwitches: new Map(),
     templates: new Map(),
     publication: null,
+    killGeneration: 0,
+    nodeReports: new Map(),
     decoyTelemetry: new Map(),
     nodeTelemetry: new Map(),
     tick,
@@ -492,6 +501,10 @@ export function createFleetStore(ctx: MockContext): FleetStore {
   for (const f of store.farmNodes.values()) addCredential({ kind: 'farm_node', name: f.id }, false);
   addCredential({ kind: 'farm_node', name: 'farm-1' }, true);
 
+  // What the nodes report of the published kill list.
+  store.killGeneration = SEEDED_KILL_LIST;
+  store.nodeReports = seedReports(nodeNames(store), SEEDED_KILL_LIST, now);
+
   // Kill switches: one engaged on a paused decoy, one released.
   // Their identifiers and the approval of the release come from the world
   // (`World.killSwitches`), so the approvals inbox names the same kill switches.
@@ -509,10 +522,17 @@ export function createFleetStore(ctx: MockContext): FleetStore {
       engaged_by: 'dev-soc-analyst',
       engaged_at: iso(now - 3 * HOUR),
       affected: [`decoy:${paused.id}`],
+      previous: [{ object: `decoy:${paused.id}`, state: 'active' }],
+      kill_list_generation: SEEDED_KILL_LIST - 1,
     });
   }
   const releasedId = releasedSeed?.id ?? typedId(ksRng, 'ksw');
   const lastGroup = groups[groups.length - 1] ?? 'eu-west';
+  const releasedObjects = store.decoys
+    .values()
+    .filter((v) => v.spec.sensor_group === lastGroup)
+    .slice(0, 3)
+    .map((v) => `decoy:${v.id}`);
   store.killSwitches.set(releasedId, {
     id: releasedId,
     scope: 'sensor_group',
@@ -524,11 +544,9 @@ export function createFleetStore(ctx: MockContext): FleetStore {
     released_by: 'dev-admin',
     released_at: iso(seedAt(8)),
     release_approval: releasedSeed?.releaseApproval ?? null,
-    affected: store.decoys
-      .values()
-      .filter((v) => v.spec.sensor_group === lastGroup)
-      .slice(0, 3)
-      .map((v) => `decoy:${v.id}`),
+    affected: releasedObjects,
+    previous: releasedObjects.map((object) => ({ object, state: 'active' })),
+    kill_list_generation: SEEDED_KILL_LIST,
   });
 
   // Campaign templates (declared with the infrastructure, listed by the API).

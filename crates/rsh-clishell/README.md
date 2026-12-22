@@ -332,7 +332,15 @@ They assert no panic, bounded output, and termination within a time bound. Runaw
 
 ## Verified against a real system vs not
 
-**No product dialect in this crate is verified against a reference system.** The Unix shell language is compared with real shells: `tests/differential.rs` runs about 500 fixed scripts (written for the test; never attacker text) through the host's `/bin/sh` (dash) and `bash` 5.2 in a temporary directory and through the emulator, and compares output and exit status. It skips when `bash` is missing. It covers the language, not any product's error texts: those come from the dialect. The `cmd` flavour has **no** such comparison: no Windows system was available.
+**No product dialect in this crate is verified against a reference system.** The Unix shell language is compared with real shells: `tests/differential.rs` runs 462 fixed scripts (written for the test; never attacker text), 851 comparisons in all, through `/bin/sh` or `bash` in an empty directory and through the emulator, and compares output and exit status. It covers the language, not any product's error texts: those come from the dialect. The `cmd` flavour has **no** such comparison: no Windows system was available.
+
+**Which shells are the reference.** The emulator is written for a Linux one: dash as `/bin/sh`, bash 5 or later and GNU utilities (awk: `mawk` or GNU awk). The test asks the host (`tests/differential/reference.rs`): what `/bin/sh` resolves to, bash's version, what each utility's `--version` says, all with the scripts' `PATH` (`/usr/bin:/bin`). The operating system's name decides nothing.
+
+- A host that answers so runs the scripts itself. CI's `ubuntu-24.04` runners are expected to.
+- Any other host (macOS, Alpine, a distribution whose `/bin/sh` is bash, `uutils` in place of coreutils) runs them in one container of `debian:trixie-20261123-slim`, pinned by digest: no network, no mounts, an unprivileged user, the same environment and an empty directory per script. It reads the scripts from its standard input, so it ends and is removed when the test binary does, or when it is killed (a kill of the whole process group in the instant between Docker creating and starting it can leave a container `rsh-clishell-differential-<pid>` in state `Created`). The test never pulls: `docker pull` the image once. When Docker and the image are there and the container does not start, the test fails.
+- With neither, the test passes without comparing and says `skipped: no reference shells: …`. CI's skip check does not allow that line, so a runner that stopped being a reference fails the job.
+
+Verified on 2026-12-22, all 17 groups passing: on macOS through the Debian container (dash 0.5.12, bash 5.2.37, coreutils 9.7, mawk 1.3.4); and in an `ubuntu:24.04` container as its own reference (dash 0.5.12, bash 5.2.21, coreutils 9.4), with `mawk` and again with GNU awk 5.2.1. The Ubuntu run was a static arm64 build of the test, not a CI job.
 
 The utilities were compared once, offline in containers, with BusyBox 1.37.0 (alpine:3.22) and with coreutils 9.7, findutils 4.10.0 and GNU sed 4.9 (debian:trixie-slim; `hexdump` with BusyBox only). What `tests/tools.rs` marks "as BusyBox" or "as GNU" comes from those runs: `dd`'s record and summary lines and its errors, the errors of `xargs`, `sed`, `md5sum`, `umask`, `ulimit` and `unalias`, `alias`, `type` and `command -v` of an alias, and the dumps of `od` and `hexdump -C`. The other texts in the fixture are written from memory. Where BusyBox and GNU differ, the mechanism follows one and the rest is dialect data: `sed s/a/b/2g` replaces from the second match on (GNU; BusyBox replaces all).
 
@@ -353,7 +361,7 @@ Mechanisms whose real-world behaviour is assumed rather than captured:
 - **`copy a+b`** joins byte for byte; the end-of-file mark of the text mode (`/a`) is not reproduced, and a missing source stops the copy.
 - **`find`, `sort`, `reg`, `sc`, `schtasks`, `wmic`**: every text, status and listing order.
   An empty `find` string is taken to be in no line, so that `find /c /v ""` counts them all.
-- **`awk`** follows GNU and BusyBox where the host's `mawk` differs (`next` inside a function).
+- **`awk`** follows GNU and BusyBox where the reference's `mawk` differs (`next` inside a function).
 - **Text utilities.** POSIX defaults where a default is unavoidable: `head`/`tail` 10 lines and `cut`'s tab delimiter. BRE→ERE conversion is approximate.
 - **ELF classification.** By `e_machine`, and `#!` interpreter detection.
 

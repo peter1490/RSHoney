@@ -109,6 +109,10 @@ pub struct AttributeTypeDef {
     /// Clients may not write it (schema checks refuse writes of it).
     #[serde(default)]
     pub no_user_modification: bool,
+    /// Values travel in their binary form: the `;binary` option is valid on it (RFC 4522).
+    /// Only consulted where the persona lists the options it knows.
+    #[serde(default)]
+    pub binary_transfer: bool,
 }
 
 fn yes() -> bool {
@@ -132,6 +136,7 @@ impl AttributeTypeDef {
             ordering: true,
             substrings: true,
             no_user_modification: false,
+            binary_transfer: false,
         }
     }
 }
@@ -213,6 +218,9 @@ pub struct SchemaDescriptor {
     /// DNs naming attribute types the schema does not list are invalid.
     #[serde(default)]
     pub strict_dn_attribute_types: bool,
+    /// DNs holding a value in the `#hex` form of RFC 4514 §2.4 are invalid.
+    #[serde(default)]
+    pub reject_hex_dn_values: bool,
 }
 
 impl SchemaDescriptor {
@@ -225,6 +233,7 @@ impl SchemaDescriptor {
             object_classes: Vec::new(),
             open_classes: Vec::new(),
             strict_dn_attribute_types: false,
+            reject_hex_dn_values: false,
         }
     }
 }
@@ -248,10 +257,52 @@ pub struct Schema {
     class_by_name: HashMap<String, usize>,
     open_classes: Vec<String>,
     strict_dn: bool,
+    reject_hex_dn: bool,
     /// Canonical key → keys of its subtypes, direct and indirect.
     subtypes: HashMap<String, Vec<String>>,
     /// Canonical key → keys of its supertypes, direct and indirect.
     supertypes: HashMap<String, Vec<String>>,
+}
+
+/// What the options of an attribute description say, to a server that knows only some.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DescriptionKind {
+    /// No option, or only ones that leave the attribute itself named.
+    Attribute,
+    /// A known tagging option: a variant of the attribute.
+    Variant,
+    /// An option the server does not know, or `binary` on a type not transferred so.
+    Unrecognised,
+}
+
+/// Whether a DN string writes a value in the `#hex` form: a `#` where an attribute value
+/// starts, outside quotes and escapes.
+fn has_hex_value(s: &[u8]) -> bool {
+    let mut in_value = false;
+    let mut at_start = false;
+    let mut quoted = false;
+    let mut i = 0usize;
+    while let Some(&b) = s.get(i) {
+        i = i.saturating_add(1);
+        if at_start && b == b' ' {
+            continue;
+        }
+        if at_start && b == b'#' {
+            return true;
+        }
+        at_start = false;
+        match b {
+            b'\\' => i = i.saturating_add(1),
+            b'"' if in_value => quoted = !quoted,
+            b'=' if !in_value => {
+                in_value = true;
+                at_start = true;
+            }
+            b',' | b';' | b'+' if !quoted => in_value = false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether an attribute description carries a tagging option: any option but `binary` and
@@ -351,6 +402,7 @@ impl Schema {
                 .map(|c| c.to_ascii_lowercase())
                 .collect(),
             strict_dn: d.strict_dn_attribute_types,
+            reject_hex_dn: d.reject_hex_dn_values,
             subtypes,
             supertypes,
         })
@@ -572,6 +624,18 @@ impl Schema {
             .and_then(|&i| self.attrs.get(i))
     }
 
+    /// Names, aliases and OIDs of the attributes whose values are passwords.
+    pub(crate) fn password_names(&self) -> impl Iterator<Item = &str> {
+        self.attrs
+            .iter()
+            .filter(|a| a.password.is_some())
+            .flat_map(|a| {
+                std::iter::once(a.name.as_str())
+                    .chain(a.aliases.iter().map(String::as_str))
+                    .chain(a.oid.as_deref())
+            })
+    }
+
     /// Canonical key of `desc`: the primary name lower-cased, or `desc` lower-cased without
     /// options when the schema does not list it.
     pub fn canonical(&self, desc: &str) -> String {
@@ -579,6 +643,40 @@ impl Schema {
             Some(a) => a.name.to_ascii_lowercase(),
             None => base_name(desc),
         }
+    }
+
+    /// The key of the description `desc` where tagging options name a variant of their own: the
+    /// type's key, then the options lower-cased, sorted and without repeats. The `binary`
+    /// transfer option and `range=` name no variant.
+    pub fn variant_key(&self, desc: &str) -> String {
+        let mut options: Vec<String> = desc
+            .split(';')
+            .skip(1)
+            .map(str::to_ascii_lowercase)
+            .filter(|o| !o.is_empty() && o != "binary" && !o.starts_with("range="))
+            .collect();
+        options.sort_unstable();
+        options.dedup();
+        let mut key = self.canonical(desc);
+        for o in &options {
+            key.push(';');
+            key.push_str(o);
+        }
+        key
+    }
+
+    /// Whether the description with key `wanted` names the attribute with key `held`: the same
+    /// type or a supertype of it, with no option that `held` lacks. Both keys are as
+    /// [`Schema::variant_key`] or [`Schema::canonical`] make them: the options are sorted, so
+    /// the cost is linear in them.
+    pub fn names(&self, wanted: &str, held: &str) -> bool {
+        let (wanted_type, wanted_options) = wanted.split_once(';').unwrap_or((wanted, ""));
+        let (held_type, held_options) = held.split_once(';').unwrap_or((held, ""));
+        let mut held = held_options.split(';');
+        (wanted_type == held_type || self.supertypes(held_type).iter().any(|s| s == wanted_type))
+            && wanted_options
+                .split(';')
+                .all(|o| o.is_empty() || held.any(|h| h == o))
     }
 
     /// Whether the schema lists `desc`.
@@ -623,7 +721,32 @@ impl Schema {
                 }
             }
         }
+        if self.reject_hex_dn && has_hex_value(s) {
+            return Err(dn::DnError("value in hexadecimal form".into()));
+        }
         dn::normalize_with(s, &|t| self.canonical(t))
+    }
+
+    /// Classifies the options of `desc` for a server whose tagging options are those
+    /// starting with one of `known` (`lang-`).
+    pub fn description_kind(&self, desc: &str, known: &[String]) -> DescriptionKind {
+        let mut parts = desc.split(';');
+        let name = parts.next().unwrap_or_default();
+        let mut kind = DescriptionKind::Attribute;
+        for option in parts {
+            let option = option.to_ascii_lowercase();
+            if option == "binary" && self.attr(name).is_some_and(|a| a.binary_transfer) {
+                continue;
+            }
+            if !known
+                .iter()
+                .any(|p| !p.is_empty() && option.starts_with(&p.to_ascii_lowercase()))
+            {
+                return DescriptionKind::Unrecognised;
+            }
+            kind = DescriptionKind::Variant;
+        }
+        kind
     }
 
     /// Normalised form of `v` under the syntax of `desc`, or `None` if `v` is not a valid

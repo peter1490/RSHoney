@@ -16,6 +16,7 @@ use common::{HONEY_USER, TestHandler, TestServer};
 use memfs::MemFs;
 use rsh_base::{AuthPolicy, BoxFuture, ConnInfo};
 use rsh_proto_ssh::files::SshFileSystem;
+use rsh_proto_ssh::persona::{RequestReply, StreamlocalForward};
 use rsh_proto_ssh::userkey::{Certificate, SignatureCheck};
 use rsh_proto_ssh::{
     BackendRefusal, ExitStatus, SessionBackend, SessionIo, SessionKind, SessionRequest, SshEvent,
@@ -663,6 +664,44 @@ async fn a_session_is_held_to_what_the_certificate_permits() {
         "{}",
         run.stderr
     );
+    // A socket forward is a forward too, however the persona grants it.
+    let socket = ["-R", "/tmp/rsh-proto-ssh-cert.sock:127.0.0.1:1", "true"];
+    let socket_refused = "remote port forwarding failed for listen path";
+    let granting = |modelled: bool| {
+        let mut p = held_to_permissions(&ca);
+        p.connection.streamlocal_forward = modelled.then_some(StreamlocalForward {
+            max_path: 107,
+            listener_channels: 1,
+            rebind_after_cancel: false,
+        });
+        p.connection.global_requests_success = vec!["streamlocal-forward@openssh.com".into()];
+        p
+    };
+    for modelled in [true, false] {
+        let run = verbose(granting(modelled), &user, &socket).await;
+        assert!(run.stderr.contains(socket_refused), "{}", run.stderr);
+    }
+    sign(&ca, &user, &["-n", "root"]);
+    for modelled in [true, false] {
+        let run = verbose(granting(modelled), &user, &socket).await;
+        assert!(!run.stderr.contains(socket_refused), "{}", run.stderr);
+    }
+    sign(&ca, &user, &["-n", "root", "-O", "clear"]);
+    // So is a port forward, however the persona would answer it.
+    let port = ["-R", "127.0.0.1:18999:127.0.0.1:1", "true"];
+    let port_refused = "remote port forwarding failed for listen port 18999";
+    let port_granted = "remote forward success";
+    let granting = || {
+        let mut p = held_to_permissions(&ca);
+        p.connection.tcpip_forward.reply = RequestReply::Success;
+        p
+    };
+    let run = verbose(granting(), &user, &port).await;
+    assert!(run.stderr.contains(port_refused), "{}", run.stderr);
+    sign(&ca, &user, &["-n", "root"]);
+    let run = verbose(granting(), &user, &port).await;
+    assert!(run.stderr.contains(port_granted), "{}", run.stderr);
+    sign(&ca, &user, &["-n", "root", "-O", "clear"]);
     // A persona that does not say how to hold a session to them does not.
     let run = verbose(persona(&[&ca]), &user, &["-tt", "true"]).await;
     assert!(!run.stderr.contains(pty_refused), "{}", run.stderr);

@@ -276,3 +276,37 @@ fn the_budget_sees_every_part_of_a_filter() {
     assert_eq!(ev.eval(&filter, view), Ok(Tri::False));
     assert!(ev.steps() >= 390, "{} steps", ev.steps());
 }
+
+/// Where options make attribute variants, each item of a filter is compared with the
+/// entry's attribute names: that work is charged.
+#[test]
+fn comparing_variant_names_is_charged() {
+    use rsh_proto_ldap::eval::AttributeOptions;
+
+    let dir = directory();
+    let mut policy = persona("alpha").matching.clone();
+    policy.attribute_options = AttributeOptions::Distinct;
+    let none = |_: &str| false;
+    let mut wide = dir
+        .entry(dir.lookup(ALICE).expect("alice"))
+        .expect("alice")
+        .clone();
+    for i in 0..300 {
+        wide.attributes.push(rsh_proto_ldap::store::Attribute {
+            name: format!("x-attr{i}").into(),
+            key: format!("x-attr{i}").into(),
+            values: Vec::new(),
+        });
+    }
+    let items: String = (0..200).map(|_| "(cn;lang-fr=x)").collect();
+    let filter = Filter::parse_str(&format!("(|{items})")).expect("filter");
+    let view = EntryView {
+        entry: &wide,
+        id: None,
+    };
+    let ev = Evaluator::new(&*dir, &policy, &none, SystemTime::now(), 1_000_000);
+    assert_eq!(ev.eval(&filter, view), Ok(Tri::False));
+    assert!(ev.steps() >= 200 * 300, "{} steps", ev.steps());
+    let ev = Evaluator::new(&*dir, &policy, &none, SystemTime::now(), 5_000);
+    assert!(ev.eval(&filter, view).is_err());
+}

@@ -153,6 +153,17 @@ export function useWebhooks(q: string, sort?: string, enabled = true) {
   return useApiInfiniteList('listWebhooks', listArgs(q, sort), { limit: PAGE_SIZE, enabled });
 }
 
+/** The outbound queue and its dead letters (`admin.manage`). */
+export function useDeliveries(q: string, sort?: string, enabled = true) {
+  return useApiInfiniteList('listDeliveries', listArgs(q, sort), { limit: PAGE_SIZE, enabled });
+}
+
+export function useDeliveryMutations() {
+  const retry = useApiMutation('retryDelivery');
+  const discard = useApiMutation('discardDelivery');
+  return { retry, discard };
+}
+
 export function useWebhook(id: string | null) {
   return useApiResource('getWebhook', id ? { path: { id } } : null);
 }

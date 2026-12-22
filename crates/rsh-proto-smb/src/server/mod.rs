@@ -1,11 +1,14 @@
 //! The connection engine: framing, compound handling, credits, signing and dispatch.
 
 mod file;
+mod fsctl;
 mod ioctl;
+mod lock;
 mod oplock;
 pub(crate) mod path;
 mod session;
 mod smb1;
+mod watch;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
@@ -23,6 +26,8 @@ use crate::events::{
 };
 use crate::fs::{FileMeta, FsError, OpenId, SmbFilesystem, SmbPath};
 use crate::host::{self, MemHost, SmbHost, Upload};
+use crate::locks::{LockMember, LockTable};
+use crate::notify::{ChangeHub, ChangeMember, Watches};
 use crate::persona::{
     CreditScheme, DialectPersona, EncryptionNonce, KeepaliveFirst, OversizedFrame, PersonaError,
     ShareKind, SmbPersona,
@@ -39,6 +44,8 @@ pub(crate) mod nt {
     pub(crate) const BUFFER_OVERFLOW: u32 = 0x8000_0005;
     pub(crate) const MORE_PROCESSING_REQUIRED: u32 = 0xC000_0016;
     pub(crate) const CANCELLED: u32 = 0xC000_0120;
+    pub(crate) const BUFFER_TOO_SMALL: u32 = 0xC000_0023;
+    pub(crate) const INVALID_VIEW_SIZE: u32 = 0xC000_001F;
 }
 
 /// Failure that ends [`serve_connection`] without a summary.
@@ -137,6 +144,8 @@ pub async fn serve_connection(
         // Before the responses leave: a client acting on them must find the opens known.
         c.sync_scope();
         c.resume_parked(Instant::now()).await;
+        c.resume_locks();
+        c.deliver_changes();
         c.sync_scope();
         outcome
             .frames
@@ -185,6 +194,7 @@ pub async fn serve_connection(
     let _ = tokio::time::timeout_at(closing, io.flush()).await;
     // The `CREATE`s that still wait are over; nobody is left to answer.
     c.abandon_creates(|_| true, nt::CANCELLED);
+    c.abandon_locks(nt::CANCELLED);
     // A connection that ends closes its opens: what was to be deleted on close is deleted.
     c.close_delete_on_close().await;
     if c.persona.transport.drain_before_close && matches!(end, EndReason::ServerClosed { .. }) {
@@ -587,6 +597,8 @@ pub(crate) struct PendingNotify {
     pub(crate) session_id: u64,
     pub(crate) tree_id: u32,
     pub(crate) volatile: u64,
+    /// Largest answer the request takes.
+    pub(crate) output_length: u32,
     /// The request came encrypted: so does its completion.
     pub(crate) encrypted: bool,
 }
@@ -749,6 +761,10 @@ pub(crate) struct Conn {
     pub(crate) sessions: HashMap<u64, Session>,
     pub(crate) opens: HashMap<u64, Open>,
     pub(crate) notifies: Vec<PendingNotify>,
+    /// What the watched directory handles have been told.
+    pub(crate) watches: Watches,
+    /// This connection's place among those that tell each other of changes.
+    pub(crate) changes: ChangeMember,
     /// Place among the connections whose caching conflicts with this one's. Declared before
     /// `waiters`, so that it is left before they are answered.
     pub(crate) scope: Option<Membership>,
@@ -788,6 +804,10 @@ pub(crate) struct Conn {
     pub(crate) leases: HashMap<[u8; 16], Lease>,
     /// Pipe reads waiting for data, oldest first.
     pub(crate) pending_reads: Vec<PendingRead>,
+    /// `LOCK`s waiting for a range, oldest first.
+    pub(crate) pending_locks: Vec<lock::PendingLock>,
+    /// This connection's place in the byte-range lock table of its scope (its own without one).
+    pub(crate) locks: LockMember,
     /// The handler's overlay of services and keys, shared as it likes.
     pub(crate) shared_host: Option<Arc<dyn SmbHost>>,
     /// Without one, this connection's own, made when first needed.
@@ -865,10 +885,24 @@ async fn next_conflict(rx: &mut Option<mpsc::Receiver<Notice>>) -> Option<Notice
     }
 }
 
+/// Whether closing an open lets waiting byte-range locks try again.
+fn closing_wakes(persona: &SmbPersona) -> bool {
+    persona
+        .files
+        .byte_range_locks
+        .is_some_and(|l| l.close_wakes_waiters)
+}
+
 impl Conn {
     /// Joins the caching scope the handler names for this connection, if any.
     fn join_scope(&mut self) -> Option<mpsc::Receiver<Notice>> {
-        let (membership, rx) = self.handler.caching_scope(&self.conn)?.join();
+        let scope = self.handler.caching_scope(&self.conn)?;
+        let locks = scope.locks();
+        let changes = scope.changes();
+        let (membership, rx) = scope.join();
+        self.locks = locks.join(Some(membership.wake()), closing_wakes(&self.persona));
+        let backlog = self.persona.limits.max_notify_backlog_bytes as usize;
+        self.changes = changes.join(Some(membership.wake()), backlog);
         self.scope = Some(membership);
         Some(rx)
     }
@@ -880,6 +914,8 @@ impl Conn {
         conn: ConnInfo,
     ) -> Self {
         let shared_host = handler.host(&conn);
+        let locks = Arc::new(LockTable::default()).join(None, closing_wakes(&persona));
+        let backlog = persona.limits.max_notify_backlog_bytes as usize;
         Self {
             persona,
             handler,
@@ -894,6 +930,8 @@ impl Conn {
             sessions: HashMap::new(),
             opens: HashMap::new(),
             notifies: Vec::new(),
+            watches: Watches::default(),
+            changes: Arc::new(ChangeHub::default()).join(None, backlog),
             scope: None,
             waiters: Vec::new(),
             parked: Vec::new(),
@@ -913,6 +951,8 @@ impl Conn {
             retired_cipher: None,
             leases: HashMap::new(),
             pending_reads: Vec::new(),
+            pending_locks: Vec::new(),
+            locks,
             shared_host,
             own_host: None,
             uploads: VecDeque::new(),
@@ -1080,6 +1120,17 @@ impl Conn {
         u64::from_le_bytes(rsh_base::random_array::<8>(&*self.env))
     }
 
+    /// Whether a `CREATE`, `READ` or `WRITE` response with nothing in its variable part
+    /// still carries one byte of it.
+    pub(crate) fn pads_empty(&self) -> bool {
+        !self.persona.files.trim_empty_buffers
+    }
+
+    /// Body of an interim `STATUS_PENDING` response.
+    pub(crate) fn pending_body(&self) -> Vec<u8> {
+        vec![9, 0, 0, 0, 0, 0, 0, 0, self.persona.rpc.interim_pad]
+    }
+
     /// Current FILETIME of the persona's clock.
     pub(crate) fn now_filetime(&self) -> u64 {
         crate::wire::filetime(crate::wire::offset_time(
@@ -1208,6 +1259,8 @@ impl Conn {
 
     pub(crate) async fn handle_frame(&mut self, frame: Frame) -> FrameOutcome {
         let first = std::mem::replace(&mut self.first_frame, false);
+        // What other connections did before this frame was sent is known before it is handled.
+        self.deliver_changes();
         match frame {
             Frame::TooLarge(n) => {
                 self.anomaly(
@@ -1756,6 +1809,9 @@ impl Conn {
             cmd::SESSION_SETUP => return self.session_setup(req).await,
             cmd::CANCEL => return self.cancel(req),
             cmd::ECHO => {
+                if req.msg.get(64..66) != Some(&4u16.to_le_bytes()[..]) {
+                    return Reply::err(self.persona.status.invalid_parameter);
+                }
                 let mut r = Reply::ok(smb2::empty4_body());
                 r.sign = self.response_key(req.session_id, req.signed());
                 return r;

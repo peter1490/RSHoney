@@ -433,7 +433,13 @@ async fn extended_operations() {
     assert!(s.recorder.events().iter().any(|e| matches!(e,
         LdapEvent::PasswordModify { credential, new_password: Some(n), .. }
             if credential.secret == CapturedSecret::Plaintext { password: "Alice-Pass-1".into() }
-            && &n[..] == b"Alice-Pass-2")));
+            && &n[..] == b"************")));
+    // The new password is in a credential event of its own.
+    assert!(
+        s.recorder.events().iter().any(|e| matches!(e,
+        LdapEvent::PasswordWrite { credential, .. }
+            if credential.secret == CapturedSecret::Plaintext { password: "Alice-Pass-2".into() }))
+    );
 
     // beta echoes the unknown name and refuses who-am-I.
     let s = Setup::new("beta");

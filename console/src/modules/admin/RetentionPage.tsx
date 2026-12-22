@@ -12,12 +12,15 @@ import {
   Field,
   FieldErrors,
   KeyValues,
+  NotConfigured,
+  NotConfiguredNotice,
   Page,
   PageHeader,
   SkeletonText,
   TextInput,
   useToast,
   When,
+  failureTitle,
 } from '@/components';
 import { useTimeRange } from '@/app/time';
 import { RequestChangeDialog } from './changes';
@@ -113,7 +116,11 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
   const navigate = useNavigate();
   const toast = useToast();
   const replace = useReplaceRetention();
-  const canChange = useOperationAccess('replaceRetention');
+  const access = useOperationAccess('replaceRetention');
+  // A server that cannot apply retention says so on the view, before anything is tried.
+  const canChange = view.enforced
+    ? access
+    : { allowed: false, reason: 'This server does not apply retention to the stores' };
   const [draft, setDraft] = useState<Draft>(() => toDraft(view.settings));
   const [confirm, setConfirm] = useState<RetentionSettings | null>(null);
   const [refused, setRefused] = useState<{ error: ApiError; settings: RetentionSettings } | null>(
@@ -163,7 +170,11 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
       } else if (isApiError(err) && err.code === 'approval_required') {
         setRefused({ error: err, settings });
       } else if (!(isApiError(err) && err.fieldErrors.length > 0)) {
-        toast.show({ title: 'Saving failed', description: describeError(err), tone: 'danger' });
+        toast.show({
+          title: failureTitle(err, 'Saving failed', 'Saving: outcome unknown'),
+          description: describeError(err),
+          tone: 'danger',
+        });
       }
     }
   };
@@ -172,6 +183,14 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
 
   return (
     <div className={styles.stack}>
+      {!view.enforced && (
+        <NotConfigured
+          detail="This server does not apply these settings to the stores"
+          capability="retention"
+          consequence="The stores keep what their own configuration says. The periods below are only what is recorded here, and they cannot be changed."
+        />
+      )}
+      <NotConfiguredNotice operation="replaceRetention" />
       <Card title="Last change">
         <KeyValues
           items={[

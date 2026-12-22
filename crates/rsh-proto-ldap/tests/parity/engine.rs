@@ -13,7 +13,8 @@ use rsh_base::{
     Env, TlsSummary, TlsUpgrader, UpgradeError,
 };
 use rsh_proto_ldap::{
-    BasicHandler, DirectoryStore, LdapHandler, LdapPersona, MemDirectory, serve_connection,
+    BasicHandler, DirectoryStore, LdapHandler, LdapPersona, MemDirectory, WriteOverlay,
+    serve_connection,
 };
 
 use super::scenario::{self, BoxStream, Scenario, Transcript};
@@ -199,7 +200,9 @@ impl TlsUpgrader for RustlsUpgrader {
 pub fn handler(fx: &Fixture, tls: Arc<RustlsUpgrader>) -> Arc<dyn LdapHandler> {
     let dir: Arc<dyn DirectoryStore> = fx.directory.clone();
     Arc::new(
-        BasicHandler::new(dir, Arc::new(LabPasswords::new(fx.directory.clone()))).with_tls(tls),
+        BasicHandler::new(dir, Arc::new(LabPasswords::new(fx.directory.clone())))
+            .with_tls(tls)
+            .with_overlay(Arc::new(WriteOverlay::new())),
     )
 }
 

@@ -19,10 +19,11 @@ import {
 import system from './system';
 import { createWorld, type WorldOptions } from './world';
 
-export type { MockPrincipal } from './kit';
+export type { MockFault, MockPrincipal } from './kit';
 export type { MockModule, MockTransport, MockTransportOptions } from './mockTransport';
 export { MOCK_TRANSPORT_MARKER, createMockTransportFrom, whoAmIFor } from './mockTransport';
 export { createWorld, type World, type WorldOptions } from './world';
+export { MOCK_CAPABILITIES, type MockCapability } from './capabilities';
 export { HOSTILE, HOSTILE_VALUES } from './hostile';
 export { illustrativeDocument, serveObject, type MockObject, type MockObjects } from './objects';
 

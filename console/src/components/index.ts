@@ -28,7 +28,13 @@ export { Card } from './Card';
 export type { CardProps } from './Card';
 export { StatTile } from './StatTile';
 export type { StatTileProps } from './StatTile';
-export { EmptyState, ErrorState, describeApiError, describeError } from './EmptyState';
+export {
+  EmptyState,
+  ErrorState,
+  describeApiError,
+  describeError,
+  failureTitle,
+} from './EmptyState';
 export type { EmptyStateProps, ErrorStateProps } from './EmptyState';
 export { Skeleton, SkeletonText } from './Skeleton';
 export { Pagination, pageItems } from './Pagination';
@@ -50,6 +56,8 @@ export { ListEditor } from './ListEditor';
 export type { ListEditorProps } from './ListEditor';
 export { LoadMore } from './LoadMore';
 export type { LoadMoreProps } from './LoadMore';
+export { NotConfigured, NotConfiguredNotice } from './NotConfigured';
+export type { NotConfiguredProps } from './NotConfigured';
 export { ReasonDialog } from './ReasonDialog';
 export type { ReasonDialogProps } from './ReasonDialog';
 export { Stepper } from './Stepper';

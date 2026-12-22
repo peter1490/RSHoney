@@ -28,7 +28,7 @@ use rsh_proto_smtp::{MemorySink, SmtpPersona, SmtpServices, serve_connection};
 use scenario::{
     End, POSTFIX_VARIABLES, Scenario, ScenarioFile, Transcript, TranscriptFile, compare, normalise,
 };
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
@@ -40,6 +40,8 @@ const DIR: &str = concat!(
 const REFERENCE: &str = "127.0.0.1:18130";
 /// The address the reference sees every client as (the lab gateway).
 const GATEWAY: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 231, 8, 2));
+/// The reference's own address in the lab network.
+const SERVER: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 231, 8, 10));
 const GREETING: &str = "220 mail.northwind-trading.example ESMTP Postfix";
 
 fn read(name: &str) -> String {
@@ -53,7 +55,10 @@ fn quick_scenarios() -> Vec<Scenario> {
 
 /// Serves the captured persona on an ephemeral port.
 async fn candidate() -> SocketAddr {
-    let persona: SmtpPersona = serde_yaml_ng::from_str(&read("persona.yaml")).expect("persona");
+    let mut persona: SmtpPersona = serde_yaml_ng::from_str(&read("persona.yaml")).expect("persona");
+    // The persona's window models an instant check (`the_captured_persona_checks_for_early_input_at_once`).
+    // Here the client's first bytes go through a relay and a busy test process.
+    persona.greeting.early_talker_window_ms = 50;
     persona.validate().expect("valid persona");
     let tls = tls::ServerTls::self_signed(&persona.identity.hostname);
     let services =
@@ -62,12 +67,12 @@ async fn candidate() -> SocketAddr {
     let env = Arc::new(SystemEnv::new());
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("address");
-    tokio::spawn(async move {
+    let engine = async move {
         while let Ok((sock, peer)) = listener.accept().await {
             let _ = sock.set_nodelay(true);
             let conn = ConnInfo {
                 peer: SocketAddr::new(GATEWAY, peer.port()),
-                local: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25),
+                local: SocketAddr::new(SERVER, 25),
                 ..ConnInfo::for_test()
             };
             let persona = persona.clone();
@@ -75,6 +80,38 @@ async fn candidate() -> SocketAddr {
             let env = env.clone() as Arc<dyn rsh_base::Env>;
             tokio::spawn(async move {
                 let _ = serve_connection(sock, conn, persona, handler, env).await;
+            });
+        }
+    };
+    tokio::spawn(engine);
+    gateway(addr).await
+}
+
+/// The candidate is observed through the same kind of hop as the reference, the lab's socat
+/// gateway: a server that closes with client input unread resets its connection, and the
+/// gateway passes that on to the client as an ordinary close.
+async fn gateway(upstream: SocketAddr) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(server) = TcpStream::connect(upstream).await else {
+                    return;
+                };
+                let _ = client.set_nodelay(true);
+                let _ = server.set_nodelay(true);
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = server.into_split();
+                let up = async {
+                    let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+                    let _ = to_server.shutdown().await;
+                };
+                let down = async {
+                    let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+                    let _ = to_client.shutdown().await;
+                };
+                tokio::join!(up, down);
             });
         }
     });

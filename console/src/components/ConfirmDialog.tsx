@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { isApiError } from '@/api/errors';
 import { Button } from './Button';
 import { ChangeError } from './ChangeError';
 import { Dialog } from './Dialog';
@@ -25,6 +26,11 @@ export interface ConfirmDialogProps {
   onClose: () => void;
   /** What the change does, shown above the reason. */
   children?: ReactNode;
+  /**
+   * Why the change cannot be asked for (what the server said it has not configured). A
+   * `not_configured` error disables the button by itself.
+   */
+  disabledReason?: string | null;
 }
 
 /**
@@ -43,11 +49,15 @@ export function ConfirmDialog({
   onConfirm,
   onClose,
   children,
+  disabledReason,
 }: ConfirmDialogProps) {
   const [text, setText] = useState('');
   const [pending, setPending] = useState(false);
   const minLength = reason?.minLength ?? 1;
-  const ready = !reason || text.trim().length >= minLength;
+  // Asking again changes nothing when the server has nothing configured to do it.
+  const refused =
+    disabledReason ?? (isApiError(error) && error.isNotConfigured ? error.detail : null);
+  const ready = !refused && (!reason || text.trim().length >= minLength);
   const working = busy || pending;
   const submit = async () => {
     if (!ready || working) return;
@@ -74,7 +84,13 @@ export function ConfirmDialog({
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button variant={tone} disabled={!ready} loading={working} onClick={() => void submit()}>
+          <Button
+            variant={tone}
+            disabled={!ready}
+            title={refused ?? undefined}
+            loading={working}
+            onClick={() => void submit()}
+          >
             {confirmLabel}
           </Button>
         </>
@@ -101,6 +117,11 @@ export function ConfirmDialog({
               required
             />
           </Field>
+        )}
+        {disabledReason && !error && (
+          <p role="alert" className={styles.errors}>
+            Not configured on this server: {disabledReason}.
+          </p>
         )}
         {typeof error === 'string' ? (
           <p role="alert" className={styles.errors}>

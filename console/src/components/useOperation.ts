@@ -5,8 +5,8 @@ import { describeApiError } from './EmptyState';
 import { useToast } from './Toast';
 
 /**
- * State of one change made from a dialog (`ReasonDialog`): busy flag, the API's field errors (422) and the
- * refusal text (403, 409, 412…). A 412 asks the caller to reload (`onStale`), so the analyst sees
+ * State of one change made from a dialog (`ReasonDialog`): busy flag, the API's field errors (422),
+ * what the server said it has not configured, and the refusal text (403, 409, 412…). A 412 asks the caller to reload (`onStale`), so the analyst sees
  * the new version before retrying; nothing is resent automatically.
  */
 export function useOperation(onStale?: () => void) {
@@ -14,10 +14,12 @@ export function useOperation(onStale?: () => void) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<readonly FieldProblem[]>([]);
+  const [notConfigured, setNotConfigured] = useState<string | null>(null);
 
   const reset = () => {
     setError(null);
     setFieldErrors([]);
+    setNotConfigured(null);
   };
 
   /**
@@ -44,6 +46,7 @@ export function useOperation(onStale?: () => void) {
       if (isApiError(err)) {
         if (err.isPreconditionFailed) onStale?.();
         if (err.fieldErrors.length > 0) setFieldErrors(err.fieldErrors);
+        if (err.isNotConfigured) setNotConfigured(err.detail ?? err.title);
       }
       setError(`${d.title}. ${d.message}`);
       return false;
@@ -52,5 +55,5 @@ export function useOperation(onStale?: () => void) {
     }
   };
 
-  return { busy, error, fieldErrors, run, reset };
+  return { busy, error, fieldErrors, notConfigured, run, reset };
 }

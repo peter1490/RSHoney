@@ -107,6 +107,15 @@ export function useExportCaseEvidence() {
   };
 }
 
+/** Every export of a case, newest first (`evidence.download`). */
+export function useCaseEvidenceExports(caseId: string, enabled: boolean) {
+  return useApiInfiniteList(
+    'listCaseEvidenceExports',
+    { path: { id: caseId } },
+    { limit: CASE_PAGE_SIZE, enabled },
+  );
+}
+
 /** One evidence export with its manifest (an audited sensitive read: only when shown). */
 export function useCaseEvidenceExport(caseId: string, exportId: string | null, enabled: boolean) {
   return useApiQuery(

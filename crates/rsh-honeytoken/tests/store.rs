@@ -445,13 +445,28 @@ fn opening_takes_back_what_others_may_read_and_removes_a_leftover() {
     assert_eq!(ids(&reg), ["a"]);
 }
 
+/// A named pipe that only its owner can use, made by the POSIX utility: rustix has no
+/// `mknodat` on Apple systems.
+#[cfg(unix)]
+fn pipe(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .args(["-m", "600"])
+        .arg(path)
+        .status()
+        .expect("mkfifo, a POSIX utility");
+    assert!(status.success(), "mkfifo {}: {status}", path.display());
+    use std::os::unix::fs::FileTypeExt;
+    assert!(
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_pipe_or_a_device_in_the_place_of_a_file_is_refused_without_waiting() {
-    use rustix::fs::{CWD, FileType, Mode, mknodat};
-    let pipe = |path: &Path| {
-        mknodat(CWD, path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
-    };
     let dir = tempfile::tempdir().unwrap();
     let as_journal = dir.path().join("a.jsonl");
     pipe(&as_journal);
@@ -558,26 +573,28 @@ fn a_registry_can_be_reopened_while_processes_are_being_started() {
     assert_eq!(failures, Vec::<String>::new());
 }
 
+/// Runs one test of this binary, with the journal at `path`, under a file size limit of 8
+/// blocks (4 or 8 KiB, the shell's choice), and returns what it printed.
+#[cfg(unix)]
+fn under_size_limit(test: &str, path: &Path) -> String {
+    // The signal that would kill the process is ignored, so the write returns an error.
+    let out = std::process::Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(FULL_PATH, path)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 /// A file size limit cuts an append in the middle, as a full disk does.
 #[cfg(unix)]
 #[test]
 fn a_failed_append_is_removed_from_the_journal() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("registry.jsonl");
-    // The signal that would kill the process is ignored, so the write returns an error.
-    let out = std::process::Command::new("sh")
-        .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$0\" \"$@\""])
-        .arg(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "fill_the_journal_up_to_the_size_limit",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(FULL_PATH, &path)
-        .output()
-        .unwrap();
-    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    let out = under_size_limit("fill_the_journal_up_to_the_size_limit", &path);
     let stored: usize = out
         .split_once("STORED ")
         .and_then(|(_, rest)| rest.split_whitespace().next())
@@ -605,6 +622,41 @@ fn fill_the_journal_up_to_the_size_limit() {
     // One more change, short enough to fit: nothing may be left in front of it.
     assert!(reg.remove("r00").unwrap());
     println!("STORED {stored}");
+}
+
+/// A crash can leave a torn line that reaches past the limit in force at the next start.
+/// Once it is cut off, a line that fits is appended.
+#[cfg(unix)]
+#[test]
+fn a_torn_line_past_the_size_limit_is_cut_and_appends_work_again() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.jsonl");
+    FileRegistry::open(&path)
+        .unwrap()
+        .put(record("a", "first-value"))
+        .unwrap();
+    let mut torn = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    torn.write_all(b"{\"op\":\"put\",\"record\":{\"token_id\":\"")
+        .unwrap();
+    torn.write_all(&[b'x'; 20_000]).unwrap();
+    drop(torn);
+    let out = under_size_limit("append_after_the_torn_line_is_cut", &path);
+    assert!(out.contains("APPENDED"), "{out}");
+    assert_eq!(ids(&FileRegistry::open(&path).unwrap()), ["a", "b"]);
+}
+
+#[test]
+fn append_after_the_torn_line_is_cut() {
+    let Some(path) = std::env::var_os(FULL_PATH) else {
+        return;
+    };
+    let reg = FileRegistry::open(std::path::PathBuf::from(path)).unwrap();
+    reg.put(record("b", "second-value")).unwrap();
+    println!("APPENDED");
 }
 
 /// Pieces of a journal, so that random input reaches past the first byte of the parser.

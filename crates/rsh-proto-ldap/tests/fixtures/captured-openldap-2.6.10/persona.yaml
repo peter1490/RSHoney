@@ -67,7 +67,13 @@ tolerance:
   trailing_data: true
   negative_message_id: true
   non_context_filter: true
-  # mal-indefinite-length closes; mal-constructed-string answers invalid DN (not modelled).
+  # mal-search-scope-string (scope sent as an OCTET STRING is read as 0),
+  # mal-extended-name-wrong-tag (a name tagged [1] is read as the name),
+  # mal-constructed-string (a segmented bind name is read as its raw contents: invalid DN).
+  wrong_tag: true
+  # flt-sub-empty*: a substrings filter with an empty list is accepted.
+  empty_substrings: true
+  # mal-indefinite-length closes; mal-constructed-string is not reassembled (see wrong_tag).
   indefinite_length: false
   high_tag_form: false
   constructed_string: false
@@ -85,6 +91,8 @@ limits:
     max_attributes: 256
     max_values: 10000
     max_controls: 16
+    # mal-length-octets-5 closes without a word; mal-long4-length is answered.
+    max_message_length_octets: 4
   # mal-oversized-authenticated: after a bind the 262149-byte message is accepted. The upper
   # bound is not observed.
   max_message_bytes_authenticated: 4194308
@@ -157,7 +165,7 @@ results:
   paging_invalid_cookie: { code: 2, message: "paged results cookie is invalid" }
   # passmod-user-wrong-old uses its own outcome; this one is not observed.
   unwilling_to_perform: { code: 53 }
-  # Not observed (writes use the per-operation refusals below).
+  # Not observed (writes are kept, or refused with the outcomes below).
   write_refused: { code: 50 }
   write_accepted: { code: 0 }
   # add-user-existing.
@@ -213,6 +221,10 @@ results:
   search_bad_size_limit: { code: 2, message: "invalid size limit" }
   # bad-scope.
   search_bad_scope: { code: 2, message: "invalid scope" }
+  # order-time-*: a negative time limit.
+  search_bad_time_limit: { code: 2, message: "invalid time limit" }
+  # asg-* (a notice, message ID 0).
+  notice_bad_filter: { code: 2, message: "error decoding filter" }
   # starttls-with-value, whoami-with-value.
   extended_value_unexpected: { code: 2, message: "no request data expected" }
   # txn-end-anon.
@@ -230,6 +242,8 @@ results:
   notice_bad_attributes: { code: 2, message: "decoding attrs error" }
   # assertion-control-false.
   assertion_failed: { code: 122 }
+  # cmp-values.
+  invalid_attribute_syntax: { code: 21 }
   # compare-root-dse.
   inappropriate_matching: { code: 18, message: "inappropriate matching request" }
   # paged-old-cookie.
@@ -249,6 +263,8 @@ bind:
   identity:
     - { form: dn }
   reject_non_dn_names: true
+  # bindm-*-baddn: a name that is no DN is answered before the version and the method.
+  name_checked_first: true
 sasl:
   # The reference offers no mechanism; EXTERNAL has its own text (sasl-external*), the others
   # the "Couldn't find mech" text with the name as sent.
@@ -268,13 +284,90 @@ controls:
   # subentries-control: TRUE returns only subentries (none under the context).
   - { oid: 1.3.6.1.4.1.4203.1.10.1, kind: subentries, object_class: subentry }
   # Advertised but not exercised: accepted and ignored.
-  - { oid: 2.16.840.1.113730.3.4.18, kind: ignore }
-  - { oid: 1.3.6.1.1.22, kind: ignore }
-  - { oid: 1.2.826.0.1.3344810.2.3, kind: ignore }
+  - { oid: 1.3.6.1.1.22, kind: ignore, operations: [search, compare], faults: {
+      repeated: { message: "dontUseCopy control specified multiple times" },
+      value_present: { message: "dontUseCopy control value not absent" } } }
+  # px-*: proxied authorization. Only the rootDN may name another identity.
+  - oid: 2.16.840.1.113730.3.4.18
+    kind: proxied_authorization
+    anonymous: { code: 123, message: "anonymous proxied authorization not allowed" }
+    unmapped: { code: 123, message: "authzId mapping failed" }
+    denied: { code: 123, message: "not authorized to assume identity" }
+    faults:
+      repeated: { message: "proxy authorization control specified multiple times" }
+      value_absent: { message: "proxy authorization control value absent" }
+  # mv-*, ct-mv-*: matched values. A value that cannot be read is reported by a notice of
+  # disconnection, and the search goes on.
+  - oid: 1.2.826.0.1.3344810.2.3
+    kind: matched_values
+    computed: [entryDN, subschemaSubentry, hasSubordinates]
+    not_sequence: { message: "error decoding vrFilter, expect SEQUENCE tag" }
+    notice_and_continue: true
+    faults:
+      repeated: { message: "valuesReturnFilter control specified multiple times" }
+      value_absent: { message: "valuesReturnFilter control value is absent" }
+      value_empty: { message: "valuesReturnFilter control value is empty" }
+      undecodable: { message: "error decoding vrFilter" }
+  # The controls below are accepted and not advertised (cx-*, ct-*, wr-*, om-*).
+  - oid: 1.2.840.113556.1.4.1339 # domainScope
+    kind: ignore
+    operations: [search]
+    conflicts_with: ["1.2.840.113556.1.4.1340"]
+    faults:
+      repeated: { message: "domainScope control specified multiple times" }
+      value_nonempty: { message: "domainScope control value not absent" }
+  - oid: 1.2.840.113556.1.4.1340 # searchOptions
+    kind: search_options
+    known_flags: 1
+    unknown_flags: { code: 53, message: "searchOptions contained unrecognized flag" }
+    conflicts_with: ["1.2.840.113556.1.4.1339"]
+    faults:
+      repeated: { message: "searchOptions control specified multiple times or with domainScope control" }
+      value_absent: { message: "searchOptions control value is absent" }
+      value_empty: { message: "searchOptions control value is empty" }
+      undecodable: { message: "searchOptions control decoding error" }
+  - oid: 1.2.840.113556.1.4.619 # lazy commit
+    kind: ignore
+    operations: [search, compare, add, modify, delete, rename]
+    faults:
+      repeated: { message: '"Lazy Commit?" control specified multiple times' }
+      value_present: { message: '"Lazy Commit?" control value not absent' }
+  - oid: 1.2.840.113556.1.4.1413 # permissive modify
+    kind: permissive_modify
+    faults:
+      repeated: { message: "permissiveModify control specified multiple times" }
+      value_present: { message: "permissiveModify control value not absent" }
+  - oid: 1.3.6.1.4.1.4203.666.5.12 # relax rules
+    kind: relax_rules
+    faults:
+      repeated: { message: "relax control specified multiple times" }
+      value_present: { message: "relax control value not absent" }
+  - oid: 1.3.6.1.4.1.21008.108.63.1 # session tracking
+    kind: session_tracking
+    bad_format: "sessionTracking.formatOID invalid"
+    faults:
+      critical: { message: "sessionTracking criticality is TRUE" }
+      value_absent: { message: "sessionTracking control value is absent" }
+      value_empty: { message: "sessionTracking control value is empty" }
+      undecodable: { message: "sessionTracking control decoding error" }
+  - oid: 1.2.840.113556.1.4.805 # tree delete
+    kind: ignore
+    operations: [delete]
+    faults:
+      critical: { code: 12, message: "critical control unavailable in context" }
+  - oid: 1.3.6.1.1.21.2 # transaction specification
+    kind: ignore
+    operations: [add, modify, delete, rename]
+    faults:
+      not_critical: { message: "txnSpec control must be marked critical" }
+      value_absent: { message: "no transaction identifier provided" }
+      value_present: { code: 16673, message: "invalid transaction identifier" }
   # post-read and pre-read, as observed against slapd 2.6.15 (tests/docker_ref.rs); no
   # effect while writes are refused.
   - { oid: 1.3.6.1.1.13.2, kind: post_read }
   - { oid: 1.3.6.1.1.13.1, kind: pre_read }
+  # noop2-modify: a write that would succeed answers 16654 and changes nothing.
+  - { oid: 1.3.6.1.4.1.4203.666.5.2, kind: no_operation }
   # Server-side sort (1.2.840.113556.1.4.473) is not loaded: sort-critical answers 12,
   # sort-noncritical ignores it. Unknown controls behave that way already.
 extended:
@@ -283,9 +376,9 @@ extended:
   # passmod-*: anonymous refused, another user's password refused, an old password refused.
   - oid: 1.3.6.1.4.1.4203.1.11.1
     kind: password_modify
-    accept: false
-    other_users: insufficient_access
+    accept: true
     with_old_password: password_modify_old_refused
+    verify_old_password: true
     anonymous: false
     response_name: false
   # bind-*-whoami, whoami-with-value.
@@ -311,7 +404,8 @@ access:
     denied: insufficient_access
     # attrs-userpassword-anon, filter-userpassword-present-anon, compare-userpassword-anon.
     hidden_attributes: [userPassword]
-    size_limit: 0
+    # cn=config of the reference (olcSizeLimit); not observable with its 11 entries.
+    size_limit: 500
     time_limit_secs: 0
   authenticated:
     search: true
@@ -319,7 +413,7 @@ access:
     denied: insufficient_access
     # attrs-userpassword-self, attrs-userpassword-other-user: only the own entry's value.
     self_only_attributes: [userPassword]
-    size_limit: 0
+    size_limit: 500
     time_limit_secs: 0
   privileged:
     search: true
@@ -358,6 +452,10 @@ malformed:
   # mal-response-from-client.
   response_from_client: { action: notice, outcome: unknown_request }
   notice_name: 1.3.6.1.4.1.1466.20036
+  # asg-*: slapd sends this notice twice.
+  assertion_value: { action: notice_twice, outcome: notice_bad_filter }
+  # tr-ctl-*: what follows a control value is read as the next control.
+  control_surplus: { action: notice, outcome: notice_bad_controls }
   bad_parts:
     # mal-bad-controls.
     - { part: controls, reaction: { action: notice, outcome: notice_bad_controls } }
@@ -369,11 +467,15 @@ malformed:
     - { part: missing_operation, reaction: { action: close } }
     # mal-high-tag-op.
     - { part: operation_tag, reaction: { action: notice, outcome: unknown_request } }
+    # mal-delete-constructed: a constructed delete (0x6a) is an unknown request.
+    - { part: operation_form, reaction: { action: notice, outcome: unknown_request } }
 start_tls:
   # Not observed: requests pipelined behind StartTLS.
   pipelined: discard
   # starttls-after-bind.
   allowed_after_bind: true
+  # starttls-after-bind: who-am-I after the handshake answers anonymous.
+  resets_identity: true
 connection:
   # Not observed: engine bounds.
   idle_timeout_secs: 900
@@ -385,15 +487,145 @@ connection:
 referrals:
   outside: { mode: no_such_object }
 writes:
-  # add-*, delete-*, modify-*, moddn-*: the DN, the naming context (add) and the bind are
-  # checked first, then existence, then the write is refused.
-  mode: refuse
+  # add-*, delete-*, modify-*, moddn-*, w-*: kept in the principal's private overlay; the
+  # DN, the naming context (add), the bind and the entry are checked in slapd's order.
+  mode: overlay
   anonymous: stronger_auth_required
   checks_before_refusal: true
-  # Not observed: overlay bounds (the mode is refuse).
-  max_entries_per_principal: 8
-  max_bytes_per_principal: 65536
+  schema_checks: true
+  canonical_forms: true
+  replaced_attribute_last: true
+  rename_subtrees: true
+  # w-user: access to the parent is checked before the entry is looked up.
+  rename_access_first: true
+  # Not observed: overlay bounds.
+  max_entries_per_principal: 256
+  max_bytes_per_principal: 262144
   max_principals: 16
+  # cn=config of the reference: userPassword and shadowLastChange are written by their own
+  # entry (and the rootDN), everything else by the rootDN only.
+  access:
+    denied: insufficient_access
+    rules:
+      - { attributes: [userPassword, shadowLastChange], who: [self, administrators] }
+      - { who: [administrators] }
+  operational:
+    on_add:
+      - { name: structuralObjectClass, source: structural_class }
+      - { name: entryUUID, source: uuid }
+      - { name: creatorsName, source: writer }
+      - { name: createTimestamp, source: value, value: { rule: time, format: "%Y%m%d%H%M%SZ" } }
+      - { name: entryCSN, source: value, value: { rule: time, format: "%Y%m%d%H%M%S.%6Z#000000#000#000000" } }
+      - { name: modifiersName, source: writer }
+      - { name: modifyTimestamp, source: value, value: { rule: time, format: "%Y%m%d%H%M%SZ" } }
+    on_modify:
+      - { name: entryCSN, source: value, value: { rule: time, format: "%Y%m%d%H%M%S.%6Z#000000#000#000000" } }
+      - { name: modifiersName, source: writer }
+      - { name: modifyTimestamp, source: value, value: { rule: time, format: "%Y%m%d%H%M%SZ" } }
+diagnostics:
+  # pm-delmix-on, pm-delmissing-then-add-on: no text under permissive modify.
+  permissive_value_missing: { message: "" }
+  # bind2-v2-*, o3-v1-ctl, o3-v0-ctl.
+  bind_controls_need_version3: { code: 2, message: "controls require LDAPv3" }
+  # bindm-gooddn-crit, order2-ext-crit, preread-search.
+  control_not_applicable: { code: 12, message: "critical extension is unavailable" }
+  # tr-ctl-order.
+  manage_dsa_it_value: { code: 2, message: "manageDSAit control value not absent" }
+  # as-absent, as-empty.
+  assertion_value_absent: { code: 2, message: "assert control value is absent" }
+  assertion_value_empty: { code: 2, message: "assert control value is empty" }
+  # opt-compare-2.
+  filter_attribute_invalid: { message: "AttributeDescription contains inappropriate characters" }
+  # noop2-modify.
+  no_operation: { code: 16654 }
+  # cancel-self.
+  cancel_self: { code: 0 }
+  # w-add-*, w-modify, w-moddn, w-delete, w-user.
+  # opt-add-forms.
+  attribute_repeated: { code: 20, message: "attribute '{attribute}' provided more than once" }
+  # opt-single-and-types, opt-add-forms.
+  attribute_option_unknown: { code: 17, message: "{attribute}: unrecognized option" }
+  binary_option_unsupported: { code: 17, message: "{attribute}: option \"binary\" not supported with type" }
+  value_exists: { code: 20, message: "modify/{change}: {attribute}: value #{index} already exists" }
+  value_repeated: { code: 20, message: "{attribute}: value #{index} provided more than once" }
+  value_missing: { code: 16, message: "modify/{change}: {attribute}: no such value" }
+  attribute_missing: { code: 16, message: "modify/{change}: {attribute}: no such attribute" }
+  attribute_undefined: { code: 17, message: "{attribute}: attribute type undefined" }
+  attribute_required: { code: 65, message: "object class '{class}' requires attribute '{attribute}'" }
+  attribute_not_allowed: { code: 65, message: "attribute '{attribute}' not allowed" }
+  change_needs_values: { code: 2, message: "modify/{change} operation requires values" }
+  increment_inapplicable: { code: 19, message: "{attribute}: attribute syntax inappropriate for increment" }
+  value_invalid: { code: 21, message: "{attribute}: value #{index} invalid per syntax" }
+  single_valued: { code: 19, message: "{attribute}: multiple values provided" }
+  single_valued_add: { code: 19, message: "attribute '{attribute}' cannot have multiple values" }
+  no_user_modification: { code: 19, message: "{attribute}: no user modification allowed" }
+  object_class_unknown: { code: 21, message: "objectClass: value #{index} invalid per syntax" }
+  object_class_missing: { code: 65, message: "no objectClass attribute" }
+  structural_class_missing: { code: 65, message: "no structural object class provided" }
+  structural_class_conflict: { code: 65, message: "invalid structural object class chain ({class}/{other})" }
+  structural_class_change: { code: 69, message: "structural object class modification from '{class}' to '{other}' not allowed" }
+  naming_attribute_removed: { code: 64, message: "value of naming attribute '{attribute}' is not present in entry" }
+  # pm-delreqattr-*: the naming attribute deleted whole.
+  naming_attribute_absent: { code: 64, message: "naming attribute '{attribute}' is not present in entry" }
+  add_without_attributes: { code: 2, message: "no attributes provided" }
+  add_attribute_without_values: { code: 2, message: "no values for attribute type" }
+  add_root_dse: { code: 68, message: "root DSE already exists" }
+  add_subschema: { code: 68, message: "subschema subentry already exists" }
+  delete_root_dse: { code: 53, message: "cannot delete the root DSE" }
+  modify_root_dse: { code: 53, message: "modify upon the root DSE not supported" }
+  rename_root_dse: { code: 53, message: "cannot rename the root DSE" }
+  delete_subschema: { code: 53, message: "cannot delete the root DSE" }
+  modify_subschema: { code: 53, message: "modification of subschema subentry not supported" }
+  outside_contexts_write: { code: 53, message: "no global superior knowledge" }
+  not_leaf: { code: 66, message: "subordinate objects must be deleted first" }
+  dn_invalid: { code: 34, message: "invalid DN" }
+  new_rdn_invalid: { code: 34, message: "invalid new RDN" }
+  new_superior_invalid: { code: 34, message: "invalid newSuperior" }
+  new_superior_missing: { code: 32, message: "new superior not found", no_matched_dn: true }
+  rename_across_servers: { code: 71, message: "cannot rename between DSAs" }
+  rename_below_itself: { code: 53, message: "cannot place an entry below itself" }
+  add_denied: { code: 50, message: "no write access to parent" }
+  delete_denied: { code: 50, message: "no write access to parent" }
+  modify_denied: { code: 50 }
+  rename_denied: { code: 50, message: "no write access to parent's children" }
+  # alias-base: a base that is a dangling or looping alias.
+  alias_dangling: { code: 33, message: "aliasedObject not found" }
+  alias_loop: { code: 33, message: "circular alias" }
+  # passmod-*.
+  password_new_empty: { code: 53, message: "new password value is empty" }
+  password_user_missing: { code: 32 }
+  password_user_invalid: { code: 21, message: "Invalid DN" }
+  # md-repeated.
+  manage_dsa_it_repeated: { code: 2, message: "manageDSAit control specified multiple times" }
+  # pg-repeated, pg-negative, pg-absent, pg-empty.
+  paged_repeated: { code: 2, message: "paged results control specified multiple times" }
+  paged_size_invalid: { code: 2, message: "paged results control size invalid" }
+  paged_value_absent: { code: 2, message: "paged results control value is absent" }
+  paged_value_empty: { code: 2, message: "paged results control value is empty" }
+  # cancel-bad-value.
+  cancel_value_invalid: { code: 2, message: "message ID parse failed" }
+  cancel_value_empty: { code: 2, message: "empty request data field" }
+  # preread-*, postread-* (writes).
+  pre_read_invalid: { code: 2, message: "preread control: decoding error" }
+  post_read_invalid: { code: 2, message: "postread control: decoding error" }
+  pre_read_absent: { code: 2, message: "preread control: value is absent" }
+  pre_read_empty: { code: 2, message: "preread control: value is empty" }
+  post_read_absent: { code: 2, message: "postread control: value is absent" }
+  post_read_empty: { code: 2, message: "postread control: value is empty" }
+  read_attribute_unknown: { code: 17, message: "attribute type undefined" }
+  # cmp-values.
+  compare_value_invalid: { code: 21, message: "value does not conform to assertion syntax" }
+  compare_dn_attribute: { code: 53, message: "entryDN compare not supported" }
+  # flt-attr-empty-eq.
+  filter_attribute_empty: { message: "empty AttributeDescription" }
+aliases:
+  # alias-*: RFC 4512 aliases; a dangling or looping one fails the search naming the alias.
+  object_class: alias
+  target_attribute: aliasedObjectName
+  problem_matched: alias
+  # Not observed: engine bounds.
+  max_hops: 16
+  max_dereferenced: 1000
 matching:
   # filter-unknown-attribute, filter-not-unknown-attribute: no results either way.
   unknown_attribute: undefined
@@ -403,6 +635,13 @@ matching:
   objectclass_always_present: true
   # filter-userpassword-present-anon.
   hidden_is_undefined: true
+  # opt-*: `cn;lang-en` names a subtype with no values here; any other option, `;binary`
+  # on a type not transferred in binary and `;range=` are unrecognised.
+  attribute_options: distinct
+  known_options: ["lang-"]
+  # flt2-oc-unknown-not, flt2-cn-empty-not: Undefined, under NOT too.
+  unknown_object_class: undefined
+  empty_assertion_undefined: true
   max_chain_depth: 16
   max_chain_nodes: 5000
 search:
@@ -412,7 +651,24 @@ search:
   attribute_order: entry
   work_exhausted: admin_limit_exceeded
   bad_scope: search_bad_scope
+  # order-*, order2-*: time limit, size limit, scope, deref, base DN, then the controls.
+  field_order: [time_limit, size_limit, scope, deref, base_dn]
   # schema-scope-one, schema-scope-sub.
   base_only_entries: ["cn=Subschema"]
   # search-children-scope.
   children_scope: true
+  # back-mdb order. search-one-level-base, order-one-root-filter-ou, order-one-level-groups:
+  # children by normalised RDN length, then bytes (ou=groups, ou=people, ou=services;
+  # cn=staff before cn=it-admins). search-sub-people, order-sub-people-uid-present,
+  # order-sub-people-not, order-children-people: the walk (base, then children in that
+  # order) when the scope is smaller than the filter's candidates. search-sub-root,
+  # order-sub-people-indexed-oc, order-sub-people-gidnumber, order-sub-people-or-indexed,
+  # order-sub-people-and-indexed-unindexed, order-sub-root-indexed-oc: load order when the
+  # equality-indexed candidates are no more than the scope. order-paged-people: paged
+  # searches in load order. Indexes: olcDbIndex of the reference's cn=config (slapcat -n 0).
+  entry_order:
+    order: tree_walk
+    siblings: name_length_then_bytes
+    when: fewer_in_scope
+    equality_indexes: [objectClass, cn, uid, uidNumber, gidNumber, member, memberUid]
+    paged_in_store_order: true

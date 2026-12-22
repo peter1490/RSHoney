@@ -25,9 +25,12 @@ use std::sync::Arc;
 use rsh_base::Transport;
 use rsh_core::fleet::Surface;
 use rsh_farm::NodeConfig;
+use rsh_farm::frontend::channel::ChannelFrontend;
+use rsh_farm::frontend::{Endpoint, Frontend};
 use scenario::{BoxStream, Scenario, TlsClient, Transcript, Transcripts};
 
 use crate::common::*;
+use crate::svc_directory_support::Ldap;
 
 /// Surface ports of the directory decoy.
 const LDAP: u16 = 389;
@@ -39,36 +42,8 @@ const SNI: &str = "ldap.northwind-trading.example";
 /// scenario that differs without being here fails the test, and so does one listed here that
 /// no longer differs.
 const UNLIKE_OPENLDAP: &[&str] = &[
-    // Entries come in another order.
-    "attrs-userpassword-other-user",
-    "deref-always",
-    "manage-dsa-it",
-    "order-children-people",
-    "order-one-root-filter-ou",
-    "order-sizelimit-one-root",
-    "order-sizelimit-sub-people",
-    "order-sub-people-not",
-    "order-sub-people-uid-present",
-    "search-base-spaces",
-    "search-one-level-base",
-    "search-one-level-people",
-    "search-sub-people",
-    "sort-noncritical",
-    // A DN naming an unknown attribute type is taken as a name, not refused (34).
-    "bind-unknown-attribute-type",
-    "search-unknown-attr-type-dn",
-    // The identity of the bind is kept across a later StartTLS.
-    "starttls-after-bind",
-    // Attributes asked for with an option are returned without it.
-    "attrs-with-option",
     // A search abandoned in the same packet is answered anyway.
     "search-then-abandon-pipelined",
-    // Malformed requests are taken differently: closed, kept open or worded otherwise.
-    "mal-constructed-string",
-    "mal-delete-constructed",
-    "mal-extended-name-wrong-tag",
-    "mal-length-octets-5",
-    "mal-search-scope-string",
 ];
 
 fn captured(name: &str) -> PathBuf {
@@ -114,8 +89,10 @@ fn configure(c: &mut NodeConfig) {
     );
 }
 
-async fn farm() -> Farm {
+/// A node serving the capture; `frontend` stands for the sockets when given.
+async fn farm(frontend: Option<Arc<ChannelFrontend>>) -> Farm {
     Farm::start(FarmOpts {
+        frontend: frontend.map(|f| f as Arc<dyn Frontend>),
         configure: Some(Box::new(|c: &mut NodeConfig, _| configure(c))),
         decoys_from: Some(Box::new(|f: &Fleet| {
             let surface = |port, protocol: &str| Surface {
@@ -160,7 +137,7 @@ async fn the_farm_answers_the_openldap_reference_scenarios() {
         scenario::parse_scenarios(&read("scenarios.yaml")).unwrap_or_else(|e| panic!("{e}"));
     let expected: Transcripts =
         serde_json::from_str(&read("reference.json")).unwrap_or_else(|e| panic!("reference: {e}"));
-    let mut farm = farm().await;
+    let mut farm = farm(None).await;
     let (ldap, ldaps) = (farm.addr(DECOY_IP, LDAP), farm.addr(DECOY_IP, LDAPS));
     let fixture = engine::load(&captured(""));
     let tls = Arc::new(engine::RustlsUpgrader::self_signed());
@@ -205,5 +182,51 @@ async fn the_farm_answers_the_openldap_reference_scenarios() {
         "like OpenLDAP again, remove from UNLIKE_OPENLDAP: {stale:?}"
     );
     assert_events_valid(&farm.event_values());
+    farm.stop().await;
+}
+
+/// A password a client changes is the new one for that client alone (its actor), on a later
+/// connection too; another source still finds the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_ldap_password_works_for_its_author_and_not_for_another_source() {
+    // The lab account of the capture, and the scenario `w-passmod-self`.
+    const ME: &str = "uid=jsmith,ou=people,dc=northwind-trading,dc=example";
+    const OLD: &str = "Northwind2026!";
+    const NEW: &str = "Rsh-Self-1";
+    let channel = Arc::new(ChannelFrontend::new(64));
+    let mut farm = farm(Some(channel.clone())).await;
+    let mut port = 40_000u16;
+    let mut connect = async |host: u8| {
+        port += 1;
+        let peer = SocketAddr::from(([10, 20, 30, host], port));
+        let ep = Endpoint::tcp(decoy_addr(DECOY_IP, LDAP));
+        let io = channel
+            .connect(peer, ep, 64 * 1024)
+            .await
+            .unwrap_or_else(|| panic!("endpoint not served"));
+        Ldap::over(Box::new(io))
+    };
+
+    let mut author = connect(1).await;
+    assert_eq!(author.bind(ME, OLD).await.code, 0);
+    // PasswdModifyRequestValue with newPasswd [2] alone: the bound user's own.
+    let mut value = vec![0x30, 2 + NEW.len() as u8, 0x82, NEW.len() as u8];
+    value.extend(NEW.as_bytes());
+    let changed = author
+        .extended("1.3.6.1.4.1.4203.1.11.1", Some(value))
+        .await;
+    assert_eq!(changed.code, 0, "{changed:?}");
+    author.unbind().await;
+
+    let mut again = connect(1).await;
+    assert_eq!(again.bind(ME, NEW).await.code, 0);
+    assert_eq!(again.bind(ME, OLD).await.code, 49);
+    again.unbind().await;
+
+    let mut other = connect(2).await;
+    assert_eq!(other.bind(ME, NEW).await.code, 49);
+    assert_eq!(other.bind(ME, OLD).await.code, 0);
+    other.unbind().await;
+    farm.wait_summaries(3).await;
     farm.stop().await;
 }

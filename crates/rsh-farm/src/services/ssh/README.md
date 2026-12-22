@@ -142,7 +142,10 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
 - **Telemetry.** Commands go to `rshoney.command`, with the output hash and the stored output body.
   Each file a command creates or changes produces one `rshoney.file` event per path, carrying the
   final content and its stored body. SSH identification, the raw KEXINIT (stored), the negotiated
-  algorithms, HASSH, channel, forwarding, global and channel requests go to `rshoney.ssh`. Telnet
+  algorithms, HASSH, channel, forwarding, global and channel requests go to `rshoney.ssh`. Input
+  that no command reads (`ssh host 'cat > x' < payload`, data for a channel that is not open) is
+  one `rshoney.ssh` event a channel when the connection ends: `refused_bytes`,
+  `refused_messages`, and the first `capture.max_forward_bytes` as the object `refused_data`. Telnet
   login-stage lines and the negotiation fingerprint go to `rshoney.line`. Engine anomalies go to
   `rshoney.anomaly`. A read of a honeytoken path or a served honeytoken goes to `rshoney.honeytoken`.
   Download attempts go to `rshoney.outbound`, as denied or simulated (nothing is fetched). The
@@ -179,7 +182,8 @@ from a reference device.
 `tests/it/svc_ssh_captured.rs` serves the captured persona of `rsh-proto-ssh`
 (`captured-openssh-10.0p1`) through the farm and replays the reference's recordings over TCP: the
 engine's scripted client (42 scenarios: authentication, channels, sessions, transport) and 59 raw
-identification and key-exchange probes. All match but `exec-stdin` and `exec-window`, see below.
+identification and key-exchange probes. All match but `exec-stdin`, `exec-window` and
+`trailing-signal`, see below.
 The two probes that wait out the 120 s login grace time run only in the engine's own test. The
 host keys, command line and filesystem are the test's, not the reference's: what the reference's
 shell prints for real commands is not verified here.

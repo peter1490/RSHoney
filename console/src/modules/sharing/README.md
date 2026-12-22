@@ -15,10 +15,16 @@ Feeds of indicators, the allow-list, and disclosure packages (docs/05 §2.12; W1
 
 ## Operations
 
-All twelve are used: `listFeeds`, `createFeed`, `getFeed`, `listFeedEntries`, `addFeedEntries`,
-`decideFeedPublication`, `listAllowEntries`, `createAllowEntry`, `listDisclosures`,
-`createDisclosure`, `getDisclosure`, `decideDisclosure`. Also `searchSessions` (evidence),
-`downloadObject` (package files) and `createApproval` (below).
+Every `sharing` operation a person needs is called: feeds (create, read, `updateFeed`,
+`deleteFeed`, publication decision), entries (`listFeedEntries`, `getFeedEntry`, add,
+`updateFeedEntry`, `withdrawFeedEntries`), feed keys (`listFeedKeys`, `createFeedKey`,
+`revokeFeedKey`), the allow-list (create, `updateAllowEntry`, `deleteAllowEntry`) and
+disclosures. `getFeedList` and the TAXII operations are for machines (see `../../../COVERAGE.md`).
+Also `searchSessions` (evidence), `downloadObject` (package files) and `createApproval` (below).
+
+The feed page edits and deletes a feed (`If-Match`, confirmed), opens an entry to change or
+withdraw it, and lists the keys firewalls read with: a key is shown once, at creation. An
+allow-list row opens to change or remove it.
 
 Two-person: the API carries external feeds and disclosures through their own decision
 operations; the requester cannot decide (the button says why). Neither creation operation
@@ -44,11 +50,7 @@ feed description, an entry URL, allow-list notes and a disclosure title.
 
 ## Gaps
 
-- The contract carries no TLP or marking on feeds or disclosures: the feed page says so.
-- `createApproval` is declared for `decoys.expose` or `policy.change`, while the approvals mock
-  maps `feed.external_publication` to `feeds.publish`: an analyst filing through the fallback
-  would be refused (403).
-- No update, pause or delete of feeds, entries or allow-list entries in the contract.
+- What a firewall receives from `getFeedList` is not shown: the console lists the entries.
 - Package files are registered in the mock's object store, so the shared `downloadObject`
   handler serves them.
 - `ListView`, `Banner` and `fieldErrorsOf` are shared now; a 409 `approval_required` shows

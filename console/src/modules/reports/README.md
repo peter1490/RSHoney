@@ -12,8 +12,9 @@ on the `reports` API module.
 
 ## Operations
 
-All five are used: `listReports`, `createReport` (202, queued job), `getReport`,
-`listReportSchedules`, `createReportSchedule`. Rendered files are saved through `downloadObject`
+All seven are used: `listReports`, `createReport` (202, queued job), `getReport`,
+`listReportSchedules`, `createReportSchedule`, `replaceReportSchedule`, `deleteReportSchedule` (a schedule row opens it:
+change, pause or delete, with `If-Match`). Rendered files are saved through `downloadObject`
 by the output digest (attachment, never opened). None declares `approval_required`.
 
 ## Links in
@@ -35,5 +36,4 @@ rendering → ready (or failed for PDF) one read at a time. Validation and `next
 - Rendered output is served only as an attachment (`downloadObject` by `ReportOutput.sha256`,
   the four formats: HTML, Markdown, JSON, PDF): "read as a page" is not offered, and an HTML
   report is never rendered in the console.
-- No update, pause or delete of schedules; nothing runs schedules yet.
 - The rendering state is not a catalog field: the list cannot be filtered on it.

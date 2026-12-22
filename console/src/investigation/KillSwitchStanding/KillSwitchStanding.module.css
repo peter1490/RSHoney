@@ -1,0 +1,34 @@
+.verdict {
+  display: flex;
+  gap: var(--space-3);
+  align-items: flex-start;
+  padding: var(--space-3) var(--space-4);
+  border: 2px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+.verdict[data-tone='danger'] {
+  border-color: var(--color-danger-border);
+  background: var(--color-danger-bg);
+}
+
+.verdict[data-tone='warning'] {
+  border-color: var(--color-warning-border);
+  background: var(--color-warning-bg);
+}
+
+.verdict[data-tone='success'] {
+  border-color: var(--color-success-border);
+  background: var(--color-success-bg);
+}
+
+.headline {
+  display: block;
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+}
+
+.detail {
+  display: block;
+  font-size: var(--text-sm);
+}

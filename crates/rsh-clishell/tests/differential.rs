@@ -1,26 +1,26 @@
-//! Differential test of the shell language against the host's `/bin/sh` and `bash`.
+//! Differential test of the shell language against real `dash` and `bash`.
 //!
 //! Every script below is fixed text written for this test: nothing generated, captured or
-//! attacker-supplied is ever given to a host shell. Each one runs twice, in an empty
-//! directory of the build's temporary area through the host shell (with a cleared
-//! environment) and in the emulator over an in-memory filesystem; standard output and exit
-//! status must agree. The emulator itself never calls the host: only this test does.
+//! attacker-supplied is ever given to a real shell. Each one runs twice, in a real shell and
+//! in the emulator over an in-memory filesystem; standard output and exit status must agree.
+//! The emulator itself never calls the host: only this test does.
+//!
+//! The real shells are those of a Linux reference: the host's when it is one, else those of a
+//! pinned Debian container (`differential/reference.rs`). The test is skipped, saying why,
+//! when there is neither.
 //!
 //! A script marked [`Ref::Sh`] is compared with both `/bin/sh` and `bash`; [`Ref::Bash`]
 //! uses bash extensions; [`Ref::Posix`] is compared with `/bin/sh` only, where bash
-//! answers differently. The test is skipped when the host has no `bash`.
+//! answers differently.
 
 #![cfg(unix)]
 
 mod common;
-
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+#[path = "differential/reference.rs"]
+mod reference;
 
 use common::{NOW, fixture, params, shell_persona};
+use reference::{Reference, Run, group_dir};
 use rsh_clishell::shell::{CompiledShell, FsSpec, MemFs, ShellDialect};
 use rsh_clishell::{Hooks, Limits, SessionOptions, ShellSession};
 
@@ -59,7 +59,7 @@ fn dialect(bash: bool) -> std::sync::Arc<CompiledShell> {
     }
     d.echo.escapes_by_default = !bash;
     if !bash {
-        // What the host's dash does and bash does not.
+        // What dash does and bash does not.
         d.options.insert("getopts.early_optind".into(), true.into());
         d.options.insert("getopts.optarg_empty".into(), true.into());
     }
@@ -120,52 +120,6 @@ fn dialect(bash: bool) -> std::sync::Arc<CompiledShell> {
     d.compile(Limits::default().template_fuel).expect("compile")
 }
 
-struct Run {
-    stdout: String,
-    status: i32,
-}
-
-fn host(shell: &str, script: &str, dir: &Path) -> Run {
-    let mut c = Command::new(shell);
-    if shell.ends_with("bash") {
-        c.args(["--norc", "--noprofile"]);
-    }
-    // The host's umask is the test runner's; the emulated session's is 022.
-    c.arg("-c")
-        .arg(format!("umask 022\n{script}"))
-        .current_dir(dir)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", dir)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = c.spawn().expect("spawn");
-    let mut pipe = child.stdout.take().expect("stdout");
-    let reader = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = pipe.read_to_end(&mut v);
-        v
-    });
-    let end = Instant::now() + Duration::from_secs(20);
-    let status = loop {
-        if let Some(s) = child.try_wait().expect("wait") {
-            break s.code().unwrap_or(-1);
-        }
-        if Instant::now() > end {
-            let _ = child.kill();
-            let _ = child.wait();
-            break -2;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    };
-    Run {
-        stdout: String::from_utf8_lossy(&reader.join().expect("reader")).into_owned(),
-        status,
-    }
-}
-
 async fn emulated(d: &std::sync::Arc<CompiledShell>, script: &str) -> Run {
     let mut spec: FsSpec = serde_yaml_ng::from_str(&fixture("illustrative-fs.yaml")).expect("fs");
     spec.entries.push(
@@ -194,40 +148,17 @@ async fn emulated(d: &std::sync::Arc<CompiledShell>, script: &str) -> Run {
     }
 }
 
-/// A directory of its own for one group of cases (the groups run in parallel).
-fn group_dir() -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "differential-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
-}
-
-fn scratch(group: &Path, n: usize) -> PathBuf {
-    let dir = group.join(n.to_string());
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch directory");
-    dir
-}
-
-fn available(shell: &str) -> bool {
-    Command::new(shell)
-        .args(["-c", "exit 0"])
-        .stdin(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 /// Runs every case and reports all the disagreements at once.
 async fn compare(cases: &[(Ref, &str)]) {
-    if !available("/bin/sh") || !available("bash") {
-        eprintln!("skipped: /bin/sh or bash is missing");
+    let reference = Reference::get();
+    if let Reference::Missing(why) = reference {
+        eprintln!("skipped: no reference shells: {why}");
         return;
     }
     let sh = dialect(false);
     let bash = dialect(true);
     let mut wrong = Vec::new();
+    let mut compared = 0;
     let group = group_dir();
     for (n, (which, script)) in cases.iter().enumerate() {
         let mut references: Vec<(&str, bool)> = Vec::new();
@@ -238,12 +169,12 @@ async fn compare(cases: &[(Ref, &str)]) {
             references.push(("bash", true));
         }
         for (shell, is_bash) in references {
-            let dir = scratch(&group, n);
-            let real = host(shell, script, &dir);
+            let real = reference.run(shell, script, &group.join(n.to_string()));
             let ours = emulated(if is_bash { &bash } else { &sh }, script).await;
+            compared += 1;
             if real.stdout != ours.stdout || real.status != ours.status {
                 wrong.push(format!(
-                    "--- {shell}: {script:?}\n    host     {} {:?}\n    emulated {} {:?}",
+                    "--- {shell}: {script:?}\n    real     {} {:?}\n    emulated {} {:?}",
                     real.status, real.stdout, ours.status, ours.stdout
                 ));
             }
@@ -252,9 +183,8 @@ async fn compare(cases: &[(Ref, &str)]) {
     let _ = std::fs::remove_dir_all(&group);
     assert!(
         wrong.is_empty(),
-        "{} of {} comparisons differ:\n{}",
+        "{} of {compared} comparisons differ:\n{}",
         wrong.len(),
-        cases.len(),
         wrong.join("\n")
     );
 }

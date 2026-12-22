@@ -332,6 +332,7 @@ pub mod cmd {
     pub const CLOSE: u16 = 6;
     pub const READ: u16 = 8;
     pub const WRITE: u16 = 9;
+    pub const LOCK: u16 = 10;
     pub const IOCTL: u16 = 11;
     pub const CANCEL: u16 = 12;
     pub const ECHO: u16 = 13;
@@ -421,6 +422,8 @@ pub struct Client {
     pub tree_id: u32,
     pub sign: Option<(Algo, [u8; 16])>,
     pub dialect: u16,
+    /// Session pre-authentication hash of the last successful 3.1.1 login.
+    pub session_preauth: Option<[u8; 64]>,
 }
 
 pub const ANY_FILE: [u8; 16] = [0xFF; 16];
@@ -435,6 +438,7 @@ impl Client {
             tree_id: 0,
             sign: None,
             dialect: 0,
+            session_preauth: None,
         }
     }
 
@@ -842,6 +846,7 @@ impl Client {
         self.send_frame(&m2).await;
         let r2 = self.recv().await.remove(0);
         if r2.status() == 0 {
+            self.session_preauth = h;
             let key = match (self.dialect, h) {
                 (0x0311, Some(h)) => (Algo::Cmac, kdf(&HONEY_KEY, b"SMBSigningKey\0", &h)),
                 (d, _) if d >= 0x0300 => {

@@ -350,7 +350,8 @@ async fn impacket(url: &str, port: u16) -> String {
     let name = format!("rsh-proto-ldap-impacket-{}", std::process::id());
     let port = port.to_string();
     let run = Command::new("docker")
-        .args(["run", "--rm", "--name", &name, "--network", "host"])
+        .args(["run", "--rm", "--name", &name])
+        .args(DOCKER_NET)
         .args(["--memory", "256m", IMAGE, "-c", CLIENT, &port, url])
         .kill_on_drop(true)
         .output();
@@ -418,7 +419,7 @@ async fn impacket_bindings_are_read_and_judged() {
                 });
             }
         });
-        let out = impacket(&format!("{scheme}://127.0.0.1"), addr.port()).await;
+        let out = impacket(&format!("{scheme}://{DOCKER_HOST}"), addr.port()).await;
         server.abort();
         assert!(out.contains("refused sicilyNegotiate"), "{out}");
         assert!(out.contains("refused sasl"), "{out}");

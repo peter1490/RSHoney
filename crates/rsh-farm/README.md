@@ -350,8 +350,9 @@ Where a reported password is cut: a SQL statement that writes it, and the target
 command lines taken from it (TDS also the parameter that stands for `@p`); the fields of an
 HTTP request that repeat it, including the password of a `user:password@` URL, which is
 reported as a `url_userinfo` credential first; the authentication lines of an anomaly excerpt
-(SMTP, IMAP, POP3, FTP), held until the command reports; the LDAP written and deleted values
-and the BER element of an anomaly that holds it; RDP excerpt bytes, as text or UTF-16LE.
+(IMAP, POP3, FTP), held until the command reports; RDP excerpt bytes, as text or UTF-16LE.
+The LDAP and SMTP engines hide the passwords of their own events: the farm cuts nothing
+there.
 
 Apart from that rule, the `Emitter` redacts every event: any honey password of the decoy's
 persona accounts (enabled or not) is replaced by `[redacted]` wherever it occurs as a

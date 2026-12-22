@@ -95,6 +95,14 @@ export const ALLOW_KIND_LABEL: Record<S.AllowKind, string> = {
   fingerprint: 'Client fingerprint',
 };
 
+export const TLP_LABEL: Record<S.Tlp, string> = {
+  clear: 'TLP:CLEAR',
+  green: 'TLP:GREEN',
+  amber: 'TLP:AMBER',
+  amber_strict: 'TLP:AMBER+STRICT',
+  red: 'TLP:RED',
+};
+
 export const SOURCE_CLASS_LABEL: Record<S.FeedSourceClass, string> = {
   unknown: 'Unknown',
   research_scanner: 'Research scanner',

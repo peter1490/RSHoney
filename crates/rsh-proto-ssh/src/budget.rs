@@ -95,6 +95,37 @@ impl Drop for UploadReservation {
     }
 }
 
+/// What a connection may still have filled, copied or read into its captures without the
+/// client having sent it (`limits.max_generated_bytes`). It is spent once: nothing comes
+/// back when a capture goes, so that the same request cannot be repeated for ever.
+#[derive(Clone, Debug)]
+pub(crate) struct Allowance(Arc<AtomicUsize>);
+
+impl Allowance {
+    pub(crate) fn new(bytes: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(bytes)))
+    }
+
+    /// Takes `bytes`, all of them or none.
+    pub(crate) fn take(&self, bytes: usize) -> bool {
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .is_ok()
+    }
+
+    /// Gives back what was taken and turned out not to be needed.
+    pub(crate) fn give_back(&self, bytes: usize) {
+        // Never fails: the closure always returns a value.
+        let _ = self
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                Some(left.saturating_add(bytes))
+            });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

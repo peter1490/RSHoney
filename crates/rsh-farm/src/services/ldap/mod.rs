@@ -20,7 +20,6 @@ pub mod telemetry;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use rsh_base::{AuthPolicy, BoxFuture, BoxedIo, TlsUpgrader, TokenExchangeFactory, Transport};
 use rsh_proto_ldap::persona::{ExtendedKind, OtherAuthRole, SaslBehaviour, WriteMode};
 use rsh_proto_ldap::{
@@ -361,46 +360,16 @@ struct SessionHandler {
     inst: Arc<LdapInstance>,
     pump: Arc<EventPump>,
     start_tls: Option<StartTls>,
-    /// Anomalies of the message being read: the operation that follows may report the
-    /// password their bytes hold.
-    anomalies: Mutex<Vec<LdapEvent>>,
-}
-
-/// Most anomalies held until the operation they belong to is known.
-const MAX_HELD_ANOMALIES: usize = 32;
-
-impl SessionHandler {
-    fn publish(&self, events: Vec<Box<rsh_core::Event>>) {
-        for e in events {
-            self.pump.push(*e);
-        }
-    }
-
-    /// Publishes the anomalies held, cut of what the session has reported by now.
-    fn release(&self) {
-        let held = std::mem::take(&mut *self.anomalies.lock());
-        for a in &held {
-            self.publish(self.inst.telemetry.events(self.pump.emitter(), a));
-        }
-    }
+    /// The actor (or the source address): a password written to the directory is the new one
+    /// for them alone, whichever address they come back from.
+    author: String,
 }
 
 impl LdapHandler for SessionHandler {
     fn event(&self, _conn: &rsh_base::ConnInfo, event: LdapEvent) {
-        if matches!(event, LdapEvent::Anomaly { .. }) {
-            let mut held = self.anomalies.lock();
-            if held.len() < MAX_HELD_ANOMALIES {
-                held.push(event);
-                return;
-            }
+        for e in self.inst.telemetry.events(self.pump.emitter(), &event) {
+            self.pump.push(*e);
         }
-        // Translated first: its credentials are reported before the anomalies are cut.
-        let events = self.inst.telemetry.events(self.pump.emitter(), &event);
-        // A written password is reported before the event of its write.
-        if !matches!(event, LdapEvent::PasswordWrite { .. }) {
-            self.release();
-        }
-        self.publish(events);
     }
 
     fn directory(&self) -> &dyn DirectoryStore {
@@ -421,6 +390,10 @@ impl LdapHandler for SessionHandler {
 
     fn overlay(&self) -> Option<&WriteOverlay> {
         self.inst.overlay.as_deref()
+    }
+
+    fn author(&self, _conn: &rsh_base::ConnInfo) -> String {
+        self.author.clone()
     }
 
     fn shapes(&self) -> Option<&EnumerationShapes> {
@@ -449,7 +422,10 @@ impl LdapInstance {
             inst: self.clone(),
             pump: pump.clone(),
             start_tls,
-            anomalies: Mutex::new(Vec::new()),
+            author: ctx
+                .actor
+                .clone()
+                .unwrap_or_else(|| ctx.conn.peer.ip().to_string()),
         });
         let result = tokio::select! {
             r = rsh_proto_ldap::serve_connection(
@@ -461,8 +437,6 @@ impl LdapInstance {
             ) => Some(r),
             () = ctx.cancel.cancelled() => None,
         };
-        // Anomalies no operation followed: their bytes are evidence.
-        handler.release();
         drop(handler);
         pump.finish(task).await;
         match result {

@@ -80,6 +80,12 @@ const routes: ModuleRoutes = {
       }),
     },
     {
+      path: 'internal-ranges',
+      lazy: async () => ({
+        Component: (await import('./InternalRangesPage')).InternalRangesPage,
+      }),
+    },
+    {
       path: 'templates',
       lazy: async () => ({ Component: (await import('./TemplatesPage')).TemplatesPage }),
     },

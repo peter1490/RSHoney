@@ -4,7 +4,8 @@
  * the real catalog from the API at run time.
  */
 
-import type { FieldCatalog, FieldDef } from '@/api/schemas';
+import type { ApprovalKind, FieldCatalog, FieldDef } from '@/api/schemas';
+import { APPROVAL_KIND_LABEL } from '@/components/approval';
 
 export const f = (
   name: string,
@@ -20,12 +21,16 @@ export const f = (
   ...(opts.values ? { values: [...opts.values] } : {}),
 });
 
-export const APPROVAL_KINDS = [
+/** Every kind of the contract: what the inbox can be filtered on. */
+export const APPROVAL_KINDS = Object.keys(APPROVAL_KIND_LABEL) as ApprovalKind[];
+
+/** The kinds "New request" files by hand; the others are filed from their object's page. */
+export const HAND_FILED_KINDS = [
   'decoy.exposure',
   'decoy.egress_policy',
   'decoy.twin_policy',
   'killswitch.release',
-] as const;
+] as const satisfies readonly ApprovalKind[];
 
 export const APPROVAL_STATUSES = [
   'pending',
@@ -113,7 +118,7 @@ export const GRANT_CATALOG: FieldCatalog = {
 };
 
 export const AUDIT_OUTCOMES = ['success', 'denied', 'failed'] as const;
-export const PRINCIPAL_KINDS = ['anonymous', 'user', 'api_key', 'node'] as const;
+export const PRINCIPAL_KINDS = ['anonymous', 'user', 'api_key', 'node', 'system'] as const;
 
 /** `listAuditRecords` (crates/rsh-api/src/audit.rs, `audit_fields`). */
 export const AUDIT_CATALOG: FieldCatalog = {

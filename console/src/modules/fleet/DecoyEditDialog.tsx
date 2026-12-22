@@ -7,6 +7,7 @@ import type {
   ExposureClass,
   TwinQualificationPolicy,
   DecoyView,
+  DecoyWritten,
 } from '@/api/schemas';
 import {
   Button,
@@ -19,7 +20,9 @@ import {
   TextInput,
   useToast,
 } from '@/components';
-import { useReplaceDecoy, useSensorLookup, useTwinPoolLookup } from './data';
+import { needsExposureApproval } from './addresses';
+import { useInternalRanges, useReplaceDecoy, useSensorLookup, useTwinPoolLookup } from './data';
+import { needsAttention, PublicationResult } from './PublicationResult';
 import { sensorGroups } from './placement';
 import { isStale, parseList, styles } from './ui';
 import { EXPOSURE_CLASSES, EXPOSURE_CLASS_LABEL, isInternetFacing } from './vocab';
@@ -49,20 +52,35 @@ export function sameJson(a: unknown, b: unknown): boolean {
   return canon(a) === canon(b);
 }
 
+/** The fields a `decoy.exposure` request may carry, those that differ. */
+function exposureChange(before: Decoy, after: Decoy): Record<string, unknown> {
+  return {
+    ...(after.exposure !== before.exposure ? { exposure: after.exposure } : {}),
+    ...(sameJson(before.addresses, after.addresses) ? {} : { addresses: after.addresses }),
+    ...(sameJson(before.profiles, after.profiles) ? {} : { profiles: after.profiles }),
+    ...(after.sensor_group !== before.sensor_group ? { sensor_group: after.sensor_group } : {}),
+  };
+}
+
 /**
  * The two-person requests a replacement needs (`replaceDecoy` answers 409 `approval_required`
- * for each): internet exposure widened, egress policy changed, twin policy changed.
+ * for each): an Internet-facing decoy (by class or by address) made or widened, egress policy
+ * changed, twin policy changed.
  */
 export function approvalsNeeded(
   before: Decoy,
   after: Decoy,
+  internal: readonly string[] = [],
 ): { kind: ApprovalKind; change: Record<string, unknown>; what: string }[] {
   const out: { kind: ApprovalKind; change: Record<string, unknown>; what: string }[] = [];
-  if (after.exposure !== before.exposure && isInternetFacing(after.exposure))
+  if (needsExposureApproval(before, after, internal))
     out.push({
       kind: 'decoy.exposure',
-      change: { exposure: after.exposure },
-      what: `Exposure as ${EXPOSURE_CLASS_LABEL[after.exposure].toLowerCase()}`,
+      change: exposureChange(before, after),
+      what:
+        after.exposure !== before.exposure && isInternetFacing(after.exposure)
+          ? `Exposure as ${EXPOSURE_CLASS_LABEL[after.exposure].toLowerCase()}`
+          : 'Widening what faces the Internet (address, profile, surface, pack or sensor group)',
     });
   if (!sameJson(before.egress, after.egress))
     out.push({
@@ -111,7 +129,9 @@ export interface DecoyEditDialogProps {
  */
 export function DecoyEditDialog({ decoy, etag, onClose, onReload }: DecoyEditDialogProps) {
   const replace = useReplaceDecoy();
+  const ranges = useInternalRanges();
   const sensors = useSensorLookup();
+  const [written, setWritten] = useState<DecoyWritten | null>(null);
   const pools = useTwinPoolLookup();
   const toast = useToast();
   const spec = decoy.spec;
@@ -155,13 +175,43 @@ export function DecoyEditDialog({ decoy, etag, onClose, onReload }: DecoyEditDia
     const body = next();
     setNeeded([]);
     try {
-      await replace.mutateAsync({ path: { id: decoy.id }, body, ifMatch: etag });
-      toast.show({ title: `${body.name ?? decoy.id} saved`, tone: 'success' });
+      const res = await replace.mutateAsync({ path: { id: decoy.id }, body, ifMatch: etag });
+      // Kept on screen when the nodes do not have (all of) the change.
+      if (needsAttention(res.body)) return setWritten(res.body);
+      toast.show({
+        title: `${body.name ?? decoy.id} saved`,
+        ...(res.body.publication
+          ? { description: `Published as generation ${res.body.publication.generation}.` }
+          : {}),
+        tone: 'success',
+      });
       onClose();
     } catch (e) {
-      if (isApiError(e) && e.isApprovalRequired) setNeeded(approvalsNeeded(spec, body));
+      if (isApiError(e) && e.isApprovalRequired)
+        setNeeded(approvalsNeeded(spec, body, ranges.data?.ranges ?? []));
     }
   };
+
+  if (written)
+    return (
+      <Dialog
+        key="written"
+        open
+        onClose={onClose}
+        title={`${spec.name ?? decoy.id} saved`}
+        footer={
+          <Button variant="primary" onClick={onClose}>
+            Close
+          </Button>
+        }
+      >
+        <PublicationResult
+          result={written}
+          recorded="Decoy saved"
+          retry="Publish the desired state again from the Desired state page."
+        />
+      </Dialog>
+    );
 
   return (
     <Dialog

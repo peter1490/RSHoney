@@ -24,6 +24,7 @@ import {
   usePublishDesiredState,
   usePublishedDesiredState,
 } from './data';
+import { LeftOutList } from './PublicationResult';
 import { FleetNav, LifecycleBadge, PermissionLine, styles } from './ui';
 
 /**
@@ -90,6 +91,7 @@ export function DesiredStatePage() {
           signed with {last.key_id}.
         </p>
       )}
+      <LeftOutList leftOut={p?.left_out ?? []} />
       <div className={styles.grid2}>
         <Card title="Published">
           {p ? (
@@ -204,9 +206,13 @@ export function DesiredStatePage() {
             const res = await publish.mutateAsync();
             setLast(res.body);
             setConfirm(false);
+            const left = res.body.left_out?.length ?? 0;
             toast.show({
               title: `Generation ${formatInt(res.body.generation)} published`,
-              tone: 'success',
+              ...(left > 0
+                ? { description: `${formatInt(left)} objects left out: see the list on this page.` }
+                : {}),
+              tone: left > 0 ? 'warning' : 'success',
             });
           }}
           onClose={() => setConfirm(false)}

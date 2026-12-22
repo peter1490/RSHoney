@@ -1113,8 +1113,9 @@ fn arbitrary_bytes_on_every_mail_surface_never_panic() {
     assert!(report.drained, "{report:?}");
 }
 
-/// A password line the server finds fault with (here: no CR) is quoted in an anomaly; the
-/// quote shows neither the password nor what encodes it.
+/// A password line the server finds fault with (here: no CR) is an anomaly: the SMTP engine
+/// withholds its bytes, the IMAP and POP3 quotes show neither the password nor what encodes
+/// it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_anomaly_excerpt_shows_no_password_an_attacker_sent() {
     let mut farm = mail_farm().await;
@@ -1157,7 +1158,11 @@ async fn an_anomaly_excerpt_shows_no_password_an_attacker_sent() {
         );
     }
     let quoted = outside.iter().filter(|p| p.contains("\"excerpt\"")).count();
-    assert!(quoted >= 3, "anomalies with an excerpt: {outside:?}");
+    assert!(quoted >= 2, "anomalies with an excerpt: {outside:?}");
+    assert!(
+        outside.iter().any(|p| p.contains("bytes withheld")),
+        "no withheld SMTP line: {outside:?}"
+    );
     for secret in [
         "Atk-Smtp-1",
         "Atk-Imap-3",

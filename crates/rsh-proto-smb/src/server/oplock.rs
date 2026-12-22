@@ -351,6 +351,8 @@ impl Conn {
         let stat = is_stat_open(access) && !truncated;
         // Write caching that this open does not break leaves nothing for it to cache.
         let shut_out = stat && others.exclusive;
+        // A file with byte-range locks gives no new read caching (MS-FSA 2.1.5.17).
+        let locked = self.locks.any_locked(file);
         let others = others.any;
         if requested == LEVEL_LEASE {
             let Some(l) = lease else {
@@ -389,7 +391,10 @@ impl Conn {
                 tree_id,
             });
             if entry.breaking_to.is_none() {
-                let state = next_lease_state(entry.state, asked, others);
+                let mut state = next_lease_state(entry.state, asked, others);
+                if locked {
+                    state &= entry.state | LEASE_H;
+                }
                 if state != entry.state {
                     entry.state = state;
                     entry.epoch = entry.epoch.wrapping_add(1);
@@ -441,6 +446,9 @@ impl Conn {
                 LEVEL_NONE
             };
         }
+        if locked && level == LEVEL_II {
+            level = LEVEL_NONE;
+        }
         CachingGrant {
             response_level: level,
             oplock: level,
@@ -482,7 +490,7 @@ impl Conn {
             deadline,
             looks,
         });
-        let mut r = Reply::with_status(nt::PENDING, smb2::error_body(&[]));
+        let mut r = Reply::with_status(nt::PENDING, self.pending_body());
         r.async_id = Some(async_id);
         r.no_sign = true;
         r

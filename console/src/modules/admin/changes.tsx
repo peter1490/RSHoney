@@ -6,7 +6,7 @@
  */
 
 import { useState } from 'react';
-import { isApiError } from '@/api';
+import { isApiError, useNotConfigured } from '@/api';
 import type { AdminChange, AdminChangeView, ForwardingOperation } from '@/api/schemas';
 import { useTimeRange } from '@/app/time';
 import {
@@ -14,10 +14,12 @@ import {
   Dialog,
   Field,
   FieldErrors,
+  NotConfiguredNotice,
   Select,
   Textarea,
   TextInput,
   useToast,
+  ChangeError,
 } from '@/components';
 import { useRequestAdminChange } from './data';
 import { styles } from './ui';
@@ -60,6 +62,7 @@ export function RequestChangeDialog({
   onFiled: (c: AdminChangeView) => void;
 }) {
   const request = useRequestAdminChange();
+  const missing = useNotConfigured('requestAdminChange', change.kind);
   const toast = useToast();
   const { now } = useTimeRange();
   const [reason, setReason] = useState('');
@@ -105,7 +108,8 @@ export function RequestChangeDialog({
           </Button>
           <Button
             variant="primary"
-            disabled={!ok}
+            disabled={!ok || !!missing}
+            title={missing?.detail}
             loading={request.isPending}
             onClick={() => void submit()}
           >
@@ -143,12 +147,9 @@ export function RequestChangeDialog({
             onChange={(e) => setHours(e.target.value)}
           />
         </Field>
-        {request.error && errors.length === 0 && (
-          <p className={styles.errors} role="alert">
-            {request.error.detail ?? request.error.message}
-          </p>
-        )}
+        {errors.length === 0 && <ChangeError error={request.error} />}
         <FieldErrors errors={errors} />
+        <NotConfiguredNotice operation="requestAdminChange" variant={change.kind} />
       </form>
     </Dialog>
   );

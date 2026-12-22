@@ -23,6 +23,16 @@ pub enum SessionKind {
     Authenticated,
 }
 
+/// One element of a `LOCK` request, as the client sent it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockRange {
+    pub offset: u64,
+    pub length: u64,
+    /// `SMB2_LOCKFLAG_*`: 1 shared, 2 exclusive, 4 unlock, 0x10 fail immediately (SMB1
+    /// ranges are given the first three).
+    pub flags: u32,
+}
+
 /// Who a session belongs to, passed to [`SmbHandler::filesystem`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPrincipal {
@@ -185,6 +195,8 @@ pub enum SmbEvent {
         action: Option<u32>,
         status: u32,
     },
+    /// Read of a file. A server-side copy is one such event for all it read: `offset` of its
+    /// first piece, `requested` and `returned` in total.
     FileRead {
         /// The open, as [`SmbFilesystem`](crate::SmbFilesystem) knows it.
         open: OpenId,
@@ -197,6 +209,11 @@ pub enum SmbEvent {
     },
     /// Write attempt (file or pipe excluded). `data` holds the first bytes the client sent,
     /// up to `limits.max_event_bytes`; `length` is the full length.
+    ///
+    /// A server-side copy is one such event for all it wrote: `offset` of its first piece,
+    /// `length` of what the target took (of what it refused, when it took nothing), `data` the
+    /// first bytes handed to it, `accepted` if it took anything, and `status` as the copy
+    /// ended (not success after a partial copy).
     FileWrite {
         /// The open, as [`SmbFilesystem`](crate::SmbFilesystem) knows it.
         open: OpenId,
@@ -222,9 +239,15 @@ pub enum SmbEvent {
         session_id: u64,
         share: String,
         path: String,
-        /// `delete`, `rename`, `set_end_of_file`, `set_basic_info`, `set_info`.
+        /// `delete`, `rename`, `set_end_of_file`, `set_basic_info`, `set_info`,
+        /// `set_security`, `create_directory`, `set_sparse`, `set_zero_data`.
         operation: String,
         target: Option<String>,
+        /// The range an operation works on (`set_zero_data`), as the client gave it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        length: Option<u64>,
         accepted: bool,
         status: u32,
     },
@@ -342,6 +365,21 @@ pub enum SmbEvent {
         path: Option<String>,
         status: u32,
     },
+    /// A `LOCK` (SMB1: `LOCKING_ANDX`) request on an open file: byte ranges taken, released or
+    /// refused. One event a request; one that waited is reported when it ends, with its final
+    /// status.
+    Lock {
+        /// The open, as [`SmbFilesystem`](crate::SmbFilesystem) knows it.
+        open: OpenId,
+        session_id: u64,
+        share: String,
+        path: String,
+        /// Ranges the request named.
+        elements: u32,
+        /// The first of them: as many as `limits.max_event_bytes` holds.
+        ranges: Vec<LockRange>,
+        status: u32,
+    },
     Anomaly {
         kind: AnomalyKind,
         command: Option<String>,
@@ -428,8 +466,15 @@ pub trait SmbHandler: Send + Sync + 'static {
         None
     }
 
-    /// The connections whose opens conflict with this one's for oplocks and leases. Asked
-    /// once, when the connection starts; the default keeps them private to the connection.
+    /// The connections this one behaves with as clients of one server. Asked once, when the
+    /// connection starts; the default keeps everything private to the connection.
+    ///
+    /// A [`CachingScope`] shares more than caching: oplocks and leases, share modes,
+    /// byte-range locks, and `CHANGE_NOTIFY`, which tells a watching connection the names of
+    /// the files the others create, rename and delete. It names files by share and path. An
+    /// embedder that gives each attacker a filesystem of their own must therefore give each
+    /// its own scope (or none): in a shared one they would see each other's file names and
+    /// stand in each other's way.
     fn caching_scope(&self, _conn: &ConnInfo) -> Option<Arc<CachingScope>> {
         None
     }
@@ -500,7 +545,8 @@ impl BasicHandler {
         self
     }
 
-    /// Lets the oplocks and leases of all connections conflict within `scope`.
+    /// Puts all connections in `scope` (see [`SmbHandler::caching_scope`] for what they then
+    /// see of each other).
     pub fn with_caching_scope(mut self, scope: Arc<CachingScope>) -> Self {
         self.scope = Some(scope);
         self

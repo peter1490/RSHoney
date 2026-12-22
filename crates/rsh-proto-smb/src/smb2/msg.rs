@@ -319,6 +319,7 @@ pub(crate) fn create_response(
     attrs: &OpenAttrs,
     file_id: FileId,
     contexts: &[(&[u8], Vec<u8>)],
+    pad_empty: bool,
 ) -> Vec<u8> {
     let mut b = Vec::with_capacity(160);
     b.put_u16(89);
@@ -332,7 +333,9 @@ pub(crate) fn create_response(
     b.put_u32(0);
     b.put_u32(0);
     if contexts.is_empty() {
-        b.put_u8(0);
+        if pad_empty {
+            b.put_u8(0);
+        }
         return b;
     }
     let start = b.len();
@@ -415,7 +418,8 @@ pub(crate) fn parse_read(msg: &[u8]) -> Option<ReadReq> {
     })
 }
 
-pub(crate) fn read_response(data: &[u8]) -> Vec<u8> {
+/// `pad_empty`: whether a response without data still carries one byte of buffer.
+pub(crate) fn read_response(data: &[u8], pad_empty: bool) -> Vec<u8> {
     let mut b = Vec::with_capacity(16 + data.len().max(1));
     b.put_u16(17);
     b.put_u8(0x50);
@@ -423,7 +427,7 @@ pub(crate) fn read_response(data: &[u8]) -> Vec<u8> {
     b.put_u32(u32::try_from(data.len()).unwrap_or(0));
     b.put_u32(0);
     b.put_u32(0);
-    if data.is_empty() {
+    if data.is_empty() && pad_empty {
         b.put_u8(0);
     } else {
         b.put_slice(data);
@@ -452,7 +456,7 @@ pub(crate) fn parse_write(msg: &[u8]) -> Option<WriteReq> {
     })
 }
 
-pub(crate) fn write_response(count: u32) -> Vec<u8> {
+pub(crate) fn write_response(count: u32, pad_empty: bool) -> Vec<u8> {
     let mut b = Vec::with_capacity(17);
     b.put_u16(17);
     b.put_u16(0);
@@ -460,7 +464,9 @@ pub(crate) fn write_response(count: u32) -> Vec<u8> {
     b.put_u32(0);
     b.put_u16(0);
     b.put_u16(0);
-    b.put_u8(0);
+    if pad_empty {
+        b.put_u8(0);
+    }
     b
 }
 
@@ -472,8 +478,10 @@ pub(crate) fn parse_lock(msg: &[u8]) -> Option<(FileId, Vec<LockElement>)> {
     let count = usize::from(r.u16()?);
     r.skip(4)?;
     let file_id = FileId::read(&mut r)?;
+    // Every element is taken, or the message is too short and the request is refused: the
+    // message bounds their number.
     let mut locks = Vec::new();
-    for _ in 0..count.min(64) {
+    for _ in 0..count {
         let offset = r.u64()?;
         let length = r.u64()?;
         let flags = r.u32()?;
@@ -515,13 +523,20 @@ pub(crate) fn parse_query_directory(msg: &[u8]) -> Option<QueryDirectoryReq> {
 }
 
 /// Body shared by `QUERY_DIRECTORY`, `QUERY_INFO` and `CHANGE_NOTIFY` responses.
-pub(crate) fn output_response(data: &[u8]) -> Vec<u8> {
+pub(crate) fn output_response(data: &[u8], pad_empty: bool) -> Vec<u8> {
     let mut b = Vec::with_capacity(8 + data.len().max(1));
     b.put_u16(9);
-    b.put_u16(if data.is_empty() { 0 } else { 0x48 });
+    // Samba names the offset of the buffer even when it holds nothing.
+    b.put_u16(if data.is_empty() && pad_empty {
+        0
+    } else {
+        0x48
+    });
     b.put_u32(u32::try_from(data.len()).unwrap_or(0));
     if data.is_empty() {
-        b.put_u8(0);
+        if pad_empty {
+            b.put_u8(0);
+        }
     } else {
         b.put_slice(data);
     }
@@ -587,10 +602,26 @@ pub(crate) fn set_info_response() -> Vec<u8> {
     vec![2, 0]
 }
 
-pub(crate) fn parse_change_notify(msg: &[u8]) -> Option<FileId> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChangeNotifyReq {
+    pub(crate) flags: u16,
+    pub(crate) output_length: u32,
+    pub(crate) file_id: FileId,
+    pub(crate) filter: u32,
+}
+
+pub(crate) fn parse_change_notify(msg: &[u8]) -> Option<ChangeNotifyReq> {
     let mut r = body(msg, 32)?;
-    r.skip(6)?;
-    FileId::read(&mut r)
+    let flags = r.u16()?;
+    let output_length = r.u32()?;
+    let file_id = FileId::read(&mut r)?;
+    let filter = r.u32()?;
+    Some(ChangeNotifyReq {
+        flags,
+        output_length,
+        file_id,
+        filter,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -628,6 +659,17 @@ pub(crate) fn parse_ioctl(msg: &[u8]) -> Option<IoctlReq> {
 }
 
 pub(crate) fn ioctl_response(ctl_code: u32, file_id: FileId, output: &[u8]) -> Vec<u8> {
+    file_ioctl_response(ctl_code, file_id, output, true)
+}
+
+/// An `IOCTL` response; with `pad_empty` false an empty one has no byte behind its header,
+/// and still names where the output would be.
+pub(crate) fn file_ioctl_response(
+    ctl_code: u32,
+    file_id: FileId,
+    output: &[u8],
+    pad_empty: bool,
+) -> Vec<u8> {
     let mut b = Vec::with_capacity(48 + output.len().max(1));
     b.put_u16(49);
     b.put_u16(0);
@@ -635,11 +677,15 @@ pub(crate) fn ioctl_response(ctl_code: u32, file_id: FileId, output: &[u8]) -> V
     file_id.put(&mut b);
     b.put_u32(0x70);
     b.put_u32(0);
-    b.put_u32(if output.is_empty() { 0 } else { 0x70 });
+    b.put_u32(if output.is_empty() && pad_empty {
+        0
+    } else {
+        0x70
+    });
     b.put_u32(u32::try_from(output.len()).unwrap_or(0));
     b.put_u32(0);
     b.put_u32(0);
-    if output.is_empty() {
+    if output.is_empty() && pad_empty {
         b.put_u8(0);
     } else {
         b.put_slice(output);
@@ -755,6 +801,7 @@ mod tests {
             &attrs,
             fid,
             &[(b"MxAc", vec![0, 0, 0, 0, 0xff, 1, 0x1f, 0])],
+            true,
         );
         assert_eq!(&b[0..2], &89u16.to_le_bytes());
         // Context offset is header-relative and 8-aligned.

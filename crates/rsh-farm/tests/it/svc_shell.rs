@@ -331,6 +331,101 @@ async fn openssh_login_exec_files_events_and_host_key_across_restart() {
     farm.stop().await;
 }
 
+/// `ssh -L` to a socket path (`/var/run/docker.sock` is a common first look): nothing is
+/// connected, and the event names the path.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openssh_forward_to_a_socket_path_is_recorded() {
+    const TARGET: &str = "/var/run/docker.sock";
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("skipped: no OpenSSH client on PATH");
+        return;
+    };
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut NodeConfig, _| shell_catalog(c))),
+        decoys_from: Some(Box::new(|f: &Fleet| vec![shell_decoy(f)])),
+        ..FarmOpts::default()
+    })
+    .await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+    let local = ssh.dir.path().join("l.sock");
+    let forward = format!("{}:{TARGET}", local.display());
+    let mut child = ssh
+        .command(port, USER, PASSWORD, false, &["-N", "-L", &forward])
+        .spawn()
+        .unwrap_or_else(|e| panic!("ssh: {e}"));
+    let mut stream = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(s) = tokio::net::UnixStream::connect(&local).await {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the client opened no local socket"));
+    let _ = stream.write_all(b"GET /version HTTP/1.0\r\n\r\n").await;
+    // Refused: the client closes our end.
+    let mut answer = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut answer)).await;
+    assert!(read.is_ok(), "the forward was neither refused nor closed");
+    let _ = child.kill().await;
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let ssh_events = of_dataset(&events, "rshoney.ssh");
+    assert!(
+        ssh_events
+            .iter()
+            .any(|e| str_at(e, "/rshoney/ssh/socket_path") == Some(TARGET)),
+        "{}",
+        dump(&ssh_events)
+    );
+    farm.stop().await;
+}
+
+/// `ssh host command < payload`, the usual way to drop a file without `scp`: what the command
+/// did not read is kept as an object, in one event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openssh_input_that_no_command_reads_is_kept() {
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("skipped: no OpenSSH client on PATH");
+        return;
+    };
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut NodeConfig, _| shell_catalog(c))),
+        decoys_from: Some(Box::new(|f: &Fleet| vec![shell_decoy(f)])),
+        ..FarmOpts::default()
+    })
+    .await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+    let payload = ssh.dir.path().join("payload");
+    let content = b"#!/bin/sh\necho dropped over stdin\n";
+    std::fs::write(&payload, content).unwrap_or_else(|e| panic!("{e}"));
+    let input = std::fs::File::open(&payload).unwrap_or_else(|e| panic!("{e}"));
+    let mut c = ssh.command(port, USER, PASSWORD, false, &[]);
+    c.arg("cat > /tmp/dropper.sh")
+        .stdin(std::process::Stdio::from(input));
+    let run = tokio::time::timeout(Duration::from_secs(60), c.output()).await;
+    assert!(run.is_ok_and(|r| r.is_ok()), "ssh did not end");
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let ssh_events = of_dataset(&events, "rshoney.ssh");
+    let digest = sha_hex(content);
+    let refused: Vec<_> = ssh_events
+        .iter()
+        .filter(|e| e.pointer("/rshoney/ssh/refused_bytes").is_some())
+        .collect();
+    assert_eq!(refused.len(), 1, "{}", dump(&ssh_events));
+    assert_eq!(
+        str_at(refused[0], "/rshoney/ssh/refused_data/sha256"),
+        Some(digest.as_str()),
+        "{}",
+        dump(&ssh_events)
+    );
+    assert_eq!(farm.object(&digest).as_deref(), Some(&content[..]));
+    farm.stop().await;
+}
+
 /// The honey passwords typed at the Telnet login and inside commands, file names and
 /// arguments never reach a published event or a log line at TRACE level.
 #[tokio::test]

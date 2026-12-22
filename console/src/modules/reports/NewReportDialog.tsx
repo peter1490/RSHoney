@@ -11,6 +11,7 @@ import {
   Select,
   TextInput,
   useToast,
+  failureTitle,
 } from '@/components';
 import { REPORT_FORMATS, REPORT_KINDS } from './catalog';
 import { useCreateReport } from './data';
@@ -149,7 +150,7 @@ export function NewReportDialog({
         }}
       >
         {error !== null && Object.keys(errors).length === 0 && (
-          <Banner tone="danger" label="Request refused">
+          <Banner tone="danger" label={failureTitle(error, 'Request refused')}>
             {describeError(error)}
           </Banner>
         )}
