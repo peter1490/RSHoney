@@ -5,17 +5,27 @@
 //! the same command line, per-actor filesystem and telemetry as the `ssh` service (shared
 //! from `services::ssh`). The descriptor is `telnet/<profile name>`, in the format of
 //! `services::ssh::descriptor` (without host keys). See `services/ssh/README.md`.
+//!
+//! What a client had sent when it stopped taking anything, and what stands behind the end of
+//! the dialogue, is recorded and not served (the engine says so with its `unanswered` event):
+//! login lines and passwords as `line` and `credential` events, session lines as `command`
+//! events, each with `answered: false`; a command also says `executed: false`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, TlsUpgrader, Transport};
 use rsh_clishell::event::TermSize;
+use rsh_core::event::{
+    CommandDetail, CommandExecution, CredentialAttempt, LineCommand, LineDetail, Payload, Process,
+};
 use rsh_proto_telnet::{
     BackendContext, BackendExit, BackendInput, BackendIo, EndReason, InputMode, SessionBackend,
     Stage, TelnetEvent, TelnetEventKind, TelnetHandler, TelnetPersona,
 };
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -24,14 +34,20 @@ use super::ssh::descriptor::{CaptureSpec, KIND_TELNET_PERSONA};
 use super::ssh::shell::{CommandLine, ConnRuntime, RunEnd, on_own_task};
 use super::ssh::telemetry::{Note, Pump, PumpConfig, Telemetry};
 use super::ssh::{account_warnings, load_descriptor};
+use crate::events::Emitter;
 use crate::services::{BoxedIo, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
+use crate::shared::redact::cut_bytes;
 use crate::shared::tls::{ServiceTls, StartTls};
 
 /// Descriptor kind of the service descriptor (`telnet/<profile name>`).
 pub const KIND: &str = "telnet";
 /// Buffer between the engine's channels and the command line's byte streams.
 const PIPE_BYTES: usize = 64 * 1024;
+/// Longest text copied into an event field.
+const MAX_FIELD: usize = 4096;
+/// Most words of an unserved command listed as its arguments.
+const MAX_WORDS: usize = 256;
 
 struct TelnetService;
 
@@ -161,6 +177,8 @@ impl TelnetInstance {
                 mode: self.persona.session.input_mode,
             },
             telemetry: telemetry.clone(),
+            emitter: ctx.emitter.clone(),
+            unanswered: AtomicBool::new(false),
             shutdown: shutdown.clone(),
             tls: self
                 .tls
@@ -246,6 +264,9 @@ struct Handler {
     auth: Arc<HoneyAuth>,
     backend: Backend,
     telemetry: Telemetry,
+    emitter: Arc<Emitter>,
+    /// The engine said that what follows is not served.
+    unanswered: AtomicBool,
     shutdown: CancellationToken,
     /// `START_TLS` through the farm's TLS persona, with handshake capture.
     tls: Option<StartTls>,
@@ -253,6 +274,16 @@ struct Handler {
 
 impl TelnetHandler for Handler {
     fn on_event(&self, _conn: &ConnInfo, event: &TelnetEvent) {
+        if matches!(event.kind, TelnetEventKind::Unanswered { .. }) {
+            self.unanswered.store(true, Ordering::Relaxed);
+            return;
+        }
+        if self.unanswered.load(Ordering::Relaxed)
+            && let Some(event) = self.unserved(&event.kind)
+        {
+            self.telemetry.send(Note::Event(Box::new(event)));
+            return;
+        }
         // Credentials, login-dialogue lines and anomalies become events; session lines are
         // reported by the command line, negotiation by the summary's fingerprint.
         let keep = matches!(
@@ -283,6 +314,95 @@ impl TelnetHandler for Handler {
 
     fn tls_upgrader(&self) -> Option<&dyn TlsUpgrader> {
         self.tls.as_ref().map(|t| t as &dyn TlsUpgrader)
+    }
+}
+
+impl Handler {
+    /// The event of something the client sent that is recorded and not served. The command
+    /// line never saw it, so it is built here; `None` for what needs no mark.
+    fn unserved(&self, kind: &TelnetEventKind) -> Option<rsh_core::event::Event> {
+        match kind {
+            TelnetEventKind::Credential {
+                step,
+                credential,
+                username_raw,
+                decision,
+                attempt,
+            } => {
+                let mut c = CredentialAttempt::from_captured("telnet", credential, Some(decision));
+                c.credential.honey_account = Some(self.auth.is_honey_credential(credential));
+                let extra = &mut c.credential.extra;
+                extra.insert("step".into(), json!(step));
+                extra.insert("attempt".into(), json!(attempt));
+                if let Some(raw) = username_raw {
+                    extra.insert("username_hex".into(), json!(hex::encode(raw)));
+                }
+                extra.insert("answered".into(), json!(false));
+                Some(self.emitter.event(Payload::Credential(c)))
+            }
+            TelnetEventKind::Line {
+                stage: Stage::Login,
+                step,
+                edited,
+                redacted: false,
+                end,
+                fate,
+                ..
+            } => {
+                let text = cut_bytes(&String::from_utf8_lossy(edited), MAX_FIELD);
+                let mut line = LineDetail {
+                    protocol: Some("telnet".into()),
+                    verb: Some("login".into()),
+                    argument: Some(text.clone()),
+                    raw: Some(text),
+                    state: Some("login".into()),
+                    ..LineDetail::default()
+                };
+                line.extra.insert("step".into(), json!(step));
+                line.extra.insert("end".into(), json!(end));
+                line.extra.insert("fate".into(), json!(fate));
+                line.extra.insert("answered".into(), json!(false));
+                Some(
+                    self.emitter
+                        .event(Payload::Line(LineCommand { line, email: None })),
+                )
+            }
+            TelnetEventKind::Line {
+                stage: Stage::Session,
+                edited,
+                ..
+            } => {
+                let text = String::from_utf8_lossy(edited);
+                let words: Vec<String> = text
+                    .split_whitespace()
+                    .take(MAX_WORDS)
+                    .map(|w| cut_bytes(w, MAX_FIELD))
+                    .collect();
+                // An empty line asks for nothing.
+                words.first()?;
+                let mut detail = CommandDetail {
+                    interface: Some("shell".into()),
+                    ..CommandDetail::default()
+                };
+                detail.extra.insert("channel".into(), json!(0));
+                detail.extra.insert("answered".into(), json!(false));
+                detail.extra.insert("executed".into(), json!(false));
+                let process = Process {
+                    command_line: Some(cut_bytes(&text, MAX_FIELD)),
+                    name: words.first().cloned(),
+                    args: Some(words),
+                    ..Process::default()
+                };
+                Some(
+                    self.emitter
+                        .transaction_event(Payload::Command(CommandExecution {
+                            process,
+                            detail: Some(detail),
+                        })),
+                )
+            }
+            _ => None,
+        }
     }
 }
 

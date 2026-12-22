@@ -793,6 +793,29 @@ pub struct Limits {
     /// Bytes read from the connection at a time (512 to 65536).
     #[serde(default = "default_read_buffer")]
     pub read_buffer: usize,
+    /// How long, in milliseconds, what a client that takes nothing more had sent is still
+    /// read, and the password policy waited for, so that it is recorded. Zero reads nothing
+    /// more. At most 60 000. Not visible to the client.
+    #[serde(default = "default_close_grace_ms")]
+    pub close_grace_ms: u64,
+    /// Bytes read at most from such a client, past what had been read. At most 16 MiB.
+    #[serde(default = "default_close_grace_bytes")]
+    pub close_grace_bytes: u64,
+    /// Passwords reported once the server serves nothing more (a client that is gone past its
+    /// login attempts, or input behind the end of the dialogue). The lines past this are
+    /// recorded as they were typed.
+    #[serde(default = "default_unserved_credentials_max")]
+    pub unserved_credentials_max: u32,
+}
+
+fn default_close_grace_ms() -> u64 {
+    2000
+}
+fn default_close_grace_bytes() -> u64 {
+    1 << 18
+}
+fn default_unserved_credentials_max() -> u32 {
+    64
 }
 
 fn default_read_buffer() -> usize {
@@ -904,6 +927,14 @@ impl TelnetPersona {
             1 << 24,
         )?;
         range("limits.read_buffer", l.read_buffer as u64, 512, 65_536)?;
+        range("limits.close_grace_ms", l.close_grace_ms, 0, 60_000)?;
+        range("limits.close_grace_bytes", l.close_grace_bytes, 0, 1 << 24)?;
+        range(
+            "limits.unserved_credentials_max",
+            u64::from(l.unserved_credentials_max),
+            0,
+            1 << 16,
+        )?;
         let n = &self.negotiation;
         for (k, r) in n.subneg_replies.iter().enumerate() {
             check_items(
