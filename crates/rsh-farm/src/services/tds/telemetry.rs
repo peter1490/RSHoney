@@ -16,7 +16,7 @@
 //! | `Anomaly`, `Tls` failures | `rshoney.anomaly` |
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -190,50 +190,66 @@ fn taken(guard: &CredentialGuard, written: &Written, reported: &Reported, text: 
     redact_text(guard, &written.value(text, reported)).0
 }
 
-/// The value of the parameter `name` of a procedure call: the one passed by that name, or
-/// the one at the place the call's declaration (`@a int, @p nvarchar(20)`) gives it.
-fn parameter(calls: &[CallSummary], name: &str) -> Option<String> {
-    for c in calls {
-        if let Some(p) = c.params.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
-            return p.value.clone();
+/// Which argument of `call` gives each variable its value: the one passed by that name, or
+/// the one at the place the call's declaration (`@a int, @p nvarchar(20)`) gives it. Names
+/// are in lower case. Read once, however many variables are looked up.
+fn argument_places(call: &CallSummary) -> HashMap<String, usize> {
+    let mut places = HashMap::new();
+    for (i, p) in call.params.iter().enumerate() {
+        if !p.name.is_empty() {
+            places.entry(p.name.to_ascii_lowercase()).or_insert(i);
         }
-        for (i, p) in c.params.iter().enumerate() {
-            let at = p
-                .value
-                .as_deref()
-                .and_then(|v| declared(v).position(|d| d.eq_ignore_ascii_case(name)));
-            // The values follow the declaration, or the statement after it (`sp_prepexec`).
-            if let Some(at) = at {
-                let after = if c.proc.to_ascii_lowercase().ends_with("sp_prepexec") {
-                    2
-                } else {
-                    1
-                };
-                let value = c.params.get(i.saturating_add(at).saturating_add(after));
-                return value.filter(|p| p.name.is_empty())?.value.clone();
+    }
+    // The values follow the declaration, or the statement after it (`sp_prepexec`).
+    let after = if call.proc.to_ascii_lowercase().ends_with("sp_prepexec") {
+        2
+    } else {
+        1
+    };
+    for (i, p) in call.params.iter().enumerate() {
+        for (at, name) in p.value.iter().flat_map(|v| declared(v)).enumerate() {
+            let place = i.saturating_add(at).saturating_add(after);
+            if call.params.get(place).is_some_and(|p| p.name.is_empty()) {
+                places.entry(name.to_ascii_lowercase()).or_insert(place);
             }
         }
     }
-    None
+    places
 }
 
-/// The passwords the procedure calls of one request write: in the statements they carry and in
-/// the arguments that are passwords by their place. `texts` are the calls as the responder saw
-/// them, uncut.
-fn written_by_calls(texts: &[String], calls: &[CallSummary]) -> Written {
+/// The passwords the procedure calls of one request write (in the statements they carry and in
+/// the arguments that are passwords by their place), and which arguments, as (call,
+/// argument), were read as one. `texts` are the calls as the responder saw them, uncut.
+fn written_by_calls(texts: &[String], calls: &[CallSummary]) -> (Written, HashSet<(usize, usize)>) {
     let mut written = Written::in_transact_sql(texts.join(";\n").as_bytes(), SQL_TOKENS);
-    for c in calls {
+    let mut read = HashSet::new();
+    // For a variable written outside its call: the first call that gives it a value.
+    let mut anywhere = HashMap::new();
+    for (k, c) in calls.iter().enumerate() {
+        let own = argument_places(c);
         for (i, p) in c.params.iter().enumerate() {
             let Some(v) = &p.value else { continue };
             if password_argument(&c.proc, &p.name, i) {
                 written.add(v);
+                read.insert((k, i));
             } else {
-                written.also_in(v.as_bytes());
+                for name in written.also_in(v.as_bytes()) {
+                    if let Some(at) = own.get(&name.to_ascii_lowercase()) {
+                        read.insert((k, *at));
+                    }
+                }
             }
         }
+        for (name, i) in own {
+            anywhere.entry(name).or_insert((k, i));
+        }
     }
-    written.resolve_variables(|name| parameter(calls, name));
-    written
+    written.resolve_variables(|name| {
+        let (k, i) = *anywhere.get(&name.to_ascii_lowercase())?;
+        read.insert((k, i));
+        calls.get(k)?.params.get(i)?.value.clone()
+    });
+    (written, read)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -584,11 +600,11 @@ impl Bridge {
                 reset_connection,
             } => {
                 let full = self.stash.take();
-                let written = written_by_calls(&full, calls);
+                let (written, read) = written_by_calls(&full, calls);
                 self.report_written(&written);
                 self.release_misses();
                 let mut d = self.db("RPC");
-                let (calls, honey, wrote) = self.redact_calls(calls, &written);
+                let (calls, honey, wrote) = self.redact_calls(calls, &written, &read);
                 d.statement = Some(capped(
                     &calls
                         .iter()
@@ -869,12 +885,13 @@ impl Bridge {
         }
     }
 
-    /// The calls with their passwords cut; whether one of the decoy's was among them, and
-    /// whether one the request writes was.
+    /// The calls with their passwords cut (`read`: the arguments one was read from); whether
+    /// one of the decoy's was among them, and whether one the request writes was.
     fn redact_calls(
         &self,
         calls: &[CallSummary],
         written: &Written,
+        read: &HashSet<(usize, usize)>,
     ) -> (Vec<CallSummary>, bool, bool) {
         let (mut honey, mut wrote) = (false, false);
         let reported = self.ctx.emitter.reported();
@@ -885,7 +902,8 @@ impl Bridge {
         };
         let out = calls
             .iter()
-            .map(|c| {
+            .enumerate()
+            .map(|(k, c)| {
                 let mut c = c.clone();
                 for (i, p) in c.params.iter_mut().enumerate() {
                     let Some(v) = &p.value else { continue };
@@ -893,9 +911,7 @@ impl Bridge {
                     let shown = if self.guard.reveals_text(&whole) {
                         honey = true;
                         redact_text(&self.guard, &written.statement(&whole, reported)).0
-                    } else if (password_argument(&c.proc, &p.name, i) || written.is_password(v))
-                        && is_reported(v)
-                    {
+                    } else if read.contains(&(k, i)) && is_reported(v) {
                         wrote = true;
                         REDACTED.to_owned()
                     } else {
@@ -1172,6 +1188,40 @@ mod tests {
         let mut f = fact(&["192.0.2.1"], &[]);
         f.category = Category::CommandExecution;
         assert!(targets(&[f]).is_empty());
+    }
+
+    #[test]
+    fn the_argument_a_password_was_read_from_is_known() {
+        let call = |proc: &str, params: &[(&str, &str)]| CallSummary {
+            proc: proc.into(),
+            option_flags: 0,
+            params: params
+                .iter()
+                .map(|(name, value)| rsh_proto_tds::ParamSummary {
+                    name: (*name).into(),
+                    type_code: 231,
+                    value: Some((*value).into()),
+                    len: value.len(),
+                })
+                .collect(),
+            complete: true,
+        };
+        let statement = "CREATE LOGIN f WITH PASSWORD = @p";
+        let calls = [
+            call(
+                "sp_prepexec",
+                &[
+                    ("", "1"),
+                    ("", "@a int, @p nvarchar(20)"),
+                    ("", statement),
+                    ("", "same"),
+                    ("", "same"),
+                ],
+            ),
+            call("sp_password", &[("@new", "other"), ("@loginame", "other")]),
+        ];
+        let (_, read) = written_by_calls(&[], &calls);
+        assert_eq!(read, HashSet::from([(0, 4), (1, 0)]));
     }
 
     #[test]

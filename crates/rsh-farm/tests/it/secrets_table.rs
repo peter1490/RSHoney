@@ -668,6 +668,69 @@ async fn tds_passwords_are_in_credential_events_and_payloads_stay_readable() {
     check("tds", &events, &table);
 }
 
+/// A password is cut at the argument it was read from. A command, or anything else, with the
+/// same text is what the client sent as something else.
+#[cfg(feature = "svc-tds")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tds_cuts_the_argument_a_password_was_read_from() {
+    use crate::svc_tds_support::{
+        ALPHA_SERVICE, Client, SA, TDS_PORT, db_commands, logged, nvarchar, str_at, tds_farm,
+    };
+
+    let mut farm = tds_farm(ALPHA_SERVICE).await;
+    let addr = farm.addr(DECOY_IP, TDS_PORT);
+    let run = "CREATE LOGIN f WITH PASSWORD = @p; EXEC xp_cmdshell @c";
+    // (what the call passes, which of its arguments is the password)
+    let calls: Vec<(Vec<(&str, &str)>, usize)> = vec![
+        // By name.
+        (
+            vec![
+                ("", run),
+                ("", "@p nvarchar(20), @c nvarchar(20)"),
+                ("@p", "whoami"),
+                ("@c", "whoami"),
+            ],
+            2,
+        ),
+        // By the place in the declaration.
+        (
+            vec![
+                ("", run),
+                ("", "@c nvarchar(20), @p nvarchar(20)"),
+                ("", "whoami"),
+                ("", "whoami"),
+            ],
+            3,
+        ),
+    ];
+    for (params, _) in &calls {
+        let s = tokio::net::TcpStream::connect(addr)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut c = Client::new(s);
+        assert!(logged(&c.logged_in(SA.0, SA.1).await));
+        let params: Vec<_> = params.iter().map(|(n, v)| nvarchar(n, v)).collect();
+        let _ = c.rpc("sp_executesql", &params).await;
+    }
+    let events = farm.wait_summaries(calls.len()).await;
+    farm.stop().await;
+    let rpcs = db_commands(&events, "RPC");
+    assert_eq!(rpcs.len(), calls.len(), "{rpcs:?}");
+    let mut passwords: Vec<usize> = Vec::new();
+    for rpc in &rpcs {
+        let value = |i: usize| str_at(rpc, &format!("/rshoney/db/calls/0/params/{i}/value"));
+        let (password, command) = match (value(2), value(3)) {
+            (Some("whoami"), _) => (3, 2),
+            _ => (2, 3),
+        };
+        assert_eq!(value(password), Some("[redacted]"), "{rpc}");
+        assert_eq!(value(command), Some("whoami"), "{rpc}");
+        passwords.push(password);
+    }
+    passwords.sort_unstable();
+    assert_eq!(passwords, calls.iter().map(|c| c.1).collect::<Vec<_>>());
+}
+
 // ---------------------------------------------------------------------------------------------
 // LDAP (the engine hides the passwords itself; checked here)
 // ---------------------------------------------------------------------------------------------
