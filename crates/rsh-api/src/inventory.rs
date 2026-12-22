@@ -158,7 +158,7 @@ pub const HANDOFFS: &[Handoff] = &[
         "notification_route",
         "routes for the alert engine",
         "rsh-workers/src/console/mod.rs",
-        "collection(\"notification_route\")",
+        "up_to(\"notification_route\"",
     ),
     read(
         "maintenance_window",

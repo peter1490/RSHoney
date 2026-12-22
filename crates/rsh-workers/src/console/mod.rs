@@ -398,6 +398,13 @@ impl ConsoleFeed {
         self.up_to(name, max, " (store.console.max_records)").await
     }
 
+    /// The routes, read past the set's bound ([`Self::read`] then refuses the set).
+    async fn route_names(&self) -> Result<Collection<ApiRecord>, String> {
+        let bound = self.0.settings.max_records.max(self.0.settings.list_bound);
+        self.up_to("notification_route", bound, " (store.console.max_records)")
+            .await
+    }
+
     /// The same for the allow-list and the known scanners, which have their own bound.
     async fn list(&self, name: &str) -> Result<Collection<ApiRecord>, String> {
         self.up_to(name, self.0.settings.list_bound, "").await
@@ -488,15 +495,7 @@ impl ConsoleFeed {
         // Read past the set's bound: the names say which destinations have a stored route,
         // also while the set is refused.
         let max = self.0.settings.max_records;
-        let routes = taken(
-            self.up_to(
-                "notification_route",
-                max.max(self.0.settings.list_bound),
-                " (store.console.max_records)",
-            )
-            .await?,
-            &mut out.problems,
-        );
+        let routes = taken(self.route_names().await?, &mut out.problems);
         if routes.len() > max {
             out.problems.push(format!(
                 "notification_route: more than {max} records (store.console.max_records)"
