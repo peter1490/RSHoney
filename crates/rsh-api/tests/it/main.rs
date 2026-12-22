@@ -118,6 +118,7 @@ mod store {
     mod audit_forward;
     pub(crate) mod docker;
     mod evidence;
+    mod fleet_health;
     mod reports;
     mod retention;
 }

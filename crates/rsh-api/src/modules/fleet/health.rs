@@ -78,6 +78,10 @@ pub struct TelemetrySnapshot {
     /// Per node.
     #[serde(default)]
     pub nodes: BTreeMap<String, NodeTelemetry>,
+    /// The source cannot know which desired-state generation a node applied: no node is then
+    /// judged behind.
+    #[serde(default)]
+    pub applied_generation_unreported: bool,
 }
 
 /// Source of fleet telemetry.
@@ -453,6 +457,15 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
         });
     }
     let mut nodes = Vec::new();
+    // Judged against the published generation only where nodes report what they applied.
+    let expected = published.filter(|_| !snap.applied_generation_unreported);
+    let judge = |declared: NodeState, t: Option<&NodeTelemetry>| {
+        let (status, mut reasons) = node_status(declared, t, expected, &policy, now);
+        if published.is_some() && expected.is_none() && status == NodeHealthStatus::Ok {
+            reasons.push("applied desired-state generation not reported".to_owned());
+        }
+        (status, reasons)
+    };
     for (_, v) in repo_of::<Sensor>(&ctx)?.scan(SCAN).await? {
         let s = v.value.spec;
         if s.state == NodeState::Retired {
@@ -460,7 +473,7 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
         }
         let id = s.id.to_string();
         let t = snap.nodes.get(&id);
-        let (status, reasons) = node_status(s.state, t, published, &policy, now);
+        let (status, reasons) = judge(s.state, t);
         nodes.push(NodeHealth {
             kind: NodeKind::Sensor,
             id,
@@ -478,7 +491,7 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             continue;
         }
         let t = snap.nodes.get(&n.name);
-        let (status, reasons) = node_status(n.state, t, published, &policy, now);
+        let (status, reasons) = judge(n.state, t);
         nodes.push(NodeHealth {
             kind: NodeKind::FarmNode,
             id: n.name.clone(),

@@ -20,6 +20,7 @@ use super::credentials::EventCredentialStore;
 use super::credintel::{FindingsDirectoryIndex, StoreHoneyCredentials, StorePatternStore};
 use super::exploits::StoreExploitStats;
 use super::feeds::StorePipelineFeeds;
+use super::fleet_telemetry::StoreFleetTelemetry;
 use super::novelty::StoreNoveltyQueue;
 use super::objects::{BUILT_OBJECTS, BucketObjects, Buckets, BuiltObject, ObjectIndex};
 use super::overview::{StoreActivity, StoreSignals};
@@ -40,6 +41,7 @@ use crate::modules::detection::alerts::Alert;
 use crate::modules::detection::drafts::DraftRecord;
 use crate::modules::exploits::novelty::NoveltyQueue;
 use crate::modules::exploits::stats::ExploitStats;
+use crate::modules::fleet::health::FleetTelemetry;
 use crate::modules::honeytokens::model::TripStore;
 use crate::modules::overview::ports::{ActivityStats, PlatformSignals};
 use crate::modules::sessions::model::SessionStore;
@@ -346,6 +348,15 @@ impl StoreBackend {
             .with_port::<dyn ActivityStats>(Arc::new(StoreActivity::new(self.shared.state.clone())))
             .with_port::<dyn PlatformSignals>(Arc::new(StoreSignals::new(
                 self.shared.state.clone(),
+            )))
+            .with_port::<dyn FleetTelemetry>(Arc::new(StoreFleetTelemetry::new(
+                self.events.clone(),
+                Arc::new(super::docs::DocRepository::new(
+                    self.shared.clone(),
+                    "kill_node_report",
+                    scan,
+                )),
+                self.env.clone(),
             )))
             .with_port::<dyn PipelineMaintenance>(Arc::new(
                 super::maintenance::StorePipelineMaintenance::new(

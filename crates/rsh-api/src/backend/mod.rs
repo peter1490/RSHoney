@@ -27,6 +27,7 @@ pub mod estate;
 pub mod exploits;
 pub mod feeds;
 pub(crate) mod findings;
+pub mod fleet_telemetry;
 pub mod install;
 pub mod lease;
 pub mod live;

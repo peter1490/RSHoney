@@ -77,6 +77,7 @@ thread, one job at a time, at most 64 waiting; jobs and outputs as documents).
 |---|---|---|
 | sessions: `searchSessions`, `getSession`, export | `sessions` rows; events (`EventStore`) for transactions | workers derived sink (`Session` → `sessions`); events sink |
 | overview: `getOverview` | `sessions`, `honeytoken_trips`, `alerts` (aggregates) | derived sink (`Session`, `TokenTrip`, `Alert`) |
+| fleet: `getFleetHealth` | hourly roll-up of the events; node kill-list reports (API documents) | events sink; nodes, when they pull the kill list |
 | live: `streamSessions`, pins | events (`tail`) → `sessions` rows | events sink; derived sink |
 | detection: `listAlerts`, `getAlert` (+ ack, assign, case, close) | `alerts`, `alert_details` | alert stage → derived sink (`Alert`); the API writes the console's fields only |
 | actors: `listActors`, `getActor`, `listCampaigns`, `getCampaign` | `actors`, `actor_links`, `campaigns`, `sessions` | cluster stage → derived sink (`Finding` cluster) |
@@ -565,8 +566,15 @@ cluster descriptor (fixtures written from memory) in the proof.
   own build notation may sort wrongly. The alert stage does not read `estate_exposure` yet.
 - Still on in-memory ports, answering `not_configured` or "unknown": asset inventory and
   exposure correlation without `[inventory]`, the profile registry, the lab job queue, the miss queue, fleet
-  telemetry, delivery of personas to nodes, honeytoken intake from production, and every
+  telemetry without the stores, delivery of personas to nodes, honeytoken intake from production, and every
   capability listed above without a setting.
+- Fleet health on the stores (`backend::fleet_telemetry`): the counts of a decoy are those of
+  the hourly roll-up over the last 24 hours, to the hour, our own tooling left out;
+  `degraded_answers_24h` counts events answered by a class rule; the last session is looked for
+  over 90 days. A node shows its last kill-list report (anything but `applied` is an error).
+  Nothing says whether a decoy is publicly tagged as a honeypot, which desired-state generation
+  a node applied (no node is judged `lagging`) or its sessions in progress. Tested on the
+  in-memory doubles of the stores, not on ClickHouse.
 - Retention: the S3 lifecycle and ClickHouse TTL read-back are tested in `rsh-store` against
   RustFS 1.0.7 and ClickHouse 26.8; the API's adapter is tested on the in-memory doubles. The
   answer does not say why it is not enforced (add `not_enforced` to the contract when the
