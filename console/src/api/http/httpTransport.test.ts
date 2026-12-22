@@ -174,6 +174,18 @@ describe('HTTP transport', () => {
     });
   });
 
+  it('proposes to send a read again, never a change whose answer was lost', async () => {
+    const h = harness(() => {
+      throw new TypeError('Failed to fetch');
+    });
+    await expect(h.transport.call('getOverview', {})).rejects.toMatchObject({
+      detail: 'Check the connection and retry.',
+    });
+    await expect(
+      h.transport.call('engageKillSwitch', { body: { scope: 'global', reason: 'r' } }),
+    ).rejects.toMatchObject({ code: 'network', detail: 'Check the connection.' });
+  });
+
   it('accepts only a same-origin base path', () => {
     expect(normaliseBase('')).toBe('');
     expect(normaliseBase('/rsh/')).toBe('/rsh');

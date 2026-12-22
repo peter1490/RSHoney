@@ -7,7 +7,11 @@
  * the problem document's curated fields, so it is safe to show and to log.
  */
 
+import { OPERATIONS, type OperationMeta } from './generated/operations';
 import type { ErrorCode, FieldProblem, Permission } from './schemas';
+
+/** How long the console waits for an answer: above the API's own request timeout (30 s). */
+export const ANSWER_TIMEOUT_MS = 35_000;
 
 /** Codes produced by the console itself, not by the API. */
 export type ClientErrorCode =
@@ -136,6 +140,42 @@ export function mayHaveBeenDone(error: unknown): boolean {
   if (!isApiError(error)) return true;
   if (error.isNotConfigured || error.isUnavailable) return false;
   return error.status < 300 || error.status >= 500;
+}
+
+/** POSTs that change nothing: when their answer is lost, only the answer is. */
+const READING_POSTS: ReadonlySet<string> = new Set([
+  'checkPersona',
+  'revealCredentialSecret',
+  'revealHoneytokenValue',
+]);
+
+/** Whether the operation changes something on the server. */
+export function isChange(operationId: string): boolean {
+  const meta = (OPERATIONS as Record<string, OperationMeta | undefined>)[operationId];
+  return meta !== undefined && meta.method !== 'GET' && !READING_POSTS.has(operationId);
+}
+
+/**
+ * A change that failed without telling whether it was made: what shows the failure says the
+ * outcome is unknown, never that it failed or was refused.
+ */
+export function outcomeUnknown(error: unknown): boolean {
+  return (
+    isApiError(error) &&
+    error.operationId !== null &&
+    isChange(error.operationId) &&
+    mayHaveBeenDone(error)
+  );
+}
+
+/** What the API (or the transport) said of a failure, ended as a sentence. */
+export function errorSentence(error: unknown): string {
+  const said = isApiError(error)
+    ? (error.detail ?? error.title)
+    : error instanceof Error
+      ? error.message
+      : String(error);
+  return `${said.replace(/[.\s]+$/, '')}.`;
 }
 
 /** The field errors of a refused change (`validation_failed`, `policy_violation`), in order. */

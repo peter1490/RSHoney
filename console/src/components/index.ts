@@ -28,7 +28,13 @@ export { Card } from './Card';
 export type { CardProps } from './Card';
 export { StatTile } from './StatTile';
 export type { StatTileProps } from './StatTile';
-export { EmptyState, ErrorState, describeApiError, describeError } from './EmptyState';
+export {
+  EmptyState,
+  ErrorState,
+  describeApiError,
+  describeError,
+  failureTitle,
+} from './EmptyState';
 export type { EmptyStateProps, ErrorStateProps } from './EmptyState';
 export { Skeleton, SkeletonText } from './Skeleton';
 export { Pagination, pageItems } from './Pagination';

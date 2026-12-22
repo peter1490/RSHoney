@@ -24,7 +24,7 @@ import {
   type CallArgs,
   type OperationId,
 } from '../contract';
-import { ApiError, errorFromResponse } from '../errors';
+import { ANSWER_TIMEOUT_MS, ApiError, errorFromResponse, isChange } from '../errors';
 import {
   readEventStream,
   type SseLimits,
@@ -45,12 +45,9 @@ export interface HttpTransportOptions {
   /** Called on every 401 (and on a redirect to a sign-in page). */
   onUnauthenticated?: (error: ApiError) => void;
   now?: () => number;
-  /** How long a read may take, answer included, ms (default `READ_TIMEOUT_MS`). */
+  /** How long a read may take, answer included, ms (default `ANSWER_TIMEOUT_MS`). */
   readTimeoutMs?: number;
 }
-
-/** Above the API's own request timeout (30 s), so that its answer arrives first. */
-export const READ_TIMEOUT_MS = 35_000;
 
 /** `run`, failing with a `timeout` error (and aborting its request) after `ms`. */
 async function withDeadline<T>(
@@ -102,7 +99,7 @@ export function createHttpTransport(options: HttpTransportOptions): Transport {
   const doFetch =
     options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
   const now = options.now ?? (() => Date.now());
-  const readTimeout = options.readTimeoutMs ?? READ_TIMEOUT_MS;
+  const readTimeout = options.readTimeoutMs ?? ANSWER_TIMEOUT_MS;
 
   async function send(
     id: OperationId,
@@ -150,7 +147,8 @@ export function createHttpTransport(options: HttpTransportOptions): Transport {
         status: 0,
         code: 'network',
         title: 'The API could not be reached',
-        detail: 'Check the connection and retry.',
+        // Sending a change again when its answer was lost can make it twice.
+        detail: isChange(id) ? 'Check the connection.' : 'Check the connection and retry.',
         operationId: id,
       });
     }

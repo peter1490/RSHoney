@@ -6,11 +6,15 @@
  */
 
 export {
+  ANSWER_TIMEOUT_MS,
   ApiError,
+  errorSentence,
   fieldErrorsOf,
   fieldProblemsOf,
   isApiError,
+  isChange,
   mayHaveBeenDone,
+  outcomeUnknown,
   type ApiErrorCode,
 } from './errors';
 export {
