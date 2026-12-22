@@ -167,9 +167,11 @@ one dead-letter place). A destination that has a console route gets each notific
 addresses to it (route's severity, reasons, rules, rate limit and digest), once, and nothing
 else (`not_routed`); it can get later notifications of one alert, which a destination without a
 route does not. The destination's own `min_severity`, `max_tlp` and opsec filters still apply. A
-disabled route sends its destination nothing, engine notices (rate caps) included; deleting the
-route gives the destination back what its configuration says, and what the route held for a
-digest still goes to that destination alone. A notification that only a route asks for (`updated`, or one
+disabled route sends its destination nothing, engine notices (rate caps) and what was held for
+its digest before it was disabled included (that digest is dropped); a notification already
+queued for delivery when the route is disabled is still delivered. Deleting the route gives the
+destination back what its configuration says, and what the route held for a digest still goes to
+that destination alone, also after a restart. A notification that only a route asks for (`updated`, or one
 `stages.alert.emit` leaves out) goes to that destination alone.
 
 **Replay** (`rsh-workers replay`) runs what the console holds now and reports nothing.

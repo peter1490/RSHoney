@@ -888,16 +888,17 @@ impl AlertStage {
             .as_ref()
             .map(console::Console::routes)
             .unwrap_or_default();
-        // Destinations nothing may be sent to: they have a route no set was ever taken with.
-        let held = self
+        // Destinations nothing may be sent to.
+        let closed = self
             .console
             .as_ref()
-            .map(console::Console::held)
+            .map(console::Console::closed)
             .unwrap_or_default();
         for a in actions {
             if let AlertAction::Digest { digest } = &a {
                 digests = digests.saturating_add(1);
-                if held.contains(&digest.destination) {
+                // What was held for it before is not delivered either.
+                if closed.contains(&digest.destination) {
                     cx.count("digests_held_back", 1);
                     continue;
                 }
@@ -914,7 +915,7 @@ impl AlertStage {
                 }
                 let mut rec = digest_record(digest, &dg.rule, &text);
                 // The digest is its own destination's and no other's.
-                rec.routing = (!managed.is_empty() || orphaned || !held.is_empty()).then(|| {
+                rec.routing = (!managed.is_empty() || orphaned || !closed.is_empty()).then(|| {
                     let (mut to, mut skip): (Vec<_>, Vec<_>) = managed
                         .iter()
                         .cloned()
@@ -922,7 +923,11 @@ impl AlertStage {
                     if orphaned {
                         to.push(digest.destination.clone());
                     }
-                    skip.extend(held.iter().cloned());
+                    for name in &closed {
+                        if !skip.contains(name) {
+                            skip.push(name.clone());
+                        }
+                    }
                     AlertRouting {
                         to,
                         skip,
@@ -974,11 +979,14 @@ impl AlertStage {
                 _ => continue,
             };
             let mut routing = routing_of(&managed, routes);
-            if !held.is_empty() {
-                routing
-                    .get_or_insert_with(AlertRouting::default)
-                    .skip
-                    .extend(held.iter().cloned());
+            if !closed.is_empty() {
+                let r = routing.get_or_insert_with(AlertRouting::default);
+                r.to.retain(|name| !closed.contains(name));
+                for name in &closed {
+                    if !r.skip.contains(name) {
+                        r.skip.push(name.clone());
+                    }
+                }
             }
             // What a console route asks for is raised whatever `emit` leaves out, for the
             // destinations of those routes alone.
@@ -1042,14 +1050,10 @@ impl AlertStage {
         cx.gauge("rate_cap_queue", self.caps.queued() as f64);
         let mut out = r.out;
         let window = self.caps.window_start_ms();
-        let disabled = self
+        let closed = self
             .console
             .as_ref()
-            .map(|c| {
-                let mut closed = c.disabled();
-                closed.extend(c.held());
-                closed
-            })
+            .map(console::Console::closed)
             .unwrap_or_default();
         for (rule, severity, why) in r.newly_capped {
             let which = match why {
@@ -1086,10 +1090,10 @@ impl AlertStage {
                 sources: Vec::new(),
                 summary: None,
                 muted: false,
-                // A disabled route's destination gets nothing, engine notices included.
-                routing: (!disabled.is_empty()).then(|| AlertRouting {
+                // A closed destination gets nothing, engine notices included.
+                routing: (!closed.is_empty()).then(|| AlertRouting {
                     to: Vec::new(),
-                    skip: disabled.iter().cloned().collect(),
+                    skip: closed.iter().cloned().collect(),
                     only: false,
                 }),
             };

@@ -153,21 +153,30 @@ impl Console {
             .unwrap_or_default()
     }
 
-    /// The destinations whose route is disabled: nothing is for them.
-    pub(super) fn disabled(&self) -> BTreeSet<String> {
-        self.applied
-            .as_ref()
-            .map(|a| a.disabled.clone())
-            .unwrap_or_default()
-    }
-
     /// Whether what `destination` was held is still its own although it has no route now:
     /// it had one, or the engine no longer has it at all.
     pub(super) fn orphaned(&self, destination: &str) -> bool {
-        self.applied.as_ref().is_some_and(|a| {
-            !a.routes.contains(destination)
-                && (self.ever_routed.contains(destination) || !a.destinations.contains(destination))
-        })
+        match &self.applied {
+            Some(a) => {
+                !a.routes.contains(destination)
+                    && (self.ever_routed.contains(destination)
+                        || !a.destinations.contains(destination))
+            }
+            None => self.ever_routed.contains(destination),
+        }
+    }
+
+    /// The destinations nothing may be sent to: those of disabled routes and, while no set of
+    /// the console was ever taken, those of every stored route, since what a route asks is
+    /// then not known.
+    pub(super) fn closed(&self) -> BTreeSet<String> {
+        match &self.applied {
+            Some(a) => a.disabled.clone(),
+            None => {
+                let (snapshot, _) = self.feed.current();
+                snapshot.routes.iter().map(|r| r.name.clone()).collect()
+            }
+        }
     }
 
     pub(super) fn lists(&self) -> Arc<Lists> {
@@ -177,16 +186,6 @@ impl Console {
     /// Now, by the clock the console's writes are stamped with.
     pub(super) fn now_ms(&self) -> i64 {
         self.feed.now_ms()
-    }
-
-    /// The destinations that have a stored route while no set of the console was ever taken:
-    /// what their route asks is not known, and nothing is sent to them.
-    pub(super) fn held(&self) -> BTreeSet<String> {
-        if self.applied.is_some() {
-            return BTreeSet::new();
-        }
-        let (snapshot, _) = self.feed.current();
-        snapshot.routes.iter().map(|r| r.name.clone()).collect()
     }
 
     /// What the engine's snapshot keeps of the console.

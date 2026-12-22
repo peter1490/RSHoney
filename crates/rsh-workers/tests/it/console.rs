@@ -1078,6 +1078,94 @@ async fn a_route_digest_reaches_its_destination_alone() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_digest_held_for_a_route_that_is_disabled_is_not_delivered_to_it() {
+    let env = support::test_env(538);
+    let console = console(&env);
+    let route = |enabled: bool| {
+        json!({"spec": {"name": "soc-hook", "channel": "webhook", "min_severity": "low",
+                        "digest": {"every": "1m"}, "enabled": enabled}})
+    };
+    console.write("notification_route", 1, route(true)).await;
+    let (hook, all) = (sp::Receiver::start().await, sp::Receiver::start().await);
+    let mut h = routed(&env, &console, &hook, &all).await;
+    let (sid, decoy) = (support::session_id(&env), support::decoy_id(&env));
+    let touch = |ip: &str, secs: i64, n: u64| {
+        sa::internal(sa::event(Dataset::Http, &sid, ip, &decoy, secs, n))
+    };
+    h.send_event(&touch("192.0.2.10", 1, 1), FARM)
+        .await
+        .expect("sent");
+    h.settle().await.expect("settled");
+    until(&h, &env, || !all.ids().is_empty()).await;
+    assert!(hook.ids().is_empty(), "held for the digest");
+
+    console.remove("notification_route", 1).await;
+    console.write("notification_route", 1, route(false)).await;
+    console.feed.refresh().await.expect("reload");
+    // Event time passes the digest's period.
+    h.send_event(&touch("192.0.2.12", 200, 2), FARM)
+        .await
+        .expect("sent");
+    h.settle().await.expect("settled");
+    until(&h, &env, || about(&all, "192.0.2.12") > 0).await;
+    let mut rounds = 0;
+    until(&h, &env, || {
+        rounds += 1;
+        rounds > 30
+    })
+    .await;
+    assert!(hook.items().is_empty(), "{}", hook.text());
+    assert_eq!(about(&all, "Digest for soc-hook"), 0, "{}", all.text());
+    h.finish().await.expect("stopped");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_digest_stays_its_routes_own_while_the_console_cannot_be_read() {
+    let env = support::test_env(539);
+    let console = console(&env);
+    console
+        .write(
+            "notification_route",
+            1,
+            json!({"spec": {"name": "soc-hook", "channel": "webhook", "min_severity": "low",
+                            "digest": {"every": "1m"}}}),
+        )
+        .await;
+    console.feed.refresh().await.expect("read");
+    let (hook, all) = (sp::Receiver::start().await, sp::Receiver::start().await);
+    let state = MemoryStateBackend::new();
+    let mut h = routed_on(&env, &console, &hook, &all, &state, json!({})).await;
+    let (sid, decoy) = (support::session_id(&env), support::decoy_id(&env));
+    let touch = |ip: &str, secs: i64, n: u64| {
+        sa::internal(sa::event(Dataset::Http, &sid, ip, &decoy, secs, n))
+    };
+    h.send_event(&touch("192.0.2.10", 1, 1), FARM)
+        .await
+        .expect("sent");
+    h.settle().await.expect("settled");
+    until(&h, &env, || !all.ids().is_empty()).await;
+    assert!(hook.ids().is_empty(), "held for the digest");
+    h.finish().await.expect("stopped");
+
+    // The next run has not read the console when the digest falls due.
+    let unread = console_on(&env, console.state.clone(), console.docs.clone());
+    let mut h = routed_on(&env, &unread, &hook, &all, &state, json!({})).await;
+    h.send_event(&touch("192.0.2.12", 200, 2), FARM)
+        .await
+        .expect("sent");
+    h.settle().await.expect("settled");
+    until(&h, &env, || about(&hook, "Digest for soc-hook") > 0).await;
+    let mut rounds = 0;
+    until(&h, &env, || {
+        rounds += 1;
+        rounds > 10
+    })
+    .await;
+    assert_eq!(about(&all, "Digest for soc-hook"), 0, "{}", all.text());
+    h.finish().await.expect("stopped");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_disabled_route_gets_no_rate_cap_notice() {
     let env = support::test_env(531);
     let console = console(&env);
