@@ -60,6 +60,7 @@ mod svc_shell;
 #[cfg(feature = "svc-shell")]
 mod svc_shell_support;
 mod svc_smtp_captured;
+mod svc_ssh_captured;
 mod svc_tds;
 #[cfg(feature = "svc-tds")]
 mod svc_tds_support;

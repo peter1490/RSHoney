@@ -127,7 +127,8 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
   in the recording and kept in the world. Forwarding follows the descriptor's `forwarding` section
   (`forward::ConnForward`): persona, refuse, discard, close or the decoy's twin service, never the
   requested host. A Telnet terminal is a pty only in the engine's raw input mode.
-  Window changes are passed on. Exit codes are clamped to 0..=255. A command line that fails
+  Window changes are passed on. An `exec` with a pty (`ssh -t host command`) sends both streams to
+  the terminal with the dialect's line endings. Exit codes are clamped to 0..=255. A command line that fails
   internally gives exit status 1 and a `command_line_unavailable` anomaly. A cancelled run gives no
   exit status.
 - **Per-actor world.** The world is keyed by `ctx.actor` and falls back to `session:<id>`. It is
@@ -173,8 +174,22 @@ the `cli` engine is exercised end to end. Every persona, dialect, manifest and d
 the tests is illustrative (`UNVERIFIED — not captured from a reference system`). None was captured
 from a reference device.
 
+## Verified against OpenSSH 10.0p1
+
+`tests/it/svc_ssh_captured.rs` serves the captured persona of `rsh-proto-ssh`
+(`captured-openssh-10.0p1`) through the farm and replays the reference's recordings over TCP: the
+engine's scripted client (42 scenarios: authentication, channels, sessions, transport) and 59 raw
+identification and key-exchange probes. All match but `exec-stdin` and `exec-window`, see below.
+The two probes that wait out the 120 s login grace time run only in the engine's own test. The
+host keys, command line and filesystem are the test's, not the reference's: what the reference's
+shell prints for real commands is not verified here.
+
 ## Known gaps
 
+- **`exec` takes no input.** `rsh_clishell::ShellSession::exec` has no way to give a command its
+  standard input, so `ssh host 'cat > file' < payload` ends at once, writes an empty file and does
+  not capture the payload (the raw stream holds it encrypted only). OpenSSH waits for the client's
+  end of file. An interactive shell session does read input.
 - No twin hand-over. `ctx.twin` relays HTTP requests and has no way to hand over a stream session.
 - SFTP `statvfs` and hard links are not supported (the engine's defaults answer). Uploads of
   unknown users are refused. SFTP over a world without a filesystem is refused (build warning).
