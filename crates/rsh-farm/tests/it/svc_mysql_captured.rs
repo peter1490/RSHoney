@@ -9,7 +9,6 @@
 //! mask: the client's address, which error messages show.
 #![cfg(feature = "svc-mysql")]
 
-#[allow(dead_code)]
 #[path = "../../../rsh-proto-mysql/tests/scenario/mod.rs"]
 mod scenario;
 

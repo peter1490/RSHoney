@@ -40,7 +40,9 @@ heuristics: my-table                    # optional
 tls: { tls_persona: illustrative-modern, certificate: db }   # optional; required when the
                                         # persona accepts SSLRequest/direct TLS and the surface
                                         # has no tls block
-gss_encryption: { answer: refuse }      # refuse (engine 'N') | close | reply { reply_hex }
+gss_encryption: { answer: refuse }      # optional; replaces the persona's tls.gssenc:
+                                        # refuse | accept { max_token_bytes } | close |
+                                        # reply { reply_hex }
 captured:                               # statements that would touch the host
   store: [command_execution, file_read, file_write, binary_function_creation,
           extension_creation, outbound_connection]   # classes stored as captured files
@@ -90,9 +92,11 @@ Build-time warnings:
 
 - **TLS.** `SSLRequest` and direct TLS go through `shared::tls` (persona upgrader, ClientHello
   stored, `rshoney.tls` event, `tls_upgraded` in the summary).
-- **GSSENCRequest.** `refuse` leaves it to the engine, which answers `N`. `close` and
-  `reply` are handled by the service before the engine sees the first packet. A
-  `GSSENCRequest` db event is emitted and the session ends with `gss_encryption_refused`.
+- **GSSENCRequest.** Without `gss_encryption`, the engine persona's `tls.gssenc` applies.
+  `refuse` and `accept` set that field, and the engine answers (`N`, or `G`, then the first
+  token is captured as a credential and the session closes). `close` and `reply` have no
+  engine setting: the service handles them for the first packet only, emits a `GSSENCRequest`
+  db event and ends the session with `gss_encryption_refused`.
 - **Authentication.** The engine runs the persona's method per rule: clear text, MD5,
   SCRAM-SHA-256, or -PLUS over TLS. Accept or reject comes from `HoneyAuth`. It holds
   `ProofVerifier`s for:
@@ -159,16 +163,22 @@ all. Wrong guesses stay clear in the event for the ingest workers to seal.
   persona's error. Events are checked. The test skips cleanly without Docker or the image.
 - **Verified against the test client** (`tests/it/svc_postgres_support`): SCRAM, MD5, clear
   text, TLS, GSS answers, simple query, COPY.
-- **Not verified against a reference server:** every persona, dialect and descriptor fixture
-  is `illustrative-*` and invented. Real deployments need captured documents.
+- **Verified against PostgreSQL 18.7 captures** (`tests/it/svc_postgres_captured.rs`): the
+  farm serves the captured persona and recorded exchanges of `rsh-proto-postgres`, read in
+  place, and the engine's scenario runner replays all 172 scenarios over TCP. Every backend
+  message equals the reference's, after the runner's normalisation and one mask (the client
+  address shown in error messages). The accounts and the service descriptor of that test are
+  illustrative; timing is not compared.
+- **Not verified against a reference server:** every other persona, dialect and descriptor
+  fixture is `illustrative-*` and invented. Real deployments need captured documents.
 
 ## Gaps
 
 - The engine also verifies SCRAM and MD5 proofs itself, via `known_password`. A login
   therefore costs two PBKDF2 runs (bounded by the engine's `MAX_SCRAM_ITERATIONS`).
-- The engine always answers `GSSENCRequest` with `N`. The service handles `close` and
-  `reply` only for the first packet; a `GSSENCRequest` after an `SSLRequest` refusal goes to
-  the engine. *Engine request:* take the GSS answer from the persona.
+- The service handles `close` and `reply` only for the first packet; a `GSSENCRequest` after
+  an `SSLRequest` refusal goes to the engine, which answers from the persona.
+- There is no GSSAPI acceptor: `accept` captures the first token and closes.
 - The engine reports the statements of the simple path and of `Parse`, fatal or not, but
   not those of `Execute` (it reported them at `Parse`). On `Execute` the service reports a
   persona-keyed fatal answer itself, so the statement that ends the session is reported

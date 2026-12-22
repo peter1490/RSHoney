@@ -48,6 +48,7 @@ mod svc_mysql_captured;
 #[cfg(feature = "svc-mysql")]
 mod svc_mysql_support;
 mod svc_postgres;
+mod svc_postgres_captured;
 #[cfg(feature = "svc-postgres")]
 mod svc_postgres_support;
 mod svc_redis;

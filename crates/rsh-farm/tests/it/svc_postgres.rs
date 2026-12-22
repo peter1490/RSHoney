@@ -526,6 +526,44 @@ async fn two_descriptors_answer_differently_on_the_wire() {
 // Limits and cancellation
 // ---------------------------------------------------------------------------------------------
 
+/// The descriptor's GSS answer is the engine persona's `tls.gssenc`: `accept` makes the engine
+/// answer `G`, take the client's first token and close, and the token is a credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_descriptor_can_have_the_engine_accept_gss_encryption() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let text = std::fs::read_to_string(fixtures().join("illustrative-postgres-service.yaml"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let refuse = "gss_encryption: { answer: refuse }";
+    assert!(text.contains(refuse), "{text}");
+    let path = dir.path().join("service.yaml");
+    let accept = text.replace(
+        refuse,
+        "gss_encryption: { answer: accept, max_token_bytes: 64 }",
+    );
+    std::fs::write(&path, accept).unwrap_or_else(|e| panic!("{e}"));
+    let mut farm = pg_farm_with(Variant::A, move |c| {
+        c.catalog
+            .descriptors
+            .entry("postgres".into())
+            .or_default()
+            .insert("illustrative-gateway".into(), path);
+    })
+    .await;
+    let mut c = PgConn::tcp(farm.addr(DECOY_IP, PG)).await;
+    c.send(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x30]).await;
+    assert_eq!(c.byte().await, Some(b'G'));
+    c.send(&[0, 0, 0, 7, b'N', b'T', b'L', b'M', b'S', b'S', b'P'])
+        .await;
+    assert!(c.closed_within(Duration::from_secs(10)).await);
+    let v = farm.wait_summaries(1).await;
+    let creds = of_dataset(&v, "rshoney.credential");
+    assert_eq!(creds.len(), 1, "{v:?}");
+    assert_eq!(str_at(creds[0], "/rshoney/credential/mechanism"), "gssapi");
+    assert_eq!(str_at(creds[0], "/rshoney/credential/result"), "rejected");
+    assert_events_valid(&v);
+    farm.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_statement_budget_ends_the_session() {
     let mut farm = pg_farm(Variant::B).await;
