@@ -16,7 +16,7 @@ use rsh_base::SystemEnv;
 use rsh_farm::NodeConfig;
 use rsh_farm::frontend::Endpoint;
 use rsh_farm::frontend::channel::ChannelFrontend;
-use rsh_proto_ldap::msg::Control;
+use rsh_proto_ldap::msg::{Change, Control, ModifyRequest, PartialAttribute};
 use rsh_proto_ldap::{Octets, ProtocolOp};
 use rsh_proto_ntlm::NegotiateFlags;
 use rsh_proto_ntlm::client::{ClientMode, NtlmClient};
@@ -34,6 +34,80 @@ fn people(uid: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 // LDAP over TCP: binds, searches, telemetry
 // ---------------------------------------------------------------------------------------------
+
+/// Passwords a client writes, changes or sends in a faulty message are in credential events
+/// only: not in the write event's values, not in the extended operation's, not in the bytes an
+/// anomaly shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn passwords_written_or_changed_are_in_credential_events_only() {
+    let mut d = DirFarm::start(DirOpts::ldap()).await;
+    let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+    assert_eq!(c.bind(&people(ALICE.0), ALICE.1).await.code, 0);
+    let change = |operation: i64, value: &str| Change {
+        operation,
+        modification: PartialAttribute {
+            name: Octets(b"userPassword".to_vec()),
+            values: vec![Octets(value.as_bytes().to_vec())],
+        },
+    };
+    c.send(ProtocolOp::ModifyRequest(ModifyRequest {
+        dn: Octets(people(ALICE.0).into_bytes()),
+        changes: vec![change(1, "Atk-Deleted-1"), change(0, "Atk-Added-2")],
+    }))
+    .await;
+    let _ = c.recv().await;
+    // PasswordModifyRequestValue: [1] oldPasswd, [2] newPasswd.
+    let mut body = Vec::new();
+    for (tag, value) in [(0x81u8, "Atk-Former-3"), (0x82, "Atk-Chosen-4")] {
+        body.extend([tag, value.len() as u8]);
+        body.extend(value.as_bytes());
+    }
+    let mut value = vec![0x30, body.len() as u8];
+    value.extend(body);
+    let _ = c.extended("1.3.6.1.4.1.4203.1.11.1", Some(value)).await;
+    // A simple bind whose length is written the long way: tolerated, and reported.
+    let password = "Atk-Bytes-5";
+    let mut bind = vec![0x02, 0x01, 0x03, 0x04, 0x01, b'x', 0x80, password.len() as u8];
+    bind.extend(password.as_bytes());
+    let mut message = vec![0x02, 0x01, 0x09, 0x60, 0x81, bind.len() as u8];
+    message.extend(bind);
+    let mut frame = vec![0x30, message.len() as u8];
+    frame.extend(message);
+    c.send_raw(&frame).await;
+    let _ = c.recv().await;
+    drop(c);
+    let events = d.farm.wait_summaries(1).await;
+    d.farm.stop().await;
+    assert_events_valid(&events);
+
+    let (credentials, outside): (Vec<String>, Vec<String>) = d
+        .farm
+        .publisher
+        .messages()
+        .iter()
+        .map(|m| String::from_utf8_lossy(&m.payload).into_owned())
+        .partition(|p| p.contains("\"rshoney.credential\""));
+    assert!(
+        outside.iter().any(|p| p.contains("\"rshoney.anomaly\"")),
+        "no anomaly: {outside:?}"
+    );
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    for secret in [
+        "Atk-Deleted-1",
+        "Atk-Added-2",
+        "Atk-Former-3",
+        "Atk-Chosen-4",
+        "Atk-Bytes-5",
+    ] {
+        assert!(
+            credentials.iter().any(|p| p.contains(secret)),
+            "no credential for {secret}: {credentials:?}"
+        );
+        for p in &outside {
+            assert!(!p.contains(secret) && !p.contains(&hex(secret)), "{secret}: {p}");
+        }
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ldap_binds_searches_and_reconnaissance_telemetry() {

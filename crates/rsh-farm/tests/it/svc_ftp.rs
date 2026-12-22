@@ -1217,4 +1217,3 @@ async fn an_anomaly_excerpt_shows_no_password_an_attacker_sent() {
         assert!(!p.contains("Atk-Ftp-1"), "{p}");
     }
 }
-
