@@ -121,6 +121,36 @@ async fn passwords_written_or_changed_are_in_credential_events_only() {
     }
 }
 
+/// The LDAP events of a bind, a search and a CLDAP query fit in a small part of a stack.
+#[test]
+fn ldap_sessions_fit_in_a_small_part_of_a_worker_stack() {
+    on_worker_stacks(SMALL_STACK, async {
+        let mut d = DirFarm::start(DirOpts::ldap()).await;
+        let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+        assert_eq!(c.bind(&people(ALICE.0), ALICE.1).await.code, 0);
+        assert_eq!(c.search(BASE_DN, 2, "(objectClass=*)", &[]).await.code(), 0);
+        drop(c);
+        let udp = Udp::new().await;
+        let query = cldap_query(
+            7,
+            "(&(clientTag=abc)(dnsDomain=corp.example))",
+            &["serverPing"],
+        );
+        assert!(
+            udp.ask(d.udp(LDAP), &query).await.is_some(),
+            "no CLDAP reply"
+        );
+        let v = d
+            .farm
+            .wait_for("ldap events", |v| {
+                !ldap_ops(v, "search").is_empty() && !ldap_ops(v, "cldap").is_empty()
+            })
+            .await;
+        assert!(!of_dataset(&v, "rshoney.credential").is_empty(), "{v:?}");
+        d.farm.stop().await;
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ldap_binds_searches_and_reconnaissance_telemetry() {
     let mut d = DirFarm::start(DirOpts::ldap()).await;

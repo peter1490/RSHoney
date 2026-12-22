@@ -650,7 +650,7 @@ impl SnmpCore {
             out
         };
         for e in events {
-            emitter.emit(e).await;
+            crate::shared::boxed::emit(emitter, e).await;
         }
     }
 

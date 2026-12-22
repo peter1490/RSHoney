@@ -1203,13 +1203,7 @@ async fn rdp_nla_attempts_are_judged_by_the_honey_accounts() {
 /// megabytes (the SMB telemetry once did): sessions here must fit in a small part of a stack.
 #[test]
 fn sessions_fit_in_a_small_part_of_a_worker_stack() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_stack_size(768 * 1024)
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("{e}"));
-    runtime.block_on(async {
+    on_worker_stacks(SMALL_STACK, async {
         let (user, domain, pass) = SVC_BACKUP;
         let mut farm = smb_farm().await;
         let mut c = SmbClient::tcp(farm.addr(DECOY_IP, SMB)).await;

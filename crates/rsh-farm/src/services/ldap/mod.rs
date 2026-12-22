@@ -365,7 +365,7 @@ struct SessionHandler {
 impl LdapHandler for SessionHandler {
     fn event(&self, _conn: &rsh_base::ConnInfo, event: LdapEvent) {
         for e in self.inst.telemetry.events(self.pump.emitter(), &event) {
-            self.pump.push(e);
+            self.pump.push(*e);
         }
     }
 

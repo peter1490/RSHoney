@@ -375,6 +375,72 @@ async fn telnet_honey_passwords_never_reach_an_event_or_a_log_line() {
     assert_secrets_absent(&farm, &logs, &[PASSWORD, "battery-staple"]);
 }
 
+/// The answer of a shell that refused to nest further (the fixture's wording).
+const TOO_DEEP: &str = "nesting too deep";
+
+/// Functions that call themselves until the shell refuses, with little and with much nested in
+/// each level: 30 compounds is the most a function body may hold.
+fn deepest_lines() -> Vec<String> {
+    let mut lines = Vec::new();
+    for n in [1, 8, 30] {
+        let nest = |open: &str, inner: &str, close: &str| {
+            format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+        };
+        for body in [
+            nest("{ ", "f", "; }"),
+            nest("( ", "f", " )"),
+            nest("if true; then ", "f", "; fi"),
+            nest("case a in a) ", "f", ";; esac"),
+            format!("echo {}", nest("${a:-", "$(f)", "}")),
+            format!("echo {}", nest("$((1+", "$(f)", "))")),
+            format!("echo {}", nest("\"$(echo ", "$(f)", ")\"")),
+            nest("{ ", "eval f", "; }"),
+        ] {
+            lines.push(format!("f() {{ {body}; }}; f"));
+        }
+    }
+    lines
+}
+
+/// The shell stops nesting before a worker's 2 MiB stack ends, with the frames the node needs
+/// to reach it (over SSH they are deeper; skipped when there is no OpenSSH client).
+#[test]
+fn the_deepest_recursion_fits_in_a_worker_stack() {
+    on_worker_stacks(2 << 20, async {
+        let front = Arc::new(ChannelFrontend::new(64));
+        let mut farm = channel_farm(front.clone()).await;
+        // A session each: some refusals end it, as a crashed shell would.
+        for (port, line) in (41100..).zip(deepest_lines()) {
+            let mut t = telnet(&front, peer(7, port)).await;
+            t.login(USER, PASSWORD)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            t.send(format!("{line}\r").as_bytes()).await;
+            t.read_until(TOO_DEEP)
+                .await
+                .unwrap_or_else(|e| panic!("{line}: {e}"));
+        }
+        farm.stop().await;
+
+        let Some(ssh) = OpenSsh::find() else {
+            eprintln!("SSH part skipped: no OpenSSH client on PATH");
+            return;
+        };
+        let mut farm = Farm::start(FarmOpts {
+            configure: Some(Box::new(|c: &mut NodeConfig, _| shell_catalog(c))),
+            decoys_from: Some(Box::new(|f: &Fleet| vec![shell_decoy(f)])),
+            ..FarmOpts::default()
+        })
+        .await;
+        let port = farm.addr(DECOY_IP, SSH_PORT).port();
+        for line in deepest_lines() {
+            let r = ssh.exec(port, USER, PASSWORD, false, &line).await;
+            assert!(format!("{r:?}").contains(TOO_DEEP), "{line}: {r:?}");
+        }
+        farm.stop().await;
+    });
+}
+
 /// The same over SSH, with the system OpenSSH client (skipped when absent).
 #[tokio::test]
 async fn ssh_honey_passwords_never_reach_an_event_or_a_log_line() {
