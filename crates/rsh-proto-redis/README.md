@@ -53,6 +53,10 @@ MemorySink, DiscardSink, EventLog, NullObserver
 resp::{Value, parse_request, parse_request_with, WireDialect, parse_value, Limits, ProtoError}
 rdb::{write, write_encoded, Encoding, CompactLimits, lzf_compress, crc64, RdbHeader}
 keyspace::View::{peek, update}                     // in-place access without copying a value
+keyspace::View::export(db, key, max_bytes) -> Result<Option<CollectionEntry>, TooLarge>
+keyspace::View::import(db, key, CollectionEntry) -> Result<(), ImportError>
+                                                   // sorted sets and streams, beside `Data`
+keyspace::{Collection, StreamData, StreamId}       // what a caller saves of them, exactly
 REDACTED, Arg::redacted(len)                       // secrets withheld from events
 keyspace::{Stats, CommandStat}, Store::stats()     // command and error statistics of a decoy
 DataTypes and its blocks (SortedSetSpec, StreamSpec, BitmapSpec, BitfieldSpec, HllSpec, ListSpec,
@@ -291,9 +295,9 @@ Differences from the reference that remain, each one a choice not to act or a mo
 - **Orders** that the reference takes from a randomly seeded hash table (`SCAN` of created
   keys, large sets) are fixed here. Scores beyond 2^63 are printed with shortest digits, where
   the reference's formatter can print longer ones.
-- **Persistence.** Streams are not written to the RDB. The farm's keyspace persistence
-  (`rsh-farm`) saves only strings, hashes, lists and sets: sorted sets and streams do not
-  survive its reload.
+- **Persistence.** Streams are not written to the RDB. A caller that keeps keys between
+  runs reads them with `View::get` and `View::export`; consumer groups travel with a stream,
+  but the engine creates none, so there are no pending entries to keep.
 - **Replication.** Only full resynchronisations (no partial `PSYNC <id> <offset>`
   continuation, no backlog). The attached replicas listed by `INFO` and `ROLE` are kept in
   memory only. A replica is disconnected when it sends a command the persona does not allow on

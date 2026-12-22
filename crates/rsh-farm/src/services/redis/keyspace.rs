@@ -10,7 +10,8 @@
 //!    and a generation number) and loads the actor's saved overlay into it; later sessions of
 //!    the same actor that overlap it share that key, so they see each other's writes live.
 //! 2. **Leave.** Every session end saves the difference between the actor's view and the
-//!    seed (written and deleted keys); the last session of the actor also empties the
+//!    seed (written and deleted keys, of every type: sorted sets with their scores, streams
+//!    with their identifiers and counters); the last session of the actor also empties the
 //!    principal's overlay in memory (the state store is the source of truth).
 //!
 //! The actor's server-wide state (`CONFIG SET`, `REPLICAOF`, ACL users and log, persistence
@@ -32,7 +33,9 @@ use base64::Engine as _;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use rsh_profile::{ScopeKey, StateKey, StateStore};
-use rsh_proto_redis::keyspace::{Data, Entry, Store, View, unix_ms};
+use rsh_proto_redis::keyspace::{
+    Collection, CollectionEntry, Data, Entry, Store, StreamData, StreamId, View, unix_ms,
+};
 use rsh_proto_redis::state::{ServerState, SharedState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -69,6 +72,26 @@ enum Saved {
     Hash(Vec<(String, String)>),
     List(Vec<String>),
     Set(Vec<String>),
+    /// Members and scores. A score is text, which holds every number a score can be
+    /// (infinities and `-0` included), where a JSON number cannot.
+    #[serde(rename = "zset")]
+    SortedSet(Vec<(String, String)>),
+    Stream(SavedStream),
+}
+
+/// Field and value pairs, base64.
+type Fields = Vec<(String, String)>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedStream {
+    /// Identifier (milliseconds, sequence), then the entry's fields.
+    entries: Vec<((u64, u64), Fields)>,
+    last_id: (u64, u64),
+    entries_added: u64,
+    max_deleted: (u64, u64),
+    /// Consumer groups: name and last delivered identifier.
+    #[serde(default)]
+    groups: Vec<(String, (u64, u64))>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +117,7 @@ struct Snapshot {
     /// The actor's server-wide state, when it differs from the persona's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     server: Option<ServerState>,
-    /// Changed keys of a type the engine gives no access to (sorted sets, streams).
+    /// Keys left out: each alone holds more than a whole saved keyspace may.
     #[serde(skip)]
     unsaved: usize,
 }
@@ -106,56 +129,132 @@ struct Record {
     chunks: u64,
 }
 
+fn fields_to_saved(fields: &[(Bytes, Bytes)]) -> Fields {
+    fields.iter().map(|(k, v)| (b64(k), b64(v))).collect()
+}
+
+fn fields_from_saved(fields: &[(String, String)]) -> Option<Vec<(Bytes, Bytes)>> {
+    fields
+        .iter()
+        .map(|(k, v)| Some((unb64(k)?, unb64(v)?)))
+        .collect()
+}
+
 fn to_saved(data: &Data) -> Saved {
     match data {
         Data::Str(b) => Saved::Str(b64(b)),
-        Data::Hash(kv) => Saved::Hash(kv.iter().map(|(k, v)| (b64(k), b64(v))).collect()),
+        Data::Hash(kv) => Saved::Hash(fields_to_saved(kv)),
         Data::List(v) => Saved::List(v.iter().map(|x| b64(x)).collect()),
         Data::Set(v) => Saved::Set(v.iter().map(|x| b64(x)).collect()),
     }
 }
 
-fn from_saved(s: &Saved) -> Option<Data> {
-    Some(match s {
-        Saved::Str(b) => Data::Str(unb64(b)?),
-        Saved::Hash(kv) => Data::Hash(
-            kv.iter()
-                .map(|(k, v)| Some((unb64(k)?, unb64(v)?)))
-                .collect::<Option<Vec<_>>>()?,
+fn collection_to_saved(value: &Collection) -> Saved {
+    let id = |id: StreamId| (id.ms, id.seq);
+    match value {
+        Collection::SortedSet(members) => Saved::SortedSet(
+            members
+                .iter()
+                .map(|(member, score)| (b64(member), format!("{score:?}")))
+                .collect(),
         ),
+        Collection::Stream(s) => Saved::Stream(SavedStream {
+            entries: s
+                .entries
+                .iter()
+                .map(|(i, fields)| (id(*i), fields_to_saved(fields)))
+                .collect(),
+            last_id: id(s.last_id),
+            entries_added: s.entries_added,
+            max_deleted: id(s.max_deleted),
+            groups: s
+                .groups
+                .iter()
+                .map(|(name, last)| (b64(name), id(*last)))
+                .collect(),
+        }),
+    }
+}
+
+/// A saved value back in the form the engine takes it.
+#[derive(Clone, Debug, PartialEq)]
+enum Restored {
+    Plain(Data),
+    Collection(Collection),
+}
+
+fn from_saved(s: &Saved) -> Option<Restored> {
+    let id = |(ms, seq): (u64, u64)| StreamId { ms, seq };
+    Some(Restored::Plain(match s {
+        Saved::Str(b) => Data::Str(unb64(b)?),
+        Saved::Hash(kv) => Data::Hash(fields_from_saved(kv)?),
         Saved::List(v) => Data::List(
             v.iter()
                 .map(|x| unb64(x))
                 .collect::<Option<VecDeque<_>>>()?,
         ),
         Saved::Set(v) => Data::Set(v.iter().map(|x| unb64(x)).collect::<Option<Vec<_>>>()?),
-    })
+        Saved::SortedSet(members) => {
+            let members = members
+                .iter()
+                .map(|(member, score)| Some((unb64(member)?, score.parse().ok()?)))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(Restored::Collection(Collection::SortedSet(members)));
+        }
+        Saved::Stream(s) => {
+            let data = StreamData {
+                entries: s
+                    .entries
+                    .iter()
+                    .map(|(i, fields)| Some((id(*i), fields_from_saved(fields)?)))
+                    .collect::<Option<Vec<_>>>()?,
+                last_id: id(s.last_id),
+                entries_added: s.entries_added,
+                max_deleted: id(s.max_deleted),
+                groups: s
+                    .groups
+                    .iter()
+                    .map(|(name, last)| Some((unb64(name)?, id(*last))))
+                    .collect::<Option<Vec<_>>>()?,
+            };
+            return Some(Restored::Collection(Collection::Stream(data)));
+        }
+    }))
 }
 
-/// The actor's changes against the seed.
-fn diff(view: &View<'_>, seed: &View<'_>, databases: u32) -> Snapshot {
+/// The actor's changes against the seed. A sorted set or stream over `max_value` bytes is
+/// counted and left out.
+fn diff(view: &View<'_>, seed: &View<'_>, databases: u32, max_value: usize) -> Snapshot {
     let mut snap = Snapshot::default();
     for db in 0..databases {
         let keys = view.keys(db);
         for k in &keys {
-            let Some(e) = view.get(db, k) else {
-                // Not one the seed already holds as such a type: that one cannot be compared.
-                if seed.get(db, k).is_some() || seed.keys(db).binary_search(k).is_err() {
-                    snap.unsaved = snap.unsaved.saturating_add(1);
+            let (value, expire_at_ms) = match view.get(db, k) {
+                Some(e) => {
+                    let same = seed.get(db, k).is_some_and(|s| {
+                        s.data == e.data && s.expire_at_ms.is_some() == e.expire_at_ms.is_some()
+                    });
+                    if same {
+                        continue;
+                    }
+                    (to_saved(&e.data), e.expire_at_ms)
                 }
-                continue;
+                // A sorted set or a stream: a seed holds none, so it is the actor's.
+                None => match view.export(db, k, max_value) {
+                    Ok(Some(e)) => (collection_to_saved(&e.value), e.expire_at_ms),
+                    Ok(None) => continue,
+                    Err(_) => {
+                        snap.unsaved = snap.unsaved.saturating_add(1);
+                        continue;
+                    }
+                },
             };
-            let same = seed.get(db, k).is_some_and(|s| {
-                s.data == e.data && s.expire_at_ms.is_some() == e.expire_at_ms.is_some()
+            snap.entries.push(SavedEntry {
+                db,
+                key: b64(k),
+                value,
+                expire_at_ms,
             });
-            if !same {
-                snap.entries.push(SavedEntry {
-                    db,
-                    key: b64(k),
-                    value: to_saved(&e.data),
-                    expire_at_ms: e.expire_at_ms,
-                });
-            }
         }
         for k in seed.keys(db) {
             if keys.binary_search(&k).is_err() {
@@ -185,17 +284,25 @@ fn apply(view: &mut View<'_>, snap: &Snapshot, databases: u32) -> bool {
         if e.db >= databases || e.expire_at_ms.is_some_and(|t| t <= now) {
             continue;
         }
-        let (Some(k), Some(data)) = (unb64(&e.key), from_saved(&e.value)) else {
+        let (Some(k), Some(value)) = (unb64(&e.key), from_saved(&e.value)) else {
             complete = false;
             continue;
         };
-        let entry = Entry {
-            data,
-            expire_at_ms: e.expire_at_ms,
+        let expire_at_ms = e.expire_at_ms;
+        let written = match value {
+            Restored::Plain(data) => view.set(e.db, &k, Entry { data, expire_at_ms }).is_ok(),
+            Restored::Collection(value) => view
+                .import(
+                    e.db,
+                    &k,
+                    CollectionEntry {
+                        value,
+                        expire_at_ms,
+                    },
+                )
+                .is_ok(),
         };
-        if view.set(e.db, &k, entry).is_err() {
-            complete = false;
-        }
+        complete &= written;
     }
     complete
 }
@@ -420,9 +527,10 @@ impl ActorKeyspaces {
     /// Leaves a session: saves the actor's changes and, after the actor's last session,
     /// empties its overlay in memory.
     pub async fn leave(&self, ticket: &Ticket, now_ms: u64) -> SaveOutcome {
+        let max = self.spec.max_saved_bytes;
         let mut snap = self.store.with_view(&ticket.key, now_ms, |v| {
             self.seed
-                .with_view("seed", now_ms, |s| diff(v, s, self.databases))
+                .with_view("seed", now_ms, |s| diff(v, s, self.databases, max))
         });
         let server = self.store.shared_state().snapshot(&ticket.scope);
         if server != ServerState::default() {
@@ -453,7 +561,7 @@ impl ActorKeyspaces {
         }
         match tokio::time::timeout(STORE_TIMEOUT, self.save(&ticket.actor, &snap)).await {
             Ok(SaveOutcome::Saved { .. }) if snap.unsaved > 0 => SaveOutcome::Problem(format!(
-                "{} sorted sets or streams are not saved",
+                "{} values over max_saved_bytes are not saved",
                 snap.unsaved
             )),
             Ok(o) => o,
@@ -653,6 +761,11 @@ mod tests {
             .with_view(&t.key, T, |v| assert!(v.get(0, b"a").is_some()));
     }
 
+    fn through_json(saved: &Saved) -> Saved {
+        let text = serde_json::to_vec(saved).unwrap_or_else(|e| panic!("{e}"));
+        serde_json::from_slice(&text).unwrap_or_else(|e| panic!("{e}"))
+    }
+
     #[test]
     fn saved_values_round_trip() {
         for d in [
@@ -660,8 +773,74 @@ mod tests {
             Data::Hash(vec![(Bytes::from_static(b"k"), Bytes::new())]),
             Data::Set(vec![Bytes::from_static(b"m")]),
         ] {
-            assert_eq!(from_saved(&to_saved(&d)), Some(d));
+            let saved = through_json(&to_saved(&d));
+            assert_eq!(from_saved(&saved), Some(Restored::Plain(d)));
         }
         assert_eq!(from_saved(&Saved::Str("%%".into())), None);
+    }
+
+    #[test]
+    fn sorted_sets_and_streams_round_trip_through_json() {
+        let id = |ms, seq| StreamId { ms, seq };
+        let member = |m: &'static [u8], s: f64| (Bytes::from_static(m), s);
+        let zset = Collection::SortedSet(vec![
+            member(b"low", f64::NEG_INFINITY),
+            member(b"negzero", -0.0),
+            member(b"tenth", 0.1),
+            member(b"tiny", 5e-324),
+            member(b"huge", f64::MAX),
+            member(b"\x00\xff", f64::INFINITY),
+        ]);
+        let stream = Collection::Stream(StreamData {
+            entries: vec![(
+                id(u64::MAX, u64::MAX - 1),
+                vec![(Bytes::from_static(b"f"), Bytes::from_static(b"\xff"))],
+            )],
+            last_id: id(u64::MAX, u64::MAX),
+            entries_added: u64::MAX,
+            max_deleted: id(1, 2),
+            groups: vec![(Bytes::from_static(b"g"), id(3, 4))],
+        });
+        for value in [zset, stream] {
+            let saved = through_json(&collection_to_saved(&value));
+            let Some(Restored::Collection(back)) = from_saved(&saved) else {
+                panic!("{saved:?}");
+            };
+            // Debug text tells -0 from 0, which `==` does not.
+            assert_eq!(format!("{back:?}"), format!("{value:?}"));
+        }
+        let bad = Saved::SortedSet(vec![("bQ==".into(), "one".into())]);
+        assert_eq!(from_saved(&bad), None);
+    }
+
+    #[tokio::test]
+    async fn a_value_over_the_saved_bound_is_left_out_and_reported() {
+        let state: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new(
+            Arc::new(rsh_base::SystemEnv::new()),
+            1024,
+        ));
+        let mut ks = spaces(state.clone());
+        ks.spec.max_saved_bytes = 200;
+        let t = ks.enter("x", T).await;
+        ks.store().with_view(&t.key, T, |v| {
+            let zset = |member: String| CollectionEntry {
+                value: Collection::SortedSet(vec![(Bytes::from(member), 1.0)]),
+                expire_at_ms: None,
+            };
+            v.import(0, b"big", zset("m".repeat(300)))
+                .unwrap_or_else(|e| panic!("{e}"));
+            v.import(0, b"small", zset("m".into()))
+                .unwrap_or_else(|e| panic!("{e}"));
+        });
+        assert_eq!(
+            ks.leave(&t, T).await,
+            SaveOutcome::Problem("1 values over max_saved_bytes are not saved".into())
+        );
+        let t = ks.enter("x", T).await;
+        assert_eq!(t.load, LoadOutcome::Loaded { entries: 1 });
+        ks.store().with_view(&t.key, T, |v| {
+            assert!(v.export(0, b"small", 200).is_ok_and(|c| c.is_some()));
+            assert!(v.export(0, b"big", usize::MAX).is_ok_and(|c| c.is_none()));
+        });
     }
 }
