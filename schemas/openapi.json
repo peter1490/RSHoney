@@ -77305,7 +77305,7 @@
                 }
               }
             },
-            "description": "Internal error: `internal`."
+            "description": "Internal error: `internal`, `audit_missing`."
           },
           "503": {
             "content": {
@@ -77315,7 +77315,7 @@
                 }
               }
             },
-            "description": "Unavailable: `unavailable`, `overloaded`, `timeout`.",
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying.",
@@ -77339,7 +77339,7 @@
           "kind": "node",
           "permissions": []
         },
-        "x-rsh-audit": "none",
+        "x-rsh-audit": "write",
         "x-rsh-error-codes": [
           "invalid_json",
           "validation_failed",
@@ -77353,7 +77353,9 @@
           "forbidden",
           "rate_limited",
           "internal",
+          "audit_missing",
           "unavailable",
+          "audit_unavailable",
           "overloaded",
           "timeout"
         ],

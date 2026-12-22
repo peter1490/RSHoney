@@ -355,10 +355,12 @@ pub async fn post_report(
         now.duration_since(c.value.reported_at)
             .is_some_and(|d| d < REPORT_REFRESH)
     });
-    if unchanged && fresh {
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    }
-    if !unchanged {
+    if unchanged {
+        ctx.nothing_to_audit();
+        if fresh {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+    } else {
         ctx.audit_write(
             AuditEvent::object("node_release_report", &node)
                 .action("nodes.content.report")

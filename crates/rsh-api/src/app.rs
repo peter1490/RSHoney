@@ -856,6 +856,12 @@ impl Ctx {
         }
     }
 
+    /// Says that this call of an audited operation changed nothing a record is for (a node
+    /// repeating its report). What does change is recorded with [`Ctx::audit_write`].
+    pub fn nothing_to_audit(&self) {
+        self.req.audited.store(true, Ordering::SeqCst);
+    }
+
     /// Records a change that the very next state write commits (same transaction when the
     /// audit log is [`AuditLog::transactional`] and the write goes to a state repository;
     /// otherwise the record is written now, as [`Ctx::audit`] does). Use it only when nothing

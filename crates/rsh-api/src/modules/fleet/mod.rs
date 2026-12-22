@@ -1472,10 +1472,7 @@ fn delivery_routes(r: &mut Registrar) {
                  differs from the node's last one is audited (`nodes.content.report`).",
             )
             .body::<NodeReport>()
-            .no_content("Recorded.")
-            // Like the node pulls: a node that only says it is still there changes nothing
-            // to record. The handler audits what did change.
-            .no_audit(),
+            .no_content("Recorded."),
         delivery::post_report,
     );
     r.add(
