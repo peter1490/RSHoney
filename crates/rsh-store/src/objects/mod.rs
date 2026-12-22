@@ -44,9 +44,11 @@ pub use s3::S3ObjectStore;
 pub const OBJECTS_DIR: &str = "sha256/";
 /// Directory of in-flight uploads whose digest is not known yet.
 pub const STAGING_DIR: &str = "staging/";
-/// Directory of the markers of objects offered again while they were already stored
-/// ([`ObjectStoreExt::seen_again`]); captures bucket only.
-pub const SEEN_DIR: &str = "seen/";
+/// Suffix, on the key of an object, of the mark that it was offered again while it was already
+/// stored ([`ObjectStoreExt::seen_again`]); captures bucket only. The mark is next to its
+/// object so that whoever may write the object may write it; [`digest_from_key`] reads no
+/// digest from such a key, so no listing takes it for an object.
+pub const SEEN_SUFFIX: &str = ".seen";
 
 /// A stream of object bytes. Streams returned by [`ObjectStoreExt::get_stream`] verify the
 /// digest: the last item is an `Err(StoreError::Integrity)` when the bytes do not match, so a

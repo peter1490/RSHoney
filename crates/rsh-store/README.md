@@ -350,9 +350,11 @@ These are the interpretations, and they are assumptions:
   - Nothing is deleted while a recording more than a day old is not listed. After 7 days it is
     `unreadable`; every digest its bytes show is recorded, so nothing it may hold goes.
   - An object written before registration began, or written or offered again less than 7 days
-    ago, stays. The S3 and memory stores mark an upload they skip (`seen/` keys,
-    `ObjectStoreExt::seen_again`). Farm nodes must be built with this crate for the mark to
-    exist. A delete that lands between an uploader's mark and its second look is the window
+    ago, stays. The S3 and memory stores mark an upload they skip
+    (`ObjectStoreExt::seen_again`; in S3 a `<object key>.seen` key, so that the farm's
+    `sha256/*` right covers it, and no listing reads it as an object). Farm nodes must be
+    built with this crate for the mark to exist. On a versioned or object-locked bucket each
+    re-offer adds a version of the mark, and no rule here removes old ones. A delete that lands between an uploader's mark and its second look is the window
     left: the uploader then writes the object again.
   - `set_case_legal_hold` lists and locks the recordings of a case's sessions and reports how
     many are not listed. `erase_source` removes the source's recordings, those of held cases

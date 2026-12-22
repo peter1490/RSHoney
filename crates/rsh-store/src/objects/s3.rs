@@ -30,7 +30,7 @@ use super::lifecycle::{
 };
 use super::{
     ByteStream, MAX_VERSIONS, OBJECTS_DIR, ObjectInfo, ObjectKind, ObjectStoreExt, ObjectVersion,
-    PutOptions, SEEN_DIR, STAGING_DIR, collect_bounded, digest_from_key, len_u64, object_key,
+    PutOptions, SEEN_SUFFIX, STAGING_DIR, collect_bounded, digest_from_key, len_u64, object_key,
     verifying,
 };
 use crate::config::{ObjectLockMode, S3Config, SseConfig};
@@ -473,9 +473,7 @@ impl S3ObjectStore {
 
     /// The key of the marker of [`ObjectStoreExt::seen_again`].
     fn seen_key(&self, sha256: &Sha256Digest) -> String {
-        let hex = sha256.to_hex();
-        let fan = hex.get(..2).unwrap_or_default();
-        format!("{}{SEEN_DIR}{fan}/{hex}", self.shared.cfg.key_prefix)
+        format!("{}{SEEN_SUFFIX}", self.key(sha256))
     }
 
     /// Called when a capture is offered that the store already holds. Says so before the
