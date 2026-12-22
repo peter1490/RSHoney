@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -46,6 +47,8 @@ pub struct MemoryObjects {
     env: Arc<dyn Env>,
     /// The retention last applied (the double has no rules of its own).
     retention: Mutex<Option<RetentionPolicy>>,
+    /// Refuses retention rules, to test what happens when a bucket does.
+    refusing: AtomicBool,
 }
 
 impl std::fmt::Debug for MemoryObjects {
@@ -72,7 +75,14 @@ impl MemoryObjects {
             limits,
             env,
             retention: Mutex::new(None),
+            refusing: AtomicBool::new(false),
         }
+    }
+
+    /// Makes [`apply_retention`](ObjectStoreExt::apply_retention) fail while `on`, as a
+    /// bucket that stopped answering would.
+    pub fn refuse_retention(&self, on: bool) {
+        self.refusing.store(on, Ordering::SeqCst);
     }
 
     /// Total bytes held.
@@ -199,6 +209,9 @@ impl ObjectStoreExt for MemoryObjects {
     ) -> BoxFuture<'a, StoreResult<()>> {
         Box::pin(async move {
             policy.validate().map_err(StoreError::invalid)?;
+            if self.refusing.load(Ordering::SeqCst) {
+                return Err(StoreError::invalid("the bucket refuses these rules"));
+            }
             *self.retention.lock() = Some(policy.clone());
             Ok(())
         })

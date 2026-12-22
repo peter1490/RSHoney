@@ -10,6 +10,7 @@ use super::docker::{clickhouse, stack_lock, wait_until};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use common::Harness;
 use http::{Method, StatusCode};
 use rsh_api::ApiConfig;
@@ -22,18 +23,20 @@ use rsh_api::modules::admin::settings::{
     CURRENT, RetentionApplier, RetentionCounts, RetentionGuard, RetentionPassView, RetentionRecord,
     RetentionSettings, Shield,
 };
+use rsh_api::modules::cases::model::Case as ApiCase;
 use rsh_api::modules::detection::alerts::Alert;
 use rsh_api::store::Repository;
 use rsh_base::{Env, SystemEnv, TestEnv};
 use rsh_core::event::{Dataset, Event, SessionBlock};
 use rsh_core::ids::Id;
-use rsh_core::{AlertId, CaseId, SessionId, Severity, Timestamp};
+use rsh_core::{AlertId, CaseId, SessionId, Severity, Sha256Digest, Timestamp};
 use rsh_store::RetentionPolicy;
 use rsh_store::config::QueryLimits;
-use rsh_store::events::{DeleteRequest, EventBatch, Filter, TimeRange};
-use rsh_store::objects::MemoryObjects;
+use rsh_store::events::{DeleteRequest, EventBatch, Filter, MemoryEventStore, TimeRange};
+use rsh_store::objects::{MemoryObjects, ObjectKind};
 use rsh_store::state::model::{
-    Case, CaseItem, CaseItemKind, CaseStatus, Honeytoken, TokenState, TokenTrip as TripRow,
+    Case, CaseItem, CaseItemKind, CaseStatus, Honeytoken, ObjectRecord, TokenState,
+    TokenTrip as TripRow,
 };
 use rsh_store::state::{MemoryStateStore, StateStoreExt};
 use serde_json::{Value, json};
@@ -1438,4 +1441,188 @@ async fn clickhouse_takes_no_rule_before_the_answer_and_no_shorter_one_before_th
     assert!(gone, "{} events left", w.events().await);
     drop(w);
     drop(ch);
+}
+
+impl World {
+    /// The capture of `session`, tagged for expiry, known to the state store.
+    async fn capture(&self, session: SessionId) -> Sha256Digest {
+        let captures = self.backend.buckets().captures.clone();
+        let stored = captures.put(Bytes::from_static(b"pcap")).await.unwrap();
+        captures.set_expirable(&stored.sha256, true).await.unwrap();
+        let record = ObjectRecord {
+            id: Id::generate(self.env.as_ref()),
+            kind: ObjectKind::Capture,
+            sha256: stored.sha256.to_hex(),
+            size: i64::try_from(stored.size).unwrap(),
+            session_id: Some(session.to_string()),
+            severity: None,
+            flagged: false,
+            legal_hold: false,
+            source_ip: None,
+        };
+        let state = self.backend.shared().state().clone();
+        state.create("test", &record).await.unwrap();
+        stored.sha256
+    }
+
+    /// Whether the object is tagged for expiry, and whether it is held.
+    async fn marks(&self, sha: &Sha256Digest) -> (bool, bool) {
+        let captures = self.backend.buckets().captures.clone();
+        (
+            captures.expirable(sha).await.unwrap(),
+            captures.legal_hold(sha).await.unwrap(),
+        )
+    }
+
+    /// Holds `case` as `ada`.
+    async fn hold(&self, case: &str) {
+        let ada = self.h.token("ada", &["admin"]);
+        let path = format!("/api/v1/cases/{case}/legal-hold");
+        let r = self
+            .h
+            .post(&path, &ada, json!({"reason": "police complaint"}))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+
+    /// Attaches `session` to `case`.
+    async fn attach(&self, case: &str, session: SessionId) {
+        let ana = self.h.token("ana", &["analyst"]);
+        let path = format!("/api/v1/cases/{case}/items");
+        let item = json!({"kind": "session", "ref_id": session});
+        let r = self.h.post(&path, &ana, item).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    }
+}
+
+#[tokio::test]
+async fn the_files_of_an_item_are_protected_before_the_item_is_answered() {
+    let w = world().await;
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(0, "recent", session).await;
+    let sha = w.capture(session).await;
+    let case = case_with(&w, &[]).await;
+    w.attach(&case, session).await;
+    assert_eq!(w.marks(&sha).await, (false, false));
+    // Held: a new item's files are held with it, with no pass in between.
+    let other: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(0, "more", other).await;
+    let held = case_with(&w, &[]).await;
+    w.hold(&held).await;
+    let captures = w.backend.buckets().captures.clone();
+    captures.set_expirable(&sha, true).await.unwrap();
+    w.attach(&held, session).await;
+    assert_eq!(w.marks(&sha).await, (false, true));
+}
+
+/// Releases the stored objects, then edits the case, so that the release cannot be stored.
+struct Raced {
+    inner: Arc<StoreRetention>,
+    cases: std::sync::OnceLock<Arc<dyn Repository<ApiCase>>>,
+}
+
+impl RetentionGuard for Raced {
+    fn baseline(&self) -> RetentionSettings {
+        RetentionGuard::baseline(self.inner.as_ref())
+    }
+
+    fn shield(&self) -> rsh_base::BoxFuture<'_, Result<Shield, String>> {
+        self.inner.shield()
+    }
+
+    fn cover(&self, case: CaseId) -> rsh_base::BoxFuture<'_, Result<(), String>> {
+        self.inner.cover(case)
+    }
+
+    fn unmark(&self, case: CaseId) -> rsh_base::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.inner.unmark(case).await?;
+            let repo = self.cases.get().unwrap();
+            let key = case.to_string();
+            let found = repo.get(&key).await.unwrap().unwrap();
+            let mut edited = found.value;
+            edited.tags.insert("meanwhile".into());
+            repo.update(&key, found.revision, edited).await.unwrap();
+            Ok(())
+        })
+    }
+
+    fn preview<'a>(
+        &'a self,
+        s: &'a RetentionSettings,
+    ) -> rsh_base::BoxFuture<'a, Result<RetentionCounts, String>> {
+        self.inner.preview(s)
+    }
+
+    fn last_pass(&self) -> rsh_base::BoxFuture<'_, Result<Option<RetentionPassView>, String>> {
+        self.inner.last_pass()
+    }
+}
+
+#[tokio::test]
+async fn a_release_that_is_not_recorded_puts_the_object_holds_back() {
+    let mut slot = None;
+    let w = world_of(|r| {
+        let guard = Arc::new(Raced {
+            inner: r.clone(),
+            cases: std::sync::OnceLock::new(),
+        });
+        slot = Some(guard.clone());
+        (Some(r), guard)
+    })
+    .await;
+    let guard = slot.unwrap();
+    let cases = w.h.app.port::<dyn Repository<ApiCase>>().unwrap();
+    assert!(guard.cases.set(cases).is_ok());
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(0, "recent", session).await;
+    let sha = w.capture(session).await;
+    let case = case_with(&w, &[]).await;
+    w.attach(&case, session).await;
+    w.hold(&case).await;
+    assert_eq!(w.marks(&sha).await, (false, true));
+
+    let r = release(&w, &case).await;
+    assert!(!r.status.is_success(), "{}", r.text());
+    let ana = w.h.token("ana", &["analyst"]);
+    let r = w.h.get(&format!("/api/v1/cases/{case}"), &ana).await;
+    assert!(r.json.get("legal_hold").is_some(), "{}", r.text());
+    assert_eq!(w.marks(&sha).await, (false, true));
+}
+
+#[tokio::test]
+async fn a_bucket_that_refuses_the_rules_leaves_the_events_table_alone() {
+    let env = Arc::new(TestEnv::new(common::START, 9));
+    let captures = Arc::new(MemoryObjects::new(env.clone()));
+    let bucket = || Arc::new(MemoryObjects::new(env.clone()));
+    let buckets = Buckets {
+        captures: captures.clone(),
+        artifacts: bucket(),
+        samples: bucket(),
+        profiles: bucket(),
+    };
+    let limits = QueryLimits::default();
+    let events = Arc::new(MemoryEventStore::new(env.clone(), limits, 1000));
+    let backend = Arc::new(StoreBackend::new(
+        Arc::new(MemoryStateStore::new(env.clone())),
+        events,
+        limits,
+        buckets,
+        env.clone(),
+        BackendLimits::default(),
+    ));
+    let w = world_on(env, backend, |r| (Some(r.clone()), r)).await;
+    let ada = w.h.token("ada", &["admin"]);
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.pass(&lease).await.unwrap();
+    assert!(holds_rules(&w, &RetentionPolicy::default()).await);
+
+    captures.refuse_retention(true);
+    let r = put(&w, &ada, |s| s["events_total_days"] = json!(500)).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert!(holds_rules(&w, &RetentionPolicy::default()).await);
+    captures.refuse_retention(false);
+    let r = put(&w, &ada, |s| s["events_total_days"] = json!(500)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }

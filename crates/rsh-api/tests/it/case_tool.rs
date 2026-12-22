@@ -354,6 +354,8 @@ type Meanwhile = Box<dyn FnOnce() -> rsh_base::BoxFuture<'static, ()> + Send>;
 struct Slow {
     inner: MemoryCaseTool,
     meanwhile: Mutex<Vec<Meanwhile>>,
+    /// Takes no comment for now.
+    muted: AtomicBool,
 }
 
 impl CaseToolSync for Slow {
@@ -392,6 +394,9 @@ impl CaseToolSync for Slow {
         k: &'a str,
         i: &'a CaseItem,
     ) -> rsh_base::BoxFuture<'a, Result<bool, String>> {
+        if self.muted.load(Ordering::SeqCst) {
+            return Box::pin(async { Ok(false) });
+        }
         self.inner.comment(k, i)
     }
 }
@@ -601,4 +606,72 @@ async fn a_closure_from_the_tool_is_dated_and_a_reopening_protects_the_evidence_
     assert_eq!(r.json["status"], "investigating", "{}", r.text());
     assert!(r.json.get("retain_until").is_none(), "{}", r.text());
     assert_eq!(*guard.calls.lock().unwrap(), ["shield", "cover"]);
+}
+
+#[tokio::test]
+async fn a_note_sent_for_a_change_that_was_not_stored_is_not_sent_again() {
+    let tool = Arc::new(Slow::default());
+    let guard = Arc::new(Guard::default());
+    let ports: (Arc<dyn CaseToolSync>, Arc<dyn RetentionGuard>) = (tool.clone(), guard.clone());
+    let h = Harness::build(relaxed(), move |b| {
+        b.with_port::<dyn CaseToolSync>(ports.0)
+            .with_port::<dyn RetentionGuard>(ports.1)
+    })
+    .await;
+    let (id, key) = linked(&h, "x").await;
+    let ann = h.token("ann", &["analyst"]);
+    let case = format!("/api/v1/cases/{id}");
+    let theirs = |status| {
+        h.env.advance(Duration::from_secs(60));
+        let now = common::env_now(h.env.as_ref());
+        tool.inner.edit_remote(&key, Some(status), None, now);
+        h.env.advance(Duration::from_secs(60));
+    };
+    // A note that has not gone when the tool closes the case.
+    tool.muted.store(true, Ordering::SeqCst);
+    let note = json!({"kind": "note", "text": "seen"});
+    let r = h.post(&format!("{case}/items"), &ann, note).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    theirs(CaseStatus::Closed);
+    assert_eq!(poll(h.app.state()).await.unwrap().failed, 0);
+    assert!(tool.inner.comment_texts(&key).is_empty());
+    tool.muted.store(false, Ordering::SeqCst);
+
+    // The tool reopens the case; the note goes, and the reopening cannot be stored.
+    theirs(CaseStatus::Investigating);
+    guard.down.store(true, Ordering::SeqCst);
+    assert_eq!(poll(h.app.state()).await.unwrap().failed, 1);
+    assert_eq!(tool.inner.comment_texts(&key), ["seen"]);
+    assert_eq!(h.get(&case, &ann).await.json["status"], "closed");
+    guard.down.store(false, Ordering::SeqCst);
+    h.env.advance(Duration::from_secs(60));
+    assert_eq!(poll(h.app.state()).await.unwrap().failed, 0);
+    assert_eq!(h.get(&case, &ann).await.json["status"], "investigating");
+    assert_eq!(tool.inner.comment_texts(&key), ["seen"]);
+}
+
+#[tokio::test]
+async fn an_edit_made_while_a_case_was_synchronised_goes_with_the_next_pass() {
+    let (tool, h) = slow().await;
+    let (id, key) = linked(&h, "old title").await;
+    h.env.advance(Duration::from_secs(60));
+    let repo = h.app.port::<dyn Repository<Case>>().unwrap();
+    let (edited, env) = (id.clone(), h.env.clone());
+    tool.meanwhile.lock().unwrap().push(Box::new(move || {
+        Box::pin(async move {
+            let v = repo.get(&edited).await.unwrap().unwrap();
+            let mut c = v.value;
+            c.title = "new title".into();
+            c.updated_at = common::env_now(env.as_ref());
+            repo.update(&edited, v.revision, c).await.unwrap();
+        })
+    }));
+    let ann = h.token("ann", &["analyst"]);
+    let sync = format!("/api/v1/cases/{id}/sync");
+    let r = h.call(Method::POST, &sync, Some(&ann), None).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    assert_eq!(tool.inner.pushed(&key).unwrap().title, "old title");
+    h.env.advance(Duration::from_secs(60));
+    assert_eq!(poll(h.app.state()).await.unwrap().synchronised, 1);
+    assert_eq!(tool.inner.pushed(&key).unwrap().title, "new title");
 }
