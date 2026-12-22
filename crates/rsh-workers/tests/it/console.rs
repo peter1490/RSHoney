@@ -738,15 +738,12 @@ fn about(rx: &sp::Receiver, rule: &str) -> usize {
         .count()
 }
 
-async fn report(console: &Console) -> RunReport {
+/// What the alert lane last reported; `None` until a report has reached the store.
+async fn report(console: &Console) -> Option<RunReport> {
     let key = format!("{}-0", console.feed.instance());
     let docs: &dyn ActorStateStore = console.docs.as_ref();
-    let body = docs
-        .get(REPORT_NAMESPACE, &key)
-        .await
-        .expect("read")
-        .expect("reported");
-    serde_json::from_slice(&body).expect("report")
+    let body = docs.get(REPORT_NAMESPACE, &key).await.expect("read")?;
+    Some(serde_json::from_slice(&body).expect("report"))
 }
 
 const INTERNAL: &str = "crit.internal-decoy";
@@ -818,14 +815,18 @@ async fn a_route_decides_what_its_destination_gets() {
         "{:?}",
         decisions(&h)
     );
-    // The engine says where alerts can be delivered.
-    assert_eq!(
-        report(&console).await.channels,
-        std::collections::BTreeMap::from([
-            ("all".to_owned(), "webhook".to_owned()),
-            ("soc-hook".to_owned(), "webhook".to_owned()),
-        ])
-    );
+    // The engine says where alerts can be delivered (the report is written behind the lane).
+    let both = std::collections::BTreeMap::from([
+        ("all".to_owned(), "webhook".to_owned()),
+        ("soc-hook".to_owned(), "webhook".to_owned()),
+    ]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while report(&console).await.is_none_or(|r| r.channels != both) {
+        assert!(Instant::now() < deadline, "the destinations are not said");
+        env.advance(Duration::from_secs(6));
+        h.tick().await.expect("tick");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
     h.finish().await.expect("stopped");
 }
 
@@ -963,12 +964,7 @@ fn small_console(env: &Arc<TestEnv>, max_records: usize) -> Console {
 
 /// What the alert lane last reported as refused.
 async fn refused_report(console: &Console) -> Option<String> {
-    let key = format!("{}-0", console.feed.instance());
-    let docs: &dyn ActorStateStore = console.docs.as_ref();
-    let body = docs.get(REPORT_NAMESPACE, &key).await.expect("read")?;
-    serde_json::from_slice::<RunReport>(&body)
-        .expect("report")
-        .refused
+    report(console).await?.refused
 }
 
 /// Ticks until the report says `what` (`None`: that nothing is refused).

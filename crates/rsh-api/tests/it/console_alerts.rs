@@ -5,9 +5,10 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::{Method, StatusCode};
+use rsh_alert::console::{REPORT_NAMESPACE, RunReport};
 use rsh_api::backend::objects::{Bucket, Buckets};
 use rsh_api::backend::{BackendLimits, StoreBackend};
 use rsh_api::modules::detection::rules::AlertRule;
@@ -209,6 +210,38 @@ impl Instance {
         self.pipeline.checkpoint().await.expect("checkpoint");
     }
 
+    /// Ticks until `seen` says so. A report is written behind the lane, so it can reach the
+    /// store after the tick that asked for it.
+    async fn until(&self, what: &str, mut seen: impl AsyncFnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !seen().await {
+            assert!(Instant::now() < deadline, "never seen: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            self.pipeline.tick().await.expect("tick");
+            self.pipeline.checkpoint().await.expect("checkpoint");
+        }
+    }
+
+    /// Ticks until the API says that `path` is enforced.
+    async fn until_enforced(&self, world: &World, path: &str) {
+        self.until(path, async || world.enforced(path).await).await;
+    }
+
+    /// Ticks until this instance's own report lists the login rule as stored: what a check
+    /// that it is *not* enforced needs, to be about this instance's reload.
+    async fn until_it_reports_the_rule(&self, world: &World) {
+        let r = world.h.get(LOGIN, &world.det()).await;
+        let stored = r.json["meta"]["revision"].as_u64().expect("revision");
+        let key = format!("{}-0", self.feed.instance());
+        self.until("its report of the rule", async || {
+            let docs: &dyn ActorStateStore = world.docs.as_ref();
+            let body = docs.get(REPORT_NAMESPACE, &key).await.expect("read");
+            body.and_then(|b| serde_json::from_slice::<RunReport>(&b).ok())
+                .is_some_and(|r| r.rules.get("console.login") == Some(&stored))
+        })
+        .await;
+    }
+
     /// The addresses of the alerts of `rule` raised so far (the title ends with the address).
     fn alerted(&self, rule: &str) -> Vec<String> {
         self.pipeline
@@ -248,14 +281,14 @@ async fn scenario(state: Arc<dyn StateStore>, docs: Arc<dyn CasActorStateStore>)
     world.post(RULES, rule(1, true)).await;
     assert!(!world.enforced(LOGIN).await);
     a.reload().await;
-    assert!(world.enforced(LOGIN).await);
+    a.until_enforced(&world, LOGIN).await;
     assert!(a.alerts_on(&world, "45.33.32.1", &decoy).await);
 
     // Disabled, it stops.
     world.put(LOGIN, rule(2, false)).await;
     assert!(!world.enforced(LOGIN).await);
     a.reload().await;
-    assert!(world.enforced(LOGIN).await);
+    a.until_enforced(&world, LOGIN).await;
     assert!(!a.alerts_on(&world, "45.33.32.2", &decoy).await);
     world.put(LOGIN, rule(3, true)).await;
     a.reload().await;
@@ -388,7 +421,7 @@ async fn routes_and_lists(world: &World, a: &mut Instance, decoy: &str) {
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     a.reload().await;
-    assert!(world.enforced(LOGIN).await);
+    a.until_enforced(world, LOGIN).await;
     let lists = a.feed.lists();
     let now = world.now().unix_millis();
     let scanner = lists
@@ -425,12 +458,13 @@ async fn refused_rule(world: &World, a: &mut Instance, decoy: &str) {
         .await
         .expect("insert");
     a.reload().await;
+    a.until_enforced(world, LOGIN).await;
     assert!(
         !world
             .enforced("/api/v1/detection/rules/console.broken")
-            .await
+            .await,
+        "the last good set stays"
     );
-    assert!(world.enforced(LOGIN).await, "the last good set stays");
     assert!(a.alerts_on(world, "45.33.32.7", decoy).await);
     let stored = rules
         .get("console.broken")
@@ -447,16 +481,19 @@ async fn refused_rule(world: &World, a: &mut Instance, decoy: &str) {
 /// With two instances, a rule is enforced only once both run it.
 async fn two_instances(world: &World, a: Instance) {
     let b = world.instance().await;
+    b.until_it_reports_the_rule(world).await;
     a.reload().await;
-    assert!(world.enforced(LOGIN).await);
+    a.until_enforced(world, LOGIN).await;
     world.put(LOGIN, rule(4, true)).await;
     a.reload().await;
+    a.until_it_reports_the_rule(world).await;
     assert!(!world.enforced(LOGIN).await, "the second instance lags");
     b.reload().await;
-    assert!(world.enforced(LOGIN).await);
+    b.until_enforced(world, LOGIN).await;
     // A stopped instance no longer counts.
     world.put(LOGIN, rule(5, true)).await;
     a.reload().await;
+    a.until_it_reports_the_rule(world).await;
     assert!(!world.enforced(LOGIN).await);
     b.pipeline.finish().await.expect("stopped");
     assert!(world.enforced(LOGIN).await);
