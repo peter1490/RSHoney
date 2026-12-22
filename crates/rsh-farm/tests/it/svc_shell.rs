@@ -1067,11 +1067,27 @@ fn arbitrary_bytes_never_panic_and_every_session_ends() {
 
 /// The farm with the SSH surface alone, its engine persona given `limits`.
 async fn ssh_farm_with(limits: &str) -> (Farm, tempfile::TempDir) {
+    ssh_farm_storing(limits, 8 << 20).await
+}
+
+/// [`ssh_farm_with`], a session of which stores `max_session_bytes` of content.
+async fn ssh_farm_storing(limits: &str, max_session_bytes: u64) -> (Farm, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let shared = crate_dir().join("../rsh-proto-ssh/tests/fixtures/illustrative-modern.yaml");
     let text = std::fs::read_to_string(shared).unwrap_or_else(|e| panic!("{e}"));
+    // Channel numbers are given again, as the captured server gives them.
+    let numbered = "connection:\n  channel_numbering: lowest_free\n";
+    assert!(text.contains("connection:\n"), "the fixture changed");
+    let text = text.replacen("connection:\n", numbered, 1);
     let persona = dir.path().join("persona.yaml");
     std::fs::write(&persona, format!("{text}{limits}")).unwrap_or_else(|e| panic!("{e}"));
+    let text = std::fs::read_to_string(fixtures().join("illustrative-ssh.yaml"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let stored = "max_session_bytes: 8388608";
+    assert!(text.contains(stored), "the fixture changed");
+    let descriptor = dir.path().join("ssh.yaml");
+    let text = text.replace(stored, &format!("max_session_bytes: {max_session_bytes}"));
+    std::fs::write(&descriptor, text).unwrap_or_else(|e| panic!("{e}"));
     let farm = Farm::start(FarmOpts {
         configure: Some(Box::new(move |c: &mut NodeConfig, _| {
             shell_catalog(c);
@@ -1080,6 +1096,11 @@ async fn ssh_farm_with(limits: &str) -> (Farm, tempfile::TempDir) {
                 .entry("ssh-persona".to_owned())
                 .or_default()
                 .insert("illustrative-modern".to_owned(), persona);
+            c.catalog
+                .descriptors
+                .entry("ssh".to_owned())
+                .or_default()
+                .insert(PROFILE_NAME.to_owned(), descriptor);
         })),
         decoys_from: Some(Box::new(|f: &Fleet| {
             vec![f.decoy_with(&f.decoy, DECOY_IP, vec![surface(SSH_PORT, "ssh")])]
@@ -1230,4 +1251,76 @@ async fn an_upload_whose_client_does_not_wait_is_written_whole() {
         .count();
     assert_eq!(whole, CLIENTS);
     farm.stop().await;
+}
+
+/// A channel number given again is a new channel's: what is sent on it is not the input of
+/// the command that had the number before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_channel_number_given_again_does_not_feed_the_command_before() {
+    let (mut farm, _dir) = ssh_farm_with("").await;
+    let (mut probe, peers) = probed(&farm, 1).await;
+    start_exec(&mut probe, peers[0], "true").await;
+    probe
+        .recv_until(&[msg::CHANNEL_CLOSE], Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|| panic!("`true` did not end"));
+    send(&mut probe, &build::close(peers[0])).await;
+    send(&mut probe, &build::open_session(1, 2_097_152, 32_768)).await;
+    let open = probe
+        .recv_until(&[msg::CHANNEL_OPEN_CONFIRMATION], Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|| panic!("no channel"));
+    let again = u32::from_be_bytes([open[5], open[6], open[7], open[8]]);
+    assert_eq!(again, peers[0], "the number is given again");
+    send(
+        &mut probe,
+        &build::channel_request(again, "shell", true, &[]),
+    )
+    .await;
+    send(&mut probe, &build::data(again, b"echo again\n")).await;
+    send(&mut probe, &build::eof(again)).await;
+    let _ = probe
+        .recv_idle(Duration::from_millis(500), Duration::from_secs(5))
+        .await;
+    probe.shutdown().await;
+    let events = farm.wait_summaries(1).await;
+    assert_eq!(total(&events, "/rshoney/ssh/refused_bytes"), 0);
+    assert_eq!(total(&events, "/rshoney/ssh/input_bytes"), 0);
+    farm.stop().await;
+}
+
+/// What of an input is not kept is said to be cut: past `capture.max_file_bytes`, and when
+/// the session may store no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn input_that_is_not_kept_whole_is_flagged() {
+    for (stored, sent, kept) in [(8 << 20, 1_200_000, Some(1 << 20)), (1000, 5000, None)] {
+        let (mut farm, _dir) = ssh_farm_storing("", stored).await;
+        let (mut probe, peers) = probed(&farm, 1).await;
+        start_exec(&mut probe, peers[0], "wc -c").await;
+        for part in vec![b'x'; sent].chunks(16 * 1024) {
+            send(&mut probe, &build::data(peers[0], part)).await;
+        }
+        send(&mut probe, &build::eof(peers[0])).await;
+        let _ = probe
+            .recv_idle(Duration::from_millis(500), Duration::from_secs(5))
+            .await;
+        probe.shutdown().await;
+        let events = farm.wait_summaries(1).await;
+        let input = events
+            .iter()
+            .find(|e| e.pointer("/rshoney/ssh/input_bytes").is_some())
+            .unwrap_or_else(|| panic!("no input event"));
+        assert_eq!(total(&events, "/rshoney/ssh/input_bytes"), sent as u64);
+        assert_eq!(
+            input
+                .pointer("/rshoney/ssh/input_data/size")
+                .and_then(serde_json::Value::as_u64),
+            kept
+        );
+        assert_eq!(
+            input.pointer("/rshoney/ssh/input_truncated"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        farm.stop().await;
+    }
 }

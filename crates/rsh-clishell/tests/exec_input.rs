@@ -876,31 +876,29 @@ async fn an_endless_input_is_not_read_without_end() {
     assert!(endless.sent < 1 << 22, "{} bytes read", endless.sent);
 }
 
-/// The work of reading a script is charged, whatever its lines do.
+/// The work of reading a script is charged, whether its lines are commands to run or one
+/// that never ends.
 #[tokio::test]
 async fn a_script_without_end_spends_the_work_budget() {
     let limits = Limits {
         max_line_work: 100_000,
         ..Limits::default()
     };
-    let mut s = session_with(
-        SessionOptions {
+    for block in [&[b'\n'; 1024], &[b'x'; 1024]] {
+        let options = SessionOptions {
             pty: None,
             skip_delays: true,
             window: None,
-        },
-        limits,
-    );
-    let mut endless = Endless {
-        block: &[b'\n'; 1024],
-        sent: 0,
-    };
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let result = s
-        .exec_with_input(b"sh", &mut endless, &mut out, &mut err)
-        .await;
-    assert_eq!(result.exit_status, 137);
-    assert!(endless.sent < 1 << 20, "{} bytes read", endless.sent);
+        };
+        let mut s = session_with(options, limits.clone());
+        let mut endless = Endless { block, sent: 0 };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = s
+            .exec_with_input(b"sh", &mut endless, &mut out, &mut err)
+            .await;
+        assert_eq!(result.exit_status, 137);
+        assert!(endless.sent < 1 << 20, "{} bytes read", endless.sent);
+    }
 }
 
 /// A job put in the background does not read the client's input (as on the reference).
