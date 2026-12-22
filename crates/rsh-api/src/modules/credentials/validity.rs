@@ -557,6 +557,8 @@ pub(super) async fn approve(
     let cur = decidable(&ctx, &if_match, id).await?;
     let comment = clip_comment(d.comment)?;
     settings(&ctx)?.require_enabled()?;
+    // Before the approval is decided: without a checker the request stays as it is.
+    ctx.port::<dyn ValidityChecker>()?;
     let Some(aid) = cur.value.approval_id else {
         // A request filed before checks were platform approvals: decided here.
         let me = ctx.principal().id.clone();

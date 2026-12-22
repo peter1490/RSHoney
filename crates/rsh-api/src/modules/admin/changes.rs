@@ -376,6 +376,17 @@ impl ApprovalExecutor for AdminChangeExecutor {
             if current_revision(ctx, &c).await? != Some(request.object_revision) {
                 return Err(stale());
             }
+            // Before the trail says it is being executed: the adapter may be gone since the
+            // request was approved.
+            match &c {
+                AdminChange::SsoSettings { .. } => {
+                    ctx.port::<dyn SsoApplier>()?;
+                }
+                AdminChange::Retention { .. } => {
+                    ctx.port::<dyn RetentionApplier>()?;
+                }
+                AdminChange::AuditForwarding { .. } => {}
+            }
             let (okind, oid) = c.object();
             let detail = match &c {
                 AdminChange::SsoSettings { settings } => {
