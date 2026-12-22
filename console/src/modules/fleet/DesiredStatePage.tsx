@@ -117,7 +117,7 @@ export function DesiredStatePage() {
                   ? ([
                       [
                         'Leaving nodes',
-                        'A leaving:<node> document tells a deleted or retired farm node to stop. Fleet health says whether it has.',
+                        'A leaving:<node> document tells a deleted or retired farm node to stop. Fleet health lists it while it may still run; a row that went is not a machine that stopped.',
                       ],
                     ] as [string, string][])
                   : []),

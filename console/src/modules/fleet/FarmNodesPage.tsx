@@ -41,7 +41,7 @@ import { FleetListView, useFleetListState } from './FleetList';
 import { CredentialList, IssueFarmNodeCredential } from './NodeCredentials';
 import { KillListBanner, LeavingStanding, NodeContentDetail } from './NodeContent';
 import { FleetNav, NodeHealthBadge, NodeStateBadge, styles } from './ui';
-import { NODE_STATES, NODE_STATE_LABEL } from './vocab';
+import { LEAVING_UNTIL, NODE_STATES, NODE_STATE_LABEL } from './vocab';
 import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'name', desc: false };
@@ -196,7 +196,7 @@ function FarmNodeDialog({
           title: `${body.name} saved`,
           description:
             body.state === 'retired'
-              ? 'A node that used a credential is told to stop and is listed as leaving on Fleet health until it says it stopped.'
+              ? `A node that used a credential is told to stop. ${LEAVING_UNTIL}`
               : 'A change of state is published at once, and this answer does not say whether that worked. Fleet health shows what the node applied.',
           tone: 'warning',
           durationMs: 0,
@@ -471,14 +471,13 @@ export function FarmNodePage() {
       {open === 'delete' && (
         <ConfirmDialog
           title={`Delete ${n.name}`}
-          description="A node that used a credential is told to stop first. It is listed as leaving on Fleet health until it says it stopped; one that never answers keeps its credential until that expires or is revoked. Twins it hosts are lost: retire or drain it first."
+          description={`A node that used a credential is told to stop first. ${LEAVING_UNTIL} One that never answers keeps its credential until that expires or is revoked. Twins it hosts are lost: retire or drain it first.`}
           confirmLabel="Delete"
           onConfirm={async () => {
             await remove.mutateAsync({ path: { id: node.id }, ifMatch: etag });
             toast.show({
               title: `${n.name} deleted`,
-              description:
-                'Its machine may still run. Fleet health lists it as leaving until it says it stopped.',
+              description: `Its machine may still run. ${LEAVING_UNTIL}`,
               tone: 'warning',
               durationMs: 0,
             });

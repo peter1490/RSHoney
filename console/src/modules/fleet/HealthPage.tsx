@@ -313,7 +313,7 @@ export function HealthPage() {
           {leaving.length > 0 && (
             <Card
               title="Leaving nodes"
-              subtitle="Deleted or retired farm nodes whose machine may still run."
+              subtitle="Deleted or retired farm nodes whose machine may still run. A row that went is not a machine that stopped."
             >
               <div className={styles.stack}>
                 {leaving.map((n) => (

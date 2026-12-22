@@ -213,6 +213,9 @@ describe('A node that was removed and may still run', () => {
     const notifications = screen.getByRole('region', { name: 'Notifications' });
     expect(await within(notifications).findByText('farm-1 deleted')).toBeInTheDocument();
     expect(notifications).toHaveTextContent('Its machine may still run.');
+    // The row also goes when the node is silent for a day and can no longer be told anything.
+    expect(notifications).toHaveTextContent('once its credential is revoked or expired');
+    expect(notifications).toHaveTextContent('A row that went is not a machine that stopped.');
     expect(notifications).not.toHaveTextContent(/has stopped|is stopped/);
   });
 
