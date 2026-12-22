@@ -69,6 +69,7 @@ async fn every_message_of_a_client_that_left_is_recorded_and_not_run() {
     sent.extend(parse("s", "SELECT $1", &[25]));
     sent.extend(bind("", "s", &[Some(b"bound-value")], &[]));
     sent.extend(execute("", 0));
+    sent.extend(parse("t", "SELECT 'never executed'", &[]));
     sent.extend(sync());
     sent.extend(terminate());
     sent.extend(query("SELECT 'after'"));
@@ -81,9 +82,10 @@ async fn every_message_of_a_client_that_left_is_recorded_and_not_run() {
         [
             QueryPath::Simple,
             QueryPath::Simple,
-            QueryPath::Parse,
             QueryPath::Execute,
-            QueryPath::Simple
+            QueryPath::Simple,
+            // Parsed and never executed: said at the end. The executed one is said once.
+            QueryPath::Parse
         ],
         "{seen:?}"
     );

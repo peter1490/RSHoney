@@ -158,6 +158,10 @@ pub(crate) struct Session {
     pid: u32,
     secret: Vec<u8>,
     prepared: HashMap<Vec<u8>, Prepared>,
+    /// Statements a client that is gone parsed and has not executed, by address, with the
+    /// order they came in: an `Execute` records its statement, the end records the others.
+    unexecuted: HashMap<usize, (usize, Arc<Statement>)>,
+    parsed_unserved: usize,
     portals: HashMap<Vec<u8>, Portal>,
     ignore_till_sync: bool,
     /// The passwords credential events reported: the only ones cut out of other events.
@@ -228,6 +232,8 @@ impl Session {
             pid: 0,
             secret: Vec::new(),
             prepared: HashMap::new(),
+            unexecuted: HashMap::new(),
+            parsed_unserved: 0,
             portals: HashMap::new(),
             ignore_till_sync: false,
             passwords: secrets::Reported::default(),
@@ -673,6 +679,7 @@ impl Session {
         };
         let _ = self.flush().await;
         self.record_rest(&reason).await;
+        self.record_unexecuted();
         // What the client was lost to, not how reading it ended.
         let reason = self.gone.as_ref().map_or(reason, |g| g.end.clone());
         if let Some(io) = self.io.as_mut() {
@@ -2231,6 +2238,16 @@ impl Session {
         let _ = self.command_loop().await;
         self.record_partial();
         self.end_unserved_copy().await;
+    }
+
+    /// The statements a client that is gone parsed and never executed.
+    fn record_unexecuted(&mut self) {
+        let mut rest: Vec<_> = self.unexecuted.drain().map(|(_, v)| v).collect();
+        rest.sort_unstable_by_key(|(order, _)| *order);
+        for (_, st) in rest {
+            let c = self.classify(&st);
+            self.record_statement(QueryPath::Parse, &st, c, StatementOutcome::NotRun);
+        }
     }
 
     /// The message a client that is gone did not finish.
@@ -3828,10 +3845,20 @@ impl Session {
     /// can be.
     async fn parse_unserved(&mut self, name: Vec<u8>, query: &[u8], client_types: Vec<u32>) {
         let (st, _) = self.statement(query);
-        let c = self.classify(&st);
         self.embedded_uploads(&st).await;
-        self.record_statement(QueryPath::Parse, &st, c, StatementOutcome::NotRun);
-        if self.prepared.len() < self.persona.limits.max_prepared {
+        let st = Arc::new(st);
+        let max = self.persona.limits.max_prepared;
+        // Recorded once: when executed, or at the end. One that cannot be kept for that is
+        // recorded now.
+        if self.prepared.len() < max && self.unexecuted.len() < max {
+            self.parsed_unserved = self.parsed_unserved.saturating_add(1);
+            self.unexecuted
+                .insert(Arc::as_ptr(&st).addr(), (self.parsed_unserved, st.clone()));
+        } else {
+            let c = self.classify(&st);
+            self.record_statement(QueryPath::Parse, &st, c, StatementOutcome::NotRun);
+        }
+        if self.prepared.len() < max {
             let default = self.persona.protocol.default_param_type;
             let n = client_types.len().max(st.param_count());
             let param_types = (0..n)
@@ -3843,7 +3870,7 @@ impl Session {
             self.prepared.insert(
                 name,
                 Prepared {
-                    stmt: Arc::new(st),
+                    stmt: st,
                     param_types,
                     columns: None,
                 },
@@ -3995,6 +4022,7 @@ impl Session {
         let pname = String::from_utf8_lossy(&portal).into_owned();
         if self.gone.is_some() {
             if let Some(stmt) = self.portals.get(&portal).map(|p| p.stmt.clone()) {
+                self.unexecuted.remove(&Arc::as_ptr(&stmt).addr());
                 let c = self.classify(&stmt);
                 self.record_statement(QueryPath::Execute, &stmt, c, StatementOutcome::NotRun);
             }

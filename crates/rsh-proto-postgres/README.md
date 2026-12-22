@@ -81,7 +81,9 @@ had been sent is read and recorded, within `limits.close_grace_ms` (default 2000
 `limits.close_grace_bytes` (default 256 KiB). Nothing is written, asked of the responder or
 applied:
 
-- statements are `not_run`; `Parse` keeps the statement so that `Bind` values are recorded;
+- statements are `not_run`; `Parse` keeps the statement so that `Bind` values are recorded. A
+  statement of the extended protocol is recorded once: at its `Execute`, or, never executed, at
+  the end of the session;
 - a `function_call` says `answered: false`; `COPY` data is kept as one upload;
 - passwords are reported as credentials, and uploads are kept;
 - an unfinished `Query` or `Parse` is recorded with an `anomaly` (`malformed`);
