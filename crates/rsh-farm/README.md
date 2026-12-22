@@ -502,9 +502,9 @@ No test talks to a real S3 store: the RustFS image is not present on the build m
 Wire fidelity is the engines' and the profiles' business. The captured service personas are
 replayed through the farm against what their reference servers answered
 (`tests/it/svc_*_captured.rs`): Redis 8.12.2, MySQL 8.4.13, PostgreSQL 18.7, vsftpd 3.0.5,
-OpenSSH 10.0p1, Postfix 3.10.13 and OpenLDAP 2.6.10; what a replay leaves out is listed in its
-test and the service's README. The Samba 4.22.11 persona is only compared with the engine run
-in process (no Samba answers are kept). The captured TLS personas of `profiles/tls` are served
+OpenSSH 10.0p1 and Postfix 3.10.13; what a replay leaves out is listed in its test and the
+service's README. OpenLDAP 2.6.10 and Samba 4.22.11 are only compared with their engines run in
+process: how close the engines are to those references is the engines' matter. The captured TLS personas of `profiles/tls` are served
 through the farm for HTTPS (Apache 2.4.72, nginx 1.30.9, WordPress 7.2.0: suite order and
 ALPN are checked, the handshake bytes are rsh-tls's business), FTP, SMTP and LDAP. No
 appliance was compared. Assumed here: delays rounded up to whole milliseconds on HTTP/1;
