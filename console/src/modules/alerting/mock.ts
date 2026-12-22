@@ -348,7 +348,8 @@ export default defineMock((ctx) => {
   const loadedRevisions = new Map([...rules.values()].map((r) => [r.id, r.meta.revision]));
   const ruleView = (r: SpecView<S.AlertRule>): S.AlertRuleView => ({
     ...r,
-    enforced: loadedRevisions.get(r.id) === r.meta.revision,
+    enforced:
+      ctx.hasCapability('live_alert_config') && loadedRevisions.get(r.id) === r.meta.revision,
   });
 
   const routes = specStore<S.NotificationRoute>(ctx, 'rte');

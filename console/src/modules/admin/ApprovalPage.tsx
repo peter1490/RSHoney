@@ -9,6 +9,7 @@ import { quoteValue } from '@/lib/query';
 import { useApproval, useApprovalDecisions } from './data';
 import { TwoPersonPanel } from './TwoPersonPanel';
 import { AdminNav, ApprovalStatusBadge, Mono, styles } from './ui';
+import { useNotConfigured } from '@/api';
 import { paths } from '@/app/paths';
 import { Gate } from '@/components/access';
 import { APPROVAL_KIND_PERMISSION, approvalKindLabel } from '@/components/approval';
@@ -79,6 +80,7 @@ function ApprovalBody({ id }: { id: string }) {
   const { now } = useTimeRange();
   const q = useApproval(id);
   const actions = useApprovalDecisions(id);
+  const unavailable = useNotConfigured('executeApproval', id);
   const a = q.data;
   const permission = usePermission(a ? APPROVAL_KIND_PERMISSION[a.kind] : 'policy.change');
   const audit = usePermission('audit.read');
@@ -116,6 +118,7 @@ function ApprovalBody({ id }: { id: string }) {
           permission={permission}
           rule="requester_or_approver"
           actions={actions}
+          unavailable={unavailable}
           what={a.summary}
           onChanged={() => void q.refetch()}
         />

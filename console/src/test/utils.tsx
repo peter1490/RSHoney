@@ -7,6 +7,7 @@ import {
   createMockTransportFrom,
   createWorld,
   discoverModuleMocks,
+  type MockCapability,
   type MockModule,
   type MockTransport,
   type World,
@@ -75,6 +76,8 @@ export interface RuntimeOptions {
   storage?: Storage;
   modules?: readonly MockModule[];
   world?: World;
+  /** Capabilities the mocked server does not have. */
+  unconfigured?: readonly MockCapability[];
 }
 
 /** A mock runtime as the development build makes it, with a signed-in test user. */
@@ -85,6 +88,7 @@ export function testRuntime({
   storage = memoryStorage(),
   modules,
   world = testWorld(),
+  unconfigured,
 }: RuntimeOptions = {}): TestRuntime {
   const session = createSessionSignal();
   const dev = createDevAdapter(storage);
@@ -104,6 +108,7 @@ export function testRuntime({
     latencyMs: 0,
     onUnauthenticated: session.report,
     report: (message) => violations.push(message),
+    ...(unconfigured ? { unconfigured } : {}),
   });
   return {
     transport,

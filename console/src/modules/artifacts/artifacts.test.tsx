@@ -2,6 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HOSTILE, discoverModuleMocks } from '@/api/mock';
+import type { MockContext } from '@/api/mock/kit';
 import { renderApp, testRuntime, testWorld } from '@/test/utils';
 import {
   HOSTILE_ARTIFACT,
@@ -21,6 +22,23 @@ const heldSha = artifactSha(world.seed, 1);
 function withCti(cti: CtiMode) {
   return discoverModuleMocks().map((m) =>
     m.id === 'artifacts' ? { ...m, factory: artifactsMock({ cti }) } : m,
+  );
+}
+
+/** As above, with a server that does not serve the partner list: the identifier is typed. */
+function withoutPartnerList(cti: CtiMode) {
+  return withCti(cti).map((m) =>
+    m.id === 'artifacts'
+      ? {
+          ...m,
+          factory: (ctx: MockContext) => {
+            const mock = m.factory(ctx);
+            const handlers = { ...mock.handlers };
+            delete handlers.listShareDestinations;
+            return { ...mock, handlers };
+          },
+        }
+      : m,
   );
 }
 
@@ -225,10 +243,8 @@ describe('Sharing', () => {
     const call = vi.spyOn(runtime.transport, 'call');
     renderApp({ path: `/artifacts/${heldSha}`, runtime });
     const dialog = await openShare(user);
-    await user.type(
-      within(dialog).getByRole('textbox', { name: /Partner identifier/ }),
-      'national-cert',
-    );
+    const partner = await within(dialog).findByRole('combobox', { name: 'Partner' });
+    expect(partner).toHaveValue('national-cert');
     await user.type(
       within(dialog).getByRole('textbox', { name: /Reason/ }),
       'New loader family seen on our decoys',
@@ -242,24 +258,35 @@ describe('Sharing', () => {
     expect((sent?.[1] as { ifMatch?: string }).ifMatch).toMatch(/^"/);
   });
 
-  it('shows the API’s refusal when no CTI platform is configured', async () => {
-    const user = userEvent.setup();
+  it('disables sharing with the reason when no CTI connector is configured', async () => {
     renderApp({ path: `/artifacts/${heldSha}`, roles: ['analyst'] });
+    const banner = await screen.findByRole('alert', { name: 'Not configured on this server' });
+    expect(banner).toHaveTextContent(/No CTI connector is configured/);
+    const button = screen.getByRole('button', { name: 'Share with a CTI partner…' });
+    await waitFor(() => expect(button).toBeDisabled());
+    expect(button.getAttribute('title')).toMatch(/nothing would be sent/);
+  });
+
+  it('offers only the markings the chosen partner accepts', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime({ roles: ['analyst'], modules: withCti('enabled') });
+    renderApp({ path: `/artifacts/${heldSha}`, runtime });
     const dialog = await openShare(user);
-    await user.type(
-      within(dialog).getByRole('textbox', { name: /Partner identifier/ }),
-      'national-cert',
+    await user.selectOptions(
+      await within(dialog).findByRole('combobox', { name: 'Partner' }),
+      'sector-isac',
     );
-    await user.type(within(dialog).getByRole('textbox', { name: /Reason/ }), 'Seen on the decoys');
-    await user.click(within(dialog).getByRole('button', { name: 'Send to the partner' }));
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
-      /no CTI platform is configured; nothing was sent/,
-    );
+    const marking = within(dialog).getByRole('combobox', { name: 'Marking' });
+    expect(
+      within(marking)
+        .getAllByRole('option')
+        .map((o) => o.textContent),
+    ).toEqual(['TLP:CLEAR', 'TLP:GREEN']);
   });
 
   it('refuses a marking the partner does not accept', async () => {
     const user = userEvent.setup();
-    const runtime = testRuntime({ roles: ['analyst'], modules: withCti('enabled') });
+    const runtime = testRuntime({ roles: ['analyst'], modules: withoutPartnerList('enabled') });
     renderApp({ path: `/artifacts/${heldSha}`, runtime });
     const dialog = await openShare(user);
     await user.type(

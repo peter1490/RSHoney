@@ -50,6 +50,8 @@ export { ListEditor } from './ListEditor';
 export type { ListEditorProps } from './ListEditor';
 export { LoadMore } from './LoadMore';
 export type { LoadMoreProps } from './LoadMore';
+export { NotConfigured, NotConfiguredNotice } from './NotConfigured';
+export type { NotConfiguredProps } from './NotConfigured';
 export { ReasonDialog } from './ReasonDialog';
 export type { ReasonDialogProps } from './ReasonDialog';
 export { Stepper } from './Stepper';

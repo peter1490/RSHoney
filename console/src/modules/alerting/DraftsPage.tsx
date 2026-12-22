@@ -1,7 +1,7 @@
 import { FilePlus2, FlaskConical, Pencil, Trash2, Upload, X } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
-import { isApiError, useInvalidateModules } from '@/api';
+import { isApiError, useInvalidateModules, useNotConfigured } from '@/api';
 import type {
   DraftCondition,
   DraftField,
@@ -533,6 +533,7 @@ export function DraftPage() {
   const m = useDraftMutations();
   const [editing, setEditing] = useState(false);
   const [pending, setPending] = useState<Pending>(null);
+  const exportRefused = useNotConfigured('exportRuleDraft');
   const [job, setJob] = useState<JobView | null>(null);
   const [stale, setStale] = useState(false);
   const back = withGlobalParams(paths.ruleDrafts, location.search);
@@ -763,10 +764,11 @@ export function DraftPage() {
           tone="primary"
           busy={m.exp.isPending}
           error={
-            isApiError(m.exp.error) && m.exp.error.isPreconditionFailed
+            exportRefused || (isApiError(m.exp.error) && m.exp.error.isPreconditionFailed)
               ? null
               : otherErrors(m.exp.error, [])
           }
+          disabledReason={exportRefused?.detail}
           onConfirm={() => void run('export')}
           onClose={() => setPending(null)}
         />

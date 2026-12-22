@@ -33,6 +33,7 @@ import type {
 import type { Operations } from '../generated/operations';
 import type { StreamOperationId } from '../stream';
 import type { ErrorCode, FieldCatalog, FieldProblem, Permission, Role } from '../schemas';
+import type { MockCapability } from './capabilities';
 import type { MockObjects } from './objects';
 import type { World } from './world';
 
@@ -93,6 +94,11 @@ export interface MockContext {
    * file a module produces (evidence packages, report outputs, archives) under its digest.
    */
   objects: MockObjects;
+  /**
+   * Whether the server being mocked has a capability (`./capabilities.ts`): for what a read says
+   * of it (`enforced`). The calls that need a missing one are refused before their handler.
+   */
+  hasCapability(name: MockCapability): boolean;
 }
 
 /**
@@ -203,6 +209,7 @@ export class MockProblem extends Error {
   readonly retryAfterSeconds: number | null;
   readonly approvalId: string | null;
   readonly requiredPermission: Permission | null;
+  readonly capability: string | null;
   constructor(
     code: ErrorCode,
     detail?: string | null,
@@ -211,6 +218,7 @@ export class MockProblem extends Error {
       retryAfterSeconds?: number;
       approvalId?: string;
       requiredPermission?: Permission;
+      capability?: string;
     } = {},
   ) {
     super(detail ?? code);
@@ -222,6 +230,7 @@ export class MockProblem extends Error {
     this.retryAfterSeconds = extra.retryAfterSeconds ?? null;
     this.approvalId = extra.approvalId ?? null;
     this.requiredPermission = extra.requiredPermission ?? null;
+    this.capability = extra.capability ?? null;
   }
 }
 

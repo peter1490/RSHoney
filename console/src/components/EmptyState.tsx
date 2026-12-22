@@ -42,6 +42,12 @@ export function describeApiError(error: unknown): {
   if (error instanceof ApiError) {
     const detail = error.detail ?? '';
     const base = { unavailable: false };
+    if (error.isNotConfigured)
+      return {
+        title: 'Not configured on this server',
+        message: detail || error.title,
+        unavailable: true,
+      };
     if (error.isUnavailable)
       return {
         title: 'Not available yet',

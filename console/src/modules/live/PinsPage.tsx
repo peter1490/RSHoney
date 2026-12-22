@@ -1,7 +1,7 @@
 import { BellPlus, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useLocation } from 'react-router';
-import { isApiError, type ApiError } from '@/api';
+import { isApiError, useNotConfigured, type ApiError } from '@/api';
 import type { Pin, PinTargetKind, PinView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useTimeRange } from '@/app/time';
@@ -11,6 +11,7 @@ import {
   EmptyState,
   ErrorState,
   Field,
+  NotConfiguredNotice,
   Page,
   PageHeader,
   Select,
@@ -70,6 +71,7 @@ function CreatePinDialog({
   const [targetId, setTargetId] = useState(initialId);
   const [note, setNote] = useState('');
   const [days, setDays] = useState(String(DEFAULT_DAYS));
+  const refused = useNotConfigured('pinForNotification');
   const valid = daysValid(days);
   const submit = async () => {
     if (!targetId.trim() || valid === null) return;
@@ -110,7 +112,8 @@ function CreatePinDialog({
           <Button
             variant="primary"
             loading={create.isPending}
-            disabled={!targetId.trim() || valid === null}
+            disabled={!targetId.trim() || valid === null || !!refused}
+            title={refused?.detail}
             onClick={() => void submit()}
           >
             Pin
@@ -118,6 +121,7 @@ function CreatePinDialog({
         </>
       }
     >
+      <NotConfiguredNotice operation="pinForNotification" consequence="Nothing was pinned." />
       <form
         className={styles.form}
         onSubmit={(e) => {
@@ -180,6 +184,7 @@ function CreatePinDialog({
 function EditPinDialog({ id, now, onClose }: { id: string; now: number; onClose: () => void }) {
   const pin = usePin(id);
   const replace = useReplacePin();
+  const refused = useNotConfigured('replacePin');
   const remove = useDeletePin();
   const toast = useToast();
   const view = pin.data?.body;
@@ -249,7 +254,8 @@ function EditPinDialog({ id, now, onClose }: { id: string; now: number; onClose:
             <Button
               variant="primary"
               loading={replace.isPending}
-              disabled={!view || (days !== '' && valid === null)}
+              disabled={!view || (days !== '' && valid === null) || !!refused}
+              title={refused?.detail}
               onClick={() => void save()}
             >
               Save
@@ -257,6 +263,7 @@ function EditPinDialog({ id, now, onClose }: { id: string; now: number; onClose:
           </>
         }
       >
+        <NotConfiguredNotice operation="replacePin" consequence="The pin was not changed." />
         {pin.isPending ? (
           <SkeletonText lines={4} />
         ) : pin.isError ? (

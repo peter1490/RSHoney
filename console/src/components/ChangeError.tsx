@@ -9,8 +9,9 @@ export interface ChangeErrorProps {
 }
 
 /**
- * Why the API refused a change: its detail (a 412 asks to reload, a 501 says "not available
- * yet") and the field errors it named, as an alert. Everything is rendered as text.
+ * Why the API refused a change: its detail (a 412 asks to reload, a 501 says what the server
+ * has not configured, or "not available yet") and the field errors it named, as an alert.
+ * Everything is rendered as text.
  */
 export function ChangeError({ error, label }: ChangeErrorProps) {
   if (!error) return null;
@@ -19,9 +20,11 @@ export function ChangeError({ error, label }: ChangeErrorProps) {
   const title = e
     ? e.isPreconditionFailed
       ? 'It changed since you loaded it. Reload it, check the new version, and try again.'
-      : e.isUnavailable
-        ? `Not available yet: ${e.detail ?? e.title}`
-        : (e.detail ?? e.title)
+      : e.isNotConfigured
+        ? `Not configured on this server: ${e.detail ?? e.title}`
+        : e.isUnavailable
+          ? `Not available yet: ${e.detail ?? e.title}`
+          : (e.detail ?? e.title)
     : error instanceof Error
       ? error.message
       : String(error);

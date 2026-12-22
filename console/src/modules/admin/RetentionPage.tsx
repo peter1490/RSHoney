@@ -12,6 +12,8 @@ import {
   Field,
   FieldErrors,
   KeyValues,
+  NotConfigured,
+  NotConfiguredNotice,
   Page,
   PageHeader,
   SkeletonText,
@@ -113,7 +115,11 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
   const navigate = useNavigate();
   const toast = useToast();
   const replace = useReplaceRetention();
-  const canChange = useOperationAccess('replaceRetention');
+  const access = useOperationAccess('replaceRetention');
+  // A server that cannot apply retention says so on the view, before anything is tried.
+  const canChange = view.enforced
+    ? access
+    : { allowed: false, reason: 'This server does not apply retention to the stores' };
   const [draft, setDraft] = useState<Draft>(() => toDraft(view.settings));
   const [confirm, setConfirm] = useState<RetentionSettings | null>(null);
   const [refused, setRefused] = useState<{ error: ApiError; settings: RetentionSettings } | null>(
@@ -172,6 +178,14 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
 
   return (
     <div className={styles.stack}>
+      {!view.enforced && (
+        <NotConfigured
+          detail="This server does not apply these settings to the stores"
+          capability="retention"
+          consequence="The stores keep what their own configuration says. The periods below are only what is recorded here, and they cannot be changed."
+        />
+      )}
+      <NotConfiguredNotice operation="replaceRetention" />
       <Card title="Last change">
         <KeyValues
           items={[

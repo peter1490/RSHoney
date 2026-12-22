@@ -53,4 +53,5 @@ export { useDownload, useDownloadHref, useExport } from './download';
 export { rangeParams, sortParam } from './params';
 export { SECRET_OPERATIONS, isSecretOperation, type SecretOperationId } from './secrets';
 export { TransportProvider, useTransport } from './TransportProvider';
+export { useNotConfigured, notConfiguredKey, type NotConfigured } from './notConfigured';
 export type { FileResult, Transport } from './transport';

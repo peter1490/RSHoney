@@ -1,7 +1,7 @@
 import { BellRing, Pause, Play, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
-import { isApiError, type StreamState } from '@/api';
+import { isApiError, useNotConfigured, type StreamState } from '@/api';
 import type { Severity } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
@@ -9,6 +9,7 @@ import {
   Button,
   EmptyState,
   Field,
+  NotConfiguredNotice,
   Page,
   PageHeader,
   Select,
@@ -139,6 +140,7 @@ export function LivePage() {
   const fields = useLiveFields();
   const pinned = usePinnedTargets();
   const createPin = useCreatePin();
+  const pinRefused = useNotConfigured('pinForNotification');
   const [feed, setFeed] = useState<Feed>(() => emptyFeed(effective));
   const current = feed.q === effective ? feed : emptyFeed(effective);
 
@@ -233,6 +235,10 @@ export function LivePage() {
             </Link>
           </>
         }
+      />
+      <NotConfiguredNotice
+        operation="pinForNotification"
+        consequence="Sessions and actors cannot be pinned for notification."
       />
       <div className={styles.controls}>
         <div className={styles.toolbar}>
@@ -405,6 +411,8 @@ export function LivePage() {
               size="sm"
               icon={<BellRing size={14} aria-hidden="true" />}
               loading={createPin.isPending}
+              disabled={!!pinRefused}
+              title={pinRefused?.detail}
               onClick={() =>
                 void pinMany(
                   'session',
@@ -424,7 +432,8 @@ export function LivePage() {
                   rows.flatMap((r) => (r.event.session.actor_id ? [r.event.session.actor_id] : [])),
                 )
               }
-              disabled={!rows.some((r) => r.event.session.actor_id)}
+              disabled={!!pinRefused || !rows.some((r) => r.event.session.actor_id)}
+              title={pinRefused?.detail}
             >
               Pin actors
             </Button>

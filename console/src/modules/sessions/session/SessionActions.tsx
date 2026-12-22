@@ -8,6 +8,7 @@ import {
   Siren,
 } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
+import { useNotConfigured } from '@/api';
 import type {
   Permission,
   SessionAction,
@@ -107,6 +108,36 @@ export function decideAction(decide: (p: Permission) => Decision, action: Sessio
   );
 }
 
+/**
+ * One action's button: disabled when the caller's permissions refuse it, or once the server
+ * said it has nothing configured to do it (then with the server's words).
+ */
+function ActionButton({
+  action,
+  decision,
+  busy,
+  onClick,
+}: {
+  action: SessionAction;
+  decision: Decision;
+  busy: boolean;
+  onClick: () => void;
+}) {
+  const missing = useNotConfigured('runSessionAction', action);
+  return (
+    <Button
+      size="sm"
+      variant={isConfirmed(action) ? 'danger' : 'secondary'}
+      icon={ACTION_ICON[action]}
+      disabled={!decision.allowed || !!missing || busy}
+      title={decision.reason || missing?.detail || undefined}
+      onClick={onClick}
+    >
+      {ACTION_LABEL[action]}
+    </Button>
+  );
+}
+
 function resultText(r: SessionActionResult): string {
   const made = [
     r.case_id && `case ${r.case_id}`,
@@ -181,22 +212,15 @@ export function SessionActions({
 
   return (
     <>
-      {ORDER.map((a) => {
-        const d = decideAction(decide, a);
-        return (
-          <Button
-            key={a}
-            size="sm"
-            variant={isConfirmed(a) ? 'danger' : 'secondary'}
-            icon={ACTION_ICON[a]}
-            disabled={!d.allowed || action.isPending}
-            title={d.reason || undefined}
-            onClick={() => open(a)}
-          >
-            {ACTION_LABEL[a]}
-          </Button>
-        );
-      })}
+      {ORDER.map((a) => (
+        <ActionButton
+          key={a}
+          action={a}
+          decision={decideAction(decide, a)}
+          busy={action.isPending}
+          onClick={() => open(a)}
+        />
+      ))}
       {confirm && (
         <Dialog
           open

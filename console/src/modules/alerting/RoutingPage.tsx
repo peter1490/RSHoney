@@ -1,7 +1,7 @@
 import { KeyRound, Plus, Send, Trash2 } from 'lucide-react';
 import { useMemo, useState, type ReactNode } from 'react';
 import { useLocation } from 'react-router';
-import { isApiError } from '@/api';
+import { isApiError, useNotConfigured } from '@/api';
 import type { OperationId } from '@/api/contract';
 import type {
   Delivery,
@@ -178,6 +178,8 @@ function SpecDialog({
   const [confirm, setConfirm] = useState(false);
   const general =
     isApiError(error) && error.isPreconditionFailed ? null : otherErrors(error, shown);
+  // Nothing on the server applies it: saving again would be refused again.
+  const refused = isApiError(error) && error.isNotConfigured;
   if (confirm && onDelete)
     return (
       <ConfirmDialog
@@ -212,7 +214,12 @@ function SpecDialog({
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button variant="primary" loading={saving} disabled={!canSave} onClick={onSave}>
+          <Button
+            variant="primary"
+            loading={saving}
+            disabled={!canSave || refused}
+            onClick={onSave}
+          >
             {editing ? 'Save' : 'Create'}
           </Button>
         </>
@@ -763,6 +770,7 @@ function WebhookDialog({
   const [enabled, setEnabled] = useState(v?.enabled !== false);
   const [confirm, setConfirm] = useState<'rotate' | 'test' | null>(null);
   const [delivery, setDelivery] = useState<Delivery | null>(null);
+  const testRefused = useNotConfigured('testWebhook');
   const err = current ? m.replace.error : secrets.create.error;
   const spec = (): WebhookSpec => ({
     name: name.trim(),
@@ -831,7 +839,8 @@ function WebhookDialog({
         confirmLabel="Send test"
         tone="primary"
         busy={m.test.isPending}
-        error={otherErrors(m.test.error, [])}
+        error={testRefused ? null : otherErrors(m.test.error, [])}
+        disabledReason={testRefused?.detail}
         onConfirm={() => void test()}
         onClose={() => setConfirm(null)}
       />

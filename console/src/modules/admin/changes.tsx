@@ -6,7 +6,7 @@
  */
 
 import { useState } from 'react';
-import { isApiError } from '@/api';
+import { isApiError, useNotConfigured } from '@/api';
 import type { AdminChange, AdminChangeView, ForwardingOperation } from '@/api/schemas';
 import { useTimeRange } from '@/app/time';
 import {
@@ -14,6 +14,7 @@ import {
   Dialog,
   Field,
   FieldErrors,
+  NotConfiguredNotice,
   Select,
   Textarea,
   TextInput,
@@ -60,6 +61,7 @@ export function RequestChangeDialog({
   onFiled: (c: AdminChangeView) => void;
 }) {
   const request = useRequestAdminChange();
+  const missing = useNotConfigured('requestAdminChange', change.kind);
   const toast = useToast();
   const { now } = useTimeRange();
   const [reason, setReason] = useState('');
@@ -105,7 +107,8 @@ export function RequestChangeDialog({
           </Button>
           <Button
             variant="primary"
-            disabled={!ok}
+            disabled={!ok || !!missing}
+            title={missing?.detail}
             loading={request.isPending}
             onClick={() => void submit()}
           >
@@ -149,6 +152,7 @@ export function RequestChangeDialog({
           </p>
         )}
         <FieldErrors errors={errors} />
+        <NotConfiguredNotice operation="requestAdminChange" variant={change.kind} />
       </form>
     </Dialog>
   );

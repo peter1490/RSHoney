@@ -13,6 +13,7 @@ import type { OperationId } from '@/api/contract';
 import { isApiError } from '@/api/errors';
 import type { Permission, WhoAmI } from '@/api/schemas';
 import type { SessionSignal } from '@/api/session';
+import { useNotConfigured } from '@/api/notConfigured';
 import { useTransport } from '@/api/TransportProvider';
 import { ClockContext } from '@/app/time/TimeProvider';
 import type { AuthAdapter, SignInRequest } from './types';
@@ -181,9 +182,17 @@ export function usePermission(permission: Permission): Decision {
   return useAuth().decide(permission);
 }
 
-/** Decision for an operation, from its declared access (`x-rsh-access`) and `whoAmI`. */
-export function useOperationAccess(id: OperationId): Decision {
-  return useAuth().decideOperation(id);
+/**
+ * Decision for an operation, from its declared access (`x-rsh-access`) and `whoAmI`, and from
+ * what the server has said it has not configured: once it answered `not_configured`, the
+ * operation (or that variant of it) is refused with the server's words.
+ */
+export function useOperationAccess(id: OperationId, variant?: string): Decision {
+  const decision = useAuth().decideOperation(id);
+  const missing = useNotConfigured(id, variant);
+  return decision.allowed && missing
+    ? { ...decision, allowed: false, reason: missing.detail, notConfigured: true }
+    : decision;
 }
 
 /** True when the caller holds the permission in a mode that lets them act now. */

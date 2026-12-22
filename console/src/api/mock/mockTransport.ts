@@ -42,6 +42,7 @@ import {
   type StreamSink,
 } from '../stream';
 import type { CallRest, FileResult, Transport } from '../transport';
+import { missingCapability, type MockCapability } from './capabilities';
 import { REAL_STREAM_CLOCK, type MockStreamClock } from './clock';
 import {
   MockProblem,
@@ -86,6 +87,8 @@ export interface MockTransportOptions {
   streamClock?: MockStreamClock;
   /** Open streams allowed per person before `too_many_streams` (default 4, as the API caps). */
   maxStreamsPerPrincipal?: number;
+  /** Capabilities the mocked server does not have: their calls answer `not_configured`. */
+  unconfigured?: readonly MockCapability[];
 }
 
 export interface MockTransport extends Transport {
@@ -175,6 +178,7 @@ export function createMockTransportFrom(options: MockTransportOptions): MockTran
   const report = options.report ?? ((m: string) => console.error(m));
   const validator: ContractValidator | null = validate ? createContractValidator() : null;
   const catalogs = new Map<string, FieldCatalog>();
+  const unconfigured = new Set(options.unconfigured ?? []);
   const ctx: MockContext = {
     now,
     seed: world.seed,
@@ -182,6 +186,7 @@ export function createMockTransportFrom(options: MockTransportOptions): MockTran
     rng: (label) => createRng(`${world.seed}:${label}`),
     catalogs: () => catalogs,
     objects: createObjectStore(),
+    hasCapability: (name) => !unconfigured.has(name),
   };
 
   const handlers = new Map<OperationId, MockHandler<OperationId>>();
@@ -249,6 +254,7 @@ export function createMockTransportFrom(options: MockTransportOptions): MockTran
         retry_after_seconds: p.retryAfterSeconds,
         approval_id: p.approvalId,
         required_permission: p.requiredPermission,
+        capability: p.capability,
       },
       operationId: id,
       retryAfterHeader: null,
@@ -350,6 +356,9 @@ export function createMockTransportFrom(options: MockTransportOptions): MockTran
     extraQuery: Record<string, unknown>,
   ): Promise<{ meta: OperationMeta; reply: Awaited<ReturnType<MockHandler<OperationId>>> }> {
     const { meta, req } = admit(id, args, extraQuery);
+    const missing = missingCapability(unconfigured, id, args);
+    if (missing)
+      throw new MockProblem('not_configured', missing.detail, { capability: missing.capability });
     const handler = handlers.get(id);
     if (!handler) throw notMocked(id, meta);
     const reply = await handler(req, ctx);

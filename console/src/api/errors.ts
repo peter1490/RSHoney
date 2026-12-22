@@ -34,6 +34,7 @@ export interface ApiErrorInit {
   approvalId?: string | null;
   requiredPermission?: Permission | null;
   module?: string | null;
+  capability?: string | null;
 }
 
 export class ApiError extends Error {
@@ -53,6 +54,8 @@ export class ApiError extends Error {
   readonly requiredPermission: Permission | null;
   /** Module that owns an unimplemented operation. */
   readonly module: string | null;
+  /** What the server has not configured (`not_configured`), such as `backups`. */
+  readonly capability: string | null;
 
   constructor(init: ApiErrorInit) {
     super(init.detail || init.title);
@@ -68,6 +71,7 @@ export class ApiError extends Error {
     this.approvalId = init.approvalId ?? null;
     this.requiredPermission = init.requiredPermission ?? null;
     this.module = init.module ?? null;
+    this.capability = init.capability ?? null;
   }
 
   /** 401: the session is missing or expired. */
@@ -95,6 +99,13 @@ export class ApiError extends Error {
   }
   get isRateLimited(): boolean {
     return this.status === 429;
+  }
+  /**
+   * 501 `not_configured`: nothing on this server could do it, and nothing was done. The detail
+   * says what is missing.
+   */
+  get isNotConfigured(): boolean {
+    return this.code === 'not_configured';
   }
   /** Not available in this environment: unmocked or not implemented by the API. */
   get isUnavailable(): boolean {
@@ -221,5 +232,6 @@ export function errorFromResponse(input: {
     approvalId: str(p?.approval_id, 128),
     requiredPermission: (str(p?.required_permission, 64) as Permission | null) ?? null,
     module: str(p?.module, 64),
+    capability: str(p?.capability, 64),
   });
 }

@@ -1,9 +1,17 @@
 import { Check, Play, Undo2, X } from 'lucide-react';
 import { useState } from 'react';
-import { isApiError } from '@/api';
+import { isApiError, type NotConfigured as Missing } from '@/api';
 import type { ApprovalStatus } from '@/api/schemas';
 import type { Decision } from '@/auth';
-import { Button, ConfirmDialog, describeError, Field, Textarea, useToast } from '@/components';
+import {
+  Button,
+  ConfirmDialog,
+  describeError,
+  Field,
+  NotConfigured,
+  Textarea,
+  useToast,
+} from '@/components';
 import { APPROVAL_STATUS_LABEL, styles } from './ui';
 
 export interface TwoPersonRequest {
@@ -80,6 +88,7 @@ export function TwoPersonPanel({
   actions,
   what,
   onChanged,
+  unavailable,
 }: {
   request: TwoPersonRequest;
   me: string | null;
@@ -90,6 +99,8 @@ export function TwoPersonPanel({
   what: string;
   /** Called after every attempt (a failed execution changes the request too). */
   onChanged?: () => void;
+  /** What the server said it lacks to execute this request, once it has refused. */
+  unavailable?: Missing | null;
 }) {
   const toast = useToast();
   const [open, setOpen] = useState<Pending>(null);
@@ -146,8 +157,8 @@ export function TwoPersonPanel({
         </Button>
         <Button
           icon={<Play size={14} aria-hidden="true" />}
-          disabled={!!reasons.execute || actions.pending}
-          title={reasons.execute || undefined}
+          disabled={!!reasons.execute || !!unavailable || actions.pending}
+          title={reasons.execute || unavailable?.detail}
           onClick={() => setOpen('execute')}
         >
           Execute
@@ -162,6 +173,13 @@ export function TwoPersonPanel({
           Withdraw
         </Button>
       </div>
+      {unavailable && (
+        <NotConfigured
+          detail={unavailable.detail}
+          capability={unavailable.capability}
+          consequence="The approved change was not applied."
+        />
+      )}
       {hints.length > 0 && (
         <p className={styles.muted} aria-label="Why controls are disabled">
           {hints.join(' ')}

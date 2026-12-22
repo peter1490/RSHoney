@@ -17,7 +17,7 @@ import { CADENCES, REPORT_FORMATS, REPORT_KINDS, WEEKDAYS } from './catalog';
 import { useCreateSchedule } from './data';
 import { CADENCE_LABEL, FORMAT_LABEL, KIND_LABEL, SUBJECT_OF, WEEKDAY_LABEL } from './ui';
 import styles from './reports.module.css';
-import { fieldErrorsOf } from '@/api';
+import { fieldErrorsOf, useNotConfigured } from '@/api';
 
 const HOURS = Array.from({ length: 24 }, (_, h) => h);
 
@@ -45,14 +45,21 @@ export function NewScheduleDialog({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState<unknown>(null);
   const errors = fieldErrorsOf(error);
   const needsSubject = SUBJECT_OF[kind];
+  // A server without a notifier refuses a schedule with recipients, and takes one without.
+  const noDelivery = useNotConfigured(
+    'createReportSchedule',
+    /[^\s,]/.test(recipients) ? 'recipients' : undefined,
+  );
 
   const blocked = !access.allowed
     ? access.reason
-    : name.trim() === ''
-      ? 'Name the schedule'
-      : needsSubject && subject.trim() === ''
-        ? `Name the ${needsSubject.label.toLowerCase()}`
-        : null;
+    : noDelivery
+      ? noDelivery.detail
+      : name.trim() === ''
+        ? 'Name the schedule'
+        : needsSubject && subject.trim() === ''
+          ? `Name the ${needsSubject.label.toLowerCase()}`
+          : null;
 
   const submit = async () => {
     if (blocked) return;
