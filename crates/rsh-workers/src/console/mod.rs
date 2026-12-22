@@ -468,7 +468,15 @@ impl ConsoleFeed {
             instance: self.report_key(lane),
             loaded_at_ms,
             rules: rules.clone(),
-            channels: self.0.channels.get().cloned().unwrap_or_default(),
+            // An instance that does not load the console applies no route: it advertises no
+            // destination for one.
+            channels: self
+                .0
+                .channels
+                .get()
+                .filter(|_| self.0.settings.enabled)
+                .cloned()
+                .unwrap_or_default(),
             refused: refused.map(str::to_owned),
         };
         let body = serde_json::to_vec(&report).map_err(|e| e.to_string())?;

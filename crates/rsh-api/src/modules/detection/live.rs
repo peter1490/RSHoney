@@ -1,8 +1,9 @@
 //! Whether the console's alert configuration reaches the engine that raises alerts.
 //!
 //! Alert rules, suppression and mute rules, notification routes and maintenance windows are
-//! written here; the engine that raises alerts (`rsh-workers`' alert stage) reads its own files.
-//! [`LiveAlertConfig`] is the claim that something carries what is written here to that engine.
+//! written here; the engine that raises alerts (`rsh-workers`' alert stage) also runs its own
+//! files. [`LiveAlertConfig`] is the claim that what is written here reaches that engine, and
+//! says what the engines run (`backend::alert_config`, from the workers' reports).
 //! Without an adapter the server does not take what only the engine could act on (routes,
 //! maintenance windows and suppressions answer `not_configured`), and says of every rule that
 //! it is not enforced.

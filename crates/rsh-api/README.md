@@ -219,21 +219,28 @@ builds with a strict `StandInPolicy` unless it runs on `--dev-memory-stores` or 
 
 `getRetention` says `enforced: false` while nothing applies the settings.
 
-**Alert configuration** (`live_alert_config`, `modules::detection::live::LiveAlertConfig`). The
-alert engine of `rsh-workers` reads its rules, routes, windows and suppressions from files; no
-adapter here applies the console's to it yet, so the shipped binary has none. Then:
+**Alert configuration** (`modules::detection::live::LiveAlertConfig`). `rsh-workers` on the same
+state store reads the console's rules, routes, maintenance windows, suppressions, known scanners
+and allow-list, and reports what each engine instance runs (`rsh-workers` README, "The console's
+configuration and lists"). `backend::alert_config::ReportedAlertConfig` reads those reports. It
+is registered when the server has the actor-state documents it shares with the workers;
+without them, creating or replacing a route, a window or a suppression answers `501
+not_configured` (`live_alert_config`) and every rule carries `enforced: false`. Reading and
+deleting what is stored keeps working.
 
-- creating or replacing a route, a maintenance window or a suppression answers `501
-  not_configured`. Reading and deleting what is stored keeps working;
-- alert rules are stored (drafts and back-tests need them), and every rule answered by create,
-  replace, get and list carries `enforced: false`. A CSV export has no such column (its columns
-  are the filterable fields).
-
-An adapter has to prove what the engine runs, not what was published to it:
-`LoadedAlertConfig` is the time the engine loaded its configuration and the revision of each
-rule it loaded, and a rule is `enforced` only if that revision is the stored one and the load is
-not older than the write. It must apply all four kinds, and with several engine instances report
-only what all of them run.
+- `enforced` is true only when **every** live instance runs the stored revision of the rule,
+  loaded no earlier than it was written. An unreadable report counts as an instance that runs
+  nothing. No report: `false`.
+- A route is refused (`422`) when an enabled route names a destination that not every live
+  instance delivers alerts to, when the destination's kind cannot carry its `channel` (`siem`:
+  intake or syslog; `syslog`, `chat`, `paging`, `webhook`: the same kind), when `channel` is
+  `email` (no sink sends mail), when it sets `integration` (the workers use their own
+  destination configuration), or when another route has the name. A disabled route is not
+  checked against the destinations. An enabled route cannot be written while no worker runs.
+- A suppression or mute takes only the filters known when a rule fires: `rule`, `severity`,
+  `source.ip`, `decoy`, `session`, `actor`. Another field or free text is refused.
+- Stored suppressions and windows are accepted whether or not an instance is running: they are
+  not applied until one reads them.
 
 **Written here for another component.** `inventory::HANDOFFS` lists every store the API writes
 for somebody else to read, with the file that reads it or none yet; a test fails on a store that
@@ -413,8 +420,9 @@ cluster descriptor (fixtures written from memory) in the proof.
   exposure correlation, the profile registry, the lab job queue, the miss queue, fleet
   telemetry, delivery of personas to nodes, honeytoken intake from production, retention jobs,
   and every capability listed above without a setting.
-- The console's alert rules, routes, windows and suppressions do not reach the alert engine
-  (see "Nothing succeeds on a stand-in").
+- An alert rule list filter on `exclusive` does not match the object form of the field.
+- `enforced` exists for alert rules only: routes, windows and suppressions do not say whether
+  the engines run them.
 - A kill switch says whether its notification was queued, not whether it arrived: a receiver
   that never accepts it shows as a dead letter in `/api/v1/deliveries`.
 - A delivery given up is seen in `/api/v1/deliveries` and in the log only: nothing announces it.

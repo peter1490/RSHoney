@@ -60,7 +60,7 @@ every error below (registration is side-effect free, so `check_only` changes not
 |---|---|---|
 | `rules_file` | none | rsh-alert rule pack (YAML, `crates/rsh-alert/RULES.md`). Absent: no rule, pass-through. |
 | `engine_file` | none | rsh-alert `EngineConfig` (YAML): lateness, auto-close, re-notification, suppression lists, mutes, maintenance, destinations, limits. Absent: rsh-alert's defaults. Requires `rules_file`. |
-| `emit.opened` / `renotified` / `updated` / `closed` | true / true / false / true | Engine actions that become records. |
+| `emit.opened` / `renotified` / `updated` / `closed` | true / true / false / true | Engine actions that become records. One addressed to a console route becomes a record too, for that destination alone. |
 | `rate_caps.window_secs` | 60 | Tumbling window, lane time, aligned on multiples. 1..=86400. |
 | `rate_caps.per_rule` | 30 | Records per rule per window. 1..=1 000 000. |
 | `rate_caps.global` | 200 | Records per window, all rules. 1..=1 000 000. |

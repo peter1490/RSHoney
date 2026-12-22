@@ -252,6 +252,10 @@ same conversion, so what the API accepts is what the engine is given.
   API turns the filter into a `Matcher`, and `mutes_of(matcher, pack, entity_fields)` turns
   that into mutes: the rule and severity terms are decided per rule of the pack, the rest
   becomes the `when` of the mute. One rule cannot be hidden by a filter it does not match.
+  A matcher nested deeper than `MAX_MATCHER_DEPTH` (24) covers nothing.
+* `RunReport` is what one engine instance says it runs: the load time, the revision of each
+  console rule, the destinations alerts reach (name and sink kind), and why a set was refused.
+  Workers write it to the namespace `REPORT_NAMESPACE` with a time to live; rsh-api reads it.
 
 **Routing**: a destination receives an alert action when it is enabled, the severity is at
 or above its floor, the reason (`opened`, `renotified`, `updated`, `closed`) is in

@@ -81,6 +81,58 @@ cluster → malware → alert → publish`. Every stage is always built; an anal
   and memory stays bounded by `in_flight_max` plus the admission queue; nothing is dropped
   (`store_sinks::an_event_store_outage_stops_the_pipeline_and_loses_nothing`).
 
+## The console's configuration and lists
+
+With a store (`store.kind` other than none) the workers also run what analysts stored through
+rsh-api, read from the same PostgreSQL state store: alert rules, notification routes,
+maintenance windows, suppressions and mutes, known scanners and the allow-list
+(`src/console/`). It is read before the first item, then every `poll_interval_ms`.
+
+**Precedence.** Files stay. A console record replaces the file entry of the same identifier
+(rule id, route name = destination name); the others of both are run. Maintenance windows,
+suppressions and mutes of the console are added to the file's.
+
+**Applying.** The set is built and validated whole, and the engine swaps it between two items of
+a lane. A set that is refused (a rule the engine cannot load, a record that cannot be read, more
+than `max_records` in a collection) changes nothing: the last good one stays, `console_refused`
+is 1 and the reason is logged and reported. A list entry that cannot be read is left out and
+logged. While the store does not answer, the last records stay.
+
+**Reports.** Each alert lane writes what it runs to the actor-state namespace
+`alert_config_reports`: the load time, the revision of each console rule, the destinations
+alerts can reach, and why a set was refused. The report expires after `report_ttl_secs`; a
+stopping lane removes it. rsh-api answers `enforced` and accepts routes from the reports of all
+live instances.
+
+**Lists.** A known scanner is labelled by the enrich stage (`rshoney.pipeline.source
+.known_scanner`) and marked in the alert stage's view (`rshoney.source.known_scanner`,
+`allow_listed`), so the file's `known-scanners` suppression list applies to it. The publish stage
+adds both lists to every feed destination's allow-list. An address on either is not published
+to a blocking feed, whoever proposed it; one still waiting for delivery when the entry is read
+is taken back (`withdrawn_allow_listed`). Until the lists have been read once, no indicator is
+published (`console_lists_unavailable`). What was already delivered is not retracted.
+
+**Routes.** The workers deliver through their own `stages.publish.destinations` (at-least-once,
+one dead-letter place). A destination that has a console route gets each notification the engine
+addresses to it (route's severity, reasons, rules, rate limit and digest), once, and nothing
+else (`not_routed`); it can get later notifications of one alert, which a destination without a
+route does not. The destination's own `min_severity`, `max_tlp` and opsec filters still apply. A
+disabled route sends its destination nothing; deleting the route gives the destination back what
+its configuration says. A notification that only a route asks for (`updated`, or one
+`stages.alert.emit` leaves out) goes to that destination alone.
+
+**Replay** (`rsh-workers replay`) runs what the console holds now and reports nothing.
+
+```yaml
+store:
+  console: { enabled: true, poll_interval_ms: 5000, report_interval_ms: 5000,
+             report_ttl_secs: 30, load_timeout_ms: 10000, max_records: 10000 }
+```
+
+`enabled: false` runs the files alone; the instance then reports that it runs no console rule
+and offers no destination for a route. rsh-api still stores suppressions and maintenance
+windows: they have no effect on such an instance.
+
 ## Storage (rsh-store)
 
 `sinks.events: { kind: store }` and `sinks.derived: { kind: store }` write through
@@ -461,6 +513,10 @@ Assumed, not verified against a production system:
   different events that claim the same id and timestamp collapse into one row in rsh-store.
 - Indicators the pipeline observes go to one feed, `rsh-workers-observed`, created disabled
   at TLP red: publishing is the publish stage's decision, not the store's.
+- A `campaign_split`, and a `campaign_ended` for a campaign merged into another, carry what each
+  campaign concerned holds (`campaigns` in the finding's detail); the sink replaces the row's
+  status, dates and themes and the membership links with it. A descriptor that names any
+  `campaign_*` finding gets `campaign_split` (at `informational` unless it says otherwise).
 - Actors created from cluster changes get confidence 0.5; `campaign_ended` sets a campaign
   `dormant` (an analyst closes it); an alert row's id derives from the alert id and its first
   firing time.
@@ -485,6 +541,11 @@ Assumed, not verified against a production system:
 
 ## Known gaps
 
+- The console's records are polled: a change applies within `poll_interval_ms`. Suppressions
+  can filter only on rule, severity, source address, decoy, session and actor. A destination
+  with no console route gets one publication per alert, as before.
+- An instance that stops without saying so counts in the API's answers until its report
+  expires (`report_ttl_secs`).
 - Incremental checkpoints still serialise each lane's whole snapshot at every checkpoint
   (only the writes are incremental), and a stage whose encoding reorders its state (hash
   maps) changes more chunks than it changed data. Chunks left by a crash between the head
