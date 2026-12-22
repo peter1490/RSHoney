@@ -481,8 +481,9 @@ If it is lost, or the machine is not trusted any more:
   with `RSH_LAB_E2E_MEASURE=1`: 10 minutes). That score failed: 365 of 390 probes
   byte-identical. The other 25 are 24 `OPTIONS` and method probes (order of `Allow`, compared by
   eye on three of them) and `range-multi` (multipart boundary). This Apache picks both when it
-  starts (seen on three instances) and the bundle holds them as constants. Not run: the worker
-  against a deployed control plane, over TLS.
+  starts (seen on three instances) and the bundle holds them as constants. So a drift check of
+  this bundle depends on the instance it meets: it found 25 probes changed in one run and 1 in
+  the next. Not run: the worker against a deployed control plane, over TLS.
 - Stack cleanup is tested with stand-in lab scripts and a stand-in `docker` command
   (`runner/refs.rs`), and Docker failures and report retries with a stand-in Docker and control
   plane (`tests/runner_worker.rs`). Not tried: killing a real worker during a real run.
