@@ -113,5 +113,6 @@ mod store {
     mod adapters;
     pub(crate) mod docker;
     mod evidence;
+    mod reports;
     mod retention;
 }

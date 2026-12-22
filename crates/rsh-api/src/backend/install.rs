@@ -428,6 +428,11 @@ impl StoreBackend {
                     "report_job",
                     self.limits.max_collection_scan,
                 )),
+                Arc::new(super::docs::DocRepository::new(
+                    self.shared.clone(),
+                    crate::modules::reports::access::RESTRICTED,
+                    self.limits.max_collection_scan,
+                )),
                 self.env.clone(),
             )))
     }

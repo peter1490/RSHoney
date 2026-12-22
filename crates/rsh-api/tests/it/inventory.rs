@@ -616,6 +616,8 @@ const OWN: &[&str] = &[
     "pin",
     "report",
     "report_job",
+    "report_author",
+    "report_restricted_object",
     "report_run",
     "report_schedule",
     "retention_pass",

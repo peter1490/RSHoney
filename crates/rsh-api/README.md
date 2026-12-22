@@ -445,9 +445,9 @@ cluster descriptor (fixtures written from memory) in the proof.
 - A kill switch says whether its notification was queued, not whether it arrived: a receiver
   that never accepts it shows as a dead letter in `/api/v1/deliveries`.
 - A delivery given up is seen in `/api/v1/deliveries` and in the log only: nothing announces it.
-- `include_internals` is authorised when the report, schedule or disclosure is asked for, and
-  not again: a schedule keeps running with it after its author lost `deception.manage`, and
-  whoever may read the result reads the internals in it.
+- `include_internals` of a disclosure is authorised when it is asked for, and not again. A
+  report schedule is checked at every run, against what its author's token last showed on a
+  reports route (no directory of people exists; reports module README).
 - The opsec filter reads defanged, escaped (three levels), UTF-16LE, reverse-DNS and numeric
   spellings; it does not decode base64 (NTLM messages in HTTP headers carry a decoy's names
   that way), hexadecimal text or other encodings, and it does not join a value split over two

@@ -550,17 +550,28 @@ pub const MAX_OUTPUT_BYTES: usize = 64 << 20;
 pub struct StoredReportRenderer {
     objects: std::sync::Arc<dyn rsh_core::ports::ObjectStore>,
     jobs: std::sync::Arc<dyn crate::store::Repository<JobStatus>>,
+    restricted:
+        std::sync::Arc<dyn crate::store::Repository<super::access::RestrictedObject>>,
     env: std::sync::Arc<dyn rsh_base::Env>,
 }
 
 impl StoredReportRenderer {
-    /// A renderer writing to `objects`, keeping job states in `jobs`.
+    /// A renderer writing to `objects`, keeping job states in `jobs`, and recording in
+    /// `restricted` the files that keep internals.
     pub fn new(
         objects: std::sync::Arc<dyn rsh_core::ports::ObjectStore>,
         jobs: std::sync::Arc<dyn crate::store::Repository<JobStatus>>,
+        restricted: std::sync::Arc<
+            dyn crate::store::Repository<super::access::RestrictedObject>,
+        >,
         env: std::sync::Arc<dyn rsh_base::Env>,
     ) -> Self {
-        Self { objects, jobs, env }
+        Self {
+            objects,
+            jobs,
+            restricted,
+            env,
+        }
     }
 
     async fn finish(
@@ -613,6 +624,9 @@ impl ReportRenderer for StoredReportRenderer {
             }
             let objects = self.objects.clone();
             let jobs = self.jobs.clone();
+            let restricted = self.restricted.clone();
+            // A job without the filter's inventory keeps internals.
+            let internals = spec.opsec.is_none().then_some(spec.report_id);
             let env = self.env.clone();
             let key = job_ref.clone();
             tokio::spawn(async move {
@@ -644,6 +658,25 @@ impl ReportRenderer for StoredReportRenderer {
                             })
                     }
                     Err(e) => Err(e),
+                };
+                let outcome = match (outcome, internals) {
+                    (Ok(out), Some(report_id)) => {
+                        // Who may download it is recorded before anybody can learn its address.
+                        match restricted
+                            .insert(
+                                &out.sha256,
+                                super::access::RestrictedObject { report_id },
+                            )
+                            .await
+                        {
+                            Ok(_) | Err(crate::store::StoreError::AlreadyExists) => Ok(out),
+                            Err(e) => {
+                                tracing::error!(error = %e, job = %key, "report output not restricted");
+                                Err("the report could not be stored".to_owned())
+                            }
+                        }
+                    }
+                    (outcome, _) => outcome,
                 };
                 let now = Timestamp::now(env.as_ref());
                 Self::finish(jobs.as_ref(), &key, |s| {

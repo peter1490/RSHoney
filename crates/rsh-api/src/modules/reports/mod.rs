@@ -8,6 +8,7 @@
 //! `deception.manage`. Scheduled reports are run by [`schedule`] and go to principals of the
 //! organisation only.
 
+pub mod access;
 pub mod content;
 pub mod model;
 pub mod pdf;
@@ -34,10 +35,13 @@ use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::{ReportId, ReportScheduleId};
 use crate::list::export::ListSource;
+use crate::list::filter::{Filter, Predicate, Term};
 use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
 use crate::modules::shared::repo_source;
 use crate::modules::sharing::check_text;
-use crate::modules::sharing::opsec::{OpsecInventory, authorise_internals};
+use crate::modules::sharing::opsec::{
+    INTERNALS_PERMISSION, OpsecInventory, authorise_internals,
+};
 use crate::store::{Repository, Versioned};
 use model::*;
 use render::{JobStatus, MemoryReportRenderer, RenderJob, RenderState, ReportRenderer, next_run};
@@ -98,6 +102,8 @@ pub fn register(r: &mut Registrar) {
     r.repository::<Report>("report", 100_000);
     r.repository::<ReportSchedule>("report_schedule", 1_000);
     r.repository::<ReportRun>("report_run", 10_000);
+    r.repository::<access::AuthorStanding>(access::AUTHORS, 10_000);
+    r.repository::<access::RestrictedObject>(access::RESTRICTED, 100_000);
     r.port(|| Arc::new(MemoryScheduleRunner) as Arc<dyn ScheduleRunner>);
     r.port(|| Arc::new(MemoryReportNotifier::default()) as Arc<dyn ReportNotifier>);
     r.webhook(HookDoc {
@@ -230,13 +236,33 @@ fn view(v: Versioned<Report>, status: JobStatus) -> ReportView {
     }
 }
 
+/// Reports with internals are not listed to a caller who may not read them; the count and the
+/// pages leave them out too.
+fn without_internals() -> Option<Filter> {
+    report_fields()
+        .get("include_internals")
+        .map(|(field, _)| {
+            Filter::Term(Term {
+                field: Some(field),
+                predicate: Predicate::Bool(false),
+            })
+        })
+}
+
 async fn list_reports(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
+    access::note_standing(&ctx).await;
     let repo = reports(&ctx)?;
     let renderer = ctx.port::<dyn ReportRenderer>()?;
+    let hidden = if ctx.holds(INTERNALS_PERMISSION) {
+        None
+    } else {
+        Some(without_internals().ok_or_else(ApiError::internal)?)
+    };
     let source: Arc<dyn ListSource<ReportView>> = Arc::new(
         move |q: ListQuery| -> BoxFuture<'static, Result<PageOut<ReportView>, ApiError>> {
             let repo = repo.clone();
             let renderer = renderer.clone();
+            let q = q.and(hidden.clone());
             Box::pin(async move {
                 let page = repo.list(&q).await?;
                 let mut items = Vec::with_capacity(page.items.len());
@@ -328,6 +354,7 @@ async fn create_report(ctx: Ctx, ApiJson(body): ApiJson<NewReport>) -> Result<Re
             ));
         }
     }
+    access::note_standing(&ctx).await;
     authorise_internals(&ctx, body.include_internals).await?;
     let renderer = ctx.port::<dyn ReportRenderer>()?;
     let order = Order {
@@ -346,6 +373,7 @@ async fn create_report(ctx: Ctx, ApiJson(body): ApiJson<NewReport>) -> Result<Re
         include_internals: body.include_internals,
         schedule_id: None,
         requested_by: ctx.principal().id.clone(),
+        internals_dropped: None,
     };
     let v = produce(&ctx, order).await?;
     let status = status_of(renderer.as_ref(), &v.value.job).await?;
@@ -366,6 +394,8 @@ struct Order {
     include_internals: bool,
     schedule_id: Option<ReportScheduleId>,
     requested_by: String,
+    /// Why internals the schedule asks for are left out of this run.
+    internals_dropped: Option<&'static str>,
 }
 
 /// Filters, gathers, audits, queues and records a report.
@@ -438,6 +468,12 @@ async fn produce(ctx: &Ctx, order: Order) -> Result<Versioned<Report>, ApiError>
             "include_internals": report.include_internals,
             "redactions": redactions,
             "schedule": order.schedule_id,
+            "readers": if report.include_internals {
+                access::RESTRICTED_READERS
+            } else {
+                access::OPEN_READERS
+            },
+            "internals_dropped": order.internals_dropped,
         }));
     if let Some(action) = order.action {
         event = event.action(action);
@@ -448,10 +484,12 @@ async fn produce(ctx: &Ctx, order: Order) -> Result<Versioned<Report>, ApiError>
 }
 
 async fn get_report(ctx: Ctx, ApiPath(id): ApiPath<ReportId>) -> Result<Response, ApiError> {
+    access::note_standing(&ctx).await;
     let v = reports(&ctx)?
         .get(&id.to_string())
         .await?
         .ok_or_else(|| ApiError::not_found("report"))?;
+    authorise_internals(&ctx, v.value.include_internals).await?;
     let renderer = ctx.port::<dyn ReportRenderer>()?;
     let status = status_of(renderer.as_ref(), &v.value.job).await?;
     let out = view(v, status);
@@ -520,6 +558,7 @@ async fn checked(ctx: &Ctx, body: &NewReportSchedule) -> Result<Timestamp, ApiEr
     for r in &body.recipients {
         check_recipient(r)?;
     }
+    access::note_standing(ctx).await;
     authorise_internals(ctx, body.include_internals).await?;
     // Without a runner nothing would be produced, and without a receiver nobody told.
     ctx.port::<dyn ScheduleRunner>()?;

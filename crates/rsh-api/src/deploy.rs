@@ -113,6 +113,9 @@ pub struct ApiSection {
     pub max_body_bytes: usize,
     /// Request time limit, seconds.
     pub request_timeout_secs: u64,
+    /// Days for which what a report author held last stands for a scheduled report that keeps
+    /// internals (1 to 400).
+    pub report_standing_days: u32,
     /// Log format: `json` or `text`.
     pub log_format: String,
 }
@@ -125,6 +128,7 @@ impl Default for ApiSection {
             hsts: false,
             max_body_bytes: 1024 * 1024,
             request_timeout_secs: 30,
+            report_standing_days: 30,
             log_format: "json".into(),
         }
     }
@@ -1041,6 +1045,9 @@ impl DeployConfig {
         if self.api.max_body_bytes == 0 {
             return Err(invalid("api.max_body_bytes", "must be positive"));
         }
+        if !(1..=400).contains(&self.api.report_standing_days) {
+            return Err(invalid("api.report_standing_days", "1 to 400"));
+        }
         self.retention.check()?;
         if let Some(o) = &self.oidc {
             if o.issuer.trim().is_empty() {
@@ -1147,6 +1154,9 @@ impl DeployConfig {
             hsts: self.api.hsts,
             max_body_bytes: self.api.max_body_bytes,
             request_timeout: Duration::from_secs(self.api.request_timeout_secs.max(1)),
+            report_standing_max_age: Duration::from_secs(
+                u64::from(self.api.report_standing_days) * 86_400,
+            ),
             ..crate::ApiConfig::default()
         }
     }

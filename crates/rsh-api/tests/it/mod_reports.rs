@@ -895,3 +895,164 @@ async fn an_announcement_tried_again_leaves_out_who_already_has_it() {
     }
     assert_eq!(notifier.sent().len(), 1, "the operators were told twice");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Internals: checked again at every run, and read by those who may ask for them
+
+/// A daily schedule keeping internals, written by `who`.
+async fn internal_schedule(h: &Harness, who: &str) -> String {
+    let mut body = daily();
+    body["include_internals"] = json!(true);
+    let r = h.post("/api/v1/report-schedules", who, body).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    r.json["id"].as_str().unwrap().to_owned()
+}
+
+/// What `reader` lists of a schedule's reports, oldest first.
+async fn listed(h: &Harness, reader: &str, schedule: &str) -> Vec<Value> {
+    let r = h
+        .get(
+            &format!("/api/v1/reports?q=schedule:{schedule}&sort=requested_at"),
+            reader,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    r.json["items"].as_array().unwrap().clone()
+}
+
+/// The audit details of the runs so far.
+fn run_details(h: &Harness) -> Vec<Value> {
+    h.audit
+        .records()
+        .iter()
+        .filter(|r| r.action == "reports.schedule.run")
+        .filter_map(|r| r.detail.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn internals_are_kept_only_while_the_author_still_holds_the_permission() {
+    let w = running(MemoryReportRenderer::default()).await;
+    let h = &w.h;
+    let id = internal_schedule(h, &h.token("dee", &["admin"])).await;
+    let next_day = async || {
+        h.env.advance(DAY);
+        let pass = ReportScheduler.run_once(h.app.state()).await;
+        assert_eq!((pass.generated, pass.failed), (1, 0), "{pass:?}");
+    };
+    next_day().await;
+    let admin = h.token("ada", &["admin"]);
+    let made = listed(h, &admin, &id).await;
+    assert_eq!(made[0]["include_internals"], true);
+    assert!(made[0]["title"].as_str().unwrap().contains("FS-PARIS-01"));
+    assert_eq!(run_details(h)[0]["readers"], "deception.manage");
+    assert_eq!(run_details(h)[0]["internals_dropped"], Value::Null);
+    let sent = w.notifier.sent();
+    assert_eq!(sent[0].title, None);
+    assert_eq!(sent[0].output, None, "the file is read through the API");
+
+    // Who may not ask for internals neither reads nor lists them.
+    let vic = h.token("vic", &["viewer"]);
+    let report = made[0]["id"].as_str().unwrap().to_owned();
+    let r = h.get(&format!("/api/v1/reports/{report}"), &vic).await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+    h.contract().check("getReport", &r);
+    assert!(listed(h, &vic, &id).await.is_empty());
+    let r = h.get("/api/v1/reports", &vic).await;
+    assert_eq!(r.json["total"], 0, "{}", r.text());
+
+    // The author loses the permission: the next run is scrubbed, and says so.
+    h.env.advance(Duration::from_secs(2 * 3600));
+    let _ = listed(h, &h.token("dee", &["intel"]), &id).await;
+    next_day().await;
+    let made = listed(h, &h.token("vic", &["viewer"]), &id).await;
+    assert_eq!(made.len(), 1, "the scrubbed run is anybody's to read");
+    assert_eq!(made[0]["include_internals"], false);
+    assert!(!made[0]["title"].as_str().unwrap().contains("FS-PARIS-01"));
+    let why = run_details(h)[1]["internals_dropped"].clone();
+    assert!(why.as_str().unwrap().contains("no longer"), "{why}");
+    assert_eq!(run_details(h)[1]["readers"], "data.read");
+
+    // It comes back with the permission.
+    let _ = listed(h, &h.token("dee", &["deception"]), &id).await;
+    next_day().await;
+    assert_eq!(run_details(h)[2]["internals_dropped"], Value::Null);
+
+    // Nothing heard of the author for longer than the record stands.
+    h.env.advance(31 * DAY);
+    let pass = ReportScheduler.run_once(h.app.state()).await;
+    assert_eq!(pass.generated, 1);
+    let why = run_details(h)[3]["internals_dropped"].clone();
+    assert!(why.as_str().unwrap().contains("recently"), "{why}");
+}
+
+#[tokio::test]
+async fn an_api_keys_schedule_keeps_internals_while_the_key_does() {
+    let w = running(MemoryReportRenderer::default()).await;
+    let h = &w.h;
+    let ada = h.token("ada", &["admin"]);
+    let r = h
+        .post(
+            "/api/v1/admin/api-keys",
+            &ada,
+            json!({"name": "reporting", "roles": ["admin"]}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let token = r.json["token"].as_str().unwrap().to_owned();
+    let key = r.json["id"].as_str().unwrap().to_owned();
+    let id = internal_schedule(h, &token).await;
+    h.env.advance(8 * HOUR);
+    ReportScheduler.run_once(h.app.state()).await;
+    assert_eq!(run_details(h)[0]["internals_dropped"], Value::Null);
+
+    let ada = h.token("ada", &["admin"]);
+    let path = format!("/api/v1/admin/api-keys/{key}");
+    let tag = h.get(&path, &ada).await.etag();
+    let r = h
+        .call_with(
+            Method::DELETE,
+            &path,
+            Some(&ada),
+            None,
+            &[("if-match", &tag)],
+        )
+        .await;
+    assert!(r.status.is_success(), "{}", r.text());
+    h.env.advance(DAY);
+    ReportScheduler.run_once(h.app.state()).await;
+    let why = run_details(h)[1]["internals_dropped"].clone();
+    assert!(why.as_str().unwrap().contains("API key"), "{why}");
+    let made = listed(h, &h.token("vic", &["viewer"]), &id).await;
+    assert_eq!(made.len(), 1);
+}
+
+#[tokio::test]
+async fn the_file_of_a_report_with_internals_is_downloaded_by_those_who_may_read_it() {
+    let h = Harness::build(relaxed(), |b| b).await;
+    let objects = h.app.port::<dyn rsh_core::ports::ObjectStore>().unwrap();
+    let stored = objects
+        .put(bytes::Bytes::from_static(b"a report, as a file"))
+        .await
+        .unwrap();
+    let path = format!("/api/v1/objects/{}", stored.sha256.to_hex());
+    let ann = h.token("ann", &["analyst"]);
+    assert_eq!(h.get(&path, &ann).await.status, StatusCode::OK);
+    let restricted = h
+        .app
+        .port::<dyn Repository<rsh_api::modules::reports::access::RestrictedObject>>()
+        .unwrap();
+    restricted
+        .insert(
+            &stored.sha256.to_hex(),
+            rsh_api::modules::reports::access::RestrictedObject {
+                report_id: ReportId::generate(h.env.as_ref()),
+            },
+        )
+        .await
+        .unwrap();
+    let r = h.get(&path, &ann).await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+    let dee = h.token("dee", &["deception"]);
+    assert_eq!(h.get(&path, &dee).await.status, StatusCode::OK);
+}
