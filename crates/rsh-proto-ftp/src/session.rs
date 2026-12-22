@@ -103,6 +103,9 @@ pub(crate) struct Session {
     pub seq: u64,
     pub login: LoginState,
     pub user_raw: Option<Vec<u8>>,
+    /// The name of the last `USER` line that was recorded and not served: it goes with the
+    /// passwords of such lines and changes nothing in the session.
+    unserved_user: Option<Vec<u8>>,
     pub failed_logins: u32,
     pub fs: Option<Arc<dyn FtpFileSystem>>,
     pub root: FtpPath,
@@ -200,6 +203,7 @@ impl Session {
             seq: 0,
             login: LoginState::None,
             user_raw: None,
+            unserved_user: None,
             failed_logins: 0,
             fs: None,
             root: FtpPath::root(),
@@ -409,6 +413,7 @@ impl Session {
             user: self
                 .user_raw
                 .as_ref()
+                .or(self.unserved_user.as_ref())
                 .map(|u| String::from_utf8_lossy(u).into_owned()),
             authenticated_as: self.principal().map(str::to_owned),
             anonymous: self.anonymous,
@@ -768,7 +773,7 @@ impl Session {
         self.argument_anomaly(&verb, parsed.arg.as_deref());
         if verb == "USER" {
             // The name the password behind it goes with.
-            self.user_raw.clone_from(&parsed.arg);
+            self.unserved_user.clone_from(&parsed.arg);
         }
         let mut raw = line.content.clone();
         let misread = (verb != "PASS").then(|| misread_pass(&raw)).flatten();
@@ -1177,6 +1182,7 @@ impl Session {
         }
         let anonymous = self.is_anonymous_name(name);
         self.user_raw = Some(name.to_vec());
+        self.unserved_user = None;
         if let Some(t) = &p.tls
             && self.tls.is_some()
             && let Some(refused) = &t.refused_users
@@ -1210,7 +1216,8 @@ impl Session {
     /// Records a password that was refused without asking the policy: the command event hides
     /// it, so this is the only event that has it.
     fn refused_password(&mut self, password: Vec<u8>, served: bool) {
-        let user = self.user_raw.clone();
+        let unserved = self.unserved_user.as_ref().filter(|_| !served);
+        let user = unserved.or(self.user_raw.as_ref()).cloned();
         self.credentials = self.credentials.saturating_add(1);
         self.emit(FtpEventKind::Credential {
             credential: CapturedCredential {
