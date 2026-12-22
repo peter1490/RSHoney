@@ -59,7 +59,8 @@ export default tseslint.config(
             {
               name: '@/app/time',
               importNames: ['ClockContext'],
-              message: 'Use useNowTicking() for an age or an expiry, useClock() to stamp a request.',
+              message:
+                'Use useNowTicking() for an age or an expiry, useClock() to stamp a request.',
             },
           ],
         },
