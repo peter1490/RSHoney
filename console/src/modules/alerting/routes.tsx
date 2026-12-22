@@ -2,8 +2,8 @@ import type { ModuleRoutes } from '../types';
 
 /**
  * Detection & alerting routes (relative to `/alerting`): the alert queue and one alert, alert
- * rules, routing (routes, webhooks, suppressions, known scanners, maintenance windows) and the
- * detection-content drafts.
+ * rules, routing (routes, webhooks, suppressions, known scanners, maintenance windows), the
+ * outbound delivery queue and the detection-content drafts.
  */
 const routes: ModuleRoutes = {
   routes: [
@@ -26,6 +26,10 @@ const routes: ModuleRoutes = {
     {
       path: 'routing',
       lazy: async () => ({ Component: (await import('./RoutingPage')).RoutingPage }),
+    },
+    {
+      path: 'deliveries',
+      lazy: async () => ({ Component: (await import('./DeliveriesPage')).DeliveriesPage }),
     },
     {
       path: 'drafts',

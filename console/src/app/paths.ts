@@ -158,6 +158,8 @@ export const paths = {
   newAlertRule: '/alerting/rules?new=1',
   /** Notification routes, webhooks, suppressions, known scanners, maintenance windows. */
   alertRouting: (tab?: RoutingTab) => `/alerting/routing${tabQuery(tab)}`,
+  /** The outbound queue (webhooks and notifications) and its dead letters. */
+  deliveries: '/alerting/deliveries',
   /** Detection-content drafts. */
   ruleDrafts: '/alerting/drafts',
   ruleDraft: (id: string) => `/alerting/drafts/${enc(id)}`,
@@ -276,6 +278,9 @@ export const paths = {
   desiredState: '/fleet/desired-state',
   killSwitches: '/fleet/kill-switches',
   killSwitch: (id: string) => `/fleet/kill-switches/${enc(id)}`,
+  /** The kill switches page with the engage dialog proposing this scope and target. */
+  engageKillSwitch: (scope: string, target?: string) =>
+    `/fleet/kill-switches?engage=${enc(scope)}${target ? `&target=${enc(target)}` : ''}`,
   sensors: '/fleet/sensors',
   sensor: (id: string) => `/fleet/sensors/${enc(id)}`,
   farmNodes: '/fleet/farm-nodes',
@@ -289,6 +294,7 @@ export const paths = {
   profileVersions: '/fleet/profile-versions',
   profileVersion: (ref: string) => `/fleet/profile-versions/${enc(ref)}`,
   campaignTemplates: '/fleet/templates',
+  internalRanges: '/fleet/internal-ranges',
   campaignTemplate: (name: string) => `/fleet/templates/${enc(name)}`,
 
   // World builder (world identifiers are `wrl_…`, so `personas` never collides)
@@ -335,6 +341,8 @@ export const paths = {
   backups: '/admin/backups',
   backup: (id: string) => `/admin/backups/${enc(id)}`,
   sso: '/admin/sso',
+  roleMatrix: '/admin/roles',
+  maintenance: '/admin/maintenance',
 } as const;
 
 // ---------------------------------------------------------------------------------------------

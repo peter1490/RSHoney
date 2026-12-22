@@ -25,6 +25,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use rsh_base::{BoxedIo, ConnInfo, Env, TestEnv};
+use rsh_proto_ssh::persona::CloseStep;
 use rsh_proto_ssh::probe::{
     AccountPolicy, ScenarioParams, ScriptedBackend, run_scenario, scenarios,
 };
@@ -35,6 +36,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 const PERSONA: &str = include_str!("fixtures/captured-openssh-10.0p1/persona.yaml");
 const PROBE_VIEWS: &str = include_str!("fixtures/captured-openssh-10.0p1/probe-views.json");
 const CORPUS: &str = include_str!("fixtures/captured-openssh-10.0p1/corpus-replay.json");
+const CLOSE_ORDERS: &str = include_str!("fixtures/captured-openssh-10.0p1/close-orders.json");
 
 // ---------------------------------------------------------------------------------------------
 // Fixture formats
@@ -285,6 +287,39 @@ fn first_difference(a: &[String], b: &[String]) -> String {
         short(a.get(i)),
         short(b.get(i))
     )
+}
+
+#[test]
+fn close_order_weights_are_the_captured_counts() {
+    let captured: serde_json::Value = serde_json::from_str(CLOSE_ORDERS).expect("close-orders");
+    let persona = persona();
+    let weights = captured["weights"].as_array().expect("weights");
+    assert_eq!(weights.len(), 3);
+    for entry in weights {
+        let when = &entry["when"];
+        for (first, count) in [
+            (CloseStep::Eof, &entry["eof_first"]),
+            (CloseStep::ExitStatus, &entry["exit_status_first"]),
+        ] {
+            let order = persona
+                .connection
+                .session
+                .close_orders
+                .iter()
+                .find(|o| {
+                    o.pty == when["pty"].as_bool()
+                        && o.client_eof == when["client_eof"].as_bool()
+                        && o.client_eof_within_ms == when["client_eof_within_ms"].as_u64()
+                        && o.sequence.first() == Some(&first)
+                })
+                .unwrap_or_else(|| panic!("no order for {when} starting with {first:?}"));
+            assert_eq!(
+                Some(u64::from(order.weight)),
+                count.as_u64(),
+                "{when} {first:?}"
+            );
+        }
+    }
 }
 
 #[test]

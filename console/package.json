@@ -18,7 +18,8 @@
     "format:check": "prettier --check .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "check:module": "node scripts/module-check.mjs"
+    "check:module": "node scripts/module-check.mjs",
+    "coverage": "node scripts/coverage.mjs"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.108.7",

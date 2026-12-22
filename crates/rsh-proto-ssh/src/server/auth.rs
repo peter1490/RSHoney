@@ -98,6 +98,70 @@ fn keyboard_attempt(pending: KbdPending, raw: &[Vec<u8>], secret_prompt: usize) 
     }
 }
 
+/// What a request offers, as far as it can be read, for one the server ends the connection
+/// on before weighing it.
+fn offered_attempt(username: &str, service: &str, method: &str, mut r: Reader<'_>) -> Attempt {
+    let mut attempt = Attempt {
+        method: method.to_owned(),
+        service: service.to_owned(),
+        credential: CapturedCredential {
+            mechanism: method.to_owned(),
+            username: Some(username.to_owned()),
+            domain: None,
+            workstation: None,
+            secret: CapturedSecret::None,
+        },
+        persona_ok: false,
+        with_signature: None,
+        signature: None,
+        new_password: None,
+        responses: Vec::new(),
+        query: None,
+        work: true,
+        invalid_service: false,
+        certificate: None,
+        security_key: None,
+        hostbased: None,
+        gssapi: None,
+    };
+    let public_key = |algorithm: &[u8], blob: &[u8]| CapturedSecret::PublicKey {
+        algorithm: String::from_utf8_lossy(algorithm).into_owned(),
+        fingerprint_sha256: fingerprint_sha256(blob),
+        blob: blob.to_vec(),
+    };
+    match method {
+        "password" => {
+            let change = r.bool().unwrap_or(false);
+            if let Ok(password) = r.string() {
+                attempt.credential.secret = secret_from_bytes(password);
+                attempt.new_password = change
+                    .then(|| r.string().ok().map(<[u8]>::to_vec))
+                    .flatten();
+            }
+        }
+        "publickey" | "publickey-hostbound-v00@openssh.com" => {
+            attempt.credential.mechanism = "publickey".into();
+            if let (Ok(signed), Ok(algorithm), Ok(blob)) = (r.bool(), r.string(), r.string()) {
+                attempt.credential.secret = public_key(algorithm, blob);
+                attempt.with_signature = Some(signed);
+            }
+        }
+        "hostbased" => {
+            if let (Ok(algorithm), Ok(blob)) = (r.string(), r.string()) {
+                attempt.credential.secret = public_key(algorithm, blob);
+                if let (Ok(host), Ok(user)) = (r.string(), r.string()) {
+                    attempt.hostbased = Some(HostbasedClient {
+                        host_name: String::from_utf8_lossy(host).into_owned(),
+                        user_name: String::from_utf8_lossy(user).into_owned(),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    attempt
+}
+
 /// The mechanisms of a `gssapi-with-mic` request, as far as they can be read.
 fn gssapi_mechanisms(r: &mut Reader<'_>) -> Vec<Vec<u8>> {
     let count = r.u32().unwrap_or(0).min(MAX_MECHANISMS);
@@ -124,7 +188,8 @@ struct Attempt {
     persona_ok: bool,
     with_signature: Option<bool>,
     signature: Option<SignatureCheck>,
-    new_password: Option<String>,
+    /// The new password of a change, as sent.
+    new_password: Option<Vec<u8>>,
     responses: Vec<String>,
     /// Public-key query: success means PK_OK, not authentication.
     query: Option<(Vec<u8>, Vec<u8>)>,
@@ -386,6 +451,7 @@ impl Session {
         self.auth.requests = self.auth.requests.saturating_add(1);
         self.summary.auth_attempts = self.auth.requests;
         if self.auth.requests > self.persona.limits.max_auth_requests {
+            self.report_undecided(offered_attempt(&username, &service, &method, r));
             return self
                 .violation(
                     AnomalyKind::ResourceLimit,
@@ -402,6 +468,12 @@ impl Session {
             None => self.auth.first = Some((user_raw.clone(), service_raw.clone())),
             Some((u, s)) if *u != user_raw || *s != service_raw => {
                 let reaction = self.persona.auth.on_user_change.clone();
+                // A request the connection ends on is not weighed: what it offered is
+                // recorded here.
+                if reaction.ends_connection() {
+                    let offered = offered_attempt(&username, &service, &method, r.clone());
+                    self.report_undecided(offered);
+                }
                 self.react(
                     AnomalyKind::UserChange,
                     reaction,
@@ -423,6 +495,10 @@ impl Session {
             service != "ssh-connection" && self.persona.auth.unknown_service_fails_auth;
         if service != "ssh-connection" && !invalid_service {
             let reaction = self.persona.auth.on_unknown_service.clone();
+            if reaction.ends_connection() {
+                let offered = offered_attempt(&username, &service, &method, r.clone());
+                self.report_undecided(offered);
+            }
             self.react(AnomalyKind::UnknownService, reaction, service.clone())
                 .await?;
         }
@@ -436,6 +512,10 @@ impl Session {
             secret,
         };
         let mut publickey_readable = false;
+        // A `password` change without its new password; a `publickey-hostbound` request
+        // for another host key.
+        let mut password_change_cut = false;
+        let mut other_host = false;
         let attempt = match method.as_str() {
             "none" => Attempt {
                 method: method.clone(),
@@ -469,11 +549,12 @@ impl Session {
                 let new_password = if change {
                     r.string().ok().map(|p| {
                         let p = self.c_string("the new password", p, &mut bad_nul);
-                        String::from_utf8_lossy(p).into_owned()
+                        p.to_vec()
                     })
                 } else {
                     None
                 };
+                password_change_cut = change && new_password.is_none();
                 let refused_change = change && persona.auth.refuse_password_change;
                 Attempt {
                     method: method.clone(),
@@ -524,6 +605,7 @@ impl Session {
                 );
                 let hostbound_ok = !hostbound
                     || host_blob.is_some_and(|hb| self.handler.host_keys().contains_blob(hb));
+                other_host = !hostbound_ok;
                 let key_type = userkey::blob_key_type(blob).unwrap_or_default();
                 let parsed_cert = userkey::certificate_base_type(&key_type)
                     .map(|_| userkey::parse_certificate(blob));
@@ -764,6 +846,27 @@ impl Session {
             self.report_undecided(attempt);
             return Err(stop);
         }
+        // A change of password without the new one cannot be read.
+        if password_change_cut {
+            self.report_undecided(attempt);
+            return self
+                .violation(
+                    AnomalyKind::MalformedMessage,
+                    |v| &v.malformed_message,
+                    "password change without a new password",
+                )
+                .await;
+        }
+        if other_host && let Some(reaction) = self.persona.violations.hostbound_mismatch.clone() {
+            self.report_undecided(attempt);
+            return self
+                .react(
+                    AnomalyKind::MalformedMessage,
+                    reaction,
+                    "publickey-hostbound for another host key".into(),
+                )
+                .await;
+        }
         // What the reference reads to the end. For a public key it does so only once it knows
         // the algorithm and can read the key; host-based and GSSAPI requests are not checked.
         let read_to_the_end = match attempt.method.as_str() {
@@ -831,7 +934,11 @@ impl Session {
             accepted,
             with_signature: attempt.with_signature,
             signature: attempt.signature,
-            new_password: attempt.new_password.clone(),
+            new_password: attempt
+                .new_password
+                .as_deref()
+                .map(|p| String::from_utf8_lossy(p).into_owned()),
+            new_secret: attempt.new_password.as_deref().map(secret_from_bytes),
             responses: attempt.responses.clone(),
             certificate: attempt.certificate.clone(),
             security_key: attempt.security_key.clone(),

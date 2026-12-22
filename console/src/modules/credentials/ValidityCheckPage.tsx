@@ -1,6 +1,7 @@
 import { Check, X } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router';
+import { useNotConfigured } from '@/api';
 import type { ValidityCheckView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useAuth, usePermission } from '@/auth';
@@ -18,6 +19,7 @@ import {
   SkeletonText,
   Textarea,
   useOperation,
+  NotConfiguredNotice,
 } from '@/components';
 import { EntityLink } from '@/investigation';
 import { formatTimestamp } from '@/lib/format';
@@ -58,6 +60,7 @@ export function ValidityCheckPage() {
   const { identity } = useAuth();
   const q = useValidityCheck(id, perm.allowed);
   const approve = useApproveValidityCheck();
+  const unavailable = useNotConfigured('approveValidityCheck');
   const reject = useRejectValidityCheck();
   const op = useOperation(() => void q.refetch());
   const [decision, setDecision] = useState<Decision | null>(null);
@@ -243,7 +246,7 @@ export function ValidityCheckPage() {
               </Button>
               <Button
                 variant={decision === 'approve' ? 'primary' : 'danger'}
-                disabled={comment.length > MAX_COMMENT}
+                disabled={comment.length > MAX_COMMENT || (decision === 'approve' && !!unavailable)}
                 loading={op.busy}
                 onClick={submit}
               >
@@ -252,6 +255,12 @@ export function ValidityCheckPage() {
             </>
           }
         >
+          {decision === 'approve' && (
+            <NotConfiguredNotice
+              operation="approveValidityCheck"
+              consequence="Nothing was checked; the request is still waiting."
+            />
+          )}
           <form
             className={styles.form}
             onSubmit={(e) => {

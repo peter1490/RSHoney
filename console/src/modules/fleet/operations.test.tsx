@@ -124,7 +124,7 @@ describe('Kill switches', () => {
       'Lateral movement seen',
     );
     await user.click(within(dialog).getByRole('button', { name: 'Engage' }));
-    const state = await screen.findByRole('status', { name: 'Kill switch state' });
+    const state = await screen.findByRole('group', { name: 'Kill switch state' });
     expect(within(state).getByRole('list', { name: 'Objects stopped' })).toHaveTextContent(decoyId);
     const after = await runtime.transport.call('getDecoy', { path: { id: decoyId } });
     expect(after.body.spec.lifecycle).toBe('paused');
@@ -164,7 +164,8 @@ describe('Kill switches', () => {
     if (!k) throw new Error('no engaged switch');
     renderApp({ path: paths.killSwitch(k.id), runtime });
     const release = await screen.findByRole('region', { name: 'Release' });
-    await user.type(within(release).getByRole('textbox'), 'Containment verified');
+    // The form waits until the requests already filed are read.
+    await user.type(await within(release).findByRole('textbox'), 'Containment verified');
     await user.click(within(release).getByRole('button', { name: 'Request approval' }));
     expect(
       await within(release).findByRole('status', { name: 'Approval request' }),

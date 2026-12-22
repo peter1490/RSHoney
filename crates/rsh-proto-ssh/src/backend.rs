@@ -9,7 +9,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -174,10 +174,19 @@ impl std::fmt::Debug for SessionIo {
     }
 }
 
+/// The channel that what a program sends back belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChannelTag {
+    /// Its number, which a later channel may be given again.
+    pub number: u32,
+    /// Which channel of the connection it is: no two have the same.
+    pub serial: u32,
+}
+
 /// Output of a backend towards the engine.
 #[derive(Debug)]
 pub(crate) struct Output {
-    pub channel: u32,
+    pub channel: ChannelTag,
     pub stderr: bool,
     pub data: Bytes,
 }
@@ -228,17 +237,67 @@ impl AsyncRead for ChannelReader {
     }
 }
 
+/// What a program that outlives its channel may still write before its writes fail.
+const CLOSING_OUTPUT: usize = 4 << 20;
+/// Writes thrown away between two turns given to the rest of the connection.
+const CLOSING_WRITES_PER_TURN: usize = 16;
+/// Writes that fail before a program that keeps writing is left waiting.
+const CLOSING_FAILURES: usize = 64;
+
+/// Set once the client is done with a channel whose program is still running: the program
+/// takes what was queued for it, and what it writes is thrown away.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Closing(Arc<ClosingState>);
+
+#[derive(Debug, Default)]
+struct ClosingState {
+    set: AtomicBool,
+    bytes: AtomicUsize,
+    writes: AtomicUsize,
+    failures: AtomicUsize,
+}
+
+impl Closing {
+    pub(crate) fn set(&self) {
+        self.0.set.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.set.load(Ordering::Relaxed)
+    }
+
+    /// Takes a write of `len` bytes and throws it away.
+    fn discard(&self, cx: &mut Context<'_>, len: usize) -> Poll<std::io::Result<usize>> {
+        let state = &self.0;
+        if state.bytes.load(Ordering::Relaxed) >= CLOSING_OUTPUT {
+            return if state.failures.fetch_add(1, Ordering::Relaxed) < CLOSING_FAILURES {
+                Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+            } else {
+                Poll::Pending
+            };
+        }
+        let writes = state.writes.fetch_add(1, Ordering::Relaxed);
+        if writes % CLOSING_WRITES_PER_TURN == CLOSING_WRITES_PER_TURN - 1 {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        state.bytes.fetch_add(len, Ordering::Relaxed);
+        Poll::Ready(Ok(len))
+    }
+}
+
 /// Writer side of a session's stdout or stderr.
 pub struct ChannelWriter {
     tx: PollSender<Output>,
-    channel: u32,
+    channel: ChannelTag,
     stderr: bool,
+    closing: Closing,
 }
 
 impl std::fmt::Debug for ChannelWriter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChannelWriter")
-            .field("channel", &self.channel)
+            .field("channel", &self.channel.number)
             .field("stderr", &self.stderr)
             .finish()
     }
@@ -248,12 +307,27 @@ impl std::fmt::Debug for ChannelWriter {
 const WRITE_CHUNK: usize = 16_384;
 
 impl ChannelWriter {
-    pub(crate) fn new(tx: mpsc::Sender<Output>, channel: u32, stderr: bool) -> Self {
+    pub(crate) fn new(
+        tx: mpsc::Sender<Output>,
+        channel: ChannelTag,
+        stderr: bool,
+        closing: Closing,
+    ) -> Self {
         Self {
             tx: PollSender::new(tx),
             channel,
             stderr,
+            closing,
         }
+    }
+
+    /// Whether the client is done with the channel: nothing written reaches it.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.is_set()
+    }
+
+    pub(crate) fn closing(&self) -> Closing {
+        self.closing.clone()
     }
 }
 
@@ -265,6 +339,9 @@ impl AsyncWrite for ChannelWriter {
     ) -> Poll<std::io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+        if self.closing.is_set() {
+            return self.closing.discard(cx, buf.len().min(WRITE_CHUNK));
         }
         match self.tx.poll_reserve(cx) {
             Poll::Ready(Ok(())) => {
@@ -291,5 +368,34 @@ impl AsyncWrite for ChannelWriter {
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         self.tx.close();
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::Waker;
+
+    use super::*;
+
+    /// A program still writing after its channel is gone is taken at its word up to a
+    /// limit, gives other tasks turns, then gets a broken pipe and, if it goes on, waits.
+    #[test]
+    fn what_is_written_for_a_client_that_left_is_bounded() {
+        let closing = Closing::default();
+        closing.set();
+        let mut cx = Context::from_waker(Waker::noop());
+        let (mut taken, mut turns, mut broken, mut left_waiting) = (0usize, 0, 0, false);
+        for _ in 0..10_000 {
+            match closing.discard(&mut cx, WRITE_CHUNK) {
+                Poll::Ready(Ok(n)) => taken += n,
+                Poll::Ready(Err(_)) => broken += 1,
+                Poll::Pending if broken == 0 => turns += 1,
+                Poll::Pending => left_waiting = true,
+            }
+        }
+        assert_eq!(taken, CLOSING_OUTPUT);
+        assert!(turns >= CLOSING_OUTPUT / WRITE_CHUNK / CLOSING_WRITES_PER_TURN);
+        assert_eq!(broken, CLOSING_FAILURES);
+        assert!(left_waiting);
     }
 }

@@ -7,6 +7,8 @@ import {
   createMockTransportFrom,
   createWorld,
   discoverModuleMocks,
+  type MockCapability,
+  type MockFault,
   type MockModule,
   type MockTransport,
   type World,
@@ -75,6 +77,10 @@ export interface RuntimeOptions {
   storage?: Storage;
   modules?: readonly MockModule[];
   world?: World;
+  /** Capabilities the mocked server does not have. */
+  unconfigured?: readonly MockCapability[];
+  /** What goes wrong inside the mocked server. */
+  faults?: readonly MockFault[];
 }
 
 /** A mock runtime as the development build makes it, with a signed-in test user. */
@@ -85,6 +91,8 @@ export function testRuntime({
   storage = memoryStorage(),
   modules,
   world = testWorld(),
+  unconfigured,
+  faults,
 }: RuntimeOptions = {}): TestRuntime {
   const session = createSessionSignal();
   const dev = createDevAdapter(storage);
@@ -104,6 +112,8 @@ export function testRuntime({
     latencyMs: 0,
     onUnauthenticated: session.report,
     report: (message) => violations.push(message),
+    ...(unconfigured ? { unconfigured } : {}),
+    ...(faults ? { faults } : {}),
   });
   return {
     transport,
@@ -118,8 +128,9 @@ export function testRuntime({
 export function testQueryClient(): QueryClient {
   return new QueryClient({
     defaultOptions: {
-      queries: { retry: false, staleTime: Infinity, gcTime: Infinity },
-      mutations: { retry: false },
+      // As in the application (`createQueryClient`): nothing is held back while offline.
+      queries: { retry: false, staleTime: Infinity, gcTime: Infinity, networkMode: 'always' },
+      mutations: { retry: false, networkMode: 'always' },
     },
   });
 }

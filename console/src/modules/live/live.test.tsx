@@ -302,6 +302,36 @@ describe('Pins', () => {
     expect(deletes[0]?.[1]).toMatchObject({ path: { id: pin.id }, ifMatch: pin.meta.etag });
   });
 
+  it('does not say pins stayed when the answers to deleting them are lost', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime();
+    renderApp({ path: '/live/pins', runtime });
+    const grid = await screen.findByRole('grid', { name: 'Pins' });
+    await waitFor(() => expect(within(grid).getAllByRole('row')).toHaveLength(4));
+    const boxes = within(grid).getAllByRole('checkbox', { name: /Select row/ });
+    await user.click(boxes[0]!);
+    await user.click(boxes[1]!);
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    const real = runtime.transport.call.bind(runtime.transport) as unknown as (
+      ...a: unknown[]
+    ) => Promise<unknown>;
+    vi.spyOn(runtime.transport, 'call').mockImplementation(((...args: unknown[]) =>
+      args[0] === 'deletePin'
+        ? Promise.reject(
+            new ApiError({
+              status: 0,
+              code: 'network',
+              title: 'The API could not be reached',
+              operationId: 'deletePin',
+            }),
+          )
+        : real(...args)) as typeof runtime.transport.call);
+    await user.click(screen.getByRole('button', { name: 'Delete pins' }));
+    const notes = screen.getByRole('region', { name: 'Notifications' });
+    expect(await within(notes).findByText('2 pins: outcome unknown')).toBeInTheDocument();
+    expect(notes).not.toHaveTextContent('could not be deleted');
+  });
+
   it('shows a failure state with a retry', async () => {
     const runtime = testRuntime();
     const real = runtime.transport.call.bind(runtime.transport);

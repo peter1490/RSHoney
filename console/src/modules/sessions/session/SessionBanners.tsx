@@ -47,7 +47,13 @@ export function ActionResultBanner({
             Published to the blocking feeds until {formatTimestamp(result.feed_entry.expires_at)}.
           </span>
         )}
-        {result.command && (
+        {result.command && result.action === 'end_session' && (
+          <>
+            <Link to={link(paths.killSwitch(result.command))}>Kill switch {result.command}</Link>
+            <span>The connection drops when the node takes the kill list: check it there.</span>
+          </>
+        )}
+        {result.command && result.action !== 'end_session' && (
           <span>
             Command <span className={styles.mono}>{result.command}</span>
           </span>

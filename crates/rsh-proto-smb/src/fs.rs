@@ -479,6 +479,17 @@ struct MemNode {
     seq: u64,
 }
 
+/// A client makes directories as deep as names may be long: a tree is not dropped by
+/// recursion.
+impl Drop for MemNode {
+    fn drop(&mut self) {
+        let mut below: Vec<MemNode> = std::mem::take(&mut self.children).into_values().collect();
+        while let Some(mut node) = below.pop() {
+            below.extend(std::mem::take(&mut node.children).into_values());
+        }
+    }
+}
+
 /// In-memory [`SmbFilesystem`]. Writes, when enabled, change the in-memory tree only.
 pub struct MemFs {
     root: RwLock<MemNode>,
@@ -899,7 +910,17 @@ impl MemFs {
         if Self::find(&root, &to.parent()).is_err() {
             return Err(FsError::PathNotFound);
         }
-        if Self::find(&root, to).is_ok() && !replace {
+        // The target may be the file itself: its own name, or the same name in another case.
+        let same = from.components().len() == to.components().len()
+            && from
+                .components()
+                .iter()
+                .zip(to.components())
+                .all(|(a, b)| key(a) == key(b));
+        if same && from == to {
+            return Self::find(&root, from).map(|_| ());
+        }
+        if !same && Self::find(&root, to).is_ok() && !replace {
             return Err(FsError::AlreadyExists);
         }
         let parent = Self::find_mut(&mut root, &from.parent())?;
@@ -1157,6 +1178,15 @@ mod tests {
     }
 
     #[test]
+    fn a_deep_tree_is_dropped_without_recursion() {
+        let fs = MemFs::new(FileTimes::all(0), 1);
+        fs.add_dir(&"a\\".repeat(100_000), FileTimes::all(0))
+            .unwrap();
+        // Far deeper than the stack of this thread would take, one frame a level.
+        drop(fs);
+    }
+
+    #[test]
     fn memfs_lookup_is_case_insensitive() {
         let fs = MemFs::new(FileTimes::all(1), 100);
         fs.add_file(
@@ -1218,5 +1248,52 @@ mod tests {
         assert!(rw.content("y.bin").is_some());
         assert!(block(rw.delete(&SmbPath::parse("y.bin"))).is_ok());
         assert_eq!(rw.content("y.bin"), None);
+    }
+
+    #[test]
+    fn memfs_insertion_order_and_parent_times() {
+        let fs = MemFs::new(FileTimes::all(100), 1)
+            .with_insertion_order()
+            .with_writes(1024);
+        let _ = fs.add_file("zeta.txt", b"z".to_vec(), FileTimes::all(100));
+        let _ = fs.add_dir("alpha", FileTimes::all(100));
+        let names: Vec<String> = block(fs.list(&SmbPath::root(), 10))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(names, ["zeta.txt", "alpha"], "added order, not name order");
+        let sorted = MemFs::new(FileTimes::all(100), 1);
+        let _ = sorted.add_file("zeta.txt", b"z".to_vec(), FileTimes::all(100));
+        let _ = sorted.add_dir("alpha", FileTimes::all(100));
+        let names: Vec<String> = block(sorted.list(&SmbPath::root(), 10))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(names, ["alpha", "zeta.txt"]);
+
+        // Creating, deleting and renaming stamp the parent directory's write and change times.
+        let _ = block(fs.create(&SmbPath::parse("alpha\\new.txt"), false, 200));
+        let dir = block(fs.stat(&SmbPath::parse("alpha"))).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            (dir.last_write_time, dir.change_time, dir.last_access_time),
+            (200, 200, 100)
+        );
+        assert!(block(fs.delete_at(&SmbPath::parse("alpha\\new.txt"), 300)).is_ok());
+        let dir = block(fs.stat(&SmbPath::parse("alpha"))).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(dir.last_write_time, 300);
+        assert!(
+            block(fs.rename_at(
+                &SmbPath::parse("zeta.txt"),
+                &SmbPath::parse("alpha\\zeta.txt"),
+                false,
+                400
+            ))
+            .is_ok()
+        );
+        let root = block(fs.stat(&SmbPath::root())).unwrap_or_else(|e| panic!("{e}"));
+        let dir = block(fs.stat(&SmbPath::parse("alpha"))).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((root.last_write_time, dir.last_write_time), (400, 400));
     }
 }

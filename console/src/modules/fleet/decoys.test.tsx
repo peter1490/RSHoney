@@ -186,7 +186,7 @@ describe('Decoy page', () => {
     if (!target) throw new Error('no engaged decoy switch');
     renderApp({ path: paths.decoy(target), runtime });
     expect(
-      await screen.findByRole('status', { name: 'Kill switches in force' }),
+      await screen.findByRole('region', { name: 'Kill switches covering this' }),
     ).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Resume' }));
     const dialog = await screen.findByRole('dialog', { name: /Resume/ });

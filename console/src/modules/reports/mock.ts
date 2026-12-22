@@ -15,6 +15,7 @@ import { decidePermission } from '@/api/access';
 import { HOSTILE } from '@/api/mock/hostile';
 import { illustrativeDocument } from '@/api/mock/objects';
 import {
+  checkIfMatch,
   defineMock,
   etagFor,
   fakeSha256,
@@ -476,6 +477,53 @@ export default defineMock((ctx) => {
     return [out, count];
   };
 
+  /** A schedule as the API stores it, or its refusal. */
+  const scheduleOf = (
+    b: S.NewReportSchedule,
+    principal: MockPrincipal | null,
+    id: string,
+  ): S.ScheduleView => {
+    checkText('name', b.name, 1, 200);
+    checkSubject(b.kind, b.subject);
+    if (!Number.isInteger(b.hour_utc) || b.hour_utc < 0 || b.hour_utc > 23)
+      invalid('hour_utc', '0 to 23');
+    const weekday = b.weekday ?? null;
+    const dom = b.day_of_month ?? null;
+    if (b.cadence === 'daily' && (weekday !== null || dom !== null))
+      invalid('cadence', 'a daily schedule has neither weekday nor day_of_month');
+    if (b.cadence === 'weekly' && (weekday === null || dom !== null))
+      invalid('weekday', 'a weekly schedule names its weekday (and no day_of_month)');
+    if (b.cadence === 'monthly' && (weekday !== null || dom === null || dom < 1 || dom > 28))
+      invalid('day_of_month', 'a monthly schedule names its day, 1 to 28 (and no weekday)');
+    const recipients = b.recipients ?? [];
+    if (recipients.length > 50) invalid('recipients', 'at most 50 recipients');
+    for (const r of recipients) checkRecipient(r);
+    const internals = b.include_internals ?? false;
+    if (internals) requireInternals(principal, now);
+    const next = nextRun(now, b.cadence, b.hour_utc, weekday, dom);
+    if (next === null) problem('internal', 'no next run');
+    const view: S.ScheduleView = {
+      id,
+      name: b.name.trim(),
+      kind: b.kind,
+      cadence: b.cadence,
+      weekday,
+      day_of_month: dom,
+      hour_utc: b.hour_utc,
+      format: b.format ?? 'html',
+      subject: b.subject ?? null,
+      recipients,
+      enabled: b.enabled ?? true,
+      include_internals: internals,
+      next_run_at: iso(next),
+      created_by: principal?.id ?? 'unknown',
+      created_at: iso(now),
+      revision: 1,
+      etag: etagFor(id, 1),
+    };
+    return view;
+  };
+
   return {
     catalogs: { listReports: REPORT_CATALOG, listReportSchedules: SCHEDULE_CATALOG },
     handlers: {
@@ -539,48 +587,33 @@ export default defineMock((ctx) => {
 
       listReportSchedules: (req) => listPage(req, [...schedules.values()], scheduleSpec),
 
-      createReportSchedule: (req) => {
-        const b = req.body;
-        checkText('name', b.name, 1, 200);
-        checkSubject(b.kind, b.subject);
-        if (!Number.isInteger(b.hour_utc) || b.hour_utc < 0 || b.hour_utc > 23)
-          invalid('hour_utc', '0 to 23');
-        const weekday = b.weekday ?? null;
-        const dom = b.day_of_month ?? null;
-        if (b.cadence === 'daily' && (weekday !== null || dom !== null))
-          invalid('cadence', 'a daily schedule has neither weekday nor day_of_month');
-        if (b.cadence === 'weekly' && (weekday === null || dom !== null))
-          invalid('weekday', 'a weekly schedule names its weekday (and no day_of_month)');
-        if (b.cadence === 'monthly' && (weekday !== null || dom === null || dom < 1 || dom > 28))
-          invalid('day_of_month', 'a monthly schedule names its day, 1 to 28 (and no weekday)');
-        const recipients = b.recipients ?? [];
-        if (recipients.length > 50) invalid('recipients', 'at most 50 recipients');
-        for (const r of recipients) checkRecipient(r);
-        const internals = b.include_internals ?? false;
-        if (internals) requireInternals(req.principal, now);
-        const next = nextRun(now, b.cadence, b.hour_utc, weekday, dom);
-        if (next === null) problem('internal', 'no next run');
-        const id = typedId(rng, 'rsc');
+      replaceReportSchedule: (req) => {
+        const old = schedules.get(req.path.id);
+        if (!old) problem('not_found', 'no such report schedule');
+        checkIfMatch(req, old.etag);
+        const revision = old.revision + 1;
         const view: S.ScheduleView = {
-          id,
-          name: b.name.trim(),
-          kind: b.kind,
-          cadence: b.cadence,
-          weekday,
-          day_of_month: dom,
-          hour_utc: b.hour_utc,
-          format: b.format ?? 'html',
-          subject: b.subject ?? null,
-          recipients,
-          enabled: b.enabled ?? true,
-          include_internals: internals,
-          next_run_at: iso(next),
-          created_by: req.principal?.id ?? 'unknown',
-          created_at: iso(now),
-          revision: 1,
-          etag: etagFor(id, 1),
+          ...scheduleOf(req.body, req.principal, old.id),
+          created_by: old.created_by,
+          created_at: old.created_at,
+          revision,
+          etag: etagFor(old.id, revision),
         };
-        schedules.set(id, view);
+        schedules.set(old.id, view);
+        return { status: 200, body: view, etag: view.etag };
+      },
+
+      deleteReportSchedule: (req) => {
+        const old = schedules.get(req.path.id);
+        if (!old) problem('not_found', 'no such report schedule');
+        checkIfMatch(req, old.etag);
+        schedules.delete(old.id);
+        return { status: 204, body: undefined };
+      },
+
+      createReportSchedule: (req) => {
+        const view = scheduleOf(req.body, req.principal, typedId(rng, 'rsc'));
+        schedules.set(view.id, view);
         return { status: 201, body: view };
       },
     },

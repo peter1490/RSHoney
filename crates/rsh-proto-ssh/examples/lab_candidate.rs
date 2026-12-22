@@ -4,11 +4,18 @@
 //! ```sh
 //! cargo run --example lab_candidate -- --persona tests/fixtures/captured-openssh-10.0p1/persona.yaml \
 //!     --port 18129 --host-key lab/out/keys/northwind/ssh/ssh_host_rsa_key ... \
-//!     --account 'jsmith:Northwind2026!' [--events]
+//!     --account 'jsmith:Northwind2026!' [--reference-fs] [--events]
 //! ```
 //!
 //! Binds 127.0.0.1 only (or `--bind`). Accepts exactly the `--account` credentials; sessions
 //! run on `probe::ScriptedBackend` (it answers the probe scenarios' commands, nothing else).
+//! With `--reference-fs`, SFTP and SCP are served from an in-memory copy of the files
+//! `capture_files.py` sets up on the reference.
+
+#[path = "../tests/common/memfs.rs"]
+mod memfs;
+#[path = "../tests/common/reference_fs.rs"]
+mod reference;
 
 use std::sync::Arc;
 
@@ -19,7 +26,7 @@ use rsh_proto_ssh::{HostKey, HostKeySet, SshPersona, SshServices};
 fn usage() -> ! {
     eprintln!(
         "usage: lab_candidate --persona FILE --port N [--bind ADDR] --host-key FILE... \
-         [--account USER:PASSWORD]... [--events]"
+         [--account USER:PASSWORD]... [--reference-fs] [--events]"
     );
     std::process::exit(2)
 }
@@ -38,6 +45,7 @@ async fn main() {
     let mut keys = HostKeySet::new();
     let mut accounts = Vec::new();
     let mut events = false;
+    let mut files = false;
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| usage());
         match a.as_str() {
@@ -58,6 +66,7 @@ async fn main() {
                 accounts.push((u.to_owned(), p.to_owned()));
             }
             "--events" => events = true,
+            "--reference-fs" => files = true,
             _ => usage(),
         }
     }
@@ -81,6 +90,16 @@ async fn main() {
                 eprintln!("{} {line}", conn.peer);
             }
         });
+    }
+    if files {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u32::try_from(d.as_secs()).ok())
+            .unwrap_or(0);
+        let fs = reference::reference_fs(now);
+        reference::add_probe_files(&fs, now);
+        services = services.with_file_system(fs.clone()).with_file_sink(fs);
     }
     let handler: Arc<dyn rsh_proto_ssh::SshHandler> = Arc::new(services);
     let persona = Arc::new(persona);

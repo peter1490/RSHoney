@@ -15,6 +15,7 @@ import {
   SkeletonText,
   useToast,
   When,
+  failureTitle,
 } from '@/components';
 import { useTimeRange } from '@/app/time';
 import { quoteValue } from '@/lib/query';
@@ -78,7 +79,11 @@ function KeyBody({ id }: { id: string }) {
           tone: 'warning',
         });
       } else
-        toast.show({ title: 'Revocation failed', description: describeError(err), tone: 'danger' });
+        toast.show({
+          title: failureTitle(err, 'Revocation failed', 'Revocation: outcome unknown'),
+          description: describeError(err),
+          tone: 'danger',
+        });
     }
   };
 

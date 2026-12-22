@@ -13,6 +13,7 @@ import {
   useApiInfiniteList,
   useApiMutation,
   useApiQuery,
+  useApiResource,
   useApiStream,
   useDownloadHref,
   useExport,
@@ -190,6 +191,15 @@ export function useCreateSavedSearch() {
   const mutation = useApiMutation('createSavedSearch');
   return (name: string, q: string, sort?: string) =>
     mutation.mutateAsync({ body: { name, q, operation_id: 'searchSessions', sort: sort ?? null } });
+}
+
+/** One saved search as it is now, with the tag a change of it sends. */
+export function useSavedSearch(id: string) {
+  return useApiResource('getSavedSearch', { path: { id } });
+}
+
+export function useReplaceSavedSearch() {
+  return useApiMutation('replaceSavedSearch');
 }
 
 /** Deletes a saved search, sending the revision read (`If-Match`): a 412 means it changed. */

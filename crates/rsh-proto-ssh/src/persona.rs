@@ -263,6 +263,14 @@ pub struct ExtInfoPolicy {
     /// whose own EXT_INFO named this extension.
     #[serde(default)]
     pub in_auth_requires_client_extension: Option<String>,
+    /// The client's EXT_INFO is read only before its SERVICE_REQUEST; a later one gets
+    /// `violations.unexpected_message` (else it is read at any time).
+    #[serde(default)]
+    pub client_only_before_service: bool,
+    /// A client's EXT_INFO that announces more extensions than this gets
+    /// `violations.unexpected_message`. `None`: no count is refused.
+    #[serde(default)]
+    pub client_max_extensions: Option<u32>,
 }
 
 /// How padding bytes are filled in unencrypted packets (encrypted padding is always random).
@@ -429,6 +437,16 @@ pub enum Reaction {
     /// Answer SSH_MSG_UNIMPLEMENTED with the offending sequence number and carry on. Only
     /// meaningful for unknown message numbers; elsewhere it behaves like `ignore`.
     Unimplemented,
+}
+
+impl Reaction {
+    /// Whether the connection ends with it.
+    pub(crate) fn ends_connection(&self) -> bool {
+        matches!(
+            self,
+            Self::Disconnect { .. } | Self::Line { .. } | Self::Close
+        )
+    }
 }
 
 /// Where the authentication banner is sent.
@@ -877,6 +895,10 @@ pub struct SessionPolicy {
     /// `break` succeeds only on a running program with a terminal.
     #[serde(default)]
     pub break_needs_pty: bool,
+    /// Channel numbers a granted agent forwarding holds for the rest of the connection (the
+    /// server's listening socket is a channel).
+    #[serde(default)]
+    pub agent_listener_channels: u32,
 }
 
 fn reply_success() -> RequestReply {
@@ -907,6 +929,7 @@ impl Default for SessionPolicy {
             agent_once: false,
             signal_names: Vec::new(),
             break_needs_pty: false,
+            agent_listener_channels: 0,
         }
     }
 }
@@ -929,6 +952,91 @@ pub struct RemoteForwardPolicy {
     /// Ports below this are refused (non-root users cannot bind them); 0: none.
     #[serde(default)]
     pub refuse_ports_below: u16,
+    /// A port already granted on the connection is refused when asked for again with the
+    /// same address, or after an address that listens on every socket (one not listed in
+    /// `listener_channels`).
+    #[serde(default)]
+    pub refuse_port_in_use: bool,
+    /// Channel numbers a granted forward holds, as a server that listens with one channel
+    /// per socket takes them. `None`: none.
+    #[serde(default)]
+    pub listener_channels: Option<ListenerChannels>,
+}
+
+/// A server that grants socket forwards: a path goes to one forward at a time, and a cancel
+/// succeeds for a granted one only. Nothing listens and no file is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamlocalForward {
+    /// Longest path granted, in bytes.
+    pub max_path: usize,
+    /// Channel numbers a granted forward holds until it is cancelled.
+    #[serde(default)]
+    pub listener_channels: u32,
+    /// Whether the path of a cancelled forward can be granted again (`false`: the server
+    /// leaves its socket file behind).
+    #[serde(default)]
+    pub rebind_after_cancel: bool,
+}
+
+/// Channel numbers held by the listeners of one granted remote forward, by the address the
+/// client asked for. A dual-stack server binds two sockets for a name or a wildcard and one
+/// for a numeric loopback address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenerChannels {
+    /// For an address not listed.
+    pub default: u32,
+    /// For particular addresses, as the client wrote them.
+    #[serde(default)]
+    pub addresses: Vec<ListenerAddress>,
+}
+
+/// The listeners of a forward asked for one address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenerAddress {
+    /// The requested address, compared byte for byte.
+    pub address: String,
+    /// Channel numbers it takes.
+    pub channels: u32,
+}
+
+impl ListenerChannels {
+    /// Most numbers one forward may hold.
+    pub const MAX: u32 = 8;
+
+    /// Numbers a forward asked for `address` holds.
+    pub(crate) fn for_address(&self, address: &str) -> u32 {
+        self.addresses
+            .iter()
+            .find(|a| a.address == address)
+            .map_or(self.default, |a| a.channels)
+            .min(Self::MAX)
+    }
+}
+
+/// How the server numbers the channels it confirms or opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelNumbering {
+    /// The lowest number not in use: a closed channel's number is given again.
+    LowestFree,
+    /// Counting up, no number given twice.
+    #[default]
+    Sequential,
+}
+
+/// Which channels `max_channels` limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelLimit {
+    /// Every channel open at once.
+    #[default]
+    All,
+    /// Only `session` channels, forwarding channels being neither counted nor refused
+    /// (a server whose limit is on sessions).
+    Sessions,
 }
 
 /// What the server's resolver makes of the host of a `direct-tcpip` request. Nothing is
@@ -992,22 +1100,41 @@ fn inet_aton(host: &str) -> bool {
         && number(last).is_some_and(|n| n <= room)
 }
 
+impl ConnectionBehaviour {
+    /// The initial window of a forwarding channel.
+    pub(crate) fn forwarding_window(&self) -> u32 {
+        self.forwarding_window_size
+            .unwrap_or(self.initial_window_size)
+    }
+}
+
 /// Connection-protocol behaviour.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionBehaviour {
-    /// Initial window advertised in OPEN_CONFIRMATION.
+    /// Initial window advertised in OPEN_CONFIRMATION of a session channel.
     #[serde(default = "default_window")]
     pub initial_window_size: u32,
+    /// Initial window of a forwarding channel: advertised in the OPEN_CONFIRMATION of a
+    /// `direct-tcpip` channel and in the `forwarded-tcpip` channels we open. Absent:
+    /// `initial_window_size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarding_window_size: Option<u32>,
     /// Maximum packet size advertised in OPEN_CONFIRMATION.
     #[serde(default = "default_max_channel_packet")]
     pub max_packet_size: u32,
     /// Send WINDOW_ADJUST once this many bytes have been consumed (0 = half the window).
     #[serde(default)]
     pub window_adjust_threshold: u32,
-    /// Open channels allowed at once.
+    /// Open channels allowed at once (which ones: `max_channels_scope`).
     #[serde(default = "default_max_channels")]
     pub max_channels: u32,
+    /// Which channels `max_channels` limits.
+    #[serde(default)]
+    pub max_channels_scope: ChannelLimit,
+    /// How channels are numbered.
+    #[serde(default)]
+    pub channel_numbering: ChannelNumbering,
     /// Session channel details.
     #[serde(default)]
     pub session: SessionPolicy,
@@ -1020,6 +1147,10 @@ pub struct ConnectionBehaviour {
     /// `tcpip-forward` (remote forwarding) behaviour.
     #[serde(default)]
     pub tcpip_forward: RemoteForwardPolicy,
+    /// `streamlocal-forward@openssh.com` and its cancel. `None`: answered from
+    /// `global_requests_success` like any other request.
+    #[serde(default)]
+    pub streamlocal_forward: Option<StreamlocalForward>,
     /// Refusal for unknown channel types (and `x11`, `auth-agent@openssh.com`,
     /// `forwarded-tcpip` opened by a client).
     #[serde(default = "unknown_channel_refusal")]
@@ -1182,13 +1313,17 @@ impl Default for ConnectionBehaviour {
     fn default() -> Self {
         Self {
             initial_window_size: default_window(),
+            forwarding_window_size: None,
             max_packet_size: default_max_channel_packet(),
             window_adjust_threshold: 0,
             max_channels: default_max_channels(),
+            max_channels_scope: ChannelLimit::default(),
+            channel_numbering: ChannelNumbering::default(),
             session: SessionPolicy::default(),
             direct_tcpip: ForwardReaction::default(),
             direct_tcpip_names: None,
             tcpip_forward: RemoteForwardPolicy::default(),
+            streamlocal_forward: None,
             unknown_channel_type: unknown_channel_refusal(),
             too_many_channels: resource_refusal(),
             global_requests_success: Vec::new(),
@@ -1396,6 +1531,22 @@ pub struct ViolationPolicy {
     /// event).
     #[serde(default)]
     pub trailing_bytes: Option<Reaction>,
+    /// Per message number (93 window adjust, 96 EOF, 97 CLOSE…), the reaction to bytes
+    /// after the last field, instead of `trailing_bytes`.
+    #[serde(default)]
+    pub trailing_bytes_by_message: std::collections::BTreeMap<u8, Reaction>,
+    /// Channel requests that go on after their last field and are answered with a failure,
+    /// instead of getting `trailing_bytes`.
+    #[serde(default)]
+    pub trailing_bytes_refused_requests: Vec<String>,
+    /// A WINDOW_ADJUST that takes the window beyond 2^32 - 1 (`None`: the window stays
+    /// there).
+    #[serde(default)]
+    pub window_overflow: Option<Reaction>,
+    /// A `publickey-hostbound-v00@openssh.com` request that names another host key than the
+    /// server's (`None`: the attempt fails like any other).
+    #[serde(default)]
+    pub hostbound_mismatch: Option<Reaction>,
     /// Strings the reference reads as C strings (service, user and method names, passwords,
     /// keyboard-interactive responses, algorithm names, terminal, command, subsystem,
     /// environment and signal names, forwarding addresses): with a reaction here, one NUL at
@@ -1455,6 +1606,10 @@ impl Default for ViolationPolicy {
             refused_messages: std::collections::BTreeMap::new(),
             short_padding: None,
             trailing_bytes: None,
+            trailing_bytes_by_message: std::collections::BTreeMap::new(),
+            trailing_bytes_refused_requests: Vec::new(),
+            window_overflow: None,
+            hostbound_mismatch: None,
             embedded_nul: None,
         }
     }
@@ -1847,6 +2002,11 @@ pub struct ScpPersona {
     /// `is_a_directory`).
     #[serde(default)]
     pub directory_without_recursive: Option<String>,
+    /// Source mode, a wildcard that needs more than `limits.max_expansion_steps`: the
+    /// `{reason}` of this kind of failure is reported for the word. The default is what a
+    /// shell leads to when it cannot expand a word: no file has that name.
+    #[serde(default = "default_expansion_limit_error")]
+    pub expansion_limit_error: FsError,
     /// Standard-error text for a command whose options cannot be served (newline appended
     /// when not empty).
     #[serde(default)]
@@ -1925,6 +2085,9 @@ fn default_scp_protocol_error() -> String {
 fn default_scp_failure() -> u32 {
     1
 }
+fn default_expansion_limit_error() -> FsError {
+    FsError::NotFound
+}
 
 /// SCP bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1951,6 +2114,21 @@ pub struct ScpLimits {
     /// Longest path.
     #[serde(default = "default_max_path")]
     pub max_path: usize,
+    /// Work one command may put into its wildcards and braces, all words together: a
+    /// directory listed, a name examined and a name looked up are a step each, and every 32
+    /// characters read, matched or written are one more. A wildcard that needs more fails
+    /// (`expansion_limit_error`); braces draw on it too.
+    #[serde(default = "default_scp_expansion")]
+    pub max_expansion_steps: u64,
+    /// Paths the braces of one command may make, all its words together. A word past it
+    /// stands as it was written.
+    #[serde(default = "default_brace_words")]
+    pub max_brace_words: usize,
+    /// Characters read and written to expand the braces of one command. A word that would
+    /// take more stands as it was written. The work is done as the command is read, before
+    /// anything can yield, so it is kept small.
+    #[serde(default = "default_brace_work")]
+    pub max_brace_work: u64,
     /// Bound on each file-system call and on each wait for the client, milliseconds.
     #[serde(default = "default_fs_timeout")]
     pub timeout_ms: u64,
@@ -1968,6 +2146,15 @@ fn default_scp_files() -> u32 {
 fn default_scp_depth() -> u32 {
     32
 }
+fn default_scp_expansion() -> u64 {
+    65_536
+}
+fn default_brace_words() -> usize {
+    256
+}
+fn default_brace_work() -> u64 {
+    1 << 18
+}
 fn default_scp_chunk() -> u32 {
     16_384
 }
@@ -1982,6 +2169,9 @@ impl Default for ScpLimits {
             max_depth: default_scp_depth(),
             read_chunk: default_scp_chunk(),
             max_path: default_max_path(),
+            max_expansion_steps: default_scp_expansion(),
+            max_brace_words: default_brace_words(),
+            max_brace_work: default_brace_work(),
             timeout_ms: default_fs_timeout(),
         }
     }
@@ -2019,6 +2209,14 @@ pub struct Limits {
     /// Bytes of a forwarded channel captured in events.
     #[serde(default = "default_capture")]
     pub max_forward_capture: usize,
+    /// Bytes of channel data the server does not take (past a window or a packet limit, or
+    /// for no channel) that are recorded all the same, over the connection.
+    #[serde(default = "default_capture")]
+    pub max_refused_capture: usize,
+    /// `direct-tcpip` targets recorded over the connection for opens refused at a channel
+    /// limit; further ones are only counted, in an anomaly when the connection ends.
+    #[serde(default = "default_refused_targets")]
+    pub max_refused_targets: u32,
     /// Backend output buffered per channel while the client's window is closed.
     #[serde(default = "default_pending")]
     pub max_pending_output: usize,
@@ -2033,6 +2231,43 @@ pub struct Limits {
     /// one SFTP session); what would pass it is accepted and left out of the capture.
     #[serde(default = "default_buffered_uploads")]
     pub max_buffered_uploads: usize,
+    /// Bytes the connection holds in memory for directory listings not yet sent, over
+    /// every SFTP handle and session. A listing that would pass it fails its READDIR.
+    #[serde(default = "default_buffered_listings")]
+    pub max_buffered_listings: usize,
+    /// Bytes the connection may make the server fill, copy or read that the client did not
+    /// send, over every SFTP session: the zeros up to a write past the end of an upload,
+    /// what `copy-data` copies, and the content kept for open handles when a file loses its
+    /// name. Each byte of it is also hashed when its upload is recorded. Past it a request
+    /// is answered the same and the upload's capture is marked truncated.
+    #[serde(default = "default_generated_bytes")]
+    pub max_generated_bytes: usize,
+    /// Time a program still running when the client closes its channel, or the connection
+    /// ends, gets to take the input already received, milliseconds. It gets no new input
+    /// and what it writes goes nowhere. It only matters to a program that waits for
+    /// something else (a delay of its own, a slow file system); the connection's other
+    /// messages wait for it meanwhile.
+    #[serde(default = "default_close_grace")]
+    pub close_grace_ms: u64,
+    /// Bytes recorded of each name a client gives for a channel or a forward: the channel
+    /// type, host and originator of a `direct-tcpip` open, the address of a remote forward
+    /// and a socket path. The rest of the name is left out of the events.
+    #[serde(default = "default_recorded_name")]
+    pub max_recorded_name: usize,
+    /// Socket paths recorded over the connection (channel opens and forward requests); the
+    /// events of later ones carry none, and an anomaly counts them when the connection ends.
+    #[serde(default = "default_refused_targets")]
+    pub max_recorded_sockets: u32,
+}
+
+fn default_generated_bytes() -> usize {
+    64 * 1024 * 1024
+}
+fn default_close_grace() -> u64 {
+    100
+}
+fn default_recorded_name() -> usize {
+    4096
 }
 
 fn default_forward_decision() -> u64 {
@@ -2060,6 +2295,12 @@ fn default_total_channels() -> u32 {
 fn default_capture() -> usize {
     65_536
 }
+fn default_refused_targets() -> u32 {
+    256
+}
+fn default_buffered_listings() -> usize {
+    16 * 1024 * 1024
+}
 fn default_buffered_uploads() -> usize {
     64 * 1024 * 1024
 }
@@ -2085,10 +2326,17 @@ impl Default for Limits {
             max_env_bytes_per_channel: default_env_bytes(),
             max_channels_total: default_total_channels(),
             max_forward_capture: default_capture(),
+            max_refused_capture: default_capture(),
+            max_refused_targets: default_refused_targets(),
             max_pending_output: default_pending(),
             write_stall_ms: default_write_stall(),
             forward_decision_ms: default_forward_decision(),
             max_buffered_uploads: default_buffered_uploads(),
+            max_buffered_listings: default_buffered_listings(),
+            max_generated_bytes: default_generated_bytes(),
+            close_grace_ms: default_close_grace(),
+            max_recorded_name: default_recorded_name(),
+            max_recorded_sockets: default_refused_targets(),
         }
     }
 }
@@ -2203,6 +2451,37 @@ impl SshPersona {
                 "max_packet_size must be >= 512 and initial_window_size > 0 (or \
                  session.window_on_start set)"
                     .to_owned(),
+            );
+        }
+        if c.forwarding_window() == 0 {
+            issue(
+                "connection.forwarding_window_size",
+                "a forwarding channel needs a window: set this, or initial_window_size".to_owned(),
+            );
+        }
+        let most = ListenerChannels::MAX;
+        if c.tcpip_forward
+            .listener_channels
+            .as_ref()
+            .is_some_and(|l| l.default > most || l.addresses.iter().any(|a| a.channels > most))
+        {
+            issue(
+                "connection.tcpip_forward.listener_channels",
+                format!("a forward holds at most {most} channel numbers"),
+            );
+        }
+        if c.streamlocal_forward
+            .is_some_and(|s| s.listener_channels > most)
+        {
+            issue(
+                "connection.streamlocal_forward.listener_channels",
+                format!("at most {most}"),
+            );
+        }
+        if c.session.agent_listener_channels > most {
+            issue(
+                "connection.session.agent_listener_channels",
+                format!("at most {most}"),
             );
         }
         if let Some(g) = &self.transport.server_guess
@@ -2453,6 +2732,34 @@ mod tests {
         assert!(wildcard_match("L?NG*", "LANGUAGE"));
         assert!(wildcard_match("*", ""));
         assert!(!wildcard_match("a*b", "acd"));
+    }
+
+    #[test]
+    fn listener_channel_counts_are_bounded() {
+        let mut p = crate::testclient::persona();
+        let fields = |p: &SshPersona| -> Vec<String> {
+            match p.validate() {
+                Ok(()) => Vec::new(),
+                Err(issues) => issues.into_iter().map(|i| i.field).collect(),
+            }
+        };
+        assert!(fields(&p).is_empty());
+        let over = ListenerChannels::MAX + 1;
+        p.connection.session.agent_listener_channels = over;
+        p.connection.tcpip_forward.listener_channels = Some(ListenerChannels {
+            default: 1,
+            addresses: vec![ListenerAddress {
+                address: "::1".to_owned(),
+                channels: over,
+            }],
+        });
+        assert_eq!(
+            fields(&p),
+            [
+                "connection.tcpip_forward.listener_channels",
+                "connection.session.agent_listener_channels"
+            ]
+        );
     }
 }
 

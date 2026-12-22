@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -331,6 +331,15 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Cuts `file` back to `len` bytes and moves the descriptor to the new end. Appends go to the
+/// end wherever the descriptor is, but macOS holds a write against the file size limit from
+/// the descriptor's position: left past the cut, it can refuse a line that fits.
+fn cut(mut file: &File, len: u64) -> std::io::Result<()> {
+    file.set_len(len)?;
+    file.seek(SeekFrom::Start(len))?;
+    Ok(())
+}
+
 /// Makes a creation or a rename in the directory of `path` durable, as far as the platform
 /// allows.
 fn sync_directory(path: &Path) {
@@ -427,8 +436,7 @@ impl FileRegistry {
                 dropped = len - bytes,
                 "cutting off a torn last line"
             );
-            file.0
-                .set_len(bytes)
+            cut(&file.0, bytes)
                 .and_then(|()| file.0.sync_all())
                 .map_err(|e| io_err(&path, "truncating", e))?;
         }
@@ -577,8 +585,8 @@ impl FileRegistry {
             .and_then(|()| file.sync_data())
         {
             // Part of the line may be there; the next one must not follow it.
-            if let Err(cut) = st.file.0.set_len(st.bytes) {
-                tracing::error!(journal = %self.path.display(), error = %cut, "cannot remove a partial line");
+            if let Err(left) = cut(&st.file.0, st.bytes) {
+                tracing::error!(journal = %self.path.display(), error = %left, "cannot remove a partial line");
                 st.torn = true;
             }
             return Err(io_err(&self.path, "appending to", e));

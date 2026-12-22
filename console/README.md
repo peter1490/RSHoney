@@ -14,6 +14,7 @@ npm run typecheck    # tsc -b, strict + noUncheckedIndexedAccess
 npm test             # Vitest + Testing Library (jsdom)
 npm run build        # type-check, then Vite production build into dist/ (refuses mock or dev sign-in)
 npm run format:check # Prettier
+npm run coverage     # write COVERAGE.md: each API operation and the page that calls it
 npm run check:module -- <module>   # tests, lint and type errors of one module folder
 ```
 
@@ -35,7 +36,7 @@ lucide-react. Dev dependencies add Ajv (JSON Schema validation of the mock, neve
 | `src/lib/`           | Pure helpers: bytes, SHA-256, HTTP/1.x parser, bounded body decompression (`decompress.ts`), byte diff, VT terminal, query language, formatting, time ranges, CSV export, indicators (`indicators.ts`), SIEM hunt queries (`hunt.ts`), hooks                                                                                                                                                                                               |
 | `src/modules/`       | Registry (16 modules, 5 groups), discovery (`routes.tsx`, `mock.ts` by glob; a registry module without pages fails at start-up), one folder per module                                                                                                                                                                                                                                                                                     |
 | `build/`             | `productionGuard` Vite plugin and its test                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `scripts/`           | `gen-api.mjs` (the generator; a `application/…+json` request body, e.g. TAXII, keeps its media type as `bodyMediaType`), `module-check.mjs`                                                                                                                                                                                                                                                                                                |
+| `scripts/`           | `gen-api.mjs` (the generator; a `application/…+json` request body, e.g. TAXII, keeps its media type as `bodyMediaType`), `module-check.mjs`, `coverage.mjs` (writes [COVERAGE.md](COVERAGE.md))                                                                                                                                                                                                                                            |
 | `src/test/`          | Test setup, `testRuntime` / `renderApp` / `renderWithProviders`, the link crawler and reference walker (`crawl.ts`, `references.ts`, `linkTargets.ts`)                                                                                                                                                                                                                                                                                     |
 
 ## Public API sketch (what module pages use)
@@ -49,6 +50,9 @@ useApiStream(id, args | null, { onEvent | onBatch, batching?, onLagged? })
                                                   // x-rsh-stream: reconnects with backoff, bounded
                                                   // queue, batched delivery; { status, skipped, restart }
 useSecretMutation(id)                             // { reveal, result, clear }: memory only
+useNotConfigured(id, variant?)                    // what the server said it lacks, or null
+outcomeUnknown(error); errorSentence(error)       // a change that may have been made; see below
+ANSWER_TIMEOUT_MS; useOverdue(pending, ms)        // 35 s; "there is still no answer"
 useDownload(); useDownloadHref(); useExport()     // API download operations and exports only
 etagOf(row); isAccepted(result); rangeParams(range); invalidateModules(qc, modules)
 transport.call(id, { path, query, body, ifMatch, signal }) → { status, body, etag }
@@ -68,6 +72,8 @@ useTimeRange(); useToast(); useSearchParamState(); useSetSearchParams(); useTabl
 <HuntButton spec={() => HuntSpec} />  <ApiHuntButton subject={{ kind, id }} />  // KQL/Lucene to copy
 <FidelityGate profile />  <ActionLink to disabled title />
 useOperation(onStale).run(fn, success | (result) => success)  // e.g. "queued" for a 202
+<ChangeError error label />; describeError(error); failureTitle(error, failed, unknown?)
+<Button loading keepFocus />                      // busy, inert, and keeps the focus
 
 // Links (src/app/paths.ts)
 paths.*; entityPath(kind, id); consolePathOf(apiHref)
@@ -109,13 +115,46 @@ Operations nested under a parent take the parent list's first id; a parent with 
 operations behind a named grant (refused to API keys with the declared 403 `grant_required`),
 are reported as warnings rather than checked. `just demo-e2e` runs it as one of its checks.
 
+## Coverage of the API
+
+[COVERAGE.md](COVERAGE.md) lists every operation of the contract with the pages that call it, or
+the reason no page does (node-only calls, probes, TAXII, the firewall feed read, the assistant
+reads). It is generated from the code. `src/app/coverage.test.ts` fails when an operation has
+neither, when a reason is stale, or when the file is out of date: run `npm run coverage`.
+
+## When the server cannot do something (`501 not_configured`)
+
+The API answers `501 not_configured` when no adapter is behind an action. Nothing was done. The
+console learns this from the answer and keeps it until the page is reloaded, per operation and,
+where only part of one is refused, per part (`src/api/notConfigured.ts`). The action is then
+disabled, with the server's own words. No success is shown, and a list that cannot be read says
+so instead of showing no rows. In development and tests, `createMockTransportFrom({ unconfigured })`
+takes capabilities away (`src/api/mock/capabilities.ts`).
+
+## When the answer to a change is lost
+
+A change that gets no answer, a success that cannot be read or a server error may have been made.
+It is reported as "Outcome unknown", never as "failed" or "refused" (`outcomeUnknown` in
+`src/api/errors.ts`; `ChangeError`, `describeError` and `failureTitle` apply it). A refusal (4xx)
+and `not_configured` changed nothing and read as before. A change is any operation that is not a
+GET, except the POSTs that only read: `checkPersona`, `revealCredentialSecret` and
+`revealHoneytokenValue` (a list kept by hand). The console never sends a change again by itself,
+and its network message asks to retry a read only.
+
+The console assumes the API's default request timeout, 30 s (`RSH_API_REQUEST_TIMEOUT_SECS`). It
+does not read the setting. Set it higher and the console gives up first: a release still being
+executed is reported as stopped after 30 s, and a read is dropped after 35 s.
+
 ## Verified and not verified
 
 Verified by tests in this directory:
 
 - Generated contract up to date with `../schemas/openapi.json` (digest check).
 - HTTP transport: URL building and path encoding, bearer token, problem documents, 412 versus
-  428, 429 `Retry-After`, 202 records, 401 and sign-in redirects, abort, network errors.
+  428, 429 `Retry-After`, 202 records, 401 and sign-in redirects, abort, network errors, and a
+  read that gets no answer (it fails after 35 s).
+- A request is made when it is asked for: nothing is held while the browser is offline and sent
+  later, and polling does not stop without saying so (`src/app/offline.test.tsx`).
 - Mock: every handled read answers a schema-valid response (a read whose contract asks for one
   of several query parameters, such as `buildHuntQuery`, with one, and 400 without); 401, 400,
   403 (`forbidden`, `grant_required`), 428, 412, 422 like the API; "not mocked" for missing
@@ -132,6 +171,18 @@ Verified by tests in this directory:
 - Hostile fixtures (markup, `javascript:` URLs, traversal, bidi file names, injections, terminal
   escapes) render as text in every session tab and in search results; pivots quote values.
 - Production guard (`tooling/productionGuard.test.ts`) and a clean production bundle.
+- Every operation of the contract has a page or a written reason (`src/app/coverage.test.ts`).
+- `not_configured` disables the action and shows neither a success nor an empty list.
+- A kill switch is shown in force only when every listed node confirms it in a current
+  reading; node words the console does not know are shown as they are and counted as not
+  applied. After a release is executed, the approval page shows what the switch says.
+- An answer that does not say whether a change was made is reported as an unknown outcome, not
+  as a failure. Tested on the shared components, and on engaging a kill switch, executing a
+  release, the session actions, revoking a key, sending a delivery again, acknowledging several
+  alerts and deleting several pins. Other pages use the shared components and have no test of
+  their own for it.
+- A page reopened on an old reading says "Reading again…" and raises no alarm until the read
+  fails or ages. A tab looked at again reads the switches at once.
 - Overview figures agree with the session searches their tiles link to.
 - No dead ends across modules (`src/app/links.test.tsx`): every identifier a mock answer names
   resolves in the module that owns it, every link a crawled page shows leads to a record its
@@ -147,6 +198,8 @@ captured from a reference system`). Documentation address ranges only, `.example
   secrets are redacted.
 - The mock's order of checks (401, 400, 403, 428, body) and its refusal of unknown query
   parameters are assumptions about the API.
+- A session kill switch is shown as over 24 hours after it was engaged: the console repeats the
+  server's `SESSION_KILL_TTL`; the contract does not say it.
 - Session action permissions come from the description of `runSessionAction`, not from a
   machine-readable field.
 - OIDC against a real provider (discovery, pop-up callback, refresh, `prompt=none` renewal) has
@@ -156,11 +209,16 @@ captured from a reference system`). Documentation address ranges only, `.example
 - SIEM hunt queries (KQL, Lucene) assume ECS field names in the organisation's SIEM (the API's
   text for one session, artifact or directory match is shown as it comes).
 - Written without tests (code-only change, 2026-12-17): the session custody card and Lab replay
-  tab, the API hunt dialogs, the share-partner list, queued clustering requests on the actor
+  tab, the API hunt dialogs, queued clustering requests on the actor
   page, route rate limits and digests, window calendars and severity caps, structured revealed
   secrets, candidate `session_ids`. Their mock handlers (sessions: custody, lab evidence, hunt)
   are illustrative.
-- **Accessibility:** no automated axe or browser end-to-end run.
+- Computed by the console for information, while the server decides: what a kill-switch release
+  puts back, whether an address makes a decoy Internet-facing, and the template preview.
+- `COVERAGE.md` is read from the source, not from a browser. A call inside a shared hook counts
+  for every page that uses the hook, and it does not say which roles may use it there.
+- **Accessibility:** no automated axe or browser end-to-end run. The kill-switch flow is tested
+  by roles, names and keyboard in jsdom only.
 
 ## Known gaps
 
@@ -179,6 +237,9 @@ captured from a reference system`). Documentation address ranges only, `.example
 - Requests queued for the clustering engine (merge, split, pins and their undo) are reachable
   only by identifier (`getClusterOperation`): the actor page follows those made in the view (in
   the URL, `requests`), not those made elsewhere; the actors mock answers them at once (200).
-- The share-partner list (`listShareDestinations`) has no mock handler, so in development the
-  share dialog falls back to the typed partner identifier, as it does when the read fails.
+- Only reads are timed out. A change that never answers leaves its control busy until the
+  browser gives up. Engaging a kill switch and the two-person decisions say after 35 s that no
+  answer came; session actions and other forms stay busy without saying it.
+- After a lost answer, only the kill switch, approval, alert and pin views and the saved
+  searches read again by themselves. Elsewhere, reload the page to see what was done.
 - No end-to-end browser tests.
