@@ -2611,6 +2611,91 @@ async fn a_resume_key_names_an_open_of_its_own_session_only() {
 }
 
 #[tokio::test]
+async fn a_server_side_copy_is_one_read_and_one_write_event() {
+    const INVALID_VIEW_SIZE: u32 = 0xC000_001F;
+    let content: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let fs = Arc::new(MemFs::new(t(1_700_000_000), 0x1000).with_writes(1 << 19));
+    fs.add_file("src.bin", content.clone(), t(1)).unwrap();
+    let mut persona = serving();
+    persona.limits.max_event_bytes = 100;
+    let events = Events::default();
+    let mut c = clients_on(fs.clone(), persona, None, 1, events.clone()).await;
+    let mut c = c.pop().unwrap();
+    let src = c.open("src.bin", ALL_ACCESS, 0).await.file_id();
+    let r = c
+        .call(cmd::IOCTL, &Client::ioctl_body(src, 0x0014_0078, &[], 32))
+        .await;
+    let key = r.ioctl_output()[..24].to_vec();
+    let body = Client::create_body("dst.bin", ALL_ACCESS, OPEN_IF, 0, &[]);
+    let dst = c.call(cmd::CREATE, &body).await.file_id();
+    let copy = async |c: &mut Client, chunks: &[(u64, u64, u32)]| {
+        let mut input = key.clone();
+        input.extend((chunks.len() as u32).to_le_bytes());
+        input.extend([0; 4]);
+        for (from, to, length) in chunks {
+            input.extend(from.to_le_bytes());
+            input.extend(to.to_le_bytes());
+            input.extend(length.to_le_bytes());
+            input.extend([0; 4]);
+        }
+        events.lock().clear();
+        let body = Client::ioctl_body(dst, 0x0014_40F2, &input, 12);
+        let status = c.call(cmd::IOCTL, &body).await.status();
+        let reads: Vec<_> = events
+            .lock()
+            .iter()
+            .filter_map(|e| match e {
+                SmbEvent::FileRead {
+                    offset,
+                    requested,
+                    returned,
+                    ..
+                } => Some((*offset, *requested, *returned)),
+                _ => None,
+            })
+            .collect();
+        let writes: Vec<_> = events
+            .lock()
+            .iter()
+            .filter_map(|e| match e {
+                SmbEvent::FileWrite {
+                    offset,
+                    length,
+                    accepted,
+                    status,
+                    data,
+                    ..
+                } => Some((*offset, *length, *accepted, *status, data.clone())),
+                _ => None,
+            })
+            .collect();
+        (status, reads, writes)
+    };
+    // Three chunks, each moved in more than one piece.
+    let chunks = [
+        (0, 0, 100_000),
+        (100_000, 100_000, 100_000),
+        (200_000, 200_000, 100_000),
+    ];
+    let (status, reads, writes) = copy(&mut c, &chunks).await;
+    assert_eq!(status, 0);
+    assert_eq!(reads, [(0, 300_000, 300_000)]);
+    let head = content[..100].to_vec();
+    assert_eq!(writes, [(0, 300_000, true, 0, head.clone())]);
+    assert_eq!(fs.content("dst.bin"), Some(content.clone()));
+    // A copy that stops partway says what was written, and why it stopped.
+    let (status, reads, writes) = copy(&mut c, &[(0, 0, 1000), (299_000, 0, 2000)]).await;
+    assert_eq!(status, INVALID_VIEW_SIZE);
+    assert_eq!(reads, [(0, 1000, 1000)]);
+    assert_eq!(writes, [(0, 1000, true, INVALID_VIEW_SIZE, head.clone())]);
+    // A write the filesystem refuses (past its largest file) is one that was tried.
+    let (status, reads, writes) = copy(&mut c, &[(0, 1 << 19, 1000)]).await;
+    assert_ne!(status, 0);
+    assert_eq!(reads, [(0, 1000, 1000)]);
+    assert_eq!(writes, [(1 << 19, 1000, false, status, head)]);
+}
+
+#[tokio::test]
 async fn a_lock_that_stops_waiting_leaves_no_trace_in_its_scope() {
     for ending in ["cancel", "grant", "close"] {
         let scope = Arc::new(CachingScope::new());
@@ -2684,6 +2769,68 @@ async fn a_lock_that_stops_waiting_leaves_no_trace_in_its_scope() {
     }
 }
 
+/// `SET_INFO` renaming the open `id` to `name`.
+fn rename_body(id: [u8; 16], name: &str) -> Vec<u8> {
+    let to = utf16(name);
+    let mut b = 33u16.to_le_bytes().to_vec();
+    b.extend([1, 10]);
+    b.extend((20 + to.len() as u32).to_le_bytes());
+    b.extend([0x60, 0, 0, 0, 0, 0, 0, 0]);
+    b.extend(id);
+    b.extend([0; 16]);
+    b.extend((to.len() as u32).to_le_bytes());
+    b.extend(to);
+    b
+}
+
+#[tokio::test]
+async fn a_waiting_lock_follows_its_file_to_a_new_name() {
+    // The renaming open holds the range itself, or another connection does.
+    for holder in [0, 2] {
+        let scope = Arc::new(CachingScope::new());
+        let mut c = clients_on(
+            writable_public(),
+            serving(),
+            Some(scope.clone()),
+            3,
+            Arc::default(),
+        )
+        .await;
+        let body = Client::create_body("old.bin", ALL_ACCESS, OPEN_IF, 0, &[]);
+        let mut ids = Vec::new();
+        for client in &mut c {
+            ids.push(client.call(cmd::CREATE, &body).await.file_id());
+        }
+        let range = |flags| [(0, 10, flags)];
+        let now = LOCK_EXCLUSIVE | LOCK_NOW;
+        let lock = lock_body(ids[holder], &range(now));
+        assert_eq!(c[holder].call(cmd::LOCK, &lock).await.status(), 0);
+        let wait = lock_body(ids[1], &range(LOCK_EXCLUSIVE));
+        let id = send(&mut c[1], cmd::LOCK, &wait).await;
+        waits(&mut c[1], cmd::LOCK, id).await;
+        let r = c[0]
+            .call(cmd::SET_INFO, &rename_body(ids[0], "new.bin"))
+            .await;
+        assert_eq!(r.status(), 0);
+        silent(&mut c[1]).await;
+        // The holder of another connection still knows the file by its old name.
+        let unlock = lock_body(ids[holder], &range(LOCK_UNLOCK));
+        assert_eq!(c[holder].call(cmd::LOCK, &unlock).await.status(), 0);
+        let granted = one(&mut c[1]).await;
+        assert_eq!(
+            (granted.message_id(), granted.status()),
+            (id, 0),
+            "{holder}"
+        );
+        // What was granted is a lock of the file under its new name.
+        let lock = lock_body(ids[0], &range(now));
+        assert_eq!(c[0].call(cmd::LOCK, &lock).await.status(), LOCK_NOT_GRANTED);
+        let release = lock_body(ids[1], &range(LOCK_UNLOCK));
+        assert_eq!(c[1].call(cmd::LOCK, &release).await.status(), 0);
+        assert_eq!(c[0].call(cmd::LOCK, &lock).await.status(), 0);
+    }
+}
+
 #[tokio::test]
 async fn a_lock_request_is_reported_with_a_bounded_list_of_its_ranges() {
     let mut persona = serving();
@@ -2731,6 +2878,209 @@ async fn a_lock_request_is_reported_with_a_bounded_list_of_its_ranges() {
         lock_events(&events).last(),
         Some(&(1, kept(&[(0, 1, LOCK_EXCLUSIVE)]), CANCELLED))
     );
+}
+
+/// A `CHANGE_NOTIFY` of the open directory `id`, any change, not its tree.
+fn watch_body(id: [u8; 16]) -> Vec<u8> {
+    let mut b = vec![32, 0, 0, 0, 0, 16, 0, 0];
+    b.extend(id);
+    b.extend(0x17Fu32.to_le_bytes());
+    b.extend([0; 4]);
+    b
+}
+
+/// Creates `name` with `maker` and returns the statuses of the `watches` requests that
+/// `watcher` had waiting, in the order of their message ids.
+async fn notified(
+    clients: &mut [Client],
+    watcher: usize,
+    maker: usize,
+    watches: &[u64],
+    name: &str,
+) -> Vec<u32> {
+    let body = Client::create_body(name, ALL_ACCESS, OPEN_IF, 0, &[]);
+    let create = send(&mut clients[maker], cmd::CREATE, &body).await;
+    let mut answers = Vec::new();
+    if maker != watcher {
+        assert_eq!(one(&mut clients[maker]).await.status(), 0);
+    }
+    while answers.len() < watches.len() {
+        let r = one(&mut clients[watcher]).await;
+        if maker != watcher || r.message_id() != create {
+            answers.push((r.message_id(), r.status()));
+        }
+    }
+    answers.sort_unstable();
+    assert_eq!(answers.iter().map(|a| a.0).collect::<Vec<_>>(), watches);
+    answers.iter().map(|a| a.1).collect()
+}
+
+/// `n` connections with `persona`, the first watching the root of the share with `handles`
+/// handles; the message ids of its requests.
+async fn watching(
+    persona: SmbPersona,
+    scope: Option<Arc<CachingScope>>,
+    n: u8,
+    handles: usize,
+) -> (Vec<Client>, Vec<u64>) {
+    let mut c = clients_on(writable_public(), persona, scope, n, Arc::default()).await;
+    let mut ids = Vec::new();
+    for _ in 0..handles {
+        let body = Client::create_body("", ALL_ACCESS, 1, DIRECTORY_FILE, &[]);
+        let root = c[0].call(cmd::CREATE, &body).await.file_id();
+        let id = send(&mut c[0], cmd::CHANGE_NOTIFY, &watch_body(root)).await;
+        waits(&mut c[0], cmd::CHANGE_NOTIFY, id).await;
+        ids.push(id);
+    }
+    (c, ids)
+}
+
+#[tokio::test]
+async fn the_watches_of_a_connection_share_its_byte_budget() {
+    // Room for one name of 100 bytes, then for both.
+    for (budget, lost) in [(200, NOTIFY_ENUM_DIR), (4096, 0)] {
+        let mut persona = serving();
+        persona.limits.max_notify_bytes = budget;
+        let (mut c, watches) = watching(persona, None, 1, 2).await;
+        let statuses = notified(&mut c, 0, 0, &watches, &"n".repeat(100)).await;
+        assert_eq!(statuses, [0, lost], "{budget}");
+    }
+}
+
+#[tokio::test]
+async fn changes_over_the_backlog_budget_are_lost() {
+    // What the connection reports itself, and what another of its scope reports.
+    for others in [false, true] {
+        for (budget, status) in [(100, NOTIFY_ENUM_DIR), (4096, 0)] {
+            let mut persona = serving();
+            persona.limits.max_notify_backlog_bytes = budget;
+            let scope = others.then(|| Arc::new(CachingScope::new()));
+            let n = if others { 2 } else { 1 };
+            let (mut c, watches) = watching(persona, scope, n, 1).await;
+            let maker = usize::from(others);
+            let statuses = notified(&mut c, 0, maker, &watches, &"n".repeat(100)).await;
+            assert_eq!(statuses, [status], "{others} {budget}");
+        }
+    }
+}
+
+/// `f.bin` of a writable share, open by two connections of one scope.
+async fn two_openers(persona: SmbPersona, events: Events) -> (Vec<Client>, Vec<[u8; 16]>) {
+    let fs = MemFs::new(t(1_700_000_000), 0x1000).with_writes(1 << 20);
+    fs.add_file("f.bin", vec![b'x'; 4096], t(1)).unwrap();
+    let scope = Some(Arc::new(CachingScope::new()));
+    let mut c = clients_on(Arc::new(fs), persona, scope, 2, events).await;
+    let body = Client::create_body("f.bin", ALL_ACCESS, OPEN_IF, 0, &[]);
+    let mut ids = Vec::new();
+    for client in &mut c {
+        ids.push(client.call(cmd::CREATE, &body).await.file_id());
+    }
+    (c, ids)
+}
+
+#[tokio::test]
+async fn a_connection_keeps_no_more_waiting_locks_than_it_may() {
+    let mut persona = serving();
+    persona.limits.max_pending_locks = 1;
+    let (mut c, ids) = two_openers(persona, Events::default()).await;
+    let range = |offset, flags| lock_body(ids[0], &[(offset, 10, flags)]);
+    let other = |offset, flags| lock_body(ids[1], &[(offset, 10, flags)]);
+    let now = LOCK_EXCLUSIVE | LOCK_NOW;
+    assert_eq!(c[0].call(cmd::LOCK, &range(0, now)).await.status(), 0);
+    let id = send(&mut c[1], cmd::LOCK, &other(0, LOCK_EXCLUSIVE)).await;
+    waits(&mut c[1], cmd::LOCK, id).await;
+    // No second one may wait; one that need not wait is still taken.
+    let r = c[1].call(cmd::LOCK, &other(0, LOCK_EXCLUSIVE)).await;
+    assert_eq!(r.status(), INSUFFICIENT_RESOURCES);
+    let r = c[1].call(cmd::LOCK, &other(100, LOCK_EXCLUSIVE)).await;
+    assert_eq!(r.status(), 0);
+    assert_eq!(
+        c[0].call(cmd::LOCK, &range(0, LOCK_UNLOCK)).await.status(),
+        0
+    );
+    let granted = one(&mut c[1]).await;
+    assert_eq!((granted.message_id(), granted.status()), (id, 0));
+}
+
+#[tokio::test]
+async fn a_request_may_lock_more_ranges_than_a_thousand() {
+    let (mut c, ids) = two_openers(serving(), Events::default()).await;
+    let now = LOCK_EXCLUSIVE | LOCK_NOW;
+    let many: Vec<(u64, u64, u32)> = (0..1025).map(|i| (i * 2, 1, now)).collect();
+    let r = c[0].call(cmd::LOCK, &lock_body(ids[0], &many)).await;
+    assert_eq!(r.status(), 0);
+}
+
+#[tokio::test]
+async fn zeroing_does_not_write_through_a_lock_of_another_open() {
+    const FILE_LOCK_CONFLICT: u32 = 0xC000_0054;
+    let events = Events::default();
+    let (mut c, ids) = two_openers(serving(), events.clone()).await;
+    let lock = lock_body(ids[0], &[(100, 10, LOCK_EXCLUSIVE | LOCK_NOW)]);
+    assert_eq!(c[0].call(cmd::LOCK, &lock).await.status(), 0);
+    let zero = |id, from: u64, beyond: u64| {
+        let input = [from.to_le_bytes(), beyond.to_le_bytes()].concat();
+        Client::ioctl_body(id, 0x0009_80C8, &input, 0)
+    };
+    let r = c[1].call(cmd::IOCTL, &zero(ids[1], 105, 200)).await;
+    assert_eq!(r.status(), FILE_LOCK_CONFLICT);
+    let r = c[1]
+        .call(cmd::READ, &Client::read_body(ids[1], 105, 5))
+        .await;
+    assert_eq!(
+        r.status(),
+        FILE_LOCK_CONFLICT,
+        "the locked bytes are not read"
+    );
+    let r = c[0]
+        .call(cmd::READ, &Client::read_body(ids[0], 100, 100))
+        .await;
+    assert!(r.body().ends_with(&[b'x'; 100]), "and nothing was zeroed");
+    // Beside the lock, and by the holder of the lock.
+    let r = c[1].call(cmd::IOCTL, &zero(ids[1], 200, 300)).await;
+    assert_eq!(r.status(), 0);
+    let r = c[0].call(cmd::IOCTL, &zero(ids[0], 100, 110)).await;
+    assert_eq!(r.status(), 0);
+    let recorded: Vec<u32> = events
+        .lock()
+        .iter()
+        .filter_map(|e| match e {
+            SmbEvent::FileModify {
+                operation, status, ..
+            } if operation == "set_zero_data" => Some(*status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded, [FILE_LOCK_CONFLICT, 0, 0]);
+}
+
+#[tokio::test]
+async fn the_bytes_of_a_path_bound_its_depth_when_the_persona_says_them() {
+    const OBJECT_NAME_INVALID: u32 = 0xC000_0033;
+    const OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
+    let captured: SmbPersona =
+        serde_yaml_ng::from_str(include_str!("fixtures/captured-samba-4.22.11/persona.yaml"))
+            .unwrap_or_else(|e| panic!("{e}"));
+    let name = |levels: usize| vec!["a"; levels].join("\\");
+    let limits = captured.files.path_limits;
+    assert!(limits.is_some_and(|l| l.max_parent_bytes == 4095));
+    // 4095 bytes of parent hold 2,048 names of one letter; then the file.
+    for (limits, levels, status) in [
+        (limits, 129, 0),
+        (limits, 2049, 0),
+        (limits, 2050, OBJECT_PATH_NOT_FOUND),
+        (None, 128, 0),
+        (None, 129, OBJECT_NAME_INVALID),
+    ] {
+        let fs = MemFs::new(t(1_700_000_000), 0x1000).with_writes(1 << 20);
+        fs.add_dir(&name(levels - 1), t(1)).unwrap();
+        let mut persona = serving();
+        persona.files.path_limits = limits;
+        let mut c = clients_on(Arc::new(fs), persona, None, 1, Arc::default()).await;
+        let body = Client::create_body(&name(levels), ALL_ACCESS, OPEN_IF, 0, &[]);
+        let r = c[0].call(cmd::CREATE, &body).await;
+        assert_eq!(r.status(), status, "{levels}");
+    }
 }
 
 #[tokio::test]

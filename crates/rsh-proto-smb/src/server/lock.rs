@@ -131,7 +131,7 @@ impl Conn {
     pub(crate) fn abandon_locks(&mut self, status: u32) {
         for p in std::mem::take(&mut self.pending_locks) {
             self.report_lock(p.report, status);
-            self.locks.stop_waiting(&p.file);
+            self.locks.stop_waiting(p.volatile, &p.file);
         }
     }
 
@@ -301,7 +301,7 @@ impl Conn {
     pub(crate) fn resume_locks(&mut self) {
         let mut i = 0;
         while let Some(p) = self.pending_locks.get(i) {
-            if self.locks.generation(&p.file) == p.seen {
+            if self.locks.generation(p.volatile, &p.file) == p.seen {
                 i += 1;
                 continue;
             }
@@ -348,8 +348,8 @@ impl Conn {
     /// Queues the final asynchronous response of a waiting lock.
     fn complete_lock(&mut self, p: &PendingLock, status: u32) {
         self.report_lock(p.report.clone(), status);
-        if !self.pending_locks.iter().any(|q| q.file == p.file) {
-            self.locks.stop_waiting(&p.file);
+        if !self.pending_locks.iter().any(|q| q.volatile == p.volatile) {
+            self.locks.stop_waiting(p.volatile, &p.file);
         }
         let h = Header {
             credit_charge: 0,

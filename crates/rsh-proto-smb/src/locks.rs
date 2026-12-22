@@ -49,8 +49,8 @@ struct FileLocks {
     held: Vec<Held>,
     /// Raised by every change that gives waiting requests a reason to look again.
     generation: u64,
-    /// Members with a request waiting on this file.
-    waiting: HashSet<u64>,
+    /// Members and opens with a request waiting on this file.
+    waiting: HashSet<(u64, u64)>,
 }
 
 #[derive(Debug, Default)]
@@ -58,9 +58,17 @@ struct State {
     next: u64,
     files: HashMap<String, FileLocks>,
     wakers: HashMap<u64, Arc<Notify>>,
+    /// Where the file went, for the opens (member, open) that held or waited when it was
+    /// renamed. Their connections may still know it by the old name.
+    moved: HashMap<(u64, u64), String>,
 }
 
 impl State {
+    /// The name `by` finds its file's locks under: `file`, unless it was renamed under it.
+    fn filed(&self, by: (u64, u64), file: &str) -> String {
+        self.moved.get(&by).map_or(file, String::as_str).to_owned()
+    }
+
     fn count(&self, member: u64) -> usize {
         self.files
             .values()
@@ -74,7 +82,7 @@ impl State {
             return;
         };
         f.generation = f.generation.wrapping_add(1);
-        for m in f.waiting.iter().filter(|m| **m != by) {
+        for (m, _) in f.waiting.iter().filter(|(m, _)| *m != by) {
             if let Some(w) = self.wakers.get(m) {
                 w.notify_one();
             }
@@ -205,12 +213,13 @@ impl LockMember {
         limit: usize,
     ) -> Result<(), Blocked> {
         let mut s = self.table.state.lock();
+        let file = &s.filed((self.id, open), file);
         let refused = match self.take(&mut s, file, open, ranges, limit) {
             Ok(()) => return Ok(()),
             Err(Refused::Full) => return Err(Blocked::Full),
             Err(Refused::Conflict) => {
                 let f = s.files.entry(file.to_owned()).or_default();
-                f.waiting.insert(self.id);
+                f.waiting.insert((self.id, open));
                 Blocked::Waiting(f.generation)
             }
         };
@@ -233,6 +242,7 @@ impl LockMember {
         if s.count(self.id).saturating_add(ranges.len()) > limit {
             return Err(Refused::Full);
         }
+        let file = &s.filed((self.id, open), file);
         let f = s.files.entry(file.to_owned()).or_default();
         let before = f.held.len();
         for range in ranges {
@@ -254,6 +264,7 @@ impl LockMember {
     /// Releases the lock `open` holds on exactly this range, an exclusive one first.
     pub(crate) fn unlock(&self, file: &str, open: u64, offset: u64, length: u64) -> bool {
         let mut s = self.table.state.lock();
+        let file = &s.filed((self.id, open), file);
         let Some(f) = s.files.get_mut(file) else {
             return false;
         };
@@ -286,8 +297,13 @@ impl LockMember {
         length: u64,
         write: bool,
     ) -> bool {
-        length != 0
-            && self.table.state.lock().files.get(file).is_some_and(|f| {
+        if length == 0 {
+            return false;
+        }
+        let s = self.table.state.lock();
+        s.files
+            .get(&s.filed((self.id, open), file))
+            .is_some_and(|f| {
                 f.held
                     .iter()
                     .any(|h| blocks_io(h, self.id, open, offset, length, write))
@@ -320,44 +336,53 @@ impl LockMember {
                 s.changed(file, self.id);
             }
         }
+        s.moved.remove(&(self.id, open));
         s.prune();
     }
 
-    /// The file `open` holds locks on has a new name.
-    pub(crate) fn rename(&self, open: u64, to: &str) {
+    /// The file of `open`, known as `from`, is now `to`. Its locks and the requests that wait
+    /// on it go with it, whoever has them: they are the file's, not the name's.
+    pub(crate) fn rename(&self, open: u64, from: &str, to: &str) {
         let mut s = self.table.state.lock();
-        let mut moved = Vec::new();
-        for (file, f) in &mut s.files {
-            if file != to {
-                let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut f.held)
-                    .into_iter()
-                    .partition(|h| h.member == self.id && h.open == open);
-                f.held = rest;
-                moved.extend(mine);
-            }
+        let from = s.filed((self.id, open), from);
+        if from == to {
+            return;
         }
-        if !moved.is_empty() {
-            s.files.entry(to.to_owned()).or_default().held.extend(moved);
+        // Opens that an earlier rename sent to `from` follow.
+        for name in s.moved.values_mut().filter(|n| **n == from) {
+            to.clone_into(name);
         }
-        s.prune();
+        let Some(old) = s.files.remove(&from) else {
+            return;
+        };
+        let users = old.held.iter().map(|h| (h.member, h.open));
+        for by in users.chain(old.waiting.iter().copied()) {
+            s.moved.insert(by, to.to_owned());
+        }
+        let new = s.files.entry(to.to_owned()).or_default();
+        // Past what any waiting request has seen.
+        new.generation = new.generation.max(old.generation);
+        new.held.extend(old.held);
+        new.waiting.extend(old.waiting);
+        s.changed(to, self.id);
     }
 
-    /// Nothing of this member waits on `file` any more.
-    pub(crate) fn stop_waiting(&self, file: &str) {
+    /// Nothing of `open` waits on `file` any more.
+    pub(crate) fn stop_waiting(&self, open: u64, file: &str) {
         let mut s = self.table.state.lock();
-        if let Some(f) = s.files.get_mut(file) {
-            f.waiting.remove(&self.id);
+        let file = s.filed((self.id, open), file);
+        if let Some(f) = s.files.get_mut(&file) {
+            f.waiting.remove(&(self.id, open));
         }
         s.prune();
     }
 
-    /// The generation of `file`: unchanged means a waiting request has no reason to retry.
-    pub(crate) fn generation(&self, file: &str) -> u64 {
-        self.table
-            .state
-            .lock()
-            .files
-            .get(file)
+    /// The generation of the locks of `open`'s file: unchanged means a waiting request has
+    /// no reason to retry.
+    pub(crate) fn generation(&self, open: u64, file: &str) -> u64 {
+        let s = self.table.state.lock();
+        s.files
+            .get(&s.filed((self.id, open), file))
             .map_or(0, |f| f.generation)
     }
 }
@@ -369,12 +394,13 @@ impl Drop for LockMember {
         for (file, f) in &mut s.files {
             let before = f.held.len();
             f.held.retain(|h| h.member != self.id);
-            f.waiting.remove(&self.id);
+            f.waiting.retain(|(m, _)| *m != self.id);
             if f.held.len() != before {
                 touched.push(file.clone());
             }
         }
         s.wakers.remove(&self.id);
+        s.moved.retain(|(m, _), _| *m != self.id);
         if self.close_wakes {
             for file in &touched {
                 s.changed(file, self.id);
@@ -466,10 +492,10 @@ mod tests {
                 panic!("not refused");
             };
             a.release_open(1);
-            assert_eq!(b.generation("F") != seen, wakes);
-            let seen = b.generation("F");
+            assert_eq!(b.generation(2, "F") != seen, wakes);
+            let seen = b.generation(2, "F");
             assert_eq!(a.lock("F", 3, &[r(50, 1, true)], 100), Ok(()));
-            assert_ne!(b.generation("F"), seen, "a later lock always does");
+            assert_ne!(b.generation(2, "F"), seen, "a later lock always does");
         }
     }
 
@@ -491,7 +517,7 @@ mod tests {
         };
         assert!(t.after_refusal.0.lock().is_none(), "the release was made");
         // The waiter is woken, and finds a reason to look again.
-        assert_ne!(waiter.generation("F"), seen);
+        assert_ne!(waiter.generation(2, "F"), seen);
         let mut woken = std::pin::pin!(wake.notified());
         assert!(woken.as_mut().enable(), "no wake-up");
         assert_eq!(waiter.lock_or_wait("F", 2, &[r(0, 10, true)], 100), Ok(()));
@@ -501,9 +527,40 @@ mod tests {
     fn a_renamed_open_keeps_its_locks() {
         let (_t, m) = table(false);
         assert_eq!(m.lock("A", 1, &[r(0, 1, true)], 100), Ok(()));
-        m.rename(1, "B");
+        m.rename(1, "A", "B");
         assert!(m.any_locked("B") && !m.any_locked("A"));
         assert!(m.unlock("B", 1, 0, 1));
+    }
+
+    #[test]
+    fn a_rename_takes_every_holder_and_waiter_of_the_file_along() {
+        let (t, a) = table(false);
+        let b = t.clone().join(None, false);
+        let c = t.clone().join(None, false);
+        assert_eq!(c.lock("A", 3, &[r(0, 1, true)], 100), Ok(()));
+        let Err(Blocked::Waiting(seen)) = b.lock_or_wait("A", 2, &[r(0, 1, true)], 100) else {
+            panic!("not refused");
+        };
+        // Twice, by an open that holds nothing; the others still say the first name.
+        a.rename(1, "A", "B");
+        a.rename(1, "B", "C");
+        assert_ne!(b.generation(2, "A"), seen, "the waiter looks again");
+        assert!(b.forbids("A", 2, 0, 1, false), "and finds the lock");
+        assert!(c.unlock("A", 3, 0, 1));
+        assert_eq!(b.lock_or_wait("A", 2, &[r(0, 1, true)], 100), Ok(()));
+        b.stop_waiting(2, "A");
+        assert!(a.forbids("C", 1, 0, 1, false));
+        // The old name is another file's now.
+        assert_eq!(a.lock("A", 4, &[r(0, 1, true)], 100), Ok(()));
+        // A closed open is forgotten.
+        b.release_open(2);
+        assert_eq!(
+            t.state.lock().moved.len(),
+            1,
+            "only the holder that unlocked"
+        );
+        drop(c);
+        assert!(t.state.lock().moved.is_empty());
     }
 
     #[test]

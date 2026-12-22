@@ -479,6 +479,17 @@ struct MemNode {
     seq: u64,
 }
 
+/// A client makes directories as deep as names may be long: a tree is not dropped by
+/// recursion.
+impl Drop for MemNode {
+    fn drop(&mut self) {
+        let mut below: Vec<MemNode> = std::mem::take(&mut self.children).into_values().collect();
+        while let Some(mut node) = below.pop() {
+            below.extend(std::mem::take(&mut node.children).into_values());
+        }
+    }
+}
+
 /// In-memory [`SmbFilesystem`]. Writes, when enabled, change the in-memory tree only.
 pub struct MemFs {
     root: RwLock<MemNode>,
@@ -1164,6 +1175,15 @@ mod tests {
             .build()
             .map(|rt| rt.block_on(f))
             .unwrap_or_else(|e| panic!("runtime: {e}"))
+    }
+
+    #[test]
+    fn a_deep_tree_is_dropped_without_recursion() {
+        let fs = MemFs::new(FileTimes::all(0), 1);
+        fs.add_dir(&"a\\".repeat(100_000), FileTimes::all(0))
+            .unwrap();
+        // Far deeper than the stack of this thread would take, one frame a level.
+        drop(fs);
     }
 
     #[test]

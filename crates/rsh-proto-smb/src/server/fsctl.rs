@@ -29,6 +29,22 @@ const CHUNK: usize = 24;
 /// Bytes of one `NETWORK_INTERFACE_INFO`.
 const INTERFACE: usize = 152;
 
+/// What a server-side copy has done so far.
+#[derive(Default)]
+struct Copied {
+    /// Where the first read and the first write were.
+    read_at: Option<u64>,
+    write_at: Option<u64>,
+    /// Bytes asked of the source, got from it, and taken by the target.
+    asked: u64,
+    returned: u64,
+    written: u64,
+    /// Bytes of a write the filesystem refused.
+    refused: u64,
+    /// The first bytes handed to the target, within the event limit.
+    head: Vec<u8>,
+}
+
 /// The open an `IOCTL` acts on.
 struct FileOpen {
     volatile: u64,
@@ -441,14 +457,18 @@ impl Conn {
         }
         let (mut written, mut bytes) = (0u32, 0u32);
         let mut status = nt::SUCCESS;
+        let mut copied = Copied::default();
         for (from, to, length) in chunks {
-            status = self.copy_one(&source, at, from, to, length).await;
+            status = self
+                .copy_one(&source, at, from, to, length, &mut copied)
+                .await;
             if status != nt::SUCCESS {
                 break;
             }
             written = written.saturating_add(1);
             bytes = bytes.saturating_add(length);
         }
+        self.report_copy(&source, at, copied, status);
         self.wrote(at, u64::from(bytes));
         answer(status, written, 0, bytes, pad)
     }
@@ -498,6 +518,7 @@ impl Conn {
         from: u64,
         to: u64,
         length: u32,
+        copied: &mut Copied,
     ) -> u32 {
         let st = self.persona.status;
         let size = match source.meta().await {
@@ -530,45 +551,68 @@ impl Conn {
                 Ok(d) => d,
                 Err(e) => return self.fs_status(&e),
             };
+            copied.read_at.get_or_insert(at);
+            copied.asked = copied.asked.saturating_add(u64::from(take));
+            copied.returned = copied.returned.saturating_add(data.len() as u64);
+            if data.is_empty() {
+                return nt::INVALID_VIEW_SIZE;
+            }
+            let offset = to.saturating_add(done);
+            let room =
+                (self.persona.limits.max_event_bytes as usize).saturating_sub(copied.head.len());
+            copied
+                .head
+                .extend_from_slice(data.get(..room.min(data.len())).unwrap_or_default());
+            copied.write_at.get_or_insert(offset);
+            let written = target
+                .fs
+                .write_open(target.open, &target.path, offset, &data, now)
+                .await;
+            match written {
+                Ok(_) => copied.written = copied.written.saturating_add(data.len() as u64),
+                Err(e) => {
+                    copied.refused = data.len() as u64;
+                    return self.fs_status(&e);
+                }
+            }
+            done = done.saturating_add(data.len() as u64);
+        }
+        nt::SUCCESS
+    }
+
+    /// One read and one write event for a whole copy: a request names up to thousands of
+    /// pieces, which as events of their own would crowd everything else out of a queue.
+    fn report_copy(&mut self, source: &FileOpen, target: &FileOpen, copied: Copied, status: u32) {
+        let short = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+        if let Some(offset) = copied.read_at {
             self.emit(SmbEvent::FileRead {
                 open: source.open,
                 session_id: source.session_id,
                 share: source.share.clone(),
                 path: source.path.to_string(),
-                offset: at,
-                requested: take,
-                returned: u32::try_from(data.len()).unwrap_or(u32::MAX),
+                offset,
+                requested: short(copied.asked),
+                returned: short(copied.returned),
             });
-            if data.is_empty() {
-                return nt::INVALID_VIEW_SIZE;
-            }
-            let offset = to.saturating_add(done);
-            let written = target
-                .fs
-                .write_open(target.open, &target.path, offset, &data, now)
-                .await;
-            let status = match written {
-                Ok(_) => nt::SUCCESS,
-                Err(e) => self.fs_status(&e),
-            };
-            let kept = self.bounded(&data);
+        }
+        if let Some(offset) = copied.write_at {
+            let accepted = copied.written > 0;
             self.emit(SmbEvent::FileWrite {
                 open: target.open,
                 session_id: target.session_id,
                 share: target.share.clone(),
                 path: target.path.to_string(),
                 offset,
-                length: u32::try_from(data.len()).unwrap_or(u32::MAX),
-                accepted: status == nt::SUCCESS,
+                length: short(if accepted {
+                    copied.written
+                } else {
+                    copied.refused
+                }),
+                accepted,
                 status,
-                data: kept,
+                data: copied.head,
             });
-            if status != nt::SUCCESS {
-                return status;
-            }
-            done = done.saturating_add(data.len() as u64);
         }
-        nt::SUCCESS
     }
 
     /// `FSCTL_QUERY_NETWORK_INTERFACE_INFO`: one interface, with the address the client

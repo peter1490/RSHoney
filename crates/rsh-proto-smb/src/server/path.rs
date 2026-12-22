@@ -20,16 +20,22 @@ pub(crate) enum NameError {
 
 /// Largest number of UTF-16 code units in one component.
 const MAX_COMPONENT: usize = 255;
-/// Largest number of components.
+/// Largest number of components, when no persona bounds a path's length (see [`within`]).
 const MAX_DEPTH: usize = 128;
+/// Largest number of components read from any name; no `CREATE` can hold as many.
+const MAX_PARTS: usize = 32_768;
 
-/// `parsed`, refused when it is longer than the persona's names may be.
+/// `parsed`, refused when it is longer than the persona's names may be. With `limits` their
+/// bytes bound the depth of a path; without, its components do.
 pub(crate) fn within(
     parsed: Result<SmbPath, NameError>,
     limits: Option<PathLimitsPersona>,
 ) -> Result<SmbPath, NameError> {
     let path = parsed?;
     let Some(limits) = limits else {
+        if path.components().len() > MAX_DEPTH {
+            return Err(NameError::NameInvalid);
+        }
         return Ok(path);
     };
     let Some((leaf, parents)) = path.components().split_last() else {
@@ -123,7 +129,7 @@ pub(crate) fn parse_create_name_with(name: &str, streams: bool) -> Result<SmbPat
         return Err(NameError::InvalidParameter);
     }
     let parts: Vec<&str> = name.split('\\').collect();
-    if parts.len() > MAX_DEPTH {
+    if parts.len() > MAX_PARTS {
         return Err(NameError::NameInvalid);
     }
     let last = parts.len().saturating_sub(1);
@@ -177,7 +183,7 @@ pub(crate) fn parse_create_name_with(name: &str, streams: bool) -> Result<SmbPat
 /// trailing separators count once, `..` removes the component before it and `.` is refused.
 pub(crate) fn resolve_create_name(name: &str, streams: bool) -> Result<SmbPath, NameError> {
     let parts: Vec<&str> = name.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
-    if parts.len() > MAX_DEPTH {
+    if parts.len() > MAX_PARTS {
         return Err(NameError::NameInvalid);
     }
     let last = parts.len().saturating_sub(1);

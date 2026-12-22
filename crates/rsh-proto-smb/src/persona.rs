@@ -1954,7 +1954,9 @@ pub struct SmbLimits {
     /// `status.insufficient_resources`.
     #[serde(default = "default_max_zero_bytes")]
     pub max_zero_bytes: u64,
-    /// Byte-range locks one connection may hold.
+    /// Byte-range locks one connection may hold, 40 bytes each. The ranges of a request are
+    /// compared with those held on the file, so a request that fills the limit costs about
+    /// half its square in comparisons, with the lock table of the scope held.
     #[serde(default = "default_max_byte_range_locks")]
     pub max_byte_range_locks: u32,
     /// `LOCK` requests one connection may have waiting.
@@ -1991,7 +1993,7 @@ fn default_max_zero_bytes() -> u64 {
 }
 
 fn default_max_byte_range_locks() -> u32 {
-    1024
+    8192
 }
 
 fn default_max_pending_locks() -> u32 {

@@ -275,8 +275,9 @@ with dialect, client GUID, sessions, shares, counters and an `EndReason`.
     exclusive locks kept per file, across the connections of a `CachingScope`; every range a
     request names is taken, or none;
     `LOCK_NOT_GRANTED`, `FILE_LOCK_CONFLICT` on reads and writes, `RANGE_NOT_LOCKED`; a lock
-    that waits answers `STATUS_PENDING` and can be cancelled. Without the section `LOCK` is
-    only checked, when `status.invalid_lock_range` is set, and no range is kept.
+    that waits answers `STATUS_PENDING` and can be cancelled. Locks and waiting requests go
+    with their file when it is renamed. Without the section `LOCK` is only checked, when
+    `status.invalid_lock_range` is set, and no range is kept.
   - `CREATE` checks (`files.create`): impersonation level, reserved options, option
     combinations, context lengths, delete-on-close, read-only files, stored and echoed
     attributes, `.` and `..` in names.
@@ -294,16 +295,19 @@ with dialect, client GUID, sessions, shares, counters and an `EndReason`.
   - Name lengths (`files.path_limits`, bytes of UTF-8): a last component over `max_name_bytes`
     is `OBJECT_NAME_INVALID`, a parent path over `max_parent_bytes` is `OBJECT_PATH_NOT_FOUND`,
     for `CREATE`, rename targets and SMB1 paths. The Samba persona has the reference's 255 and
-    4095. Without it only the engine's limits apply (255 UTF-16 units a component, 128
-    components, so up to 97 KB of UTF-8).
+    4095, and then those bytes bound the depth too (2,049 names of one letter, as the reference
+    took). Without it only the engine's limits apply (255 UTF-16 units a component, 128
+    components, so up to 97 KB of UTF-8). A filesystem may have a depth limit of its own.
   - Search patterns (`files.search`): separators refused, `*.*` needing a period, mangled 8.3
     names matching. `status.empty_search_pattern` refuses an empty pattern.
   - `SET_INFO` (`files.set_info`): statuses of bad buffers, unserved classes and other
     information types, rename targets parsed like `CREATE` names.
   - `IOCTL` (`ioctl.files`): object id, sparse, allocated ranges, zero data, compression state,
-    resume key and server-side copy with its limits (reported as `FileRead` and `FileWrite`
-    events); a resume key is good in the session that asked for it. One request zeroes at most
-    `limits.max_zero_bytes` (64 MiB) inside a file. `ioctl.network_interface` lists one interface with the address the client reached.
+    resume key and server-side copy with its limits; a resume key is good in the session that
+    asked for it. A copy is reported as one `FileRead` and one `FileWrite` event however many
+    pieces it names (first offsets, total lengths, first bytes, the status it ended with). One
+    request zeroes at most `limits.max_zero_bytes` (64 MiB) inside a file.
+    `ioctl.network_interface` lists one interface with the address the client reached.
   - `tree.bare_share_names`: a tree path may be just a share name, and every bad path is
     `BAD_NETWORK_NAME`.
   `status.open_by_file_id` refuses what it names.
@@ -520,11 +524,17 @@ replaced by captures before a persona is deployed:
   - a new directory with a very long name: smbd refuses it, because it makes the directory
     under a longer temporary name first. How long a name it takes varied between probes (218
     bytes at most in one, less in the next); the engine takes it up to `max_name_bytes`.
-* The engine stops a path at 128 components; the reference took 2049 (probed, not kept).
+* A connection holds at most `limits.max_byte_range_locks` byte-range locks (8,192, 40 bytes
+  each); a `LOCK` that would exceed it answers `INSUFFICIENT_RESOURCES`. The reference's limit
+  was not looked for (200 ranges in one request were probed).
+* Only byte-range locks follow a renamed file to its other opens, and only for those that held
+  or waited for one at the time. The other opens keep the old name for everything else: the
+  path handed to the filesystem, share modes, oplocks and, without a lock then, their locks.
 * The reference zeroes a range of any size; the engine stops at `limits.max_zero_bytes`.
 * Not captured, so assumed or left out: notify records seen from above a renamed or moved
   directory; changes to named streams (nothing is notified); `FSCTL_SET_COMPRESSION` with
-  input; named streams with the Samba persona.
+  input; `FSCTL_SET_ZERO_DATA` over a range another open has locked (answered as a write is,
+  `FILE_LOCK_CONFLICT`); named streams with the Samba persona.
 * SMB1 reads and writes do not respect SMB2 byte-range locks, and SMB1 operations report
   nothing to `CHANGE_NOTIFY` watches; SMB1 searches keep the Windows pattern rules.
 * A `LOCK` that would wait and is not the last of its compound answers `LOCK_NOT_GRANTED`.

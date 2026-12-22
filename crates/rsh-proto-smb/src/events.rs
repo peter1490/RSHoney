@@ -195,6 +195,8 @@ pub enum SmbEvent {
         action: Option<u32>,
         status: u32,
     },
+    /// Read of a file. A server-side copy is one such event for all it read: `offset` of its
+    /// first piece, `requested` and `returned` in total.
     FileRead {
         /// The open, as [`SmbFilesystem`](crate::SmbFilesystem) knows it.
         open: OpenId,
@@ -207,6 +209,11 @@ pub enum SmbEvent {
     },
     /// Write attempt (file or pipe excluded). `data` holds the first bytes the client sent,
     /// up to `limits.max_event_bytes`; `length` is the full length.
+    ///
+    /// A server-side copy is one such event for all it wrote: `offset` of its first piece,
+    /// `length` of what the target took (of what it refused, when it took nothing), `data` the
+    /// first bytes handed to it, `accepted` if it took anything, and `status` as the copy
+    /// ended (not success after a partial copy).
     FileWrite {
         /// The open, as [`SmbFilesystem`](crate::SmbFilesystem) knows it.
         open: OpenId,

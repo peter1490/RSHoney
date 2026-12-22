@@ -507,13 +507,14 @@ impl Conn {
         let Some(o) = self.opens.get_mut(&volatile) else {
             return;
         };
+        let from = o.file_key();
         let Target::File { path, .. } = &mut o.target else {
             return;
         };
         *path = to;
         let (file, key) = (o.file_key(), o.lease_key);
-        if let Some(file) = &file {
-            self.locks.rename(volatile, file);
+        if let (Some(from), Some(file)) = (&from, &file) {
+            self.locks.rename(volatile, from, file);
         }
         if let (Some(file), Some(lease)) = (file, key.and_then(|k| self.leases.get_mut(&k))) {
             lease.file = file;
