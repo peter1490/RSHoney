@@ -21,7 +21,7 @@ use crate::list::{FieldSet, ListQuery};
 use crate::macros::api_enum;
 use crate::modules::shared::{Resource, repo_of};
 
-use super::live::LiveAlertConfig;
+use super::live::{LiveAlertConfig, refusal};
 use super::rules::parse_duration;
 
 /// A network: address and prefix length.
@@ -193,6 +193,12 @@ pub struct NotificationRouteView {
     pub spec: NotificationRoute,
     /// Revision, entity tag, creation and change.
     pub meta: ViewMeta,
+    /// Why the running engines refuse what the console holds, naming the record at fault
+    /// (not necessarily this one). Until that record is fixed or deleted, nothing written
+    /// since the last configuration they took is in force. Absent when they take it, or when
+    /// nothing can say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
     /// Only in the answer to a create or replace, when it was accepted but worth telling its
     /// author about (no alert destination left enabled). To be shown to them.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -315,6 +321,9 @@ const MAX_ROUTES: usize = 1000;
 
 impl Resource for NotificationRoute {
     const KIND: &'static str = "notification_route";
+    fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
+        Box::pin(refusal(ctx))
+    }
     const MAY_BE_NOT_CONFIGURED: bool = true;
     const WRITE_NOTE: &'static str = "Alerts are delivered by the workers, through the destination \
          of their configuration that has the route's name; from then on that destination gets \
@@ -585,6 +594,9 @@ impl MaintenanceWindow {
 
 impl Resource for MaintenanceWindow {
     const KIND: &'static str = "maintenance_window";
+    fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
+        Box::pin(refusal(ctx))
+    }
     const MAY_BE_NOT_CONFIGURED: bool = true;
     fn check_applicable(ctx: &Ctx) -> Result<(), ApiError> {
         ctx.port::<dyn LiveAlertConfig>().map(drop)
@@ -763,6 +775,9 @@ impl Resource for KnownScanner {
         their alerts up to `high`, and none of their addresses is published to a blocking \
         feed. `block_source` refuses the source.";
     const KIND: &'static str = "known_scanner";
+    fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
+        Box::pin(refusal(ctx))
+    }
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()
     }

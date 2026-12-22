@@ -563,6 +563,7 @@ async fn disabling_the_last_alert_destination_is_said() {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
+            refused: None,
         })
     };
     let live = Arc::new(MemoryLiveAlertConfig::default());
@@ -614,6 +615,93 @@ async fn disabling_the_last_alert_destination_is_said() {
     assert!(later.json.get("warning").is_none(), "{}", later.text());
 }
 
+/// The engines take the console's records as a set: one they cannot take holds back every
+/// change. Whoever writes or reads one of them sees why.
+#[tokio::test]
+async fn a_refused_configuration_is_said_where_it_is_written() {
+    const WHY: &str = "rule old.rule: unknown field `colour`";
+    let loaded = |refused: Option<&str>| {
+        Some(LoadedAlertConfig {
+            loaded_at: Timestamp::from_unix_seconds(common::START as i64).unwrap(),
+            rules: BTreeMap::new(),
+            channels: [("siem".to_owned(), "intake".to_owned())].into(),
+            refused: refused.map(str::to_owned),
+        })
+    };
+    let live = Arc::new(MemoryLiveAlertConfig::default());
+    live.report(loaded(Some(WHY)));
+    let port = live.clone();
+    let w = World::new(move |b| b.with_port::<dyn LiveAlertConfig>(port)).await;
+    let c = w.h.contract();
+    let det = w.h.token("dee", &["detection"]);
+    let when = json!({"field": "url.original", "contains": "login"});
+    let tomorrow = "2026-01-02T00:00:00Z";
+    let writes = [
+        (
+            "/api/v1/detection/rules",
+            "createAlertRule",
+            "getAlertRule",
+            "listAlertRules",
+            rule("new.rule", 1, when),
+        ),
+        (
+            "/api/v1/suppressions",
+            "createSuppression",
+            "getSuppression",
+            "listSuppressions",
+            json!({"name": "quiet", "kind": "mute", "reason": "noise", "expires_at": tomorrow,
+                   "filter": "rule:new.rule"}),
+        ),
+        (
+            "/api/v1/detection/routes",
+            "createNotificationRoute",
+            "getNotificationRoute",
+            "listNotificationRoutes",
+            json!({"name": "siem", "channel": "siem", "min_severity": "low"}),
+        ),
+        (
+            "/api/v1/detection/maintenance-windows",
+            "createMaintenanceWindow",
+            "getMaintenanceWindow",
+            "listMaintenanceWindows",
+            json!({"reason": "patching", "decoys": ["web-1"], "start": "2026-01-01T06:00:00Z",
+                   "end": tomorrow}),
+        ),
+        (
+            "/api/v1/detection/known-scanners",
+            "addKnownScanner",
+            "getKnownScanner",
+            "listKnownScanners",
+            json!({"name": "survey", "networks": ["198.51.100.0/24"], "reason": "research"}),
+        ),
+    ];
+    let mut written = Vec::new();
+    for (path, create, get, list, body) in writes {
+        live.report(loaded(Some(WHY)));
+        let r = w.h.post(path, &det, body).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{path}: {}", r.text());
+        c.check(create, &r);
+        assert_eq!(r.json["refused"], WHY, "{path}: {}", r.text());
+        let id = r.json["id"].as_str().unwrap().to_owned();
+        let one = format!("{path}/{id}");
+        let r = w.h.get(&one, &det).await;
+        assert_eq!(r.json["refused"], WHY, "{path}: {}", r.text());
+        c.check(get, &r);
+        let r = w.h.get(path, &det).await;
+        assert_eq!(r.json["items"][0]["refused"], WHY, "{path}: {}", r.text());
+        c.check(list, &r);
+        written.push((one, get));
+    }
+    // Taken again: nothing is said.
+    live.report(loaded(None));
+    for (one, get) in written {
+        let r = w.h.get(&one, &det).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert!(r.json.get("refused").is_none(), "{}", r.text());
+        c.check(get, &r);
+    }
+}
+
 #[tokio::test]
 async fn routes_windows_and_scanners() {
     // The engine delivers alerts to a chat and a mail-like intake destination.
@@ -624,6 +712,7 @@ async fn routes_windows_and_scanners() {
         channels: [("soc-chat", "chat"), ("siem", "intake")]
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .into(),
+        refused: None,
     }));
     let port = live.clone();
     let w = World::new(move |b| b.with_port::<dyn LiveAlertConfig>(port)).await;
@@ -1236,6 +1325,7 @@ async fn a_rule_is_enforced_only_while_the_engine_runs_that_revision() {
             loaded_at,
             rules: [("live.login".to_owned(), revision)].into(),
             channels: BTreeMap::new(),
+            refused: None,
         }));
     };
     loads(written, stored.revision);

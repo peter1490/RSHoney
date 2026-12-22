@@ -29,9 +29,10 @@ use crate::contract::{ModuleInfo, ModuleStatus, Op, schema_of};
 use crate::error::ErrorCode;
 use crate::ids::{DeliveryId, DetectionJobId, RuleDraftId, WebhookId};
 use crate::list::{ListSpec, NoParams};
-use crate::modules::shared::{crud, crud_served};
+use crate::modules::shared::crud_served;
 use crate::outbound::feed::{ChangeFeed, MemoryChangeFeed};
 use alerts::{Alert, AlertView, Assign, Close, LinkCase, Suppression, alert_fields};
+use live::LoadedView;
 use webhooks::{
     AlertEventPayload, MemorySender, WebhookRecord, WebhookSender, WebhookView, WebhookWithSecret,
     webhook_fields,
@@ -137,7 +138,7 @@ pub fn register(r: &mut Registrar) {
             .etag(),
         alerts::link_case,
     );
-    crud::<Suppression, Suppression>(
+    crud_served::<Suppression, Suppression, LoadedView<Suppression>>(
         r,
         "/api/v1/suppressions",
         "/api/v1/suppressions/{id}",
@@ -382,7 +383,11 @@ fn register_content(r: &mut Registrar) {
         Permission::DetectionWrite,
         "name",
     );
-    crud::<routing::MaintenanceWindow, routing::MaintenanceWindow>(
+    crud_served::<
+        routing::MaintenanceWindow,
+        routing::MaintenanceWindow,
+        LoadedView<routing::MaintenanceWindow>,
+    >(
         r,
         "/api/v1/detection/maintenance-windows",
         "/api/v1/detection/maintenance-windows/{id}",
@@ -404,7 +409,11 @@ fn register_content(r: &mut Registrar) {
         Permission::DetectionWrite,
         "-start",
     );
-    crud::<routing::KnownScanner, routing::KnownScanner>(
+    crud_served::<
+        routing::KnownScanner,
+        routing::KnownScanner,
+        LoadedView<routing::KnownScanner>,
+    >(
         r,
         "/api/v1/detection/known-scanners",
         "/api/v1/detection/known-scanners/{id}",

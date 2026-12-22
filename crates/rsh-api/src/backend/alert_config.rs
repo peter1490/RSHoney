@@ -20,6 +20,9 @@ use crate::modules::detection::live::{LiveAlertConfig, LoadedAlertConfig};
 /// Most engine instances one answer is made of.
 pub const MAX_REPORTS: usize = 1024;
 
+/// Most characters of an engine's refusal that are served.
+const MAX_REFUSAL: usize = 4096;
+
 /// [`LiveAlertConfig`] from the engines' own reports.
 pub struct ReportedAlertConfig {
     docs: Arc<dyn ActorStateStore>,
@@ -71,10 +74,17 @@ fn unread(e: PortError) -> ApiError {
 
 /// What all of `reports` run; `None` without any report.
 fn common(reports: &[Option<RunReport>]) -> Option<LoadedAlertConfig> {
+    // One instance's refusal is worth saying, whatever the others report.
+    let refused: Option<String> = reports
+        .iter()
+        .flatten()
+        .find_map(|r| r.refused.as_deref())
+        .map(|r| r.chars().take(MAX_REFUSAL).collect());
     let nothing = |channels| LoadedAlertConfig {
         loaded_at: Timestamp::UNIX_EPOCH,
         rules: BTreeMap::new(),
         channels,
+        refused: refused.clone(),
     };
     let mut reports = reports.iter();
     let Some(first) = reports.next()? else {
@@ -97,6 +107,7 @@ fn common(reports: &[Option<RunReport>]) -> Option<LoadedAlertConfig> {
             loaded_at,
             rules,
             channels,
+            refused,
         }),
         _ => Some(nothing(channels)),
     }
@@ -178,5 +189,25 @@ mod tests {
                 .channels
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_refusal_of_any_instance_is_said() {
+        let refusing = |why: &str| {
+            report(4_000, &[("a", 1)]).map(|mut r| {
+                r.refused = Some(why.to_owned());
+                r
+            })
+        };
+        let one = common(&[report(5_000, &[("a", 1)]), refusing("rule a: no")]).expect("two");
+        assert_eq!(one.refused.as_deref(), Some("rule a: no"));
+        // Also when another instance's report cannot be read.
+        let unread = common(&[None, refusing("rule a: no")]).expect("two");
+        assert!(unread.rules.is_empty());
+        assert_eq!(unread.refused.as_deref(), Some("rule a: no"));
+        // It is served bounded.
+        let long = common(&[refusing(&"x".repeat(2 * MAX_REFUSAL))]).expect("one");
+        assert_eq!(long.refused.map(|r| r.len()), Some(MAX_REFUSAL));
+        assert_eq!(common(&[report(5_000, &[])]).expect("one").refused, None);
     }
 }

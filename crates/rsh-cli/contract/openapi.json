@@ -1743,6 +1743,13 @@
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
           },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this rule). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "spec": {
             "$ref": "#/components/schemas/AlertRule",
             "description": "Specification."
@@ -17368,7 +17375,7 @@
         "type": "string"
       },
       "KnownScannerView": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "description": "A record of the console that the running engines load, as served.",
         "properties": {
           "id": {
             "description": "Identifier.",
@@ -17377,6 +17384,13 @@
           "meta": {
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
+          },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this one). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "spec": {
             "$ref": "#/components/schemas/KnownScanner",
@@ -18338,7 +18352,7 @@
         "type": "string"
       },
       "MaintenanceWindowView": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "description": "A record of the console that the running engines load, as served.",
         "properties": {
           "id": {
             "description": "Identifier.",
@@ -18347,6 +18361,13 @@
           "meta": {
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
+          },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this one). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "spec": {
             "$ref": "#/components/schemas/MaintenanceWindow",
@@ -20282,6 +20303,13 @@
           "meta": {
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
+          },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this one). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "spec": {
             "$ref": "#/components/schemas/NotificationRoute",
@@ -28154,7 +28182,7 @@
         "type": "string"
       },
       "SuppressionView": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "description": "A record of the console that the running engines load, as served.",
         "properties": {
           "id": {
             "description": "Identifier.",
@@ -28163,6 +28191,13 @@
           "meta": {
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
+          },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this one). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "spec": {
             "$ref": "#/components/schemas/Suppression",

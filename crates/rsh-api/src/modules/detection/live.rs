@@ -13,8 +13,12 @@ use std::collections::BTreeMap;
 use parking_lot::Mutex;
 use rsh_base::BoxFuture;
 use rsh_core::Timestamp;
+use schemars::JsonSchema;
+use serde::Serialize;
 
+use crate::app::Ctx;
 use crate::error::ApiError;
+use crate::etag::ViewMeta;
 
 /// What the running alert engine has loaded from the console's configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +32,9 @@ pub struct LoadedAlertConfig {
     /// every destination the engine's alerts can be delivered to. With several instances,
     /// only those all of them have, of the same kind.
     pub channels: BTreeMap<String, String>,
+    /// Why an instance refuses what the console holds now, naming the record. That instance
+    /// keeps what it last took, so nothing written since is in force on it.
+    pub refused: Option<String>,
 }
 
 impl LoadedAlertConfig {
@@ -36,6 +43,37 @@ impl LoadedAlertConfig {
     pub fn runs(&self, rule: &str, revision: u64, written_at: Timestamp) -> bool {
         self.rules.get(rule) == Some(&revision) && self.loaded_at >= written_at
     }
+}
+
+/// Why the running engines refuse the console's configuration, for the views that show it.
+/// `None` when they take it, or when nothing can say.
+pub async fn refusal(ctx: &Ctx) -> Option<String> {
+    let live = ctx.port::<dyn LiveAlertConfig>().ok()?;
+    match live.loaded().await {
+        Ok(loaded) => loaded?.refused,
+        Err(e) => {
+            tracing::warn!(error = ?e, "what the alert engine runs is not known");
+            None
+        }
+    }
+}
+
+/// A record of the console that the running engines load, as served.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(rename = "{S}View")]
+pub struct LoadedView<S> {
+    /// Identifier.
+    pub id: String,
+    /// Specification.
+    pub spec: S,
+    /// Revision, entity tag, creation and change.
+    pub meta: ViewMeta,
+    /// Why the running engines refuse what the console holds, naming the record at fault
+    /// (not necessarily this one). Until that record is fixed or deleted, nothing written
+    /// since the last configuration they took is in force. Absent when they take it, or when
+    /// nothing can say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
 }
 
 /// The component that applies the console's alert configuration to the engine that raises

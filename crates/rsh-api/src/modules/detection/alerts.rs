@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock};
 use axum::response::Response;
 use http::StatusCode;
 use rsh_alert::console::{MatchField, MatchTest, Matcher};
+use rsh_base::BoxFuture;
 use rsh_core::vocab::Severity;
 use rsh_core::{ActorId, AlertId, CaseId, SessionId, Timestamp};
 use schemars::JsonSchema;
@@ -24,7 +25,7 @@ use crate::modules::cases::CaseDirectory;
 use crate::modules::shared::{Resource, Stored, repo_source};
 use crate::store::{Repository, Versioned};
 
-use super::live::LiveAlertConfig;
+use super::live::{LiveAlertConfig, refusal};
 
 api_enum! {
     /// Triage state of an alert.
@@ -400,6 +401,9 @@ fn yes() -> bool {
 
 impl Resource for Suppression {
     const KIND: &'static str = "suppression";
+    fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
+        Box::pin(refusal(ctx))
+    }
     const MAY_BE_NOT_CONFIGURED: bool = true;
     fn check_applicable(ctx: &Ctx) -> Result<(), ApiError> {
         ctx.port::<dyn LiveAlertConfig>().map(drop)

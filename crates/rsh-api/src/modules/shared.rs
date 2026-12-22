@@ -134,6 +134,11 @@ pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static
     ) -> BoxFuture<'a, Option<Vec<bool>>> {
         Box::pin(async { None })
     }
+    /// For a resource the running engines load: why they refuse what the console holds now
+    /// (served as `refused`). The type's view declares it.
+    fn refused(_ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
     /// What a creation or replacement just made true that its author should know although it
     /// is accepted; served as `warning` on that answer only. The type's view declares it.
     fn written_warning<'a>(&'a self, _ctx: &'a Ctx) -> BoxFuture<'a, Option<String>> {
@@ -169,6 +174,8 @@ struct Served<S> {
     #[serde(skip_serializing_if = "Option::is_none")]
     enforced: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    refused: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
 }
 
@@ -177,12 +184,14 @@ async fn served<R: Resource>(
     items: Vec<(String, Versioned<Stored<R>>)>,
 ) -> Vec<Served<R>> {
     let enforced = R::enforced(ctx, &items).await;
+    let refused = R::refused(ctx).await;
     items
         .iter()
         .enumerate()
         .map(|(i, (id, v))| Served {
             view: view(ctx, id, v),
             enforced: enforced.as_ref().map(|e| e.get(i) == Some(&true)),
+            refused: refused.clone(),
             warning: None,
         })
         .collect()

@@ -27,7 +27,7 @@ use crate::modules::shared::{Resource, Stored, load};
 use crate::store::{Repository, Versioned};
 
 use super::backtest::BacktestRun;
-use super::live::LiveAlertConfig;
+use super::live::{LiveAlertConfig, refusal};
 use super::jobs::{
     BacktestRequest, JobKind, JobState, Progress, RuleTester, accepted, jobs, new_job, store_job,
 };
@@ -747,6 +747,12 @@ pub struct AlertRuleView {
     /// the rule. `false` when nothing applies the console's rules to it: the rule is stored
     /// (it can be back-tested) and raises nothing.
     pub enforced: bool,
+    /// Why the running engines refuse what the console holds, naming the record at fault
+    /// (not necessarily this rule). Until that record is fixed or deleted, nothing written
+    /// since the last configuration they took is in force. Absent when they take it, or when
+    /// nothing can say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
 }
 
 impl Resource for AlertRule {
@@ -776,6 +782,9 @@ impl Resource for AlertRule {
         })
     }
     const KIND: &'static str = "alert_rule";
+    fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
+        Box::pin(refusal(ctx))
+    }
     fn key(&self) -> String {
         self.id.clone()
     }

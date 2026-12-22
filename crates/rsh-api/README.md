@@ -245,6 +245,12 @@ deleting what is stored keeps working.
   `source.ip`, `decoy`, `session`, `actor`. Another field or free text is refused.
 - Stored suppressions and windows are accepted whether or not an instance is running: they are
   not applied until one reads them.
+- The engines take the console's alert records as a set: one record they cannot take holds back
+  every change. Rules, suppressions, routes, windows and known scanners then carry `refused`,
+  the engine's reason naming the record at fault (from any instance, at most 4096 characters).
+  It is absent when the engines take the set, and when no worker reports. Allow-list entries do
+  not carry it: a refused set does not hold the allow-list back. An allow-list or scanner record
+  that cannot be read does stop publishing to feeds, and the same field says so.
 
 **Written here for another component.** `inventory::HANDOFFS` lists every store the API writes
 for somebody else to read, with the file that reads it or none yet; a test fails on a store that
@@ -425,8 +431,8 @@ cluster descriptor (fixtures written from memory) in the proof.
   telemetry, delivery of personas to nodes, honeytoken intake from production, retention jobs,
   and every capability listed above without a setting.
 - An alert rule list filter on `exclusive` does not match the object form of the field.
-- `enforced` exists for alert rules only: routes, windows and suppressions do not say whether
-  the engines run them.
+- `enforced` exists for alert rules only: routes, windows, suppressions and known scanners do
+  not say whether the engines run them, only why the set is refused (`refused`).
 - A kill switch says whether its notification was queued, not whether it arrived: a receiver
   that never accepts it shows as a dead letter in `/api/v1/deliveries`.
 - A delivery given up is seen in `/api/v1/deliveries` and in the log only: nothing announces it.
