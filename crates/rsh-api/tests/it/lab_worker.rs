@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -21,7 +21,7 @@ use rsh_api::config::ApiConfig;
 use rsh_api::error::ApiError;
 use rsh_api::ids::{LabReplayId, MissId};
 use rsh_api::list::{ListQuery, PageOut};
-use rsh_api::modules::profiles::lab::model::LabSessionRecord;
+use rsh_api::modules::profiles::lab::model::{DriftSummary, LabQueueJob, LabSessionRecord};
 use rsh_api::modules::profiles::model::{DiffReport, LabJob, Miss, Scorecard};
 use rsh_api::modules::profiles::ports::FidelityLab;
 use rsh_api::modules::sessions::model::record_from_events;
@@ -948,6 +948,8 @@ struct Faulty<V> {
     inner: Arc<dyn Repository<V>>,
     stall: AtomicBool,
     fail: AtomicBool,
+    /// Writes that go through before the fault.
+    pass: AtomicUsize,
 }
 
 impl<V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static> Faulty<V> {
@@ -956,10 +958,21 @@ impl<V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static> Faulty<V> 
             inner,
             stall: AtomicBool::new(false),
             fail: AtomicBool::new(false),
+            pass: AtomicUsize::new(0),
         })
     }
 
     async fn fault(&self) -> Result<(), StoreError> {
+        let armed = self.stall.load(Ordering::SeqCst) || self.fail.load(Ordering::SeqCst);
+        let through = |n: usize| n.checked_sub(1);
+        if armed
+            && self
+                .pass
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, through)
+                .is_ok()
+        {
+            return Ok(());
+        }
         if self.stall.swap(false, Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
@@ -1055,6 +1068,7 @@ impl FidelityLab for CutLab {
 struct Cut {
     fx: Fx,
     misses: Arc<Faulty<Miss>>,
+    jobs: Arc<Faulty<LabQueueJob>>,
     lab: Arc<CutLab>,
 }
 
@@ -1069,13 +1083,15 @@ async fn cut_setup() -> Cut {
     };
     let plain = Harness::build_on(backend.clone(), config.clone(), |b| b).await;
     let misses = Faulty::new(plain.app.port::<dyn Repository<Miss>>().unwrap());
+    let jobs = Faulty::new(plain.app.port::<dyn Repository<LabQueueJob>>().unwrap());
     let lab = Arc::new(CutLab {
         inner: plain.app.port::<dyn FidelityLab>().unwrap(),
         stall_release: AtomicBool::new(false),
     });
-    let (misses_port, lab_port) = (misses.clone(), lab.clone());
+    let (misses_port, jobs_port, lab_port) = (misses.clone(), jobs.clone(), lab.clone());
     let h = Harness::build_on(backend, config, |b| {
         b.with_port::<dyn Repository<Miss>>(misses_port)
+            .with_port::<dyn Repository<LabQueueJob>>(jobs_port)
             .with_port::<dyn FidelityLab>(lab_port)
     })
     .await;
@@ -1092,7 +1108,12 @@ async fn cut_setup() -> Cut {
         token,
         dee,
     };
-    Cut { fx, misses, lab }
+    Cut {
+        fx,
+        misses,
+        jobs,
+        lab,
+    }
 }
 
 impl Fx {
@@ -1218,6 +1239,101 @@ async fn a_give_up_at_claim_cut_short_is_finished_by_the_sweep() {
         fx.sweep().await;
         assert_eq!(fx.shown(&miss).await, pair("open", "failed"), "{failing}");
     }
+}
+
+/// Records are written and the job cannot be ended: a failure said later, by a new try or a
+/// cancel, leaves the finished miss and session as they are.
+#[tokio::test]
+async fn a_finished_miss_and_session_are_not_turned_into_failures() {
+    let Cut { fx, jobs, .. } = cut_setup().await;
+    let key = fx.token.clone();
+    let provenance = json!({
+        "reference": "nginx-1.30.9", "image": "nginx", "image_digest": image_digest(),
+        "capture_ids": ["c1"], "corpora": [],
+    });
+    let done = |kind: &str, response: Value| {
+        json!({"kind": kind, "provenance": provenance, "responses": [response]})
+    };
+    let failed = json!({"kind": "failed", "reason": "no reference", "retryable": false});
+    // The reservation is written, the end of the job is not.
+    let cut_the_end = || {
+        jobs.pass.store(1, Ordering::SeqCst);
+        jobs.fail.store(true, Ordering::SeqCst);
+    };
+
+    let miss = record_miss(&fx.h, b"GET / HTTP/1.1\r\n\r\n").await;
+    assert_eq!(fx.replay(&miss).await.status, 202);
+    let (job, lease) = fx.take(&key).await;
+    assert_eq!(fx.shown(&miss).await, pair("replaying", "running"));
+    cut_the_end();
+    let report = done("miss_replay", json!({"length": 0}));
+    let r = fx.report(&key, &job, &lease, report).await;
+    assert_eq!(r.code(), "unavailable", "{}", r.text());
+    assert_eq!(fx.newest_job().await.1, "leased");
+    assert_eq!(fx.shown(&miss).await, pair("replayed", "done"));
+    // The worker goes silent: the next try starts, and fails for good.
+    fx.h.env.advance(Duration::from_secs(61));
+    let (again, lease) = fx.take(&key).await;
+    assert_eq!(again, job);
+    assert_eq!(fx.shown(&miss).await, pair("replayed", "done"), "not started again");
+    let r = fx.report(&key, &job, &lease, failed).await;
+    assert_eq!(r.json["state"], "failed", "{}", r.text());
+    assert_eq!(fx.shown(&miss).await, pair("replayed", "done"));
+
+    fx.h.env.advance(Duration::from_secs(1));
+    let request = "11".repeat(32);
+    let (session, transactions) = a_session(&fx.h, &[(Some(&request), None)]).await;
+    let r = fx.replay_session(session).await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    let (job, lease) = fx.take(&key).await;
+    cut_the_end();
+    let answer = json!({"transaction": transactions[0], "length": 0});
+    let r = fx
+        .report(&key, &job, &lease, done("session_replay", answer))
+        .await;
+    assert_eq!(r.code(), "unavailable", "{}", r.text());
+    fx.h.env.advance(Duration::from_secs(61));
+    fx.sweep().await;
+    assert_eq!(fx.replays_of(session).await[0]["status"], "completed");
+    assert_eq!(fx.cancel(&fx.dee, &job).await.status, 204);
+    let shown = fx.replays_of(session).await;
+    assert_eq!(shown[0]["status"], "completed", "{shown}");
+}
+
+/// A drift report taken twice, the first time cut after its alert, raises one alert.
+#[tokio::test]
+async fn a_repeated_drift_report_raises_one_alert() {
+    let summaries = Faulty::new(Arc::new(MemoryRepository::<DriftSummary>::new(100)) as _);
+    let port = summaries.clone();
+    let h = Harness::build(common::relaxed(), |b| {
+        b.with_port::<dyn Repository<DriftSummary>>(port)
+    })
+    .await;
+    let adm = h.token("adm", &["admin"]);
+    let r = h
+        .post("/api/v1/lab/workers", &adm, json!({"name": "lab-1"}))
+        .await;
+    let key = r.json["token"].as_str().unwrap().to_owned();
+    let dee = h.token("dee", &["deception"]);
+    let fx = Fx {
+        h,
+        server: String::new(),
+        token: key.clone(),
+        dee,
+    };
+    fx.register_version().await;
+    let r = fx.measure("drift", Some("nginx-1.30.9")).await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    let (job, lease) = fx.take(&key).await;
+    let report = measured("drift", "nginx-1.30.9", 9, 1, ALL_PASSED);
+    summaries.fail.store(true, Ordering::SeqCst);
+    let r = fx.report(&key, &job, &lease, report.clone()).await;
+    assert_eq!(r.code(), "unavailable", "{}", r.text());
+    let r = fx.report(&key, &job, &lease, report).await;
+    assert_eq!(r.json["state"], "done", "{}", r.text());
+    let r = fx.h.get("/api/v1/alerts?q=rule:lab.drift", &fx.dee).await;
+    assert_eq!(r.json["items"].as_array().unwrap().len(), 1, "{}", r.text());
+    assert_eq!(fx.audited("lab.drift.alert"), 1);
 }
 
 /// A replay request cut before the miss names its job: the job is never offered, and is dropped.
