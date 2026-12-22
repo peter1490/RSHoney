@@ -101,13 +101,33 @@ const PROTECTED: &str = "protected";
 /// The kind of the row written after a set: its value is how many references the set has.
 const SEAL: &str = "seal";
 /// The pause between the two looks that must both find no delete. It is for a part a delete
-/// has been given and whose task is not listed yet, and is far longer than that takes: the
-/// server gives a part to a mutation only when a thread is free for it (20 free slots of the
-/// pool's 32 on 16 threads, `number_of_free_entries_in_pool_to_execute_mutation`; on a server
-/// that lowered its pool to one thread for lack of memory, only while that thread is idle, as
-/// seen on 26.8), and the task's first act is to list itself. An operator who lowers that
-/// setting below half the pool breaks the first of these.
+/// has been given and whose task is not listed yet, and is far longer than that takes, on one
+/// condition: the server gives a part to a mutation only when a thread is free to run it, whose
+/// first act is to list itself. [`may_wait_unlisted`] says when that does not hold.
 const UNLISTED_PAUSE: Duration = Duration::from_millis(100);
+/// The merge tree setting that keeps mutations from a pool without a free thread.
+const FREE_ENTRIES: &str = "number_of_free_entries_in_pool_to_execute_mutation";
+
+/// Whether a server with `threads` for merges and mutations and `tasks` slots for them can
+/// choose a mutation that then waits for a thread. It chooses one while at most one slot is
+/// taken, or while `free` slots or more are free.
+fn may_wait_unlisted(threads: u64, tasks: u64, free: u64) -> bool {
+    tasks > threads && tasks.saturating_sub(free).max(1) >= threads
+}
+
+/// The value of [`FREE_ENTRIES`] a table sets for itself, as its engine text has it.
+fn free_entries_of_table(engine: &str) -> Option<u64> {
+    let (_, after) = engine.split_once(FREE_ENTRIES)?;
+    let digits: String = after
+        .trim_start()
+        .strip_prefix('=')?
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
 /// The unfinished mutations that delete rows.
 const DELETING: &str = "(`command` LIKE '%DELETE%' OR `command` LIKE '%_row_exists%')";
 
@@ -948,6 +968,25 @@ impl ClickHouseEventStore {
     /// mutation task of the table counts. In that order: what has left the first list by the
     /// time it is read is in the second until it is over.
     async fn deletes_seen(&self) -> StoreResult<u64> {
+        // A statement still inside the server may have registered nothing yet. Read first:
+        // one that ends meanwhile is in the next list.
+        let mut b = Builder::new();
+        let table = b.string(&format!("(?i)(^|[^0-9a-z_]){}([^0-9a-z_]|$)", self.table()));
+        let sql = b.finish(format!(
+            "SELECT count() FROM system.processes WHERE `query_kind` IN ('Alter', 'Delete') \
+             AND (`current_database` = currentDatabase() \
+             OR position(`query`, currentDatabase()) > 0) AND match(`query`, {table}) \
+             AND (positionCaseInsensitive(`query`, 'DELETE') > 0 \
+             OR position(`query`, '_row_exists') > 0)"
+        ));
+        let arriving = first_count(
+            &self
+                .select(&sql, &self.cfg.limits, 1, "arriving_deletes")
+                .await?,
+        );
+        if arriving > 0 {
+            return Ok(arriving);
+        }
         let mut b = Builder::new();
         let name = b.string(self.table());
         let sql = b.finish(format!(
@@ -973,6 +1012,50 @@ impl ClickHouseEventStore {
                 .select(&sql, &self.cfg.limits, 1, "running_deletes")
                 .await?,
         ))
+    }
+
+    /// Fails when this server could leave a delete unseen: a grant to one of the lists is
+    /// missing, or a mutation can be chosen while no thread is free to list it.
+    async fn deletes_can_be_seen(&self) -> StoreResult<()> {
+        self.deletes_seen().await?;
+        let mut b = Builder::new();
+        let name = b.string(self.table());
+        let sql = b.finish(format!(
+            "SELECT \
+             (SELECT toUInt64(`value`) FROM system.server_settings \
+              WHERE `name` = 'background_pool_size'), \
+             (SELECT toUInt64(`value`) FROM system.metrics \
+              WHERE `metric` = 'BackgroundMergesAndMutationsPoolSize'), \
+             (SELECT toUInt64(`value`) FROM system.merge_tree_settings \
+              WHERE `name` = '{FREE_ENTRIES}'), \
+             (SELECT `engine_full` FROM system.tables \
+              WHERE `database` = currentDatabase() AND `name` = {name})"
+        ));
+        let rows = self
+            .select(&sql, &self.cfg.limits, 1, "delete_conditions")
+            .await?;
+        let row = rows.first().map(Vec::as_slice).unwrap_or_default();
+        let number = |i: usize| row.get(i).and_then(json_u64);
+        let own = row
+            .get(3)
+            .and_then(Json::as_str)
+            .and_then(free_entries_of_table);
+        let (Some(threads), Some(tasks), Some(free)) = (number(0), number(1), own.or(number(2)))
+        else {
+            return Err(StoreError::Unavailable(
+                "the size of the pool that runs deletes is not known".into(),
+            ));
+        };
+        if may_wait_unlisted(threads, tasks, free) {
+            return Err(StoreError::Unavailable(format!(
+                "the server can choose a delete when no thread is free to start it, and nothing \
+                 would tell when it is over: background_pool_size is {threads}, with {tasks} task \
+                 slots, and {FREE_ENTRIES} is {free}. Set it above the {spare} slots the pool has \
+                 beyond its threads, or lower the pool",
+                spare = tasks.saturating_sub(threads)
+            )));
+        }
+        Ok(())
     }
 
     /// How many deletes can still remove a row; zero only after two looks in a row.
@@ -1439,6 +1522,10 @@ impl EventStore for ClickHouseEventStore {
 
     fn pending_deletes<'a>(&'a self) -> BoxFuture<'a, StoreResult<u64>> {
         Box::pin(self.unfinished_deletes())
+    }
+
+    fn delete_preconditions<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.deletes_can_be_seen())
     }
 
     fn delete_refusal<'a>(&'a self) -> BoxFuture<'a, StoreResult<Option<String>>> {
@@ -1966,6 +2053,39 @@ fn decode_group_key(c: ColumnRef, v: &Json) -> StoreResult<FlatValue> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pool_that_can_leave_a_mutation_waiting_is_told_apart() {
+        // threads, task slots, number_of_free_entries_in_pool_to_execute_mutation.
+        for safe in [
+            (16, 32, 20),
+            (1, 1, 20),
+            (3, 3, 20),
+            (19, 38, 20),
+            (24, 48, 25),
+        ] {
+            assert!(
+                !super::may_wait_unlisted(safe.0, safe.1, safe.2),
+                "{safe:?}"
+            );
+        }
+        for unsafe_ in [
+            (24, 48, 20),
+            (24, 48, 24),
+            (20, 40, 20),
+            (1, 2, 20),
+            (16, 32, 16),
+        ] {
+            assert!(
+                super::may_wait_unlisted(unsafe_.0, unsafe_.1, unsafe_.2),
+                "{unsafe_:?}"
+            );
+        }
+        let engine = "MergeTree ORDER BY a SETTINGS \
+                      number_of_free_entries_in_pool_to_execute_mutation = 30, index_granularity = 8192";
+        assert_eq!(super::free_entries_of_table(engine), Some(30));
+        assert_eq!(super::free_entries_of_table("MergeTree ORDER BY a"), None);
+    }
+
     use super::*;
 
     #[test]

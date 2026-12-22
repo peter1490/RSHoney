@@ -424,9 +424,16 @@ pub trait EventStore: Send + Sync + 'static {
         Box::pin(async { no_retention() })
     }
 
+    /// Fails, saying why, on a store that could not tell when its deletes are over: nothing
+    /// may delete by age there.
+    fn delete_preconditions<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async { no_retention() })
+    }
+
     /// How many deletes of event rows can still remove a row, whoever sent them: the
-    /// unfinished ones, and the work of stopped ones that still runs. Zero means that no delete
-    /// sent so far removes anything any more.
+    /// statements the server still works on, the unfinished ones, and the work of stopped ones
+    /// that still runs. Zero means that no delete the server has received removes anything any
+    /// more.
     fn pending_deletes<'a>(&'a self) -> BoxFuture<'a, StoreResult<u64>> {
         Box::pin(async { no_retention() })
     }

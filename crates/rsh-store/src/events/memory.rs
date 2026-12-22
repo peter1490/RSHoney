@@ -77,6 +77,8 @@ struct Refs {
 struct Sent {
     /// While set, a delete that is sent waits, as one behind a busy merge does.
     stalled: bool,
+    /// While set, a delete that is sent gets no answer and does not arrive.
+    unanswered: bool,
     waiting: Vec<(DeleteRequest, Spare, Timestamp)>,
 }
 
@@ -93,6 +95,8 @@ pub struct MemoryEventStore {
     delete_rule: RwLock<bool>,
     references: RwLock<Refs>,
     sent: Mutex<Sent>,
+    /// Why nothing may be deleted by age, once set.
+    unfit: Mutex<Option<String>>,
     /// Where the next count waits, once armed.
     hold_count: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
@@ -119,6 +123,7 @@ impl MemoryEventStore {
             references: RwLock::new(Refs::default()),
             sent: Mutex::new(Sent::default()),
             hold_count: Mutex::new(None),
+            unfit: Mutex::new(None),
         }
     }
 
@@ -147,6 +152,17 @@ impl MemoryEventStore {
                 self.sent.lock().waiting.push((req, spare, day));
             }
         }
+    }
+
+    /// While `on`, a delete that is sent is answered an error that does not say whether it
+    /// will run, as when the answer is lost.
+    pub fn lose_answers(&self, on: bool) {
+        self.sent.lock().unanswered = on;
+    }
+
+    /// Makes [`EventStore::delete_preconditions`] fail with `why`, or succeed again.
+    pub fn refuse_deletes(&self, why: Option<String>) {
+        *self.unfit.lock() = why;
     }
 
     /// While `on`, [`EventStore::add_protected`] fails, as with its table gone for good.
@@ -809,6 +825,9 @@ impl EventStore for MemoryEventStore {
         Box::pin(async move {
             {
                 let mut sent = self.sent.lock();
+                if sent.unanswered {
+                    return Err(StoreError::Timeout("no answer to the delete".into()));
+                }
                 if sent.stalled {
                     sent.waiting.push((req.clone(), spare.clone(), day));
                     return Ok(());
@@ -879,6 +898,15 @@ impl EventStore for MemoryEventStore {
         Box::pin(
             async move { Ok(u64::try_from(self.sent.lock().waiting.len()).unwrap_or(u64::MAX)) },
         )
+    }
+
+    fn delete_preconditions<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            match self.unfit.lock().clone() {
+                Some(why) => Err(StoreError::Unavailable(why)),
+                None => Ok(()),
+            }
+        })
     }
 
     fn cancel_deletes<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
