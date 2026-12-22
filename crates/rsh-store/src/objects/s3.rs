@@ -25,8 +25,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use super::lifecycle::{
-    EXPIRE_VALUE, RETENTION_TAG, lifecycle_differences, lifecycle_rules, parse_lifecycle_xml,
-    render_lifecycle_xml,
+    CAPTURES_EXPIRY_RULE, EXPIRE_VALUE, LifecycleRule, RETENTION_TAG, lifecycle_differences,
+    lifecycle_rules, parse_lifecycle_xml, render_lifecycle_xml,
 };
 use super::{
     ByteStream, MAX_VERSIONS, OBJECTS_DIR, ObjectInfo, ObjectKind, ObjectStoreExt, ObjectVersion,
@@ -275,13 +275,38 @@ impl S3ObjectStore {
     /// Replaces the bucket's lifecycle configuration with the rules derived from `policy`
     /// (see [`lifecycle_rules`]).
     pub async fn apply_lifecycle(&self, policy: &RetentionPolicy) -> StoreResult<()> {
-        let rules = lifecycle_rules(policy, self.kind, &self.shared.cfg.key_prefix);
-        let xml = Bytes::from(render_lifecycle_xml(&rules));
+        self.put_lifecycle(&lifecycle_rules(
+            policy,
+            self.kind,
+            &self.shared.cfg.key_prefix,
+        ))
+        .await
+    }
+
+    async fn put_lifecycle(&self, rules: &[LifecycleRule]) -> StoreResult<()> {
+        let xml = Bytes::from(render_lifecycle_xml(rules));
         let req = Request::new("lifecycle", Method::Put, self.bucket.base_url().clone())
             .query("lifecycle", "")
             .header("content-md5", md5_b64(&xml))
             .body(xml);
         self.expect_success(req).await.map(drop)
+    }
+
+    /// [`ObjectStoreExt::suspend_expiry`]: the rules of `policy` without the one that expires
+    /// captures, when the bucket holds that one.
+    async fn drop_expiry(&self, policy: &RetentionPolicy) -> StoreResult<()> {
+        let held = self.lifecycle_xml().await?;
+        let expires = held.as_deref().is_some_and(|xml| {
+            parse_lifecycle_xml(xml)
+                .iter()
+                .any(|r| r.id == CAPTURES_EXPIRY_RULE)
+        });
+        if !expires {
+            return Ok(());
+        }
+        let mut rules = lifecycle_rules(policy, self.kind, &self.shared.cfg.key_prefix);
+        rules.retain(|r| r.id != CAPTURES_EXPIRY_RULE);
+        self.put_lifecycle(&rules).await
     }
 
     /// The bucket's lifecycle configuration document, if any.
@@ -1031,6 +1056,10 @@ impl ObjectStoreExt for S3ObjectStore {
             policy.validate().map_err(StoreError::invalid)?;
             self.apply_lifecycle(policy).await
         })
+    }
+
+    fn suspend_expiry<'a>(&'a self, policy: &'a RetentionPolicy) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.drop_expiry(policy))
     }
 
     fn retention_drift<'a>(

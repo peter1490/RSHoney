@@ -48,6 +48,8 @@ pub struct ClickHouseEventStore {
     retention: RetentionPolicy,
     env: Arc<dyn Env>,
     observer: Arc<dyn StoreObserver>,
+    /// One TTL change at a time: each stops the expiry merges and starts them again.
+    ttl_change: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for ClickHouseEventStore {
@@ -59,6 +61,13 @@ impl std::fmt::Debug for ClickHouseEventStore {
             .finish_non_exhaustive()
     }
 }
+
+/// How long a rule change waits for the stored rows to be dated by the new rules before the
+/// expiry merges run again.
+const MATERIALIZE_WAIT: Duration = Duration::from_secs(30);
+
+/// What [`ClickHouseEventStore::table_ttls`] says of a table that does not exist.
+const NO_TABLE: &str = "the table is missing";
 
 /// Settings value list.
 type Settings = Vec<(&'static str, String)>;
@@ -94,6 +103,7 @@ impl ClickHouseEventStore {
             retention,
             env,
             observer: Arc::new(NoopObserver),
+            ttl_change: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -272,7 +282,14 @@ impl ClickHouseEventStore {
             .await
             .map_err(|e| schema_error(&st.label, e))?;
         }
-        self.run_ttl(&o, schema::ttl_statements(&o)).await?;
+        // The DDL sets no rule that deletes, and an existing table keeps the rules it has: what
+        // may expire depends on the cases, which the retention pass knows.
+        {
+            let _one = self.ttl_change.lock().await;
+            for table in self.tables(&o, true) {
+                self.expiry_merges(&table, "START").await?;
+            }
+        }
         self.execute(
             &Sql {
                 text: schema::version_insert(self.table(), &checksum),
@@ -289,22 +306,89 @@ impl ClickHouseEventStore {
         })
     }
 
-    async fn run_ttl(
+    /// The events table and, with `rollups`, the roll-up tables, under `o`.
+    fn tables(&self, o: &EventsSchemaOptions, rollups: bool) -> Vec<String> {
+        let mut tables = vec![o.table.clone()];
+        if rollups {
+            tables.extend(Rollup::ALL.map(|r| r.spec().table(&o.table)));
+        }
+        tables
+    }
+
+    /// `SYSTEM STOP|START TTL MERGES`: while stopped, no merge of `table` (a running one is
+    /// cancelled) deletes or moves a row by age.
+    async fn expiry_merges(&self, table: &str, verb: &str) -> StoreResult<()> {
+        self.alter_ttl(&schema::DdlStatement {
+            label: format!("{table}.ttl_merges"),
+            sql: format!("SYSTEM {verb} TTL MERGES {}", ident(table)),
+        })
+        .await
+    }
+
+    /// Runs `work` with the expiry merges of `table` stopped, and starts them again whatever it
+    /// answered.
+    async fn with_expiry_stopped(
         &self,
-        o: &EventsSchemaOptions,
-        statements: Vec<schema::DdlStatement>,
+        table: &str,
+        work: impl std::future::Future<Output = StoreResult<()>> + Send,
     ) -> StoreResult<()> {
-        for st in statements {
-            // A roll-up kept indefinitely: `REMOVE TTL` fails on a table that has none (a new
-            // one, or one this already ran on).
-            if let Some(table) = schema::removed_ttl_table(o, &st)
-                && !self.has_table_ttl(&table).await?
-            {
-                continue;
-            }
-            self.alter_ttl(&st).await?;
+        self.expiry_merges(table, "STOP").await?;
+        let done = work.await;
+        let started = self.expiry_merges(table, "START").await;
+        done?;
+        started
+    }
+
+    async fn remove_delete_ttl(&self, rollups: bool) -> StoreResult<()> {
+        let _one = self.ttl_change.lock().await;
+        let o = self.schema_options();
+        let tables: Vec<(String, Vec<schema::TtlRule>)> = self
+            .tables(&o, rollups)
+            .into_iter()
+            .map(|t| (t, Vec::new()))
+            .collect();
+        let found = self.table_ttls(&tables).await?;
+        for ((table, _), found) in tables.iter().zip(found) {
+            let keep = match found {
+                Ok(rules) => {
+                    let (delete, keep): (Vec<_>, Vec<_>) = rules
+                        .into_iter()
+                        .partition(|r| r.action == schema::TtlAction::Delete);
+                    if delete.is_empty() {
+                        continue;
+                    }
+                    keep
+                }
+                // No table, so nothing that could expire.
+                Err(e) if e == NO_TABLE => continue,
+                // Rules this module does not read (set by hand): none of them stays.
+                Err(_) => Vec::new(),
+            };
+            let statement = schema::set_ttl_statement(table, &keep);
+            self.with_expiry_stopped(table, self.alter_ttl(&statement))
+                .await?;
         }
         Ok(())
+    }
+
+    async fn start_expiry(&self) -> StoreResult<()> {
+        let _one = self.ttl_change.lock().await;
+        for table in self.tables(&self.schema_options(), true) {
+            self.expiry_merges(&table, "START").await?;
+        }
+        Ok(())
+    }
+
+    /// Waits, a bounded time, until the stored rows of `table` carry its rules.
+    async fn await_materialized(&self, table: &str) -> StoreResult<()> {
+        let deadline = tokio::time::Instant::now() + MATERIALIZE_WAIT;
+        loop {
+            let (running, failure) = self.ttl_mutations(table).await?;
+            if running == 0 || failure.is_some() || tokio::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     async fn alter_ttl(&self, st: &schema::DdlStatement) -> StoreResult<()> {
@@ -373,7 +457,7 @@ impl ClickHouseEventStore {
                     .find(|r| r.first().and_then(Json::as_str) == Some(name.as_str()))
                     .and_then(|r| r.get(1))
                     .and_then(Json::as_str)
-                    .ok_or_else(|| "the table is missing".to_owned())
+                    .ok_or_else(|| NO_TABLE.to_owned())
                     .and_then(schema::parse_table_ttl)
             })
             .collect())
@@ -435,6 +519,7 @@ impl ClickHouseEventStore {
 
     async fn apply_ttl(&self, policy: &RetentionPolicy, delete_events: bool) -> StoreResult<()> {
         policy.validate().map_err(StoreError::invalid)?;
+        let _one = self.ttl_change.lock().await;
         let mut o = self.schema_options();
         o.retention = policy.clone();
         let expected = self.expected_ttls(&o, delete_events);
@@ -443,32 +528,31 @@ impl ClickHouseEventStore {
         for (i, ((table, rules), found)) in expected.iter().zip(found).enumerate() {
             let held = found.map_err(|e| StoreError::invalid(format!("{table}: {e}")))?;
             let changed = !schema::ttl_differences(table, rules, &held).is_empty();
-            if changed {
-                let statement = if rules.is_empty() {
-                    Some(schema::DdlStatement {
-                        label: format!("{table}.ttl"),
-                        sql: format!("ALTER TABLE {} REMOVE TTL", ident(table)),
-                    })
-                } else if i == 0 {
-                    schema::events_ttl_statement(&o, delete_events)
-                } else {
-                    // The roll-up statements follow the events table in the same order.
-                    rollups.get(i.saturating_sub(1)).cloned()
-                };
-                if let Some(st) = statement {
-                    self.alter_ttl(&st).await?;
-                }
-            }
-            if rules.is_empty() {
+            // Also when nothing changed: an earlier application may have stopped half way.
+            let materialize = !rules.is_empty()
+                && (changed
+                    || (self.ttl_mutations(table).await?.0 == 0
+                        && self.parts_are_stale(table, rules).await?));
+            if !changed && !materialize {
                 continue;
             }
-            // Also when nothing changed: an earlier application may have stopped half way.
-            if changed
-                || (self.ttl_mutations(table).await?.0 == 0
-                    && self.parts_are_stale(table, rules).await?)
-            {
-                self.materialize_ttl(table).await?;
-            }
+            let statement = match (changed, i) {
+                (false, _) => None,
+                (true, 0) => Some(schema::set_ttl_statement(table, rules)),
+                // The roll-up statements follow the events table in the same order.
+                (true, _) => rollups.get(i.saturating_sub(1)).cloned(),
+            };
+            self.with_expiry_stopped(table, async {
+                if let Some(st) = &statement {
+                    self.alter_ttl(st).await?;
+                }
+                if materialize {
+                    self.materialize_ttl(table).await?;
+                    self.await_materialized(table).await?;
+                }
+                Ok(())
+            })
+            .await?;
         }
         Ok(())
     }
@@ -508,25 +592,6 @@ impl ClickHouseEventStore {
             }
         }
         Ok(out)
-    }
-
-    /// Whether the table has a TTL. Read with the TTL reader, not by looking for the word:
-    /// column comments of the events table hold it too.
-    async fn has_table_ttl(&self, table: &str) -> StoreResult<bool> {
-        let mut b = Builder::new();
-        let name = b.string(table);
-        let sql = b.finish(format!(
-            "SELECT `create_table_query` FROM system.tables WHERE `database` = currentDatabase() \
-             AND `name` = {name}"
-        ));
-        let rows = self.select(&sql, &self.cfg.limits, 1, "table_ttl").await?;
-        Ok(rows
-            .first()
-            .and_then(|r| r.first())
-            .and_then(Json::as_str)
-            .is_some_and(|create| {
-                schema::parse_table_ttl(create).map_or(true, |rules| !rules.is_empty())
-            }))
     }
 
     /// The recorded schema version, if any.
@@ -841,6 +906,14 @@ fn metric_value(kind: MetricKind, v: Option<&Json>) -> StoreResult<MetricValue> 
 }
 
 impl EventStore for ClickHouseEventStore {
+    fn remove_delete_rules<'a>(&'a self, rollups: bool) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.remove_delete_ttl(rollups))
+    }
+
+    fn resume_expiry<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.start_expiry())
+    }
+
     fn apply_retention<'a>(
         &'a self,
         policy: &'a RetentionPolicy,
@@ -1150,24 +1223,31 @@ impl EventStore for ClickHouseEventStore {
 
     fn delete<'a>(&'a self, req: &'a DeleteRequest) -> BoxFuture<'a, StoreResult<u64>> {
         Box::pin(async move {
+            let n = self.count_matching(req).await?;
+            if n == 0 {
+                return Ok(0);
+            }
+            let filter = query::validate_filter(&req.filter, &self.cfg.limits)?;
+            let del = sql::delete(self.table(), &req.range, &filter);
+            self.execute(&del, vec![("mutations_sync", "2".into())], "delete")
+                .await?;
+            Ok(n)
+        })
+    }
+
+    fn count_matching<'a>(&'a self, req: &'a DeleteRequest) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(async move {
             let limits = &self.cfg.limits;
             req.range.validate(u32::MAX / 86_400)?;
             let filter = query::validate_filter(&req.filter, limits)?;
             let count = sql::count_matching(self.table(), self.final_(), &req.range, &filter);
-            let n = self
+            Ok(self
                 .select(&count, limits, 1, "delete_count")
                 .await?
                 .first()
                 .and_then(|r| r.first())
                 .and_then(json_u64)
-                .unwrap_or(0);
-            if n == 0 {
-                return Ok(0);
-            }
-            let del = sql::delete(self.table(), &req.range, &filter);
-            self.execute(&del, vec![("mutations_sync", "2".into())], "delete")
-                .await?;
-            Ok(n)
+                .unwrap_or(0))
         })
     }
 

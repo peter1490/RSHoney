@@ -17,6 +17,9 @@ pub const RETENTION_TAG: &str = "rsh-retention";
 /// Tag value for objects the lifecycle rule may expire.
 pub const EXPIRE_VALUE: &str = "expire";
 
+/// Identifier of the one rule that expires objects holding data (tagged captures).
+pub const CAPTURES_EXPIRY_RULE: &str = "rsh-captures-expirable";
+
 /// What a rule does.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -101,7 +104,7 @@ pub fn lifecycle_rules(
     ];
     if kind == ObjectKind::Capture {
         rules.push(LifecycleRule {
-            id: "rsh-captures-expirable".into(),
+            id: CAPTURES_EXPIRY_RULE.into(),
             prefix: objects.clone(),
             tag: Some((RETENTION_TAG.into(), EXPIRE_VALUE.into())),
             action: RuleAction::Expire {

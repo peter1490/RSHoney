@@ -2,15 +2,38 @@
 //! returns a report, writes an audit record, and is safe to re-run (a second run finds nothing
 //! left to do, or redoes idempotent work).
 //!
+//! # The deletion rule
+//!
+//! Everything that deletes by age follows it: the jobs here, and the rules put on a store so
+//! that it deletes by itself (the events TTL, a bucket lifecycle rule).
+//!
+//! **Data is deleted by age only when it is older than the period stored for its class,
+//! retention is applied by this deployment, and no case that is open, on legal hold or inside
+//! its legal period refers to it, by any link.**
+//!
+//! 1. One place says what a case refers to: its items (events, sessions, files, alerts, and
+//!    token trips through their evidence) and the alerts that name it (`alerts.case_id`),
+//!    with the sessions of all those alerts.
+//! 2. A store's own rule cannot spare a row. It exists only while it can reach nothing a case
+//!    refers to. Otherwise the jobs, which can spare, do the deleting.
+//! 3. Protection starts before the call that asks for it answers: no rule reaches the data
+//!    from there on, or the call answers an error.
+//! 4. Data is released (a shorter period, the end of a legal period, a lifted hold) only once
+//!    the new state is stored, and then by a later pass, never by the call.
+//! 5. Nothing is deleted before it was counted: the first pass only counts
+//!    ([`Jobs::expiry_preview`]).
+//! 6. Migrations and start-up set no rule that deletes.
+//!
+//! An erasure request is not deletion by age: a legal hold alone stops it. This module does
+//! 1, 2 (in [`Jobs::holds_events`]) and the sparing; the caller does the rest.
+//!
 //! | Job | What |
 //! |---|---|
 //! | [`Jobs::expire_credentials`] | deletes `rshoney.credential` events, per-secret roll-ups and `credential_records` rows older than `credentials_days`; user-name aggregates stay |
 //! | [`Jobs::downsample`] | rebuilds roll-ups of settled days, deletes raw events past `events_total_days` (and internal-decoy events past `internal_events_days`), prunes roll-ups past their retention |
-//! | [`Jobs::expire_captures`] | deletes captures older than `captures_days` unless flagged, on legal hold, linked to a case or above low severity |
-//!
-//! Retention jobs spare the evidence of every case that is open, on legal hold, or closed with a
-//! `retain_until` still to come (docs/06 §8: the life of the case plus the legal period). An
-//! erasure request is stopped by a legal hold only.
+//! | [`Jobs::expire_captures`] | deletes captures older than `captures_days` unless flagged, on legal hold, referred to by a case or above low severity |
+//! | [`Jobs::expiry_preview`] | counts what the three jobs above would delete now |
+//! | [`Jobs::keep_case_objects`] | takes the expiry tag off the stored files that cases refer to |
 //! | [`Jobs::erase_source`] | executes an [`ErasureRequest`]: events, source roll-ups, objects, honeytoken trips, the pipeline and intake rows (sessions, visits, findings, source links, cluster memberships, credential records, enrichment updates) of an address block, except case evidence under legal hold; rewrites alert rows, alert details and their history snapshots so they no longer name an erased address |
 //! | [`Jobs::set_case_legal_hold`] | sets or releases a case's legal hold and propagates it to the objects it references (state flag and S3 object lock) |
 //!
@@ -41,7 +64,7 @@ use crate::state::model::{
 use crate::state::value::SqlField;
 use crate::state::{
     AlertDetails, AuditInput, ChangeSet, Cond, CredentialRow, EnrichmentRow, Entity, FindingRow,
-    ListQuery, Op, SessionRow, SqlValue, StateStore, StateStoreExt, VisitRow,
+    ListQuery, Op, SessionRow, SqlValue, StateStore, StateStoreExt, Versioned, VisitRow,
 };
 
 mod erasure;
@@ -157,6 +180,19 @@ pub struct CaptureExpiryReport {
     pub more: bool,
 }
 
+/// What the age jobs would delete now ([`Jobs::expiry_preview`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct ExpiryPreview {
+    /// Events: credential attempts, internal-decoy events and events past the total period.
+    pub events: u64,
+    /// `credential_records` rows.
+    pub credential_records: u64,
+    /// Captures (object and record).
+    pub captures: u64,
+    /// The captures were counted up to the per-run limit only.
+    pub more: bool,
+}
+
 /// Report of [`Jobs::erase_source`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ErasureReport {
@@ -241,20 +277,24 @@ pub struct LegalHoldReport {
     pub storage_errors: Vec<String>,
 }
 
-/// Which cases' evidence a job leaves alone.
+/// Which cases a question is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Spare {
+enum Scope {
     /// Cases on legal hold: nothing removes their evidence, an erasure request included.
     LegalHold,
-    /// Also open cases, and closed ones whose `retain_until` is still to come: retention keeps
-    /// evidence for the life of the case plus the legal period (docs/06 §8).
+    /// The cases whose evidence retention keeps: on legal hold, open, or closed and inside the
+    /// legal period (docs/06 §8: the life of the case plus the legal period).
     Retention,
+    /// Every case: a stored file a case refers to outlives the captures period.
+    Any,
+    /// One case.
+    One(Id<rsh_core::ids::kind::Case>),
 }
 
-/// Most cases whose items are read in one query.
+/// Most cases, or values of one column, read in one query.
 const CASES_PER_QUERY: usize = 500;
 
-/// What protected cases point at.
+/// What some cases refer to ([`Jobs::refs`]).
 #[derive(Debug, Default)]
 struct Held {
     event_ids: BTreeSet<String>,
@@ -274,6 +314,15 @@ impl Held {
             && self.content_keys.is_empty()
             && self.sessions.is_empty()
             && self.shas.is_empty())
+    }
+
+    /// Whether a stored file is one the cases refer to.
+    fn covers(&self, object: &ObjectRecord) -> bool {
+        self.shas.contains(&object.sha256)
+            || object
+                .session_id
+                .as_ref()
+                .is_some_and(|s| self.sessions.contains(s))
     }
 
     /// Conditions an event must meet to be none of the held ones.
@@ -359,7 +408,7 @@ impl Jobs<'_> {
     /// evidence: the retention rules then leave deletion to [`Jobs::expire_credentials`] and
     /// [`Jobs::downsample`], which spare it.
     pub async fn holds_events(&self) -> StoreResult<bool> {
-        Ok(self.held(Spare::Retention).await?.holds_events())
+        Ok(self.refs(Scope::Retention).await?.holds_events())
     }
 
     /// Deletes credential-attempt events and per-secret roll-up rows older than
@@ -368,7 +417,7 @@ impl Jobs<'_> {
     pub async fn expire_credentials(&self) -> StoreResult<CredentialExpiryReport> {
         let now = self.state.now();
         let cutoff = before(now, days(self.policy.credentials_days));
-        let held = self.held(Spare::Retention).await?;
+        let held = self.refs(Scope::Retention).await?;
         let mut filters = vec![Filter::eq("event_dataset", "rshoney.credential")];
         filters.extend(held.spared());
         let events_deleted = self.delete_events(cutoff, Filter::and(filters)).await?;
@@ -423,7 +472,7 @@ impl Jobs<'_> {
         } else {
             None
         };
-        let held = self.held(Spare::Retention).await?;
+        let held = self.refs(Scope::Retention).await?;
         let spare_and = |mut filters: Vec<Filter>| {
             filters.extend(held.spared());
             if filters.is_empty() {
@@ -474,34 +523,6 @@ impl Jobs<'_> {
         Ok(report)
     }
 
-    /// Whether any case item references the object or its session.
-    async fn linked_to_case(&self, sha_hex: &str, session: Option<&str>) -> StoreResult<bool> {
-        let mut probes = vec![
-            vec![Cond::Eq("sha256".into(), text(sha_hex))],
-            vec![
-                Cond::Eq("item_kind".into(), CaseItemKind::Object.to_sql()),
-                Cond::Eq("item_ref".into(), text(sha_hex)),
-            ],
-        ];
-        if let Some(s) = session {
-            probes.push(vec![
-                Cond::Eq("item_kind".into(), CaseItemKind::Session.to_sql()),
-                Cond::Eq("item_ref".into(), text(s)),
-            ]);
-        }
-        for conditions in probes {
-            if self
-                .state
-                .count_rows(CaseItem::TABLE, &conditions, false)
-                .await?
-                > 0
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Removes an object record and its history, with an audit record.
     async fn purge<E: Entity>(
         &self,
@@ -523,13 +544,25 @@ impl Jobs<'_> {
     }
 
     /// Deletes captures older than `captures_days` that are not flagged, not on legal hold,
-    /// not linked to a case and not above low severity: the object first, then its record (a
-    /// failure between the two is finished by the next run).
+    /// not referred to by a case and not above low severity: the object first, then its record
+    /// (a failure between the two is finished by the next run).
     pub async fn expire_captures(&self) -> StoreResult<CaptureExpiryReport> {
         let store = self
             .objects
             .get(ObjectKind::Capture)
             .ok_or_else(|| StoreError::invalid("no object store for captures"))?;
+        let report = self.walk_captures(Some(store)).await?;
+        self.audit("retention.captures", "ObjectStore", "captures", &report)
+            .await?;
+        Ok(report)
+    }
+
+    /// Goes over the captures past their period; deletes those nothing keeps when `store` is
+    /// given, else counts them in `deleted`.
+    async fn walk_captures(
+        &self,
+        store: Option<&dyn ObjectStoreExt>,
+    ) -> StoreResult<CaptureExpiryReport> {
         let now = self.state.now();
         let cutoff = before(now, days(self.policy.captures_days));
         let mut report = CaptureExpiryReport {
@@ -545,7 +578,7 @@ impl Jobs<'_> {
             Cond::Eq("legal_hold".into(), SqlValue::Bool(false)),
         ];
         let mut listed = 0usize;
-        let of_alerts = self.sessions_of_alert_items().await?;
+        let cases = self.refs(Scope::Any).await?;
         loop {
             let page = self.state.list::<ObjectRecord>(&q).await?;
             for v in page.items {
@@ -556,11 +589,7 @@ impl Jobs<'_> {
                     report.kept_severity += 1;
                     continue;
                 }
-                if r.session_id.as_ref().is_some_and(|s| of_alerts.contains(s))
-                    || self
-                        .linked_to_case(&r.sha256, r.session_id.as_deref())
-                        .await?
-                {
+                if cases.covers(r) {
                     report.kept_case += 1;
                     continue;
                 }
@@ -568,20 +597,22 @@ impl Jobs<'_> {
                     report.malformed += 1;
                     continue;
                 };
-                match store.delete(&sha).await {
-                    Ok(_) => {}
-                    Err(StoreError::Forbidden(_)) => {
-                        report.kept_locked += 1;
-                        continue;
+                if let Some(store) = store {
+                    match store.delete(&sha).await {
+                        Ok(_) => {}
+                        Err(StoreError::Forbidden(_)) => {
+                            report.kept_locked += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
+                    self.purge::<ObjectRecord>(
+                        r.id,
+                        "objects.expire",
+                        serde_json::json!({ "sha256": r.sha256, "size": r.size, "kind": r.kind }),
+                    )
+                    .await?;
                 }
-                self.purge::<ObjectRecord>(
-                    r.id,
-                    "objects.expire",
-                    serde_json::json!({ "sha256": r.sha256, "size": r.size, "kind": r.kind }),
-                )
-                .await?;
                 report.deleted += 1;
                 report.bytes_deleted = report
                     .bytes_deleted
@@ -596,22 +627,144 @@ impl Jobs<'_> {
                 None => break,
             }
         }
-        self.audit("retention.captures", "ObjectStore", "captures", &report)
-            .await?;
         Ok(report)
     }
 
-    /// What the cases whose evidence `spare` protects point at. An error (more records than a
-    /// run reads included) deletes nothing.
-    async fn held(&self, spare: Spare) -> StoreResult<Held> {
-        let mut queries = vec![vec![Cond::Eq("legal_hold".into(), SqlValue::Bool(true))]];
-        if spare == Spare::Retention {
-            queries.push(vec![Cond::Ne("status".into(), CaseStatus::Closed.to_sql())]);
-            queries.push(vec![Cond::Gt(
-                "retain_until".into(),
-                SqlValue::Timestamp(self.state.now()),
-            )]);
+    /// What [`Jobs::expire_credentials`], [`Jobs::downsample`] and [`Jobs::expire_captures`]
+    /// would delete now, under this policy and with the same evidence spared. Nothing is
+    /// deleted. Roll-up rows are aggregates and are not counted.
+    pub async fn expiry_preview(&self) -> StoreResult<ExpiryPreview> {
+        let p = self.policy;
+        let now = self.state.now();
+        let held = self.refs(Scope::Retention).await?;
+        let credential = || Filter::eq("event_dataset", "rshoney.credential");
+        let internal = || {
+            Filter::eq(
+                "rshoney_decoy_exposure",
+                rsh_core::ExposureClass::Internal.as_str(),
+            )
+        };
+        let mut preview = ExpiryPreview::default();
+        // The three deletions overlap: each event is counted once, by the first that takes it.
+        let mut classes = vec![(p.credentials_days, vec![credential()])];
+        let mut others = vec![Filter::negate(credential())];
+        if let Some(d) = p.internal_events_days {
+            classes.push((d, vec![internal(), Filter::negate(credential())]));
+            others.push(Filter::negate(internal()));
         }
+        classes.push((p.events_total_days, others));
+        for (age, mut filters) in classes {
+            let to = before(now, days(age));
+            if to <= min_timestamp() {
+                continue;
+            }
+            filters.extend(held.spared());
+            let n = self
+                .events
+                .count_matching(&DeleteRequest {
+                    range: TimeRange::new(min_timestamp(), to),
+                    filter: Filter::and(filters),
+                })
+                .await?;
+            preview.events = preview.events.saturating_add(n);
+        }
+        let old = Cond::Lt(
+            "observed_at".into(),
+            SqlValue::Timestamp(before(now, days(p.credentials_days))),
+        );
+        let mut records = self
+            .state
+            .count_rows(CredentialRow::TABLE, std::slice::from_ref(&old), false)
+            .await?;
+        let sessions: Vec<SqlValue> = held.sessions.iter().map(|s| text(s)).collect();
+        for chunk in sessions.chunks(CASES_PER_QUERY) {
+            let kept = self
+                .state
+                .count_rows(
+                    CredentialRow::TABLE,
+                    &[old.clone(), Cond::In("session_id".into(), chunk.to_vec())],
+                    false,
+                )
+                .await?;
+            records = records.saturating_sub(kept);
+        }
+        preview.credential_records = records;
+        if self.objects.get(ObjectKind::Capture).is_some() {
+            let captures = self.walk_captures(None).await?;
+            preview.captures = captures.deleted;
+            preview.more = captures.more;
+        }
+        Ok(preview)
+    }
+
+    /// The object records of the files `refs` covers, each once.
+    async fn objects_of(&self, refs: &Held) -> StoreResult<Vec<Versioned<ObjectRecord>>> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for (column, values) in [("sha256", &refs.shas), ("session_id", &refs.sessions)] {
+            let values: Vec<SqlValue> = values.iter().map(|v| text(v)).collect();
+            for chunk in values.chunks(CASES_PER_QUERY) {
+                let found = self
+                    .state
+                    .list_all::<ObjectRecord>(
+                        vec![Cond::In(column.into(), chunk.to_vec())],
+                        MAX_RECORDS_PER_RUN,
+                    )
+                    .await?;
+                out.extend(found.into_iter().filter(|v| seen.insert(v.record.id)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Takes the expiry tag (`rsh-retention=expire`) off the stored files that `case`, or with
+    /// `None` any case, refers to: a bucket rule cannot see cases. Returns how many tags went.
+    pub async fn keep_case_objects(
+        &self,
+        case: Option<Id<rsh_core::ids::kind::Case>>,
+    ) -> StoreResult<u64> {
+        let refs = self.refs(case.map_or(Scope::Any, Scope::One)).await?;
+        let mut kept = 0u64;
+        for v in self.objects_of(&refs).await? {
+            let r = &v.record;
+            let (Ok(sha), Some(store)) = (Sha256Digest::parse(&r.sha256), self.objects.get(r.kind))
+            else {
+                continue;
+            };
+            match store.expirable(&sha).await {
+                Ok(true) => {
+                    store.set_expirable(&sha, false).await?;
+                    kept = kept.saturating_add(1);
+                }
+                Ok(false) | Err(StoreError::NotFound { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(kept)
+    }
+
+    /// The cases of `scope`.
+    async fn cases(&self, scope: Scope) -> StoreResult<BTreeSet<Id<rsh_core::ids::kind::Case>>> {
+        let now = self.state.now();
+        let on_hold = vec![Cond::Eq("legal_hold".into(), SqlValue::Bool(true))];
+        let queries = match scope {
+            Scope::One(case) => return Ok(BTreeSet::from([case])),
+            Scope::Any => vec![Vec::new()],
+            Scope::LegalHold => vec![on_hold],
+            Scope::Retention => vec![
+                on_hold,
+                vec![Cond::Ne("status".into(), CaseStatus::Closed.to_sql())],
+                vec![Cond::Gt("retain_until".into(), SqlValue::Timestamp(now))],
+                // Closed before the date was recorded: the period runs from the closure.
+                vec![
+                    Cond::IsNull("retain_until".into()),
+                    Cond::Gt(
+                        "closed_at".into(),
+                        SqlValue::Timestamp(before(now, days(self.policy.case_legal_days))),
+                    ),
+                ],
+            ],
+        };
         let mut cases = BTreeSet::new();
         for conditions in queries {
             let found = self
@@ -620,15 +773,25 @@ impl Jobs<'_> {
                 .await?;
             cases.extend(found.into_iter().map(|c| c.record.id));
         }
+        Ok(cases)
+    }
+
+    /// What the cases of `scope` refer to: the one place that answers it. An error (more
+    /// records than a run reads included) deletes nothing.
+    async fn refs(&self, scope: Scope) -> StoreResult<Held> {
+        let cases = self.cases(scope).await?;
+        self.refs_of(cases).await
+    }
+
+    /// What `cases` refer to.
+    async fn refs_of(&self, cases: BTreeSet<Id<rsh_core::ids::kind::Case>>) -> StoreResult<Held> {
         let cases: Vec<SqlValue> = cases.into_iter().map(|c| c.to_sql()).collect();
         let mut held = Held::default();
         for chunk in cases.chunks(CASES_PER_QUERY) {
+            let of_cases = vec![Cond::In("case_id".into(), chunk.to_vec())];
             let items = self
                 .state
-                .list_all::<CaseItem>(
-                    vec![Cond::In("case_id".into(), chunk.to_vec())],
-                    MAX_RECORDS_PER_RUN,
-                )
+                .list_all::<CaseItem>(of_cases.clone(), MAX_RECORDS_PER_RUN)
                 .await?;
             for i in items {
                 let i = i.record;
@@ -649,43 +812,34 @@ impl Jobs<'_> {
                         held.shas.insert(i.item_ref);
                     }
                     CaseItemKind::Alert => {
-                        held.sessions
-                            .extend(self.alert_sessions(&i.item_ref).await?);
+                        if let Ok(id) = i.item_ref.parse() {
+                            held.sessions.extend(self.alert_sessions(id).await?);
+                        }
                     }
                     CaseItemKind::Actor | CaseItemKind::Indicator | CaseItemKind::Note => {}
                 }
+            }
+            // Alerts linked from the alert: they name the case, no item does.
+            let linked = self
+                .state
+                .list_all::<Alert>(of_cases, MAX_RECORDS_PER_RUN)
+                .await?;
+            for a in linked {
+                held.sessions
+                    .extend(self.alert_sessions(a.record.id).await?);
             }
         }
         Ok(held)
     }
 
-    /// The sessions of the alert a case item names (`alr_…`).
-    async fn alert_sessions(&self, item_ref: &str) -> StoreResult<Vec<String>> {
-        let Ok(id) = item_ref.parse::<Id<rsh_core::ids::kind::Alert>>() else {
-            return Ok(Vec::new());
-        };
+    /// The sessions of an alert.
+    async fn alert_sessions(&self, id: Id<rsh_core::ids::kind::Alert>) -> StoreResult<Vec<String>> {
         let mut out = Vec::new();
         if let Some(d) = self.state.get::<AlertDetails>(id).await? {
             out.extend(d.record.sessions);
         }
         if let Some(a) = self.state.get::<Alert>(id).await? {
             out.extend(a.record.session_id);
-        }
-        Ok(out)
-    }
-
-    /// The sessions of every alert attached to any case.
-    async fn sessions_of_alert_items(&self) -> StoreResult<BTreeSet<String>> {
-        let items = self
-            .state
-            .list_all::<CaseItem>(
-                vec![Cond::Eq("item_kind".into(), CaseItemKind::Alert.to_sql())],
-                MAX_RECORDS_PER_RUN,
-            )
-            .await?;
-        let mut out = BTreeSet::new();
-        for i in items {
-            out.extend(self.alert_sessions(&i.record.item_ref).await?);
         }
         Ok(out)
     }
@@ -728,7 +882,7 @@ impl Jobs<'_> {
             .unwrap_or_default();
         let request_id = request.to_string();
         let now = self.state.now();
-        let held = self.held(Spare::LegalHold).await?;
+        let held = self.refs(Scope::LegalHold).await?;
         let mut report = ErasureReport {
             subject: subject.to_string(),
             held_event_ids: held.event_ids.len() as u64,
@@ -1033,78 +1187,50 @@ impl Jobs<'_> {
                 .update(self.actor, &c, current.meta.revision)
                 .await?;
         }
-        let items = self
-            .state
-            .list_all::<CaseItem>(
-                vec![Cond::Eq("case_id".into(), case.to_sql())],
-                MAX_RECORDS_PER_RUN,
-            )
-            .await?;
-        let held = self.held(Spare::LegalHold).await?;
+        self.mark_case_objects(case, on).await
+    }
+
+    /// The object holds of [`Jobs::set_case_legal_hold`] alone: those of the files `case`
+    /// refers to, as they stand with the case held (`on`) or not. The case's own record is not
+    /// touched, so what the passes spare does not change.
+    pub async fn mark_case_objects(
+        &self,
+        case: Id<rsh_core::ids::kind::Case>,
+        on: bool,
+    ) -> StoreResult<LegalHoldReport> {
+        let of_case = self.refs(Scope::One(case)).await?;
+        let mut others = self.cases(Scope::LegalHold).await?;
+        others.remove(&case);
+        let others = self.refs_of(others).await?;
         let mut report = LegalHoldReport {
             case: case.to_string(),
             on,
             ..LegalHoldReport::default()
         };
-        let mut probes: Vec<Vec<Cond>> = Vec::new();
-        for i in &items {
-            let i = &i.record;
-            if let Some(s) = &i.sha256 {
-                probes.push(vec![Cond::Eq("sha256".into(), text(s))]);
+        for v in self.objects_of(&of_case).await? {
+            let r = &v.record;
+            let desired = on || others.covers(r);
+            if r.legal_hold != desired {
+                let mut updated = r.clone();
+                updated.legal_hold = desired;
+                self.state
+                    .update(self.actor, &updated, v.meta.revision)
+                    .await?;
+                report.records_updated += 1;
             }
-            match i.item_kind {
-                CaseItemKind::Object => {
-                    probes.push(vec![Cond::Eq("sha256".into(), text(&i.item_ref))]);
-                }
-                CaseItemKind::Session => {
-                    probes.push(vec![Cond::Eq("session_id".into(), text(&i.item_ref))]);
-                }
-                CaseItemKind::Alert => {
-                    for session in self.alert_sessions(&i.item_ref).await? {
-                        probes.push(vec![Cond::Eq("session_id".into(), text(&session))]);
+            let (Ok(sha), Some(store)) = (Sha256Digest::parse(&r.sha256), self.objects.get(r.kind))
+            else {
+                continue;
+            };
+            match store.set_legal_hold(&sha, desired).await {
+                Ok(()) => report.storage_holds_applied += 1,
+                Err(StoreError::NotFound { .. }) => report.storage_missing += 1,
+                Err(e) if !e.is_retryable() => {
+                    if report.storage_errors.len() < 20 {
+                        report.storage_errors.push(e.to_string());
                     }
                 }
-                _ => {}
-            }
-        }
-        let mut seen = BTreeSet::new();
-        for conditions in probes {
-            let records = self
-                .state
-                .list_all::<ObjectRecord>(conditions, MAX_RECORDS_PER_RUN)
-                .await?;
-            for v in records {
-                if !seen.insert(v.record.id) {
-                    continue;
-                }
-                let r = &v.record;
-                let desired = held.shas.contains(&r.sha256)
-                    || r.session_id
-                        .as_ref()
-                        .is_some_and(|s| held.sessions.contains(s));
-                if r.legal_hold != desired {
-                    let mut updated = r.clone();
-                    updated.legal_hold = desired;
-                    self.state
-                        .update(self.actor, &updated, v.meta.revision)
-                        .await?;
-                    report.records_updated += 1;
-                }
-                let (Ok(sha), Some(store)) =
-                    (Sha256Digest::parse(&r.sha256), self.objects.get(r.kind))
-                else {
-                    continue;
-                };
-                match store.set_legal_hold(&sha, desired).await {
-                    Ok(()) => report.storage_holds_applied += 1,
-                    Err(StoreError::NotFound { .. }) => report.storage_missing += 1,
-                    Err(e) if !e.is_retryable() => {
-                        if report.storage_errors.len() < 20 {
-                            report.storage_errors.push(e.to_string());
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
+                Err(e) => return Err(e),
             }
         }
         self.audit("case.legal_hold", "Case", &case.to_string(), &report)

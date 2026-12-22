@@ -34,8 +34,8 @@ mod s3;
 
 pub use crate::state::model::ObjectKind;
 pub use lifecycle::{
-    EXPIRE_VALUE, LifecycleRule, RETENTION_TAG, RuleAction, lifecycle_rules, parse_lifecycle_xml,
-    render_lifecycle_xml,
+    CAPTURES_EXPIRY_RULE, EXPIRE_VALUE, LifecycleRule, RETENTION_TAG, RuleAction, lifecycle_rules,
+    parse_lifecycle_xml, render_lifecycle_xml,
 };
 pub use memory::MemoryObjects;
 pub use s3::S3ObjectStore;
@@ -185,6 +185,21 @@ pub trait ObjectStoreExt: ObjectStore {
         &'a self,
         _policy: &'a RetentionPolicy,
     ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(async {
+            Err(StoreError::invalid(
+                "this object store applies no retention",
+            ))
+        })
+    }
+
+    /// Takes the rule that expires tagged objects out of the bucket's lifecycle and leaves the
+    /// others (unfinished uploads, staging, old versions, storage classes) as `policy` sets
+    /// them. Nothing to do when the bucket holds no such rule. A store with no lifecycle of its
+    /// own refuses.
+    fn suspend_expiry<'a>(
+        &'a self,
+        _policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<()>> {
         Box::pin(async {
             Err(StoreError::invalid(
                 "this object store applies no retention",

@@ -948,3 +948,195 @@ async fn legal_hold_propagates_to_objects() {
             .any(|a| a == "case.legal_hold")
     );
 }
+
+/// An alert with its details, linked to `case` the way the alert page links it: the alert
+/// names the case, the case names nothing.
+async fn linked_alert(w: &World, case: &Case, sessions: &[&str]) {
+    let id = Id::generate(w.env.as_ref());
+    let now = w.state.now();
+    let alert = Alert {
+        id,
+        rule: "r".into(),
+        severity: Severity::High,
+        status: AlertStatus::Open,
+        title: "t".into(),
+        summary: None,
+        source_ip: None,
+        session_id: sessions.first().map(|s| (*s).to_owned()),
+        actor_id: None,
+        case_id: Some(case.id),
+        first_seen: now,
+        last_seen: now,
+        occurrences: 1,
+        assignee: None,
+    };
+    w.state.create(ACTOR, &alert).await.unwrap();
+    w.state
+        .create(
+            ACTOR,
+            &AlertDetails {
+                id,
+                rule: "r".into(),
+                title: "t".into(),
+                severity: Severity::High,
+                status: "open".into(),
+                raised_at: now,
+                last_seen: now,
+                occurrences: 1,
+                sessions: sessions.iter().skip(1).map(|s| (*s).to_owned()).collect(),
+                decoy_id: None,
+                decoys: Vec::new(),
+                source_ip: None,
+                sources: Vec::new(),
+                actor_id: None,
+                actors: Vec::new(),
+                reasons: Vec::new(),
+                dedup_key: None,
+                summary: None,
+                decoy_exposure: None,
+                exposure_correlation: None,
+                assignee: None,
+                acknowledged_by: None,
+                acknowledged_at: None,
+                closed_by: None,
+                closed_at: None,
+                close_reason: None,
+                close_comment: None,
+                case_id: None,
+                suppressed_by: None,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_alert_linked_from_the_alert_page_is_evidence_of_its_case() {
+    let w = World::new();
+    w.insert(&[
+        in_session(event(w.ago(400), Dataset::Ssh, "a", "203.0.113.1"), "ses-a"),
+        in_session(event(w.ago(400), Dataset::Ssh, "b", "203.0.113.2"), "ses-b"),
+        event(w.ago(400), Dataset::Http, "gone", "203.0.113.3"),
+    ])
+    .await;
+    let capture = w
+        .object(ObjectKind::Capture, b"the linked alert's capture", |r| {
+            r.session_id = Some("ses-b".into());
+        })
+        .await;
+    // On legal hold, with no item of its own.
+    let case = w.case(true, &[]).await;
+    linked_alert(&w, &case, &["ses-a", "ses-b"]).await;
+
+    assert!(w.jobs().holds_events().await.unwrap());
+    let report = w.jobs().downsample(0).await.unwrap();
+    assert_eq!(report.events_expired, 1, "only the event of no session");
+    let held = w.jobs().set_case_legal_hold(case.id, true).await.unwrap();
+    assert_eq!(held.records_updated, 1, "{held:?}");
+    let digest = rsh_core::Sha256Digest::parse(&capture.sha256).unwrap();
+    assert!(w.captures.legal_hold(&digest).await.unwrap());
+
+    w.env.advance(Duration::from_secs(40 * 86_400));
+    w.jobs().set_case_legal_hold(case.id, false).await.unwrap();
+    let report = w.jobs().expire_captures().await.unwrap();
+    assert_eq!((report.deleted, report.kept_case), (0, 1), "{report:?}");
+}
+
+#[tokio::test]
+async fn a_closed_case_with_no_date_of_its_own_keeps_its_evidence_for_the_legal_period() {
+    let w = World::new();
+    w.insert(&[
+        event(w.ago(400), Dataset::Http, "recent", "203.0.113.1"),
+        event(w.ago(400), Dataset::Http, "long-ago", "203.0.113.2"),
+    ])
+    .await;
+    for (name, closed) in [("recent", w.ago(10)), ("long-ago", w.ago(396))] {
+        let case = w
+            .case_of(
+                CaseStatus::Closed,
+                false,
+                None,
+                &[(CaseItemKind::Event, name.into())],
+            )
+            .await;
+        let stored = w.state.get::<Case>(case.id).await.unwrap().unwrap();
+        let mut record = stored.record.clone();
+        record.closed_at = Some(closed);
+        w.state
+            .update(ACTOR, &record, stored.meta.revision)
+            .await
+            .unwrap();
+    }
+    let report = w.jobs().downsample(0).await.unwrap();
+    assert_eq!(report.events_expired, 1, "only the case past its period");
+}
+
+#[tokio::test]
+async fn the_preview_counts_what_the_jobs_then_delete() {
+    let w = World::new();
+    w.insert(&[
+        in_session(credential(w.ago(100), "held-cred", "root"), "held"),
+        credential(w.ago(100), "cred", "root"),
+        // Past the total period as well: counted once.
+        credential(w.ago(400), "ancient-cred", "root"),
+        event(w.ago(400), Dataset::Http, "old", "203.0.113.3"),
+        {
+            let mut e = event(w.ago(40), Dataset::Http, "internal", "203.0.113.4");
+            e.rshoney.decoy = Some(DecoyBlock {
+                exposure: Some(ExposureClass::Internal),
+                ..DecoyBlock::default()
+            });
+            e
+        },
+        event(w.ago(10), Dataset::Http, "recent", "203.0.113.5"),
+    ])
+    .await;
+    w.object(ObjectKind::Capture, b"an old capture", |_| {})
+        .await;
+    w.object(ObjectKind::Capture, b"an old capture of the case", |r| {
+        r.session_id = Some("held".into());
+    })
+    .await;
+    w.env.advance(Duration::from_secs(31 * 86_400));
+    w.case(false, &[(CaseItemKind::Session, "held".into())])
+        .await;
+
+    let preview = w.jobs().expiry_preview().await.unwrap();
+    assert_eq!((preview.events, preview.captures), (4, 1), "{preview:?}");
+    // Counting deletes nothing.
+    assert_eq!(w.jobs().expiry_preview().await.unwrap(), preview);
+
+    let credentials = w.jobs().expire_credentials().await.unwrap();
+    let events = w.jobs().downsample(0).await.unwrap();
+    let captures = w.jobs().expire_captures().await.unwrap();
+    assert_eq!(
+        credentials.events_deleted + events.events_expired + events.internal_events_expired,
+        preview.events
+    );
+    assert_eq!(captures.deleted, preview.captures);
+    let after = w.jobs().expiry_preview().await.unwrap();
+    assert_eq!((after.events, after.captures), (0, 0), "{after:?}");
+}
+
+#[tokio::test]
+async fn files_a_case_refers_to_lose_the_expiry_tag() {
+    let w = World::new();
+    let of_case = w
+        .object(ObjectKind::Capture, b"of the case", |r| {
+            r.session_id = Some("ses-1".into());
+        })
+        .await;
+    let other = w.object(ObjectKind::Capture, b"of nobody", |_| {}).await;
+    let digest = |r: &ObjectRecord| rsh_core::Sha256Digest::parse(&r.sha256).unwrap();
+    for o in [&of_case, &other] {
+        w.captures.set_expirable(&digest(o), true).await.unwrap();
+    }
+    let case = w
+        .case(false, &[(CaseItemKind::Session, "ses-1".into())])
+        .await;
+    assert_eq!(w.jobs().keep_case_objects(Some(case.id)).await.unwrap(), 1);
+    assert!(!w.captures.expirable(&digest(&of_case)).await.unwrap());
+    assert!(w.captures.expirable(&digest(&other)).await.unwrap());
+    // Every case at once, again: nothing left to do.
+    assert_eq!(w.jobs().keep_case_objects(None).await.unwrap(), 0);
+}

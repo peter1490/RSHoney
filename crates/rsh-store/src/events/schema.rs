@@ -253,32 +253,29 @@ fn rule_sql(age_of: &str, rule: &TtlRule) -> String {
     s
 }
 
-fn ttl_clause(table_retention: &RetentionPolicy) -> String {
-    let rules = events_ttl_rules(table_retention, true);
-    let ts = "toDateTime(`timestamp`)";
-    let rendered: Vec<String> = rules.iter().map(|r| rule_sql(ts, r)).collect();
+const AGE_OF_EVENT: &str = "toDateTime(`timestamp`)";
+
+fn ttl_clause(rules: &[TtlRule]) -> String {
+    let rendered: Vec<String> = rules.iter().map(|r| rule_sql(AGE_OF_EVENT, r)).collect();
     rendered.join(",\n    ")
 }
 
-/// The `ALTER TABLE` that puts the events table's TTL of `o` in place, `None` when there is no
-/// rule left and the table's TTL is to be removed.
-pub(crate) fn events_ttl_statement(
-    o: &EventsSchemaOptions,
-    delete_events: bool,
-) -> Option<DdlStatement> {
-    let ts = "toDateTime(`timestamp`)";
-    let rules: Vec<String> = events_ttl_rules(&o.retention, delete_events)
-        .iter()
-        .map(|r| rule_sql(ts, r))
-        .collect();
-    (!rules.is_empty()).then(|| DdlStatement {
-        label: "events.ttl".into(),
-        sql: format!(
+/// The `ALTER TABLE` that leaves `table` with exactly `rules` (those of the events table, so
+/// none of them deletes unless the caller means it), or with none.
+pub(crate) fn set_ttl_statement(table: &str, rules: &[TtlRule]) -> DdlStatement {
+    let sql = if rules.is_empty() {
+        format!("ALTER TABLE {} REMOVE TTL", ident(table))
+    } else {
+        format!(
             "ALTER TABLE {} MODIFY TTL {}",
-            ident(&o.table),
-            rules.join(", ")
-        ),
-    })
+            ident(table),
+            ttl_clause(rules)
+        )
+    };
+    DdlStatement {
+        label: format!("{table}.ttl"),
+        sql,
+    }
 }
 
 /// The position of `needle` in `s` outside quoted text (`'…'` and `` `…` ``).
@@ -490,7 +487,12 @@ fn events_table(o: &EventsSchemaOptions) -> String {
     s.push_str(")\nENGINE = ReplacingMergeTree\n");
     s.push_str("PARTITION BY toDate(`timestamp`)\n");
     let _ = writeln!(s, "ORDER BY (`timestamp`, {})", ident(KEY_COLUMN));
-    let _ = writeln!(s, "TTL {}", ttl_clause(&o.retention));
+    // The moves between tiers only: what deletes rows is set by the retention pass, never by
+    // a migration.
+    let moves = events_ttl_rules(&o.retention, false);
+    if !moves.is_empty() {
+        let _ = writeln!(s, "TTL {}", ttl_clause(&moves));
+    }
     let mut settings = vec![
         "index_granularity = 8192".to_string(),
         // Rows are wide (the event document dominates): cap granules by bytes so that a merge
@@ -558,7 +560,7 @@ fn bucket_type(b: Bucket) -> &'static str {
     }
 }
 
-fn rollup_table(spec: &RollupSpec, events_table: &str, r: &RetentionPolicy) -> String {
+fn rollup_table(spec: &RollupSpec, events_table: &str) -> String {
     let mut s = format!(
         "CREATE TABLE IF NOT EXISTS {}\n(\n",
         ident(&spec.table(events_table))
@@ -576,9 +578,6 @@ fn rollup_table(spec: &RollupSpec, events_table: &str, r: &RetentionPolicy) -> S
     let mut key = vec!["`bucket`".to_string()];
     key.extend(spec.dims.iter().map(|d| ident(d.name)));
     let _ = writeln!(s, "ORDER BY ({})", key.join(", "));
-    if let Some(days) = spec.retention.days(r) {
-        let _ = writeln!(s, "TTL `bucket` + INTERVAL {days} DAY DELETE");
-    }
     s.push_str("SETTINGS index_granularity = 8192, non_replicated_deduplication_window = 1000");
     s
 }
@@ -720,7 +719,7 @@ pub fn events_ddl(o: &EventsSchemaOptions) -> Vec<DdlStatement> {
         let spec = r.spec();
         out.push(DdlStatement {
             label: format!("rollup.{}.table", spec.suffix),
-            sql: rollup_table(spec, &o.table, &o.retention),
+            sql: rollup_table(spec, &o.table),
         });
         out.push(DdlStatement {
             label: format!("rollup.{}.mv", spec.suffix),
@@ -730,16 +729,7 @@ pub fn events_ddl(o: &EventsSchemaOptions) -> Vec<DdlStatement> {
     out
 }
 
-/// Statements that bring TTL clauses of existing tables in line with `retention` (applied by
-/// [`crate::events::ClickHouseEventStore::ensure_schema`] with `materialize_ttl_after_modify
-/// = 0`, so existing parts are not rewritten at once).
-pub fn ttl_statements(o: &EventsSchemaOptions) -> Vec<DdlStatement> {
-    let mut out: Vec<DdlStatement> = events_ttl_statement(o, true).into_iter().collect();
-    out.extend(rollup_ttl_statements(o));
-    out
-}
-
-/// The roll-up part of [`ttl_statements`].
+/// The TTL statements of the roll-up tables under `o`, in the order of [`Rollup::ALL`].
 pub(crate) fn rollup_ttl_statements(o: &EventsSchemaOptions) -> Vec<DdlStatement> {
     let mut out = Vec::new();
     for r in Rollup::ALL {
@@ -752,27 +742,11 @@ pub(crate) fn rollup_ttl_statements(o: &EventsSchemaOptions) -> Vec<DdlStatement
             None => format!("ALTER TABLE {} REMOVE TTL", ident(&spec.table(&o.table))),
         };
         out.push(DdlStatement {
-            label: rollup_ttl_label(spec),
+            label: format!("rollup.{}.ttl", spec.suffix),
             sql,
         });
     }
     out
-}
-
-fn rollup_ttl_label(spec: &RollupSpec) -> String {
-    format!("rollup.{}.ttl", spec.suffix)
-}
-
-/// The table of a [`ttl_statements`] entry that removes a TTL, `None` when the entry sets one.
-/// Removing the TTL of a table that has none is an error on the server.
-pub(crate) fn removed_ttl_table(o: &EventsSchemaOptions, st: &DdlStatement) -> Option<String> {
-    Rollup::ALL
-        .into_iter()
-        .map(Rollup::spec)
-        .find(|spec| {
-            spec.retention.days(&o.retention).is_none() && rollup_ttl_label(spec) == st.label
-        })
-        .map(|spec| spec.table(&o.table))
 }
 
 /// SHA-256 over the generated statements: identifies the schema in `rsh_schema_version`.
@@ -807,7 +781,8 @@ pub fn render_init_sql(o: &EventsSchemaOptions) -> String {
          --\n\
          -- RSHoney events store: the events table (rsh-core flat projection plus store columns),\n\
          -- roll-up tables and their materialised views. Idempotent: safe to re-apply\n\
-         -- (`just dev-migrate`). Retention (docs/06 §8) as TTL clauses with the default periods.\n",
+         -- (`just dev-migrate`). No rule here deletes data: the retention pass of the API sets\n\
+         -- the delete rules (docs/06 §8), and only when retention is applied.\n",
     );
     let _ = writeln!(
         s,
@@ -864,9 +839,9 @@ mod tests {
         for c in ColumnRef::all() {
             assert!(a.contains(&format!("`{}` ", c.name())), "{}", c.name());
         }
-        assert!(a.contains("INTERVAL 90 DAY DELETE WHERE `event_dataset` = 'rshoney.credential'"));
-        assert!(a.contains("INTERVAL 395 DAY DELETE"));
-        assert!(!a.contains("TO VOLUME"));
+        // A migration sets no rule that deletes, on any table.
+        assert!(!a.contains(" DAY DELETE"), "{a}");
+        assert!(!a.contains("\nTTL "), "{a}");
     }
 
     #[test]
@@ -882,7 +857,7 @@ mod tests {
         };
         let sql = render_init_sql(&o);
         assert!(sql.contains("INTERVAL 90 DAY TO VOLUME 'cold'"));
-        assert!(sql.contains("INTERVAL 30 DAY DELETE WHERE `rshoney_decoy_exposure` = 'internal'"));
+        assert!(!sql.contains(" DAY DELETE"), "moves only: {sql}");
         assert!(sql.contains("storage_policy = 'tiered'"));
     }
 
@@ -914,7 +889,10 @@ mod tests {
         );
         assert!(parse_table_ttl("CREATE TABLE t TTL a + toIntervalMonth(1)").is_err());
         // What this module writes reads back.
-        let rendered = format!("x TTL {} SETTINGS y = 1", ttl_clause(&policy));
+        let rendered = format!(
+            "x TTL {} SETTINGS y = 1",
+            ttl_clause(&events_ttl_rules(&policy, true))
+        );
         assert_eq!(
             parse_table_ttl(&rendered).unwrap(),
             events_ttl_rules(&policy, true)

@@ -204,6 +204,17 @@ impl ObjectStoreExt for MemoryObjects {
         })
     }
 
+    fn suspend_expiry<'a>(
+        &'a self,
+        _policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            // This store keeps one policy, not rules: none is left to expire anything.
+            *self.retention.lock() = None;
+            Ok(())
+        })
+    }
+
     fn retention_drift<'a>(
         &'a self,
         policy: &'a RetentionPolicy,

@@ -287,6 +287,17 @@ pub trait EventStore: Send + Sync + 'static {
     /// Deletes matching rows (physically, synchronously) and returns how many matched.
     fn delete<'a>(&'a self, req: &'a DeleteRequest) -> BoxFuture<'a, StoreResult<u64>>;
 
+    /// How many rows [`EventStore::delete`] with the same request would remove. Like a delete,
+    /// and unlike the reads, it takes a range of any length. A store with no retention of its
+    /// own refuses.
+    fn count_matching<'a>(&'a self, _req: &'a DeleteRequest) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(async {
+            Err(StoreError::invalid(
+                "this events store applies no retention",
+            ))
+        })
+    }
+
     /// Recomputes every roll-up over `range` (whole UTC days) from the stored events.
     fn rebuild_rollups<'a>(&'a self, range: &'a TimeRange) -> BoxFuture<'a, StoreResult<()>>;
 
@@ -356,6 +367,29 @@ pub trait EventStore: Send + Sync + 'static {
         _policy: &'a RetentionPolicy,
         _delete_events: bool,
     ) -> BoxFuture<'a, StoreResult<RetentionDrift>> {
+        Box::pin(async {
+            Err(StoreError::invalid(
+                "this events store applies no retention",
+            ))
+        })
+    }
+
+    /// Removes every rule of the store that deletes event rows by age (with `rollups`, roll-up
+    /// rows too) and keeps the moves between tiers. Once it returns, no rule reaches the rows
+    /// already stored. Nothing to do when there is no such rule. A store with no retention of
+    /// its own refuses.
+    fn remove_delete_rules<'a>(&'a self, _rollups: bool) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async {
+            Err(StoreError::invalid(
+                "this events store applies no retention",
+            ))
+        })
+    }
+
+    /// Lets the store's expiry work again. A rule change stops it while it works, and a
+    /// process that died in between left it stopped. A store with no retention of its own
+    /// refuses.
+    fn resume_expiry<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
         Box::pin(async {
             Err(StoreError::invalid(
                 "this events store applies no retention",

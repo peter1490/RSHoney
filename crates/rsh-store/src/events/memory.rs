@@ -554,6 +554,19 @@ impl EventStore for MemoryEventStore {
         })
     }
 
+    fn remove_delete_rules<'a>(&'a self, _rollups: bool) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            if let Some((_, delete_events)) = self.retention.write().as_mut() {
+                *delete_events = false;
+            }
+            Ok(())
+        })
+    }
+
+    fn resume_expiry<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn retention_drift<'a>(
         &'a self,
         policy: &'a RetentionPolicy,
@@ -684,6 +697,21 @@ impl EventStore for MemoryEventStore {
                 inner.rows.remove(k);
             }
             Ok(u64::try_from(doomed.len()).unwrap_or(u64::MAX))
+        })
+    }
+
+    fn count_matching<'a>(&'a self, req: &'a DeleteRequest) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(async move {
+            req.range.validate(u32::MAX / 86_400)?;
+            let filter = query::validate_filter(&req.filter, &self.limits)?;
+            let n = self
+                .inner
+                .read()
+                .rows
+                .range(span(&req.range))
+                .filter(|(_, s)| eval(&filter, s))
+                .count();
+            Ok(u64::try_from(n).unwrap_or(u64::MAX))
         })
     }
 

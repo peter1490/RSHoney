@@ -494,6 +494,10 @@ async fn clickhouse_backend() {
     step!("retention_changes", retention_changes(&container));
     step!("retention_read_back", retention_read_back(&container));
     step!("retention_lengthened", retention_lengthened(&container));
+    step!(
+        "retention_holds_and_migrations",
+        retention_holds_and_migrations(&container)
+    );
     step!("client_syn_columns", client_syn_columns(&container));
     step!("round_trip_every_dataset", round_trip(port));
     step!("idempotent_reinsert_and_rollups", idempotent(port));
@@ -753,6 +757,9 @@ async fn retention_changes(c: &Container) -> R<()> {
             ch.ensure_schema()
                 .await
                 .map_err(|e| format!("{what}, round {round}: {e}"))?;
+            ch.apply_retention(retention, true)
+                .await
+                .map_err(|e| format!("{what}, apply {round}: {e}"))?;
         }
         // The hourly overview is a roll-up `aggregates_days` governs.
         let create = client(
@@ -907,6 +914,11 @@ async fn retention_lengthened(c: &Container) -> R<()> {
     )
     .map_err(err("new"))?;
     store.ensure_schema().await.map_err(err("ensure_schema"))?;
+    store
+        .apply_retention(&short, true)
+        .await
+        .map_err(err("short"))?;
+    settled(&store, &short, true).await?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(err("clock"))?
@@ -1004,6 +1016,152 @@ async fn retention_lengthened(c: &Container) -> R<()> {
     let rows = client(c, "SELECT count() FROM rsh.events_long FINAL")?;
     if rows != "20" {
         return Err(format!("{rows} rows left of 20"));
+    }
+    Ok(())
+}
+
+/// Rows `days` old.
+fn aged(days: u64, n: u64, tag: &str) -> R<Vec<Event>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(err("clock"))?
+        .as_secs();
+    (0..n)
+        .map(|i| {
+            let at = i64::try_from(now.saturating_sub(days * 86_400 + i)).map_err(err("time"))?;
+            let at = Timestamp::from_unix_seconds(at).ok_or("time out of range")?;
+            let mut e = Event::new(at, Dataset::Http);
+            e.event.id = Some(format!("{tag}-{i}"));
+            Ok(e)
+        })
+        .collect()
+}
+
+/// The TTL clause of `table` as the server writes it, empty when it has none.
+fn table_clause(c: &Container, table: &str) -> R<String> {
+    let create = client(
+        c,
+        &format!(
+            "SELECT substring(create_table_query, position(create_table_query, ' ORDER BY ')) \
+             FROM system.tables WHERE database = 'rsh' AND name = '{table}'"
+        ),
+    )?;
+    let clause = create.split(" SETTINGS ").next().unwrap_or_default();
+    Ok(clause
+        .split_once(" TTL ")
+        .map(|(_, ttl)| ttl.to_owned())
+        .unwrap_or_default())
+}
+
+/// The rows of `table` once merges have had their way with it.
+fn merged_rows(c: &Container, table: &str) -> R<String> {
+    client(c, &format!("OPTIMIZE TABLE rsh.{table} FINAL"))?;
+    client(c, &format!("SELECT count() FROM rsh.{table} FINAL"))
+}
+
+/// A migration sets no rule that deletes and leaves an existing table's rules alone; delete
+/// rules are removed at once, rows already dated included; and the expiry merges run again
+/// after every change, a failed one and a process that died included.
+async fn retention_holds_and_migrations(c: &Container) -> R<()> {
+    let policy = RetentionPolicy::default();
+    let store = ClickHouseEventStore::new(
+        config(c.host_port, "events_hold"),
+        policy.clone(),
+        Arc::new(TestEnv::default()),
+    )
+    .map_err(err("new"))?;
+    store.ensure_schema().await.map_err(err("ensure_schema"))?;
+    for table in ["events_hold", "events_hold_hourly"] {
+        let clause = table_clause(c, table)?;
+        if !clause.is_empty() {
+            return Err(format!("a new table got a rule: {table}: {clause}"));
+        }
+    }
+
+    // Under a hold: no delete rule, rows past every period.
+    store
+        .apply_retention(&policy, false)
+        .await
+        .map_err(err("apply held"))?;
+    insert(&store, &aged(400, 10, "held")?).await?;
+    // The migration job runs again (every deployment).
+    store.ensure_schema().await.map_err(err("migrate"))?;
+    let clause = table_clause(c, "events_hold")?;
+    if !clause.is_empty() {
+        return Err(format!("a migration put a rule back: {clause}"));
+    }
+    let rows = merged_rows(c, "events_hold")?;
+    if rows != "10" {
+        return Err(format!("{rows} held rows left of 10"));
+    }
+
+    // Rows dated by a delete rule, not yet merged away: removing the rule protects them.
+    client(c, "TRUNCATE TABLE rsh.events_hold")?;
+    store
+        .apply_retention(&policy, true)
+        .await
+        .map_err(err("apply"))?;
+    client(c, "SYSTEM STOP TTL MERGES rsh.events_hold")?;
+    insert(&store, &aged(400, 10, "dated")?).await?;
+    store
+        .remove_delete_rules(false)
+        .await
+        .map_err(err("remove"))?;
+    let clause = table_clause(c, "events_hold")?;
+    if clause.contains("DELETE") || clause.contains("toIntervalDay") {
+        return Err(format!("still a rule: {clause}"));
+    }
+    if table_clause(c, "events_hold_hourly")?.is_empty() {
+        return Err("the roll-ups lost their rules too".into());
+    }
+    let rows = merged_rows(c, "events_hold")?;
+    if rows != "10" {
+        return Err(format!("{rows} rows left of 10 after the rules went"));
+    }
+    store
+        .remove_delete_rules(true)
+        .await
+        .map_err(err("remove all"))?;
+    let clause = table_clause(c, "events_hold_hourly")?;
+    if !clause.is_empty() {
+        return Err(format!("the roll-up keeps its rule: {clause}"));
+    }
+
+    // Each change stops the expiry merges of the table and starts them again.
+    client(c, "SYSTEM FLUSH LOGS")?;
+    let stops = client(
+        c,
+        "SELECT count() FROM system.query_log WHERE type = 'QueryFinish' \
+         AND query LIKE 'SYSTEM STOP TTL MERGES `events_hold`%'",
+    )?;
+    if stops == "0" {
+        return Err("no change stopped the expiry merges".into());
+    }
+    // A change the server refuses (no such volume) leaves them running.
+    let refused = RetentionPolicy {
+        events_cold_volume: Some("nowhere".into()),
+        ..policy.clone()
+    };
+    if store.apply_retention(&refused, true).await.is_ok() {
+        return Err("a move to a volume that does not exist was taken".into());
+    }
+    store
+        .apply_retention(&policy, true)
+        .await
+        .map_err(err("after the refusal"))?;
+    client(c, "TRUNCATE TABLE rsh.events_hold")?;
+    insert(&store, &aged(400, 10, "expired")?).await?;
+    let rows = merged_rows(c, "events_hold")?;
+    if rows != "0" {
+        return Err(format!("expiry merges do not run: {rows} rows left"));
+    }
+    // A process that died mid-change left them stopped: start-up and the passes start them.
+    client(c, "SYSTEM STOP TTL MERGES rsh.events_hold")?;
+    store.resume_expiry().await.map_err(err("resume"))?;
+    insert(&store, &aged(400, 10, "again")?).await?;
+    let rows = merged_rows(c, "events_hold")?;
+    if rows != "0" {
+        return Err(format!("expiry merges still stopped: {rows} rows left"));
     }
     Ok(())
 }
