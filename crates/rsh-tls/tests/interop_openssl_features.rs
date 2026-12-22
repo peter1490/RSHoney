@@ -118,10 +118,8 @@ async fn dhe_every_suite_with_the_persona_group() {
         let (out, o) = converse(&mut server, tool.clone(), &["-tls1_2", "-cipher", cipher]).await;
         assert_eq!(info(&o).cipher_suite, CipherSuite(*code), "{cipher}");
         assert_eq!(info(&o).group, Some(NamedGroup(256)), "{cipher}");
-        assert!(
-            out.contains("Server Temp Key: DH, 2048 bits"),
-            "{cipher}:\n{out}"
-        );
+        // OpenSSL 3.5 names the line "Peer Temp Key", earlier versions "Server Temp Key".
+        assert!(out.contains(" Temp Key: DH, 2048 bits"), "{cipher}:\n{out}");
     }
 }
 
@@ -211,7 +209,7 @@ async fn dhe_explicit_parameters_and_unpadded_public_value() {
     )
     .await;
     assert_eq!(info(&o).group, None);
-    assert!(out.contains("Server Temp Key: DH, 2048 bits"), "{out}");
+    assert!(out.contains(" Temp Key: DH, 2048 bits"), "{out}");
 }
 
 #[tokio::test]
@@ -232,7 +230,7 @@ async fn dhe_with_negotiation_enabled_falls_back_to_the_persona_group() {
     )
     .await;
     assert_eq!(info(&o).group, Some(NamedGroup(257)));
-    assert!(out.contains("Server Temp Key: DH, 3072 bits"), "{out}");
+    assert!(out.contains(" Temp Key: DH, 3072 bits"), "{out}");
 }
 
 #[tokio::test]
@@ -254,7 +252,7 @@ async fn tls13_every_ffdhe_group() {
         assert_eq!(info(&o).group, Some(NamedGroup(code)), "{group}");
         assert!(!info(&o).hello_retry, "{group}");
         assert!(
-            out.contains(&format!("Server Temp Key: DH, {bits} bits")),
+            out.contains(&format!(" Temp Key: DH, {bits} bits")),
             "{group}:\n{out}"
         );
     }
