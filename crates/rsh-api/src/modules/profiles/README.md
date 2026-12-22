@@ -98,7 +98,8 @@ With it, someone can:
   approved), false lab evidence on a session, a score up to `incomplete` with any byte counts,
   a clean drift check that hides a change, or a false drift alert;
 - fail those jobs or use up their tries;
-- while holding a job, add probe set versions (bounded as above).
+- while holding a job, add probe set versions (bounded as above). They cannot be removed: a
+  thief can fill the 2000, and new real versions are then refused.
 
 So a lab result is only as trustworthy as the lab machine. If a key is lost: revoke it
 (`revokeLabWorker`), make a new one, and ask again for what it did (the audit log names the
