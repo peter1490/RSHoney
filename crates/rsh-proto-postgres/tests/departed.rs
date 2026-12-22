@@ -172,3 +172,24 @@ proptest::proptest! {
         runtime.block_on(leave(alpha(), sent));
     }
 }
+
+/// The grace bounds what is read once the client is found gone: time, then bytes.
+#[tokio::test]
+async fn the_grace_bounds_what_is_read_from_a_client_that_left() {
+    // More than any one read holds: 200 statements of 1 KiB.
+    let text = format!("SELECT '{}'", "x".repeat(1024));
+    let sent: Vec<u8> = (0..200).flat_map(|_| query(&text)).collect();
+    let (events, _) = leave(alpha(), sent.clone()).await;
+    assert_eq!(statements(&events).len(), 200);
+    for limit in ["time", "bytes"] {
+        let mut persona = alpha();
+        if limit == "time" {
+            persona.limits.close_grace_ms = 0;
+        } else {
+            persona.limits.close_grace_bytes = 4096;
+        }
+        let (events, _) = leave(persona, sent.clone()).await;
+        let kept = statements(&events).len();
+        assert!(kept < 200, "{limit}: {kept}");
+    }
+}
