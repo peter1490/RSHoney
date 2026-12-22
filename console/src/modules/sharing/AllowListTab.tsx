@@ -8,7 +8,7 @@ import { formatSortParam } from '@/investigation/DataTable/useTableUrlState';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { AllowEntryDialog } from './AllowEntryDialog';
 import { ALLOW_COLUMNS } from './columns';
-import { useAllowEntries, useSharingFields } from './data';
+import { useAllowEntries, useListsRefusal, useSharingFields } from './data';
 import styles from './sharing.module.css';
 import { ListsRefusedBanner } from './ui';
 
@@ -27,6 +27,7 @@ export function AllowListTab() {
     [query, sort],
   );
   const result = useAllowEntries(search);
+  const held = useListsRefusal();
   const fields = useSharingFields('listAllowEntries');
   const canCreate = useOperationAccess('createAllowEntry');
   const [adding, setAdding] = useState(false);
@@ -34,7 +35,7 @@ export function AllowListTab() {
 
   return (
     <>
-      <ListsRefusedBanner refused={result.rows.find((r) => r.refused)?.refused} />
+      <ListsRefusedBanner refused={result.rows.find((r) => r.refused)?.refused ?? held} />
       <div className={styles.toolbar}>
         <span className={styles.muted}>
           Values on this list are never published: the API refuses them in every feed.

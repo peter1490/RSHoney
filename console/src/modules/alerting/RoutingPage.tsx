@@ -77,6 +77,7 @@ import {
   useWindow,
   useWindowMutations,
   useWindows,
+  useConfigRefusal,
 } from './data';
 import {
   AlertingNav,
@@ -88,6 +89,7 @@ import {
   listFailed,
   otherErrors,
   refusedIn,
+  writeToast,
   splitList,
   toLocalInput,
 } from './ui';
@@ -360,9 +362,11 @@ function TabList<Row extends { id: string }>({
   createOperation: OperationId;
   createLabel: string;
 }) {
+  const config = useConfigRefusal();
   return (
     <div className={styles.stack}>
-      <RefusedBanner refused={refusedIn(list.rows)} />
+      {/* The engines load no webhook. */}
+      <RefusedBanner refused={tab === 'webhooks' ? null : (refusedIn(list.rows) ?? config)} />
       <div className={styles.row} style={{ justifyContent: 'space-between' }}>
         <div style={{ flex: 1, minWidth: 280 }}>
           <ListQuery
@@ -444,10 +448,13 @@ async function attempt(
   reload: (() => unknown) | null,
   toast: ReturnType<typeof useToast>,
   title: string,
+  /** What the engines refuse, as last read: a deletion's answer says nothing. */
+  refused: string | null = null,
 ) {
   try {
-    const answer = (await save()) as { body?: { warning?: string | null } } | undefined;
-    toast.show({ title, tone: 'success' });
+    const answer = (await save()) as
+      { body?: { warning?: string | null; refused?: string | null } } | undefined;
+    toast.show(writeToast(title, answer?.body?.refused ?? refused));
     // Accepted, and worth telling its author about: it stays until it is read.
     const warning = answer?.body?.warning;
     if (warning)
@@ -473,6 +480,7 @@ function RouteDialog({
 }) {
   const m = useRouteMutations();
   const toast = useToast();
+  const refused = useConfigRefusal();
   const spec = current?.view.spec;
   const [name, setName] = useState(spec?.name ?? '');
   const [channel, setChannel] = useState<RouteChannel>(spec?.channel ?? 'siem');
@@ -507,6 +515,7 @@ function RouteDialog({
       reload,
       toast,
       current ? 'Route saved' : 'Route created',
+      refused,
     );
   };
   return (
@@ -534,6 +543,7 @@ function RouteDialog({
                 reload,
                 toast,
                 'Route deleted',
+                refused,
               )
           : undefined
       }
@@ -1077,6 +1087,7 @@ function SuppressionDialog({
   const clock = useClock();
   const m = useSuppressionMutations();
   const toast = useToast();
+  const refused = useConfigRefusal();
   const spec = current?.view.spec;
   const fields = useListFields('listAlerts');
   const [name, setName] = useState(spec?.name ?? '');
@@ -1103,6 +1114,7 @@ function SuppressionDialog({
       reload,
       toast,
       current ? 'Suppression saved' : 'Suppression created',
+      refused,
     );
   };
   return (
@@ -1130,6 +1142,7 @@ function SuppressionDialog({
                 reload,
                 toast,
                 'Suppression deleted',
+                refused,
               )
           : undefined
       }
@@ -1272,6 +1285,7 @@ function ScannerDialog({
 }) {
   const m = useScannerMutations();
   const toast = useToast();
+  const refused = useConfigRefusal();
   const spec = current?.view.spec;
   const [name, setName] = useState(spec?.name ?? '');
   const [networks, setNetworks] = useState((spec?.networks ?? []).join('\n'));
@@ -1293,6 +1307,7 @@ function ScannerDialog({
       reload,
       toast,
       current ? 'Scanner saved' : 'Scanner declared',
+      refused,
     );
   };
   return (
@@ -1320,6 +1335,7 @@ function ScannerDialog({
                 reload,
                 toast,
                 'Scanner deleted',
+                refused,
               )
           : undefined
       }
@@ -1449,6 +1465,7 @@ function WindowDialog({
   const clock = useClock();
   const m = useWindowMutations();
   const toast = useToast();
+  const refused = useConfigRefusal();
   const spec = current?.view.spec;
   const [start, setStart] = useState(() =>
     toLocalInput(spec?.start ?? new Date(clock() + DAY).toISOString()),
@@ -1489,6 +1506,7 @@ function WindowDialog({
       reload,
       toast,
       current ? 'Window saved' : 'Window created',
+      refused,
     );
   };
   return (
@@ -1525,6 +1543,7 @@ function WindowDialog({
                 reload,
                 toast,
                 'Window deleted',
+                refused,
               )
           : undefined
       }

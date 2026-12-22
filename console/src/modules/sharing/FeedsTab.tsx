@@ -10,7 +10,7 @@ import { formatSortParam } from '@/investigation/DataTable/useTableUrlState';
 import { formatInt } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { FEED_COLUMNS } from './columns';
-import { useFeeds, useSharingFields } from './data';
+import { useFeeds, useListsRefusal, useSharingFields } from './data';
 import { NewFeedDialog } from './NewFeedDialog';
 import { KIND_LABEL, ListsRefusedBanner } from './ui';
 import styles from './sharing.module.css';
@@ -38,6 +38,7 @@ export function FeedsTab() {
     [query, sort],
   );
   const result = useFeeds(search);
+  const held = useListsRefusal();
   const fields = useSharingFields('listFeeds');
   const canCreate = useOperationAccess('createFeed');
   const [creating, setCreating] = useState(false);
@@ -52,7 +53,7 @@ export function FeedsTab() {
 
   return (
     <>
-      <ListsRefusedBanner refused={result.rows.find((f) => f.refused)?.refused} />
+      <ListsRefusedBanner refused={result.rows.find((f) => f.refused)?.refused ?? held} />
       {pushed.length > 0 && (
         <Banner label="Indicators to publish">
           <span>

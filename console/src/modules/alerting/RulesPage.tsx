@@ -38,7 +38,13 @@ import { formatSortParam } from '@/investigation/DataTable/useTableUrlState';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import styles from './alerting.module.css';
-import { useAlertRule, useAlertRules, useListFields, useRuleMutations } from './data';
+import {
+  useAlertRule,
+  useAlertRules,
+  useConfigRefusal,
+  useListFields,
+  useRuleMutations,
+} from './data';
 import {
   AlertingNav,
   JobStatus,
@@ -50,6 +56,7 @@ import {
   listFailed,
   otherErrors,
   refusedIn,
+  writeToast,
   splitList,
   toLocalInput,
 } from './ui';
@@ -217,6 +224,7 @@ function RuleDialog({
 }) {
   const m = useRuleMutations();
   const toast = useToast();
+  const refused = useConfigRefusal();
   const spec = current?.view.spec ?? null;
   const [id, setId] = useState(spec?.id ?? '');
   const [version, setVersion] = useState(String(spec?.version ?? 1));
@@ -256,7 +264,7 @@ function RuleDialog({
       const res = current
         ? await m.replaceRule(current.view.id, rule, current.etag)
         : await m.createRule(rule);
-      toast.show({ title: current ? 'Rule saved' : 'Rule created', tone: 'success' });
+      toast.show(writeToast(current ? 'Rule saved' : 'Rule created', res.body.refused ?? refused));
       onSaved(res.body.id);
     } catch {
       // Shown in the dialog.
@@ -372,6 +380,7 @@ function RuleDialog({
 
 /** The alert rules (docs/05 §2.12): versioned, back-testable, with search and sort in the URL. */
 export function RulesPage() {
+  const config = useConfigRefusal();
   const location = useLocation();
   const navigate = useNavigate();
   const [query, setQuery] = useSearchParamState('q', '', { replace: false });
@@ -400,7 +409,7 @@ export function RulesPage() {
       />
       <AlertingNav />
       <div className={styles.stack}>
-        <RefusedBanner refused={refusedIn(list.rows)} />
+        <RefusedBanner refused={refusedIn(list.rows) ?? config} />
         <ListQuery
           label="Rule query"
           value={query}
@@ -519,6 +528,7 @@ export function RulePage() {
   const toast = useToast();
   const res = useAlertRule(id);
   const m = useRuleMutations();
+  const config = useConfigRefusal();
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const back = withGlobalParams(paths.alertRules, location.search);
@@ -544,7 +554,7 @@ export function RulePage() {
   const doDelete = async () => {
     try {
       await m.deleteRule(view.id, etag);
-      toast.show({ title: 'Rule deleted', tone: 'success' });
+      toast.show(writeToast('Rule deleted', view.refused ?? config));
       void navigate(back);
     } catch (err) {
       if (isApiError(err) && err.isPreconditionFailed) void res.refetch();

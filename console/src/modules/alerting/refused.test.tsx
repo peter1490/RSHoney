@@ -20,7 +20,9 @@ describe('A refused configuration', () => {
     const banners = screen.getAllByRole('alert', { name: 'Configuration refused' });
     expect(banners).toHaveLength(1);
     expect(banners[0]).toHaveTextContent('suppression weekend-scans');
-    expect(banners[0]).toHaveTextContent('a record shown as enabled may not be applied');
+    // Both directions: what was enabled may not run, what was removed may still act.
+    expect(banners[0]).toHaveTextContent('What was added or enabled since may not run');
+    expect(banners[0]).toHaveTextContent('a removed suppression can still hide alerts');
     expect(within(grid).queryByText('Enabled')).toBeNull();
     expect(within(grid).getAllByText('Enabled (stored)').length).toBeGreaterThan(0);
   });
@@ -51,6 +53,59 @@ describe('A refused configuration', () => {
     const grid = await screen.findByRole('grid', { name: 'Notification routes' });
     await waitFor(() => expect(within(grid).getAllByText('Enabled').length).toBeGreaterThan(0));
     expect(screen.queryByRole('alert', { name: 'Configuration refused' })).toBeNull();
+  });
+});
+
+describe('A refused configuration and what is removed or not on screen', () => {
+  const banner = () => screen.findByRole('alert', { name: 'Configuration refused' });
+
+  it('keeps its banner when a query matches no record', async () => {
+    renderApp({
+      path: `${paths.alertRouting('suppressions')}&q=name:nothing-by-this-name`,
+      runtime: refusedRuntime(),
+    });
+    expect(await banner()).toHaveTextContent('suppression weekend-scans');
+    expect(await screen.findByRole('grid', { name: 'Suppressions' })).not.toHaveTextContent(
+      'Red-team exercise',
+    );
+  });
+
+  it('keeps its banner after the last suppression, and the deletion is no plain success', async () => {
+    const user = userEvent.setup();
+    const runtime = refusedRuntime();
+    const all = (await runtime.transport.call('listSuppressions', { query: {} })).body.items;
+    const last = all.at(-1);
+    if (!last) throw new Error('no suppression');
+    for (const s of all.slice(0, -1))
+      await runtime.transport.call('deleteSuppression', {
+        path: { id: s.id },
+        ifMatch: s.meta.etag,
+      });
+    renderApp({ path: `${paths.alertRouting('suppressions')}&edit=${last.id}`, runtime });
+    const dialog = await screen.findByRole('dialog', { name: `Suppression ${last.spec.name}` });
+    await banner();
+    await user.click(within(dialog).getByRole('button', { name: 'Delete' }));
+    await user.click(
+      within(await screen.findByRole('dialog', { name: 'Delete this suppression?' })).getByRole(
+        'button',
+        { name: 'Delete' },
+      ),
+    );
+    expect(await screen.findByText(/this change is not in force/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText(last.spec.name)).toBeNull());
+    expect(await banner()).toBeInTheDocument();
+  });
+
+  it('says so when a write is accepted', async () => {
+    const user = userEvent.setup();
+    const runtime = refusedRuntime();
+    renderApp({ path: `${paths.alertRouting('suppressions')}&new=1`, runtime });
+    const dialog = await screen.findByRole('dialog', { name: 'New suppression' });
+    await user.type(within(dialog).getByRole('textbox', { name: 'Name' }), 'one-more');
+    await user.type(within(dialog).getByRole('textbox', { name: /^Alert filter/ }), 'rule:x');
+    await user.type(within(dialog).getByRole('textbox', { name: 'Reason' }), 'a test');
+    await user.click(within(dialog).getByRole('button', { name: 'Create' }));
+    expect(await screen.findByText(/this change is not in force/)).toBeInTheDocument();
   });
 });
 

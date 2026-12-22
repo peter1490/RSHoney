@@ -1236,7 +1236,7 @@ export default defineMock((ctx) => {
           etag: etagFor(cur.id, revision),
         };
         allow.set(cur.id, next);
-        return { status: 200, body: next, etag: next.etag };
+        return { status: 200, body: { ...next, ...held }, etag: next.etag };
       },
 
       deleteAllowEntry: (req) => {
@@ -1297,7 +1297,7 @@ export default defineMock((ctx) => {
           etag: etagFor(id, 1),
         };
         allow.set(id, view);
-        return { status: 201, body: view, etag: view.etag };
+        return { status: 201, body: { ...view, ...held }, etag: view.etag };
       },
 
       listDisclosures: (req) =>

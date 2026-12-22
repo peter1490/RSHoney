@@ -1285,14 +1285,14 @@ export default defineMock((ctx) => {
       createSuppression: (req) => {
         validateSuppression(req.body);
         const v = suppressions.put(req.body, who(req.principal), now);
-        return { status: 201, body: v, etag: v.meta.etag };
+        return { status: 201, body: served(v), etag: v.meta.etag };
       },
       replaceSuppression: (req) => {
         const cur = suppressions.get(req.path.id, 'suppression');
         checkIfMatch(req, cur.meta.etag);
         validateSuppression(req.body);
         const v = suppressions.put({ ...req.body, id: cur.id }, who(req.principal), now, cur);
-        return { status: 200, body: v, etag: v.meta.etag };
+        return { status: 200, body: served(v), etag: v.meta.etag };
       },
       deleteSuppression: (req) => {
         const cur = suppressions.get(req.path.id, 'suppression');
@@ -1310,14 +1310,14 @@ export default defineMock((ctx) => {
       addKnownScanner: (req) => {
         validateScanner(req.body);
         const v = scanners.put(req.body, who(req.principal), now);
-        return { status: 201, body: v, etag: v.meta.etag };
+        return { status: 201, body: served(v), etag: v.meta.etag };
       },
       replaceKnownScanner: (req) => {
         const cur = scanners.get(req.path.id, 'known scanner');
         checkIfMatch(req, cur.meta.etag);
         validateScanner(req.body);
         const v = scanners.put({ ...req.body, id: cur.id }, who(req.principal), now, cur);
-        return { status: 200, body: v, etag: v.meta.etag };
+        return { status: 200, body: served(v), etag: v.meta.etag };
       },
       deleteKnownScanner: (req) => {
         const cur = scanners.get(req.path.id, 'known scanner');
@@ -1335,14 +1335,14 @@ export default defineMock((ctx) => {
       createMaintenanceWindow: (req) => {
         validateWindow(req.body);
         const v = windows.put(req.body, who(req.principal), now);
-        return { status: 201, body: v, etag: v.meta.etag };
+        return { status: 201, body: served(v), etag: v.meta.etag };
       },
       replaceMaintenanceWindow: (req) => {
         const cur = windows.get(req.path.id, 'maintenance window');
         checkIfMatch(req, cur.meta.etag);
         validateWindow(req.body);
         const v = windows.put({ ...req.body, id: cur.id }, who(req.principal), now, cur);
-        return { status: 200, body: v, etag: v.meta.etag };
+        return { status: 200, body: served(v), etag: v.meta.etag };
       },
       deleteMaintenanceWindow: (req) => {
         const cur = windows.get(req.path.id, 'maintenance window');

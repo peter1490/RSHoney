@@ -302,6 +302,21 @@ export function refusedIn(rows: readonly object[]): string | null {
 }
 
 /**
+ * What a change reports of itself. While the engines refuse the configuration it is no plain
+ * success: saved here, and not what they run.
+ */
+export function writeToast(title: string, refused: string | null | undefined) {
+  if (!refused) return { title, tone: 'success' as const };
+  return {
+    title,
+    description:
+      'The alert engines were refusing the configuration: until they take it, this change is not in force, and what was removed or disabled may still act.',
+    tone: 'warning' as const,
+    durationMs: 0,
+  };
+}
+
+/**
  * One banner for the page: the engines refuse what the console holds. The record it names is at
  * fault, not necessarily the one on screen.
  */
@@ -311,8 +326,9 @@ export function RefusedBanner({ refused }: { refused: string | null | undefined 
     <Banner tone="danger" label="Configuration refused">
       <span>
         <strong>The alert engines refuse the configuration.</strong> Until the record they name is
-        fixed or deleted, nothing written since the last configuration they took is in force, so a
-        record shown as enabled may not be applied.
+        fixed or deleted, they keep the last one they took. What was added or enabled since may not
+        run. What was disabled or deleted since may still act: a removed suppression can still hide
+        alerts.
       </span>
       <span className="mono">{refused}</span>
     </Banner>
