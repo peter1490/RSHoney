@@ -537,7 +537,9 @@ impl Jobs<'_> {
     /// honeytoken trips and pipeline rows of the request's network, except evidence of cases
     /// under legal hold; rewrites the alert rows, alert details and history snapshots that
     /// name an erased address; stores the report in the request and marks it completed (or
-    /// leaves it running when a per-run limit stopped a pass: run it again).
+    /// leaves it running when a per-run limit stopped a pass: run it again). A run that fails
+    /// (its delete of events stopped by a protection, say) leaves the request `failed` with
+    /// the reason in its report, and no set of references behind.
     pub async fn erase_source(
         &self,
         request: Id<kind::ErasureRequest>,
@@ -560,6 +562,53 @@ impl Jobs<'_> {
                 kind: "erasure request",
                 id: request.to_string(),
             })?;
+        let done = self.erase_run(&req, bound).await;
+        if let Err(e) = &done {
+            self.not_finished(&req, e).await?;
+        }
+        done
+    }
+
+    /// Records on the request that a run of it did not finish, and why, and drops the set of
+    /// references it had written. Where an earlier run had stopped is kept.
+    async fn not_finished(
+        &self,
+        req: &Versioned<ErasureRequest>,
+        why: &StoreError,
+    ) -> StoreResult<()> {
+        let request_id = req.record.id.to_string();
+        let mut error = why.to_string();
+        let scope = RefScope::Erasure(request_id.clone());
+        if let Err(e) = self.events.drop_references(&scope).await {
+            error = format!("{error}; its set of references was not dropped: {e}");
+        }
+        let mut failed = req.record.clone();
+        failed.status = ErasureStatus::Failed;
+        match failed.report.as_object_mut() {
+            Some(report) => {
+                report.insert("error".into(), error.clone().into());
+            }
+            None => failed.report = serde_json::json!({ "error": error }),
+        }
+        self.state
+            .update(self.actor, &failed, req.meta.revision)
+            .await?;
+        self.audit(
+            "erasure.failed",
+            "ErasureRequest",
+            &request_id,
+            &serde_json::json!({ "error": error }),
+        )
+        .await
+    }
+
+    /// One run of `req`.
+    async fn erase_run(
+        &self,
+        req: &Versioned<ErasureRequest>,
+        bound: usize,
+    ) -> StoreResult<ErasureReport> {
+        let request = req.record.id;
         // Events carry IPv4-mapped addresses as IPv4: so must the subject.
         let subject: IpNet = erasure::canonical_network(req.record.subject);
         // Where an earlier run of this request stopped.
@@ -839,6 +888,7 @@ impl Jobs<'_> {
 
         let mut done = req.record.clone();
         done.report = details(&report);
+        done.status = ErasureStatus::Pending;
         if !report.more {
             done.status = ErasureStatus::Completed;
             done.completed_at = Some(now);

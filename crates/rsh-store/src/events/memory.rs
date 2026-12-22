@@ -122,7 +122,8 @@ impl MemoryEventStore {
     }
 
     /// While `on`, a delete that is sent stays unfinished; turning it off runs those that
-    /// were not cancelled, with the references of that moment.
+    /// were not cancelled, with the references of that moment. One that waits for its delete
+    /// ([`EventStore::delete_sparing`]) is answered an error.
     pub fn stall_deletes(&self, on: bool) {
         let waiting = {
             let mut sent = self.sent.lock();
@@ -791,6 +792,12 @@ impl EventStore for MemoryEventStore {
         spare: &'a Spare,
     ) -> BoxFuture<'a, StoreResult<u64>> {
         Box::pin(async move {
+            // It waits, so what stays unfinished is answered as a delete that was stopped.
+            if self.sent.lock().stalled {
+                return Err(StoreError::Unavailable(
+                    "the delete was stopped before it finished".into(),
+                ));
+            }
             let doomed = self.due(req, spare)?;
             let mut inner = self.inner.write();
             for k in &doomed {

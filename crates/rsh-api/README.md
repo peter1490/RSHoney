@@ -274,8 +274,9 @@ because it deletes data; turn it on in one deployment only.
   included, and only then store. All of it within
   20 seconds, else 503 and nothing is stored. A call that stored its change but could not then
   mark the stored objects answers 503 too; `holdCase` marks them again. An erasure's delete of
-  events is stopped like any other: ClickHouse answers it with an error, so the request is not
-  completed and has to be run again.
+  events is stopped like any other: ClickHouse answers it with an error, the request says
+  `failed` and why, and has to be run again. No product code runs erasure requests today: no
+  route, job or command calls `erase_source`.
 - **The lock** is a lease of 60 seconds, renewed while held, so a process that dies blocks
   holds for about a minute. A delete is sent only just after a renewal. One case is left: a
   process suspended longer than the lease between that renewal and the send. Its delete of

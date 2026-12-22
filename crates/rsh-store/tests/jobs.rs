@@ -12,8 +12,8 @@ use rsh_core::ports::ObjectStore;
 use rsh_core::{Dataset, Event, ExposureClass, Severity, Timestamp};
 use rsh_store::config::QueryLimits;
 use rsh_store::events::{
-    AggregateQuery, AggregateResult, Aggregation, DimFilter, EventBatch, EventStore, Filter,
-    MemoryEventStore, MetricValue, Rollup, RollupQuery, TimeRange,
+    AggregateQuery, AggregateResult, Aggregation, DeleteRequest, DimFilter, EventBatch, EventStore,
+    Filter, MemoryEventStore, MetricValue, RefScope, Rollup, RollupQuery, Spare, TimeRange,
 };
 use rsh_store::jobs::{Buckets, EventClass, Jobs, alert_key_digest};
 use rsh_store::objects::{MemoryObjects, ObjectKind, ObjectStoreExt};
@@ -1210,6 +1210,48 @@ async fn a_capture_that_cannot_be_deleted_does_not_stop_the_others() {
     let report = w.jobs().expire_captures().await.unwrap();
     assert_eq!((report.deleted, report.failed), (1, 1), "{report:?}");
     assert!(report.failures[0].contains(&stuck.sha256), "{report:?}");
+}
+
+#[tokio::test]
+async fn an_erasure_whose_delete_is_stopped_says_so_on_its_request() {
+    let w = World::new();
+    w.insert(&[event(w.ago(1), Dataset::Http, "a", "203.0.113.7")])
+        .await;
+    let request = ErasureRequest {
+        id: Id::generate(w.env.as_ref()),
+        subject: "203.0.113.0/28".parse().unwrap(),
+        requested_by: None,
+        reason: "data subject request".into(),
+        status: ErasureStatus::Pending,
+        report: serde_json::json!({}),
+        completed_at: None,
+    };
+    w.state.create(ACTOR, &request).await.unwrap();
+    w.events.stall_deletes(true);
+    w.jobs().erase_source(request.id).await.unwrap_err();
+    let stored = w.state.get::<ErasureRequest>(request.id).await.unwrap();
+    let stored = stored.unwrap().record;
+    assert_eq!(stored.status, ErasureStatus::Failed);
+    let why = stored.report["error"].as_str().unwrap();
+    assert!(why.contains("stopped"), "{why}");
+    // Its set is gone: a delete sparing it has nothing to read, and takes nothing.
+    w.events.stall_deletes(false);
+    let spare = Spare {
+        scope: RefScope::Erasure(request.id.to_string()),
+        since: w.events.reference_mark().await.unwrap(),
+    };
+    let all = DeleteRequest {
+        range: TimeRange::new(w.ago(3), w.now()),
+        filter: Filter::All,
+    };
+    w.events.count_sparing(&all, &spare).await.unwrap_err();
+    // It can be run again.
+    w.jobs().erase_source(request.id).await.unwrap();
+    let stored = w.state.get::<ErasureRequest>(request.id).await.unwrap();
+    let stored = stored.unwrap().record;
+    assert_eq!(stored.status, ErasureStatus::Completed);
+    assert!(stored.report.get("error").is_none());
+    assert_eq!(left(&w).await, 0);
 }
 
 #[tokio::test]

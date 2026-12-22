@@ -326,7 +326,10 @@ These are the interpretations, and they are assumptions:
   and the walk goes on; five deletes in a row that do not answer end it.
 - A delete of events that another caller stops (`cancel_deletes`) fails for whoever waits for
   it: ClickHouse answers a killed synchronous mutation with HTTP 500 (tried on 26.8), so an
-  erasure interrupted that way is not completed.
+  erasure interrupted that way is not completed: its request is left `failed`, with the reason
+  in its report, and its set of references is dropped.
+- **No product code calls `erase_source` today.** The job and its tests are here; no route,
+  scheduled job or command line runs an erasure request.
 - Erasure deletes events whose source falls in the network, the `_source_daily` and
   `_session_daily` rows of the network (by address range in ClickHouse, else by the
   addresses found), objects (every version), records and honeytoken trips, the pipeline and
