@@ -1,7 +1,9 @@
 //! The console's lists and routes in the stages: an allow-listed address never reaches a
 //! blocking feed, whenever the entry was written; a known scanner is labelled; a destination
 //! with a notification route gets what the route asks for. The records are written here as
-//! rsh-api writes them (rsh-api's own suite checks that what it writes is what is read).
+//! rsh-api writes them (rsh-api's own suite checks that what it writes is what is read). The
+//! store is in memory, and also PostgreSQL for the allow-list when Docker and the pinned image
+//! are present.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,9 +12,13 @@ use rsh_alert::console::{REPORT_NAMESPACE, RunReport};
 use rsh_base::{Env, TestEnv};
 use rsh_core::ports::ActorStateStore;
 use rsh_core::{Dataset, Event};
-use rsh_store::actor_state::MemoryCasActorStateStore;
+use rsh_store::Secret;
+use rsh_store::actor_state::{CasActorStateStore, MemoryCasActorStateStore, PgActorStateStore};
+use rsh_store::config::PostgresConfig;
 use rsh_store::state::model::{Setting, kind};
-use rsh_store::state::{MemoryStateStore, StateStore, StateStoreExt, api_collection_range};
+use rsh_store::state::{
+    MemoryStateStore, PgStateStore, StateStore, StateStoreExt, api_collection_range,
+};
 use rsh_workers::console::{ConsoleFeed, ConsoleSettings};
 use rsh_workers::harness::Harness;
 use rsh_workers::records::DerivedRecord;
@@ -22,20 +28,31 @@ use uuid::Uuid;
 
 use crate::stage_alert_support as sa;
 use crate::stage_publish_support as sp;
-use crate::support;
+use crate::support::{self, docker};
 
 const FARM: &str = "farm-1";
 
 struct Console {
-    state: Arc<MemoryStateStore>,
-    docs: Arc<MemoryCasActorStateStore>,
+    state: Arc<dyn StateStore>,
+    docs: Arc<dyn CasActorStateStore>,
     feed: ConsoleFeed,
 }
 
 fn console(env: &Arc<TestEnv>) -> Console {
     let clock: Arc<dyn Env> = env.clone();
-    let state = Arc::new(MemoryStateStore::new(clock.clone()));
-    let docs = Arc::new(MemoryCasActorStateStore::new(clock.clone()));
+    console_on(
+        env,
+        Arc::new(MemoryStateStore::new(clock.clone())),
+        Arc::new(MemoryCasActorStateStore::new(clock)),
+    )
+}
+
+fn console_on(
+    env: &Arc<TestEnv>,
+    state: Arc<dyn StateStore>,
+    docs: Arc<dyn CasActorStateStore>,
+) -> Console {
+    let clock: Arc<dyn Env> = env.clone();
     let feed = ConsoleFeed::new(
         state.clone(),
         docs.clone(),
@@ -54,8 +71,10 @@ impl Console {
             key: format!("api/{collection}/r{n}"),
             value,
         };
-        let state: &dyn StateStore = self.state.as_ref();
-        state.create("system:test", &row).await.expect("written");
+        self.state
+            .create("system:test", &row)
+            .await
+            .expect("written");
     }
 
     async fn allow(&self, n: u128, network: &str) {
@@ -123,6 +142,50 @@ fn published(rx: &sp::Receiver) -> Vec<String> {
 async fn an_allow_listed_address_is_never_published() {
     let env = support::test_env(520);
     let console = console(&env);
+    allow_list_before_publish(env, console).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_allow_listed_address_is_never_published_on_postgres() {
+    let _one = docker::stack_lock().lock().await;
+    if !docker::image_present(docker::POSTGRES_IMAGE) {
+        eprintln!("rsh-workers: the PostgreSQL image is not present; skipping");
+        return;
+    }
+    let Some(pg) = docker::Container::start(
+        "console-pg",
+        docker::POSTGRES_IMAGE,
+        &[
+            ("POSTGRES_USER", "rsh"),
+            ("POSTGRES_PASSWORD", "rsh-workers-console"),
+            ("POSTGRES_DB", "rsh"),
+        ],
+        &["--memory", "256m"],
+        5432,
+    ) else {
+        return;
+    };
+    let cfg = PostgresConfig {
+        url: Secret::new(format!(
+            "postgres://rsh:rsh-workers-console@127.0.0.1:{}/rsh?sslmode=disable",
+            pg.port
+        )),
+        max_connections: 4,
+        ..PostgresConfig::default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while rsh_store::state::migrate(&cfg).await.is_err() {
+        assert!(Instant::now() < deadline, "postgres:\n{}", pg.logs());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let env = support::test_env(525);
+    let state = Arc::new(PgStateStore::connect(&cfg, env.clone()).expect("pool"));
+    let docs = Arc::new(PgActorStateStore::from_state_store(&state));
+    let console = console_on(&env, state, docs);
+    allow_list_before_publish(env, console).await;
+}
+
+async fn allow_list_before_publish(env: Arc<TestEnv>, console: Console) {
     let rx = sp::Receiver::start().await;
     let script = sp::script();
     let (sid, decoy) = (support::session_id(&env), support::decoy_id(&env));
