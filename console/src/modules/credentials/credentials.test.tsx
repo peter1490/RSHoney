@@ -183,6 +183,9 @@ describe('Validity checks (D7)', () => {
     const approve = await screen.findByRole('button', { name: 'Approve and check…' });
     expect(approve).toBeDisabled();
     expect(approve.getAttribute('title')).toMatch(/no credential validity checker/);
+    expect(
+      screen.getByText(/Nothing can be checked; the request can still be rejected\./),
+    ).toBeInTheDocument();
     // Rejecting a request needs no checker.
     expect(screen.getByRole('button', { name: 'Reject…' })).toBeEnabled();
     const made = call.mock.calls.map(([id]) => id);

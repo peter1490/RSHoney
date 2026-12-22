@@ -554,11 +554,10 @@ export function AlertPage() {
           <div className={styles.stack}>
             {a.sessions_cut && (
               <p style={{ margin: 0 }}>
-                {formatInt((a.sessions ?? []).length)} sessions are listed of{' '}
                 {typeof a.sessions_total === 'number'
-                  ? `at least ${formatInt(a.sessions_total)}`
-                  : 'more'}
-                . {CUT_ALERT_RULE}
+                  ? `${formatInt((a.sessions ?? []).length)} sessions are listed of at least ${formatInt(a.sessions_total)}.`
+                  : `${formatInt((a.sessions ?? []).length)} sessions are listed; the alert has more.`}{' '}
+                {CUT_ALERT_RULE}
               </p>
             )}
             <ul className={styles.list} aria-label="Sessions of this alert">

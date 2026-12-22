@@ -90,7 +90,7 @@ describe('Retention', () => {
     expect(screen.getByText(/Below the documented floor/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Save retention' }));
     const dialog = screen.getByRole('dialog', { name: 'Shorten retention?' });
-    expect(within(dialog).getByText(/Saving deletes nothing by itself/)).toHaveTextContent(
+    expect(within(dialog).getByText(/The change itself deletes nothing/)).toHaveTextContent(
       'deletion starts one interval later, and what it deletes cannot be recovered',
     );
     await within(dialog).findByText('A pass under these periods would delete now:');
@@ -261,7 +261,7 @@ describe('Retention', () => {
     ]);
     const pass = screen.getByLabelText('Last expiry pass', { selector: 'dl' });
     expect(valueOf(pass, 'Problems')).toHaveTextContent('events: the delete did not finish');
-    expect(valueOf(pass, 'What cases keep')).toHaveTextContent('No case refers to anything');
+    expect(valueOf(pass, 'What cases keep')).toHaveTextContent('No case was keeping anything');
     expect(valueOf(pass, 'Stopped by a per-run limit')).toHaveTextContent('Yes');
     expect(screen.getByText('This pass ran before the last change of the settings.')).toBeVisible();
   });
@@ -298,6 +298,26 @@ describe('Retention', () => {
     expect(screen.getByRole('button', { name: 'Save retention' })).toBeEnabled();
   });
 
+  it('says that the fast-storage period moves events only where a volume is set', async () => {
+    const runtime = testRuntime({ roles: ['admin'] });
+    await retentionPage(runtime);
+    expect(screen.getByRole('spinbutton', { name: /fast storage/ })).toHaveAccessibleDescription(
+      'Floor 90. No cold volume is set: events are not moved',
+    );
+  });
+
+  it('names the volume older events move to', async () => {
+    const runtime = testRuntime({ roles: ['admin'] });
+    answerRetention(runtime, (v) => ({
+      ...v,
+      settings: { ...v.settings, events_cold_volume: 'cold' },
+    }));
+    await retentionPage(runtime);
+    expect(screen.getByRole('spinbutton', { name: /fast storage/ })).toHaveAccessibleDescription(
+      'Floor 90. Older events move to the volume cold',
+    );
+  });
+
   it('gives the legal period of cases, its floor, and what it applies to', async () => {
     const user = userEvent.setup();
     await retentionPage();
@@ -324,6 +344,88 @@ describe('Retention', () => {
     await userEvent.setup().clear(screen.getByRole('spinbutton', { name: /internal decoys/ }));
     const dialog = await save();
     expect(dialog).toHaveTextContent('The count keeps the 395-day period');
+  });
+
+  it('says which of the two it is, in words', async () => {
+    const first = renderApp({ path: paths.retention, roles: ['admin'] });
+    expect(await screen.findByText('Enforced')).toBeInTheDocument();
+    expect(screen.getByText(/The server reports these settings as carried out/)).toHaveTextContent(
+      'the last expiry pass deleted under them, recently, with nothing left over and no problem.',
+    );
+    expect(
+      screen.getByText(/Events, credentials and files that a case keeps stay\./),
+    ).toBeVisible();
+    first.unmount();
+
+    const runtime = testRuntime({ roles: ['admin'] });
+    answerRetention(runtime, (v) => ({ ...v, enforced: false }));
+    await retentionPage(runtime);
+    expect(
+      screen.getByText(
+        'The server does not report these settings as carried out: do not count on the stores ' +
+          'following them.',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('where no retention is applied, says what the periods shown are', async () => {
+    await retentionPage(testRuntime({ roles: ['admin'], unconfigured: ['retention'] }));
+    expect(
+      screen.getByText(/The periods below are what is recorded here; they cannot be changed\./),
+    ).toBeInTheDocument();
+  });
+
+  it('says that a count stopped by its limit is a minimum', async () => {
+    const runtime = testRuntime({ roles: ['admin'] });
+    const call = runtime.transport.call.bind(runtime.transport);
+    let more = false;
+    vi.spyOn(runtime.transport, 'call').mockImplementation((async (
+      ...args: Parameters<typeof call>
+    ) => {
+      const result = (await call(...args)) as { body: { would_delete: { more: boolean } } };
+      return args[0] === 'previewRetention'
+        ? {
+            ...result,
+            body: { ...result.body, would_delete: { ...result.body.would_delete, more } },
+          }
+        : result;
+    }) as typeof call);
+    await retentionPage(runtime);
+    await setNumber(/^Staging/, '2');
+    let dialog = await save();
+    await within(dialog).findByLabelText('Counted for these periods');
+    expect(dialog).not.toHaveTextContent('At least these');
+    await userEvent.setup().click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    more = true;
+    await setNumber(/^Staging/, '3');
+    dialog = await save();
+    expect(
+      await within(dialog).findByText('At least these: a per-run limit stopped the count.'),
+    ).toBeInTheDocument();
+  });
+
+  it('where nothing can be counted, says that what would be deleted is not known', async () => {
+    const runtime = testRuntime({ roles: ['admin'] });
+    const call = runtime.transport.call.bind(runtime.transport);
+    vi.spyOn(runtime.transport, 'call').mockImplementation(((...args: Parameters<typeof call>) =>
+      args[0] === 'previewRetention'
+        ? Promise.reject(
+            new ApiError({
+              status: 501,
+              code: 'not_configured',
+              title: 'Not configured',
+              detail: 'this server has no component that applies retention settings to the stores',
+              operationId: 'previewRetention',
+            }),
+          )
+        : call(...args)) as typeof call);
+    await retentionPage(runtime);
+    await setNumber(/^Staging/, '2');
+    const dialog = await save();
+    await waitFor(() =>
+      expect(dialog).toHaveTextContent('What these periods would delete is not known.'),
+    );
+    expect(within(dialog).queryByLabelText('Counted for these periods')).toBeNull();
   });
 });
 
@@ -360,7 +462,7 @@ describe('Admin changes', () => {
     );
     renderApp({ path: paths.adminChange(c.id), runtime });
     expect(await screen.findByText(/^Getting shorter:/)).toHaveTextContent(
-      'Packet captures and payloads. Saving deletes nothing by itself. A pass under a period ' +
+      'Packet captures and payloads. The change itself deletes nothing. A pass under a period ' +
         'shorter than the last pass used only counts; deletion starts one interval later',
     );
     const counted = await screen.findByLabelText('Counted for these periods');

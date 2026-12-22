@@ -45,6 +45,24 @@ describe('an alert with more sessions than its list', () => {
     );
   });
 
+  it('claims no total it was not given', async () => {
+    const runtime = testRuntime({ roles: ['analyst'] });
+    const a = await cutAlert(runtime, 210);
+    const call = runtime.transport.call.bind(runtime.transport);
+    vi.spyOn(runtime.transport, 'call').mockImplementation((async (
+      ...args: Parameters<typeof call>
+    ) => {
+      const result = (await call(...args)) as { body: AlertView };
+      return args[0] === 'getAlert'
+        ? { ...result, body: { ...result.body, sessions_total: null } }
+        : result;
+    }) as typeof call);
+    renderApp({ path: paths.alert(a.id), runtime });
+    const listed = await screen.findByText(/sessions are listed/);
+    expect(listed).toHaveTextContent(/^32 sessions are listed; the alert has more\. A case keeps/);
+    expect(listed).not.toHaveTextContent('at least');
+  });
+
   it('warns, after linking, that the case does not keep them all', async () => {
     const runtime = testRuntime({ roles: ['analyst'] });
     const a = await cutAlert(runtime, 210);

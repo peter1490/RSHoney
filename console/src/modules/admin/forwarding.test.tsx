@@ -109,10 +109,15 @@ describe('Audit forwarding', () => {
     expect(dialog).toHaveTextContent('Without this, forwarding stops at record 4791 again.');
     expect(within(dialog).getByRole('button', { name: 'Reset' })).toBeDisabled();
     await user.click(accept);
-    expect(dialog).toHaveTextContent('marked with who accepted the break, when and why');
+    expect(dialog).toHaveTextContent(
+      'that record is marked with who accepted the break, when and why',
+    );
     await user.type(reasonIn(dialog), 'Restored from the nightly backup');
     await user.click(within(dialog).getByRole('button', { name: 'Accept the break and reset' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.getByRole('region', { name: 'Notifications' })).toHaveTextContent(
+      'It starts again at the first record of the log.',
+    );
     expect(call.mock.calls.find(([id]) => id === 'resetAuditForwarding')?.[1]).toMatchObject({
       path: { id: siem.id },
       body: { reason: 'Restored from the nightly backup', accept_break_at: 4791 },
@@ -122,6 +127,10 @@ describe('Audit forwarding', () => {
       expect(breaks).toHaveTextContent(
         /Record 4,791: accepted by .+ on \d{4}-\d{2}-\d{2} .+: Restored from the nightly backup/,
       ),
+    );
+    expect(card).toHaveTextContent(
+      'The log sent does not continue at these records: it was cut or changed there, and an ' +
+        'administrator accepted it.',
     );
     // Reset to the beginning: nothing is claimed to be taken again yet.
     expect(await within(card).findByText('Nothing taken yet')).toBeInTheDocument();
@@ -187,6 +196,73 @@ describe('Audit forwarding', () => {
       timeout: 5_000,
     });
     expect(breaks).not.toHaveTextContent('accepted by');
+  });
+
+  it('tells who cannot read the audit log where the reason is', async () => {
+    // No role of today holds admin.manage without audit.read; `whoAmI` is what decides.
+    const runtime = testRuntime({ roles: ['admin'] });
+    const siem = await siemOf(runtime);
+    const call = runtime.transport.call.bind(runtime.transport);
+    const spy = vi.spyOn(runtime.transport, 'call').mockImplementation((async (
+      ...args: Parameters<typeof call>
+    ) => {
+      const result = (await call(...args)) as { body: unknown };
+      if (args[0] === 'whoAmI') {
+        const who = result.body as { permissions: { permission: string }[] };
+        return {
+          ...result,
+          body: {
+            ...who,
+            permissions: who.permissions.filter((p) => p.permission !== 'audit.read'),
+          },
+        };
+      }
+      if (args[0] !== 'getIntegration') return result;
+      const view = result.body as IntegrationView;
+      return {
+        ...result,
+        body: { ...view, audit_forwarding: { ...view.audit_forwarding!, accepted_breaks: [12] } },
+      };
+    }) as typeof call);
+    renderApp({ path: paths.integration(siem.id), runtime });
+    const breaks = await screen.findByRole('list', { name: 'Accepted breaks' });
+    await waitFor(() =>
+      expect(breaks).toHaveTextContent(
+        'Record 12: Who accepted it and why is in the audit log, which your roles cannot read.',
+      ),
+    );
+    expect(spy.mock.calls.some(([id]) => id === 'listAuditRecords')).toBe(false);
+  });
+
+  it('says that a stopped destination takes nothing until it is reset', async () => {
+    const { card } = await siemPage(broken);
+    expect(valueOf(card, 'Stopped')).toHaveTextContent(
+      'Yes: nothing more is sent until it is reset',
+    );
+  });
+
+  it('offers no reset of a destination that is disabled, and says that nothing is sent', async () => {
+    const runtime = testRuntime({ roles: ['admin'] });
+    const siem = await siemOf(runtime);
+    const call = runtime.transport.call.bind(runtime.transport);
+    vi.spyOn(runtime.transport, 'call').mockImplementation((async (
+      ...args: Parameters<typeof call>
+    ) => {
+      const result = (await call(...args)) as { body: IntegrationView };
+      return args[0] === 'getIntegration'
+        ? { ...result, body: { ...result.body, enabled: false } }
+        : result;
+    }) as typeof call);
+    renderApp({ path: paths.integration(siem.id), runtime });
+    const card = await screen.findByRole('region', { name: 'Audit forwarding' });
+    expect(within(card).getByText('Disabled: nothing is sent')).toBeInTheDocument();
+    const button = within(card).getByRole('button', { name: 'Reset forwarding…' });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute(
+      'title',
+      'The integration is disabled: it does not forward the audit log',
+    );
+    expect(screen.queryByText('Receives the audit log')).toBeNull();
   });
 
   it('shows the server’s refusal of a reset', async () => {

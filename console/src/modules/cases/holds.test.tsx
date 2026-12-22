@@ -7,7 +7,7 @@ import { ApiError } from '@/api';
 import type { CaseRow, CaseView } from '@/api/schemas';
 import { paths } from '@/app/paths';
 import { renderApp, TEST_NOW, TEST_SEED, testRuntime, type TestRuntime } from '@/test/utils';
-import { keptSentence } from './case/HoldPanel';
+import { holdOutcome, keptSentence } from './case/HoldPanel';
 import { artifactName } from './mock';
 
 async function pickCase(runtime: TestRuntime, test: (c: CaseRow) => boolean): Promise<CaseRow> {
@@ -72,6 +72,9 @@ describe('Putting a case on legal hold', () => {
     expect(dialog).toHaveTextContent('only when it is grouped by source address or decoy');
     expect(dialog).toHaveTextContent('A note keeps nothing.');
     expect(dialog).toHaveTextContent('Lifting a hold takes two administrators.');
+    expect(dialog).toHaveTextContent(
+      'Where the object store has object lock, the stored files are locked too.',
+    );
     expect(within(dialog).getByRole('button', { name: 'Put on hold' })).toBeDisabled();
     await hold(dialog);
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
@@ -224,6 +227,9 @@ describe('Lifting a legal hold', () => {
     await user.type(within(dialog).getByRole('textbox', { name: 'Reason' }), 'Case judged');
     await user.click(within(dialog).getByRole('button', { name: 'Request release' }));
     await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/admin\/changes\/apv_/));
+    expect(screen.getByRole('region', { name: 'Notifications' })).toHaveTextContent(
+      'The case stays on hold until a second administrator approves and it is executed.',
+    );
     expect(call.mock.calls.find(([id]) => id === 'requestAdminChange')?.[1]).toMatchObject({
       body: { change: { kind: 'legal_hold_release', case_id: c.id }, reason: 'Case judged' },
     });
@@ -244,6 +250,37 @@ describe('Lifting a legal hold', () => {
     const badges = await within(grid).findAllByText('On hold');
     expect(badges).toHaveLength(held.length);
     for (const badge of badges) expect(badge).toHaveAttribute('data-tone', 'warning');
+  });
+});
+
+describe('What a hold that was not confirmed left behind', () => {
+  const refused = unavailable('the stores could not be told to keep this evidence');
+  const lost = new ApiError({ status: 0, code: 'network', title: 'No answer' });
+
+  it('is told from the fresh read alone', () => {
+    expect(holdOutcome(false, null, refused)).toMatch(/whether it is on hold is not known/);
+    expect(holdOutcome(false, true, lost)).toBe(
+      'Read again: the case is on legal hold. Its stored files may not be marked: mark them again.',
+    );
+    expect(holdOutcome(true, true, refused)).toBe(
+      'Read again: the case is still on legal hold. Its stored files may not be marked: do it again.',
+    );
+    expect(holdOutcome(false, false, refused)).toBe(
+      'Read again: the case is not on legal hold. Nothing was stored; you can try again.',
+    );
+    expect(holdOutcome(false, false, lost)).toBe(
+      'Read again: the case does not show a hold. The request may still be under way: read it ' +
+        'again before you try again.',
+    );
+  });
+});
+
+describe('A server with no case tool', () => {
+  it('says that the case is not synchronised', async () => {
+    const runtime = testRuntime({ roles: ['analyst'], unconfigured: ['case_sync'] });
+    const c = await openCase(runtime);
+    renderApp({ path: paths.case(c.id), runtime });
+    expect(await screen.findByText(/This case is not synchronised\./)).toBeInTheDocument();
   });
 });
 

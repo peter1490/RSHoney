@@ -10,8 +10,8 @@ import { styles } from './ui';
  * period has to know that the change deletes nothing by itself and that the count comes first.
  */
 export const SHORTER_PERIOD_NOTE =
-  'Saving deletes nothing by itself. A pass under a period shorter than the last pass used only ' +
-  'counts; deletion starts one interval later, and what it deletes cannot be recovered.';
+  'The change itself deletes nothing. A pass under a period shorter than the last pass used ' +
+  'only counts; deletion starts one interval later, and what it deletes cannot be recovered.';
 
 /** The server's own documented gap: nothing records a recording for expiry. */
 export const RECORDINGS_NOTE =

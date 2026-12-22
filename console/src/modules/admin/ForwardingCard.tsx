@@ -110,7 +110,7 @@ function ResetDialog({ i, onClose }: { i: IntegrationView; onClose: () => void }
       await reset.run(i.id, reason.trim(), accept ? named : null);
       toast.show({
         title: 'Forwarding reset',
-        description: 'The log will be sent again from its first record.',
+        description: 'It starts again at the first record of the log.',
         tone: 'success',
       });
       onClose();
@@ -158,7 +158,7 @@ function ResetDialog({ i, onClose }: { i: IntegrationView; onClose: () => void }
             />
             <p className={styles.muted} style={{ margin: 0 }}>
               {accept
-                ? 'That record and what follows are sent, marked with who accepted the break, when and why.'
+                ? 'That record and what follows are sent; that record is marked with who accepted the break, when and why.'
                 : `Without this, forwarding stops at record ${named} again.`}
             </p>
           </>

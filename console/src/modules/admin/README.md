@@ -64,7 +64,7 @@ Links (`src/app/paths.ts`): other modules open an approval request with `paths.a
 - A retention change is counted (`previewRetention`) before it can be confirmed, and again on
   the change request that asks a second administrator. The count takes five periods; it leaves
   out what cases keep, roll-ups and aggregates, and recordings, which do not expire yet.
-  Saving deletes nothing by itself: a pass under a shorter period only counts, and deletion
+  A change deletes nothing by itself: a pass under a shorter period only counts, and deletion
   starts one interval later. Only a period below its floor takes two administrators.
 - Audit forwarding (`ForwardingCard`): last record taken, when, failures, problem, stopped. A
   state the server did not report is never shown as healthy, and the header says "receives the

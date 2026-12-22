@@ -59,12 +59,7 @@ interface FieldDef {
 }
 
 const FIELDS: readonly FieldDef[] = [
-  {
-    key: 'events_hot_days',
-    label: 'Events, fast storage',
-    unit: 'days',
-    note: 'Older events move to cold storage',
-  },
+  { key: 'events_hot_days', label: 'Events, fast storage', unit: 'days' },
   { key: 'events_total_days', label: 'Events, in all', unit: 'days', deletes: true },
   {
     key: 'internal_events_days',
@@ -96,6 +91,12 @@ const FIELDS: readonly FieldDef[] = [
 ];
 
 type Draft = Record<NumKey | OptKey, string>;
+
+/** What the fast-storage period does: it only moves events, and only where a volume is set. */
+const coldNote = (volume: string | null | undefined) =>
+  volume
+    ? `Older events move to the volume ${volume}`
+    : 'No cold volume is set: events are not moved';
 
 function toDraft(s: RetentionSettings): Draft {
   const d = {} as Draft;
@@ -189,8 +190,8 @@ function Enforcement({ view }: { view: RetentionView }) {
         ) : (
           <>
             <p style={{ margin: 0 }}>
-              The server does not report these settings as carried out: do not count on anything
-              being deleted as they say.
+              The server does not report these settings as carried out: do not count on the stores
+              following them.
             </p>
             <ul aria-label="What this answer shows" style={{ margin: 0 }}>
               {enforcementReasons(view, refused).map((r) => (
@@ -237,7 +238,7 @@ function LastPass({ view }: { view: RetentionView }) {
               'Stopped by a per-run limit',
               pass.counts.more ? 'Yes: there is more than this pass took' : 'No',
             ],
-            ['What cases keep', pass.held ? 'Left out' : 'No case refers to anything'],
+            ['What cases keep', pass.held ? 'Left out' : 'No case was keeping anything'],
             [
               'Problems',
               pass.problems.length === 0 ? (
@@ -390,7 +391,9 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
                     [
                       floor !== undefined ? `Floor ${floor}` : null,
                       f.optional ? 'Empty: not set' : null,
-                      f.note ?? null,
+                      f.key === 'events_hot_days'
+                        ? coldNote(view.settings.events_cold_volume)
+                        : (f.note ?? null),
                     ]
                       .filter(Boolean)
                       .join('. ') || undefined

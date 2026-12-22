@@ -92,8 +92,8 @@ function ReleaseDiff({
       />
       <p className={styles.muted} role="note">
         Until the release is executed the case stays on hold, and it stays on hold if the release
-        fails. Afterwards the case keeps its evidence only as its state says: while it is open, and
-        once closed until its legal period ends.
+        fails. Afterwards its events are kept for it only as its state says: while it is open, and
+        once closed until its legal period ends. Files attached to it are still kept.
       </p>
     </div>
   );

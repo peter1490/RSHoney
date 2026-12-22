@@ -9,7 +9,7 @@ page nor a reason.
 not say that every role may use it there: the API decides, and the page says why when it cannot.
 A call inside a shared hook counts for every page that uses the hook.
 
-304 operations: 274 reached from a page, 30 without one.
+308 operations: 278 reached from a page, 30 without one.
 
 ## actors
 
@@ -29,44 +29,46 @@ A call inside a shared hook counts for every page that uses the hook.
 
 ## admin
 
-| Operation            | Request                                   | Page                                                            |
-| -------------------- | ----------------------------------------- | --------------------------------------------------------------- |
-| `addLicence`         | `POST /api/v1/admin/licences`             | `/admin/licences`                                               |
-| `approveAdminChange` | `POST /api/v1/admin/changes/{id}/approve` | `/admin/changes/:id`                                            |
-| `cancelAdminChange`  | `POST /api/v1/admin/changes/{id}/cancel`  | `/admin/changes/:id`                                            |
-| `createApiKey`       | `POST /api/v1/admin/api-keys`             | `/admin/api-keys`                                               |
-| `createGrant`        | `POST /api/v1/admin/grants`               | `/admin/grants`                                                 |
-| `createIntegration`  | `POST /api/v1/admin/integrations`         | `/admin/integrations`, `/admin/integrations/:id`                |
-| `deleteIntegration`  | `DELETE /api/v1/admin/integrations/{id}`  | `/admin/integrations/:id`                                       |
-| `deleteLicence`      | `DELETE /api/v1/admin/licences/{id}`      | `/admin/licences/:id`                                           |
-| `executeAdminChange` | `POST /api/v1/admin/changes/{id}/execute` | `/admin/changes/:id`                                            |
-| `getAdminChange`     | `GET /api/v1/admin/changes/{id}`          | `/admin/changes/:id`                                            |
-| `getApiKey`          | `GET /api/v1/admin/api-keys/{id}`         | `/admin/api-keys/:id`                                           |
-| `getAuditRecord`     | `GET /api/v1/admin/audit/{id}`            | `/admin/audit/:id`                                              |
-| `getBackup`          | `GET /api/v1/admin/backups/{id}`          | `/admin/backups/:id`                                            |
-| `getGrant`           | `GET /api/v1/admin/grants/{id}`           | `/admin/grants/:id`                                             |
-| `getIntegration`     | `GET /api/v1/admin/integrations/{id}`     | `/admin/changes/:id`, `/admin/integrations/:id`                 |
-| `getLicence`         | `GET /api/v1/admin/licences/{id}`         | `/admin/licences/:id`                                           |
-| `getRetention`       | `GET /api/v1/admin/retention`             | `/admin/changes/:id`, `/admin/retention`                        |
-| `getSsoSettings`     | `GET /api/v1/admin/sso`                   | `/admin/changes`, `/admin/changes/:id`, `/admin/sso`            |
-| `listAdminChanges`   | `GET /api/v1/admin/changes`               | `/admin/changes`                                                |
-| `listApiKeys`        | `GET /api/v1/admin/api-keys`              | `/admin/api-keys`                                               |
-| `listAuditRecords`   | `GET /api/v1/admin/audit`                 | `/admin/audit`                                                  |
-| `listBackups`        | `GET /api/v1/admin/backups`               | `/admin/backups`                                                |
-| `listGrants`         | `GET /api/v1/admin/grants`                | `/admin/grants`                                                 |
-| `listIntegrations`   | `GET /api/v1/admin/integrations`          | `/admin/integrations`                                           |
-| `listLicences`       | `GET /api/v1/admin/licences`              | `/admin/licences`                                               |
-| `listQuarantines`    | `GET /api/v1/admin/quarantines`           | `/admin/maintenance`                                            |
-| `rebuildRollups`     | `POST /api/v1/admin/rollups/rebuild`      | `/admin/maintenance`                                            |
-| `rejectAdminChange`  | `POST /api/v1/admin/changes/{id}/reject`  | `/admin/changes/:id`                                            |
-| `replaceIntegration` | `PUT /api/v1/admin/integrations/{id}`     | `/admin/integrations`, `/admin/integrations/:id`                |
-| `replaceLicence`     | `PUT /api/v1/admin/licences/{id}`         | `/admin/licences/:id`                                           |
-| `replaceRetention`   | `PUT /api/v1/admin/retention`             | `/admin/retention`                                              |
-| `requestAdminChange` | `POST /api/v1/admin/changes`              | `/admin/changes`, `/admin/integrations/:id`, `/admin/retention` |
-| `resealSecrets`      | `POST /api/v1/admin/secrets/reseal`       | `/admin/maintenance`                                            |
-| `revokeApiKey`       | `DELETE /api/v1/admin/api-keys/{id}`      | `/admin/api-keys/:id`                                           |
-| `revokeGrant`        | `DELETE /api/v1/admin/grants/{id}`        | `/admin/grants/:id`                                             |
-| `startBackup`        | `POST /api/v1/admin/backups`              | `/admin/backups`                                                |
+| Operation              | Request                                                       | Page                                                                          |
+| ---------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `addLicence`           | `POST /api/v1/admin/licences`                                 | `/admin/licences`                                                             |
+| `approveAdminChange`   | `POST /api/v1/admin/changes/{id}/approve`                     | `/admin/changes/:id`                                                          |
+| `cancelAdminChange`    | `POST /api/v1/admin/changes/{id}/cancel`                      | `/admin/changes/:id`                                                          |
+| `createApiKey`         | `POST /api/v1/admin/api-keys`                                 | `/admin/api-keys`                                                             |
+| `createGrant`          | `POST /api/v1/admin/grants`                                   | `/admin/grants`                                                               |
+| `createIntegration`    | `POST /api/v1/admin/integrations`                             | `/admin/integrations`, `/admin/integrations/:id`                              |
+| `deleteIntegration`    | `DELETE /api/v1/admin/integrations/{id}`                      | `/admin/integrations/:id`                                                     |
+| `deleteLicence`        | `DELETE /api/v1/admin/licences/{id}`                          | `/admin/licences/:id`                                                         |
+| `executeAdminChange`   | `POST /api/v1/admin/changes/{id}/execute`                     | `/admin/changes/:id`                                                          |
+| `getAdminChange`       | `GET /api/v1/admin/changes/{id}`                              | `/admin/changes/:id`                                                          |
+| `getApiKey`            | `GET /api/v1/admin/api-keys/{id}`                             | `/admin/api-keys/:id`                                                         |
+| `getAuditRecord`       | `GET /api/v1/admin/audit/{id}`                                | `/admin/audit/:id`                                                            |
+| `getBackup`            | `GET /api/v1/admin/backups/{id}`                              | `/admin/backups/:id`                                                          |
+| `getGrant`             | `GET /api/v1/admin/grants/{id}`                               | `/admin/grants/:id`                                                           |
+| `getIntegration`       | `GET /api/v1/admin/integrations/{id}`                         | `/admin/changes/:id`, `/admin/integrations/:id`                               |
+| `getLicence`           | `GET /api/v1/admin/licences/{id}`                             | `/admin/licences/:id`                                                         |
+| `getRetention`         | `GET /api/v1/admin/retention`                                 | `/admin/changes/:id`, `/admin/retention`                                      |
+| `getSsoSettings`       | `GET /api/v1/admin/sso`                                       | `/admin/changes`, `/admin/changes/:id`, `/admin/sso`                          |
+| `listAdminChanges`     | `GET /api/v1/admin/changes`                                   | `/admin/changes`                                                              |
+| `listApiKeys`          | `GET /api/v1/admin/api-keys`                                  | `/admin/api-keys`                                                             |
+| `listAuditRecords`     | `GET /api/v1/admin/audit`                                     | `/admin/audit`, `/admin/integrations/:id`                                     |
+| `listBackups`          | `GET /api/v1/admin/backups`                                   | `/admin/backups`                                                              |
+| `listGrants`           | `GET /api/v1/admin/grants`                                    | `/admin/grants`                                                               |
+| `listIntegrations`     | `GET /api/v1/admin/integrations`                              | `/admin/integrations`                                                         |
+| `listLicences`         | `GET /api/v1/admin/licences`                                  | `/admin/licences`                                                             |
+| `listQuarantines`      | `GET /api/v1/admin/quarantines`                               | `/admin/maintenance`                                                          |
+| `previewRetention`     | `GET /api/v1/admin/retention/preview`                         | `/admin/changes/:id`, `/admin/retention`                                      |
+| `rebuildRollups`       | `POST /api/v1/admin/rollups/rebuild`                          | `/admin/maintenance`                                                          |
+| `rejectAdminChange`    | `POST /api/v1/admin/changes/{id}/reject`                      | `/admin/changes/:id`                                                          |
+| `replaceIntegration`   | `PUT /api/v1/admin/integrations/{id}`                         | `/admin/integrations`, `/admin/integrations/:id`                              |
+| `replaceLicence`       | `PUT /api/v1/admin/licences/{id}`                             | `/admin/licences/:id`                                                         |
+| `replaceRetention`     | `PUT /api/v1/admin/retention`                                 | `/admin/retention`                                                            |
+| `requestAdminChange`   | `POST /api/v1/admin/changes`                                  | `/admin/changes`, `/admin/integrations/:id`, `/admin/retention`, `/cases/:id` |
+| `resealSecrets`        | `POST /api/v1/admin/secrets/reseal`                           | `/admin/maintenance`                                                          |
+| `resetAuditForwarding` | `POST /api/v1/admin/integrations/{id}/audit-forwarding/reset` | `/admin/integrations/:id`                                                     |
+| `revokeApiKey`         | `DELETE /api/v1/admin/api-keys/{id}`                          | `/admin/api-keys/:id`                                                         |
+| `revokeGrant`          | `DELETE /api/v1/admin/grants/{id}`                            | `/admin/grants/:id`                                                           |
+| `startBackup`          | `POST /api/v1/admin/backups`                                  | `/admin/backups`                                                              |
 
 ## approvals
 
@@ -99,19 +101,26 @@ A call inside a shared hook counts for every page that uses the hook.
 | `assistLookupAddress`   | `GET /api/v1/assist/addresses/{ip}`  | None: Compact, audited reads for the SOC assistants (docs/05 §5, MCP). A person searches sessions by `source.ip` and reads Actors. |
 | `assistSearchSessions`  | `GET /api/v1/assist/sessions`        | None: Compact, audited reads for the SOC assistants (docs/05 §5, MCP). A person uses the session search.                           |
 
+## capabilities
+
+| Operation          | Request                    | Page                               |
+| ------------------ | -------------------------- | ---------------------------------- |
+| `listCapabilities` | `GET /api/v1/capabilities` | every page (the application shell) |
+
 ## cases
 
-| Operation                 | Request                                               | Page                             |
-| ------------------------- | ----------------------------------------------------- | -------------------------------- |
-| `addCaseItem`             | `POST /api/v1/cases/{id}/items`                       | `/cases`, `/cases/:id`           |
-| `createCase`              | `POST /api/v1/cases`                                  | `/cases`                         |
-| `exportCaseEvidence`      | `POST /api/v1/cases/{id}/evidence-exports`            | `/cases/:id`                     |
-| `getCase`                 | `GET /api/v1/cases/{id}`                              | `/cases/:id`                     |
-| `getCaseEvidenceExport`   | `GET /api/v1/cases/{id}/evidence-exports/{export_id}` | `/cases/:id`                     |
-| `listCaseEvidenceExports` | `GET /api/v1/cases/{id}/evidence-exports`             | `/cases/:id`                     |
-| `listCases`               | `GET /api/v1/cases`                                   | `/alerting/alerts/:id`, `/cases` |
-| `syncCase`                | `POST /api/v1/cases/{id}/sync`                        | `/cases/:id`                     |
-| `updateCase`              | `PATCH /api/v1/cases/{id}`                            | `/cases/:id`                     |
+| Operation                 | Request                                               | Page                               |
+| ------------------------- | ----------------------------------------------------- | ---------------------------------- |
+| `addCaseItem`             | `POST /api/v1/cases/{id}/items`                       | `/cases`, `/cases/:id`             |
+| `createCase`              | `POST /api/v1/cases`                                  | `/cases`                           |
+| `exportCaseEvidence`      | `POST /api/v1/cases/{id}/evidence-exports`            | `/cases/:id`                       |
+| `getCase`                 | `GET /api/v1/cases/{id}`                              | `/admin/changes/:id`, `/cases/:id` |
+| `getCaseEvidenceExport`   | `GET /api/v1/cases/{id}/evidence-exports/{export_id}` | `/cases/:id`                       |
+| `holdCase`                | `POST /api/v1/cases/{id}/legal-hold`                  | `/cases/:id`                       |
+| `listCaseEvidenceExports` | `GET /api/v1/cases/{id}/evidence-exports`             | `/cases/:id`                       |
+| `listCases`               | `GET /api/v1/cases`                                   | `/alerting/alerts/:id`, `/cases`   |
+| `syncCase`                | `POST /api/v1/cases/{id}/sync`                        | `/cases/:id`                       |
+| `updateCase`              | `PATCH /api/v1/cases/{id}`                            | `/cases/:id`                       |
 
 ## credentials
 

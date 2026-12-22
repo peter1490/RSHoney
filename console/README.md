@@ -129,12 +129,17 @@ neither, when a reason is stale, or when the file is out of date: run `npm run c
 
 ## When the server cannot do something (`501 not_configured`)
 
-The API answers `501 not_configured` when no adapter is behind an action. Nothing was done. The
-console learns this from the answer and keeps it until the page is reloaded, per operation and,
-where only part of one is refused, per part (`src/api/notConfigured.ts`). The action is then
-disabled, with the server's own words. No success is shown, and a list that cannot be read says
-so instead of showing no rows. In development and tests, `createMockTransportFrom({ unconfigured })`
-takes capabilities away (`src/api/mock/capabilities.ts`).
+The API answers `501 not_configured` when no adapter is behind an action. Nothing was done. It
+also lists the capabilities it has not got (`listCapabilities`), with the operations each one
+refuses. The console reads that list once per session (`src/app/shell/useCapabilityList.ts`) and
+disables those actions, or the request variants named, before the first try, with the server's
+own words. A `501` for something the list does not name is kept until the page is reloaded and
+makes the console read the list again (`src/api/notConfigured.ts`). If the list cannot be read,
+the first `501` tells, as before. Not configured is shown as neither "no permission" nor "no
+data": no success is shown, and a list that cannot be read says so instead of showing no rows. In
+development and tests, `createMockTransportFrom({ unconfigured })` takes capabilities away
+(`src/api/mock/capabilities.ts`); a test compares its table with the server's
+`crates/rsh-api/src/inventory.rs`.
 
 ## When the answer to a change is lost
 
@@ -177,7 +182,10 @@ Verified by tests in this directory:
   escapes) render as text in every session tab and in search results; pivots quote values.
 - Production guard (`tooling/productionGuard.test.ts`) and a clean production bundle.
 - Every operation of the contract has a page or a written reason (`src/app/coverage.test.ts`).
-- `not_configured` disables the action and shows neither a success nor an empty list.
+- `not_configured` disables the action and shows neither a success nor an empty list, with and
+  without the capability list. The mock's capability table matches the server's source.
+- Retention, legal holds, evidence of alerts and audit forwarding: the sentences of those pages
+  are tested on mocks written from the handlers.
 - A kill switch is shown in force only when every listed node confirms it in a current
   reading; node words the console does not know are shown as they are and counted as not
   applied. After a release is executed, the approval page shows what the switch says.
@@ -225,6 +233,8 @@ captured from a reference system`). Documentation address ranges only, `.example
   puts back, whether an address makes a decoy Internet-facing, and the template preview.
 - `COVERAGE.md` is read from the source, not from a browser. A call inside a shared hook counts
   for every page that uses the hook, and it does not say which roles may use it there.
+- Retention preview, legal holds, evidence of alerts, audit forwarding and the capability list:
+  written from the handlers and tested on mocks, not against a running server, store or SIEM.
 - Node content reports, leaving nodes, refused configurations, the lab's jobs, keys and
   results: tested on mocks written from the handlers, not against a running server, farm node or
   lab worker.
@@ -233,8 +243,8 @@ captured from a reference system`). Documentation address ranges only, `.example
 
 ## Known gaps
 
-- Retention preview, legal holds, audit forwarding and `listCapabilities` are not in this
-  contract round: the console has no page for them.
+- The server does not say why retention is not enforced (only its log does), nor who accepted a
+  break of the audit log outside the audit records: the console shows what it can read.
 - Silent renewal after a reload needs the deployed CSP to allow it: `frame-src` for the
   identity provider's origin, and `frame-ancestors 'self'` on `/oidc-callback.html`
   (`deploy/docker/console/sws.toml` sends `default-src 'none'` and `frame-ancestors 'none'`).
