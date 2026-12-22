@@ -5190,6 +5190,80 @@
         ],
         "type": "object"
       },
+      "BundleUpload": {
+        "additionalProperties": false,
+        "description": "The files of a profile bundle, by their path inside it (`/` separated), base64.",
+        "properties": {
+          "files": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "`manifest.yaml`, `profile.yaml`, `blobs/<sha256>`…",
+            "type": "object"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "type": "object"
+      },
+      "BundleUploaded": {
+        "description": "An accepted upload.",
+        "properties": {
+          "bundle_sha256": {
+            "$ref": "#/components/schemas/Sha256Digest",
+            "description": "SHA-256 of `manifest.yaml`."
+          },
+          "bytes": {
+            "description": "Their size.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "files": {
+            "description": "Files stored.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "profile": {
+            "$ref": "#/components/schemas/ProfileRef",
+            "description": "Profile at a version."
+          },
+          "publication": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PublicationSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The publication that carries the release to the nodes, when a deployed decoy uses it."
+          },
+          "publication_error": {
+            "description": "Why that publication failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signature_key_id": {
+            "description": "Key id of `signature.yaml`, when the bundle has one. The nodes check the signature.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "profile",
+          "bundle_sha256",
+          "files",
+          "bytes"
+        ],
+        "type": "object"
+      },
       "BurnStatus": {
         "description": "Burn status of a decoy.\n\n* `burned`: Marked burned, or tagged as a honeypot in public.\n* `suspected`: Traffic dropped to scanners only.\n* `quiet`: No session for a while.\n* `ok`: Nothing unusual.\n* `not_exposed`: Not exposed (draft, approved, paused, retiring, retired).",
         "enum": [
@@ -6795,6 +6869,28 @@
         ],
         "type": "object"
       },
+      "CatalogueItemKind": {
+        "description": "A kind of delivered content.",
+        "oneOf": [
+          {
+            "const": "catalogue",
+            "description": "The catalogue itself."
+          },
+          {
+            "const": "persona",
+            "description": "A persona."
+          },
+          {
+            "const": "release",
+            "description": "A profile release."
+          },
+          {
+            "const": "world",
+            "description": "A world."
+          }
+        ],
+        "type": "string"
+      },
       "CertificateSpec": {
         "additionalProperties": false,
         "description": "A certificate the host presents: a reference to an existing one, or template parameters for\nthe certificate factory.",
@@ -7499,6 +7595,48 @@
         ],
         "type": "string"
       },
+      "ContentFailure": {
+        "description": "Why a node does not hold content it was told about.",
+        "oneOf": [
+          {
+            "const": "unreachable",
+            "description": "The control plane did not answer."
+          },
+          {
+            "const": "missing",
+            "description": "The control plane does not have the object."
+          },
+          {
+            "const": "mismatch",
+            "description": "The bytes are not the ones named."
+          },
+          {
+            "const": "unsigned",
+            "description": "A required signature is absent."
+          },
+          {
+            "const": "bad_signature",
+            "description": "The signature does not verify."
+          },
+          {
+            "const": "invalid",
+            "description": "Refused by the checks a local file passes."
+          },
+          {
+            "const": "too_large",
+            "description": "Over a size limit."
+          },
+          {
+            "const": "outdated",
+            "description": "Older than what the node accepted before."
+          },
+          {
+            "const": "storage",
+            "description": "The node could not write it."
+          }
+        ],
+        "type": "string"
+      },
       "ContentJob": {
         "additionalProperties": false,
         "description": "A queued content-generation job (generation, freeze, builder check).",
@@ -7637,6 +7775,29 @@
         ],
         "type": "string"
       },
+      "ContentProblem": {
+        "description": "Content the node was told about and does not hold.",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ContentFailure",
+            "description": "What happened."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/CatalogueItemKind",
+            "description": "Kind of content."
+          },
+          "name": {
+            "description": "Persona id, profile reference or world id; empty for the catalogue.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "name",
+          "code"
+        ],
+        "type": "object"
+      },
       "ContentRoot": {
         "additionalProperties": false,
         "description": "A content root: where the host's served or browsable content comes from.",
@@ -7662,6 +7823,20 @@
           "source"
         ],
         "type": "object"
+      },
+      "ContentSource": {
+        "description": "Where a node got a release from.",
+        "oneOf": [
+          {
+            "const": "delivered",
+            "description": "From the control plane, through the signed catalogue."
+          },
+          {
+            "const": "local",
+            "description": "From a file on the node."
+          }
+        ],
+        "type": "string"
       },
       "ContentVolumes": {
         "additionalProperties": false,
@@ -9073,6 +9248,38 @@
           "decoy"
         ],
         "type": "object"
+      },
+      "DecoyFailure": {
+        "description": "A decoy the node could not build as published.",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/DecoyFailureCode",
+            "description": "What happened."
+          },
+          "decoy": {
+            "$ref": "#/components/schemas/DecoyId",
+            "description": "The decoy."
+          }
+        },
+        "required": [
+          "decoy",
+          "code"
+        ],
+        "type": "object"
+      },
+      "DecoyFailureCode": {
+        "description": "Why a decoy of the node is not built from the published state.",
+        "oneOf": [
+          {
+            "const": "content_unavailable",
+            "description": "A persona or release it needs is not on the node."
+          },
+          {
+            "const": "build_failed",
+            "description": "Building it failed (see the node's log)."
+          }
+        ],
+        "type": "string"
       },
       "DecoyHealth": {
         "additionalProperties": false,
@@ -19835,6 +20042,29 @@
         ],
         "type": "string"
       },
+      "NodeContent": {
+        "description": "What a farm node last reported.",
+        "properties": {
+          "node": {
+            "description": "Farm node.",
+            "type": "string"
+          },
+          "report": {
+            "$ref": "#/components/schemas/NodeReport",
+            "description": "What it said."
+          },
+          "reported_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When."
+          }
+        },
+        "required": [
+          "node",
+          "reported_at",
+          "report"
+        ],
+        "type": "object"
+      },
       "NodeCredentialId": {
         "description": "NodeCredential identifier: `ncr_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^ncr_[0-7][0-9a-hjkmnp-tv-z]{25}$",
@@ -19946,6 +20176,17 @@
       "NodeHealth": {
         "description": "Health of one node.",
         "properties": {
+          "content": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NodeContent"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Farm nodes: the releases the node says it runs, and what it could not get."
+          },
           "group": {
             "description": "Sensor group (sensors).",
             "type": [
@@ -20063,6 +20304,54 @@
             "type": "object"
           }
         ]
+      },
+      "NodeReport": {
+        "description": "What a node says it runs.",
+        "properties": {
+          "catalogue_generation": {
+            "description": "Generation of the catalogue held.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "desired_generation": {
+            "description": "Generation of the desired state applied.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failed": {
+            "default": [],
+            "description": "Decoys not built as published.",
+            "items": {
+              "$ref": "#/components/schemas/DecoyFailure"
+            },
+            "type": "array"
+          },
+          "problems": {
+            "default": [],
+            "description": "Content the node does not hold.",
+            "items": {
+              "$ref": "#/components/schemas/ContentProblem"
+            },
+            "type": "array"
+          },
+          "releases": {
+            "default": [],
+            "description": "Releases in use.",
+            "items": {
+              "$ref": "#/components/schemas/ReleaseInUse"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
       },
       "NodeState": {
         "description": "State of a sensor or farm node.",
@@ -23317,6 +23606,37 @@
           "withdrawn"
         ],
         "type": "string"
+      },
+      "ReleaseInUse": {
+        "description": "One release the node runs.",
+        "properties": {
+          "bundle_sha256": {
+            "$ref": "#/components/schemas/Sha256Digest",
+            "description": "SHA-256 of the manifest of the bundle in use."
+          },
+          "decoys": {
+            "description": "The decoys that run it.",
+            "items": {
+              "$ref": "#/components/schemas/DecoyId"
+            },
+            "type": "array"
+          },
+          "profile": {
+            "$ref": "#/components/schemas/ProfileRef",
+            "description": "Profile at a version."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ContentSource",
+            "description": "Where it came from."
+          }
+        },
+        "required": [
+          "profile",
+          "bundle_sha256",
+          "source",
+          "decoys"
+        ],
+        "type": "object"
       },
       "RemoteCase": {
         "description": "The state of a case in the external case tool.",
@@ -76139,6 +76459,171 @@
         "x-rsh-implemented": true
       }
     },
+    "/api/v1/nodes/catalogue": {
+      "get": {
+        "description": "Farm nodes only. It names personas and profile releases by content hash, with the generation of the desired state published with it. Supports `If-None-Match` with the returned `ETag`.\n\nNode credential (`rshn_…`) only.",
+        "operationId": "pullNodeCatalogue",
+        "parameters": [
+          {
+            "description": "ETag of the copy the node holds.",
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedDocument"
+                }
+              }
+            },
+            "description": "The signed document (`rshoney.node-catalogue.v1`).",
+            "headers": {
+              "ETag": {
+                "description": "Entity tag of the returned revision; send it in If-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: the node's copy is current."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "nodeCredential": []
+          }
+        ],
+        "summary": "Node pull: the signed catalogue of what the desired state refers to",
+        "tags": [
+          "fleet"
+        ],
+        "x-rsh-access": {
+          "kind": "node",
+          "permissions": []
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
     "/api/v1/nodes/desired-state": {
       "get": {
         "description": "Supports `If-None-Match` with the returned `ETag` (304 when unchanged).\n\nNode credential (`rshn_…`) only.",
@@ -76463,6 +76948,348 @@
           "rate_limited",
           "internal",
           "unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/nodes/objects/{sha256}": {
+      "get": {
+        "description": "Farm nodes only: the JSON of a persona, or a file of a profile release, by the SHA-256 of its bytes. Only objects of the published catalogue are served.\n\nNode credential (`rshn_…`) only.",
+        "operationId": "pullNodeObject",
+        "parameters": [
+          {
+            "description": "SHA-256 of the object, lower-case hex.",
+            "in": "path",
+            "name": "sha256",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "The bytes."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "nodeCredential": []
+          }
+        ],
+        "summary": "Node pull: one object the catalogue names",
+        "tags": [
+          "fleet"
+        ],
+        "x-rsh-access": {
+          "kind": "node",
+          "permissions": []
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/nodes/report": {
+      "post": {
+        "description": "Farm nodes only. Codes, identifiers and hashes; no free text.\n\nNode credential (`rshn_…`) only.",
+        "operationId": "reportNodeContent",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NodeReport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Recorded."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "nodeCredential": []
+          }
+        ],
+        "summary": "Node report: the releases a farm node runs and what it could not get",
+        "tags": [
+          "fleet"
+        ],
+        "x-rsh-access": {
+          "kind": "node",
+          "permissions": []
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
           "overloaded",
           "timeout"
         ],
@@ -77936,7 +78763,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "The desired state names the persona only. Nodes read its content from their own files, so a change here does not reach a decoy that runs.\n\nRequires `deception.manage` (deception, admin).",
+        "description": "A persona that a deployed decoy uses goes to the farm nodes through the signed node catalogue, and they rebuild the decoys that use it. A node with a file-based desired state reads its own files.\n\nRequires `deception.manage` (deception, admin).",
         "operationId": "createPersona",
         "requestBody": {
           "content": {
@@ -78522,7 +79349,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "The desired state names the persona only. Nodes read its content from their own files, so a change here does not reach a decoy that runs.\n\nRequires `deception.manage` (deception, admin).",
+        "description": "A persona that a deployed decoy uses goes to the farm nodes through the signed node catalogue, and they rebuild the decoys that use it. A node with a file-based desired state reads its own files.\n\nRequires `deception.manage` (deception, admin).",
         "operationId": "replacePersona",
         "parameters": [
           {
@@ -79391,7 +80218,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "A record of the version. Nodes read bundles from their own files: registering one here installs it nowhere.\n\nRequires `deception.manage` (deception, admin).",
+        "description": "A record of the version. Farm nodes get the bundle once it is uploaded (`uploadProfileBundle`) and a deployed decoy uses the version; without an upload they read their own files.\n\nRequires `deception.manage` (deception, admin).",
         "operationId": "registerProfileVersion",
         "requestBody": {
           "content": {
@@ -79977,7 +80804,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "A record of the version. Nodes read bundles from their own files: registering one here installs it nowhere.\n\nRequires `deception.manage` (deception, admin).",
+        "description": "A record of the version. Farm nodes get the bundle once it is uploaded (`uploadProfileBundle`) and a deployed decoy uses the version; without an upload they read their own files.\n\nRequires `deception.manage` (deception, admin).",
         "operationId": "replaceProfileVersion",
         "parameters": [
           {
@@ -80228,6 +81055,220 @@
           "approval_required",
           "precondition_failed",
           "precondition_required",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/profile-versions/{id}/bundle": {
+      "put": {
+        "description": "The files of the bundle, base64, by their path inside it. `manifest.yaml` must be the registered `bundle_sha256`. The farm nodes pull it through the catalogue and check the signature and their own gate before they use it.\n\nRequires `deception.manage` (deception, admin).",
+        "operationId": "uploadProfileBundle",
+        "parameters": [
+          {
+            "description": "`name@version`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BundleUpload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BundleUploaded"
+                }
+              }
+            },
+            "description": "Stored."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`, `policy_violation`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Upload the bundle of a registered profile version",
+        "tags": [
+          "fleet"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "deception.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "policy_violation",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
           "rate_limited",
           "internal",
           "audit_missing",

@@ -1,0 +1,558 @@
+//! What a farm node pulls besides the desired state: the signed node catalogue, the content it
+//! names (personas and the files of profile releases) and the report the node sends back. The
+//! control plane never connects to a node (docs/02 §2). Wire format and refusal rules: the
+//! `rsh-core` README.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{FromRequest, Request};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
+use http::{HeaderMap, StatusCode, header};
+use http_body_util::{BodyExt, LengthLimitError, Limited};
+use rsh_core::fleet::catalogue::{
+    MAX_ENTRIES, MAX_MANIFEST_BYTES, MAX_PERSONA_BYTES, MAX_SIGNATURE_BYTES, NodeCatalogue,
+    NodeReport, ObjectRef, PersonaEntry, ReleaseEntry,
+};
+use rsh_core::fleet::signing::SignedDocument;
+use rsh_core::fleet::{DesiredState, FarmNode, NodeState};
+use rsh_core::persona::Persona;
+use rsh_core::ports::ObjectStore;
+use rsh_core::ports::memory::MemoryObjectStore;
+use rsh_core::{PersonaId, ProfileRef, Sha256Digest, Timestamp};
+use rsh_profile::{Bundle, LoadOptions, SignatureStatus};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::model::{ProfileVersion, ReleaseChannel};
+use super::state::{self, PublicationSummary};
+use super::{doc_response, exposure};
+use crate::app::{ApiJson, ApiPath, AppState, Ctx, parse_json};
+use crate::audit::AuditEvent;
+use crate::auth::node::NodeRef;
+use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
+use crate::modules::shared::{load, repo_of};
+use crate::store::Repository;
+
+/// An unchanged node report is written again after this long.
+const REPORT_REFRESH: Duration = Duration::from_secs(60);
+/// Diagnostics of a refused bundle given back to the caller.
+const MAX_DIAGNOSTICS: usize = 20;
+/// Most node reports read at once.
+const SCAN: usize = 100_000;
+
+/// Holds the files of uploaded profile bundles by content hash (the profiles bucket).
+pub struct BundleObjects(pub Arc<dyn ObjectStore>);
+
+impl BundleObjects {
+    /// In memory (tests and development).
+    pub fn memory() -> Self {
+        Self(Arc::new(MemoryObjectStore::default()))
+    }
+}
+
+/// Limits of a bundle upload.
+#[derive(Clone, Copy, Debug)]
+pub struct BundleLimits {
+    /// Largest request body.
+    pub body_bytes: usize,
+    /// Largest sum of the decoded files.
+    pub total_bytes: u64,
+    /// Largest decoded file.
+    pub file_bytes: usize,
+    /// Most files.
+    pub files: usize,
+}
+
+impl Default for BundleLimits {
+    fn default() -> Self {
+        Self {
+            body_bytes: 32 << 20,
+            total_bytes: 24 << 20,
+            file_bytes: 16 << 20,
+            files: 2_000,
+        }
+    }
+}
+
+/// The files of an uploaded release.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BundleRelease {
+    /// Profile at a version.
+    pub profile: ProfileRef,
+    /// `manifest.yaml`.
+    pub manifest: ObjectRef,
+    /// `signature.yaml`, if the bundle has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<ObjectRef>,
+    /// Every other file.
+    pub files: Vec<ObjectRef>,
+    /// When.
+    pub uploaded_at: Timestamp,
+    /// By whom.
+    pub uploaded_by: String,
+}
+
+/// What a farm node last reported.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeContent {
+    /// Farm node.
+    pub node: String,
+    /// When.
+    pub reported_at: Timestamp,
+    /// What it said.
+    pub report: NodeReport,
+}
+
+/// The JSON of a persona as a node receives it; the catalogue names its hash.
+pub fn persona_bytes(p: &Persona) -> Option<Vec<u8>> {
+    serde_json::to_vec(p).ok()
+}
+
+/// What the decoys of `state` refer to and this server can give: personas by the hash of their
+/// JSON, releases whose bundle was uploaded and still matches the registered version. What is
+/// not named is left to the node's own files.
+pub async fn catalogue(ctx: &Ctx, state: &DesiredState) -> Result<NodeCatalogue, ApiError> {
+    let mut out = NodeCatalogue::empty(state.generation, state.issued_at);
+    let personas: BTreeSet<PersonaId> = state.decoys.iter().map(|d| d.persona).collect();
+    let records = repo_of::<Persona>(ctx)?;
+    for id in personas.into_iter().take(MAX_ENTRIES) {
+        let Some(found) = records.get(&id.to_string()).await? else {
+            continue;
+        };
+        let Some(bytes) = persona_bytes(&found.value.spec) else {
+            continue;
+        };
+        let object = ObjectRef::of(&bytes);
+        if object.size > MAX_PERSONA_BYTES {
+            tracing::warn!(persona = %id, "persona too large to deliver; nodes use their files");
+            continue;
+        }
+        out.personas.push(PersonaEntry {
+            id,
+            sha256: object.sha256,
+            size: object.size,
+        });
+    }
+    let refs: BTreeSet<&ProfileRef> = state
+        .decoys
+        .iter()
+        .flat_map(|d| d.profiles.iter().map(|b| &b.profile))
+        .collect();
+    let releases = ctx.port::<dyn Repository<BundleRelease>>()?;
+    let versions = repo_of::<ProfileVersion>(ctx)?;
+    for profile in refs.into_iter().take(MAX_ENTRIES) {
+        let key = profile.to_string();
+        let (Some(release), Some(version)) =
+            (releases.get(&key).await?, versions.get(&key).await?)
+        else {
+            continue;
+        };
+        if version.value.spec.bundle_sha256 != release.value.manifest.sha256 {
+            tracing::warn!(%profile, "uploaded bundle is not the registered one; not delivered");
+            continue;
+        }
+        out.releases.push(ReleaseEntry {
+            profile: profile.clone(),
+            manifest: release.value.manifest,
+            signature: release.value.signature,
+        });
+    }
+    Ok(out)
+}
+
+/// The object `sha` if the published catalogue names it, directly or as a file of one of its
+/// releases.
+async fn object_of_catalogue(ctx: &Ctx, sha: Sha256Digest) -> Result<Option<Bytes>, ApiError> {
+    let Some(catalogue) = state::published_catalogue(ctx).await? else {
+        return Ok(None);
+    };
+    if let Some(p) = catalogue.personas.iter().find(|p| p.sha256 == sha) {
+        let found = repo_of::<Persona>(ctx)?.get(&p.id.to_string()).await?;
+        return Ok(found
+            .and_then(|f| persona_bytes(&f.value.spec))
+            .filter(|b| Sha256Digest::of(b) == sha)
+            .map(Bytes::from));
+    }
+    let mut named = catalogue
+        .releases
+        .iter()
+        .any(|r| r.manifest.sha256 == sha || r.signature.is_some_and(|s| s.sha256 == sha))
+        || catalogue.worlds.iter().any(|w| w.sha256 == sha);
+    if !named {
+        let releases = ctx.port::<dyn Repository<BundleRelease>>()?;
+        for entry in &catalogue.releases {
+            if let Some(r) = releases.get(&entry.profile.to_string()).await?
+                && r.value.files.iter().any(|f| f.sha256 == sha)
+            {
+                named = true;
+                break;
+            }
+        }
+    }
+    if !named {
+        return Ok(None);
+    }
+    let objects = ctx.port::<BundleObjects>()?;
+    objects
+        .0
+        .get(&sha)
+        .await
+        .map_err(|e| ApiError::unavailable().detail(e.to_string()))
+}
+
+/// The farm node making the request; 403 for anything else, and for a retired node.
+pub async fn farm_node(ctx: &Ctx) -> Result<String, ApiError> {
+    let Some(NodeRef::FarmNode { name }) = &ctx.principal().node else {
+        return Err(ApiError::new(ErrorCode::Forbidden));
+    };
+    let retired = repo_of::<FarmNode>(ctx)?
+        .get(name)
+        .await?
+        .is_some_and(|n| n.value.spec.state == NodeState::Retired);
+    if retired {
+        return Err(ApiError::new(ErrorCode::Forbidden));
+    }
+    Ok(name.clone())
+}
+
+/// `GET /api/v1/nodes/catalogue`.
+pub async fn pull_catalogue(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
+    farm_node(&ctx).await?;
+    let doc: SignedDocument = state::catalogue_document(&ctx).await?;
+    Ok(doc_response(&headers, &doc))
+}
+
+/// `GET /api/v1/nodes/objects/{sha256}`.
+pub async fn pull_object(ctx: Ctx, ApiPath(sha): ApiPath<String>) -> Result<Response, ApiError> {
+    farm_node(&ctx).await?;
+    let sha = Sha256Digest::parse(&sha).map_err(|_| ApiError::not_found("object"))?;
+    let bytes = object_of_catalogue(&ctx, sha)
+        .await?
+        .ok_or_else(|| ApiError::not_found("object"))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// `POST /api/v1/nodes/report`.
+pub async fn post_report(
+    ctx: Ctx,
+    ApiJson(report): ApiJson<NodeReport>,
+) -> Result<Response, ApiError> {
+    let node = farm_node(&ctx).await?;
+    report
+        .check()
+        .map_err(|e| ApiError::invalid_field("report", e.to_string()))?;
+    // A node sends a report when it changes (and rarely otherwise), so each one is recorded.
+    ctx.audit_write(
+        AuditEvent::object("node_release_report", &node)
+            .action("nodes.content.report")
+            .detail(json!({
+                "desired_generation": report.desired_generation,
+                "catalogue_generation": report.catalogue_generation,
+                "releases": report.releases.len(),
+                "problems": report.problems.len(),
+                "failed": report.failed.len(),
+            })),
+    )
+    .await?;
+    let repo = ctx.port::<dyn Repository<NodeContent>>()?;
+    let current = repo.get(&node).await?;
+    let now = ctx.now();
+    let same = current.as_ref().is_some_and(|c| {
+        c.value.report == report
+            && now
+                .duration_since(c.value.reported_at)
+                .is_some_and(|d| d < REPORT_REFRESH)
+    });
+    if !same {
+        let next = NodeContent {
+            node: node.clone(),
+            reported_at: now,
+            report,
+        };
+        match current {
+            Some(c) => repo.update(&node, c.revision, next).await?,
+            None => repo.insert(&node, next).await?,
+        };
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// What the farm nodes last reported, by node.
+pub async fn reports(ctx: &Ctx) -> Result<BTreeMap<String, NodeContent>, ApiError> {
+    Ok(ctx
+        .port::<dyn Repository<NodeContent>>()?
+        .scan(SCAN)
+        .await?
+        .into_iter()
+        .map(|(k, v)| (k, v.value))
+        .collect())
+}
+
+/// The files of a profile bundle, by their path inside it (`/` separated), base64.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BundleUpload {
+    /// `manifest.yaml`, `profile.yaml`, `blobs/<sha256>`…
+    pub files: BTreeMap<String, String>,
+}
+
+/// An accepted upload.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BundleUploaded {
+    /// Profile at a version.
+    pub profile: ProfileRef,
+    /// SHA-256 of `manifest.yaml`.
+    pub bundle_sha256: Sha256Digest,
+    /// Files stored.
+    pub files: usize,
+    /// Their size.
+    pub bytes: u64,
+    /// Key id of `signature.yaml`, when the bundle has one. The nodes check the signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_key_id: Option<String>,
+    /// The publication that carries the release to the nodes, when a deployed decoy uses it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication: Option<PublicationSummary>,
+    /// Why that publication failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication_error: Option<String>,
+}
+
+/// The JSON body of an upload, bounded by [`BundleLimits`] rather than by the API's usual
+/// body limit.
+pub struct BundleBody(pub BundleUpload);
+
+impl FromRequest<AppState> for BundleBody {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &AppState) -> Result<Self, ApiError> {
+        let limit = state
+            .port::<BundleLimits>()
+            .ok_or_else(ApiError::internal)?
+            .body_bytes;
+        let json_body = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+        if !json_body {
+            return Err(ApiError::new(ErrorCode::UnsupportedMediaType)
+                .detail("send the body as application/json"));
+        }
+        let bytes = match Limited::new(req.into_body(), limit).collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(e) if e.is::<LengthLimitError>() => {
+                return Err(ApiError::new(ErrorCode::PayloadTooLarge));
+            }
+            Err(_) => {
+                return Err(
+                    ApiError::new(ErrorCode::BadRequest).detail("the body could not be read")
+                );
+            }
+        };
+        parse_json(&bytes).map(BundleBody)
+    }
+}
+
+fn refused(path: &str, message: impl Into<String>) -> ApiError {
+    ApiError::new(ErrorCode::ValidationFailed)
+        .fields([FieldProblem::new(Location::Body, path, message.into())])
+}
+
+/// The decoded files, within `limits`.
+fn decode(
+    upload: BundleUpload,
+    limits: &BundleLimits,
+) -> Result<BTreeMap<String, Bytes>, ApiError> {
+    if upload.files.len() > limits.files {
+        return Err(refused("files", format!("more than {} files", limits.files)));
+    }
+    let mut out = BTreeMap::new();
+    let mut total = 0u64;
+    for (path, encoded) in upload.files {
+        if encoded.len() / 4 > limits.file_bytes / 3 + 1 {
+            return Err(refused("files", format!("`{path}` is too large")));
+        }
+        let data = STANDARD
+            .decode(encoded.as_bytes())
+            .map_err(|_| refused("files", format!("`{path}` is not base64")))?;
+        total = total.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+        if data.len() > limits.file_bytes || total > limits.total_bytes {
+            return Err(refused("files", "the bundle is too large"));
+        }
+        out.insert(path, Bytes::from(data));
+    }
+    Ok(out)
+}
+
+/// The bundle must load (layout, manifest, parsing and compilation) and be the registered one.
+/// Signature and gate are the node's policy: it holds the pinned keys.
+fn check_bundle(
+    version: &ProfileVersion,
+    files: BTreeMap<String, Bytes>,
+) -> Result<SignatureStatus, ApiError> {
+    let Some(manifest) = files.get("manifest.yaml") else {
+        return Err(refused("files", "manifest.yaml is required"));
+    };
+    if Sha256Digest::of(manifest) != version.bundle_sha256 {
+        return Err(refused(
+            "files",
+            "the SHA-256 of manifest.yaml is not the registered bundle_sha256",
+        ));
+    }
+    if u64::try_from(manifest.len()).is_ok_and(|n| n > MAX_MANIFEST_BYTES)
+        || files
+            .get("signature.yaml")
+            .is_some_and(|s| u64::try_from(s.len()).is_ok_and(|n| n > MAX_SIGNATURE_BYTES))
+    {
+        return Err(refused("files", "manifest.yaml or signature.yaml is too large"));
+    }
+    let bundle = Bundle::from_files(files, &LoadOptions::default()).map_err(|e| {
+        let found: Vec<FieldProblem> = e
+            .diagnostics
+            .iter()
+            .take(MAX_DIAGNOSTICS)
+            .map(|d| {
+                FieldProblem::new(
+                    Location::Body,
+                    format!("files.{}", d.location.file),
+                    d.message.clone(),
+                )
+            })
+            .collect();
+        ApiError::new(ErrorCode::ValidationFailed).fields(found)
+    })?;
+    let product = &bundle.spec().product;
+    let wanted = &version.profile;
+    if bundle.id() != wanted.name()
+        || (product.version != wanted.version() && product.build != wanted.version())
+    {
+        return Err(refused(
+            "files",
+            format!(
+                "the bundle is `{}` {}, not `{wanted}`",
+                bundle.id(),
+                product.version
+            ),
+        ));
+    }
+    Ok(bundle.signature().clone())
+}
+
+/// `PUT /api/v1/profile-versions/{id}/bundle`.
+pub async fn upload_bundle(
+    ctx: Ctx,
+    ApiPath(key): ApiPath<String>,
+    BundleBody(upload): BundleBody,
+) -> Result<Response, ApiError> {
+    let version = load::<ProfileVersion>(&ctx, &key).await?.value.spec;
+    if version.channel == ReleaseChannel::Withdrawn {
+        return Err(ApiError::new(ErrorCode::PolicyViolation).detail("this version is withdrawn"));
+    }
+    let limits = *ctx.port::<BundleLimits>()?;
+    let files = decode(upload, &limits)?;
+    let signature = {
+        let version = version.clone();
+        let files = files.clone();
+        tokio::task::spawn_blocking(move || check_bundle(&version, files))
+            .await
+            .map_err(|_| ApiError::internal())??
+    };
+    let signature_key_id = match signature {
+        SignatureStatus::Absent => None,
+        SignatureStatus::Unverified { key_id, .. } | SignatureStatus::Verified { key_id, .. } => {
+            Some(key_id)
+        }
+    };
+    if let (Some(said), Some(found)) = (&version.signed_by, &signature_key_id)
+        && said != found
+    {
+        return Err(refused(
+            "files",
+            format!("signature.yaml is by key `{found}`, the record says `{said}`"),
+        ));
+    }
+
+    let mut release = BundleRelease {
+        profile: version.profile.clone(),
+        manifest: ObjectRef::of(&[]),
+        signature: None,
+        files: Vec::new(),
+        uploaded_at: ctx.now(),
+        uploaded_by: ctx.principal().id.clone(),
+    };
+    let objects = ctx.port::<BundleObjects>()?;
+    let mut bytes = 0u64;
+    let count = files.len();
+    for (path, data) in files {
+        let object = ObjectRef::of(&data);
+        bytes = bytes.saturating_add(object.size);
+        let stored = objects
+            .0
+            .put(data)
+            .await
+            .map_err(|e| ApiError::unavailable().detail(e.to_string()))?;
+        if stored.sha256 != object.sha256 {
+            return Err(ApiError::internal());
+        }
+        match path.as_str() {
+            "manifest.yaml" => release.manifest = object,
+            "signature.yaml" => release.signature = Some(object),
+            _ => release.files.push(object),
+        }
+    }
+
+    let releases = ctx.port::<dyn Repository<BundleRelease>>()?;
+    let current = releases.get(&key).await?;
+    ctx.audit_write(
+        AuditEvent::object("profile_bundle", &key)
+            .action("profiles.bundle.upload")
+            .detail(json!({
+                "bundle_sha256": release.manifest.sha256,
+                "files": count,
+                "bytes": bytes,
+                "signed_by": signature_key_id,
+            })),
+    )
+    .await?;
+    match current {
+        Some(c) => releases.update(&key, c.revision, release).await?,
+        None => releases.insert(&key, release).await?,
+    };
+
+    // Decoys already deployed with this version get it now.
+    let used = state::assemble(&ctx)
+        .await?
+        .decoys
+        .iter()
+        .any(|d| d.profiles.iter().any(|b| b.profile == version.profile));
+    let (publication, publication_error) = if used {
+        exposure::publish(&ctx).await
+    } else {
+        (None, None)
+    };
+    Ok(axum::Json(BundleUploaded {
+        profile: version.profile,
+        bundle_sha256: version.bundle_sha256,
+        files: count,
+        bytes,
+        signature_key_id,
+        publication,
+        publication_error,
+    })
+    .into_response())
+}

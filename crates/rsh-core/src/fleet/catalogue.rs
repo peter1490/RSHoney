@@ -45,7 +45,7 @@ pub enum CatalogueError {
     #[error(transparent)]
     Signing(#[from] SigningError),
     /// An authentic payload that breaks a rule.
-    #[error("invalid catalogue: {0}")]
+    #[error("invalid: {0}")]
     Invalid(&'static str),
 }
 
@@ -258,7 +258,7 @@ closed_enum! {
 
 closed_enum! {
     /// A kind of delivered content.
-    pub enum ContentKind {
+    pub enum CatalogueItemKind {
         /// The catalogue itself.
         Catalogue => "catalogue",
         /// A persona.
@@ -321,7 +321,7 @@ pub struct ReleaseInUse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ContentProblem {
     /// Kind of content.
-    pub kind: ContentKind,
+    pub kind: CatalogueItemKind,
     /// Persona id, profile reference or world id; empty for the catalogue.
     pub name: String,
     /// What happened.
@@ -374,7 +374,7 @@ impl NodeReport {
             p.name.len() > 2 * MAX_WORLD_ID_BYTES + 1
                 || !p.name.bytes().all(|b| b.is_ascii_graphic())
         }) {
-            return Err(CatalogueError::Invalid("a name is not plain"));
+            return Err(CatalogueError::Invalid("a name is too long or not plain"));
         }
         Ok(())
     }
@@ -531,7 +531,7 @@ mod tests {
         let mut report = NodeReport::default();
         assert!(report.check().is_ok());
         report.problems.push(ContentProblem {
-            kind: ContentKind::Release,
+            kind: CatalogueItemKind::Release,
             name: "nginx-1.30.9@1.30.9".into(),
             code: ContentFailure::BadSignature,
         });

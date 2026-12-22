@@ -13,6 +13,7 @@ use rsh_core::{DecoyId, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::delivery::{self, NodeContent};
 use super::model::Published;
 use super::state;
 use crate::app::Ctx;
@@ -230,6 +231,9 @@ pub struct NodeHealth {
     /// Telemetry (absent when none was reported).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<NodeTelemetry>,
+    /// Farm nodes: the releases the node says it runs, and what it could not get.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<NodeContent>,
 }
 
 /// Counts.
@@ -392,6 +396,32 @@ pub fn node_status(
     (NodeHealthStatus::Ok, Vec::new())
 }
 
+/// A node that says it could not build a decoy as published is behind.
+fn with_content(
+    status: NodeHealthStatus,
+    mut reasons: Vec<String>,
+    content: Option<&NodeContent>,
+) -> (NodeHealthStatus, Vec<String>) {
+    let Some(report) = content.map(|c| &c.report) else {
+        return (status, reasons);
+    };
+    if !report.problems.is_empty() {
+        reasons.push(format!("{} content problems", report.problems.len()));
+    }
+    if report.failed.is_empty() {
+        return (status, reasons);
+    }
+    reasons.push(format!(
+        "{} decoys not built as published",
+        report.failed.len()
+    ));
+    let status = match status {
+        NodeHealthStatus::Ok | NodeHealthStatus::Unknown => NodeHealthStatus::Lagging,
+        other => other,
+    };
+    (status, reasons)
+}
+
 fn burn_rank(b: BurnStatus) -> u8 {
     match b {
         BurnStatus::Burned => 0,
@@ -470,8 +500,10 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             status,
             reasons,
             telemetry: t.cloned(),
+            content: None,
         });
     }
+    let mut reported = delivery::reports(&ctx).await?;
     for (_, v) in repo_of::<FarmNode>(&ctx)?.scan(SCAN).await? {
         let n = v.value.spec;
         if n.state == NodeState::Retired {
@@ -479,6 +511,8 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
         }
         let t = snap.nodes.get(&n.name);
         let (status, reasons) = node_status(n.state, t, published, &policy, now);
+        let content = reported.remove(&n.name);
+        let (status, reasons) = with_content(status, reasons, content.as_ref());
         nodes.push(NodeHealth {
             kind: NodeKind::FarmNode,
             id: n.name.clone(),
@@ -488,6 +522,7 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             status,
             reasons,
             telemetry: t.cloned(),
+            content,
         });
     }
     totals.nodes = u64::try_from(nodes.len()).unwrap_or(u64::MAX);

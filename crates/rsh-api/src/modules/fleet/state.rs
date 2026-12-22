@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use ipnet::IpNet;
 use rsh_base::BoxFuture;
+use rsh_core::fleet::catalogue::{CATALOGUE_KIND, NodeCatalogue};
 use rsh_core::fleet::kill::{KillEntry, KillList, KillScope};
 use rsh_core::fleet::signing::{DESIRED_STATE_KIND, SignedDocument};
 use rsh_core::fleet::{
@@ -25,7 +26,7 @@ use super::model::{
     KeepPaused, KillSwitch, KillSwitchNotifier, KillSwitchScope, KillSwitchState, LeftOut,
     NodeApplication, NodeApplicationStatus, NodeKillReport, PriorState, Published, Signer,
 };
-use super::{ranges, retire};
+use super::{delivery, ranges, retire};
 use crate::app::Ctx;
 use crate::audit::AuditEvent;
 use crate::authz::approvals::{ApprovalExecutor, ApprovalKind, ApprovalRequest, Prepared};
@@ -531,12 +532,14 @@ async fn publish_past(ctx: &Ctx, floor: u64) -> Result<Published, ApiError> {
         let doc = sign(ctx, DESIRED_STATE_KIND, &view).await?;
         documents.insert(format!("sensor:{id}"), doc);
     }
+    let catalogue = sign(ctx, CATALOGUE_KIND, &delivery::catalogue(ctx, &state).await?).await?;
     let published = Published {
         generation: state.generation,
         issued_at: dated,
         issued_by: ctx.principal().id.clone(),
         key_id: ctx.port::<dyn Signer>()?.key_id(),
         documents,
+        catalogue: Some(catalogue),
         signed_at: Some(now),
         dated_at: None,
         left_out,
@@ -587,13 +590,10 @@ async fn sign_again(ctx: &Ctx) -> Result<Published, ApiError> {
     );
     let mut next = current.value;
     for doc in next.documents.values_mut() {
-        let mut payload: Value =
-            serde_json::from_str(&doc.payload).map_err(|_| ApiError::internal())?;
-        payload
-            .as_object_mut()
-            .ok_or_else(ApiError::internal)?
-            .insert("issued_at".to_owned(), json!(dated));
-        *doc = sign(ctx, DESIRED_STATE_KIND, &payload).await?;
+        *doc = redated(ctx, DESIRED_STATE_KIND, doc, dated).await?;
+    }
+    if let Some(doc) = &next.catalogue {
+        next.catalogue = Some(redated(ctx, CATALOGUE_KIND, doc, dated).await?);
     }
     next.signed_at = Some(now);
     next.dated_at = Some(dated);
@@ -601,6 +601,53 @@ async fn sign_again(ctx: &Ctx) -> Result<Published, ApiError> {
     repo.update(DESIRED_KEY, current.revision, next.clone())
         .await?;
     Ok(next)
+}
+
+/// `doc` signed again as issued at `dated`.
+async fn redated(
+    ctx: &Ctx,
+    kind: &str,
+    doc: &SignedDocument,
+    dated: Timestamp,
+) -> Result<SignedDocument, ApiError> {
+    let mut payload: Value =
+        serde_json::from_str(&doc.payload).map_err(|_| ApiError::internal())?;
+    payload
+        .as_object_mut()
+        .ok_or_else(ApiError::internal)?
+        .insert("issued_at".to_owned(), json!(dated));
+    sign(ctx, kind, &payload).await
+}
+
+/// The published catalogue, as this server signed it.
+pub async fn published_catalogue(ctx: &Ctx) -> Result<Option<NodeCatalogue>, ApiError> {
+    let Some(current) = published_repo(ctx)?.get(DESIRED_KEY).await? else {
+        return Ok(None);
+    };
+    current
+        .value
+        .catalogue
+        .map(|d| serde_json::from_str(&d.payload).map_err(|_| ApiError::internal()))
+        .transpose()
+}
+
+/// The catalogue a farm node pulls, signed again when it is old, as the desired state is.
+pub async fn catalogue_document(ctx: &Ctx) -> Result<SignedDocument, ApiError> {
+    let current = published_repo(ctx)?
+        .get(DESIRED_KEY)
+        .await?
+        .ok_or_else(|| ApiError::not_found("published document"))?;
+    let published = if fresh(&current.value, ctx.now()) {
+        current.value
+    } else {
+        sign_again(ctx).await.unwrap_or_else(|e| {
+            tracing::error!(error = %e, "node catalogue not signed again");
+            current.value
+        })
+    };
+    published
+        .catalogue
+        .ok_or_else(|| ApiError::not_found("published document"))
 }
 
 fn fresh(p: &Published, now: Timestamp) -> bool {
@@ -730,6 +777,7 @@ async fn publish_kill_list(
             issued_by: ctx.principal().id.clone(),
             key_id: doc.key_id.clone(),
             documents: [("all".to_owned(), doc)].into_iter().collect(),
+            catalogue: None,
             signed_at: Some(now),
             dated_at: None,
             left_out: Vec::new(),

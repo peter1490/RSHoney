@@ -237,8 +237,9 @@ pub fn name_ok(name: &str) -> Result<(), ApiError> {
 }
 
 impl Resource for Persona {
-    const WRITE_NOTE: &'static str = "The desired state names the persona only. Nodes read its \
-        content from their own files, so a change here does not reach a decoy that runs.";
+    const WRITE_NOTE: &'static str = "A persona that a deployed decoy uses goes to the farm \
+        nodes through the signed node catalogue, and they rebuild the decoys that use it. A node \
+        with a file-based desired state reads its own files.";
     const KIND: &'static str = "persona";
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()
@@ -340,8 +341,9 @@ pub struct ProfileVersion {
 }
 
 impl Resource for ProfileVersion {
-    const WRITE_NOTE: &'static str = "A record of the version. Nodes read bundles from their \
-        own files: registering one here installs it nowhere.";
+    const WRITE_NOTE: &'static str = "A record of the version. Farm nodes get the bundle once \
+        it is uploaded (`uploadProfileBundle`) and a deployed decoy uses the version; without an \
+        upload they read their own files.";
     const KIND: &'static str = "profile_version";
     fn key(&self) -> String {
         self.profile.to_string()
@@ -680,6 +682,10 @@ pub struct Published {
     /// Documents by audience: `farm` (complete state), `group:<sensor group>` (sensors),
     /// `sensor:<id>` (a sensor that must stop).
     pub documents: BTreeMap<String, SignedDocument>,
+    /// The node catalogue of the same generation: what the desired state refers to
+    /// (`rshoney.node-catalogue.v1`), for farm nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalogue: Option<SignedDocument>,
     /// When the documents were signed last, by the clock of the instance that did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_at: Option<Timestamp>,

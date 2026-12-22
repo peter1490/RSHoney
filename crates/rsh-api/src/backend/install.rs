@@ -40,6 +40,7 @@ use crate::modules::detection::alerts::Alert;
 use crate::modules::detection::drafts::DraftRecord;
 use crate::modules::exploits::novelty::NoveltyQueue;
 use crate::modules::exploits::stats::ExploitStats;
+use crate::modules::fleet::delivery::BundleObjects;
 use crate::modules::honeytokens::model::TripStore;
 use crate::modules::overview::ports::{ActivityStats, PlatformSignals};
 use crate::modules::sessions::model::SessionStore;
@@ -324,6 +325,7 @@ impl StoreBackend {
                 ),
             ))
             .with_port::<dyn ObjectStore>(objects)
+            .with_port::<BundleObjects>(Arc::new(BundleObjects(self.buckets.profiles.clone())))
             .with_port::<ObjectIndex>(index)
             .with_port::<dyn ReadinessProbe>(Arc::new(Probe(self.clone())))
     }

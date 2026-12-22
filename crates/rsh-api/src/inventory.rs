@@ -35,6 +35,7 @@ use crate::modules::detection::webhooks::WebhookSender;
 use crate::modules::exploits::exposure::ExposureCorrelator;
 use crate::modules::exploits::novelty::NoveltyQueue;
 use crate::modules::exploits::stats::ExploitStats;
+use crate::modules::fleet::delivery::{BundleLimits, BundleObjects};
 use crate::modules::fleet::health::{FleetTelemetry, HealthPolicy};
 use crate::modules::fleet::model::{KillSwitchNotifier, Signer};
 use crate::modules::fleet::state::FleetLocks;
@@ -325,6 +326,7 @@ pub fn classify(id: TypeId) -> Option<PortClass> {
     table! { id:
         // Computed from the state repositories, or plain configuration with safe defaults.
         Builtin => [
+            BundleLimits,
             dyn OpsecInventory,
             dyn PublicationEngine,
             dyn AllowList,
@@ -345,6 +347,7 @@ pub fn classify(id: TypeId) -> Option<PortClass> {
         ],
         // Nothing useful, or nothing safe, happens without an adapter.
         Required => [
+            BundleObjects,
             dyn AuditLog,
             dyn SessionStore,
             dyn ObjectStore,

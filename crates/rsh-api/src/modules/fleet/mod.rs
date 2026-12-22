@@ -2,6 +2,7 @@
 //! the signed desired state nodes pull, internet exposure through two-person approval, and kill
 //! switches.
 
+pub mod delivery;
 pub mod exposure;
 pub mod health;
 mod holds;
@@ -20,6 +21,7 @@ use http::{HeaderMap, HeaderValue, StatusCode, header};
 use rsh_core::fleet::{
     Decoy, EgressPolicy, FarmNode, LifecycleState, Sensor, TwinPoolSpec, TwinQualificationPolicy,
 };
+use rsh_core::fleet::catalogue::NodeReport;
 use rsh_core::persona::Persona;
 use rsh_core::{Sha256Digest, Timestamp};
 use schemars::JsonSchema;
@@ -37,6 +39,7 @@ use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, RecordMeta, etag};
 use crate::ids::{KillSwitchId, NodeCredentialId};
 use crate::list::{FieldSet, ListSpec, NoParams};
+use crate::modules::world;
 use crate::modules::shared::{
     Resource, Stored, View, create_resource, crud, delete_resource, get_resource, list_resources,
     load, replace_resource, repo_of, repo_source,
@@ -74,6 +77,10 @@ pub fn register(r: &mut Registrar) {
     r.repository::<Published>("published", 16);
     r.repository::<KillSwitch>("kill_switch", 100_000);
     r.repository::<NodeKillReport>("kill_node_report", 10_000);
+    r.repository::<delivery::BundleRelease>("bundle_release", 100_000);
+    r.repository::<delivery::NodeContent>("node_release_report", 10_000);
+    r.port(|| Arc::new(delivery::BundleObjects::memory()));
+    r.port(|| Arc::new(delivery::BundleLimits::default()));
     r.repository::<InternalRanges>("internal_ranges", 4);
     r.provide(Arc::new(state::FleetLocks::default()));
     let env = r.env();
@@ -137,28 +144,7 @@ pub fn register(r: &mut Registrar) {
         Permission::DeployInternal,
         "name",
     );
-    crud::<Persona, Persona>(
-        r,
-        "/api/v1/personas",
-        "/api/v1/personas/{id}",
-        [
-            "listPersonas",
-            "createPersona",
-            "getPersona",
-            "replacePersona",
-            "deletePersona",
-        ],
-        [
-            "List personas",
-            "Create a persona",
-            "Get a persona",
-            "Replace a persona",
-            "Delete a persona",
-        ],
-        Permission::Read,
-        Permission::DeceptionManage,
-        "persona",
-    );
+    persona_routes(r);
     r.add(
         Op::post("/api/v1/personas/{id}/check", "checkPersona", READ)
             .summary("Run the persona consistency checker")
@@ -191,6 +177,7 @@ pub fn register(r: &mut Registrar) {
     );
     credential_routes(r);
     desired_state_routes(r);
+    delivery_routes(r);
     kill_switch_routes(r);
     r.repository::<templates::CampaignTemplate>("campaign_template", 1_000);
     r.port(|| Arc::new(health::MemoryTelemetry::default()) as Arc<dyn health::FleetTelemetry>);
@@ -1310,6 +1297,144 @@ pub struct DesiredStatePreview {
     /// Currently published generation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub published_generation: Option<u64>,
+}
+
+/// The persona resource: the shared CRUD routes, with a replacement that reaches the nodes.
+fn persona_routes(r: &mut Registrar) {
+    const BASE: &str = "/api/v1/personas";
+    const ITEM: &str = "/api/v1/personas/{id}";
+    const WRITE: Access = Access::Permission(Permission::DeceptionManage);
+    r.add(
+        Op::get(BASE, "listPersonas", READ)
+            .summary("List personas")
+            .list::<View<Persona>, NoParams>(ListSpec {
+                fields: Persona::fields,
+                default_sort: "persona",
+            }),
+        list_resources::<Persona>,
+    );
+    r.add(
+        Op::post(BASE, "createPersona", WRITE)
+            .summary("Create a persona")
+            .describe(Persona::WRITE_NOTE)
+            .body::<Persona>()
+            .ok::<View<Persona>>(201, "Created.")
+            .etag()
+            .errors(&[ErrorCode::AlreadyExists, ErrorCode::PolicyViolation]),
+        create_resource::<Persona>,
+    );
+    r.add(
+        Op::get(ITEM, "getPersona", READ)
+            .summary("Get a persona")
+            .path_param::<String>("id", "Identifier.")
+            .ok::<View<Persona>>(200, "The resource.")
+            .etag(),
+        get_resource::<Persona>,
+    );
+    r.add(
+        Op::put(ITEM, "replacePersona", WRITE)
+            .summary("Replace a persona")
+            .describe(Persona::WRITE_NOTE)
+            .path_param::<String>("id", "Identifier.")
+            .if_match()
+            .body::<Persona>()
+            .ok::<View<Persona>>(200, "Replaced.")
+            .etag()
+            .errors(&[ErrorCode::PolicyViolation, ErrorCode::ApprovalRequired]),
+        replace_persona,
+    );
+    r.add(
+        Op::delete(ITEM, "deletePersona", WRITE)
+            .summary("Delete a persona")
+            .path_param::<String>("id", "Identifier.")
+            .if_match()
+            .no_content("Deleted.")
+            .error(ErrorCode::InUse),
+        delete_resource::<Persona>,
+    );
+}
+
+/// A persona that deployed decoys use reaches the nodes with the next publication, so the
+/// world rules of a publication are checked before the write, and the publication follows it.
+async fn replace_persona(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(key): ApiPath<String>,
+    ApiJson(spec): ApiJson<Persona>,
+) -> Result<Response, ApiError> {
+    let used = repo_of::<Decoy>(&ctx)?.scan(100_000).await?.iter().any(|(_, d)| {
+        exposure::deployed(d.value.spec.lifecycle) && d.value.spec.persona.to_string() == key
+    });
+    if used {
+        world::ensure_deployable(&ctx, &[&spec]).await?;
+    }
+    let response =
+        replace_resource::<Persona>(ctx.clone(), if_match, ApiPath(key), ApiJson(spec)).await?;
+    // A failure is logged by `publish`; the next publication carries the change.
+    if used {
+        exposure::publish(&ctx).await;
+    }
+    Ok(response)
+}
+
+fn delivery_routes(r: &mut Registrar) {
+    r.add(
+        Op::get("/api/v1/nodes/catalogue", "pullNodeCatalogue", Access::Node)
+            .summary("Node pull: the signed catalogue of what the desired state refers to")
+            .describe(
+                "Farm nodes only. It names personas and profile releases by content hash, with \
+                 the generation of the desired state published with it. Supports \
+                 `If-None-Match` with the returned `ETag`.",
+            )
+            .header_param::<String>("If-None-Match", false, "ETag of the copy the node holds.")
+            .ok::<mirror::SignedDocument>(200, "The signed document (`rshoney.node-catalogue.v1`).")
+            .etag()
+            .empty(304, "Not modified: the node's copy is current.")
+            .error(ErrorCode::NotFound),
+        delivery::pull_catalogue,
+    );
+    r.add(
+        Op::get(
+            "/api/v1/nodes/objects/{sha256}",
+            "pullNodeObject",
+            Access::Node,
+        )
+        .summary("Node pull: one object the catalogue names")
+        .describe(
+            "Farm nodes only: the JSON of a persona, or a file of a profile release, by the \
+             SHA-256 of its bytes. Only objects of the published catalogue are served.",
+        )
+        .path_param::<String>("sha256", "SHA-256 of the object, lower-case hex.")
+        .ok_media(200, "application/octet-stream", None, "The bytes.")
+        .error(ErrorCode::NotFound),
+        delivery::pull_object,
+    );
+    r.add(
+        Op::post("/api/v1/nodes/report", "reportNodeContent", Access::Node)
+            .summary("Node report: the releases a farm node runs and what it could not get")
+            .describe("Farm nodes only. Codes, identifiers and hashes; no free text.")
+            .body::<NodeReport>()
+            .no_content("Recorded."),
+        delivery::post_report,
+    );
+    r.add(
+        Op::put(
+            "/api/v1/profile-versions/{id}/bundle",
+            "uploadProfileBundle",
+            Access::Permission(Permission::DeceptionManage),
+        )
+        .summary("Upload the bundle of a registered profile version")
+        .describe(
+            "The files of the bundle, base64, by their path inside it. `manifest.yaml` must be \
+             the registered `bundle_sha256`. The farm nodes pull it through the catalogue and \
+             check the signature and their own gate before they use it.",
+        )
+        .path_param::<String>("id", "`name@version`.")
+        .body::<delivery::BundleUpload>()
+        .ok::<delivery::BundleUploaded>(200, "Stored.")
+        .errors(&[ErrorCode::PolicyViolation]),
+        delivery::upload_bundle,
+    );
 }
 
 fn desired_state_routes(r: &mut Registrar) {
