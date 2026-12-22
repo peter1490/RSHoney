@@ -54,8 +54,12 @@ async fn a_password_without_its_line_end_is_not_lost() {
     h.client.send(b"S3kretX").await;
     h.client.read_for(50).await;
     let (_, events) = h.finish().await;
+    // At a password prompt it is a credential, and no line event shows it.
+    let creds = credentials(&events);
+    assert_eq!(creds.len(), 1, "{events:?}");
+    assert_eq!(password(&creds[0].0), "S3kretX");
     let seen = events.iter().any(|e| {
         matches!(&e.kind, TelnetEventKind::Line { raw, redacted: false, .. } if raw == b"S3kretX")
     });
-    assert!(seen, "{events:?}");
+    assert!(!seen, "{events:?}");
 }

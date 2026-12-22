@@ -1993,11 +1993,15 @@ impl<'a> Engine<'a> {
         }
         let p = self.p;
         if let Some(c) = self.editor.take_unterminated(&p.limits.over_long) {
-            // Not hidden, even at the password prompt: no credential event has it.
             let reason = self.reason_for(end);
             self.mark_unanswered(reason);
-            let step = (self.stage == Stage::Login).then_some(self.step);
-            self.line_event(step, &c, false);
+            // At a password prompt, what was typed of it is a password like a whole line.
+            if self.stage == Stage::Session {
+                self.line_event(None, &c, false);
+            } else {
+                self.stage = Stage::Login;
+                self.unserved_login_line(c);
+            }
         }
     }
 
@@ -2076,7 +2080,8 @@ impl<'a> Engine<'a> {
         let discarded = c.fate == LineFate::Discarded;
         let report =
             password && !discarded && self.unserved_credentials < p.limits.unserved_credentials_max;
-        self.line_event(Some(step), &c, report);
+        // No password is left in a line event, reported or past the bound on those reported.
+        self.line_event(Some(step), &c, password && !discarded);
         if discarded
             || (!password
                 && c.edited.is_empty()

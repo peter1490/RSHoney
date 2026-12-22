@@ -528,3 +528,33 @@ async fn invalid_persona_is_rejected() {
         matches!(r, Err(rsh_proto_telnet::TelnetError::Persona(e)) if e.path == "login.restart_from")
     );
 }
+
+/// A session that ends leaves no password in a line event: not one cut off before its line
+/// end, and not one past the bound on the passwords reported for what is not served.
+#[tokio::test(start_paused = true)]
+async fn a_password_nobody_serves_is_never_left_in_a_line() {
+    let plain = |events: &[rsh_proto_telnet::TelnetEvent], word: &str| {
+        lines(events).iter().any(|l| {
+            matches!(l, TelnetEventKind::Line { edited, .. }
+                if edited.windows(word.len()).any(|w| w == word.as_bytes()))
+        })
+    };
+    let mut h = start(quick_heron());
+    h.client.read_until(b"heron login: ").await;
+    h.client.send(b"admin\r\ncut-short-9").await;
+    let (_, events) = h.finish().await;
+    let creds = credentials(&events);
+    assert_eq!(creds.len(), 1, "{creds:?}");
+    assert_eq!(password(&creds[0].0), "cut-short-9");
+    assert_eq!(creds[0].1, AuthDecision::Reject);
+    assert!(!plain(&events, "cut-short-9"));
+
+    let mut p = quick_heron();
+    p.limits.unserved_credentials_max = 0;
+    let mut h = start(p);
+    h.client.read_until(b"heron login: ").await;
+    h.client.send(b"admin\r\npast-bound-9").await;
+    let (_, events) = h.finish().await;
+    assert!(credentials(&events).is_empty());
+    assert!(!plain(&events, "past-bound-9"));
+}

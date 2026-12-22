@@ -83,7 +83,9 @@ Attack tools write everything at once and close, or reset. What they sent is sti
 - A login step still asks `AuthPolicy`, within the grace. No answer in time means refused.
 - Login lines past the dialogue's end are recorded too: password lines as `Credential` events
   (refused, without asking the policy), at most `unserved_credentials_max` of them. A password
-  line past that number is recorded as an ordinary line, not cut.
+  past that number is in no event, only in the recording of the stream: a password line never
+  shows it. What had been typed at a password prompt when the stream ended, without its line
+  end, is a credential like a whole line.
 - An end of stream also shuts the server's write half, as a real server does when it closes.
   Not after `START_TLS` was agreed.
 
