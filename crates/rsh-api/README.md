@@ -220,6 +220,18 @@ builds with a strict `StandInPolicy` unless it runs on `--dev-memory-stores` or 
 
 `getRetention` says `enforced: false` while nothing applies the settings.
 
+**Capability list** (`listCapabilities`, `GET /api/v1/capabilities`, any signed-in role), so that a
+console can disable an action before the first try. One entry per capability: `id` (the
+`capability` member of the `501`), `configured`, `detail` (the text of the `501`) and
+`operations`, each with its `operation_id` and, when only some requests of it are concerned, a
+`variant` (`field`, `value`; `non_empty` stands for a list with something in it). It holds names
+and fixed texts only. It is read from the ports of the running application and from
+`inventory::REFUSALS`; a new refusal goes there. `tests/it/capabilities.rs` asks for every listed
+entry on a server without the adapter and compares the answer, and checks that the operations
+declaring `501` and the listed ones are the same. That test cannot find a new request variant of
+an operation that already declares `501`. `configured: true` means an adapter is there, not that
+its far side answers.
+
 No adapter is provided, on purpose, for:
 
 - `backups`: the stores are backed up by the deployment with the database's and object store's
@@ -511,7 +523,11 @@ tokio::spawn(tail.run(Duration::from_secs(1), shutdown));   // the live feed on 
   only through `promoteProfileVersion` (fidelity gate, two-person override); replacement
   changes the channel only to `withdrawn`.
 - **Approvals.** The approval routes admit every permission an approval kind needs
-  (`x-rsh-access` lists them); `Approvals::authorise` then requires the kind's own.
+  (`x-rsh-access` lists them); `Approvals::authorise` then requires the kind's own. The
+  contract's `x-rsh-approval-permissions` maps each kind to it, from `ApprovalKind::permission`,
+  which is what `authorise` reads. An approved request executed after its adapter was removed
+  answers `501` and ends as `failed`; `approveValidityCheck` refuses before deciding, so the
+  check stays pending.
 - **Assistant.** The `assist` operations are audited per call (`sensitive_read`), cover at
   most 90 days (without `from`, the 90 days before `to` or now), answer JSON pages only (no
   `format=csv|jsonl`), and answer an empty activity for an unknown subject (no `not_found`).

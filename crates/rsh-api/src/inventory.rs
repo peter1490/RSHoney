@@ -262,6 +262,143 @@ capabilities! {
          not be told";
 }
 
+/// An operation that answers `not_configured` without a capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// Operation id.
+    pub operation: &'static str,
+    /// Only the requests whose first member (a field or parameter) is the second are refused;
+    /// `non_empty` stands for a list with something in it.
+    pub variant: Option<(&'static str, &'static str)>,
+}
+
+const fn all(operation: &'static str) -> Refusal {
+    Refusal {
+        operation,
+        variant: None,
+    }
+}
+
+const fn only(operation: &'static str, field: &'static str, value: &'static str) -> Refusal {
+    Refusal {
+        operation,
+        variant: Some((field, value)),
+    }
+}
+
+/// Which operations answer `not_configured` without each capability (`listCapabilities`; the
+/// contract declares the code on each, and the tests ask for every entry).
+pub const REFUSALS: &[(Capability, &[Refusal])] = &[
+    (BACKUPS, &[all("startBackup")]),
+    (CASE_SYNC, &[all("syncCase")]),
+    (
+        SESSION_CONTROL,
+        &[only("runSessionAction", "action", "hand_over_to_twin")],
+    ),
+    (
+        LAB_REPLAY,
+        &[only("runSessionAction", "action", "replay_in_lab")],
+    ),
+    (
+        FIDELITY_LAB,
+        &[
+            all("getFidelityScorecard"),
+            all("getProfileDiff"),
+            all("replayMiss"),
+        ],
+    ),
+    (
+        RETENTION,
+        &[
+            all("replaceRetention"),
+            only("requestAdminChange", "change.kind", "retention"),
+            only("executeAdminChange", "change.kind", "retention"),
+            only("createApproval", "kind", "admin.retention_below_floor"),
+            only("executeApproval", "kind", "admin.retention_below_floor"),
+        ],
+    ),
+    (
+        SINGLE_SIGN_ON,
+        &[
+            only("requestAdminChange", "change.kind", "sso_settings"),
+            only("executeAdminChange", "change.kind", "sso_settings"),
+            only("createApproval", "kind", "admin.sso_change"),
+            only("executeApproval", "kind", "admin.sso_change"),
+        ],
+    ),
+    (
+        AUDIT_FORWARDING,
+        &[
+            only("createIntegration", "forward_audit", "true"),
+            only("replaceIntegration", "forward_audit", "true"),
+        ],
+    ),
+    (
+        LIVE_ALERT_CONFIG,
+        &[
+            all("createNotificationRoute"),
+            all("replaceNotificationRoute"),
+            all("createMaintenanceWindow"),
+            all("replaceMaintenanceWindow"),
+            all("createSuppression"),
+            all("replaceSuppression"),
+        ],
+    ),
+    (
+        WEBHOOKS,
+        &[
+            all("createWebhook"),
+            all("replaceWebhook"),
+            all("testWebhook"),
+            all("retryDelivery"),
+        ],
+    ),
+    (
+        NOTIFICATIONS,
+        &[
+            only("runSessionAction", "action", "watch"),
+            all("pinForNotification"),
+            all("replacePin"),
+        ],
+    ),
+    // Engaging a switch is never refused for it: the switch records that nobody was told.
+    (KILL_SWITCH_NOTIFICATION, &[]),
+    (RULE_EXPORT, &[all("exportRuleDraft")]),
+    (
+        HONEYTOKEN_MINTING,
+        &[all("listTokenDescriptors"), all("createHoneytoken")],
+    ),
+    (WORLD_CONTENT, &[all("generateWorldContent")]),
+    (EXPOSURE_CORRELATION, &[all("getExposure")]),
+    (
+        CTI_SHARING,
+        &[
+            all("shareArtifact"),
+            only("createApproval", "kind", "artifact.sharing"),
+            only("executeApproval", "kind", "artifact.sharing"),
+        ],
+    ),
+    (
+        CREDENTIAL_VALIDITY,
+        &[
+            all("checkCredentialValidity"),
+            all("approveValidityCheck"),
+            only("executeApproval", "kind", "credentials.validity_check"),
+        ],
+    ),
+    (
+        REPORT_SCHEDULES,
+        &[all("createReportSchedule"), all("replaceReportSchedule")],
+    ),
+    (
+        REPORT_DELIVERY,
+        &[
+            only("createReportSchedule", "recipients", "non_empty"),
+            only("replaceReportSchedule", "recipients", "non_empty"),
+        ],
+    ),
+];
+
 /// What the default of a port is worth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortClass {
