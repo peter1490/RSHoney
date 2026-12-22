@@ -409,12 +409,14 @@ pub enum SetVerdict {
 pub struct SetScore {
     /// Set.
     pub set: String,
-    /// Probes replayed.
+    /// Probes compared.
     pub probes: u64,
     /// Byte parity, 0–1.
     pub byte_parity: f64,
     /// Verdict.
     pub verdict: SetVerdict,
+    /// Kept out of the compilation: not counted in the report's byte parity.
+    pub held_out: bool,
 }
 
 /// Byte parity over every probe.

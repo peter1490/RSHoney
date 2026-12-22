@@ -437,7 +437,7 @@ If it is lost, or the machine is not trusted any more:
 |---|---|---|
 | miss replay | one HTTP or HTTPS request, on a reference without network | the answer (64 KiB at most), and a candidate route compiled from that one capture, marked not approved |
 | session replay | the session's requests (200 at most), each on its own connection, on a reference without network | each answer and how it differs from what the decoy answered |
-| score | the published bundle served by the real runtime, replayed with the probe sets it was compiled from, held-out ones too | byte parity per set and per probe |
+| score | the published bundle served by the real runtime, replayed with the probe sets it was compiled from, held-out ones too | byte parity per set (probes compared, held out or not) and per probe; no score when nothing was compared |
 | drift | the same, always against new captures of the reference | what changed, and the alert |
 
 - Every result names the reference, the image digest, the capture ids and the corpus versions.

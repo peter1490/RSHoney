@@ -216,6 +216,9 @@ fn check_measure(job: &LabQueueJob, m: &MeasureReport) -> Result<(), ApiError> {
     if !ratio_ok(parity.ratio) || (parity.ratio - share(parity)).abs() > 1e-6 {
         return Err(bad("report.byte_parity.ratio", "passed / total, 0 to 1"));
     }
+    if m.score.is_some() && parity.total == 0 {
+        return Err(bad("report.score", "no score when no probe was compared"));
+    }
     let listed = |passed: bool| m.probes.iter().filter(|p| p.passed == passed).count();
     if u64::try_from(listed(true)).map_or(true, |n| n > parity.passed)
         || u64::try_from(listed(false)).map_or(true, |n| n > parity.failed)
@@ -233,12 +236,7 @@ fn check_measure(job: &LabQueueJob, m: &MeasureReport) -> Result<(), ApiError> {
             return Err(bad("report.layers", "finite numbers"));
         }
     }
-    for set in &m.sets {
-        short("report.sets", &set.set)?;
-        if !ratio_ok(set.byte_parity) {
-            return Err(bad("report.sets", "a ratio from 0 to 1"));
-        }
-    }
+    check_sets(&m.sets, parity)?;
     for p in &m.probes {
         short("report.probes", &p.probe)?;
         short_opt("report.probes", p.route_class.as_ref())?;
@@ -254,6 +252,48 @@ fn check_measure(job: &LabQueueJob, m: &MeasureReport) -> Result<(), ApiError> {
         }
     }
     short_opt("report.detail", m.detail.as_ref())
+}
+
+/// The probes of `set` that were identical: its ratio is a number of its probes.
+fn identical(set: &SetScore) -> Option<u64> {
+    if !set.byte_parity.is_finite() || !(0.0..=1.0).contains(&set.byte_parity) {
+        return None;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let (same, probes) = (set.byte_parity * set.probes as f64, set.probes as f64);
+    ((same - same.round()).abs() <= 1e-6 && same <= probes).then(|| same.round() as u64)
+}
+
+/// The probe sets of a report agree with each other and with its byte counts.
+fn check_sets(sets: &[SetScore], parity: &ByteParity) -> Result<(), ApiError> {
+    let (mut compared, mut same) = (0_u64, 0_u64);
+    for set in sets {
+        short("report.sets", &set.set)?;
+        let identical = identical(set).ok_or_else(|| {
+            bad("report.sets", "a ratio from 0 to 1 of a whole number of probes")
+        })?;
+        if set.verdict == LabVerdict::Pass && (set.probes == 0 || identical != set.probes) {
+            return Err(bad(
+                "report.sets",
+                "a set passes when it has probes and all are identical",
+            ));
+        }
+        if !set.held_out {
+            compared = compared.saturating_add(set.probes);
+            same = same.saturating_add(identical);
+        }
+    }
+    if compared != parity.total || same != parity.passed {
+        return Err(bad(
+            "report.sets",
+            "the sets not held out add up to byte_parity",
+        ));
+    }
+    Ok(())
 }
 
 /// Checks a report against its job.

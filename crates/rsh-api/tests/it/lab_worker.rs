@@ -742,7 +742,8 @@ fn measured(
         .collect();
     json!({
         "kind": kind, "provenance": provenance(reference), "score": 99.0, "layers": layers,
-        "sets": [{"set": "http-core", "probes": total, "byte_parity": ratio, "verdict": "pass"}],
+        "sets": [{"set": "http-core", "probes": total, "byte_parity": ratio,
+                  "verdict": if failed == 0 && total > 0 { "pass" } else { "fail" }}],
         "byte_parity": {"passed": passed, "failed": failed, "total": total, "ratio": ratio},
         "probes": probes, "omitted": 0,
     })
@@ -827,7 +828,7 @@ async fn a_worker_cannot_raise_a_verdict() {
     // Numbers that are not numbers of a measurement are refused, one at a time.
     let honest = measured("score", "nginx-1.30.9", 0, 10, ALL_PASSED);
     type Forge = fn(&mut Value);
-    let forgeries: [(&str, Forge); 9] = [
+    let forgeries: [(&str, Forge); 14] = [
         ("digest", |r| {
             r["provenance"]["image_digest"] = json!("sha256:not-hex!")
         }),
@@ -848,6 +849,25 @@ async fn a_worker_cannot_raise_a_verdict() {
             r["layers"] = json!([{"name": "tools", "state": "failed"},
                                  {"name": "tools", "state": "passed"}]);
         }),
+        ("a score of nothing", |r| {
+            r["byte_parity"] = json!({"passed": 0, "failed": 0, "total": 0, "ratio": 0.0});
+            r["sets"] = json!([]);
+            r["probes"] = json!([]);
+            r["score"] = json!(100.0);
+        }),
+        ("a set that passed beside counts that failed", |r| {
+            r["sets"][0]["byte_parity"] = json!(1.0);
+            r["sets"][0]["verdict"] = json!("pass");
+        }),
+        ("a pass with differences", |r| {
+            r["sets"][0]["verdict"] = json!("pass")
+        }),
+        ("sets that miss probes", |r| {
+            r["sets"][0]["probes"] = json!(9)
+        }),
+        ("a part of a probe", |r| {
+            r["sets"][0]["byte_parity"] = json!(0.05)
+        }),
     ];
     for (what, forge) in forgeries {
         let mut report = honest.clone();
@@ -855,6 +875,22 @@ async fn a_worker_cannot_raise_a_verdict() {
         let r = fx.report(&key, &job, &lease, report).await;
         assert_eq!(r.code(), "validation_failed", "{what}: {}", r.text());
     }
+
+    // Nothing compared, and saying so: kept, with no score.
+    let mut nothing = honest.clone();
+    nothing["byte_parity"] = json!({"passed": 0, "failed": 0, "total": 0, "ratio": 0.0});
+    nothing["sets"] = json!([{"set": "http-core", "probes": 0, "byte_parity": 0.0,
+                              "verdict": "incomplete"}]);
+    nothing["probes"] = json!([]);
+    nothing.as_object_mut().unwrap().remove("score");
+    let r = fx.report(&key, &job, &lease, nothing).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let card = fx.scorecard().await["scorecard"].clone();
+    assert_eq!(card["verdict"], "incomplete", "{card}");
+    assert!(card.get("score").is_none(), "{card}");
+    fx.h.env.advance(Duration::from_secs(1));
+    assert_eq!(fx.measure("score", None).await.status, 202);
+    let (job, lease) = fx.take(&key).await;
 
     // Layers said to have passed over ten failed probes: the counts decide.
     let r = fx.report(&key, &job, &lease, honest).await;
@@ -871,6 +907,10 @@ async fn a_worker_cannot_raise_a_verdict() {
     let mut report = measured("score", "nginx-1.30.9", 10, 0, ALL_PASSED);
     report["detail"] = json!("one set was replayed in part");
     report["omitted"] = json!(7);
+    report["sets"].as_array_mut().unwrap().push(json!(
+        {"set": "http-held", "probes": 3, "byte_parity": 1.0, "verdict": "pass",
+         "held_out": true}
+    ));
     let r = fx.report(&key, &job, &lease, report).await;
     assert_eq!(r.status, 200, "{}", r.text());
     let card = fx.scorecard().await["scorecard"].clone();

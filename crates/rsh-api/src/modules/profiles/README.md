@@ -74,8 +74,10 @@ stays open until every record its end changes is written.
   by a timeout or a crash leaves the job held, and the same report is taken again.
 - The report is checked against the job: its transactions, only answers it uploaded, bounded
   texts, and on every success a **provenance** (the job's reference when it names one, image,
-  a `sha256:` image digest, captures, probe sets). A score of 0–100, ratios that match their
-  counts, counts that add up; a drift check of no probe is refused.
+  a `sha256:` image digest, captures, probe sets). A score of 0–100, none when no probe was
+  compared; ratios that match their counts; counts that add up; a drift check of no probe is
+  refused. The probe sets that are not held out add up to the byte counts, and a set is `pass`
+  only when it has probes and all are identical.
 - What the report noted (`detail`, probes left out) is kept and shown with the result.
 
 **What a result writes**

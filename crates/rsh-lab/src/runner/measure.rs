@@ -297,6 +297,27 @@ fn probe(set: &str, p: &ProbeDiff, findings: usize) -> Probe {
     }
 }
 
+/// One set of the report. `counts` is the build's `identical/compared`: a set in which
+/// nothing was compared does not pass.
+fn set_score(set: &str, counts: &str, verdict: GateVerdict, held_out: bool) -> SetScore {
+    let (identical, compared) = counts
+        .split_once('/')
+        .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
+        .unwrap_or((0, 0));
+    SetScore {
+        set: set.to_owned(),
+        probes: compared,
+        byte_parity: ratio(identical, compared),
+        verdict: match verdict {
+            GateVerdict::Pass if compared == 0 => SetVerdict::Incomplete,
+            GateVerdict::Pass if identical == compared => SetVerdict::Pass,
+            GateVerdict::Pass | GateVerdict::Fail => SetVerdict::Fail,
+            GateVerdict::Incomplete => SetVerdict::Incomplete,
+        },
+        held_out,
+    }
+}
+
 /// The report of a build: its checks as layers, its diffs as probes.
 fn report(outcome: &BuildOutcome, provenance: Provenance, detail: String) -> MeasureReport {
     let r = &outcome.report;
@@ -346,30 +367,15 @@ fn report(outcome: &BuildOutcome, provenance: Provenance, detail: String) -> Mea
             }
         })
         .collect();
-    let sets: Vec<SetScore> = r
-        .sets
-        .iter()
-        .chain(&r.held_out)
-        .map(|s| {
-            let (ok, total) = s
-                .byte_parity
-                .split_once('/')
-                .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
-                .unwrap_or((0, 0));
-            SetScore {
-                set: s.set.clone(),
-                probes: s.probes as u64,
-                byte_parity: ratio(ok, total),
-                verdict: match s.verdict {
-                    GateVerdict::Pass => SetVerdict::Pass,
-                    GateVerdict::Fail => SetVerdict::Fail,
-                    GateVerdict::Incomplete => SetVerdict::Incomplete,
-                },
-            }
-        })
+    let compiled = r.sets.iter().map(|s| (s, false));
+    let sets: Vec<SetScore> = compiled
+        .chain(r.held_out.iter().map(|s| (s, true)))
+        .map(|(s, held_out)| set_score(&s.set, &s.byte_parity, s.verdict, held_out))
         .collect();
     let weight: u64 = r.sets.iter().map(|s| s.probes as u64).sum();
-    let score = (weight > 0 && outcome.scores.len() == r.sets.len()).then(|| {
+    // No score when nothing was compared: there is nothing it would be a score of.
+    let measured = weight > 0 && parity.total > 0;
+    let score = (measured && outcome.scores.len() == r.sets.len()).then(|| {
         let sum: f64 = outcome
             .scores
             .iter()
@@ -486,5 +492,23 @@ mod tests {
         assert_eq!(layer_state(CheckState::Failed), LayerState::Failed);
         assert_eq!(ratio(0, 0), 0.0);
         assert_eq!(ratio(3, 4), 0.75);
+    }
+
+    /// A set says how many probes were compared, and passes only if all of them were
+    /// identical.
+    #[test]
+    fn a_set_is_what_was_compared() {
+        let of = |counts, verdict| {
+            let s = set_score("http-core", counts, verdict, true);
+            assert!(s.held_out);
+            (s.probes, s.byte_parity, s.verdict)
+        };
+        assert_eq!(of("4/4", GateVerdict::Pass), (4, 1.0, SetVerdict::Pass));
+        assert_eq!(of("3/4", GateVerdict::Pass), (4, 0.75, SetVerdict::Fail));
+        assert_eq!(
+            of("0/0", GateVerdict::Pass),
+            (0, 0.0, SetVerdict::Incomplete)
+        );
+        assert_eq!(of("junk", GateVerdict::Fail), (0, 0.0, SetVerdict::Fail));
     }
 }

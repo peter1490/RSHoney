@@ -185,12 +185,15 @@ pub struct LayerScore {
 pub struct SetScore {
     /// Set.
     pub set: String,
-    /// Probes replayed.
+    /// Probes compared.
     pub probes: u64,
     /// Byte parity, 0–1.
     pub byte_parity: f64,
-    /// LabVerdict.
+    /// LabVerdict. `pass` needs probes, all of them identical.
     pub verdict: LabVerdict,
+    /// Kept out of the compilation. The sets that are not add up to the report's byte parity.
+    #[serde(default)]
+    pub held_out: bool,
 }
 
 /// The lab's scorecard of one profile version.
