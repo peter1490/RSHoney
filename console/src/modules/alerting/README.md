@@ -15,6 +15,7 @@ maintenance windows) and the detection-content factory (W7: rule drafts, tests, 
 | `/alerting/routing?tab=&q=&edit=&new=1` | Tabs: notification routes, webhooks (administrators only; the signing secret is shown once at creation or rotation, never cached; rotate and "send test" ask first and the test shows the signed delivery), suppressions, known scanners, maintenance windows. Each: list, create, edit (If-Match), delete (confirmation).                                            |
 | `/alerting/drafts?q=&new=1&from=<ses>`  | Rule drafts; `from=<session>` opens "Draft a detection rule" from that session (conditions derived by the API when none are given), or from a payload cluster of sessions.                                                                                                                                                                                            |
 | `/alerting/drafts/:id`                  | One draft: the rendered rule (copy), conditions, source and cluster, last test (true and false positives, samples), export receipt. Edit (If-Match), Test (202 job), Export (only a passing current definition; confirmation: it leaves RSHoney), Delete (confirmation).                                                                                              |
+| `/alerting/deliveries`                  | Webhook and notification deliveries, dead letters by default (`show` in the URL). "Send again" and "Drop" on a dead one, both asked first.                                                                                                                                                                                                                            |
 
 Routes carry an optional rate limit (`rate_limit`: at most so many per window, then digested or
 dropped, a severity exempt) and digest (`digest`: release after, a severity sent at once, items
@@ -29,13 +30,16 @@ Links (`src/app/paths.ts`): `paths.alerting`, `alertsQuery(q)`, `alert(id)`, `al
 `ruleDraftFromSession(sessionId)`, `case(id)`, `casesWithItem('alert', id)` (the cases module's
 `attach=` link).
 
+A rule the server says it does not evaluate (`enforced` false) reads "Not enforced" in the list and
+on its page. `report.ready` is one of the webhook events.
+
 Access: reads need `data.read`; triage needs `cases.write`; rules, routes, suppressions, scanners,
 windows and drafts need `detection.write`; webhooks need `admin.manage`. A control the caller cannot
 use is disabled with the reason. None of these is a two-person change, so no approval is filed.
 
 ## Operations used
 
-All 47 of `detection`: `listAlerts`, `getAlert`, `acknowledgeAlert`, `assignAlert`,
+All 50 of `detection`: `listAlerts`, `getAlert`, `acknowledgeAlert`, `assignAlert`,
 `linkAlertToCase`, `closeAlert`; `listAlertRules`, `getAlertRule`, `createAlertRule`,
 `replaceAlertRule`, `deleteAlertRule`, `backtestAlertRule`, `getDetectionJob`;
 `list/get/create/replace/deleteNotificationRoute`; `list/get/create/replace/deleteWebhook`,
@@ -43,7 +47,7 @@ All 47 of `detection`: `listAlerts`, `getAlert`, `acknowledgeAlert`, `assignAler
 `listKnownScanners`, `getKnownScanner`, `addKnownScanner`, `replaceKnownScanner`,
 `deleteKnownScanner`; `list/get/create/replace/deleteMaintenanceWindow`; `listRuleDrafts`,
 `getRuleDraft`, `draftRule`, `replaceRuleDraft`, `deleteRuleDraft`, `testRuleDraft`,
-`exportRuleDraft`. Read from other modules: `getSession`, `getExposure`, `getDecoy`, `listDecoys`,
+`exportRuleDraft`; `listDeliveries`, `retryDelivery`, `discardDelivery`. Read from other modules: `getSession`, `getExposure`, `getDecoy`, `listDecoys`,
 `listCases`, `getListFields`.
 
 ## Illustrative
@@ -59,6 +63,7 @@ another module's).
 
 ## Gaps
 
+- The mock seeds its deliveries; what a real queue keeps and for how long is the server's.
 - `AlertView` carries no exposure correlation (W1) nor the decoy's exposure class (W3): the pages
   join them from the exploits and fleet modules (one `getExposure` per vulnerability, at most 3).
 - The suppression lifetime (90 days), back-test window (31 days) and webhook limits are API

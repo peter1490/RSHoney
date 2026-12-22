@@ -1,9 +1,8 @@
 # Administration module (`/admin`)
 
 The back office of the platform (docs/05-admin-backend.md §2.16, §4, §5, §8) on the real API
-contract: API modules `admin` (35 operations) and `approvals` (7 operations). Every operation is
-called by a page except the pipeline maintenance (`rebuildRollups`, `listQuarantines`), which the
-mock answers but no page shows yet (see Gaps).
+contract: API modules `admin` (36 operations) and `approvals` (7 operations), all called by a
+page, and `getRoleMatrix`.
 
 ## Pages
 
@@ -22,6 +21,8 @@ mock answers but no page shows yet (see Gaps).
 | `/admin/licences`, `/:id`     | `LicencesPage`, `LicencePage`             | `listLicences`, `addLicence`, `getLicence`, `replaceLicence`, `deleteLicence`                                 |
 | `/admin/backups`, `/:id`      | `BackupsPage`, `BackupPage`               | `listBackups`, `startBackup` (202), `getBackup`                                                               |
 | `/admin/sso`                  | `SsoPage` (read-only)                     | `getSsoSettings`                                                                                              |
+| `/admin/roles`                | `RoleMatrixPage`                          | `getRoleMatrix`: who holds each permission, and how, as the server answers it                                 |
+| `/admin/maintenance`          | `MaintenancePage`                         | `listQuarantines`, `rebuildRollups`, `resealSecrets`                                                          |
 
 Links (`src/app/paths.ts`): other modules open an approval request with `paths.approval(id)`
 (e.g. after a 409 `approval_required` carrying `approval_id`) and the inbox with
@@ -46,6 +47,12 @@ Links (`src/app/paths.ts`): other modules open an approval request with `paths.a
   close or navigation. Integration secrets are write-only (password inputs; only changed values
   are sent; the page lists names with set at/by).
 - The audit chain (`hash`, `prev_hash`) is shown as returned; the console does not verify it.
+- The inbox filters on every approval kind of the contract. "New request" files the four fleet
+  kinds by hand; the others are filed from the page of their object.
+- Retention shows `enforced` as the server says it: a setting nothing applies reads as such.
+- Maintenance: quarantined payloads are never served. A rebuild covers at most 31 whole UTC
+  days, asks first and shows the days the server rebuilt. Re-sealing asks first; conflicts and
+  unreadable values are shown and the run is not called complete.
 
 ## Mock (`mock.ts`, `approvalsMock.ts`, `adminMock.ts`)
 
@@ -59,27 +66,24 @@ licence register, backup sizes and locations. The approvals mock keeps its own o
 backup reads as succeeded on its next read. Pipeline maintenance follows
 `crates/rsh-api/src/modules/admin/pipeline.rs`: `rebuildRollups` widens the range to whole UTC days
 (at most 31, not in the future, `invalid_time_range` on `to`), audits who and why, and answers at
-once; `listQuarantines` lists 30 seeded quarantined events of the ingest stage's reason codes (one
+once; `resealSecrets` finds every value already current (no key was
+rotated); `listQuarantines` lists 30 seeded quarantined events of the ingest stage's reason codes (one
 with a `HOSTILE` detail), newest first, filtered by `code`, `limit` 1–500, with counts per code.
 
 ## Tests
 
 `approvalsMock.test.ts`, `adminMock.test.ts` (API rules), `approvals.test.tsx`,
-`keysAudit.test.tsx`, `settings.test.tsx`, `register.test.tsx` (pages through roles and names).
+`keysAudit.test.tsx`, `settings.test.tsx`, `register.test.tsx`, `maintenance.test.tsx` (pages
+through roles and names).
 Run `npm run check:module -- admin`.
 
 ## Gaps
 
-- The Rust `ApprovalKind` is gaining eight kinds; the generated contract still has four. The
-  labels and permissions of the new kinds are in `ui.tsx` and the mock accepts them, but the
-  "New request" form only offers the contract's kinds until the contract is regenerated.
+- The role matrix sits under Administration: a role with none of the module's permissions finds
+  it by its address only.
 - Re-pointing an audit-forwarding integration has no admin-change operation: the page shows the
   API's `approval_required` and offers the forwarding operations only.
-- No page for the pipeline maintenance yet: rebuilding roll-ups and the quarantine view
-  (`rebuildRollups`, `listQuarantines`) have mock handlers and tests only.
 - The grants catalog has no `state` field: the state filter applies to the loaded rows.
-- Approvals filed by other modules link here; a deception engineer holds `decoys.expose`
-  (two-person) but not `admin.manage`/`audit.read`, so the registry hides this module from them.
 - `ConfirmDialog`, `Facts` (now `KeyValues`), `When`, `LoadMore`, `FieldErrors` and `Gate` moved
   to `src/components/`. `TwoPersonPanel` stays here: it drives the shared approval request
   (approve, reject, withdraw, execute), unlike the sharing module's embedded decision.

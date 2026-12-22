@@ -11,8 +11,8 @@ Investigation cases (docs/05 §2.13; W1, W3) on the `cases` API module.
 
 ## Operations
 
-All eight are used: `listCases`, `createCase`, `getCase`, `updateCase`, `addCaseItem`,
-`exportCaseEvidence`, `getCaseEvidenceExport`, `syncCase`. Package files are saved through
+All nine are used: `listCases`, `createCase`, `getCase`, `updateCase`, `addCaseItem`,
+`exportCaseEvidence`, `listCaseEvidenceExports`, `getCaseEvidenceExport`, `syncCase`. Package files are saved through
 `downloadObject` (attachment, never opened). None declares `approval_required`.
 
 ## Links in and out
@@ -32,8 +32,8 @@ titles, descriptions and notes (`HOSTILE`), cases linked to an example case tool
 
 ## Gaps
 
-- No list operation for evidence exports: the evidence tab derives them from the timeline
-  (`evidence_exported` entries).
+- The number on the evidence tab comes from the timeline (`evidence_exported` entries), the list
+  under it from `listCaseEvidenceExports`. A truncated timeline can make them differ.
 - `alr_` alerts: any well-formed identifier is accepted by the mock (the real API checks them).
 - Package files are registered in the mock's object store (`ctx.objects`) when an export is
   built, so the shared `downloadObject` handler serves them (`src/api/mock/objects.test.ts`).

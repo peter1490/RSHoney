@@ -1,7 +1,7 @@
 # Fleet module
 
 Deploy, rotate, retire and stop decoys from the console (docs/05 §2.9 and §4, workflows W4 and
-W5, rule R2), on the `fleet` API module (49 operations).
+W5, rule R2), on the `fleet` API module (55 operations).
 
 ## Pages
 
@@ -12,20 +12,44 @@ W5, rule R2), on the `fleet` API module (49 operations).
 | `/fleet/decoys/:id`             | `DecoyPage`                                 | `getDecoy`, `getPersona`, `getProfileVersion`, `getFleetHealth`, `listKillSwitches`, `listApprovals`, `setDecoyLifecycle`, `rotateDecoy` (W5), `replaceDecoy`, `deleteDecoy`, `createApproval` |
 | `/fleet/health`                 | `HealthPage`                                | `getFleetHealth` (tiles, per-zone table, `BarList`, decoy and node tables)                                                                                                                     |
 | `/fleet/desired-state`          | `DesiredStatePage`                          | `getPublishedDesiredState`, `previewDesiredState`, `publishDesiredState`, the four node/decoy lists with `from`                                                                                |
-| `/fleet/kill-switches[/:id]`    | `KillSwitchesPage`, `KillSwitchPage`        | `listKillSwitches`, `getKillSwitch`, `engageKillSwitch`, `createApproval` (`killswitch.release`)                                                                                               |
+| `/fleet/kill-switches[/:id]`    | `KillSwitchesPage`, `KillSwitchPage`        | `listKillSwitches`, `getKillSwitch`, `engageKillSwitch`, `keepPausedOnRelease`, `createApproval` (`killswitch.release`)                                                                        |
 | `/fleet/sensors[/:id]`          | `SensorsPage`, `SensorPage`                 | `listSensors`, `getSensor`, `createSensor`, `replaceSensor`, `deleteSensor`, `issueSensorCredential`, `listNodeCredentials`, `revokeNodeCredential`, `rotateNodeCredential`                    |
 | `/fleet/farm-nodes[/:id]`       | `FarmNodesPage`, `FarmNodePage`             | `listFarmNodes`, `getFarmNode`, `createFarmNode`, `replaceFarmNode`, `deleteFarmNode`, `issueFarmNodeCredential`, credentials                                                                  |
 | `/fleet/twin-pools[/:id]`       | `TwinPoolsPage`, `TwinPoolPage`             | `listTwinPools`, `getTwinPool`, `createTwinPool`, `replaceTwinPool`, `deleteTwinPool`                                                                                                          |
 | `/fleet/credentials`            | `CredentialsPage`                           | `listNodeCredentials`, `revokeNodeCredential`, `rotateNodeCredential`                                                                                                                          |
 | `/fleet/personas[/:id]`         | `PersonasPage`, `PersonaPage`               | `listPersonas`, `getPersona`, `createPersona`, `replacePersona`, `deletePersona`, `checkPersona`                                                                                               |
 | `/fleet/profile-versions[/:id]` | `ProfileVersionsPage`, `ProfileVersionPage` | `listProfileVersions`, `getProfileVersion`, `registerProfileVersion`, `replaceProfileVersion`, `deleteProfileVersion`                                                                          |
-| `/fleet/templates[/:id]`        | `TemplatesPage`, `TemplatePage`             | `listCampaignTemplates`, `applyCampaignTemplate`, `createApproval`                                                                                                                             |
+| `/fleet/templates[/:id]`        | `TemplatesPage`, `TemplatePage`             | `listCampaignTemplates`, `getCampaignTemplate`, `createCampaignTemplate`, `replaceCampaignTemplate`, `deleteCampaignTemplate`, `applyCampaignTemplate`, `createApproval`                       |
+| `/fleet/internal-ranges`        | `InternalRangesPage`                        | `getInternalRanges`                                                                                                                                                                            |
 
 Not called by a page:
 
 - `pullDesiredState`, `pullKillSwitches`: node-only (access kind `node`). The mock builds the
   signed documents (`nodeDocuments`) but does not register them: a person is refused 403 before
   any handler, and the shared mock test expects every registered read to answer a person.
+
+## Kill switches
+
+The page is read under stress, so it never says more than the nodes said (`killStanding.ts`).
+
+- A switch is in force on the nodes only when every listed node reports `applied` with a list it
+  calls applied, and no publication failed. `engaged` on the record says nothing about the nodes.
+- Nodes are listed worst first: `ahead`, `silent`, unknown words (shown as they are), `pending`,
+  `applied`. The counts of those not confirmed are in the headline.
+- `publication_error`, `not_changed`, `desired_state_error`, `notification_failure` and `notice`
+  are shown in the server's words, with what follows from each.
+- Release shows what comes back, what stays stopped and why, and what cannot be told. One person
+  can leave decoys paused (`keep-paused`); the release itself needs a second person.
+- A switch can be engaged for a session, decoy, sensor, sensor group, twin farm or globally.
+
+## Publications, exposure, templates
+
+- A decoy, sensor or template write shows how its publication went: `publication_error`, and the
+  objects the publication left out (`left_out`) with the reason. A retired sensor says so.
+- Exposure follows the address: a public address outside the internal ranges makes a decoy
+  Internet-facing whatever its class says. `addresses.ts` repeats the server's rule to say it
+  before the request is sent.
+- Campaign templates are created, edited (`If-Match`) and deleted.
 
 ## How it behaves
 
@@ -71,8 +95,10 @@ lab draft, a hostile draft and a retired decoy so that every state is shown.
 
 ## Gaps
 
-- No published desired-state content: "changed since the publication" lists objects whose
-  `updated_at` is later than the publication (deletions are not shown).
+- "Changed since the publication" compares `updated_at` with the publication time, so it does
+  not show deletions.
+- The release preview is computed from the fleet the console read. The request the API files
+  states it again from what the server holds, and that answer wins.
 - No template dry run: the template preview is computed in the console.
 - Burn status is not a list field: the burn filter turns the health report into an `id` query,
   cut at 100 decoys.
