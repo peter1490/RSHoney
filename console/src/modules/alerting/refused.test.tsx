@@ -173,6 +173,42 @@ describe('A route the server has something to say about', () => {
     }
   });
 
+  it('is refused under a name no worker delivers to, and under a name already taken', async () => {
+    const user = userEvent.setup();
+    renderApp({ path: `${paths.alertRouting('routes')}&new=1`, roles: ['detection'] });
+    const dialog = await screen.findByRole('dialog', { name: 'New notification route' });
+    const name = within(dialog).getByRole('textbox', { name: /^Name/ });
+    await user.type(name, 'nobody-delivers-this');
+    await user.click(within(dialog).getByRole('button', { name: 'Create' }));
+    expect(
+      await within(dialog).findByText(
+        'no running worker delivers alerts to a destination of this name',
+      ),
+    ).toBeInTheDocument();
+    await user.clear(name);
+    await user.type(name, 'chat-soc');
+    await user.click(within(dialog).getByRole('button', { name: 'Create' }));
+    expect(await within(dialog).findByText('another route has this name')).toBeInTheDocument();
+  });
+
+  it('is refused when its channel is not what the destination of its name carries', async () => {
+    const runtime = testRuntime({ roles: ['detection'] });
+    const routes = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
+    const chat = routes.find((r) => r.spec.name === 'chat-soc');
+    if (!chat) throw new Error('no chat route');
+    await expect(
+      runtime.transport.call('replaceNotificationRoute', {
+        path: { id: chat.id },
+        body: { ...chat.spec, channel: 'paging' },
+        ifMatch: chat.meta.etag,
+      }),
+    ).rejects.toSatisfy(
+      (e) =>
+        isApiError(e) &&
+        e.fieldErrors.some((f) => f.field === 'channel' && f.message.includes('kind `chat`')),
+    );
+  });
+
   it('is refused when it names an integration or e-mail, as the server refuses it', async () => {
     const runtime = testRuntime({ roles: ['detection'] });
     const routes = (await runtime.transport.call('listNotificationRoutes', {})).body.items;

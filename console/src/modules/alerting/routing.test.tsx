@@ -57,18 +57,29 @@ describe('routing: notification routes', () => {
 
   it('creates a route: refuses a bad name, then saves', async () => {
     const user = userEvent.setup();
-    renderApp({ path: `${paths.alertRouting('routes')}&new=1`, roles: ['detection'] });
+    // The server only takes an enabled route under the name of a worker destination, so the
+    // one for chat is removed first and made again.
+    const runtime = testRuntime({ roles: ['detection'] });
+    const before = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
+    const chat = before.find((r) => r.spec.name === 'chat-soc');
+    if (!chat) throw new Error('no route');
+    await runtime.transport.call('deleteNotificationRoute', {
+      path: { id: chat.id },
+      ifMatch: chat.meta.etag,
+    });
+    renderApp({ path: `${paths.alertRouting('routes')}&new=1`, runtime });
     const dialog = await screen.findByRole('dialog', { name: 'New notification route' });
-    const name = within(dialog).getByRole('textbox', { name: 'Name' });
+    const name = within(dialog).getByRole('textbox', { name: /^Name/ });
     await user.type(name, 'Bad Name');
     await user.click(within(dialog).getByRole('button', { name: 'Create' }));
     expect(await within(dialog).findByText(/1–64 characters/)).toBeInTheDocument();
     await user.clear(name);
-    await user.type(name, 'email-leads');
+    await user.type(name, 'chat-soc');
+    await user.selectOptions(within(dialog).getByRole('combobox', { name: 'Channel' }), 'chat');
     await user.click(within(dialog).getByRole('button', { name: 'Create' }));
     expect(await screen.findByText('Route created')).toBeInTheDocument();
     const grid = screen.getByRole('grid', { name: 'Notification routes' });
-    expect(await within(grid).findByText('email-leads')).toBeInTheDocument();
+    expect(await within(grid).findByText('chat-soc')).toBeInTheDocument();
   });
 
   it('says so when the route changed meanwhile (412), and deletes after confirmation', async () => {

@@ -918,8 +918,26 @@ export default defineMock((ctx) => {
       );
     if (r.channel === 'email') invalid('channel', 'no component sends alerts by e-mail');
   };
-  /** The workers' alert destinations are the seeded ones: all silenced is worth a warning. */
-  const destinations = routes.all().map((r) => r.spec.name);
+  /** The workers' alert destinations, by name with their sink kind: those of the seeded routes. */
+  const sinks = new Map(
+    routes.all().map((r) => [r.spec.name, r.spec.channel === 'siem' ? 'intake' : r.spec.channel]),
+  );
+  const destinations = [...sinks.keys()];
+  /**
+   * The server's checks in its order (`check_reachable`): no other route has the name, and an
+   * enabled route names a destination the workers deliver to, of a kind that carries it.
+   */
+  const checkReachable = (r: S.NotificationRoute, own?: string) => {
+    if (routes.all().some((x) => x.id !== own && x.spec.name === r.name))
+      invalid('name', 'another route has this name');
+    if (r.enabled === false) return;
+    const sink = sinks.get(r.name);
+    if (!sink) invalid('name', 'no running worker delivers alerts to a destination of this name');
+    const carries = r.channel === 'siem' ? ['intake', 'syslog'] : [r.channel as string];
+    if (!carries.includes(sink))
+      invalid('channel', `the workers' destination of this name is of kind \`${sink}\``);
+  };
+  // All silenced is worth a warning.
   const silencedWarning = () => {
     const disabled = new Set(
       routes
@@ -1166,8 +1184,7 @@ export default defineMock((ctx) => {
       },
       createNotificationRoute: (req) => {
         validateRoute(req.body);
-        if (routes.all().some((r) => r.spec.name === req.body.name))
-          problem('already_exists', 'a route with this name exists');
+        checkReachable(req.body);
         const v = routes.put(req.body, who(req.principal), now);
         return { status: 201, body: { ...served(v), ...silencedWarning() }, etag: v.meta.etag };
       },
@@ -1175,8 +1192,7 @@ export default defineMock((ctx) => {
         const cur = routes.get(req.path.id, 'route');
         checkIfMatch(req, cur.meta.etag);
         validateRoute(req.body);
-        if (routes.all().some((r) => r.id !== cur.id && r.spec.name === req.body.name))
-          problem('already_exists', 'a route with this name exists');
+        checkReachable(req.body, cur.id);
         const v = routes.put({ ...req.body, id: cur.id }, who(req.principal), now, cur);
         return { status: 200, body: { ...served(v), ...silencedWarning() }, etag: v.meta.etag };
       },

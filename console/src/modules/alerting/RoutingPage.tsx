@@ -549,7 +549,11 @@ function RouteDialog({
       }
       onClose={onClose}
     >
-      <Field label="Name" hint="a-z 0-9 _ - (at most 64)" error={fieldError(err, 'name')}>
+      <Field
+        label="Name"
+        hint="a-z 0-9 _ - (at most 64). An enabled route names a destination of the workers."
+        error={fieldError(err, 'name')}
+      >
         <TextInput mono value={name} onChange={(e) => setName(e.target.value)} />
       </Field>
       <div className={styles.grid}>
