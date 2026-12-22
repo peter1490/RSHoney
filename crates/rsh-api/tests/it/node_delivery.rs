@@ -2959,3 +2959,33 @@ async fn a_persona_write_that_never_answers_is_still_flagged() {
     let waiting = pending(&fx).await.expect("flagged");
     assert!(!waiting.done, "{waiting:?}");
 }
+
+/// After a restore, the only node ahead may be one that is leaving: its reports are kept with
+/// its removal, and the remedy counts them.
+#[tokio::test]
+async fn a_leaving_node_that_is_ahead_can_be_recovered_from() {
+    let (fx, _) = running(|b| b).await;
+    let r = set_farm_node(&fx, Method::DELETE, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let remedy = json!({"kind": "killswitch.release", "object_id": "generation", "change": {},
+                        "reason": "CHG-1"});
+    let r =
+        fx.h.post("/api/v1/approvals", &fx.dee, remedy.clone())
+            .await;
+    assert_eq!(r.code(), "policy_violation", "{}", r.text());
+    let r =
+        fx.h.call_with(
+            Method::GET,
+            "/api/v1/nodes/kill-switches",
+            Some(&fx.node),
+            None,
+            &[
+                ("rsh-kill-generation", "5000"),
+                ("rsh-kill-status", "applied"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = fx.h.post("/api/v1/approvals", &fx.dee, remedy).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+}

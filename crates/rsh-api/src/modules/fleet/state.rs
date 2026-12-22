@@ -2078,12 +2078,20 @@ pub async fn keep_paused(ctx: &Ctx, id: &str, keep: KeepPaused) -> Result<KillSw
 async fn generations(ctx: &Ctx) -> Result<(u64, u64), ApiError> {
     let now = u64::try_from(ctx.now().unix_seconds()).unwrap_or(0);
     let most = now.saturating_add(GENERATION_SLACK);
-    let highest = ctx
+    let reports = ctx
         .port::<dyn Repository<NodeKillReport>>()?
         .scan(SCAN)
-        .await?
+        .await?;
+    // A leaving node's reports are kept with its removal.
+    let leaving = leaving::standing(ctx).await?;
+    let highest = reports
         .into_iter()
         .map(|(_, v)| v.value.generation)
+        .chain(
+            leaving
+                .into_iter()
+                .filter_map(|(_, v)| v.value.kill.map(|k| k.generation)),
+        )
         .filter(|g| *g <= most)
         .max()
         .unwrap_or(0);
