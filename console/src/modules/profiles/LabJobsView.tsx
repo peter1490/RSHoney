@@ -112,18 +112,18 @@ function jobColumns(now: number): readonly ColumnDef<S.LabJobView>[] {
   ];
 }
 
-/** Where the answer of a job is read, once it is done. */
+/** Where what a job reported is read. */
 function ResultLink({ job }: { job: S.LabJobView }) {
   const spec = job.spec;
   switch (spec.kind) {
     case 'miss_replay':
       return (
         <Link to={paths.profileMisses(undefined, spec.miss)}>
-          The miss: the reference’s answer and the proposed route
+          The miss and how its replay ended
         </Link>
       );
     case 'session_replay':
-      return <Link to={paths.session(spec.session, 'lab')}>The session’s lab evidence</Link>;
+      return <Link to={paths.session(spec.session, 'lab')}>The session and how its replay ended</Link>;
     case 'score':
       return (
         <Link to={paths.profile(nameOf(spec.profile), 'scorecard', versionOf(spec.profile))}>

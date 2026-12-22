@@ -29,6 +29,15 @@ describe('labJobStanding', () => {
     );
   });
 
+  it('calls a finished job reported, never a success', () => {
+    // The server ends a job `done` when a worker reports, whether or not anything was sent.
+    expect(labJobStanding({ state: 'done' }, NOW)).toEqual({
+      label: 'Reported',
+      tone: 'neutral',
+      detail: null,
+    });
+  });
+
   it('does not call a lapsed lease held', () => {
     const held = { state: 'leased', worker, lease_expires_at: '2026-12-14T12:06:00Z' } as const;
     expect(labJobStanding(held, NOW)).toMatchObject({

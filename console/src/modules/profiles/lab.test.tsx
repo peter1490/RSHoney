@@ -62,6 +62,18 @@ describe('Lab jobs', () => {
     expect(within(facts).getByRole('button', { name: 'Cancel job' })).toBeEnabled();
   });
 
+  it('says a finished job reported, and promises no answer behind its link', async () => {
+    const rt = runtimeFor();
+    const done = await jobIn(rt, 'done', 'miss_replay');
+    renderApp({ path: `/profiles?view=jobs&job=${done.id}`, runtime: rt });
+    const facts = await screen.findByRole('region', { name: `Lab job ${done.id}` });
+    expect(
+      await within(facts).findByRole('link', { name: 'The miss and how its replay ended' }),
+    ).toBeInTheDocument();
+    expect(within(facts).getByText('Reported')).toBeInTheDocument();
+    expect(screen.queryByText('Done')).toBeNull();
+  });
+
   it('cancels a waiting replay, after which the miss no longer waits for the lab', async () => {
     const user = userEvent.setup();
     const rt = runtimeFor();

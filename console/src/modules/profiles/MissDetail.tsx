@@ -48,7 +48,7 @@ function ReplayRecord({ result }: { result: S.ReplayAccepted }) {
       Replay queued: <Link to={paths.labJobs(result.job.id)}>job {result.job.id}</Link> (
       {result.job.state})
       {result.job.reference ? ` against the ${result.job.reference} reference` : ''}. Nothing is
-      replayed yet; the reference’s answer and the proposed route appear here when the lab reports.{' '}
+      replayed yet; how the replay ended appears here when the lab reports.{' '}
       {labPresenceText(result.lab, now)}
     </p>
   );

@@ -65,7 +65,9 @@ export function labJobStanding(
           };
     }
     case 'done':
-      return { label: 'Done', tone: 'success', detail: null };
+      // A worker reported. A replay of which nothing could be sent ends here too: its result,
+      // on the miss or the session, says it failed.
+      return { label: 'Reported', tone: 'neutral', detail: null };
     case 'failed':
       return { label: 'Failed', tone: 'danger', detail: null };
   }
