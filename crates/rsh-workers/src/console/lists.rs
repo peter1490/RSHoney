@@ -7,7 +7,7 @@
 
 use std::net::IpAddr;
 
-use rsh_alert::console::values::{self, NetworkError};
+use rsh_alert::console::values;
 use rsh_publish::indicator::{HashAlgorithm, IndicatorValue, UrlHost};
 use rsh_publish::net::Cidr;
 use rsh_publish::{AllowCategory, AllowEntry, AllowMatcher};
@@ -192,12 +192,6 @@ fn category_of(name: &str) -> AllowCategory {
     }
 }
 
-/// Whether `value` names an address or a network, however written.
-fn names_an_address(value: &str) -> bool {
-    !matches!(values::network(value), Err(NetworkError::NotANetwork))
-        || values::labels(value).is_some_and(|l| l.parse::<IpAddr>().is_ok())
-}
-
 /// The networks a stored value covers, pushed to `into`; `Err` says what is wrong with it
 /// (`into` then holds the readings it may have had, or nothing).
 fn networks_of(value: &str, into: &mut Vec<Cidr>) -> Result<(), String> {
@@ -292,7 +286,7 @@ impl Lists {
                 Some(value) => vec![AllowMatcher::Domain { value }],
                 None => {
                     // An address in a name's place: it is what the entry's author meant.
-                    self.holds.addresses |= names_an_address(&s.value);
+                    self.holds.addresses |= values::names_an_address(&s.value);
                     match values::labels(&s.value).filter(|l| l.parse::<IpAddr>().is_err()) {
                         Some(written) => self.holds.related_names.push(written),
                         None => self.holds.names = true,

@@ -128,6 +128,14 @@ pub fn covered(value: &str) -> Option<Vec<Network>> {
     }
 }
 
+/// Whether `value` names an address or a network, however written: what a list entry of
+/// another kind meant when it holds one.
+#[must_use]
+pub fn names_an_address(value: &str) -> bool {
+    !matches!(network(value), Err(NetworkError::NotANetwork))
+        || labels(value).is_some_and(|l| l.parse::<IpAddr>().is_ok())
+}
+
 /// A file digest of `hex_len` hexadecimal digits, in lower case, white space around it
 /// ignored; `None` when the value is not one.
 #[must_use]
