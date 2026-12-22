@@ -445,10 +445,11 @@ impl Handler {
                 step,
                 credential,
                 username_raw,
-                decision,
+                decision: _,
                 attempt,
             } => {
-                let mut c = CredentialAttempt::from_captured("telnet", credential, Some(decision));
+                // A login that was not served was not judged either.
+                let mut c = CredentialAttempt::from_captured("telnet", credential, None);
                 c.credential.honey_account = Some(self.auth.is_honey_credential(credential));
                 let extra = &mut c.credential.extra;
                 extra.insert("step".into(), json!(step));

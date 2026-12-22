@@ -538,6 +538,43 @@ async fn a_federated_token_is_only_in_its_credential_event() {
     farm.stop().await;
 }
 
+/// A login behind a refused one is not served: it carries no decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_login_behind_a_refused_one_carries_no_decision() {
+    let mut farm = tds_farm(ALPHA_SERVICE).await;
+    let mut c = connect(&farm).await;
+    let _ = c.prelogin(encrypt::NOT_SUP).await;
+    let first = login_as(SA.0, "Guess-one").encode();
+    let second = login_as(SA.0, "Guess-two").encode();
+    let (mut all, next) = frame(ptype::LOGIN7, 0, &first, 4096, 0, 2);
+    all.extend(frame(ptype::LOGIN7, 0, &second, 4096, 0, next).0);
+    c.send_raw(&all).await;
+    let events = farm.wait_summaries(1).await;
+    drop(c);
+    assert_events_valid(&events);
+    let creds = of_dataset(&events, "rshoney.credential");
+    assert_eq!(creds.len(), 2, "{}", dump(&creds));
+    let judged: Vec<_> = creds
+        .iter()
+        .map(|e| {
+            (
+                str_at(e, "/rshoney/credential/result"),
+                e.pointer("/rshoney/credential/answered").cloned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        judged,
+        vec![
+            (Some("rejected"), None),
+            (None, Some(serde_json::json!(false)))
+        ],
+        "{}",
+        dump(&creds)
+    );
+    farm.stop().await;
+}
+
 /// A decoy password at the end of a text the engine cuts leaves none of its characters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_statement_keeps_no_start_of_a_honey_password() {

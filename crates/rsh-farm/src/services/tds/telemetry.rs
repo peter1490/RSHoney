@@ -514,7 +514,16 @@ impl Bridge {
                 credential,
                 decision,
             } => {
-                let e = self.guard.event(&self.ctx, credential, Some(decision));
+                // A login that was not served was not judged either.
+                let gone = self.unanswered.load(Ordering::Relaxed);
+                let mut extra = serde_json::Map::new();
+                if gone {
+                    extra.insert("answered".into(), Value::Bool(false));
+                }
+                let decision = (!gone).then_some(decision);
+                let e = self
+                    .guard
+                    .event_with(&self.ctx, credential, decision, extra);
                 self.pump.push(e);
             }
             TdsEventKind::SspiLeg {
@@ -566,7 +575,9 @@ impl Bridge {
                 let mut d = self.db("LoginResult");
                 d.database = Some(capped(database));
                 d.error_code = reason.as_ref().map(|r| label(r, "reason"));
-                d.extra.insert("accepted".into(), json!(accepted));
+                if !self.unanswered.load(Ordering::Relaxed) {
+                    d.extra.insert("accepted".into(), json!(accepted));
+                }
                 d.extra
                     .insert("principal".into(), json!(principal.as_deref().map(capped)));
                 d.extra.insert("logged_state".into(), json!(logged_state));
