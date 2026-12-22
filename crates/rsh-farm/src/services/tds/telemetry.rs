@@ -18,6 +18,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret};
@@ -432,6 +433,8 @@ pub struct Bridge {
     pub cuts: [usize; 2],
     /// Misses of the request being answered.
     pub held_misses: Mutex<Vec<MissRequest>>,
+    /// The client is gone: what is recorded from here on was not answered.
+    pub unanswered: AtomicBool,
 }
 
 impl std::fmt::Debug for Bridge {
@@ -449,6 +452,7 @@ impl Bridge {
     pub fn on_event(&self, ev: &TdsEvent) {
         match &ev.kind {
             TdsEventKind::SessionStart { .. } | TdsEventKind::SessionEnd { .. } => {}
+            TdsEventKind::Unanswered { .. } => self.unanswered.store(true, Ordering::Relaxed),
             TdsEventKind::PreLogin {
                 prelogin,
                 version,
@@ -706,7 +710,14 @@ impl Bridge {
         }
     }
 
-    fn emit_db(&self, d: DatabaseDetail, transaction: bool) {
+    fn mark_unanswered(&self, d: &mut DatabaseDetail) {
+        if self.unanswered.load(Ordering::Relaxed) {
+            d.extra.insert("answered".into(), Value::Bool(false));
+        }
+    }
+
+    fn emit_db(&self, mut d: DatabaseDetail, transaction: bool) {
+        self.mark_unanswered(&mut d);
         let p = Payload::Database(d);
         let e = if transaction {
             self.ctx.emitter.transaction_event(p)
@@ -965,13 +976,18 @@ impl Bridge {
                 .collect();
             d.extra.insert("facts".into(), Value::Array(facts));
         }
+        self.mark_unanswered(&mut d);
         let mut e = self.ctx.emitter.transaction_event(Payload::Database(d));
+        // Nothing was sent for a request that was not answered.
         let basis = match answer.source {
-            ResponseSource::Miss | ResponseSource::Degraded => Basis::Degraded,
-            ResponseSource::Real => Basis::Twin,
-            ResponseSource::Exact => self.basis,
+            ResponseSource::Miss | ResponseSource::Degraded => Some(Basis::Degraded),
+            ResponseSource::Real => Some(Basis::Twin),
+            ResponseSource::Exact => Some(self.basis),
+            ResponseSource::Unanswered => None,
         };
-        annotate_response(&mut e, basis, answer.rule.as_deref());
+        if let Some(basis) = basis {
+            annotate_response(&mut e, basis, answer.rule.as_deref());
+        }
         crate::metrics::Metrics::inc(&self.ctx.metrics.requests);
         self.ctx.metrics.decoy(
             &self.ctx.conn.decoy_id,

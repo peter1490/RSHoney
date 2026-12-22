@@ -631,6 +631,22 @@ pub struct Limits {
     /// but not answered: a short request of many calls multiplies what is held.
     #[serde(default = "default_max_answer_bytes")]
     pub max_answer_bytes: usize,
+    /// Longest time still spent reading from a client that can no longer be answered (a
+    /// write failed or the transport broke): what it had sent is read and recorded. 0 reads
+    /// nothing more.
+    #[serde(default = "default_close_grace_ms")]
+    pub close_grace_ms: u64,
+    /// Most bytes read from a client that can no longer be answered.
+    #[serde(default = "default_close_grace_bytes")]
+    pub close_grace_bytes: u64,
+}
+
+fn default_close_grace_ms() -> u64 {
+    2_000
+}
+
+fn default_close_grace_bytes() -> u64 {
+    256 << 10
 }
 
 fn default_max_answer_bytes() -> usize {
