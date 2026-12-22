@@ -533,6 +533,13 @@ async fn create_sensor(ctx: Ctx, ApiJson(spec): ApiJson<Sensor>) -> Result<Respo
     create_resource::<Sensor>(ctx, ApiJson(spec)).await
 }
 
+/// A sensor change is flagged before the write, and again once it is stored (a publication
+/// that ended in between cleared the first flag): the kill list is signed first, and a request
+/// cut off there would otherwise publish nothing.
+async fn announce_sensors(ctx: &Ctx) {
+    state::announce(ctx, "a sensor changed").await;
+}
+
 /// Publishes a change of the sensors: the kill list first, which names the retired ones.
 async fn publish_sensors(ctx: &Ctx) -> (Option<PublicationSummary>, Option<String>) {
     let list = state::publish_kill_switches(ctx, None)
@@ -557,8 +564,10 @@ async fn replace_sensor(
         Holds::load(&ctx)
             .await?
             .check_sensor(Some(&current.value.spec), &spec)?;
+        announce_sensors(&ctx).await;
         replace_resource::<Sensor>(ctx.clone(), if_match, ApiPath(key.clone()), ApiJson(spec))
             .await?;
+        announce_sensors(&ctx).await;
     }
     let (publication, publication_error) = publish_sensors(&ctx).await;
     let v = load::<Sensor>(&ctx, &key).await?;
@@ -587,7 +596,10 @@ async fn delete_sensor(
         Holds::load(&ctx)
             .await?
             .check_delete_sensor(&current.value.spec)?;
-        delete_resource::<Sensor>(ctx.clone(), if_match, ApiPath(key)).await?
+        announce_sensors(&ctx).await;
+        let response = delete_resource::<Sensor>(ctx.clone(), if_match, ApiPath(key)).await?;
+        announce_sensors(&ctx).await;
+        response
     };
     match publish_sensors(&ctx).await.1 {
         None => Ok(response),
@@ -1410,10 +1422,16 @@ async fn replace_persona(
     ApiJson(spec): ApiJson<Persona>,
 ) -> Result<Response, ApiError> {
     let checked = !decoys_using(&ctx, &key).await?.is_empty();
+    // Flagged only once the new world was checked: the flag alone gets it published.
+    let announce = || state::announce(&ctx, "the persona of a deployed decoy changed");
     if checked {
         world::ensure_deployable(&ctx, &[&spec]).await?;
+        announce().await;
     }
     let stored = replace_stored::<Persona>(&ctx, if_match, &key, spec).await?;
+    if checked {
+        announce().await;
+    }
     // Asked again after the write: a decoy put in service meanwhile gets this persona too.
     let used = decoys_using(&ctx, &key).await?;
     let (mut publication, mut publication_error) = (None, None);

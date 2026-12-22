@@ -17,6 +17,7 @@ use rsh_base::{BoxFuture, Env, SystemEnv, TestEnv};
 use rsh_core::fleet::catalogue::{CATALOGUE_KIND, NodeCatalogue};
 use rsh_core::fleet::signing::{SignedDocument, TrustedKeys};
 use rsh_core::fleet::{Decoy, FarmNode};
+use rsh_core::persona::Persona;
 use rsh_core::ports::memory::MemoryObjectStore;
 use rsh_core::ports::{ObjectStore, PortError, StoredObject};
 use rsh_core::{Sha256Digest, Timestamp};
@@ -2555,6 +2556,8 @@ struct Rig {
     stuck: AtomicBool,
     /// Deletions wait while set.
     held: AtomicBool,
+    /// Updates are stored and never answered while set.
+    silent: AtomicBool,
 }
 
 struct Rigged<V> {
@@ -2616,7 +2619,11 @@ where
             {
                 return Err(StoreError::Conflict { current: expected });
             }
-            self.inner.update(id, expected, value).await
+            let stored = self.inner.update(id, expected, value).await;
+            if self.rig.silent.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            stored
         })
     }
 
@@ -2894,4 +2901,61 @@ async fn a_deletion_that_is_never_recorded_is_shown() {
         rows[0]["reasons"].to_string().contains("was not recorded"),
         "{rows:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Changes cut off before they are published.
+
+/// The kill list is signed before the desired state: a sensor change is flagged before
+/// either, so a request cut off there is still published at a node's next pull.
+#[tokio::test]
+async fn a_sensor_change_cut_off_is_published_later() {
+    let fx = setup().await;
+    upload(&fx, &fx.files).await;
+    deploy(&fx).await;
+    let before = desired_generation(&fx).await;
+    let list = fx.h.get("/api/v1/sensors", &fx.dee).await;
+    let id = list.json["items"][0]["id"].as_str().expect("id").to_owned();
+    let path = format!("/api/v1/sensors/{id}");
+    let tag = fx.h.get(&path, &fx.dee).await.etag();
+    let down = json!({"id": id, "name": "sensor-eu-1", "group": "eu", "addresses": [ADDRESS],
+                      "tunnel_public_key": "dGVzdC1rZXk", "state": "down"});
+
+    fx.signing_held.store(true, Ordering::SeqCst);
+    let precondition = [("if-match", tag.as_str())];
+    let put =
+        fx.h.call_with(Method::PUT, &path, Some(&fx.dee), Some(down), &precondition);
+    let cut = tokio::time::timeout(Duration::from_millis(300), put).await;
+    assert!(cut.is_err(), "the request was not cut off");
+    fx.signing_held.store(false, Ordering::SeqCst);
+
+    fx.h.env.advance(Duration::from_secs(31));
+    state_of(&fx, &fx.sensor).await;
+    assert!(published_past(&fx, before).await, "never published");
+    let given = state_of(&fx, &fx.sensor).await;
+    assert_eq!(given["sensors"][0]["state"], "down", "{given}");
+}
+
+/// A persona of a deployed decoy is flagged before it is written: the answer to the write is
+/// lost, and the change is still published.
+#[tokio::test]
+async fn a_persona_write_that_never_answers_is_still_flagged() {
+    let rig = Arc::new(Rig::default());
+    let records = rigged::<Stored<Persona>>(&rig);
+    let (fx, _) = running(move |b| b.with_port::<dyn Repository<Stored<Persona>>>(records)).await;
+    assert!(pending(&fx).await.is_none_or(|p| p.done));
+    let path = format!("/api/v1/personas/{}", fx.persona);
+    let tag = fx.h.get(&path, &fx.dee).await.etag();
+    let mut next = persona_body(PASSWORD);
+    next["id"] = json!(fx.persona);
+    next["timezone"] = json!("Europe/Paris");
+
+    rig.silent.store(true, Ordering::SeqCst);
+    let precondition = [("if-match", tag.as_str())];
+    let put =
+        fx.h.call_with(Method::PUT, &path, Some(&fx.dee), Some(next), &precondition);
+    let cut = tokio::time::timeout(Duration::from_millis(300), put).await;
+    assert!(cut.is_err(), "the request was not cut off");
+    let waiting = pending(&fx).await.expect("flagged");
+    assert!(!waiting.done, "{waiting:?}");
 }
