@@ -67,7 +67,16 @@ async fn passwords_written_or_changed_are_in_credential_events_only() {
     let _ = c.extended("1.3.6.1.4.1.4203.1.11.1", Some(value)).await;
     // A simple bind whose length is written the long way: tolerated, and reported.
     let password = "Atk-Bytes-5";
-    let mut bind = vec![0x02, 0x01, 0x03, 0x04, 0x01, b'x', 0x80, password.len() as u8];
+    let mut bind = vec![
+        0x02,
+        0x01,
+        0x03,
+        0x04,
+        0x01,
+        b'x',
+        0x80,
+        password.len() as u8,
+    ];
     bind.extend(password.as_bytes());
     let mut message = vec![0x02, 0x01, 0x09, 0x60, 0x81, bind.len() as u8];
     message.extend(bind);
@@ -104,7 +113,10 @@ async fn passwords_written_or_changed_are_in_credential_events_only() {
             "no credential for {secret}: {credentials:?}"
         );
         for p in &outside {
-            assert!(!p.contains(secret) && !p.contains(&hex(secret)), "{secret}: {p}");
+            assert!(
+                !p.contains(secret) && !p.contains(&hex(secret)),
+                "{secret}: {p}"
+            );
         }
     }
 }

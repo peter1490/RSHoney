@@ -10,6 +10,7 @@ use rsh_base::{
     UpgradeError,
 };
 use rsh_core::event::{Event, Payload, RdpDetail};
+use rsh_proto_rdp::events::Stage;
 use rsh_proto_rdp::{RdpEvent, RdpExtensionEvent, RdpHandler, RdpSummary, SecurityProtocol};
 use rsh_recorder::BodyRole;
 use rsh_tls::{PrivateKey, ServerIdentity, SessionCache, TlsPersona};
@@ -621,9 +622,8 @@ impl Telemetry {
             } => {
                 let mut extra = Map::new();
                 extra.insert("stage".into(), json!(label(&stage)));
-                let e = boxed(|| {
-                    anomaly_event(&self.ctx, SERVICE, &kind, &detail, Some(&excerpt), extra)
-                });
+                let shown = shown_excerpt(stage, &excerpt);
+                let e = boxed(|| anomaly_event(&self.ctx, SERVICE, &kind, &detail, shown, extra));
                 self.emit(e).await;
             }
             RdpEvent::Disconnect { stage, reason } => {
@@ -803,6 +803,12 @@ impl Telemetry {
     }
 }
 
+/// The bytes an anomaly of `stage` may show. In the MCS domain and RDSTLS stages the bytes at
+/// fault can be the Client Info PDU or the redirection credentials, password included.
+fn shown_excerpt(stage: Stage, excerpt: &[u8]) -> Option<&[u8]> {
+    (!matches!(stage, Stage::McsDomain | Stage::Rdstls)).then_some(excerpt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -832,5 +838,16 @@ mod tests {
         let none = Authenticated::new(0);
         none.insert("x");
         assert!(!none.contains("x"));
+    }
+
+    #[test]
+    fn no_excerpt_where_a_password_is_read() {
+        let bytes = b"p\0a\0s\0s\0";
+        assert_eq!(shown_excerpt(Stage::McsDomain, bytes), None);
+        assert_eq!(shown_excerpt(Stage::Rdstls, bytes), None);
+        assert_eq!(
+            shown_excerpt(Stage::McsConnect, bytes),
+            Some(bytes.as_slice())
+        );
     }
 }
