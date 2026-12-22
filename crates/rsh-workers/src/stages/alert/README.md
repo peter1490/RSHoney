@@ -157,11 +157,13 @@ characters with spaces and bounds every text (`text.*`). Tests:
 * **Engine state** (rule windows, open alerts, closed index, suppression reports): bounded by
   rsh-alert's `limits` (`max_groups_per_rule`, `max_entries_per_group`, `max_open_alerts`,
   `max_closed_index`, …), expired by event time and on ticks (`Engine::tick`).
-* **Rate caps**: every record (opened, re-notified, updated, closed) passes the per-rule and the
+* **Rate caps**: every record (opened, re-notified, updated, closed) of an unmuted alert passes the per-rule and the
   global cap of the current window. A record over a cap is **deferred**, not dropped: the queue
   is released most severe first, then oldest, as windows roll (on the next item or tick). A
   notice record (`rate_caps.notice_rule`) is published the first time a rule is capped in a
   window. Beyond `max_deferred` the lowest-priority records are dropped (`rate_cap_dropped`).
+  The record of a muted alert notifies nobody: it takes no room, waits only behind an earlier
+  record of its own alert, and is the first dropped from a full queue.
   So a flood of low alerts cannot hold back a critical one
   (`a_flood_of_lower_alerts_cannot_hold_back_a_critical_one`).
 * **Snapshot** (lane 0, JSON, format 1): lane clock, tick counter, `rsh_alert::EngineSnapshot`,
