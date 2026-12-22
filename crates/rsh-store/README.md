@@ -22,7 +22,12 @@ events.ensure_schema().await?;                      // DDL + roll-ups + version 
 let ingester = Ingester::spawn(events.clone(), env.clone(), cfg.clickhouse.ingest.clone(), observer);
 ingester.submit(event).await?;                      // batched, back-pressured, idempotent on event id
 trait EventStore { insert, search, aggregate, export, tail, rollup, delete,
-                   rebuild_rollups, delete_rollup_rows, health }
+                   rebuild_rollups, delete_rollup_rows, health,
+                   // retention (all with default bodies that refuse)
+                   apply_retention, retention_drift, remove_delete_rules(limit), count_matching,
+                   reference_mark, set_references, add_protected, drop_references,
+                   count_sparing, days_sparing, start_delete, delete_sparing,
+                   pending_deletes, cancel_deletes, sessions_matching }
 // Typed, serde-able queries: Filter (Eq/Ne/Lt/Le/Gt/Ge/In/IsNull/NotNull/Contains/Prefix/Has/
 // HasAny/Cidr/Text/And/Or/Not), Aggregation (Count/CountDistinct/TopN/Histogram),
 // SearchQuery with keyset Cursor, ExportQuery (streamed), TailQuery, RollupQuery.
@@ -53,6 +58,7 @@ trait StateStoreExt { create, get, get_any, update(expected_revision), delete, r
 // EnrichmentRow (enrichment_updates), QuarantineRow (quarantines).
 // Migration 0005 indexes (created_at, id) on alert_details, honeytoken_trips and objects, for
 // readers that follow new rows (`ORDER BY created_at, id`).
+// Migration 0006 adds sessions_total and sessions_cut to alert_details and its history.
 // Typed sorted reads: StateStoreExt::query_records::<E>(&RowQuery) -> SortedRecords<E>.
 // Op::RewriteHistory { table, id, revision, snapshot }: rewrites one history snapshot
 // (erasure only; audited by the caller).
@@ -60,9 +66,9 @@ trait StateStoreExt { create, get, get_any, update(expected_revision), delete, r
 // Objects (rsh-core ObjectStore + ObjectStoreExt)
 let captures = S3ObjectStore::new(&cfg.s3, ObjectKind::Capture, env.clone())?;
 captures.ensure_bucket().await?; captures.apply_lifecycle(&cfg.retention).await?;
-trait ObjectStoreExt: ObjectStore { put_with(PutOptions{expected, expirable}), put_stream,
+trait ObjectStoreExt: ObjectStore { put_with(PutOptions{expected, ..}), put_stream,
     get_stream (verifying), head, delete, list (keyset by digest), set_legal_hold, legal_hold,
-    set_expirable, expirable, health,
+    health, apply_retention, retention_drift, remove_delete_rules,
     versions(sha) -> Vec<ObjectVersion>, purge_versions(sha) -> u64 }   // default bodies
 
 // Actor state
@@ -74,12 +80,26 @@ trait CasActorStateStore: ActorStateStore { get_entry, compare_and_set, compare_
 let jobs = Jobs { events: events.as_ref(), state: &state, objects: Buckets::new().with(ObjectKind::Capture, &captures),
                   policy: &cfg.retention, actor: "system:retention" };
 jobs.expire_credentials().await?; jobs.downsample(2).await?; jobs.expire_captures().await?;
-jobs.holds_events().await?;                  // does a case keep events from an age rule?
-// Retention on stores that exist already (EventStore, ObjectStoreExt)
-events.apply_retention(&policy, delete_events).await?;   // false: no delete rule, moves only
-events.retention_drift(&policy, delete_events).await?;   // [] when the tables read as that
-captures.apply_retention(&policy).await?;                // the bucket's lifecycle rules
-captures.retention_drift(&policy).await?;                // [] when the bucket reads as that
+// The same, one step at a time, for a caller that locks and waits between steps:
+for day in jobs.expired_days(class).await? {
+    if let Some(step) = jobs.plan_expired_day(class, day).await? {
+        jobs.send_day_delete(&step).await?;      // does not wait
+        while events.pending_deletes().await? > 0 { /* wait, or events.cancel_deletes() */ }
+        jobs.gone_of(&step).await?;              // how many went
+    }
+}
+jobs.expire_credential_rows(&mut walk).await?;
+jobs.expire_captures_step(&mut walk, count_only, Some(&gate)).await?;
+jobs.case_references().await?;                   // every event reference of every protected case
+jobs.protect_case(case_id).await?;               // spared by deletes already under way
+jobs.alert_sessions(alert_id).await?;            // {sessions, total, complete}
+// Rules of stores that exist already (EventStore, ObjectStoreExt)
+events.remove_delete_rules(limit).await?;        // and waits for the merges they started
+events.apply_retention(&policy).await?;          // moves between tiers only
+events.retention_drift(&policy).await?;          // [] when the tables read as that
+captures.remove_delete_rules(&policy).await?;    // the capture expiry rule of older versions
+captures.apply_retention(&policy).await?;        // the bucket's lifecycle rules
+captures.retention_drift(&policy).await?;        // [] when the bucket reads as that
 jobs.erase_source(request_id).await?; jobs.set_case_legal_hold(case_id, true).await?;
 
 // Conformance suites for other crates' doubles and backends
@@ -117,7 +137,7 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   event collapses on merge and reads as one row with `FINAL`. Every query is time-bounded, so a
   time-first key prunes partitions and granules, and "newest first" pages and the live feed
   read in order.
-- **Daily partitions** (`toDate(timestamp)`). TTL deletes and tier moves work by the day, an
+- **Daily partitions** (`toDate(timestamp)`). Retention deletes and tier moves work by the day, an
   insert touches one or two partitions, and 13 months comes to about 400 partitions.
 - **Codecs.** `Delta+ZSTD` on timestamps, `ZSTD(1)` elsewhere, `LowCardinality` on
   vocabularies, `IPv6` for every address (IPv4-mapped).
@@ -141,25 +161,35 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   last event). `rebuild_rollups(range)` recomputes whole days, because the views count
   re-delivered events twice until a rebuild. `ensure_schema` creates a roll-up added later
   (such as `_session_daily`), but its view only sees new events: rebuild the days before.
-- **Retention as TTL**, with periods from `RetentionPolicy`: credential events expire after
-  90 days, all events after 395, roll-ups after their own period. An optional move to a cold
-  volume needs a storage policy. `apply_retention` changes the TTL of existing tables and
-  `retention_drift` reads them back (`system.tables`, the TTL clause parsed, since column
-  comments may hold the word). `delete_events = false` keeps the events table without a delete
-  rule (evidence of a case). The DDL sets no delete rule, and `ensure_schema` never adds one:
-  a new table deletes nothing until `apply_retention`, an existing one keeps what it has.
-  `remove_delete_rules` takes them off (move rules stay); `count_matching` counts what a delete
-  would remove, over any range.
-- **Parts keep their own expiry.** A stored part records when it expires, so a new TTL does not
-  protect rows already written until `ALTER TABLE .. MATERIALIZE TTL` has recalculated them
-  (`materialize_ttl_recalculate_only = 1`). `apply_retention` runs it when a rule changed or parts
-  are stale. `retention_drift` answers a `RetentionDrift`: `rules` (the definition differs, or a
-  TTL mutation fails) and `pending` (a mutation runs, or parts in `system.parts` still carry old
-  periods). Only an empty `pending` means the rows themselves are protected. A TTL change runs
-  between `SYSTEM STOP TTL MERGES` and `START` (the recalculation is waited for, 30 s at most),
-  so no background merge drops rows under the old period meanwhile; the merges are started
-  again after a failure too, and by `ensure_schema` and `resume_expiry`. The user needs the
-  `SYSTEM TTL MERGES` privilege.
+- **No table deletes by itself.** There is no delete TTL, on the events table or on the
+  roll-ups. The only TTL rule is the optional move to a cold volume (it needs a storage policy),
+  which `apply_retention` sets and `retention_drift` reads back (`system.tables`, the TTL clause
+  parsed, since column comments may hold the word). `retention_drift` names a delete rule found
+  on any table. The age limits are carried out by the caller, with statements.
+- **Removing the rules of an older version** (`remove_delete_rules`, also the first thing
+  `apply_retention` does). It sets each table's TTL to its moves alone, without recalculating
+  parts, then waits until `system.merges` shows no merge of the events table that could still
+  delete: none started for a TTL, and none that already ran when the rule went away. The wait is
+  bounded by the caller; past it the answer is `Unavailable`. A row in `rsh_schema_version`
+  (`<table>.delete_rules`) says the wait is over, so that a process that died in between leaves
+  the next one to wait. This is the only place where TTL is handled.
+- **References are a table** (`<table>_refs`: scope, kind, value, server time). A delete that
+  carries a `Spare` has `NOT IN (SELECT value FROM <table>_refs ..)` for the four ways an event
+  is named (event id, store key, session, file digest). The server evaluates it when the
+  mutation runs, not when it was sent. Scopes: `retention`, `preview` (never read by a delete
+  under way), one per erasure request, and `protected`: what `add_protected` wrote, which every
+  delete whose mark is older spares. Sets go in request bodies, so their size is not limited by
+  URL or form fields. A new set is written before the old one is removed. Entries of
+  `protected` are removed after 24 hours.
+- **A delete is one mutation on one day partition** (`ALTER TABLE .. DELETE IN PARTITION ID`,
+  `mutations_sync = 0`). `pending_deletes` counts the unfinished delete mutations of the events
+  table, whoever sent them; `cancel_deletes` kills them (`KILL MUTATION .. SYNC`). Rows already
+  removed stay removed.
+- **Grants of the ClickHouse user** (on its database `<db>`):
+  `SELECT, INSERT, ALTER, CREATE TABLE, CREATE VIEW ON <db>.*`, `SELECT ON system.mutations`,
+  `SELECT ON system.merges`. `ALTER` covers the deletes, the TTL changes and `KILL MUTATION`.
+  `SYSTEM TTL MERGES` is no longer used. The test `retention_grants` runs the whole flow with
+  exactly these.
 - **Ingest.** A bounded queue (back-pressure: `submit` waits, `try_submit` fails). Batches are
   cut by rows, bytes or linger time. Inserts are idempotent: each batch carries a token
   (`insert_deduplication_token`) and the key collapses duplicates. Transient errors retry with
@@ -239,10 +269,11 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   version and delete marker (refused under a legal hold; a version still under object-lock
   retention fails the call, never bypassed).
 - **Lifecycle rules** come from `RetentionPolicy`: abort incomplete uploads, expire staging,
-  expire non-current versions, an optional storage-class transition, and in the captures
-  bucket, expire objects tagged `rsh-retention=expire` after `captures_days`. Captures that
-  could be evidence are deleted by the job, which checks flags, cases and holds, not by an
-  untagged rule. `retention_drift` reports every enabled rule that is not exactly one of these,
+  expire non-current versions, and an optional storage-class transition. No rule expires a
+  stored object for its age: captures are deleted by the job, which checks flags, cases and
+  holds. `remove_delete_rules` rewrites the configuration of a bucket that still has the
+  capture expiry rule of an older version (`rsh-captures-expirable`); `PutOptions::expirable`
+  is ignored and no object is tagged. `retention_drift` reports every enabled rule that is not exactly one of these,
   including what the crate never writes (an expiry at a date, a transition of old versions, a
   size filter, a second action added to one of its rules). A disabled rule is ignored unless it
   is one of ours, which is then reported as not in place.
@@ -260,21 +291,28 @@ These are the interpretations, and they are assumptions:
   older than the credential period.
 - `aggregates_days` defaults to 1825 days, because the document says "aggregated" without a
   period.
-- One rule for every delete, in the `jobs` module header: older than the stored period,
-  retention applied, and referred to by no case that is open, on legal hold or inside its legal
-  period. A closed case is inside it until `retain_until`, or with none set until `closed_at` +
-  `case_legal_days` (default 395: an assumption, the plan names no legal period).
-  `expire_credentials` and `downsample` spare the events such cases refer to (event ids, content
-  keys, session ids, the sessions of attached alerts and of alerts that name the case in
-  `alerts.case_id` or `alert_details.case_id`, and events about an attached file digest) and the
-  credential rows of those sessions.
-  `expiry_preview` counts what the three jobs would delete now.
+- One rule for every delete, in the `jobs` module header: older than the stored period, and
+  referred to by no case that is open, on legal hold or inside its legal period. A closed case
+  is inside it until `retain_until`, or with none set until `closed_at` + `case_legal_days`
+  (default 395: an assumption, the plan names no legal period). A case refers to its items
+  (event ids, content keys, sessions, file digests, alerts, token trips through their evidence)
+  and to the alerts that name it in `alerts.case_id` or `alert_details.case_id`, with every
+  session of all those alerts. `expiry_preview` counts what the jobs would delete now.
+- **All sessions of an alert** (`Jobs::alert_sessions`). An alert lists a bounded number of
+  them (`sessions_total`, `sessions_cut`; a list of 32 or more written before these fields is
+  taken as cut). When the grouping of its `dedup_key` is a source address, a decoy or both,
+  the others are read from the events between the first and last occurrence: possibly more than
+  the alert's own, never fewer, up to 100,000. With any other grouping only the listed ones are
+  known, and `complete` is false.
 - Sessions, visits, findings, source links and alerts rows have no period and are not expired;
   the audit log is never deleted.
 - Captures are deleted after `captures_days` unless flagged, under a legal hold (state flag
   or object lock), referenced by any case, however old (digest, object, session, or a session of
-  an alert of the case) or above `low` severity. `keep_case_objects` takes the expiry tag off
-  such files, since a bucket rule cannot see cases; `set_case_legal_hold` marks them.
+  an alert of the case) or above `low` severity. `set_case_legal_hold` marks the objects of a
+  held case (state flag and object lock).
+- A delete of events that another caller stops (`cancel_deletes`) fails for whoever waits for
+  it: ClickHouse answers a killed synchronous mutation with HTTP 500 (tried on 26.8), so an
+  erasure interrupted that way is not completed.
 - Erasure deletes events whose source falls in the network, the `_source_daily` and
   `_session_daily` rows of the network (by address range in ClickHouse, else by the
   addresses found), objects (every version), records and honeytoken trips, the pipeline and
@@ -299,15 +337,19 @@ These are the interpretations, and they are assumptions:
 ## Verified against real systems (in throwaway containers, same images as compose.yaml)
 - **ClickHouse 26.8.**
   - The init SQL applies twice.
-  - `retention_holds_and_migrations`: a new table has no TTL; `ensure_schema` during a hold
-    leaves every row; `remove_delete_rules` protects rows that already carried a date; a TTL
-    change stops the merges and starts them again after a refused change.
   - Schema, health, and wrong credentials → `Forbidden`.
-  - Retention changed on an existing schema, both ways, and lengthened on rows already stored
-    (`retention_lengthened`: without the recalculation the parts keep the old date).
-  - `apply_retention` with and without the delete rule, `retention_drift` reading it back as
-    the server writes it (`toDateTime(timestamp) + toIntervalDay(N) [WHERE ...]`), and a
-    hand-made change to a TTL reported as drift.
+  - `retention_changes` and `retention_read_back`: no table ever gets a delete rule, through
+    applies and changed periods; a delete rule set by hand on the events or on a roll-up table
+    is reported as drift and removed; a refused move changes nothing.
+  - `retention_holds_and_migrations`: tables with delete rules and dated parts, merges stopped,
+    then started after `ensure_schema`: no row goes. `remove_delete_rules` does the same for a
+    roll-up without a migration.
+  - `retention_running_merge`: a merge that runs under a delete rule when the rule is removed
+    is waited for; with too little time the answer is `Unavailable`.
+  - `retention_delete_steps`: 20,000 references; a delete left pending (merges stopped) spares
+    what `add_protected` wrote after it was sent; a killed delete removes nothing more; a
+    preview set does not change what a pending delete reads; an erasure spares its own set.
+  - `retention_grants`: a user with only the grants listed above runs the whole flow.
   - A table without the client SYN columns gains them; old rows read as null, new ones read
     and filter as in the double.
   - Byte-for-value round trip of every dataset's sample event.
@@ -354,8 +396,10 @@ These are the interpretations, and they are assumptions:
   - Wrong secret → `Forbidden`.
 
 Not verified: AWS S3 itself (SSE-KMS, object-lock compliance mode, lifecycle transitions),
-ClickHouse cold-volume moves (they need a storage policy). The TTL firing by itself is seen
-only as a result of `MATERIALIZE TTL` (the test window is shorter than the merge interval).
+ClickHouse cold-volume moves (they need a storage policy). A replicated or sharded ClickHouse:
+`system.mutations` and `system.merges` are read on the server that answers only. An
+`OPTIMIZE .. FINAL` typed by hand over several partitions while the rules are being removed
+might carry the old rules into the parts it has not reached yet: not tried.
 
 ## Known gaps
 - The ClickHouse test container is capped at 1 GB and uses a test-only memory ratio override
@@ -373,14 +417,16 @@ only as a result of `MATERIALIZE TTL` (the test window is shorter than the merge
   towards a run's row limit. A row written behind a run's cursor while the request is being
   carried out is not read again by it. Other documents (case notes, approvals, reports in JSON settings)
   are not rewritten.
+- A delete reads its references into memory on the server: cases that refer to millions of
+  values were not tried.
 - The memory double cannot delete a roll-up network without enumerating it (at most 4096
   addresses); larger networks fall back to the addresses found in the events.
 - `_session_daily` gives the session lists at scale, but the console reads the PostgreSQL
   `sessions` rows (one per session) for the detail and lists today; moving the lists is the
   API's change. A session spanning midnight has one row per day; the query merges them.
-- The generated init SQL in `deploy/dev/init/` was regenerated for migrations 0004 and 0005
-  and the roll-up (`RSH_UPDATE_SQL=1 cargo test --test ddl_fresh`); regenerate it after any new
-  migration.
+- The generated init SQL in `deploy/dev/init/` was regenerated up to migration 0006, the
+  roll-ups and the references table (`RSH_UPDATE_SQL=1 cargo test --test ddl_fresh`);
+  regenerate it after any new migration.
 - Both keyed-document stores implement rsh-core's `ActorStateStore` revision methods
   (`supports_revisions`, `get_revisioned`, `compare_and_swap`, `delete_if_revision`) over
   `CasActorStateStore`, atomically (PostgreSQL: advisory lock and `FOR UPDATE` in one

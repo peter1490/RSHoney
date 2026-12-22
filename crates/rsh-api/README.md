@@ -244,41 +244,61 @@ No adapter is provided, on purpose, for:
   `end_session` works without one (a session kill switch).
 
 **Retention** (`backend::retention::StoreRetention`). One rule for deletion, written in
-`rsh_store::jobs`: data is deleted by age only when it is older than the period stored for its
-class, retention is applied by this deployment, and no case that is open, on legal hold or inside
-its legal period refers to it, by any link. `[retention] apply` is off by default because it
-deletes data; turn it on in one deployment only.
+`rsh_store::jobs`: no store deletes by itself; one pass deletes, in small steps, and a step
+deletes only what is older than the period of its class and what no case that is open, on legal
+hold or inside its legal period refers to, by any link. `[retention] apply` is off by default
+because it deletes data; turn it on in one deployment only.
 
-- **With `apply = true`** the settings of `getRetention` become ClickHouse TTLs (events table and
-  roll-ups) and lifecycle rules of the four buckets, and every `interval_secs` (default 3600, 60
-  to 86 400) one API process, holder of a lease, runs the expiry jobs of `rsh-store` (events,
-  captures and pcaps, credentials, downsampling after rebuilding the settled roll-ups).
-- **The first pass only counts.** It records what it would delete (`retention_pass`, served as
-  `last_pass` of `getRetention`) and keeps every delete rule off. Deletion starts with the first
-  pass an `interval_secs` later.
-- **Before shortening**, `previewRetention` (`GET /api/v1/admin/retention/preview`, the periods
-  as query parameters) counts what a pass under them would delete. Nothing is stored.
-- **A change** first gives the stores the longer of the old and new periods, buckets before the
-  events table, then stores the settings, and the pass it wakes shortens. No pass deletes in
-  between. When a store refuses, the answer is 503 and nothing is stored; when the settings
-  cannot be stored, the error is answered and nothing was shortened.
-- **With `apply = false`** nothing is deleted by age. Start-up takes every delete rule off the
-  event tables and the bucket rule that expires tagged objects (and tries again every minute
-  until it could), and says so in the log. Settings cannot be changed (`not_configured`). Legal
-  holds work: they are recorded and enforced.
+- **With `apply = true`** the settings of `getRetention` become the tier move of the events table
+  and the lifecycle rules of the four buckets (staging, aborted uploads, old versions,
+  transition: no rule expires data by age). Every `interval_secs` (default 3600, 60 to 86 400),
+  and after a change, one API process, holder of a lease, runs a pass: events one class and one
+  day partition at a time, credential rows in batches, captures and pcaps a page at a time, the
+  roll-ups past their periods, after rebuilding the settled ones.
+- **A step** holds the rules lock, reads the settings and the cases, sends one delete, waits
+  until ClickHouse says it is finished, and releases. It stops the delete (`KILL MUTATION`) and
+  confirms it is gone after 10 minutes, or 2 seconds after a protection asks for the lock. If the
+  settings changed since the pass began, the pass stops and the next one starts over.
 - **Protection before the answer.** Attaching an item, opening a case from a session, linking an
-  alert, reopening (by hand or by the case tool) and holding remove the events tables' delete
-  rules before they store. If the store cannot be told, the call answers 503 and nothing is
-  stored. A call that stored its change but could not then mark the stored objects answers 503
-  too; `holdCase` marks them again.
+  alert, reopening (by hand or by the case tool) and holding take the rules lock, remove any rule
+  that deletes by itself, wait for or stop every unfinished delete of events whoever sent it (a
+  client that gave up, a dead process, the other replica), and only then store. All of it within
+  20 seconds, else 503 and nothing is stored. A call that stored its change but could not then
+  mark the stored objects answers 503 too; `holdCase` marks them again. An erasure's delete of
+  events is stopped like any other: ClickHouse answers it with an error, so the request is not
+  completed and has to be run again.
+- **The lock** is a lease of 60 seconds, renewed while held, so a process that dies blocks
+  holds for about a minute. A delete is sent only just after a renewal. One case is left: a
+  process suspended longer than the lease between that renewal and the send. Its delete of
+  events still spares what was protected meanwhile (the references are read when it runs); a
+  delete of one capture or credential row by key is not covered.
+- **Counting.** The first pass, and every pass under a period shorter than the last pass had
+  (setting, configuration, or a class that had none), only counts: `retention_pass`, served as
+  `last_pass` of `getRetention`. Deletion starts one interval later.
+  `previewRetention` (`GET /api/v1/admin/retention/preview`, the periods as query parameters)
+  counts what a pass under other periods would delete, and stores nothing.
+- **A change** of the settings is stored and then wakes a pass: no call deletes. When a store
+  cannot be told to keep the evidence, the answer is 503 and nothing is stored.
+- **Start-up and `--migrate`** first remove the delete rules an older version set (ClickHouse
+  TTL, the bucket's capture expiry rule), in both modes, and wait until no merge can still delete
+  by one (at most 2 minutes). Until that succeeds no pass runs; `retention does not start` is
+  logged, `getRetention` says `enforced: false`, and it is tried again every minute or interval.
+  A delete rule found later (set by hand) makes `enforced` false and the next pass removes it.
+- **With `apply = false`** nothing is deleted by age. Start-up does the removal above and stops
+  any delete left under way. Settings cannot be changed (`not_configured`). Legal holds work:
+  they are recorded and enforced.
 - **What a case keeps.** The events, credential rows and stored files its items refer to, and the
-  sessions of every alert linked to it (from the case or from the alert page). While one of them
-  names events, the events table gets no delete rule (a TTL cannot spare a row) and the jobs
-  delete what is not evidence.
-- **An alert of a held case stays with it.** `linkAlertToCase` answers 409 when the alert's
-  case is on legal hold and the request names another one: the link is what that case knows
-  the alert by, and a hold takes two people to lift. Attach it to the other case as an item.
-  An alert of a case that is not held can be moved; it then stops being that case's evidence.
+  sessions of every alert linked to it (from the case or from the alert page).
+- **An alert with more sessions than its list.** `sessions_total` and `sessions_cut` say so on
+  the alert, `sessions_total` on the case item, and `evidence_sessions` in the answers of
+  `linkAlertToCase` and `addCaseItem` says how many the case keeps and whether that is all of
+  them. It is all of them when the alert is grouped by source address, decoy or both (they are
+  read from the events); otherwise only the listed ones are kept: attach the others as items.
+- **An alert of a kept case stays with it.** `linkAlertToCase` answers 409 when the alert's case
+  is on legal hold, or closed and inside its legal period, and the request names another one. An
+  alert of an open case that is not held can be moved (that is how a wrong link is corrected);
+  the move is audited and the alert stops being that case's evidence. So one person can still
+  reopen a closed case, move an alert out and close it again: three audited calls.
 - **The legal period.** Closing a case sets `retain_until` = `closed_at` + `case_legal_days`
   (a retention setting; default and floor 395 days, an assumption: the plan names none). Closing
   releases nothing at once. A closed case without a date (closed before this) is kept the legal
@@ -294,16 +314,18 @@ cases 395 (docs/06 §8). The plan gives no period for the per-source roll-ups (3
 aggregates (1825) and the staging objects (1): their floor is the default in force when nothing
 is set.
 
-- `enforced: true` only when the rules read back from ClickHouse and the buckets as these
-  settings, stored ClickHouse parts carry them too (a longer period is not protecting old rows
-  before that), and the last pass ran with them, deleted (not only counted), found no problem,
-  left nothing over and is not older than two intervals plus an hour. Otherwise the reasons are
-  logged (not in the answer: the contract has no field for them).
+- `enforced: true` only when no store has a rule that deletes by itself, the tier move and the
+  bucket rules read back as these settings, and the last pass ran with them, deleted (not only
+  counted), found no problem, left nothing over and is not older than two intervals plus an hour.
+  Otherwise the reasons are logged (not in the answer: the contract has no field for them).
 - Settings in force before the first change are those of `[stores.retention]`.
-- The ClickHouse user needs `SYSTEM TTL MERGES` besides `ALTER`: TTL changes are made with the
-  table's TTL merges stopped, and start-up restarts them.
-- `--migrate` sets no delete rule and leaves the rules of existing tables. After an upgrade it
-  also records the new schema checksum: until then readiness says the schema differs.
+- **Grants of the ClickHouse user** (on its database `<db>`): `SELECT, INSERT, ALTER, CREATE
+  TABLE, CREATE VIEW ON <db>.*`, `SELECT ON system.mutations`, `SELECT ON system.merges`.
+  `ALTER` covers the deletes, the TTL changes and `KILL MUTATION`. `SYSTEM TTL MERGES` is not
+  used any more.
+- `--migrate` also removes the delete rules of existing tables and of the captures bucket.
+  After an upgrade it records the new schema checksum: until then readiness says the schema
+  differs.
 - Not expired: sessions, visits, findings, source links and alerts (no period is declared for
   them), and the audit log (never deleted).
 
@@ -658,15 +680,17 @@ cluster descriptor (fixtures written from memory) in the proof.
   Nothing says whether a decoy is publicly tagged as a honeypot, which desired-state generation
   a node applied (no node is judged `lagging`) or its sessions in progress. Tested on the
   in-memory doubles of the stores, not on ClickHouse.
-- Retention: the S3 lifecycle and ClickHouse TTL read-back are tested in `rsh-store` against
-  RustFS 1.0.7 and ClickHouse 26.8. The API's adapter is tested on the in-memory doubles, and
-  one test on ClickHouse 26.8 checks that a hold is answered with no delete rule left and that a
-  shorter period deletes nothing until it is stored (`RSH_API_DOCKER_CLICKHOUSE=1`). The answer
-  does not say why it is not enforced (add `not_enforced` to the contract when the console and
-  CLI copies are regenerated). The events a shorter period deletes go with the next pass, which
-  a change asks for at once. The rules lock is a lease of 600 s: a single step of a pass that
-  runs longer could overlap a change. An alert lists its first 64 sessions (the pipeline's
-  bound, `rsh-workers`): a case that refers to the alert keeps those, not the later ones.
+- Retention: the bucket rules, the delete statements, the references table and the removal of
+  old TTL rules are tested in `rsh-store` against RustFS 1.0.7 and ClickHouse 26.8. The API's
+  adapter is tested on the in-memory doubles, and two tests on ClickHouse 26.8
+  (`RSH_API_DOCKER_CLICKHOUSE=1`): an upgrade with rules and a delete under way lose nothing
+  held, a paused server makes a hold answer 503, and a shorter period is counted first. Not
+  tried: AWS S3, a replicated ClickHouse (`system.mutations` and `system.merges` are read on one
+  server). A pass gives up on a delete it cannot stop only when ClickHouse has not answered for a
+  whole lease; the next protection stops it before it answers. The answer of `getRetention` does
+  not say why it is not enforced (add `not_enforced` to the contract when the console and CLI
+  copies are regenerated). The events a shorter period deletes go with the second pass after the
+  change.
 - The console's alert rules, routes, windows and suppressions do not reach the alert engine
   (see "Nothing succeeds on a stand-in").
 - A kill switch says whether its notification was queued, not whether it arrived: a receiver

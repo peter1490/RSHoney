@@ -33,7 +33,7 @@ used to be stubs. Every operation needs `admin.manage`. Status: `complete`.
 | Port | Default | Production |
 |---|---|---|
 | `dyn SecretBox` | `MemorySecretBox` (random key per process) | KMS-backed secret box of the deployment |
-| `dyn RetentionApplier` | `MemoryRetentionApplier` | `backend::retention::StoreRetention` with `[retention] apply` (table TTLs, object lifecycle, expiry jobs; see the crate README) |
+| `dyn RetentionApplier` | `MemoryRetentionApplier` | `backend::retention::StoreRetention` with `[retention] apply` (tier moves, bucket rules, the pass that deletes; see the crate README) |
 | `dyn RetentionGuard` | `MemoryRetentionGuard` (nothing to keep or count) | `backend::retention::StoreRetention`, whether or not retention is applied: keeps what cases refer to, counts, serves the last pass |
 | `dyn AuditForwarder` | `MemoryAuditForwarder` (forwards nothing) | `backend::audit_forward::StoreAuditForwarder` when `[delivery]` is on (see the crate README) |
 | `dyn SsoApplier` | `MemorySsoApplier` | the OIDC verifier configuration and the identity broker (Dex) |

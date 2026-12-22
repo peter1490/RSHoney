@@ -22,13 +22,17 @@ Every write is audited with the case before and after (`head`: the case without 
 timeline, which only grow). Attaching an item audits the item (`cases.item.add`), a hold
 `cases.hold.set`. A hold is lifted only by two administrators: an admin change of kind
 `legal_hold_release` (`admin` module), approval kind `admin.legal_hold_release`. While a case
-is held, its alerts cannot be linked to another case (`linkAlertToCase`, 409).
+is held, or closed and inside its legal period, its alerts cannot be linked to another case
+(`linkAlertToCase`, 409).
 
 ## Evidence and retention
 
 While a case is open, on hold or inside its legal period (`retain_until`), retention keeps what
 it refers to (crate README, "Retention"): its items, and the alerts linked to it from the alert
-page. An alert stands for its sessions, also those it gains later; a token trip for the session
+page. An alert stands for its sessions, also those it gains later. When it lists only some of
+them (`sessions_total` on the item, `evidence_sessions` in the answers of `addCaseItem` and
+`linkAlertToCase`), the others are kept too if the alert is grouped by source address or decoy,
+and not otherwise (`complete: false`). A token trip stands for the session
 of the trip, else the event that recorded it; an artifact for the file and the events about it;
 a note for nothing.
 
