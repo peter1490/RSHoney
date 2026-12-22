@@ -18,6 +18,7 @@ import {
   Textarea,
   TextInput,
   useToast,
+  failureTitle,
 } from '@/components';
 import { useReplaceSavedSearch, useSavedSearch } from './data';
 
@@ -110,7 +111,7 @@ function Edit({
         }}
       >
         {replace.error && Object.keys(errors).length === 0 && (
-          <Banner tone="danger" label="Not saved">
+          <Banner tone="danger" label={failureTitle(replace.error, 'Not saved')}>
             {describeError(replace.error)}
           </Banner>
         )}

@@ -22,6 +22,7 @@ import {
   TextInput,
   useToast,
   When,
+  failureTitle,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
 import { useTimeRange } from '@/app/time';
@@ -174,7 +175,11 @@ function StartBackupDialog({
       });
       onStarted(r.body.id);
     } catch (err) {
-      toast.show({ title: 'Backup not started', description: describeError(err), tone: 'danger' });
+      toast.show({
+        title: failureTitle(err, 'Backup not started', 'Backup: outcome unknown'),
+        description: describeError(err),
+        tone: 'danger',
+      });
     }
   };
   return (

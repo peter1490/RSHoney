@@ -14,6 +14,7 @@ import {
   Textarea,
   TextInput,
   useToast,
+  failureTitle,
 } from '@/components';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { useReplaceWorld } from './data';
@@ -220,7 +221,7 @@ export function DefinitionForm({
       }}
     >
       {err && (
-        <div className={styles.danger} role="alert" aria-label="Save refused">
+        <div className={styles.danger} role="alert" aria-label={failureTitle(err, 'Save refused')}>
           <p>
             {isApiError(err) && err.isPreconditionFailed
               ? 'Someone changed this world since you loaded it. Your edits are kept here; reload to see theirs (your edits are then discarded).'

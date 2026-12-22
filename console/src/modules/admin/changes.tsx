@@ -19,6 +19,7 @@ import {
   Textarea,
   TextInput,
   useToast,
+  ChangeError,
 } from '@/components';
 import { useRequestAdminChange } from './data';
 import { styles } from './ui';
@@ -146,11 +147,7 @@ export function RequestChangeDialog({
             onChange={(e) => setHours(e.target.value)}
           />
         </Field>
-        {request.error && errors.length === 0 && (
-          <p className={styles.errors} role="alert">
-            {request.error.detail ?? request.error.message}
-          </p>
-        )}
+        {errors.length === 0 && <ChangeError error={request.error} />}
         <FieldErrors errors={errors} />
         <NotConfiguredNotice operation="requestAdminChange" variant={change.kind} />
       </form>

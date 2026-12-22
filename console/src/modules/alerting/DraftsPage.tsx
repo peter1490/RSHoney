@@ -35,6 +35,7 @@ import {
   Textarea,
   TextInput,
   useToast,
+  failureTitle,
 } from '@/components';
 import { SEVERITIES, SEVERITY_LABEL, SEVERITY_RANK } from '@/domain/vocab';
 import {
@@ -568,7 +569,7 @@ export function DraftPage() {
       if (isApiError(e) && e.isPreconditionFailed) onStale();
       else if (what === 'test')
         toast.show({
-          title: 'Not tested',
+          title: failureTitle(e, 'Not tested', 'Test: outcome unknown'),
           description: otherErrors(e, []) ?? undefined,
           tone: 'danger',
         });

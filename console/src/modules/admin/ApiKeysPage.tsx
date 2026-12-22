@@ -19,6 +19,7 @@ import {
   PageHeader,
   Textarea,
   TextInput,
+  ChangeError,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
 import { useTimeRange } from '@/app/time';
@@ -290,11 +291,7 @@ function CreateKeyDialog({ onClose }: { onClose: () => void }) {
             onChange={(e) => setDays(e.target.value)}
           />
         </Field>
-        {create.error && errors.length === 0 && (
-          <p className={styles.errors} role="alert">
-            {create.error.detail ?? create.error.message}
-          </p>
-        )}
+        {errors.length === 0 && <ChangeError error={create.error} />}
         <FieldErrors errors={errors} />
       </form>
     </Dialog>

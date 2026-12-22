@@ -16,6 +16,7 @@ import {
   Textarea,
   TextInput,
   describeError,
+  failureTitle,
 } from '@/components';
 import { EntityLink } from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
@@ -388,7 +389,8 @@ export function MissDetail({ id, onClose }: { id: string; onClose: () => void })
         {record && <ReplayRecord result={record} />}
         {replay.error && (
           <p className={styles.danger} role="alert">
-            Replay refused. {describeError(replay.error)}
+            {failureTitle(replay.error, 'Replay refused. ', '')}
+            {describeError(replay.error)}
           </p>
         )}
       </div>

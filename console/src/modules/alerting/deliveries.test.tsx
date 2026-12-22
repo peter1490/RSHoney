@@ -2,7 +2,8 @@
 
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { ApiError } from '@/api';
 import { HOSTILE } from '@/api/mock';
 import { paths } from '@/app/paths';
 import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
@@ -52,6 +53,27 @@ describe('deliveries', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Drop' }));
     await waitFor(async () => expect(await deadLetters(runtime)).toHaveLength(0));
     expect(await screen.findByText('No dead letter')).toBeInTheDocument();
+  });
+
+  it('does not say a dead letter stayed when the answer is lost', async () => {
+    const user = userEvent.setup();
+    const runtime = admin();
+    const [first] = await deadLetters(runtime);
+    if (!first) throw new Error('a dead letter is seeded');
+    renderApp({ path: paths.deliveries, runtime });
+    const send = await screen.findByRole('button', { name: `Send ${first.id} again` });
+    vi.spyOn(runtime.transport, 'call').mockRejectedValue(
+      new ApiError({
+        status: 500,
+        code: 'internal',
+        title: 'The store is down',
+        operationId: 'retryDelivery',
+      }),
+    );
+    await user.click(send);
+    const banner = await screen.findByRole('alert', { name: 'Outcome unknown' });
+    expect(banner).toHaveTextContent(`Whether ${first.id} was queued again is not known.`);
+    expect(screen.queryByRole('alert', { name: 'Not queued again' })).toBeNull();
   });
 
   it('never reports a send the server cannot make', async () => {

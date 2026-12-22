@@ -21,6 +21,7 @@ import {
   Textarea,
   TextInput,
   useToast,
+  ChangeError,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
 import { useTimeRange } from '@/app/time';
@@ -362,11 +363,7 @@ function NewApprovalDialog({
             onChange={(e) => setTtl(e.target.value)}
           />
         </Field>
-        {create.error && fieldErrors.length === 0 && (
-          <p className={styles.errors} role="alert">
-            {create.error.detail ?? create.error.message}
-          </p>
-        )}
+        {fieldErrors.length === 0 && <ChangeError error={create.error} />}
         <FieldErrors errors={fieldErrors} />
       </form>
     </Dialog>

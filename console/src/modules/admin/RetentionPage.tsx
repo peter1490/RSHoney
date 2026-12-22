@@ -20,6 +20,7 @@ import {
   TextInput,
   useToast,
   When,
+  failureTitle,
 } from '@/components';
 import { useTimeRange } from '@/app/time';
 import { RequestChangeDialog } from './changes';
@@ -169,7 +170,11 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
       } else if (isApiError(err) && err.code === 'approval_required') {
         setRefused({ error: err, settings });
       } else if (!(isApiError(err) && err.fieldErrors.length > 0)) {
-        toast.show({ title: 'Saving failed', description: describeError(err), tone: 'danger' });
+        toast.show({
+          title: failureTitle(err, 'Saving failed', 'Saving: outcome unknown'),
+          description: describeError(err),
+          tone: 'danger',
+        });
       }
     }
   };

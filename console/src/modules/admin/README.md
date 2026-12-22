@@ -46,6 +46,11 @@ Links (`src/app/paths.ts`): other modules open an approval request with `paths.a
 - An executed kill-switch release shows the switch itself: its verdict on the nodes, and what
   failed to publish or restore. "Executed" alone says nothing about the nodes. A lost answer or
   a server error on execute is an unknown outcome.
+- When the switch says that a request released it and the request on screen does not read
+  "executed", the request is read again. Only a fresh read that says `failed`, or `executing`
+  since more than 30 s, is shown as a stopped execution.
+- While a decision has no answer, the four buttons wait and the page says why; after 35 s it says
+  that no answer came.
 - The API key token goes through `useSecretMutation` only: shown once, never cached, dropped on
   close or navigation. Integration secrets are write-only (password inputs; only changed values
   are sent; the page lists names with set at/by).

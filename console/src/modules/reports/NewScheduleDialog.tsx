@@ -20,6 +20,7 @@ import {
   Textarea,
   TextInput,
   useToast,
+  failureTitle,
 } from '@/components';
 import { CADENCES, REPORT_FORMATS, REPORT_KINDS, WEEKDAYS } from './catalog';
 import { useCreateSchedule, useDeleteSchedule, useReplaceSchedule } from './data';
@@ -172,7 +173,7 @@ export function NewScheduleDialog({
         }}
       >
         {error !== null && Object.keys(errors).length === 0 && (
-          <Banner tone="danger" label="Schedule refused">
+          <Banner tone="danger" label={failureTitle(error, 'Schedule refused')}>
             {describeError(error)}
           </Banner>
         )}

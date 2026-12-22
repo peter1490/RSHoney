@@ -1,7 +1,7 @@
 import { BellRing, Pause, Play, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
-import { isApiError, useNotConfigured, type StreamState } from '@/api';
+import { isApiError, useNotConfigured, type StreamState, outcomeUnknown } from '@/api';
 import type { Severity } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
@@ -174,18 +174,26 @@ export function LivePage() {
     let created = 0;
     let already = 0;
     const failures: string[] = [];
+    let unsure = false;
     for (const target_id of unique) {
       try {
         await createPin.create({ target, target_id });
         created += 1;
       } catch (err) {
         if (isApiError(err) && err.code === 'already_exists') already += 1;
-        else failures.push(describeError(err));
+        else {
+          failures.push(describeError(err));
+          unsure ||= outcomeUnknown(err);
+        }
       }
     }
     const what = target === 'session' ? 'session' : 'actor';
     toast.show({
-      title: failures.length ? 'Some pins failed' : 'Pinned for notification',
+      title: unsure
+        ? 'Some pins: outcome unknown'
+        : failures.length
+          ? 'Some pins failed'
+          : 'Pinned for notification',
       description: [
         created ? `${created} ${what}${created > 1 ? 's' : ''} pinned.` : '',
         already ? `${already} already pinned.` : '',

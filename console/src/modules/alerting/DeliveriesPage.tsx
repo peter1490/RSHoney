@@ -4,6 +4,7 @@
  * served. Read and changed with `admin.manage`.
  */
 
+import { outcomeUnknown } from '@/api';
 import { useMemo, useState } from 'react';
 import { Link, useLocation } from 'react-router';
 import type { DeliveryView } from '@/api/schemas';
@@ -24,6 +25,7 @@ import {
   Select,
   describeError,
   useToast,
+  failureTitle,
 } from '@/components';
 import { GatedButton } from '@/components/access';
 import { DataTable, useTableUrlState, type ColumnDef, type SortState } from '@/investigation';
@@ -229,10 +231,16 @@ function Queue() {
     <div className={styles.stack}>
       <NotConfiguredNotice operation="retryDelivery" consequence="Nothing can be sent again." />
       {failed && (
-        <Banner tone="danger" label="Not queued again">
+        <Banner tone="danger" label={failureTitle(failed.error, 'Not queued again')}>
           <span>
             <strong>
-              <span className="mono">{failed.id}</span> was not queued again.
+              {outcomeUnknown(failed.error) && 'Whether '}
+              <span className="mono">{failed.id}</span>
+              {failureTitle(
+                failed.error,
+                ' was not queued again.',
+                ' was queued again is not known.',
+              )}
             </strong>{' '}
             {describeError(failed.error)}
           </span>

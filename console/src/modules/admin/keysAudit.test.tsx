@@ -1,6 +1,7 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { ApiError } from '@/api';
 import { HOSTILE } from '@/api/mock';
 import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
 import { paths } from '@/app/paths';
@@ -72,6 +73,29 @@ describe('API keys', () => {
     await user.type(days, '400');
     expect(within(dialog).getByRole('button', { name: 'Create key' })).toBeDisabled();
     expect(within(dialog).getByText('Between 1 and 365')).toBeInTheDocument();
+  });
+
+  it('does not call a revocation failed when its answer is lost', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime({ roles: ['admin'] });
+    const soar = await keyNamed(runtime, 'soar-enrichment');
+    renderApp({ path: paths.apiKey(soar.id), runtime });
+    await user.click(await screen.findByRole('button', { name: 'Revoke' }));
+    vi.spyOn(runtime.transport, 'call').mockRejectedValue(
+      new ApiError({
+        status: 0,
+        code: 'network',
+        title: 'The API could not be reached',
+        detail: 'Check the connection.',
+        operationId: 'revokeApiKey',
+      }),
+    );
+    const dialog = screen.getByRole('dialog', { name: 'Revoke this key?' });
+    await user.click(within(dialog).getByRole('button', { name: 'Revoke key' }));
+    const notes = screen.getByRole('region', { name: 'Notifications' });
+    expect(await within(notes).findByText('Revocation: outcome unknown')).toBeInTheDocument();
+    expect(notes).toHaveTextContent('It may have been done: check before you try again.');
+    expect(notes).not.toHaveTextContent(/failed|retry/i);
   });
 
   it('revokes a key after confirmation', async () => {

@@ -1,7 +1,7 @@
 import { BellPlus, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useLocation } from 'react-router';
-import { isApiError, useNotConfigured, type ApiError } from '@/api';
+import { isApiError, outcomeUnknown, useNotConfigured, type ApiError } from '@/api';
 import type { Pin, PinTargetKind, PinView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useTimeRange } from '@/app/time';
@@ -364,20 +364,32 @@ export function PinsPage() {
 
   const deleteMany = async (views: PinView[]) => {
     setConfirmMany(null);
-    let failed = 0;
+    const errors: unknown[] = [];
     for (const v of views) {
       try {
         await remove.remove(v);
-      } catch {
-        failed += 1;
+      } catch (err) {
+        errors.push(err);
       }
     }
+    if (errors.length) void list.refetch();
+    const unknown = errors.filter(outcomeUnknown).length;
+    const refused = errors.length - unknown;
+    const pins = (n: number) => `${n} pin${n > 1 ? 's' : ''}`;
     toast.show({
-      title: failed ? `${failed} pin${failed > 1 ? 's' : ''} could not be deleted` : 'Pins deleted',
-      description: failed
-        ? 'They changed or were deleted meanwhile; the list was reloaded.'
-        : undefined,
-      tone: failed ? 'warning' : 'success',
+      title: unknown
+        ? `${pins(unknown)}: outcome unknown`
+        : refused
+          ? `${pins(refused)} could not be deleted`
+          : 'Pins deleted',
+      description: unknown
+        ? `No answer says whether they were deleted: read the list again before trying again.${
+            refused ? ` ${refused} more could not be deleted.` : ''
+          }`
+        : refused
+          ? 'They changed or were deleted meanwhile; the list was reloaded.'
+          : undefined,
+      tone: errors.length ? 'warning' : 'success',
     });
   };
 
