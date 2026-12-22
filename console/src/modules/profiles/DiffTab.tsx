@@ -62,6 +62,12 @@ function Finding({ finding, index }: { finding: S.DiffFinding; index: number }) 
  * The lab's latest comparison of a version with its reference: byte parity over the corpus, the
  * probes that differ, and for each difference the reference's bytes beside the decoy's.
  */
+/** Green only when probes were compared, all of them, and every one matched. */
+function parityTone(diff: S.ProfileDiff): 'warning' | 'success' | 'neutral' {
+  if (diff.byte_parity.failed > 0) return 'warning';
+  return diff.byte_parity.total > 0 && (diff.not_reported ?? 0) === 0 ? 'success' : 'neutral';
+}
+
 export function DiffTab({ name, scorecard }: { name: string; scorecard: S.ProfileScorecard }) {
   const [version] = useSearchParamState('version', '');
   const [failed] = useSearchParamState('failed', '');
@@ -102,13 +108,21 @@ export function DiffTab({ name, scorecard }: { name: string; scorecard: S.Profil
       ) : data ? (
         <>
           <p
-            className={data.byte_parity.failed > 0 ? styles.warning : styles.success}
+            className={parityTone(data) === 'neutral' ? styles.notice : styles[parityTone(data)]}
+            data-tone={parityTone(data)}
             role="status"
           >
-            {data.profile}: {formatInt(data.byte_parity.passed)} of{' '}
-            {formatInt(data.byte_parity.total)} probes match the reference byte for byte (
-            {formatPercent(data.byte_parity.ratio)}). Corpus {data.corpus}, measured{' '}
-            {formatTimestamp(data.measured_at)}.{data.timing_passed === true && ' Timing passed.'}
+            {data.byte_parity.total === 0 ? (
+              <>{data.profile}: no probe was compared.</>
+            ) : (
+              <>
+                {data.profile}: {formatInt(data.byte_parity.passed)} of{' '}
+                {formatInt(data.byte_parity.total)} probes match the reference byte for byte (
+                {formatPercent(data.byte_parity.ratio)}).
+              </>
+            )}{' '}
+            Corpus {data.corpus}, measured {formatTimestamp(data.measured_at)}.
+            {data.timing_passed === true && ' Timing passed.'}
             {data.timing_passed === false && ' Timing failed.'}
             {data.omitted > 0 && ` ${formatInt(data.omitted)} probes not shown.`}
           </p>

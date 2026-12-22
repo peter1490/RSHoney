@@ -1,6 +1,6 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HOSTILE, discoverModuleMocks } from '@/api/mock';
 import type * as S from '@/api/schemas';
 import { renderApp, testRuntime, testWorld, type TestRuntime } from '@/test/utils';
@@ -171,6 +171,10 @@ describe('Miss queue', () => {
   });
 });
 
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 describe('Profile page', () => {
   it('shows reference bytes beside decoy bytes, hostile bytes as text', async () => {
     const user = userEvent.setup();
@@ -195,6 +199,26 @@ describe('Profile page', () => {
         within(screen.getByRole('table', { name: 'Probes' })).queryByText('Matches'),
       ).toBeNull(),
     );
+  });
+
+  it.each([
+    ['of nothing compared', { total: 0, passed: 0, failed: 0, ratio: 0 }, 0],
+    ['with probes left out', { total: 5, passed: 5, failed: 0, ratio: 1 }, 2],
+  ])('does not paint a comparison green %s', async (_, parity, left) => {
+    const rt = runtimeFor(['viewer']);
+    const real = rt.transport.call.bind(rt.transport) as unknown as (
+      ...args: unknown[]
+    ) => Promise<{ body: unknown }>;
+    vi.spyOn(rt.transport, 'call').mockImplementation((async (...args: unknown[]) => {
+      const res = await real(...args);
+      if (args[0] !== 'getProfileDiff') return res;
+      const body = res.body as S.ProfileDiff;
+      return { ...res, body: { ...body, byte_parity: parity, not_reported: left } };
+    }) as unknown as typeof rt.transport.call);
+    renderApp({ path: '/profiles/cisco-asa?tab=diff&version=9.16.4%2Br2', runtime: rt });
+    const summary = await screen.findByText(/measured 20/);
+    expect(summary).toHaveAttribute('data-tone', 'neutral');
+    if (parity.total === 0) expect(summary).toHaveTextContent('no probe was compared');
   });
 
   it('disables promotion for a role without deception.manage, with the reason', async () => {
