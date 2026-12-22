@@ -310,6 +310,8 @@ async fn an_https_export_is_fetched_with_the_token_under_the_given_authority() {
     let token = dir.write("token", "s3cret\n");
     let config = |url: &str, ca_file: Option<&PathBuf>| -> DeployConfig {
         let mut c = DeployConfig::default();
+        // Without stores, `validate` would fail before it reads any section.
+        c.dev.memory_stores = true;
         c.inventory.url = Some(url.to_owned());
         c.inventory.mapping_file = Some(mapping.clone());
         c.inventory.token_file = Some(token.clone());
@@ -345,6 +347,7 @@ async fn an_https_export_is_fetched_with_the_token_under_the_given_authority() {
     );
 
     // What the configuration refuses.
+    config(&server.url("/export"), None).validate().unwrap();
     assert!(build(DeployConfig::default()).unwrap().is_none());
     let mut bad = Vec::new();
     bad.push(config("http://inventory.example.test/export", None));
@@ -358,6 +361,7 @@ async fn an_https_export_is_fetched_with_the_token_under_the_given_authority() {
     c.inventory.max_age_days = 0;
     bad.push(c);
     let mut c = DeployConfig::default();
+    c.dev.memory_stores = true;
     c.inventory.mapping_file = Some(mapping.clone());
     bad.push(c);
     for c in bad {

@@ -464,6 +464,15 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
         builder = builder
             .with_port::<dyn rsh_api::modules::admin::integrations::AuditForwarder>(f.clone());
     }
+    // Shared artifacts go to the configured TAXII and MISP partners.
+    let cti = cfg
+        .cti
+        .build(&cfg.sharing)
+        .map_err(|e| e.to_string())?
+        .map(Arc::new);
+    if let Some(c) = &cti {
+        builder = builder.with_port::<dyn rsh_api::modules::artifacts::model::CtiSink>(c.clone());
+    }
     // Exposure correlation reads the operator's export of the organisation's assets.
     let inventory = cfg
         .inventory
@@ -565,6 +574,14 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
     }
     let app = builder.with_stand_ins(stand_ins).build().map_err(|e| e.0)?;
     log_inventory(&app);
+    // What the partners' connector may not let out is what the sharing module knows.
+    if let Some(c) = &cti
+        && let Some(opsec) = app.port::<dyn rsh_api::modules::sharing::opsec::OpsecInventory>()
+        && let Some(allow) = app
+            .port::<dyn rsh_api::store::Repository<rsh_api::modules::sharing::model::AllowEntry>>()
+    {
+        c.protect(opsec, allow);
+    }
     if let Some(key) = cfg.dev.dev_key() {
         let id = rsh_api::dev::mint_dev_key(&app, cfg.dev.is_development(), &key)
             .await

@@ -17,6 +17,7 @@ mod auth;
 mod binary;
 mod common;
 mod contract;
+mod cti;
 mod delivery;
 mod detection;
 mod dev_key;

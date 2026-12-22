@@ -294,6 +294,29 @@ the whole export. Leave `findings` out when there is no scanner.
 Verified with invented exports, from a file and a local TLS server; not against a real EASM,
 asset database or scanner, whose export the operator has to map.
 
+**CTI sharing** (`[cti]`; `connectors::cti`). `shareArtifact` sends to the partner of
+`[[sharing.destinations]]` that has a `[[cti.connectors]]` entry: kind `taxii` (STIX 2.1 objects
+added to `…/collections/{id}/objects/`; `token_file` as Bearer or `basic_file`) or `misp` (an
+event added with `/events/add`; `token_file` is the API key). `ca_file`, https only, no redirect.
+A partner without an entry answers `not_configured`; `[cti] producer_name` names this side.
+
+- Marked with the share's TLP, never above the partner's `max_tlp`. TAXII uses the four TLP
+  marking definitions of STIX 2.1; TLP:AMBER+STRICT needs `amber_strict_marking` or is refused.
+- Sent: the sample's digests, size and type, and its names, family, addresses, domains, URLs and
+  decoded-payload digests that pass the sharing module's guard (decoys, sensors, internal and
+  reserved ranges and names, the allow-list). What does not pass is left out and counted. Never
+  sent: who shared, why, the case, source addresses, and strings that are not known to be
+  file digests, addresses or names (password hashes, e-mail addresses, paths, keys).
+- Samples go only when the partner `allows_samples` **and** the connector sets `send_samples`:
+  the platform's encrypted archive, whose custody record names the requester, the reason and
+  the case. Without it a share with `include_sample` is refused.
+- A share is recorded only when the server took it (TAXII status without failures, MISP answers
+  with the event); `remote_reference` is `taxii:<status>` (` (pending)` while the server is still
+  processing: it is not polled) or `misp:<uuid>`.
+
+Verified against `rsh-publish`'s own TAXII server and a MISP stand-in over TLS; not against a
+third-party TAXII server or a MISP instance.
+
 
 **Alert configuration** (`live_alert_config`, `modules::detection::live::LiveAlertConfig`). The
 alert engine of `rsh-workers` reads its rules, routes, windows and suppressions from files; no

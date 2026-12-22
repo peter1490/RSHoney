@@ -46,6 +46,15 @@ interval_secs = 3600
 # interval_secs = 3600
 # max_age_days = 14
 
+# CTI sharing: one connector per partner of [[sharing.destinations]] (kind taxii or misp).
+# [cti]
+# producer_name = "Example CERT"
+# [[cti.connectors]]
+# destination = "partner"
+# url = "https://taxii.example.test/api1/collections/<id>/objects/"
+# token_file = "${RUN}/api/partner-token"
+# send_samples = false
+
 [dev]
 development = true
 api_key_file = "${RUN}/api-key"

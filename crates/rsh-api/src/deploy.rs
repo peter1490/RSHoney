@@ -64,6 +64,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::objects::{Bucket, Buckets};
 use crate::backend::{BackendLimits, StoreBackend};
+use crate::modules::artifacts::model::ShareSettings;
 
 /// Largest configuration or secret file read, bytes.
 const MAX_FILE_BYTES: u64 = 1 << 20;
@@ -349,7 +350,7 @@ pub struct DeployConfig {
     /// Development switches.
     pub dev: DevSection,
     /// Established sharing partners (`[[sharing.destinations]]`; none by default).
-    pub sharing: crate::modules::artifacts::model::ShareSettings,
+    pub sharing: ShareSettings,
     /// Validity checking of captured credentials (off by default).
     pub validity: ValiditySection,
     /// The key that signs the documents nodes pull (desired state, kill switches).
@@ -374,6 +375,190 @@ pub struct DeployConfig {
     pub retention: RetentionSection,
     /// The asset inventory behind exposure correlation (absent: not configured).
     pub inventory: InventorySection,
+    /// Where shared artifacts are sent (absent: not configured).
+    pub cti: CtiSection,
+}
+
+/// `[cti]`: the partners `shareArtifact` sends to. Each `[[cti.connectors]]` names a partner
+/// of `[[sharing.destinations]]` whose kind is `taxii` or `misp`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CtiSection {
+    /// The name of this side in what is sent (partners see it). Required with connectors.
+    pub producer_name: Option<String>,
+    /// One per partner.
+    pub connectors: Vec<CtiConnector>,
+}
+
+/// One `[[cti.connectors]]` entry.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CtiConnector {
+    /// Identifier of the partner in `[[sharing.destinations]]`.
+    pub destination: String,
+    /// TAXII: the collection's `…/collections/{id}/objects/`. MISP: the instance's base.
+    pub url: String,
+    /// File holding the TAXII bearer token or the MISP API key.
+    pub token_file: Option<PathBuf>,
+    /// File holding `user:password` (TAXII only).
+    pub basic_file: Option<PathBuf>,
+    /// PEM file of additional trust anchors.
+    pub ca_file: Option<PathBuf>,
+    /// Send samples to this partner, when it accepts them. The archive carries the custody
+    /// record: who asked, the reason and the case.
+    pub send_samples: bool,
+    /// TAXII: marking definition for TLP:AMBER+STRICT (without it such shares are refused).
+    pub amber_strict_marking: Option<String>,
+    /// MISP: event distribution, 0 to 3 (default 0, the receiving organisation only).
+    pub distribution: Option<u8>,
+}
+
+impl CtiSection {
+    fn check(&self, sharing: &ShareSettings) -> Result<(), DeployError> {
+        if self.connectors.is_empty() {
+            return Ok(());
+        }
+        let named = self.producer_name.as_deref().is_some_and(|n| {
+            !n.trim().is_empty() && n.len() <= 128 && !n.chars().any(char::is_control)
+        });
+        if !named {
+            return Err(invalid("cti.producer_name", "required: partners see it"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, c) in self.connectors.iter().enumerate() {
+            let field = |f: &str| format!("cti.connectors[{i}].{f}");
+            let Some(partner) = sharing.destinations.iter().find(|d| d.id == c.destination) else {
+                return Err(invalid(
+                    &field("destination"),
+                    "not a partner of [[sharing.destinations]]",
+                ));
+            };
+            if !seen.insert(c.destination.as_str()) {
+                return Err(invalid(&field("destination"), "listed twice"));
+            }
+            let taxii = match partner.kind.as_str() {
+                "taxii" => true,
+                "misp" => false,
+                other => {
+                    return Err(invalid(
+                        &field("destination"),
+                        format!("partner kind `{other}`: expects taxii or misp"),
+                    ));
+                }
+            };
+            crate::auth::fetch::check_url(&c.url)
+                .map_err(|_| invalid(&field("url"), "an https URL (http to loopback only)"))?;
+            if taxii && !(c.url.contains("/collections/") && c.url.ends_with("/objects/")) {
+                return Err(invalid(
+                    &field("url"),
+                    "the objects endpoint of a collection: …/collections/{id}/objects/",
+                ));
+            }
+            if c.token_file.is_some() == c.basic_file.is_some() {
+                return Err(invalid(
+                    &field("token_file"),
+                    "`token_file` or `basic_file`",
+                ));
+            }
+            if !taxii && (c.basic_file.is_some() || c.amber_strict_marking.is_some()) {
+                return Err(invalid(&field("basic_file"), "TAXII only"));
+            }
+            if taxii && c.distribution.is_some() {
+                return Err(invalid(&field("distribution"), "MISP only"));
+            }
+            if c.distribution.is_some_and(|d| d > 3) {
+                return Err(invalid(&field("distribution"), "0 to 3"));
+            }
+            if c.amber_strict_marking.as_deref().is_some_and(|m| {
+                !rsh_publish::format::stix::valid_stix_id(m, Some("marking-definition"))
+            }) {
+                return Err(invalid(
+                    &field("amber_strict_marking"),
+                    "a marking-definition identifier",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The connector over these partners, or `None` when none is listed. It sends nothing
+    /// until it is given the outbound guard ([`crate::connectors::cti::CtiPush::protect`]).
+    pub fn build(
+        &self,
+        sharing: &ShareSettings,
+    ) -> Result<Option<crate::connectors::cti::CtiPush>, DeployError> {
+        use crate::connectors::cti::{CtiPush, CtiTarget, Protocol};
+        use crate::connectors::http::ConnectorHttp;
+        use base64::Engine as _;
+        self.check(sharing)?;
+        let Some(producer) = self
+            .producer_name
+            .clone()
+            .filter(|_| !self.connectors.is_empty())
+        else {
+            return Ok(None);
+        };
+        let mut targets = std::collections::BTreeMap::new();
+        for c in &self.connectors {
+            let taxii = sharing
+                .destinations
+                .iter()
+                .any(|d| d.id == c.destination && d.kind == "taxii");
+            let ca = c
+                .ca_file
+                .as_deref()
+                .map(|p| {
+                    read_bounded(p).map_err(|m| {
+                        invalid("cti.connectors.ca_file", format!("{}: {m}", p.display()))
+                    })
+                })
+                .transpose()?;
+            let authorization = match (&c.token_file, &c.basic_file) {
+                (Some(p), _) => {
+                    let token = secret_file("cti.connectors.token_file", p)?;
+                    if taxii {
+                        format!("Bearer {}", token.expose())
+                    } else {
+                        token.expose().to_owned()
+                    }
+                }
+                (None, Some(p)) => {
+                    let pair = secret_file("cti.connectors.basic_file", p)?;
+                    format!(
+                        "Basic {}",
+                        base64::engine::general_purpose::STANDARD.encode(pair.expose())
+                    )
+                }
+                (None, None) => return Err(invalid("cti.connectors.token_file", "missing")),
+            };
+            let client = ConnectorHttp::new(
+                ca,
+                Some(zeroize::Zeroizing::new(authorization)),
+                Duration::from_secs(60),
+            )
+            .map_err(|m| invalid("cti", m))?;
+            let protocol = if taxii {
+                Protocol::Taxii {
+                    objects_url: c.url.clone(),
+                    amber_strict_marking: c.amber_strict_marking.clone(),
+                }
+            } else {
+                Protocol::Misp {
+                    events_url: format!("{}/events/add", c.url.trim_end_matches('/')),
+                    distribution: c.distribution.unwrap_or(0),
+                }
+            };
+            targets.insert(
+                c.destination.clone(),
+                CtiTarget {
+                    protocol,
+                    client,
+                    send_samples: c.send_samples,
+                },
+            );
+        }
+        Ok(Some(CtiPush::new(targets, producer)))
+    }
 }
 
 /// `[inventory]`: the export of the organisation's assets exposure correlation reads (see
@@ -1229,6 +1414,7 @@ impl DeployConfig {
         }
         self.retention.check()?;
         self.inventory.check()?;
+        self.cti.check(&self.sharing)?;
         if let Some(o) = &self.oidc {
             if o.issuer.trim().is_empty() {
                 return Err(invalid("oidc.issuer", "missing"));

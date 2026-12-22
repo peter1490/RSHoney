@@ -88,10 +88,13 @@ impl ConnectorHttp {
         max_bytes: usize,
     ) -> Result<Answer, ConnectorError> {
         let url = check_url(url).map_err(|_| ConnectorError::Url)?;
-        let mut req = self
-            .client
-            .request(method, url)
-            .header("accept", "application/json");
+        let mut req = self.client.request(method, url);
+        if !headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("accept"))
+        {
+            req = req.header("accept", "application/json");
+        }
         for (name, value) in headers {
             req = req.header(*name, *value);
         }
