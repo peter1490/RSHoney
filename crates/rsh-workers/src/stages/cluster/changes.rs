@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rsh_cluster::{ActorId, Change, ChangeEvent, Clusterer, EvidenceClass, SourceId};
+use rsh_cluster::{ActorId, CampaignId, Change, ChangeEvent, Clusterer, EvidenceClass, SourceId};
 use rsh_core::Severity;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::records::{Derived, DerivedRecord, FindingRecord, FindingSubject, LinkRecord};
 
@@ -20,6 +20,7 @@ pub const FINDING_TYPES: &[&str] = &[
     "campaign_actor_joined",
     "campaign_resumed",
     "campaign_ended",
+    "campaign_split",
     "analyst_operation",
     "analyst_undo",
     "capacity_limit",
@@ -29,6 +30,10 @@ pub const FINDING_TYPES: &[&str] = &[
 pub const SESSION_PREFIX: &str = "session:";
 /// Prefix of address source identifiers.
 pub const ADDRESS_PREFIX: &str = "source:";
+
+/// Most campaigns one change carries the state of, and most members of each.
+const MAX_CAMPAIGNS: usize = 64;
+const MAX_MEMBERS: usize = 4096;
 
 /// How changes become records (from the descriptor and the stage configuration).
 #[derive(Clone, Debug)]
@@ -119,6 +124,59 @@ fn add_actor_revisions(detail: &mut Value, engine: &Clusterer, max: usize) {
     }
 }
 
+/// What the campaigns a change divided or joined hold now: a split moves actors without a
+/// `campaign_actor_joined`, and a merged campaign's members are its survivor's from then on,
+/// so whoever keeps membership has to replace it with this (rsh-cluster README). `None` for
+/// every other change.
+fn campaign_states(change: &Change, engine: &Clusterer) -> Option<Value> {
+    let ids: Vec<&CampaignId> = match change {
+        Change::CampaignSplit {
+            campaign,
+            split_off,
+            ..
+        } => std::iter::once(campaign).chain(split_off).collect(),
+        Change::CampaignEnded { campaign, .. } => {
+            let survivor = engine.resolve_campaign(campaign)?;
+            if survivor == *campaign {
+                return None;
+            }
+            return Some(Value::Array(
+                state_of(engine, &survivor).into_iter().collect(),
+            ));
+        }
+        _ => return None,
+    };
+    Some(Value::Array(
+        ids.into_iter()
+            .take(MAX_CAMPAIGNS)
+            .filter_map(|id| state_of(engine, id))
+            .collect(),
+    ))
+}
+
+fn state_of(engine: &Clusterer, id: &CampaignId) -> Option<Value> {
+    let v = engine.campaign(id)?;
+    if v.id != *id {
+        return None;
+    }
+    let members: Vec<Value> = v
+        .actors
+        .iter()
+        .filter_map(|m| Some(json!({"actor": m.actor.as_ref()?, "role": m.role})))
+        .take(MAX_MEMBERS)
+        .collect();
+    let complete = v.actors.iter().filter(|m| m.actor.is_some()).count() <= MAX_MEMBERS;
+    Some(json!({
+        "campaign": v.id,
+        "ongoing": v.ongoing,
+        "started": v.start.millis(),
+        "last_seen": v.last_seen.millis(),
+        "themes": v.themes,
+        "members": members,
+        "complete": complete,
+    }))
+}
+
 fn summary_of(c: &Change) -> String {
     match c {
         Change::ActorCreated { actor, sources, .. } => {
@@ -158,6 +216,14 @@ fn summary_of(c: &Change) -> String {
             ..
         } => format!("campaign {campaign} resumed after {quiet_secs} s"),
         Change::CampaignEnded { campaign, .. } => format!("campaign {campaign} ended"),
+        Change::CampaignSplit {
+            campaign,
+            split_off,
+            ..
+        } => format!(
+            "campaign {campaign} split: {} campaign(s) taken out of it",
+            split_off.len()
+        ),
         Change::AnalystOperation { op, action, .. } => format!("analyst operation {op}: {action}"),
         Change::AnalystUndo { op, undone, .. } => format!("analyst undo {op} of {undone}"),
         Change::CapacityLimit { limit, .. } => format!("capacity limit reached: {limit}"),
@@ -219,7 +285,14 @@ impl Output {
                     });
                 }
                 c => {
-                    let Some(severity) = self.findings.get(kind).copied() else {
+                    let severity = self.findings.get(kind).copied().or_else(|| {
+                        // Whoever is told of campaigns has to be told when one is divided,
+                        // or it keeps members that are no longer there.
+                        (matches!(c, Change::CampaignSplit { .. })
+                            && self.findings.keys().any(|k| k.starts_with("campaign_")))
+                        .then_some(Severity::Informational)
+                    });
+                    let Some(severity) = severity else {
                         continue;
                     };
                     let Some(at) = rsh_core::Timestamp::from_unix_millis(
@@ -240,6 +313,11 @@ impl Output {
                     let mut detail = serde_json::to_value(ev).unwrap_or(Value::Null);
                     bound_detail(&mut detail, self.max_listed);
                     add_actor_revisions(&mut detail, engine, self.max_listed.saturating_mul(3));
+                    if let (Some(o), Some(states)) =
+                        (detail.as_object_mut(), campaign_states(c, engine))
+                    {
+                        o.insert("campaigns".into(), states);
+                    }
                     out.push(Derived {
                         key,
                         publish: self.publish_findings,
@@ -263,7 +341,6 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn long_lists_are_cut_and_counted() {
@@ -272,5 +349,74 @@ mod tests {
         assert_eq!(v["sources"], json!([1, 2]));
         assert_eq!(v["sources_total"], 4);
         assert_eq!(v["actor"], "a");
+    }
+
+    #[test]
+    fn a_split_campaign_says_what_each_part_holds() {
+        use std::sync::Arc;
+
+        use rsh_base::TestEnv;
+        use rsh_cluster::{
+            Activity, AnalystAction, AnalystOp, ClusterConfig, EventRef, Observation, Stage,
+        };
+
+        const T0: u64 = 1_767_225_600;
+        let env = Arc::new(TestEnv::new(T0, 7));
+        let mut engine = Clusterer::new(ClusterConfig::default(), env).expect("engine");
+        let source = |s: &str| SourceId::new(s).expect("source");
+        for (name, secs) in [("source:s1", 0), ("source:s2", 3600)] {
+            let at = rsh_cluster::Timestamp::from_secs(T0 + secs);
+            let mut o = Observation::new(source(name), at);
+            o.event = EventRef::new(format!("ses_{secs}")).expect("event");
+            let o = o.with_activity(Activity {
+                vulns: vec!["CVE-2026-0001".into()],
+                tools: ["kit".to_owned()].into_iter().collect(),
+                stage: Some(Stage::Check),
+                ..Activity::default()
+            });
+            engine.ingest(o).expect("ingested");
+        }
+        let campaign = engine.campaigns().first().expect("a campaign").id.clone();
+        let done = engine
+            .apply(AnalystOp::new(
+                "analyst",
+                "not the same operator",
+                AnalystAction::SplitCampaign {
+                    campaign: campaign.clone(),
+                    sources: vec![source("source:s2")],
+                },
+            ))
+            .expect("split");
+        // Only campaigns are asked for: the split is emitted all the same.
+        let output = Output {
+            link_types: BTreeMap::new(),
+            default_link_type: "link".into(),
+            findings: [("campaign_started".to_owned(), Severity::Low)].into(),
+            publish_links: false,
+            publish_findings: false,
+            max_listed: 8,
+        };
+        let detail = output
+            .records(&done.changes, &engine)
+            .into_iter()
+            .find_map(|d| match d.record {
+                DerivedRecord::Finding(f) if f.kind == "campaign_split" => Some(f.detail),
+                _ => None,
+            })
+            .expect("a split finding");
+        let states = detail["campaigns"].as_array().expect("states");
+        assert_eq!(states.len(), 2, "{detail}");
+        assert_eq!(states[0]["campaign"], campaign.as_str());
+        for state in states {
+            assert_eq!(
+                state["members"].as_array().map(Vec::len),
+                Some(1),
+                "{state}"
+            );
+            assert_eq!(state["members"][0]["role"], "scanner");
+            assert_eq!(state["complete"], true);
+            assert!(state["ongoing"].is_boolean() && state["started"].is_u64());
+        }
+        assert_ne!(states[0]["members"][0], states[1]["members"][0]);
     }
 }

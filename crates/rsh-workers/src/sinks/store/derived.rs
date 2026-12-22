@@ -39,8 +39,8 @@ use serde_json::{Value, json};
 use super::docs::{DocKind, DocMode, DocOutcome, DocStore};
 use super::ids::{derived_id, micros};
 use super::mapping::{
-    ActorSpec, AlertSpec, CLUSTER_REVISION_TAG, CampaignSpec, DocPut, FeedRef, IndicatorSpec,
-    LinkSpec, MAX_TAGS, ObjectSpec, Projection, TripSpec, doc_of, projections,
+    ActorSpec, AlertSpec, CLUSTER_REVISION_TAG, CampaignSpec, CampaignStateSpec, DocPut, FeedRef,
+    IndicatorSpec, LinkSpec, MAX_TAGS, ObjectSpec, Projection, TripSpec, doc_of, projections,
 };
 use crate::records::Derived;
 use crate::sinks::{DerivedStore, SinkError, SinkPolicy};
@@ -49,6 +49,8 @@ use crate::sinks::{DerivedStore, SinkError, SinkPolicy};
 const ROW_ATTEMPTS: usize = 8;
 /// `CloseReason::Superseded` as a row holds it.
 const SUPERSEDED: &str = "superseded";
+/// Most links of one campaign looked through when its membership is replaced.
+const MAX_CAMPAIGN_LINKS: usize = 16_384;
 /// Most entries in each in-memory lookup cache (cleared when full).
 const CACHE_ENTRIES: usize = 50_000;
 
@@ -267,6 +269,7 @@ impl StoreDerivedSink {
                 Projection::TokenTrip(s) => self.trip(s).await,
                 Projection::Actor(s) => self.actor(s).await.map(|(_, o)| o),
                 Projection::Campaign(s) => self.campaign(s).await,
+                Projection::CampaignState(s) => self.campaign_state(s).await,
                 Projection::ActorLink(s) => self.link(s).await,
                 Projection::Object(s) => self.object(s).await,
                 Projection::Session(r) => self.session_row(r).await,
@@ -1211,6 +1214,142 @@ impl StoreDerivedSink {
         Err(contention("campaigns"))
     }
 
+    /// Makes a campaign's row and membership what `s` says: a split moves actors out of a
+    /// campaign and into another with no event of their own.
+    async fn campaign_state(&self, s: &CampaignStateSpec) -> Result<RowOutcome, StoreError> {
+        let mut outcome = self
+            .campaign(&CampaignSpec {
+                name: s.name.clone(),
+                status: None,
+                first_seen: s.first_seen,
+                last_seen: s.last_seen,
+                tags: Vec::new(),
+            })
+            .await?;
+        if matches!(outcome, RowOutcome::Skipped) {
+            return Ok(outcome);
+        }
+        let by_name =
+            ListQuery::new(1).when(Cond::Eq("name".into(), SqlValue::Text(s.name.clone())));
+        let mut done = false;
+        for _ in 0..ROW_ATTEMPTS {
+            let found = self.state.list::<Campaign>(&by_name).await?;
+            let Some(cur) = found.items.into_iter().next() else {
+                return Ok(RowOutcome::Skipped);
+            };
+            let mut n = cur.record.clone();
+            n.first_seen = micros(s.first_seen);
+            n.last_seen = micros(s.last_seen);
+            n.tags.retain(|t| !is_theme_tag(t));
+            n.tags = merge_tags(&n.tags, &s.themes);
+            // An analyst's `closed` stands.
+            if n.status != CampaignStatus::Closed {
+                n.status = if s.ongoing {
+                    CampaignStatus::Active
+                } else {
+                    CampaignStatus::Dormant
+                };
+            }
+            if n == cur.record {
+                done = true;
+                break;
+            }
+            match self
+                .state
+                .update(self.actor_name(), &n, cur.meta.revision)
+                .await
+            {
+                Ok(_) => {
+                    outcome = RowOutcome::Written;
+                    done = true;
+                    break;
+                }
+                Err(StoreError::Conflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if !done {
+            return Err(contention("campaigns"));
+        }
+
+        let mut wanted = BTreeMap::new();
+        for (actor, role) in &s.members {
+            // Only an actor nothing has stored yet is created: a split is no activity of
+            // its actors.
+            let id = match self.actor_of(actor).await? {
+                Some(id) => Some(id),
+                None => {
+                    self.actor(&ActorSpec {
+                        cluster: actor.clone(),
+                        at: s.at,
+                        tags: Vec::new(),
+                    })
+                    .await?
+                    .0
+                }
+            };
+            if let Some(id) = id {
+                wanted.insert(id, (actor.as_str(), role.as_str()));
+            }
+        }
+        let mut query = ListQuery::new(self.state.limits().max_list_rows.max(1))
+            .when(Cond::Eq(
+                "target_kind".into(),
+                SqlValue::Text("campaign".into()),
+            ))
+            .when(Cond::Eq("target".into(), SqlValue::Text(s.name.clone())));
+        let mut stored = Vec::new();
+        loop {
+            let page = self.state.list::<ActorLink>(&query).await?;
+            stored.extend(page.items);
+            match page.next {
+                Some(next) if stored.len() < MAX_CAMPAIGN_LINKS => query.after = Some(next),
+                _ => break,
+            }
+        }
+        let mut kept = HashSet::new();
+        for l in stored {
+            let actor = l.record.actor_id;
+            let stays = match wanted.get(&actor) {
+                Some((_, role)) => *role == l.record.relation,
+                None => !s.complete,
+            };
+            if stays {
+                kept.insert(actor);
+                continue;
+            }
+            match self
+                .state
+                .delete::<ActorLink>(self.actor_name(), l.record.id, l.meta.revision)
+                .await
+            {
+                // Already gone: a replay, or another writer.
+                Ok(_) | Err(StoreError::NotFound { .. }) => outcome = RowOutcome::Written,
+                Err(e) => return Err(e),
+            }
+        }
+        for (actor, (cluster, role)) in wanted {
+            if kept.contains(&actor) {
+                continue;
+            }
+            let link = LinkSpec {
+                actor: cluster.to_owned(),
+                at: s.at,
+                target_kind: "campaign",
+                target: s.name.clone(),
+                relation: role.to_owned(),
+                confidence: 1.0,
+                evidence: s.evidence.clone(),
+            };
+            // The row exists: the link alone is written, so that the actor's dates stay.
+            let written = self.actor_link(actor, &link).await?;
+            if matches!(written, RowOutcome::Written) {
+                outcome = written;
+            }
+        }
+        Ok(outcome)
+    }
+
     async fn link(&self, s: &LinkSpec) -> Result<RowOutcome, StoreError> {
         let (actor, _) = self
             .actor(&ActorSpec {
@@ -1222,6 +1361,15 @@ impl StoreDerivedSink {
         let Some(actor) = actor else {
             return Ok(RowOutcome::Skipped);
         };
+        self.actor_link(actor, s).await
+    }
+
+    /// The link row of `s`, on an actor row that exists.
+    async fn actor_link(
+        &self,
+        actor: Id<core::Actor>,
+        s: &LinkSpec,
+    ) -> Result<RowOutcome, StoreError> {
         let at = micros(s.at);
         let Some(id) = derived_id::<model::ActorLink>(
             at.unix_millis(),
@@ -1386,6 +1534,13 @@ fn max_severity(a: Option<Severity>, b: Option<Severity>) -> Option<Severity> {
         (x, None) => x,
         (None, y) => y,
     }
+}
+
+/// Whether a campaign tag is one of its themes.
+fn is_theme_tag(t: &str) -> bool {
+    ["vuln:", "payload_family:", "artifact:"]
+        .iter()
+        .any(|p| t.starts_with(p))
 }
 
 fn contention(table: &str) -> StoreError {
