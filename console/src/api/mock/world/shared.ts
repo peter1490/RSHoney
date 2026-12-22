@@ -287,6 +287,8 @@ function profileVersions(now: number): MockProfileVersion[] {
         2,
       );
     }
+    // Registered for deployment, and unknown to the profile registry.
+    if (product.key === 'iis') add(`${base}+new`, 'development', null, 1);
     if (pi % 3 === 0)
       add(
         `${base}+r3`,

@@ -42,7 +42,7 @@ import {
   type StreamSink,
 } from '../stream';
 import type { CallRest, FileResult, Transport } from '../transport';
-import { missingCapability, type MockCapability } from './capabilities';
+import { capabilityList, missingCapability, missingFor, type MockCapability } from './capabilities';
 import { REAL_STREAM_CLOCK, type MockStreamClock } from './clock';
 import {
   MockProblem,
@@ -190,6 +190,13 @@ export function createMockTransportFrom(options: MockTransportOptions): MockTran
     catalogs: () => catalogs,
     objects: createObjectStore(),
     hasCapability: (name) => !unconfigured.has(name),
+    requireFor: (id, variant) => {
+      const missing = missingFor(unconfigured, id, variant);
+      if (missing)
+        throw new MockProblem('not_configured', missing.detail, {
+          capability: missing.capability,
+        });
+    },
     hasFault: (fault) => options.faults?.includes(fault) ?? false,
     executors: new Map(),
   };
@@ -233,6 +240,12 @@ export function createMockTransportFrom(options: MockTransportOptions): MockTran
       catalogs.set(id, catalog);
     }
   }
+  // The list is the mock's own: it is what says which calls it refuses.
+  if (!handlers.has('listCapabilities'))
+    handlers.set('listCapabilities', (() => ({
+      status: 200,
+      body: capabilityList(unconfigured),
+    })) as unknown as MockHandler<OperationId>);
 
   function toApiError(id: OperationId, meta: OperationMeta, p: MockProblem): ApiError {
     if (!meta.errors.includes(p.status)) {

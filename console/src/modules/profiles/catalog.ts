@@ -88,3 +88,37 @@ export const MISS_CATALOG: FieldCatalog = {
     f('resolution', 'keyword', 'Resolution.', { values: MISS_RESOLUTIONS }),
   ],
 };
+
+export const LAB_JOB_CATALOG: FieldCatalog = {
+  operation_id: 'listLabJobs',
+  default_sort: '-queued_at',
+  time_field: 'queued_at',
+  fields: [
+    f('id', 'keyword', 'Job identifier.'),
+    f('kind', 'keyword', 'What it does.', {
+      values: ['miss_replay', 'session_replay', 'score', 'drift'],
+    }),
+    f('state', 'keyword', 'State.', {
+      sortable: true,
+      values: ['queued', 'leased', 'done', 'failed'],
+    }),
+    f('queued_by', 'keyword', 'Requester.'),
+    f('queued_at', 'date', 'Queue time.', { sortable: true }),
+    f('finished_at', 'date', 'End.', { sortable: true }),
+    f('attempts', 'number', 'Tries.'),
+    f('detail', 'text', 'Failure or note.'),
+  ],
+};
+
+export const LAB_WORKER_CATALOG: FieldCatalog = {
+  operation_id: 'listLabWorkers',
+  default_sort: '-created_at',
+  time_field: 'created_at',
+  fields: [
+    f('id', 'keyword', 'Key identifier.'),
+    f('name', 'text', 'Lab machine.', { sortable: true }),
+    f('created_at', 'date', 'Creation time.', { sortable: true }),
+    f('expires_at', 'date', 'Expiry.', { sortable: true }),
+    f('last_used_at', 'date', 'Last use.', { sortable: true }),
+  ],
+};

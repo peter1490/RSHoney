@@ -16,13 +16,7 @@ import {
   TextInput,
 } from '@/components';
 import { refreshInterval } from '@/domain/killStanding';
-import {
-  StaleWarning,
-  SwitchProblems,
-  useNowTicking,
-  useOutOfDate,
-  Verdict,
-} from '@/investigation';
+import { StaleWarning, SwitchProblems, useOutOfDate, Verdict } from '@/investigation';
 import { formatInt } from '@/lib/format';
 import { useOverdue } from '@/lib/hooks/useOverdue';
 import {
@@ -43,6 +37,7 @@ import {
   scopeNeedsTarget,
 } from './vocab';
 import { paths } from '@/app/paths';
+import { useNowTicking } from '@/app/time';
 
 /** An affected object (`decoy:<id>`, `sensor:<id>`, `farm_node:<name>`) as a link. */
 export function AffectedLink({ entry }: { entry: string }) {

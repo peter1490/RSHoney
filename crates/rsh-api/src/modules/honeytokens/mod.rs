@@ -72,7 +72,11 @@ pub fn register(r: &mut Registrar) {
         100_000,
         Some(Arc::new(crate::backend::projections::HoneytokenProjection)),
     );
-    r.repository::<Placement>("placement", 1_000_000);
+    r.repository_with::<Placement>(
+        "placement",
+        1_000_000,
+        Some(Arc::new(crate::backend::projections::PlacementProjection)),
+    );
     r.port(|| Arc::new(MemoryTripStore::default()) as Arc<dyn TripStore>);
     let menv = env.clone();
     r.port(|| Arc::new(DevMinter::new(menv)) as Arc<dyn TokenMinter>);

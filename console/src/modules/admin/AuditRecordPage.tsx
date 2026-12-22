@@ -1,7 +1,7 @@
 import { Link, useParams } from 'react-router';
 import { Card, ErrorState, KeyValues, Page, PageHeader, SkeletonText, When } from '@/components';
 import { JsonTree } from '@/investigation';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { quoteValue } from '@/lib/query';
 import { OutcomeBadge } from './AuditLogPage';
 import { useAuditRecord } from './data';
@@ -25,7 +25,7 @@ export function AuditRecordPage() {
 }
 
 function RecordBody({ id }: { id: string }) {
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const q = useAuditRecord(id);
   const r = q.data;
   if (q.isError) return <ErrorState error={q.error} onRetry={() => void q.refetch()} />;

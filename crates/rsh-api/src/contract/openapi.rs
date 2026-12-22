@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use super::{
     AuditPolicy, ModuleInfo, OperationSpec, ParamIn, SchemaFn, inline_schema_of, schema_of,
 };
+use crate::authz::approvals::ApprovalKind;
 use crate::authz::{Access, MATRIX};
 use crate::error::{ErrorCode, Problem};
 use crate::list::ListParams;
@@ -88,6 +89,7 @@ fn access_text(access: &Access) -> String {
         Access::FeedKey => "The key (`rshf_…`) of this feed only, as `Authorization: Bearer` or \
                             as the password of HTTP Basic authentication."
             .into(),
+        Access::Lab => "The key of a lab worker (`rshl_…`) only.".into(),
         Access::Permission(p) | Access::AnyOf([p]) => {
             format!("Requires `{}` ({}).", p.as_str(), roles_text(*p))
         }
@@ -262,6 +264,7 @@ fn operation(op: &OperationSpec, g: &mut SchemaGenerator) -> Value {
         Access::Public => json!([]),
         Access::Node => json!([{"nodeCredential": []}]),
         Access::FeedKey => json!([{"feedKey": []}, {"feedKeyBasic": []}]),
+        Access::Lab => json!([{"labWorker": []}]),
         _ => json!([{"bearer": []}]),
     };
     o.insert("security".into(), security);
@@ -392,6 +395,11 @@ pub fn document(
             })
         })
         .collect();
+    // The permission each kind of two-person request needs, as the handlers check it.
+    let approval_permissions: Map<String, Value> = ApprovalKind::ALL
+        .iter()
+        .map(|k| (k.as_str().to_owned(), json!(k.permission().as_str())))
+        .collect();
     let matrix: Vec<Value> = MATRIX
         .iter()
         .map(|(p, roles)| {
@@ -450,9 +458,16 @@ pub fn document(
                     "scheme": "basic",
                     "description": "The same feed key as the password; the user name is ignored.",
                 },
+                "labWorker": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": "A lab worker key `rshl_…` (`createLabWorker`): takes lab \
+                                    jobs and reports their results, nothing else.",
+                },
             },
         },
         "x-rsh-role-matrix": matrix,
+        "x-rsh-approval-permissions": approval_permissions,
     }))
 }
 

@@ -52,6 +52,9 @@ pub struct TableSpec {
     /// Indexes added by a migration after the one that created the table (which never
     /// changes): [`TableSpec::later_ddl`].
     pub later_indexes: &'static [&'static [&'static str]],
+    /// Columns (nullable ones) added by a migration after the one that created the table:
+    /// [`TableSpec::later_columns_ddl`].
+    pub later_columns: &'static [&'static str],
     /// Whether rows are soft-deleted (else delete removes them).
     pub soft_delete: bool,
     /// Whether every revision is kept in `<table>_history`.
@@ -135,6 +138,23 @@ impl TableSpec {
         Ok(out)
     }
 
+    /// The `ALTER TABLE` statements of [`TableSpec::later_columns`], one a line, for the
+    /// migration that adds them.
+    pub fn later_columns_ddl(&self) -> String {
+        self.columns
+            .iter()
+            .filter(|c| self.later_columns.contains(&c.name))
+            .map(|c| {
+                format!(
+                    "ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {};\n",
+                    self.name,
+                    c.name,
+                    c.ty.pg()
+                )
+            })
+            .collect()
+    }
+
     /// The `CREATE INDEX` statements of [`TableSpec::later_indexes`], one a line, for the
     /// migration that adds them.
     pub fn later_ddl(&self) -> String {
@@ -167,6 +187,9 @@ impl TableSpec {
             "    deleted_at timestamptz".to_string(),
         ];
         for c in self.columns {
+            if self.later_columns.contains(&c.name) {
+                continue;
+            }
             let mut l = format!("    {} {}", c.name, c.ty.pg());
             if !c.nullable {
                 l.push_str(" NOT NULL");

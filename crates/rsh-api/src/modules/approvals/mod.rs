@@ -122,7 +122,7 @@ pub fn register(r: &mut Registrar) {
                  `credentials.validity_check`; `evidence.download` for `artifact.sharing`; \
                  `deception.manage` for `profile.gate_override`; `feeds.publish` for \
                  `feed.external_publication`; `intel.write` for `intel.disclosure`; \
-                 `admin.manage` for `admin.sso_change`, `admin.retention_below_floor` and \
+                 `admin.manage` for `admin.sso_change`, `admin.retention_below_floor`, `admin.legal_hold_release` and \
                  `admin.audit_forwarding_off`. `x-rsh-access` lists them all; holding one \
                  that is not the kind's own is refused with `forbidden`.",
             )
@@ -201,7 +201,7 @@ pub fn register(r: &mut Registrar) {
                 ErrorCode::ApprovalStale,
                 ErrorCode::PolicyViolation,
             ])
-        .error(crate::error::ErrorCode::NotConfigured),
+            .error(crate::error::ErrorCode::NotConfigured),
         execute,
     );
 }
@@ -224,7 +224,14 @@ async fn create(ctx: Ctx, ApiJson(body): ApiJson<NewApproval>) -> Result<Respons
     let v = ctx
         .state
         .approvals()
-        .request(&ctx, body.kind, &body.object_id, &body.change, &body.reason, ttl)
+        .request(
+            &ctx,
+            body.kind,
+            &body.object_id,
+            &body.change,
+            &body.reason,
+            ttl,
+        )
         .await?;
     Ok(respond(&ctx, StatusCode::CREATED, v))
 }
@@ -239,7 +246,11 @@ async fn approve(
     ApiPath(id): ApiPath<ApprovalId>,
     ApiJson(d): ApiJson<Decision>,
 ) -> Result<Response, ApiError> {
-    let v = ctx.state.approvals().decide(&ctx, id, true, d.comment).await?;
+    let v = ctx
+        .state
+        .approvals()
+        .decide(&ctx, id, true, d.comment)
+        .await?;
     Ok(respond(&ctx, StatusCode::OK, v))
 }
 
@@ -248,7 +259,11 @@ async fn reject(
     ApiPath(id): ApiPath<ApprovalId>,
     ApiJson(d): ApiJson<Decision>,
 ) -> Result<Response, ApiError> {
-    let v = ctx.state.approvals().decide(&ctx, id, false, d.comment).await?;
+    let v = ctx
+        .state
+        .approvals()
+        .decide(&ctx, id, false, d.comment)
+        .await?;
     Ok(respond(&ctx, StatusCode::OK, v))
 }
 

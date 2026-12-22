@@ -72,6 +72,13 @@ pub struct SshPersona {
     /// system. `None` (or no file system): the command goes to the backend.
     #[serde(default)]
     pub scp: Option<ScpPersona>,
+    /// The umask of an account's sessions, by the name of the account they run as, as
+    /// observed on the reference: the permission bits a file or directory a session creates
+    /// loses. The engine creates nothing itself; the file system it is given (SFTP, SCP)
+    /// and the shell apply it. An account not named was not observed, and they keep their
+    /// own for it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub account_umasks: std::collections::BTreeMap<String, u32>,
 }
 
 /// Line terminator of lines the server sends before the binary protocol.
@@ -2368,6 +2375,16 @@ impl SshPersona {
                 message,
             });
         };
+        if self
+            .account_umasks
+            .iter()
+            .any(|(name, mask)| name.is_empty() || *mask > 0o777)
+        {
+            issue(
+                "account_umasks",
+                "must map account names to permission bits (0 to 0o777)".to_owned(),
+            );
+        }
         let id = &self.identification.version;
         if !id.starts_with("SSH-") {
             issue(

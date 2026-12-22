@@ -17,6 +17,8 @@ rsh-profile = { workspace = true }
 rsh-http = { workspace = true }
 rsh-fingerprint = { workspace = true }
 rsh-tls = { workspace = true }
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls-platform-verifier = "0.7.1"
 bytes = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }

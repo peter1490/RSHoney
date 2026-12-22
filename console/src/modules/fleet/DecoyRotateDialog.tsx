@@ -12,7 +12,7 @@ import {
   useRotateDecoy,
   useSensorLookup,
 } from './data';
-import { LeftOutList } from './PublicationResult';
+import { LeftOutList, StaleCatalogues } from './PublicationResult';
 import { freeAddresses, personaLabel, sensorGroups, unusedPersonas } from './placement';
 import { isStale, parseList, styles } from './ui';
 import { EXPOSURE_CLASS_LABEL } from './vocab';
@@ -128,12 +128,19 @@ export function DecoyRotateDialog({ decoy, etag, onClose, onReload }: DecoyRotat
             ]}
           />
           <LeftOutList leftOut={result.publication?.left_out ?? []} />
-          {result.publication_error && (
-            <p className={styles.errors} role="alert">
-              Rotation recorded, but publishing failed: <span>{result.publication_error}</span>.
-              Publish the desired state again from the Desired state page.
-            </p>
-          )}
+          <StaleCatalogues nodes={result.publication?.stale_catalogues ?? []} />
+          {result.publication_error &&
+            (result.publication ? (
+              <p className={styles.errors} role="alert">
+                Rotation recorded and generation {formatInt(result.publication.generation)}{' '}
+                published, but the server reports: <span>{result.publication_error}</span>.
+              </p>
+            ) : (
+              <p className={styles.errors} role="alert">
+                Rotation recorded, but publishing failed: <span>{result.publication_error}</span>.
+                Publish the desired state again from the Desired state page.
+              </p>
+            ))}
         </div>
       </Dialog>
     );

@@ -15,6 +15,7 @@ pub mod engine;
 mod expand;
 mod fds;
 pub mod fs;
+mod input;
 mod interp;
 pub mod ls;
 pub mod net;
@@ -37,3 +38,4 @@ pub use fs::{
     Appended, Creator, DirEntry, FileKind, FileMeta, FsEntrySpec, FsError, FsSpec, MemFs,
     PathError, ShellFs, VPath, attribute,
 };
+pub use input::StdinKind;

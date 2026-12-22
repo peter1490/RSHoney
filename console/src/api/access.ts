@@ -116,6 +116,8 @@ export function decideAccess(
       return who?.kind === 'node' ? ok : refuse(null, 'Only farm nodes and sensors call this');
     case 'feed_key':
       return refuse(null, 'Only a consumer of the feed calls this, with a feed key');
+    case 'lab_worker':
+      return refuse(null, 'Only a lab worker calls this, with its worker key');
     case 'any_of': {
       const decisions = access.permissions.map((p) => decidePermission(who, p, now));
       return (

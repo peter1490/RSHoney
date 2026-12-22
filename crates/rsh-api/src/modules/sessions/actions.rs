@@ -37,20 +37,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::SessionAction;
-use super::model::{SessionRecord, SessionStore};
+use super::model::{SessionRecord, SessionStore, TransactionRecord};
 use crate::app::{ApiJson, ApiPath, Ctx};
 use crate::audit::AuditEvent;
 use crate::authz::Permission;
 use crate::error::{ApiError, ErrorCode};
 use crate::ids::{FeedEntryId, LabReplayId, PinId, RuleDraftId};
+use crate::inventory::LAB_REPLAY;
 use crate::macros::api_enum;
+use crate::modules::cases::{cover, shield};
 use crate::modules::detection::drafts::{DraftFormat, DraftSource, DraftSpec, create_draft};
 use crate::modules::detection::routing::{Cidr, KnownScanner, cidr_contains, parse_cidr};
 use crate::modules::fleet::model::{KillSwitch, KillSwitchScope, KillSwitchState};
 use crate::modules::fleet::state::{self, EngageKillSwitch};
 use crate::modules::live::pins::{Pin, PinNotifier, PinTargetKind, create_pin};
+use crate::modules::profiles::lab::model::{LabPresence, LabRequest, MAX_JOB_REQUESTS};
 use crate::modules::shared::Stored;
-use crate::modules::sharing::model::{AllowEntry, AllowKind};
+use crate::modules::sharing::guard::{Canon, allow_match, allow_unreadable};
+use crate::modules::sharing::model::AllowEntry;
 use crate::store::Repository;
 
 /// Default lifetime of a blocking entry.
@@ -111,6 +115,9 @@ pub struct SessionActionResult {
     /// `replay_in_lab`: the queued replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lab_replay: Option<LabReplayId>,
+    /// `replay_in_lab`: whether a lab worker is there to take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab: Option<LabPresence>,
     /// `draft_rule`: the draft (see `getRuleDraft`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<RuleDraftId>,
@@ -136,6 +143,7 @@ impl SessionActionResult {
             session,
             status,
             lab_replay: None,
+            lab: None,
             draft: None,
             case_id: None,
             feed_entry: None,
@@ -172,6 +180,9 @@ pub struct LabReplayRequest {
     /// Why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The requests recorded for those transactions, for the lab to read by digest.
+    #[serde(default)]
+    pub requests: Vec<LabRequest>,
 }
 
 /// Queue of lab replays (production: `rsh-lab`, which replays against the reference system
@@ -188,6 +199,14 @@ pub trait LabReplayQueue: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<Vec<LabReplayRequest>, String>> {
         let _ = (session, max);
         Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Whether a queued replay would be taken by anything. `false` refuses the request.
+    fn available(&self) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
+    }
+    /// When a lab worker last called; `None`: never, or this queue cannot say.
+    fn worker_last_seen(&self) -> BoxFuture<'_, Result<Option<Timestamp>, String>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -432,7 +451,12 @@ impl BlockingFeed for PublicationBlockingFeed {
             };
             let report = self
                 .engine
-                .publish(&feed, std::slice::from_ref(&candidate), &entry.added_by, now)
+                .publish(
+                    &feed,
+                    std::slice::from_ref(&candidate),
+                    &entry.added_by,
+                    now,
+                )
                 .await?;
             if let Some(r) = report.rejected.first() {
                 return Ok(Err(BlockRefusal {
@@ -510,6 +534,9 @@ pub struct AllowHit {
     pub reference: String,
     /// Entry name.
     pub name: String,
+    /// The entry cannot be read: it might cover the address, so it is not blocked.
+    #[serde(default)]
+    pub unreadable: bool,
 }
 
 /// Addresses never to block: the sharing module's allow-list (its `network` entries) plus the
@@ -583,29 +610,34 @@ impl AllowList for MemoryAllowList {
                     list: "allow_list".into(),
                     reference: r.clone(),
                     name: n.clone(),
+                    unreadable: false,
                 }));
             }
+            // The entries are read as the workers read them, by the feed guard's own two
+            // questions; one that cannot be read refuses what it might cover.
+            let canon = Canon::Address(ip.to_canonical());
             if let Some(shared) = &self.shared {
-                let entries = shared
+                let entries: Vec<AllowEntry> = shared
                     .scan(MAX_GUARD_SCAN)
                     .await
-                    .map_err(|e| e.to_string())?;
-                for (_, v) in entries {
-                    let e = &v.value;
-                    if e.kind != AllowKind::Network {
-                        continue;
-                    }
-                    if parse_cidr(&e.value).is_some_and(|net| cidr_contains(net, ip)) {
-                        return Ok(Some(AllowHit {
-                            list: "allow_list".into(),
-                            reference: e.id.to_string(),
-                            name: if e.note.is_empty() {
-                                e.category.as_str().to_owned()
-                            } else {
-                                crate::error::clip(&e.note, 200)
-                            },
-                        }));
-                    }
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|(_, v)| v.value)
+                    .collect();
+                let hit = allow_match(&canon, &entries)
+                    .map(|e| (e, false))
+                    .or_else(|| allow_unreadable(&canon, &entries).map(|e| (e, true)));
+                if let Some((e, unreadable)) = hit {
+                    return Ok(Some(AllowHit {
+                        list: "allow_list".into(),
+                        reference: e.id.to_string(),
+                        name: if e.note.is_empty() {
+                            e.category.as_str().to_owned()
+                        } else {
+                            crate::error::clip(&e.note, 200)
+                        },
+                        unreadable,
+                    }));
                 }
             }
             let scanners = self
@@ -613,6 +645,7 @@ impl AllowList for MemoryAllowList {
                 .scan(MAX_GUARD_SCAN)
                 .await
                 .map_err(|e| e.to_string())?;
+            let mut unreadable = None;
             for (key, v) in scanners {
                 let s = &v.value.spec;
                 if s.expires_at.is_some_and(|e| e <= now) {
@@ -623,10 +656,19 @@ impl AllowList for MemoryAllowList {
                         list: "known_scanner".into(),
                         reference: key,
                         name: s.name.clone(),
+                        unreadable: false,
                     }));
                 }
+                if unreadable.is_none() && s.unreadable() {
+                    unreadable = Some(AllowHit {
+                        list: "known_scanner".into(),
+                        reference: key,
+                        name: s.name.clone(),
+                        unreadable: true,
+                    });
+                }
             }
-            Ok(None)
+            Ok(unreadable)
         })
     }
 }
@@ -783,13 +825,17 @@ pub async fn guard_block(ctx: &Ctx, ip: IpAddr) -> Result<(), ApiError> {
         .await
         .map_err(port_down)?;
     if let Some(h) = hit {
+        let list = h.list.replace('_', " ");
         return Err(refused(
             "allow_listed",
-            format!(
-                "the address is on the {} ({})",
-                h.list.replace('_', " "),
-                h.reference
-            ),
+            if h.unreadable {
+                format!(
+                    "the {list} entry {} cannot be read: no address it might cover is blocked",
+                    h.reference
+                )
+            } else {
+                format!("the address is on the {list} ({})", h.reference)
+            },
         ));
     }
     Ok(())
@@ -933,6 +979,7 @@ async fn replay_in_lab(
             format!("{t} is not a transaction of this session"),
         ));
     }
+    let requests = lab_requests(&rec, &transactions);
     let req = LabReplayRequest {
         id: LabReplayId::generate(ctx.env()),
         session: id,
@@ -942,8 +989,12 @@ async fn replay_in_lab(
         requested_by: ctx.principal().id.clone(),
         requested_at: ctx.now(),
         reason,
+        requests,
     };
     let queue = ctx.port::<dyn LabReplayQueue>()?;
+    if !queue.available().await.map_err(port_down)? {
+        return Err(ApiError::not_configured(LAB_REPLAY));
+    }
     ctx.audit(audit_for(
         action,
         id,
@@ -951,13 +1002,44 @@ async fn replay_in_lab(
     ))
     .await?;
     let rid = req.id;
-    queue
-        .enqueue(req)
-        .await
-        .map_err(port_down)?;
+    queue.enqueue(req).await.map_err(port_down)?;
     let mut out = SessionActionResult::new(action, id, ActionStatus::Queued);
     out.lab_replay = Some(rid);
+    out.lab = Some(LabPresence {
+        worker_last_seen: queue.worker_last_seen().await.map_err(port_down)?,
+    });
     Ok(out)
+}
+
+/// What the lab is given of the chosen transactions (empty: all): at most
+/// [`MAX_JOB_REQUESTS`], those whose request was kept first.
+fn lab_requests(rec: &SessionRecord, chosen: &[TransactionId]) -> Vec<LabRequest> {
+    let wanted: BTreeSet<TransactionId> = chosen.iter().copied().collect();
+    let mut all: Vec<&TransactionRecord> = rec
+        .transactions
+        .iter()
+        .filter(|t| wanted.is_empty() || wanted.contains(&t.id))
+        .collect();
+    if all.len() > MAX_JOB_REQUESTS {
+        all.sort_by_key(|t| t.request_sha256.is_none());
+        all.truncate(MAX_JOB_REQUESTS);
+        all.sort_by_key(|t| (t.at, t.id));
+    }
+    all.into_iter()
+        .map(|t| {
+            let plain = rec.summary.protocol.clone().unwrap_or_default();
+            LabRequest {
+                transaction: t.id,
+                protocol: if plain == "http" && t.event.tls.is_some() {
+                    "https".to_owned()
+                } else {
+                    plain
+                },
+                request_sha256: t.request_sha256,
+                decoy_response_sha256: t.response_sha256,
+            }
+        })
+        .collect()
 }
 
 async fn draft_rule(
@@ -1012,6 +1094,8 @@ async fn open_case(
         at: ctx.now(),
         reason,
     };
+    // The case is opened on this session: its events are evidence before it is stored.
+    let shielded = shield(ctx).await?;
     // Staged: committed with the case on a transactional store.
     ctx.audit_write(audit_for(action, id, json!({ "case": case })))
         .await?;
@@ -1020,6 +1104,7 @@ async fn open_case(
         .open(req, case)
         .await
         .map_err(port_down)?;
+    cover(shielded, case).await?;
     let mut out = SessionActionResult::new(action, id, ActionStatus::Done);
     out.case_id = Some(case);
     Ok(out)

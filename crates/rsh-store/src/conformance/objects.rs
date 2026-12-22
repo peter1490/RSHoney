@@ -40,7 +40,7 @@ pub async fn run(store: &dyn ObjectStoreExt, env: &dyn Env, caps: ObjectCaps) ->
     integrity_on_write(store, &tag).await?;
     streams(store, &tag, caps.large_object_bytes).await?;
     listing(store, &tag).await?;
-    tags_and_holds(store, &tag, caps.legal_hold).await?;
+    holds(store, &tag, caps.legal_hold).await?;
     Ok(())
 }
 
@@ -146,11 +146,6 @@ async fn absent(store: &dyn ObjectStoreExt, tag: &str) -> Outcome {
     ensure!(
         !store.delete(&missing).await.map_err(ctx("delete"))?,
         "delete of absent returns false"
-    );
-    let e = store.set_expirable(&missing, true).await;
-    ensure!(
-        matches!(e, Err(StoreError::NotFound { .. })),
-        "set_expirable of absent: {e:?}"
     );
     let e = store.legal_hold(&missing).await;
     ensure!(
@@ -340,37 +335,11 @@ async fn listing(store: &dyn ObjectStoreExt, tag: &str) -> Outcome {
     Ok(())
 }
 
-async fn tags_and_holds(store: &dyn ObjectStoreExt, tag: &str, legal_hold: bool) -> Outcome {
+async fn holds(store: &dyn ObjectStoreExt, tag: &str, legal_hold: bool) -> Outcome {
     let a = store
-        .put_with(
-            data(tag, "expirable"),
-            PutOptions {
-                expirable: true,
-                ..PutOptions::default()
-            },
-        )
+        .put_with(data(tag, "held"), PutOptions::default())
         .await
-        .map_err(ctx("put expirable"))?;
-    ensure!(
-        store.expirable(&a.sha256).await.map_err(ctx("expirable"))?,
-        "tag set on write"
-    );
-    store
-        .set_expirable(&a.sha256, false)
-        .await
-        .map_err(ctx("clear tag"))?;
-    ensure!(
-        !store.expirable(&a.sha256).await.map_err(ctx("expirable"))?,
-        "tag cleared"
-    );
-    store
-        .set_expirable(&a.sha256, true)
-        .await
-        .map_err(ctx("set tag"))?;
-    ensure!(
-        store.expirable(&a.sha256).await.map_err(ctx("expirable"))?,
-        "tag set again"
-    );
+        .map_err(ctx("put"))?;
     if legal_hold {
         ensure!(
             !store

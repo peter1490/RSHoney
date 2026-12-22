@@ -14,8 +14,11 @@ use super::dialect::{CommandSpec, CompiledShell, ScriptMode};
 use super::expand::ENTRY_COST;
 use super::fds::{Fd, FdChanges, Fds};
 use super::fs::{Appended, Creator, FileKind, FileMeta, FsError, PathError, ShellFs, VPath};
+use super::input::Measured;
+use super::input::is_stdin_path;
+use super::input::{Stdin, StdinKind};
 use super::octets;
-use super::scope::ProcSub;
+use super::scope::{ProcSub, Scope};
 use super::stack;
 use super::syntax::{
     self, AndOr, Assign, AssignValue, Compound, ParseError, ParseLimits, ParseOptions, Pipeline,
@@ -28,7 +31,7 @@ use crate::error::DialectError;
 use crate::event::{
     EngineKind, MissReason, ParsedCommand, ParsedLine, ResponseSource, ShellEvent, WriteCause,
 };
-use crate::hooks::{ExecKind, ExecOutcome, ExecRequest};
+use crate::hooks::{ExecKind, ExecOutcome, ExecRequest, InputAllowance};
 use crate::meter::{Exhausted, Meter};
 use crate::raw::RawText;
 use crate::template::to_value;
@@ -171,6 +174,16 @@ pub(super) struct Routing {
     pub stdin_fd: Option<u8>,
 }
 
+/// What a child shell gives back to its parent.
+pub(super) struct ChildShell {
+    scope: Scope,
+    interactive: bool,
+    locals: Vec<Vec<(String, Saved)>>,
+    func_depth: usize,
+    loop_depth: usize,
+    killed: Option<i32>,
+}
+
 /// Pending control transfer (`break`, `continue`, `return`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Flow {
@@ -265,6 +278,23 @@ pub struct ShellEngine {
     /// The options the next child shell starts with (`sh -e`).
     pub(super) child_opts: ShellOpts,
     pub(super) interactive: bool,
+    /// What a command not typed at a prompt reads from.
+    pub(super) stdin: Stdin,
+    /// The command being started writes straight to the session, not to a pipe, a file or
+    /// a capture.
+    pub(super) stdout_through: bool,
+    /// Set while a command runs whose output does not go straight to the session.
+    gathered: bool,
+    /// The command that wrote what is being routed, for the text of a failed write.
+    writer: String,
+    /// What `wc` or a checksum took from the client's stream as it arrived.
+    pub(super) measured: Option<Measured>,
+    /// The standard input of the command running, for what opens it by name.
+    pub(super) stdin_file: Option<Vec<u8>>,
+    /// The caller's account of the input held.
+    pub(super) allowance: Option<Box<dyn InputAllowance>>,
+    /// The pipeline element being started is the last one.
+    last_element: bool,
     pub(super) pending: Vec<u8>,
     /// Delimiter of the here-document `pending` stops in, if it stops in one.
     pending_doc: Option<String>,
@@ -394,6 +424,14 @@ impl ShellEngine {
             getopts_at: None,
             child_opts: ShellOpts::default(),
             interactive: false,
+            stdin: Stdin::default(),
+            stdout_through: false,
+            gathered: false,
+            writer: String::new(),
+            measured: None,
+            stdin_file: None,
+            allowance: None,
+            last_element: true,
             pending: Vec::new(),
             pending_doc: None,
             ending: false,
@@ -769,6 +807,12 @@ impl ShellEngine {
 
     /// Reads a file as the session user, reporting the read.
     pub(super) fn read_file(&mut self, s: &str) -> Result<Vec<u8>, FsError> {
+        // A pipe: what one opening read, the next does not find.
+        if is_stdin_path(s)
+            && let Some(data) = &mut self.stdin_file
+        {
+            return Ok(std::mem::take(data));
+        }
         if let Some(p) = self.proc_sub(s) {
             return Ok(std::mem::take(&mut p.data));
         }
@@ -918,7 +962,7 @@ impl ShellEngine {
     }
 
     /// The bounds of a script file or `sh -c` string.
-    fn script_limits(&self) -> ParseLimits {
+    pub(super) fn script_limits(&self) -> ParseLimits {
         ParseLimits {
             max_tokens: self.ctx.limits.max_script_tokens,
             max_commands: self.ctx.limits.max_script_commands,
@@ -1124,6 +1168,9 @@ impl ShellEngine {
         self.output_cut = false;
         self.alias_view = (!src.contains(&b'\n')).then(|| Arc::clone(&self.aliases));
         self.ctx.meter.begin_line();
+        if let Some(a) = &mut self.allowance {
+            a.release();
+        }
         self.ctx.meter.work(raw.len() as u64);
         let shell = self.d.dialect.shell_name.clone();
         for d in &report.heredoc_eof {
@@ -1422,7 +1469,8 @@ impl ShellEngine {
     /// Writes what the line produced so far to the terminal (honouring delays) when the
     /// session can, and reports whether the user interrupted.
     pub(super) async fn flush_out(&mut self, out: &mut Response, io: &mut dyn Interaction) -> bool {
-        if self.capture > 0 || self.bg_depth > 0 || !self.interactive {
+        let live = self.interactive || self.stdin.kind != StdinKind::Closed;
+        if self.capture > 0 || self.bg_depth > 0 || !live {
             return false;
         }
         let r = {
@@ -1536,9 +1584,11 @@ impl ShellEngine {
             let to_tty = last && self.tty && self.capture == 0;
             // Every element of a pipeline is a subshell of its own.
             let scope = (n > 1).then(|| self.enter_subshell());
+            let outer = std::mem::replace(&mut self.last_element, last);
             let (stdout, st) = self
                 .run_command(cmd, stdin.take(), last, to_tty, out, io)
                 .await;
+            self.last_element = outer;
             if let Some(scope) = scope {
                 Box::pin(self.leave_subshell(scope, out, io)).await;
                 self.status = st;
@@ -1648,7 +1698,7 @@ impl ShellEngine {
             match rd.op {
                 RedirOp::HereDoc { .. } => {
                     let data = match &rd.body {
-                        Some(w) => self.expand_flat(w, out, io).await,
+                        Some(w) => self.expand_data(w, out, io).await,
                         None => Vec::new(),
                     };
                     if rd.fd == 0 {
@@ -1661,7 +1711,7 @@ impl ShellEngine {
                 }
                 RedirOp::HereString => {
                     let mut data = match &rd.target {
-                        Some(w) => self.expand_flat(w, out, io).await,
+                        Some(w) => self.expand_data(w, out, io).await,
                         None => Vec::new(),
                     };
                     data.push(b'\n');
@@ -1724,6 +1774,8 @@ impl ShellEngine {
             let dest_for = |s: &str, files: &mut Vec<(String, bool)>, append: bool| -> Dest {
                 match s {
                     "/dev/null" => Dest::Null,
+                    // What is written back into the input is not seen again here.
+                    s if is_stdin_path(s) => Dest::Null,
                     "/dev/stdout" => Dest::Stdout,
                     "/dev/stderr" => Dest::Stderr,
                     _ => {
@@ -1733,6 +1785,8 @@ impl ShellEngine {
                 }
             };
             match (rd.op, target) {
+                // `< /dev/stdin` leaves the input where it is.
+                (RedirOp::In, Some(t)) if rd.fd == 0 && is_stdin_path(&t) => {}
                 (RedirOp::In, Some(t)) => match self.read_file(&t) {
                     Ok(data) if rd.fd > 2 => {
                         r.fds.push((rd.fd, Some(Fd::Input(Arc::new(data), 0))));
@@ -1881,17 +1935,41 @@ impl ShellEngine {
                 Dest::Null => {}
                 Dest::File(i) => {
                     if let Some((path, _)) = r.files.get(i).cloned()
-                        && let Err(e) = self.write_file(&path, &data, true, WriteCause::Redirect)
+                        && let Err(e) = self.write_redirected(&path, &data)
                     {
                         failed = true;
                         let mut eo = Outcome::default();
-                        self.fail_path(&mut eo, "redirect", e.key(), &path, 1);
+                        let writer = self.writer.clone();
+                        // A command says itself that the disk is full, where the dialect
+                        // has its text; the shell's own complaint is about opening.
+                        if e == FsError::NoSpace && self.d.text(&writer, "write_error").is_some() {
+                            self.fail(&mut eo, &writer, "write_error", BTreeMap::new(), 1);
+                        } else {
+                            self.fail_path(&mut eo, "redirect", e.key(), &path, 1);
+                        }
                         self.emit_err(out, &eo.stderr);
                     }
                 }
             }
         }
         (pipe_out, failed)
+    }
+
+    /// Appends what a redirection took. What does not fit within `max_file_bytes` is left
+    /// out and the write fails as on a full disk: the file is not reported as whole.
+    pub(super) fn write_redirected(&mut self, path: &str, data: &[u8]) -> Result<(), FsError> {
+        let size = self
+            .path(path)
+            .ok()
+            .and_then(|p| self.fs.stat(&p).ok())
+            .map_or(0, |m| usize::try_from(m.size).unwrap_or(usize::MAX));
+        let room = self.ctx.limits.max_file_bytes.saturating_sub(size);
+        let part = data.get(..room).unwrap_or(data);
+        self.write_file(path, part, true, WriteCause::Redirect)?;
+        if part.len() < data.len() {
+            return Err(FsError::NoSpace);
+        }
+        Ok(())
     }
 
     async fn run_simple(
@@ -2027,9 +2105,18 @@ impl ShellEngine {
         let saved = self.apply_fds(std::mem::take(&mut routing.fds), routing.d1, routing.d2);
         let depth = self.stdin_stack.len();
         let reading = routing.stdin_fd.filter(|n| self.push_fd_input(*n));
+        self.stdout_through = self.last_element
+            && self.capture == 0
+            && self.bg_depth == 0
+            && self.redirect.is_none()
+            && routing.d1 == Dest::Stdout
+            && routing.d2 == Dest::Stderr;
+        let gathered = std::mem::replace(&mut self.gathered, !self.stdout_through);
         let mut o = self
             .dispatch(argv.clone(), routing.stdin.clone(), tty_out, out, io)
             .await;
+        self.gathered = gathered;
+        self.writer = argv.first().map(|a| octets::decode(a)).unwrap_or_default();
         if let Some(n) = reading {
             self.pop_fd_input(n, depth);
         }
@@ -2104,7 +2191,9 @@ impl ShellEngine {
             return (Vec::new(), 0);
         }
         // A shell that becomes another shell simply goes on.
-        if let [one] = argv.as_slice() {
+        if let [one] = argv.as_slice()
+            && !self.input_open()
+        {
             let one = String::from_utf8_lossy(one);
             let base = one.rsplit('/').next().unwrap_or_default();
             if self.d.dialect.exec.shells.iter().any(|s| s == base) {
@@ -2729,10 +2818,28 @@ impl ShellEngine {
                     o
                 }
             };
-            self.output_cut |= o.stdout.len() > self.ctx.limits.max_output_bytes;
-            o.stdout.truncate(self.ctx.limits.max_output_bytes);
+            let max = self.output_bound();
+            self.output_cut |= o.stdout.len() > max;
+            o.stdout.truncate(max);
             o
         })
+    }
+
+    /// Whether what a command writes is kept for a file, a pipe or a substitution.
+    pub(super) fn gathers(&self) -> bool {
+        self.capture > 0 || self.gathered
+    }
+
+    /// How much of what a command writes is held. What goes to the client is cut at
+    /// `max_output_bytes`. What is gathered for a file, a pipe or a substitution is held up
+    /// to one byte over `max_file_bytes`, so that what cannot be kept whole is seen to be
+    /// too long rather than taken for all there was.
+    pub(super) fn output_bound(&self) -> usize {
+        let max = self.ctx.limits.max_output_bytes;
+        if !self.gathers() {
+            return max;
+        }
+        max.max(self.ctx.limits.max_file_bytes.saturating_add(1))
     }
 
     /// Remembers that output gathered on the side was cut at the limit.
@@ -2747,6 +2854,67 @@ impl ShellEngine {
     /// Interprets a script (text): with `same_shell` in the current shell (`.`), else in a
     /// child of it (`sh file`, `./file`, `curl … | sh`), which sees the exported variables
     /// only and whose `$0` is `arg0`.
+    /// The warnings for here-documents ended by the end of a script.
+    pub(super) fn report_heredoc_eof(&mut self, delimiters: &[String], out: &mut Response) {
+        let shell = self.d.dialect.shell_name.clone();
+        for d in delimiters {
+            let mut x = BTreeMap::new();
+            x.insert("delimiter", Value::from(d.clone()));
+            if let Some(t) = self.text(&shell, "heredoc_eof", x) {
+                out.push(
+                    Stream::Stderr,
+                    &octets::encode(&t),
+                    0,
+                    self.ctx.limits.max_output_bytes,
+                );
+            }
+        }
+    }
+
+    /// Starts a child shell (`sh …`): a subshell with variables, functions, options and
+    /// parameters of its own.
+    pub(super) fn enter_child_shell(
+        &mut self,
+        args: Vec<String>,
+        arg0: Option<String>,
+    ) -> ChildShell {
+        let scope = self.enter_subshell();
+        self.vars = self.vars.child();
+        self.funcs = IndexMap::new();
+        // A child shell inherits no alias; `eval` and `.` run here.
+        self.aliases = Arc::default();
+        self.opts = std::mem::take(&mut self.child_opts);
+        self.positional = self.bounded_args(args);
+        self.arg0 = arg0;
+        self.redirect = None;
+        let saved = ChildShell {
+            scope,
+            interactive: std::mem::replace(&mut self.interactive, false),
+            locals: std::mem::take(&mut self.locals),
+            func_depth: std::mem::take(&mut self.func_depth),
+            loop_depth: std::mem::take(&mut self.loop_depth),
+            killed: self.killed.take(),
+        };
+        self.depth += 1;
+        saved
+    }
+
+    pub(super) async fn leave_child_shell(
+        &mut self,
+        saved: ChildShell,
+        out: &mut Response,
+        io: &mut dyn Interaction,
+    ) {
+        // A signal to the child ends the child only.
+        self.killed = saved.killed;
+        self.leave_subshell(saved.scope, out, io).await;
+        self.depth -= 1;
+        self.interactive = saved.interactive;
+        self.locals = saved.locals;
+        self.func_depth = saved.func_depth;
+        self.loop_depth = saved.loop_depth;
+    }
+
     pub(super) async fn interpret(
         &mut self,
         src: &[u8],
@@ -2764,20 +2932,8 @@ impl ShellEngine {
             return o;
         }
         let parsed = syntax::parse_program(src, self.script_limits(), &self.parse_options());
-        let shell = self.d.dialect.shell_name.clone();
         let mut sub = Response::default();
-        for d in &parsed.heredoc_eof {
-            let mut x = BTreeMap::new();
-            x.insert("delimiter", Value::from(d.clone()));
-            if let Some(t) = self.text(&shell, "heredoc_eof", x) {
-                sub.push(
-                    Stream::Stderr,
-                    &octets::encode(&t),
-                    0,
-                    self.ctx.limits.max_output_bytes,
-                );
-            }
-        }
+        self.report_heredoc_eof(&parsed.heredoc_eof, &mut sub);
         if same_shell {
             // `. file` without arguments keeps the caller's positional parameters.
             let saved_pos = (!args.is_empty()).then(|| {
@@ -2812,36 +2968,15 @@ impl ShellEngine {
                 self.positional = p;
             }
         } else {
-            let scope = self.enter_subshell();
-            self.vars = self.vars.child();
-            self.funcs = IndexMap::new();
-            // A child shell inherits no alias; `eval` and `.` run here.
-            self.aliases = Arc::default();
-            self.opts = std::mem::take(&mut self.child_opts);
-            self.positional = self.bounded_args(args);
-            self.arg0 = arg0;
-            self.redirect = None;
-            let interactive = std::mem::replace(&mut self.interactive, false);
-            let locals = std::mem::take(&mut self.locals);
-            let func_depth = std::mem::take(&mut self.func_depth);
-            let loop_depth = std::mem::take(&mut self.loop_depth);
-            let killed = self.killed.take();
-            self.depth += 1;
+            let saved = self.enter_child_shell(args, arg0);
             self.capture += 1;
             if let Some(e) = self.run_parsed(&parsed, src, &mut sub, io).await {
                 self.status = e.status;
                 self.emit_out(&mut sub, &e.stdout);
                 self.emit_err(&mut sub, &e.stderr);
             }
-            // A signal to the child ends the child only.
-            self.killed = killed;
-            self.leave_subshell(scope, &mut sub, io).await;
+            self.leave_child_shell(saved, &mut sub, io).await;
             self.capture -= 1;
-            self.depth -= 1;
-            self.interactive = interactive;
-            self.locals = locals;
-            self.func_depth = func_depth;
-            self.loop_depth = loop_depth;
         }
         out.degrade_to(sub.source);
         self.note_cut(&sub);

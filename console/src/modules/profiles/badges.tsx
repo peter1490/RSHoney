@@ -64,7 +64,7 @@ export function SignatureBadge({ status }: { status: S.SignatureStatus | null | 
 
 export const MISS_STATUS_LABEL: Record<S.MissStatus, string> = {
   open: 'Open',
-  replaying: 'In the lab',
+  replaying: 'Replay pending',
   replayed: 'Replayed',
   closed: 'Closed',
 };

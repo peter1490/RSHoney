@@ -153,6 +153,24 @@ describe('Session actions', () => {
     expect(screen.getByRole('button', { name: 'Watch' })).toBeEnabled();
   });
 
+  it('says a lab replay waits for a worker, not that it runs', async () => {
+    const user = userEvent.setup();
+    const s = pick(() => true, 'any');
+    renderApp({ path: `/sessions/${s.summary.id}`, roles: ['analyst'] });
+    await user.click(await screen.findByRole('button', { name: 'Replay in lab' }));
+    const notifications = await screen.findByRole('region', { name: 'Notifications' });
+    expect(
+      await within(notifications).findByText(
+        /^Queued: it waits for a lab worker \(lab replay lrp_/,
+      ),
+    ).toBeInTheDocument();
+    const link = await screen.findByRole('link', { name: /^Lab replay lrp_/ });
+    expect(link).toHaveAttribute('href', expect.stringContaining('view=jobs'));
+    expect(screen.getByText('queued: it waits for a lab worker.')).toBeInTheDocument();
+    expect(screen.getByText(/A queued job waits until a worker takes it/)).toBeInTheDocument();
+    expect(screen.queryByText(/completes in the background/)).toBeNull();
+  });
+
   it('asks a reason for outward-facing actions, sends it once and reports the 202 record', async () => {
     const user = userEvent.setup();
     const s = pick((x) => !!x.summary.source_ip, 'with a source');

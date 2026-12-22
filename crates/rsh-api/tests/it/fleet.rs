@@ -333,6 +333,25 @@ async fn decoy_lifecycle_two_person_exposure_and_desired_state() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     check(h, "cancelApproval", &r);
+    // Each record names the permission the kind asked for, not the first the caller holds.
+    let records = h.audit.records();
+    for (ids, permission) in [
+        (vec![&apv], "decoys.expose"),
+        (vec![&expiring, &stale, &rej, &can], "policy.change"),
+    ] {
+        for id in ids {
+            let named: Vec<Value> = records
+                .iter()
+                .filter(|a| a.approval.is_some_and(|x| x.to_string() == *id))
+                .map(|a| serde_json::to_value(a).unwrap())
+                .collect();
+            assert!(!named.is_empty(), "{id}");
+            for a in named {
+                assert_eq!(a["permission"], permission, "{a}");
+                assert_eq!(a["mode"], "two_person", "{a}");
+            }
+        }
+    }
 
     // Desired state: validated, signed, per group; nodes pull with their credential.
     let r = h.get("/api/v1/desired-state/preview", &ann).await;

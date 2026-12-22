@@ -30,7 +30,7 @@ import {
   ChangeError,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
-import { useTimeRange } from '@/app/time';
+import { useClock, useNowTicking } from '@/app/time';
 import { formatRelative, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
@@ -75,7 +75,7 @@ function columns(now: number): ColumnDef<GrantView>[] {
  */
 export function GrantsPage() {
   const navigate = useNavigate();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const [state] = useSearchParamState('state', 'active');
   const set = useSetSearchParams();
   const canCreate = useOperationAccess('createGrant');
@@ -165,7 +165,7 @@ function CreateGrantDialog({
 }) {
   const create = useCreateGrant();
   const toast = useToast();
-  const { now } = useTimeRange();
+  const clock = useClock();
   const [principal, setPrincipal] = useState('user:');
   const [permission, setPermission] = useState<Permission>(GRANTABLE[0] ?? 'credentials.cleartext');
   const [hours, setHours] = useState('8');
@@ -183,7 +183,7 @@ function CreateGrantDialog({
         principal: principal.trim(),
         permission,
         reason: reason.trim(),
-        expires_at: new Date(now + h * 3_600_000).toISOString(),
+        expires_at: new Date(clock() + h * 3_600_000).toISOString(),
       });
       toast.show({ title: 'Access granted', tone: 'success' });
       onCreated(r.body.id);
@@ -282,7 +282,7 @@ export function GrantPage() {
 }
 
 function GrantBody({ id }: { id: string }) {
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const q = useGrant(id);
   const revoke = useRevokeGrant();
   const canRevoke = useOperationAccess('revokeGrant');

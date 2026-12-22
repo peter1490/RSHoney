@@ -35,8 +35,8 @@ use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
 use crate::authz::approvals::{ApprovalExecutor, ApprovalKind, ApprovalRequest, Prepared};
 use crate::error::{ApiError, ErrorCode};
-use crate::ids::ApprovalId;
 use crate::etag::{IfMatch, etag};
+use crate::ids::ApprovalId;
 use crate::ids::CredentialAttemptId;
 use crate::list::FieldSet;
 use crate::macros::api_enum;
@@ -420,7 +420,8 @@ pub(super) async fn request(
         .await?;
     let now = ctx.now();
     let check = ValidityCheck {
-        id: ValidityCheckId::from_uuid(approval.value.id.uuid()).map_err(|_| ApiError::internal())?,
+        id: ValidityCheckId::from_uuid(approval.value.id.uuid())
+            .map_err(|_| ApiError::internal())?,
         attempt_id: attempt,
         session_id: stored.attempt.session_id,
         username: stored.attempt.username.clone(),
@@ -557,6 +558,8 @@ pub(super) async fn approve(
     let cur = decidable(&ctx, &if_match, id).await?;
     let comment = clip_comment(d.comment)?;
     settings(&ctx)?.require_enabled()?;
+    // Before the approval is decided: without a checker the request stays as it is.
+    ctx.port::<dyn ValidityChecker>()?;
     let Some(aid) = cur.value.approval_id else {
         // A request filed before checks were platform approvals: decided here.
         let me = ctx.principal().id.clone();
@@ -674,9 +677,7 @@ impl ApprovalExecutor for ValidityCheckExecutor {
                 return Err(ApiError::new(ErrorCode::PolicyViolation)
                     .detail("only an attempt with a stored clear-text password can be checked"));
             }
-            if change.get("attempt_id").and_then(serde_json::Value::as_str)
-                != Some(object_id)
-            {
+            if change.get("attempt_id").and_then(serde_json::Value::as_str) != Some(object_id) {
                 return Err(ApiError::invalid_field("change", "names another attempt"));
             }
             Ok(Prepared {
@@ -702,8 +703,8 @@ impl ApprovalExecutor for ValidityCheckExecutor {
     ) -> BoxFuture<'a, Result<serde_json::Value, ApiError>> {
         Box::pin(async move {
             settings(ctx)?.require_enabled()?;
-            let id = ValidityCheckId::from_uuid(request.id.uuid())
-                .map_err(|_| ApiError::internal())?;
+            let id =
+                ValidityCheckId::from_uuid(request.id.uuid()).map_err(|_| ApiError::internal())?;
             let cur = load(ctx, id).await?;
             if cur.value.status != ValidityStatus::Pending
                 || cur.value.approval_id != Some(request.id)

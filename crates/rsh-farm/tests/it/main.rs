@@ -14,6 +14,7 @@ mod core_bus_contract;
 mod core_check;
 mod core_data_listener;
 mod core_datagram;
+mod core_delivery;
 mod core_handover;
 mod core_node_token;
 mod core_objects;

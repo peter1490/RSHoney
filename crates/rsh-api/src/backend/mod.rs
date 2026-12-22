@@ -11,21 +11,30 @@
 //! * [`sessions::EventSessionStore`] — the sessions module's `SessionStore` on `EventStore`,
 //!   the API's list language translated to `rsh-store`'s typed `Filter`.
 //! * [`objects`] — the object catalogue on the `objects` table.
+//! * [`alert_config::ReportedAlertConfig`] — what the running alert engines report they run
+//!   of the console's configuration (needs the workers' documents).
 //! * [`StoreBackend::install`] injects all of them into an [`ApiBuilder`](crate::ApiBuilder).
 
 pub mod actors;
+pub mod alert_config;
 pub mod alerts;
+pub mod artifact_names;
 pub mod artifacts;
 pub mod audit;
+pub mod audit_forward;
 pub mod changes;
 pub mod credentials;
 pub mod credintel;
 pub mod derived;
 pub mod docs;
+pub mod estate;
 pub mod exploits;
 pub mod feeds;
 pub(crate) mod findings;
+pub mod fleet_telemetry;
 pub mod install;
+pub mod lab;
+pub mod lease;
 pub mod live;
 pub mod maintenance;
 pub mod novelty;
@@ -33,6 +42,7 @@ pub mod objects;
 pub mod overview;
 pub mod projected;
 pub mod projections;
+pub mod retention;
 pub(crate) mod rows;
 pub mod sessions;
 pub mod summaries;

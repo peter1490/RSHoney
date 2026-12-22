@@ -18,6 +18,7 @@ use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, RecordMeta, ViewMeta, etag};
 use crate::list::export::ListSource;
 use crate::list::{FieldSet, ListQuery, ListSpec, NoParams, PageOut};
+use crate::modules::fleet::state as fleet_state;
 use crate::store::{MemoryRepository, Repository, Versioned};
 
 /// A stored resource: its specification and who created and changed it.
@@ -87,6 +88,11 @@ pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static
     fn fields() -> &'static FieldSet;
     /// Fills server-assigned parts of a new resource (identifier).
     fn prepare_new(&mut self, _ctx: &Ctx) {}
+    /// Most values of this kind a creation may bring the repository to.
+    const LIMIT: Option<usize> = None;
+    /// Rewrites a body in the one form it is stored in, before it is checked. What it cannot
+    /// read it leaves for [`Resource::validate`] to refuse.
+    fn canonicalise(&mut self) {}
     /// Checks a resource before it is written.
     fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
         Ok(())
@@ -120,6 +126,11 @@ pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static
     fn check_applicable(_ctx: &Ctx) -> Result<(), ApiError> {
         Ok(())
     }
+    /// Refuses a creation or replacement that the running components could not act on as
+    /// written. Called after [`Resource::validate`].
+    fn check_reachable<'a>(&'a self, _ctx: &'a Ctx) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async { Ok(()) })
+    }
     /// For a resource that another component has to load before it has any effect: whether
     /// that component runs each of these stored revisions (served as `enforced`). `None` for
     /// every other resource.
@@ -129,9 +140,34 @@ pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static
     ) -> BoxFuture<'a, Option<Vec<bool>>> {
         Box::pin(async { None })
     }
-    /// Refuses deletion while referenced.
+    /// For a resource the running engines load: why they refuse what the console holds now
+    /// (served as `refused`). The type's view declares it.
+    fn refused(_ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
+    /// What a creation or replacement just made true that its author should know although it
+    /// is accepted; served as `warning` on that answer only. The type's view declares it.
+    fn written_warning<'a>(&'a self, _ctx: &'a Ctx) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    /// Refuses deletion while referenced, and does what has to happen before it.
     fn before_delete<'a>(_ctx: &'a Ctx, _key: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
         Box::pin(async { Ok(()) })
+    }
+    /// Whether a deletion that passed its checks is finished when its request is cut off:
+    /// the store may commit a write nobody waits for, and what follows it would be lost.
+    const DELETE_OUTLIVES_REQUEST: bool = false;
+    /// What follows a stored deletion; it cannot undo it.
+    fn after_delete<'a>(_ctx: &'a Ctx, _key: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+    /// What has to happen before a replacement is stored, for what the change takes away.
+    fn before_replace<'a>(_ctx: &'a Ctx, _next: &'a Self) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// What follows a stored replacement; it cannot undo it.
+    fn after_replace<'a>(_ctx: &'a Ctx, _old: &'a Self, _new: &'a Self) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
     }
 }
 
@@ -140,12 +176,23 @@ pub fn repo_of<R: Resource>(ctx: &Ctx) -> Result<Arc<dyn Repository<Stored<R>>>,
     ctx.port::<dyn Repository<Stored<R>>>()
 }
 
+/// Refuses one more value of a kind of which `held` are stored and at most `max` are taken.
+pub fn check_room(held: usize, max: usize, kind: &str) -> Result<(), ApiError> {
+    if held >= max {
+        return Err(ApiError::new(ErrorCode::PolicyViolation).detail(format!(
+            "at most {max} {kind} entries are taken: remove one first"
+        )));
+    }
+    Ok(())
+}
+
 /// The in-memory default repository of `R`.
 pub fn memory_repo<R: Resource>(capacity: usize) -> Arc<dyn Repository<Stored<R>>> {
     Arc::new(MemoryRepository::<Stored<R>>::new(capacity))
 }
 
-fn view<R: Resource>(ctx: &Ctx, id: &str, v: &Versioned<Stored<R>>) -> View<R> {
+/// The served form of a stored record: without what the caller may not see.
+pub fn view<R: Resource>(ctx: &Ctx, id: &str, v: &Versioned<Stored<R>>) -> View<R> {
     let mut out = View::of(R::KIND, id, v);
     out.spec = out.spec.redact(ctx);
     out
@@ -158,6 +205,10 @@ struct Served<S> {
     view: View<S>,
     #[serde(skip_serializing_if = "Option::is_none")]
     enforced: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refused: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
 }
 
 async fn served<R: Resource>(
@@ -165,12 +216,15 @@ async fn served<R: Resource>(
     items: Vec<(String, Versioned<Stored<R>>)>,
 ) -> Vec<Served<R>> {
     let enforced = R::enforced(ctx, &items).await;
+    let refused = R::refused(ctx).await;
     items
         .iter()
         .enumerate()
         .map(|(i, (id, v))| Served {
             view: view(ctx, id, v),
             enforced: enforced.as_ref().map(|e| e.get(i) == Some(&true)),
+            refused: refused.clone(),
+            warning: None,
         })
         .collect()
 }
@@ -182,10 +236,32 @@ async fn one<R: Resource>(
     key: String,
     v: Versioned<Stored<R>>,
 ) -> Result<Response, ApiError> {
-    let out = served(ctx, vec![(key, v)])
+    answer(ctx, status, key, v, None).await
+}
+
+/// [`one`] for a value just written, with what is worth telling its author.
+async fn written<R: Resource>(
+    ctx: &Ctx,
+    status: StatusCode,
+    key: String,
+    v: Versioned<Stored<R>>,
+) -> Result<Response, ApiError> {
+    let warning = v.value.spec.written_warning(ctx).await;
+    answer(ctx, status, key, v, warning).await
+}
+
+async fn answer<R: Resource>(
+    ctx: &Ctx,
+    status: StatusCode,
+    key: String,
+    v: Versioned<Stored<R>>,
+    warning: Option<String>,
+) -> Result<Response, ApiError> {
+    let mut out = served(ctx, vec![(key, v)])
         .await
         .pop()
         .ok_or_else(ApiError::internal)?;
+    out.warning = warning;
     Ok(tagged(status, &out.view.meta.etag, &out))
 }
 
@@ -259,12 +335,17 @@ pub async fn create_resource<R: Resource>(
 ) -> Result<Response, ApiError> {
     R::check_applicable(&ctx)?;
     spec.prepare_new(&ctx);
+    spec.canonicalise();
     spec.check_new(&ctx)?;
     spec.validate(&ctx)?;
+    spec.check_reachable(&ctx).await?;
     let key = spec.key();
     let repo = repo_of::<R>(&ctx)?;
     if repo.get(&key).await?.is_some() {
         return Err(ApiError::new(ErrorCode::AlreadyExists));
+    }
+    if let Some(max) = R::LIMIT {
+        check_room(repo.scan_readable(max).await?.len(), max, R::KIND)?;
     }
     let stored = Stored {
         spec,
@@ -273,7 +354,7 @@ pub async fn create_resource<R: Resource>(
     ctx.audit_write(AuditEvent::object(R::KIND, &key).after(&stored))
         .await?;
     let v = repo.insert(&key, stored).await?;
-    one(&ctx, StatusCode::CREATED, key, v).await
+    written(&ctx, StatusCode::CREATED, key, v).await
 }
 
 /// `PUT` one (with `If-Match`).
@@ -283,32 +364,47 @@ pub async fn replace_resource<R: Resource>(
     ApiPath(key): ApiPath<String>,
     ApiJson(spec): ApiJson<R>,
 ) -> Result<Response, ApiError> {
-    R::check_applicable(&ctx)?;
-    let current = load_for_write::<R>(&ctx, &key).await?;
-    if_match.check(&etag(R::KIND, &key, current.revision))?;
+    let v = replace_stored::<R>(&ctx, if_match, &key, spec).await?;
+    written(&ctx, StatusCode::OK, key, v).await
+}
+
+/// The write of a `PUT`: checks, audit and compare-and-swap; returns the stored record.
+pub async fn replace_stored<R: Resource>(
+    ctx: &Ctx,
+    if_match: IfMatch,
+    key: &str,
+    mut spec: R,
+) -> Result<Versioned<Stored<R>>, ApiError> {
+    R::check_applicable(ctx)?;
+    spec.canonicalise();
+    let current = load_for_write::<R>(ctx, key).await?;
+    if_match.check(&etag(R::KIND, key, current.revision))?;
     if spec.key() != key {
         return Err(ApiError::invalid_field(
             "id",
             "the identifier cannot change",
         ));
     }
-    spec.check_change(&current.value.spec, &ctx)?;
-    spec.validate(&ctx)?;
+    spec.check_change(&current.value.spec, ctx)?;
+    spec.validate(ctx)?;
+    spec.check_reachable(ctx).await?;
+    R::before_replace(ctx, &spec).await?;
     let mut next = Stored {
         spec,
         meta: current.value.meta.clone(),
     };
     next.meta.touch(ctx.now(), &ctx.principal().id);
     ctx.audit_write(
-        AuditEvent::object(R::KIND, &key)
+        AuditEvent::object(R::KIND, key)
             .before(&current.value)
             .after(&next),
     )
     .await?;
-    let v = repo_of::<R>(&ctx)?
-        .update(&key, current.revision, next)
+    let v = repo_of::<R>(ctx)?
+        .update(key, current.revision, next)
         .await?;
-    one(&ctx, StatusCode::OK, key, v).await
+    R::after_replace(ctx, &current.value.spec, &v.value.spec).await;
+    Ok(v)
 }
 
 /// `DELETE` one (with `If-Match`).
@@ -320,10 +416,28 @@ pub async fn delete_resource<R: Resource>(
     let current = load_for_write::<R>(&ctx, &key).await?;
     if_match.check(&etag(R::KIND, &key, current.revision))?;
     R::before_delete(&ctx, &key).await?;
+    let delete = delete_stored::<R>(ctx, key, current);
+    if R::DELETE_OUTLIVES_REQUEST {
+        fleet_state::outlive(delete).await??;
+    } else {
+        delete.await?;
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// The write of a `DELETE` and what follows it.
+async fn delete_stored<R: Resource>(
+    ctx: Ctx,
+    key: String,
+    current: Versioned<Stored<R>>,
+) -> Result<(), ApiError> {
     ctx.audit_write(AuditEvent::object(R::KIND, &key).before(&current.value))
         .await?;
     repo_of::<R>(&ctx)?.delete(&key, current.revision).await?;
-    Ok(StatusCode::NO_CONTENT.into_response())
+    // What the write did not take with it: in a task of its own, nothing else would.
+    ctx.flush_audit().await?;
+    R::after_delete(&ctx, &key).await;
+    Ok(())
 }
 
 /// Registers list, get, create, replace and delete for `R` under `base` and `item`.

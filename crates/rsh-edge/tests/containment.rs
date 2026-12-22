@@ -1320,9 +1320,19 @@ fn a_failed_kill_list_write_is_a_problem_and_is_retried() {
     run(&mut w, 12);
     let heard = w.hub.status()[0].last_heartbeat.clone().unwrap();
     assert_eq!(heard.problems, problems);
+    // The control plane is not told the list applies: a restart would not know it.
+    assert_eq!(
+        k.switches.reported(w.env.monotonic()),
+        (0, KillStatus::Unsaved)
+    );
+    assert_eq!(k.switches.generation(), 1);
     std::fs::remove_dir_all(path.with_extension("kill")).unwrap();
     k.switches.save_due(w.env.monotonic()).unwrap();
     assert!(!k.switches.unsaved());
+    assert_eq!(
+        k.switches.reported(w.env.monotonic()),
+        (1, KillStatus::Applied)
+    );
 }
 
 #[test]

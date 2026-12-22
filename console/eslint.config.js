@@ -47,6 +47,27 @@ export default tseslint.config(
     },
   },
   {
+    // What is shown as an age, a lease or an expiry follows the clock (`useNowTicking`); what
+    // stamps a request reads it then (`useClock`). Reading the context directly is how a value
+    // read once ends up judging for hours.
+    files: ['src/{modules,investigation,components}/**/*.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            {
+              name: '@/app/time',
+              importNames: ['ClockContext'],
+              message:
+                'Use useNowTicking() for an age or an expiry, useClock() to stamp a request.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     files: ['**/*.test.{ts,tsx}', 'src/test/**'],
     rules: {
       '@typescript-eslint/no-non-null-assertion': 'off',

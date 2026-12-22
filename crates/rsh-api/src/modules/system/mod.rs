@@ -173,13 +173,13 @@ pub fn register(r: &mut Registrar) {
                  it with an API key (`Authorization: Bearer rshk_…`). `/healthz` and `/readyz` \
                  stay public.",
         )
-            .ok_media(
-                200,
-                "text/plain; version=0.0.4",
-                None,
-                "Prometheus exposition format 0.0.4.",
-            )
-            .no_audit(),
+        .ok_media(
+            200,
+            "text/plain; version=0.0.4",
+            None,
+            "Prometheus exposition format 0.0.4.",
+        )
+        .no_audit(),
         metrics,
     );
     r.add(
@@ -191,7 +191,9 @@ pub fn register(r: &mut Registrar) {
     r.add(
         Op::get("/api/v1/auth/config", "getAuthConfig", Access::Public)
             .summary("Sign-in discovery")
-            .describe("How the console and the command line obtain tokens. There is no password login.")
+            .describe(
+                "How the console and the command line obtain tokens. There is no password login.",
+            )
             .ok::<AuthConfig>(200, "Sign-in configuration."),
         auth_config,
     );
@@ -208,10 +210,14 @@ pub fn register(r: &mut Registrar) {
         roles,
     );
     r.add(
-        Op::get("/api/v1/fields/{operation_id}", "getListFields", Access::Authenticated)
-            .summary("Field catalog of a list endpoint (for `q`, `sort` and exports)")
-            .path_param::<String>("operation_id", "Operation id of a list endpoint.")
-            .ok::<FieldCatalog>(200, "The catalog."),
+        Op::get(
+            "/api/v1/fields/{operation_id}",
+            "getListFields",
+            Access::Authenticated,
+        )
+        .summary("Field catalog of a list endpoint (for `q`, `sort` and exports)")
+        .path_param::<String>("operation_id", "Operation id of a list endpoint.")
+        .ok::<FieldCatalog>(200, "The catalog."),
         fields,
     );
 }
@@ -239,7 +245,11 @@ async fn ready(State(state): State<AppState>) -> Response {
     if let Some(probe) = state.port::<dyn ReadinessProbe>() {
         checks.extend(probe.checks().await);
     }
-    let failing: Vec<&str> = checks.iter().filter(|c| !c.ok).map(|c| c.name.as_str()).collect();
+    let failing: Vec<&str> = checks
+        .iter()
+        .filter(|c| !c.ok)
+        .map(|c| c.name.as_str())
+        .collect();
     if !failing.is_empty() {
         return ApiError::unavailable()
             .detail(format!("not ready: {}", failing.join(", ")))
@@ -254,8 +264,10 @@ async fn ready(State(state): State<AppState>) -> Response {
 
 async fn openapi(State(state): State<AppState>) -> Response {
     let mut resp = Json(state.contract().clone()).into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
     resp
 }
 
@@ -263,10 +275,16 @@ async fn auth_config(State(state): State<AppState>) -> Json<AuthConfig> {
     let oidc = state.authn().oidc().map(|o| o.config().clone());
     Json(AuthConfig {
         discovery_url: oidc.as_ref().map(|c| {
-            format!("{}/.well-known/openid-configuration", c.issuer.trim_end_matches('/'))
+            format!(
+                "{}/.well-known/openid-configuration",
+                c.issuer.trim_end_matches('/')
+            )
         }),
         issuer: oidc.as_ref().map(|c| c.issuer.clone()),
-        audiences: oidc.as_ref().map(|c| c.audiences.clone()).unwrap_or_default(),
+        audiences: oidc
+            .as_ref()
+            .map(|c| c.audiences.clone())
+            .unwrap_or_default(),
         console_client_id: oidc.as_ref().and_then(|c| c.console_client_id.clone()),
         cli_client_id: oidc.as_ref().and_then(|c| c.cli_client_id.clone()),
         scopes: oidc.as_ref().map(|c| c.scopes.clone()).unwrap_or_default(),
@@ -298,7 +316,13 @@ async fn whoami(ctx: Ctx) -> Result<Json<WhoAmI>, ApiError> {
     let mut grants = Vec::new();
     if p.is_human() {
         for (perm, _) in crate::authz::MATRIX {
-            if let Ok(Some(g)) = ctx.state.authz().grants().active(&p.id, *perm, ctx.now()).await {
+            if let Ok(Some(g)) = ctx
+                .state
+                .authz()
+                .grants()
+                .active(&p.id, *perm, ctx.now())
+                .await
+            {
                 grants.push(g);
             }
         }
@@ -334,7 +358,10 @@ async fn fields(ctx: Ctx, ApiPath(op_id): ApiPath<String>) -> Result<Json<FieldC
         operation_id: op.id.to_owned(),
         fields: set.fields.clone(),
         default_sort: spec.default_sort.to_owned(),
-        time_field: set.time_field.and_then(|i| set.at(i)).map(|f| f.name.clone()),
+        time_field: set
+            .time_field
+            .and_then(|i| set.at(i))
+            .map(|f| f.name.clone()),
     }))
 }
 

@@ -21,6 +21,7 @@ import {
   TextInput,
   useToast,
   failureTitle,
+  NotConfiguredNotice,
 } from '@/components';
 import { CADENCES, REPORT_FORMATS, REPORT_KINDS, WEEKDAYS } from './catalog';
 import { useCreateSchedule, useDeleteSchedule, useReplaceSchedule } from './data';
@@ -172,6 +173,7 @@ export function NewScheduleDialog({
           void submit();
         }}
       >
+        <NotConfiguredNotice operation={operation} variant="recipients" />
         {error !== null && Object.keys(errors).length === 0 && (
           <Banner tone="danger" label={failureTitle(error, 'Schedule refused')}>
             {describeError(error)}

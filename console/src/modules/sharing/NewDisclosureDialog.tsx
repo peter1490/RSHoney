@@ -19,6 +19,7 @@ import { useCreateDisclosure } from './data';
 import { RECIPIENT_KIND_LABEL } from './ui';
 import styles from './sharing.module.css';
 import { fieldErrorsOf } from '@/api';
+import { useClock } from '@/app/time';
 
 const lines = (s: string) =>
   s
@@ -38,15 +39,14 @@ export interface DisclosurePrefill {
  */
 export function NewDisclosureDialog({
   prefill,
-  now,
   onClose,
   onCreated,
 }: {
   prefill: DisclosurePrefill;
-  now: number;
   onClose: () => void;
   onCreated: (id: string) => void;
 }) {
+  const clock = useClock();
   const create = useCreateDisclosure();
   const fallback = useApprovalFallback('intel.disclosure');
   const toast = useToast();
@@ -59,7 +59,7 @@ export function NewDisclosureDialog({
   const [protocol, setProtocol] = useState('http');
   const [summary, setSummary] = useState('');
   const [labResult, setLabResult] = useState('');
-  const [firstSeen, setFirstSeen] = useState(new Date(now).toISOString());
+  const [firstSeen, setFirstSeen] = useState(() => new Date(clock()).toISOString());
   const [contact, setContact] = useState('');
   const [reason, setReason] = useState('');
   const [affected, setAffected] = useState('');

@@ -359,8 +359,9 @@ Nothing here is calibrated on real traffic.
   priors would help.
 * Count-Min sizing is the operator's job (width ≥ 10× the distinct values expected). The
   store is snapshot plus journal, not a random-access state store; one engine per process.
-* Consumers: `campaign_split` is not handled by rsh-workers, rsh-store, rsh-api or the console
-  yet (see "`campaign_split`: what a consumer must do").
+* Consumers: rsh-workers applies `campaign_split` and merges to the stored campaigns and their
+  members (its README). No alias from an absorbed identifier to the campaign that took it in is
+  stored, and rsh-api and the console show only what is stored.
 * `rsh-base` is untouched.
 
 ## Tests

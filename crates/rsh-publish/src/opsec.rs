@@ -364,6 +364,71 @@ mod tests {
     }
 
     #[test]
+    fn a_sensor_is_found_in_base64_and_hexadecimal_text() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+
+        let mut p = OpsecPolicy::none();
+        p.sensor_networks = vec![Cidr::parse("198.51.100.10").unwrap()];
+        p.sensitive_strings = vec!["edge-fw-01".into()];
+        let f = p.compile();
+
+        // An NTLM challenge names its server in UTF-16LE, after bytes that say nothing.
+        let mut ntlm = b"NTLMSSP\0\x02\0\0\0\x14\0\x14\0\x38\0\0\0\x05\x82\x8a\xa2".to_vec();
+        ntlm.extend("EDGE-FW-01".encode_utf16().flat_map(u16::to_le_bytes));
+        let ntlm = STANDARD.encode(&ntlm);
+        // The same inside a GSS-API wrapping, as `Negotiate` sends it.
+        let mut spnego = b"\x60\x58\x06\x06\x2b\x06\x01\x05\x05\x02\xa0".to_vec();
+        spnego.extend_from_slice(b"NTLMSSP\0\x01\0\0\0edge-fw-01");
+        let basic = STANDARD.encode("admin:pw@198.51.100.10");
+        let plain = STANDARD_NO_PAD.encode("\0edge-fw-01\0secret");
+        for (text, expected) in [
+            (format!("NTLM {ntlm}"), "NTLM [redacted]".to_owned()),
+            (
+                format!("WWW-Authenticate: Negotiate {}", STANDARD.encode(&spnego)),
+                "WWW-Authenticate: Negotiate [redacted]".to_owned(),
+            ),
+            (format!("Basic {basic}"), "Basic [redacted]".to_owned()),
+            (
+                format!("AUTH PLAIN {plain}"),
+                "AUTH PLAIN [redacted]".to_owned(),
+            ),
+            (format!("334 {basic}\r\n"), "334 [redacted]\r\n".to_owned()),
+            // A message after a slash of a path is read from where it starts.
+            (format!("/sso/{ntlm}"), "/sso/[redacted]".to_owned()),
+            // Percent-encoded, as a query string carries it.
+            (
+                format!("h={}", basic.replace('=', "%3D")),
+                "h=[redacted]".to_owned(),
+            ),
+            ("656467652d66772d3031".to_owned(), "[redacted]".to_owned()),
+            (
+                "data: 45 44 47 45 2D 46 57 2D 30 31.".to_owned(),
+                "data: [redacted].".to_owned(),
+            ),
+            (
+                "65:64:67:65:2d:66:77:2d:30:31".to_owned(),
+                "[redacted]".to_owned(),
+            ),
+            (
+                "0x3139382e35312e3130302e3130".to_owned(),
+                "0x[redacted]".to_owned(),
+            ),
+        ] {
+            assert_eq!(f.scrub(&text), expected, "{text}");
+        }
+        // Nothing protected inside: not a byte changes.
+        for text in [
+            format!("Basic {}", STANDARD.encode("admin:hunter2")),
+            "d41d8cd98f00b204e9800998ecf8427e".to_owned(),
+            "/remote/logincheck?session=QWxhZGRpbjpvcGVuIHNlc2FtZQ==".to_owned(),
+            "de ad be ef 00 11".to_owned(),
+        ] {
+            assert_eq!(f.scrub(&text), text);
+        }
+    }
+
+    #[test]
     fn a_sensor_is_found_however_its_address_or_name_is_written() {
         let mut p = OpsecPolicy::none();
         p.sensor_networks = vec![

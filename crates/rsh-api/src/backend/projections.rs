@@ -8,6 +8,7 @@
 //! | `ApiKeyRecord` | `api_keys` | `prefix` = key id, `key_hash` = hex SHA-256, `scopes` = roles, owner → `users` |
 //! | `Grant` (named grant) | `named_grants` | active grants only (revoked → row removed); one row per (user, permission): a second concurrent grant for the same pair stays in the API record only |
 //! | `ApprovalRequest` | `approvals` | `payload` = the full API request; `executing`/`executed`/`failed` are stored as `approved` (the decision), the execution state is in `payload` |
+//! | `Placement` | `settings` | one row per token, `placement-of/<token uuid>`: where it was planted, for the pipeline's trip writer (`rsh-workers`, `sinks/store/derived.rs`) |
 //!
 //! Principals become `users` rows (`username` = principal id, `auth_provider = rsh-api`),
 //! created in the same change set the first time they are referenced.
@@ -15,19 +16,22 @@
 use rsh_base::BoxFuture;
 use rsh_core::ids::Id;
 use rsh_store::state::model::{
-    ApiKey, Approval, ApprovalStatus as SApproval, Honeytoken as TokenRow, NamedGrant,
+    ApiKey, Approval, ApprovalStatus as SApproval, Honeytoken as TokenRow, NamedGrant, Setting,
     TokenState as STokenState, kind as sk,
 };
 use rsh_store::state::value::SqlValue;
 use rsh_store::state::{Cond, Entity, ListQuery as StateQuery, Op, TableSpec};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::clean_text;
-use super::docs::{Projection, Projector};
+use super::docs::{Projection, Projector, side_row_id};
+use super::{clean_json, clean_text};
 use crate::auth::apikey::ApiKeyRecord;
 use crate::authz::approvals::{ApprovalRequest, ApprovalStatus};
 use crate::authz::grants::Grant;
-use crate::modules::honeytokens::model::{StoredHoneytoken, TokenState};
+use crate::modules::honeytokens::model::{
+    Placement, PlacementMethod, StoredHoneytoken, TokenState,
+};
 
 type R<T> = Result<T, rsh_store::StoreError>;
 
@@ -273,6 +277,76 @@ impl Projection<StoredHoneytoken> for HoneytokenProjection {
                 .filter(|r| r.meta.deleted_at.is_none())
                 .map(|r| r.meta.revision);
             Ok(vec![upsert(TokenRow::TABLE, revision, &record)])
+        })
+    }
+}
+
+/// Key prefix of the placement index rows: `placement-of/<token uuid>`.
+pub const PLACEMENT_INDEX: &str = "placement-of/";
+/// Most placements listed for a token in its index row.
+pub const MAX_INDEXED_PLACEMENTS: usize = 16;
+
+/// Where a token was planted, as the pipeline reads it.
+#[derive(Default, Serialize, Deserialize)]
+struct PlacementIndex {
+    placements: Vec<IndexedPlacement>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct IndexedPlacement {
+    placement_id: String,
+    decoy_id: Option<String>,
+    location: String,
+    method: PlacementMethod,
+    session_id: Option<String>,
+}
+
+/// `Placement` → its token's index row in `settings` (never the token value: a placement
+/// holds none). Placements are not deleted, so nothing leaves the index.
+pub struct PlacementProjection;
+
+impl Projection<Placement> for PlacementProjection {
+    fn ops<'a>(
+        &'a self,
+        p: &'a Projector<'a>,
+        _key: &'a str,
+        value: Option<&'a Placement>,
+    ) -> BoxFuture<'a, R<Vec<Op>>> {
+        Box::pin(async move {
+            let Some(v) = value else {
+                return Ok(Vec::new());
+            };
+            let token = v.token_id.uuid().to_string();
+            let uuid = side_row_id("placement-of", &token);
+            let id = Id::<sk::Setting>::from_uuid(uuid).map_err(integrity)?;
+            let existing = p.row(Setting::TABLE, uuid).await?;
+            let mut index: PlacementIndex = existing
+                .as_ref()
+                .and_then(|r| Setting::from_row(id, r.values.clone()).ok())
+                .and_then(|s| serde_json::from_value(s.value).ok())
+                .unwrap_or_default();
+            let placement_id = v.id.to_string();
+            index.placements.retain(|x| x.placement_id != placement_id);
+            if index.placements.len() < MAX_INDEXED_PLACEMENTS {
+                index.placements.push(IndexedPlacement {
+                    placement_id,
+                    decoy_id: v.decoy_id.map(|d| d.to_string()),
+                    location: clean_text(&v.location, 512),
+                    method: v.method,
+                    session_id: v.session_id.map(|s| s.to_string()),
+                });
+            } else {
+                index.truncated = true;
+            }
+            let record = Setting {
+                id,
+                key: format!("{PLACEMENT_INDEX}{token}"),
+                value: clean_json(serde_json::to_value(&index).map_err(integrity)?),
+            };
+            let revision = existing.map(|r| r.meta.revision);
+            Ok(vec![upsert(Setting::TABLE, revision, &record)])
         })
     }
 }

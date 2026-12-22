@@ -5,12 +5,12 @@
  * errors, table, "load more") and the status of a detection job.
  */
 
-import { useEffect, useEffectEvent, useState } from 'react';
+import { useEffect, useEffectEvent } from 'react';
 import { NavLink, useLocation } from 'react-router';
 import { isApiError } from '@/api';
 import type * as S from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { Badge, ErrorState, describeError, type BadgeTone } from '@/components';
+import { Badge, Banner, ErrorState, describeError, type BadgeTone } from '@/components';
 import { EntityLink, QueryBar } from '@/investigation';
 import type { FieldDescriptor } from '@/lib/query';
 import { formatInt, formatTimestamp } from '@/lib/format';
@@ -261,12 +261,6 @@ export function JobStatus({
   );
 }
 
-/** Today in milliseconds, frozen for the life of a dialog (for default dates). */
-export function useFrozenNow(now: number): number {
-  const [at] = useState(now);
-  return at;
-}
-
 /** Closes a dialog when the object it edits disappears (404 after a delete elsewhere). */
 export function useCloseOnGone(error: unknown, onClose: () => void) {
   const gone = isApiError(error) && error.isNotFound;
@@ -296,4 +290,90 @@ export function splitList(text: string): string[] {
     .split(/[\n,]/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+/** The server's refusal of the whole configuration, which every record it serves carries. */
+export function refusedIn(rows: readonly object[]): string | null {
+  for (const row of rows) {
+    const refused = (row as { refused?: unknown }).refused;
+    if (typeof refused === 'string' && refused) return refused;
+  }
+  return null;
+}
+
+/**
+ * What a change reports of itself. While the engines refuse the configuration it is no plain
+ * success: saved here, and not what they run.
+ */
+export function writeToast(title: string, refused: string | null | undefined) {
+  if (!refused) return { title, tone: 'success' as const };
+  return {
+    title,
+    description:
+      'The alert engines were refusing the configuration: until they take it, this change is not in force, and what was removed or disabled may still act.',
+    tone: 'warning' as const,
+    durationMs: 0,
+  };
+}
+
+/**
+ * One banner for the page: the engines refuse what the console holds. The record it names is at
+ * fault, not necessarily the one on screen.
+ */
+export function RefusedBanner({ refused }: { refused: string | null | undefined }) {
+  if (!refused) return null;
+  return (
+    <Banner tone="danger" label="Configuration refused">
+      <span>
+        <strong>The alert engines refuse the configuration.</strong> Until the record they name is
+        fixed or deleted, they keep the last one they took. What was added or enabled since may not
+        run. What was disabled or deleted since may still act: a removed suppression can still hide
+        alerts.
+      </span>
+      <span className="mono">{refused}</span>
+    </Banner>
+  );
+}
+
+/**
+ * Whether a record is meant to act, and what stands in its way. Only a record that nothing is
+ * known against is shown in the colour of one that acts.
+ */
+export function StateBadge({
+  enabled,
+  refused,
+  running,
+  expired,
+  silences,
+}: {
+  enabled: boolean;
+  /** The engines refuse the configuration: it may not be in force. */
+  refused?: boolean;
+  /** Whether the engine reports that it runs this revision (alert rules only). */
+  running?: boolean;
+  expired?: boolean;
+  /** Disabled, the record takes something away: a destination that then gets nothing. */
+  silences?: boolean;
+}) {
+  // An engine that reports it runs this revision has it, whatever it refused since.
+  const doubtful = refused && running !== true;
+  if (!enabled) {
+    if (doubtful)
+      return (
+        <Badge tone="neutral" title="The engines refuse the configuration: it may still act">
+          Disabled (stored)
+        </Badge>
+      );
+    if (silences) return <Badge tone="warning">Disabled: destination silenced</Badge>;
+    return <Badge tone="neutral">Disabled</Badge>;
+  }
+  if (expired) return <Badge tone="neutral">Enabled, expired</Badge>;
+  if (running === false) return <Badge tone="warning">Enabled, not running</Badge>;
+  if (doubtful)
+    return (
+      <Badge tone="neutral" title="The engines refuse the configuration: it may not be applied">
+        Enabled (stored)
+      </Badge>
+    );
+  return <Badge tone="success">Enabled</Badge>;
 }

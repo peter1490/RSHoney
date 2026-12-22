@@ -431,6 +431,10 @@ pub struct Alert {
     pub dedup_values: Vec<String>,
     /// Lifecycle state.
     pub status: AlertStatus,
+    /// The latest firing is covered by a silent mute: the alert is kept and nobody is
+    /// notified of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silenced: bool,
     /// Processing time of opening.
     pub opened_at: Timestamp,
     /// Processing time of the latest firing.
@@ -441,12 +445,21 @@ pub struct Alert {
     /// Why it closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_reason: Option<CloseReason>,
-    /// Notifications sent so far (opening counts as the first).
+    /// Notifications sent so far (opening counts as the first; 0 while every firing was
+    /// silently muted).
     pub notifications: u32,
-    /// Processing time of the latest notification.
+    /// Processing time of the latest notification (of the opening when there was none).
     pub last_notified_at: Timestamp,
     /// Firings merged since the latest notification.
     pub pending_firings: u64,
+    /// One of them is covered by no silent mute: it is still owed a re-notification,
+    /// whatever covered the latest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_pending: bool,
+    /// Processing time of the latest firing no silent mute covered. While it is recent the
+    /// alert speaks for its activity in an exclusive group, whatever covered the latest one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmuted_at: Option<Timestamp>,
     /// The previous alert with the same key, when this one re-opened a closed problem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_alert: Option<String>,

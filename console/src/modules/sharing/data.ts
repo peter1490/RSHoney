@@ -275,3 +275,22 @@ export function usePackageFileDownload() {
   return (sha256: string, fileName: string) =>
     download('downloadObject', { path: { sha256 } }, fileName);
 }
+
+// --- What the workers cannot read ------------------------------------------------------------
+
+/**
+ * Why the workers hold values back from their feeds (`refused`, on every entry and feed). Read
+ * from the lists as a whole and not from the rows on screen: those say nothing once a query
+ * matches none or the last entry is removed. One row is enough; the feeds are read only when the
+ * allow-list is empty.
+ */
+export function useListsRefusal(): string | null {
+  const args = { query: { limit: 1 } };
+  const live = { staleTime: 0, refetchInterval: 15_000 };
+  const entries = useApiQuery('listAllowEntries', args, live);
+  const feeds = useApiQuery('listFeeds', args, {
+    ...live,
+    enabled: entries.data?.items.length === 0,
+  });
+  return entries.data?.items[0]?.refused ?? feeds.data?.items[0]?.refused ?? null;
+}

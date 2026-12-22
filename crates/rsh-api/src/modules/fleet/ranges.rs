@@ -34,7 +34,13 @@ async fn record(ctx: &Ctx) -> Result<Option<Versioned<InternalRanges>>, ApiError
 pub async fn internal_ranges(ctx: &Ctx) -> Result<Vec<IpNet>, ApiError> {
     Ok(record(ctx)
         .await?
-        .map(|r| r.value.ranges.iter().filter_map(|t| t.parse().ok()).collect())
+        .map(|r| {
+            r.value
+                .ranges
+                .iter()
+                .filter_map(|t| t.parse().ok())
+                .collect()
+        })
         .unwrap_or_default())
 }
 

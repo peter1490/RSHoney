@@ -228,6 +228,15 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
   address does not hide it. A network written with its length (`/24` to `/31`, `/64` to `/127`)
   is replaced when it holds a protected address. Escaping is undone at most
   `MAX_DECODE_PASSES` (3) times.
+- **Encoded text.** Base64 (the NTLM and SPNEGO messages and Basic credentials of HTTP headers
+  and mail logins, padded or not) and hexadecimal text (digits together, or bytes a blank or a
+  colon apart) are decoded once and read the same way, UTF-16LE included. A finding replaces
+  the whole encoded run. A run of either with nothing protected inside is left as it is.
+  Decoded bytes are read stretch by stretch, so a name with accents keeps them whatever bytes
+  that are no text stand around it.
+  An NTLM message is also read from where its marker stands inside a run, once for each of the
+  four alignments, so the work grows with the length of the text and not with the number of
+  markers in it.
 - **Wide networks.** An address with fewer than four numbers, one integer, 32 hexadecimal
   digits and octets in reverse order are also how versions, sizes, digests and other hosts are
   written. They count for a protected host and for a network of `/24` or longer (`/64` in
@@ -329,9 +338,8 @@ Nothing has been checked against a real product. In particular, these are **assu
   would, not by killing one. The engine's queues are in memory: queued and re-queued items do
   not survive a crash (use `delivery::outbox` for that). A database-backed store for many nodes
   belongs to the integration crate.
-- **The spelling reader** does not undo base64 (an NTLM message in an HTTP header or a mail
-  login carries the decoy's names that way), hexadecimal text, UTF-16BE or compressed bodies,
-  does not know a range of addresses (`10.0.0.1-20`), does not join a value split over several
+- **The spelling reader** does not undo base64 broken into lines (MIME bodies) or in the URL
+  alphabet, base64 or hexadecimal encoded twice, UTF-16BE or compressed bodies, does not know a range of addresses (`10.0.0.1-20`), does not join a value split over several
   fields or across blanks, and does not know a name's other forms (punycode, an abbreviation,
   a part of it).
 - **Engine time.** The engine waits on tokio time while lanes read `Env::monotonic`, because

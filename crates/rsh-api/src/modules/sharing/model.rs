@@ -8,10 +8,10 @@ use rsh_core::{SessionId, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub use crate::modules::artifacts::model::Tlp;
 use crate::ids::{AllowEntryId, DisclosureId, FeedId, NoveltyCandidateId};
 use crate::list::FieldSet;
 use crate::macros::api_enum;
+pub use crate::modules::artifacts::model::Tlp;
 
 api_enum! {
     /// What a feed is for.

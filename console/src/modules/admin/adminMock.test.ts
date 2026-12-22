@@ -27,8 +27,9 @@ describe('admin mock', () => {
     const mine = Object.entries(OPERATIONS)
       .filter(([, o]) => o.module === 'admin' || o.module === 'approvals')
       .map(([id]) => id);
-    // 40, the pipeline maintenance (rebuildRollups, listQuarantines) and resealSecrets.
-    expect(mine).toHaveLength(43);
+    // 40, the pipeline maintenance (rebuildRollups, listQuarantines), resealSecrets,
+    // previewRetention and resetAuditForwarding.
+    expect(mine).toHaveLength(45);
     expect(mine).toEqual(
       expect.arrayContaining(['rebuildRollups', 'listQuarantines', 'resealSecrets']),
     );

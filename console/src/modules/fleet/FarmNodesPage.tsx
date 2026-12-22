@@ -1,9 +1,12 @@
 import { useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
-import type { FarmNode, NodeState, FarmNodeView } from '@/api/schemas';
+import { isApiError } from '@/api';
+import type { FarmNode, FarmNodeView, NodeHealth, NodeState } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useOperationAccess } from '@/auth';
 import {
+  Badge,
+  Banner,
   Button,
   Card,
   ChangeError,
@@ -36,8 +39,9 @@ import {
 import { parseLabels } from './DecoyEditDialog';
 import { FleetListView, useFleetListState } from './FleetList';
 import { CredentialList, IssueFarmNodeCredential } from './NodeCredentials';
+import { KillListBanner, LeavingStanding, NodeContentDetail } from './NodeContent';
 import { FleetNav, NodeHealthBadge, NodeStateBadge, styles } from './ui';
-import { NODE_STATES, NODE_STATE_LABEL } from './vocab';
+import { LEAVING_UNTIL, NODE_STATES, NODE_STATE_LABEL } from './vocab';
 import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'name', desc: false };
@@ -187,7 +191,17 @@ function FarmNodeDialog({
         current && etag
           ? await replace.mutateAsync({ path: { id: current.id }, body, ifMatch: etag })
           : await create.mutateAsync({ body });
-      toast.show({ title: `${body.name} saved`, tone: 'success' });
+      if (current && spec && spec.state !== body.state)
+        toast.show({
+          title: `${body.name} saved`,
+          description:
+            body.state === 'retired'
+              ? `A node that used a credential is told to stop. ${LEAVING_UNTIL}`
+              : 'A change of state is published at once, and this answer does not say whether that worked. Fleet health shows what the node applied.',
+          tone: 'warning',
+          durationMs: 0,
+        });
+      else toast.show({ title: `${body.name} saved`, tone: 'success' });
       onClose();
       onSaved?.(res.body);
     } catch {
@@ -282,22 +296,60 @@ export function FarmNodePage() {
   ];
   const node = resource.data?.body ?? null;
   const etag = resource.data?.etag ?? node?.meta.etag ?? '';
-  if (resource.isPending)
+  const named = health.data?.nodes.filter((x) => x.kind === 'farm_node' && x.id === id) ?? [];
+  const h = named.find((x) => !x.leaving);
+  const going = named.filter((x) => x.leaving);
+  // A node just deleted is looked for again before anything is said of its machine.
+  if (resource.isPending || (!node && going.length === 0 && health.isFetching))
     return (
       <Page>
         <PageHeader title="Farm node" breadcrumbs={crumbs} />
         <Skeleton height={300} />
       </Page>
     );
-  if (!node)
+  if (!node) {
+    const deleted = isApiError(resource.error) && resource.error.status === 404;
+    if (deleted && going.length > 0)
+      return (
+        <Page>
+          <PageHeader
+            title={id}
+            breadcrumbs={[...crumbs, { label: id }]}
+            meta={<Badge tone="danger">Leaving</Badge>}
+          />
+          <FleetNav />
+          {going.map((g, i) => (
+            <LeavingCards key={i} node={g} />
+          ))}
+          <Card title="Credentials" subtitle="Bearer tokens the machine still holds">
+            <CredentialList q={`farm_node:${quoteValue(id)}`} />
+          </Card>
+        </Page>
+      );
+    // Without the health report, whether a removed machine still runs is not known.
+    if (deleted && (health.isError || !health.data))
+      return (
+        <Page>
+          <PageHeader title={id} breadcrumbs={[...crumbs, { label: id }]} />
+          <FleetNav />
+          <Banner tone="danger" label="Not known whether it still runs">
+            No farm node is registered under this name. The fleet health could not be read, so
+            whether a machine removed under it still runs is not known.
+          </Banner>
+          <ErrorState error={health.error} onRetry={() => void health.refetch()} compact />
+          <Card title="Credentials" subtitle="Bearer tokens the machine may still hold">
+            <CredentialList q={`farm_node:${quoteValue(id)}`} />
+          </Card>
+        </Page>
+      );
     return (
       <Page>
         <PageHeader title="Farm node" breadcrumbs={[...crumbs, { label: id }]} />
         <ErrorState error={resource.error} onRetry={() => void resource.refetch()} />
       </Page>
     );
+  }
   const n = node.spec;
-  const h = health.data?.nodes.find((x) => x.kind === 'farm_node' && x.id === node.id);
   return (
     <Page>
       <PageHeader
@@ -307,6 +359,7 @@ export function FarmNodePage() {
           <>
             <NodeStateBadge state={n.state} />
             {h && <NodeHealthBadge status={h.status} />}
+            {going.length > 0 && <Badge tone="danger">Leaving</Badge>}
           </>
         }
         actions={
@@ -333,6 +386,10 @@ export function FarmNodePage() {
         }
       />
       <FleetNav />
+      <KillListBanner name={n.name} reasons={h?.reasons ?? []} />
+      {going.map((g, i) => (
+        <LeavingCards key={i} node={g} />
+      ))}
       <div className={styles.grid2}>
         <Card title="Farm node">
           <KeyValues
@@ -369,14 +426,32 @@ export function FarmNodePage() {
                     : '—',
                 ],
                 ['Sessions in progress', formatInt(h.telemetry?.active_sessions ?? 0)],
-                ['Why', h.reasons.join('; ') || '—'],
+                [
+                  'Why',
+                  h.reasons.length === 0 ? (
+                    '—'
+                  ) : (
+                    <ul key="why" className={styles.list} aria-label="Why">
+                      {h.reasons.map((r, i) => (
+                        <li key={i}>{r}</li>
+                      ))}
+                    </ul>
+                  ),
+                ],
               ]}
             />
+          ) : health.isError ? (
+            <ErrorState error={health.error} onRetry={() => void health.refetch()} compact />
           ) : (
             <p className={styles.muted}>Not in the health report.</p>
           )}
         </Card>
       </div>
+      {h && (
+        <Card title="What the node says it runs">
+          <NodeContentDetail node={h} />
+        </Card>
+      )}
       <Card title="Credentials" subtitle="Bearer tokens the node pulls its documents with">
         <div className={styles.stack}>
           <IssueFarmNodeCredential name={node.id} />
@@ -396,11 +471,16 @@ export function FarmNodePage() {
       {open === 'delete' && (
         <ConfirmDialog
           title={`Delete ${n.name}`}
-          description="Twins it hosts are lost; retire or drain it first."
+          description={`A node that used a credential is told to stop first. ${LEAVING_UNTIL} One that never answers keeps its credential until that expires or is revoked. Twins it hosts are lost: retire or drain it first.`}
           confirmLabel="Delete"
           onConfirm={async () => {
             await remove.mutateAsync({ path: { id: node.id }, ifMatch: etag });
-            toast.show({ title: `${n.name} deleted`, tone: 'success' });
+            toast.show({
+              title: `${n.name} deleted`,
+              description: `Its machine may still run. ${LEAVING_UNTIL}`,
+              tone: 'warning',
+              durationMs: 0,
+            });
             navigate(link(paths.farmNodes));
           }}
           onClose={() => setOpen(null)}
@@ -408,5 +488,19 @@ export function FarmNodePage() {
         />
       )}
     </Page>
+  );
+}
+
+/** A leaving machine of this name: what it is awaited for, and what it last said it ran. */
+function LeavingCards({ node }: { node: NodeHealth }) {
+  return (
+    <>
+      <Card title="Leaving" subtitle="Deleted or retired; its machine may still run">
+        <LeavingStanding node={node} />
+      </Card>
+      <Card title="What the leaving machine last said it ran">
+        <NodeContentDetail node={node} />
+      </Card>
+    </>
   );
 }

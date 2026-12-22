@@ -47,6 +47,7 @@ export { CopyButton } from './CopyButton';
 export { Banner } from './Banner';
 export type { BannerProps } from './Banner';
 export { ChangeError, FieldErrors } from './ChangeError';
+export { CUT_ALERT_RULE, coverageSentence, SessionCoverageNote } from './SessionCoverage';
 export type { ChangeErrorProps, FieldErrorsProps } from './ChangeError';
 export { ConfirmDialog } from './ConfirmDialog';
 export type { ConfirmDialogProps } from './ConfirmDialog';

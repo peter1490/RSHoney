@@ -60,6 +60,10 @@ fn map() -> RowMap {
 
 /// The API's view of a details row.
 pub(crate) fn to_api(d: &AlertDetails) -> Alert {
+    // A row from before the cut was recorded is taken for cut when its list is long enough.
+    let cut = d
+        .sessions_cut
+        .unwrap_or(d.sessions.len() >= rsh_store::jobs::UNRECORDED_CUT);
     Alert {
         id: d.id,
         title: d.title.clone(),
@@ -72,6 +76,11 @@ pub(crate) fn to_api(d: &AlertDetails) -> Alert {
             .iter()
             .filter_map(|s| s.parse::<SessionId>().ok())
             .collect(),
+        sessions_total: d
+            .sessions_total
+            .filter(|_| cut)
+            .and_then(|t| u64::try_from(t).ok()),
+        sessions_cut: cut.then_some(true),
         decoy_id: d.decoy_id.clone(),
         source_ip: d.source_ip,
         actor_id: d
@@ -134,6 +143,8 @@ fn merged(a: &Alert, cur: Option<&AlertDetails>) -> AlertDetails {
         close_comment: None,
         case_id: None,
         suppressed_by: None,
+        sessions_total: None,
+        sessions_cut: None,
     });
     AlertDetails {
         rule: a.rule.as_deref().map(clean).unwrap_or(base.rule.clone()),
