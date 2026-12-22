@@ -1,6 +1,7 @@
 //! Validation of network path names and Windows wildcard matching.
 
 use crate::fs::SmbPath;
+use crate::persona::PathLimitsPersona;
 
 /// Why a name was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,14 +12,50 @@ pub(crate) enum NameError {
     NameInvalid,
     /// `.` or `..` component.
     SyntaxBad,
+    /// A `.` component with more of the path behind it, or a parent longer than a path may be.
+    PathNotFound,
     /// Named alternate data stream (not served), or a stream type that is not data.
     StreamNotFound,
 }
 
 /// Largest number of UTF-16 code units in one component.
 const MAX_COMPONENT: usize = 255;
-/// Largest number of components.
+/// Largest number of components, when no persona bounds a path's length (see [`within`]).
 const MAX_DEPTH: usize = 128;
+/// Largest number of components read from any name; no `CREATE` can hold as many.
+const MAX_PARTS: usize = 32_768;
+
+/// `parsed`, refused when it is longer than the persona's names may be. With `limits` their
+/// bytes bound the depth of a path; without, its components do.
+pub(crate) fn within(
+    parsed: Result<SmbPath, NameError>,
+    limits: Option<PathLimitsPersona>,
+) -> Result<SmbPath, NameError> {
+    let path = parsed?;
+    let Some(limits) = limits else {
+        if path.components().len() > MAX_DEPTH {
+            return Err(NameError::NameInvalid);
+        }
+        return Ok(path);
+    };
+    let Some((leaf, parents)) = path.components().split_last() else {
+        return Ok(path);
+    };
+    // The parent's components and the separators between them.
+    let parent = parents
+        .iter()
+        .fold(parents.len().saturating_sub(1), |n, c| {
+            n.saturating_add(c.len())
+        });
+    if parent > limits.max_parent_bytes as usize {
+        return Err(NameError::PathNotFound);
+    }
+    let name = leaf.split(':').next().unwrap_or(leaf);
+    if name.len() > limits.max_name_bytes as usize {
+        return Err(NameError::NameInvalid);
+    }
+    Ok(path)
+}
 
 /// Whether `path` names an alternate data stream (its last component is `file:stream`; a
 /// colon appears in no other parsed name).
@@ -92,7 +129,7 @@ pub(crate) fn parse_create_name_with(name: &str, streams: bool) -> Result<SmbPat
         return Err(NameError::InvalidParameter);
     }
     let parts: Vec<&str> = name.split('\\').collect();
-    if parts.len() > MAX_DEPTH {
+    if parts.len() > MAX_PARTS {
         return Err(NameError::NameInvalid);
     }
     let last = parts.len().saturating_sub(1);
@@ -142,6 +179,36 @@ pub(crate) fn parse_create_name_with(name: &str, streams: bool) -> Result<SmbPat
     Ok(SmbPath::from_components(out))
 }
 
+/// [`parse_create_name_with`] as a POSIX server reads a name: `/` separates too, repeated and
+/// trailing separators count once, `..` removes the component before it and `.` is refused.
+pub(crate) fn resolve_create_name(name: &str, streams: bool) -> Result<SmbPath, NameError> {
+    let parts: Vec<&str> = name.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+    if parts.len() > MAX_PARTS {
+        return Err(NameError::NameInvalid);
+    }
+    let last = parts.len().saturating_sub(1);
+    let mut out: Vec<&str> = Vec::with_capacity(parts.len());
+    for (i, part) in parts.iter().enumerate() {
+        match *part {
+            "." if i == last => return Err(NameError::NameInvalid),
+            "." => return Err(NameError::PathNotFound),
+            ".." if out.pop().is_none() => return Err(NameError::SyntaxBad),
+            ".." => {}
+            part => out.push(part),
+        }
+    }
+    if name.starts_with(['\\', '/']) {
+        return Err(NameError::InvalidParameter);
+    }
+    let resolved = out.join("\\");
+    match parse_create_name_with(&resolved, streams) {
+        // Without streams a colon is one more forbidden character.
+        Err(NameError::StreamNotFound) if !streams => Err(NameError::NameInvalid),
+        Ok(_) if !streams && resolved.contains(':') => Err(NameError::NameInvalid),
+        other => other,
+    }
+}
+
 /// Most characters of a pattern that may match nothing (`<`, `>`, `"`): no name is longer, so
 /// a client that means something by them sends fewer.
 const MAX_SOFT: usize = MAX_COMPONENT;
@@ -159,8 +226,13 @@ pub(crate) struct Pattern {
 
 impl Pattern {
     pub(crate) fn new(pattern: &str) -> Self {
+        Self::with_star_dot_star(pattern, true)
+    }
+
+    /// With `all`, `*.*` matches every name; without it, only names with a period.
+    pub(crate) fn with_star_dot_star(pattern: &str, all: bool) -> Self {
         let mut chars: Vec<char> = pattern.chars().flat_map(char::to_uppercase).collect();
-        if chars == ['*', '.', '*'] {
+        if all && chars == ['*', '.', '*'] {
             chars.truncate(1);
         }
         chars.dedup_by(|a, b| *a == '*' && *b == '*');
@@ -291,6 +363,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn resolved_names() {
+        let ok = |n: &str| resolve_create_name(n, false).map(|p| p.to_string());
+        assert_eq!(ok("d\\\\f\\"), Ok("\\d\\f".to_owned()));
+        assert_eq!(ok("d/f"), Ok("\\d\\f".to_owned()));
+        assert_eq!(ok("d\\..\\f"), Ok("\\f".to_owned()));
+        assert_eq!(ok("d\\.."), Ok("\\".to_owned()));
+        assert_eq!(ok("."), Err(NameError::NameInvalid));
+        assert_eq!(ok(".\\f"), Err(NameError::PathNotFound));
+        assert_eq!(ok("..\\f"), Err(NameError::SyntaxBad));
+        assert_eq!(ok("\\."), Err(NameError::NameInvalid));
+        assert_eq!(ok("\\.."), Err(NameError::SyntaxBad));
+        assert_eq!(ok("\\f"), Err(NameError::InvalidParameter));
+        assert_eq!(ok("f::$DATA"), Err(NameError::NameInvalid));
+        assert_eq!(ok("f:s"), Err(NameError::NameInvalid));
+        assert_eq!(
+            resolve_create_name("f:s", true).map(|p| p.to_string()),
+            Ok("\\f:s".to_owned())
+        );
     }
 
     #[test]

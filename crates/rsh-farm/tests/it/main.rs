@@ -14,6 +14,7 @@ mod core_bus_contract;
 mod core_check;
 mod core_data_listener;
 mod core_datagram;
+mod core_delivery;
 mod core_handover;
 mod core_node_token;
 mod core_objects;
@@ -26,6 +27,7 @@ mod kill_switches;
 mod proptests;
 mod reconcile;
 mod safety;
+mod secrets_table;
 mod twin;
 
 // Service groups: each module starts with `#![cfg(feature = "svc-<group>")]`; its helpers are
@@ -40,21 +42,29 @@ mod svc_ftp;
 mod svc_ftp_captured;
 #[cfg(feature = "svc-ftp")]
 mod svc_ftp_support;
+mod svc_http;
+mod svc_ldap_captured;
 mod svc_mail;
 #[cfg(feature = "svc-mail")]
 mod svc_mail_support;
 mod svc_mysql;
+mod svc_mysql_captured;
 #[cfg(feature = "svc-mysql")]
 mod svc_mysql_support;
 mod svc_postgres;
+mod svc_postgres_captured;
 #[cfg(feature = "svc-postgres")]
 mod svc_postgres_support;
 mod svc_redis;
+mod svc_redis_captured;
 #[cfg(feature = "svc-redis")]
 mod svc_redis_support;
 mod svc_shell;
 #[cfg(feature = "svc-shell")]
 mod svc_shell_support;
+mod svc_smb_captured;
+mod svc_smtp_captured;
+mod svc_ssh_captured;
 mod svc_tds;
 #[cfg(feature = "svc-tds")]
 mod svc_tds_support;

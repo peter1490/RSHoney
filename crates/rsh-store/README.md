@@ -62,6 +62,9 @@ trait StateStoreExt { create, get, get_any, update(expected_revision), delete, r
 // Typed sorted reads: StateStoreExt::query_records::<E>(&RowQuery) -> SortedRecords<E>.
 // Op::RewriteHistory { table, id, revision, snapshot }: rewrites one history snapshot
 // (erasure only; audited by the caller).
+// Records rsh-api keeps in `settings` (key `api/<collection>/<key>`, ids in a range of each
+// collection): api_records(state, collection, max) -> Vec<ApiRecord>, all of them or an error;
+// api_collection_range(collection). Read by rsh-workers for the console's configuration.
 
 // Objects (rsh-core ObjectStore + ObjectStoreExt)
 let captures = S3ObjectStore::new(&cfg.s3, ObjectKind::Capture, env.clone())?;

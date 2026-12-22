@@ -20,6 +20,8 @@ export interface ReasonDialogProps {
   fieldErrors?: readonly FieldProblem[];
   /** A refusal that is not about a field (403, 409, 412), shown above the buttons. */
   error?: string | null;
+  /** Why it cannot be asked for (what the server said it has not configured). */
+  disabledReason?: string | null;
   onConfirm: (reason: string) => void;
   onClose: () => void;
   /** Bounds the API applies to the reason. */
@@ -42,6 +44,7 @@ export function ReasonDialog({
   busy,
   fieldErrors = [],
   error,
+  disabledReason,
   onConfirm,
   onClose,
   minReason = 1,
@@ -49,7 +52,7 @@ export function ReasonDialog({
 }: ReasonDialogProps) {
   const [reason, setReason] = useState('');
   const trimmed = reason.trim();
-  const ok = ready && trimmed.length >= minReason && reason.length <= maxReason;
+  const ok = ready && !disabledReason && trimmed.length >= minReason && reason.length <= maxReason;
   const reasonError = fieldErrors.find((e) => e.field === 'reason')?.message;
   const submit = () => {
     if (ok && !busy) onConfirm(trimmed);
@@ -68,6 +71,7 @@ export function ReasonDialog({
           <Button
             variant={danger ? 'danger' : 'primary'}
             disabled={!ok}
+            title={disabledReason ?? undefined}
             loading={busy}
             onClick={submit}
           >
@@ -97,6 +101,11 @@ export function ReasonDialog({
             required
           />
         </Field>
+        {disabledReason && !error && (
+          <p role="alert" className={cx(styles.banner, styles.banner_warning)}>
+            Not configured on this server: {disabledReason}.
+          </p>
+        )}
         {error && (
           <p role="alert" className={cx(styles.banner, styles.banner_warning)}>
             {error}

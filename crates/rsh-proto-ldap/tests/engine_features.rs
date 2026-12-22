@@ -51,10 +51,7 @@ fn with(extend: impl FnOnce(&mut LdapPersona)) -> Setup {
 
 fn control_spec(p: &mut LdapPersona, oid: &str, kind: ControlKind) {
     p.controls.retain(|c| c.oid != oid);
-    p.controls.push(ControlSpec {
-        oid: oid.into(),
-        kind,
-    });
+    p.controls.push(ControlSpec::new(oid, kind));
 }
 
 fn control(oid: &str, critical: bool, value: Option<Vec<u8>>) -> Control {

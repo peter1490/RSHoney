@@ -1534,6 +1534,55 @@ async fn held_notifications_are_released_as_digests_once_across_restarts() {
     h.finish().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_alert_muted_at_opening_is_raised_once_the_mute_is_over() {
+    let env = support::test_env(120);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("muted-engine.yaml");
+    let base = std::fs::read_to_string(sa::fixture("illustrative-engine.yaml")).unwrap();
+    // Silent for the first ten minutes of the test clock.
+    std::fs::write(
+        &engine,
+        format!(
+            "{base}mutes:\n  - id: quiet\n    reason: test\n    scope: global\n    \
+             silent: true\n    expires_at: \"2026-12-14T03:25:00Z\"\n"
+        ),
+    )
+    .unwrap();
+    // Even with re-notifications left out, the alert's first notification is raised.
+    let cfg = sa::config(json!({ "engine_file": engine, "emit": { "renotified": false } }));
+    let mut h = sa::builder(env.clone(), cfg).start().await.unwrap();
+    let decoy = support::decoy_id(&env);
+    let touch = |secs: i64, n: u64| {
+        let sid = support::session_id(&env);
+        sa::internal(sa::event(
+            Dataset::Http,
+            &sid,
+            "192.0.2.10",
+            &decoy,
+            secs,
+            n,
+        ))
+    };
+    let muted = |h: &Harness| -> Vec<(String, bool)> {
+        sa::of_rule(&h.derived(), "crit.internal-decoy")
+            .into_iter()
+            .map(|(k, a)| (k.rsplit(':').next().unwrap().to_owned(), a.muted))
+            .collect()
+    };
+    h.send_event(&touch(1, 1), FARM).await.unwrap();
+    h.settle().await.unwrap();
+    assert_eq!(muted(&h), [("opened".to_owned(), true)]);
+    env.advance(Duration::from_secs(700));
+    h.send_event(&touch(700, 2), FARM).await.unwrap();
+    h.settle().await.unwrap();
+    assert_eq!(
+        muted(&h),
+        [("opened".to_owned(), true), ("1".to_owned(), false)]
+    );
+    h.finish().await.unwrap();
+}
+
 #[tokio::test]
 async fn bad_configuration_is_rejected_at_registration() {
     let dir = tempfile::tempdir().unwrap();

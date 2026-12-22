@@ -60,8 +60,8 @@ async fn start() -> Option<Container> {
             "--rm",
             "--name",
             &name,
-            "--network",
-            "host",
+            DOCKER_NET[0],
+            DOCKER_NET[1],
             "--memory",
             "256m",
             IMAGE,
@@ -110,10 +110,7 @@ fn personality(p: &mut LdapPersona) {
             },
         ),
     ] {
-        p.controls.push(ControlSpec {
-            oid: oid.into(),
-            kind,
-        });
+        p.controls.push(ControlSpec::new(oid, kind));
     }
     p.extended.push(ExtendedSpec {
         oid: "1.3.6.1.4.1.99999.3".into(),
@@ -201,7 +198,7 @@ async fn openldap_clients_decode_what_the_engine_sends() {
     p.validate().expect("persona");
     s.persona = Arc::new(p);
     let (addr, server) = serve_tcp(&s).await;
-    let url = format!("ldap://{addr}");
+    let url = format!("ldap://{DOCKER_HOST}:{}", addr.port());
 
     let o = run(&c.0, &url, &["ldapwhoami", "-ZZ"], "").await;
     assert_eq!(o.0, Some(0), "{}", o.1);

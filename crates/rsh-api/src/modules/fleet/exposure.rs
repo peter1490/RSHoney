@@ -41,8 +41,8 @@ pub struct DecoyChange {
     /// nor after the change in the desired state: `draft` and `retired` decoys are not).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<PublicationSummary>,
-    /// Why the publication failed after the change was recorded (`publishDesiredState`
-    /// retries it).
+    /// Why the publication failed after the change was recorded. It is tried again at a
+    /// node's next pull, and `publishDesiredState` does it at once.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication_error: Option<String>,
 }
@@ -58,8 +58,8 @@ pub struct DecoyWritten {
     /// nor after it in the desired state).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<PublicationSummary>,
-    /// Why the publication failed: nodes do not have the change yet. A kill switch reaches
-    /// them without it.
+    /// Why the publication failed: nodes do not have the change yet. It is tried again at a
+    /// node's next pull; a kill switch reaches them without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication_error: Option<String>,
 }

@@ -18,6 +18,8 @@ mod binary;
 mod capabilities;
 mod case_tool;
 mod common;
+mod console_alerts;
+mod console_lists;
 mod contract;
 mod cti;
 mod delivery;
@@ -47,6 +49,7 @@ mod mod_reports;
 mod mod_sessions;
 mod mod_sharing;
 mod mod_world;
+mod node_delivery;
 mod pipeline;
 mod props;
 mod rules_lint;
@@ -74,6 +77,8 @@ mod store {
     mod fleet;
     #[path = "../fleet_kill.rs"]
     mod fleet_kill;
+    #[path = "../lab_worker.rs"]
+    mod lab_worker;
     #[path = "../limits.rs"]
     mod limits;
     #[path = "../matrix.rs"]
@@ -110,6 +115,8 @@ mod store {
     mod mod_sharing;
     #[path = "../mod_world.rs"]
     mod mod_world;
+    #[path = "../node_delivery.rs"]
+    mod node_delivery;
     #[path = "../sessions.rs"]
     mod sessions;
     #[path = "../smoke.rs"]

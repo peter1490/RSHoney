@@ -66,7 +66,7 @@ every error below (registration is side-effect free, so `check_only` changes not
 |---|---|---|
 | `rules_file` | none | rsh-alert rule pack (YAML, `crates/rsh-alert/RULES.md`). Absent: no rule, pass-through. |
 | `engine_file` | none | rsh-alert `EngineConfig` (YAML): lateness, auto-close, re-notification, suppression lists, mutes, maintenance, destinations, limits. Absent: rsh-alert's defaults. Requires `rules_file`. |
-| `emit.opened` / `renotified` / `updated` / `closed` | true / true / false / true | Engine actions that become records. |
+| `emit.opened` / `renotified` / `updated` / `closed` | true / true / false / true | Engine actions that become records. One addressed to a console route becomes a record too, for that destination alone. |
 | `rate_caps.window_secs` | 60 | Tumbling window, lane time, aligned on multiples. 1..=86400. |
 | `rate_caps.per_rule` | 30 | Records per rule per window. 1..=1 000 000. |
 | `rate_caps.global` | 200 | Records per window, all rules. 1..=1 000 000. |
@@ -163,21 +163,25 @@ characters with spaces and bounds every text (`text.*`). Tests:
 * **Engine state** (rule windows, open alerts, closed index, suppression reports): bounded by
   rsh-alert's `limits` (`max_groups_per_rule`, `max_entries_per_group`, `max_open_alerts`,
   `max_closed_index`, …), expired by event time and on ticks (`Engine::tick`).
-* **Rate caps**: every record (opened, re-notified, updated, closed) passes the per-rule and the
+* **Rate caps**: every record (opened, re-notified, updated, closed) of an unmuted alert passes the per-rule and the
   global cap of the current window. A record over a cap is **deferred**, not dropped: the queue
   is released most severe first, then oldest, as windows roll (on the next item or tick). A
   notice record (`rate_caps.notice_rule`) is published the first time a rule is capped in a
   window. Beyond `max_deferred` the lowest-priority records are dropped (`rate_cap_dropped`).
+  The record of a muted alert notifies nobody: it takes no room, waits only behind an earlier
+  record of its own alert, and is the first dropped from a full queue.
   So a flood of low alerts cannot hold back a critical one
   (`a_flood_of_lower_alerts_cannot_hold_back_a_critical_one`).
 * **Snapshot** (lane 0, JSON, format 1): lane clock, tick counter, `rsh_alert::EngineSnapshot`,
-  cap windows and queue. Restore checks the format; rules removed since the snapshot are dropped
-  with a warning. Size stays flat once the limits are reached
-  (`state_stays_bounded_under_a_flood_of_distinct_keys`).
+  cap windows and queue, and the console's last accepted set (no secret). Restore checks the
+  format, runs that set again before the engine's state (crate README, "Restarts"), and drops
+  rules removed since the snapshot with a warning. Size stays flat once the limits are reached
+  (`state_stays_bounded_under_a_flood_of_distinct_keys`); the console's set is bounded by
+  `store.console.max_records` per collection.
 
 Metrics (`rsh_workers_stage_counter_total{stage="alert",name=…}` and the stage gauge family): `documents`, `documents_skipped`,
 `alerts_opened`, `firings_suppressed`, `records_emitted`, `rate_capped_rule`,
-`rate_capped_global`, `rate_cap_released`, `rate_cap_dropped`; gauges `open_alerts`,
+`rate_capped_global`, `rate_cap_released`, `rate_cap_dropped`, `digests_held_back`; gauges `open_alerts`,
 `rate_cap_queue`. Labels never carry input values.
 
 ## Late, out-of-order events and closed sessions

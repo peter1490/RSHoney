@@ -27,10 +27,10 @@ use crate::modules::shared::{Resource, Stored, load};
 use crate::store::{Repository, Versioned};
 
 use super::backtest::BacktestRun;
-use super::live::LiveAlertConfig;
 use super::jobs::{
     BacktestRequest, JobKind, JobState, Progress, RuleTester, accepted, jobs, new_job, store_job,
 };
+use super::live::{LiveAlertConfig, refusal};
 use super::routing::{cidr_contains, parse_cidr};
 
 fn yes() -> bool {
@@ -747,6 +747,12 @@ pub struct AlertRuleView {
     /// the rule. `false` when nothing applies the console's rules to it: the rule is stored
     /// (it can be back-tested) and raises nothing.
     pub enforced: bool,
+    /// Why the running engines refuse what the console holds, naming the record at fault
+    /// (not necessarily this rule). Until that record is fixed or deleted, nothing written
+    /// since the last configuration they took is in force. Absent when they take it, or when
+    /// nothing can say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
 }
 
 impl Resource for AlertRule {
@@ -776,6 +782,9 @@ impl Resource for AlertRule {
         })
     }
     const KIND: &'static str = "alert_rule";
+    fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
+        Box::pin(refusal(ctx))
+    }
     fn key(&self) -> String {
         self.id.clone()
     }
@@ -1102,6 +1111,30 @@ mod tests {
 
     fn rule(v: Value) -> AlertRule {
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn the_engine_validator_takes_the_engines_rule_keys() {
+        let mut v = serde_json::json!({
+            "id": "t.brute", "version": 1, "severity": "high", "title": "t", "when": true,
+            "threshold": {"window": "10m", "by": ["source.ip"], "gte": 3,
+                          "fire": "once_per_window"},
+            "exclusive": {"group": "brute", "by": ["source.ip"]},
+        });
+        assert!(EngineRuleValidator.validate(&rule(v.clone())).is_empty());
+        v["threshold"]["fire"] = "sometimes".into();
+        let refused = EngineRuleValidator.validate(&rule(v.clone()));
+        assert!(
+            refused.iter().any(|p| p.location == "threshold.fire"),
+            "{refused:?}"
+        );
+        v["threshold"]["fire"] = "every_event".into();
+        v["exclusive"] = serde_json::json!({"group": "brute", "per": []});
+        let refused = EngineRuleValidator.validate(&rule(v));
+        assert!(
+            refused.iter().any(|p| p.location.starts_with("exclusive")),
+            "{refused:?}"
+        );
     }
 
     #[test]

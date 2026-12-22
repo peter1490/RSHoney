@@ -142,6 +142,26 @@ fn tag_of(collection: &str) -> u128 {
     (v & 0x7FFF_FFFF_FFFF) | 0x8000_0000_0000
 }
 
+fn row_id_in(tag: u128, collection: &str, key: &str) -> Uuid {
+    let mut h = Sha256::new();
+    h.update(collection.as_bytes());
+    h.update([0u8]);
+    h.update(key.as_bytes());
+    let d = h.finalize();
+    let mut b = [0u8; 16];
+    b.copy_from_slice(d.get(..16).unwrap_or(&[0; 16]));
+    let r = u128::from_be_bytes(b);
+    let rand_a = (r >> 64) & 0xFFF;
+    let rand_b = r & ((1u128 << 62) - 1);
+    Uuid::from_u128((tag << 80) | (7u128 << 76) | (rand_a << 64) | (0b10u128 << 62) | rand_b)
+}
+
+/// The row id of a `settings` row that a projection keeps beside a collection's records,
+/// in an id range of its own (`collection` is a name no [`DocRepository`] uses).
+pub(super) fn side_row_id(collection: &str, key: &str) -> Uuid {
+    row_id_in(tag_of(collection), collection, key)
+}
+
 /// [`Repository<V>`] over the `settings` table (see the module).
 pub struct DocRepository<V> {
     shared: Arc<StateShared>,
@@ -177,19 +197,7 @@ impl<V> DocRepository<V> {
     }
 
     fn row_id(&self, key: &str) -> Uuid {
-        let mut h = Sha256::new();
-        h.update(self.collection.as_bytes());
-        h.update([0u8]);
-        h.update(key.as_bytes());
-        let d = h.finalize();
-        let mut b = [0u8; 16];
-        b.copy_from_slice(d.get(..16).unwrap_or(&[0; 16]));
-        let r = u128::from_be_bytes(b);
-        let rand_a = (r >> 64) & 0xFFF;
-        let rand_b = r & ((1u128 << 62) - 1);
-        Uuid::from_u128(
-            (self.tag << 80) | (7u128 << 76) | (rand_a << 64) | (0b10u128 << 62) | rand_b,
-        )
+        row_id_in(self.tag, self.collection, key)
     }
 
     fn range(&self) -> (Uuid, Uuid) {

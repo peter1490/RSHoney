@@ -7,7 +7,11 @@
  * the problem document's curated fields, so it is safe to show and to log.
  */
 
+import { OPERATIONS, type OperationMeta } from './generated/operations';
 import type { ErrorCode, FieldProblem, Permission } from './schemas';
+
+/** How long the console waits for an answer: above the API's own request timeout (30 s). */
+export const ANSWER_TIMEOUT_MS = 35_000;
 
 /** Codes produced by the console itself, not by the API. */
 export type ClientErrorCode =
@@ -34,6 +38,7 @@ export interface ApiErrorInit {
   approvalId?: string | null;
   requiredPermission?: Permission | null;
   module?: string | null;
+  capability?: string | null;
 }
 
 export class ApiError extends Error {
@@ -53,6 +58,8 @@ export class ApiError extends Error {
   readonly requiredPermission: Permission | null;
   /** Module that owns an unimplemented operation. */
   readonly module: string | null;
+  /** What the server has not configured (`not_configured`), such as `backups`. */
+  readonly capability: string | null;
 
   constructor(init: ApiErrorInit) {
     super(init.detail || init.title);
@@ -68,6 +75,7 @@ export class ApiError extends Error {
     this.approvalId = init.approvalId ?? null;
     this.requiredPermission = init.requiredPermission ?? null;
     this.module = init.module ?? null;
+    this.capability = init.capability ?? null;
   }
 
   /** 401: the session is missing or expired. */
@@ -96,6 +104,13 @@ export class ApiError extends Error {
   get isRateLimited(): boolean {
     return this.status === 429;
   }
+  /**
+   * 501 `not_configured`: nothing on this server could do it, and nothing was done. The detail
+   * says what is missing.
+   */
+  get isNotConfigured(): boolean {
+    return this.code === 'not_configured';
+  }
   /** Not available in this environment: unmocked or not implemented by the API. */
   get isUnavailable(): boolean {
     return this.code === 'not_mocked' || this.code === 'not_implemented';
@@ -114,6 +129,53 @@ export class ApiError extends Error {
 
 export function isApiError(value: unknown): value is ApiError {
   return value instanceof ApiError;
+}
+
+/**
+ * Whether a change that failed this way may nevertheless have been made: no answer (network,
+ * time-out), a success that could not be read, or a failure after the server took the request.
+ * A refusal (4xx), or a server that says it cannot do it at all, changed nothing.
+ */
+export function mayHaveBeenDone(error: unknown): boolean {
+  if (!isApiError(error)) return true;
+  if (error.isNotConfigured || error.isUnavailable) return false;
+  return error.status < 300 || error.status >= 500;
+}
+
+/** POSTs that change nothing: when their answer is lost, only the answer is. */
+const READING_POSTS: ReadonlySet<string> = new Set([
+  'checkPersona',
+  'revealCredentialSecret',
+  'revealHoneytokenValue',
+]);
+
+/** Whether the operation changes something on the server. */
+export function isChange(operationId: string): boolean {
+  const meta = (OPERATIONS as Record<string, OperationMeta | undefined>)[operationId];
+  return meta !== undefined && meta.method !== 'GET' && !READING_POSTS.has(operationId);
+}
+
+/**
+ * A change that failed without telling whether it was made: what shows the failure says the
+ * outcome is unknown, never that it failed or was refused.
+ */
+export function outcomeUnknown(error: unknown): boolean {
+  return (
+    isApiError(error) &&
+    error.operationId !== null &&
+    isChange(error.operationId) &&
+    mayHaveBeenDone(error)
+  );
+}
+
+/** What the API (or the transport) said of a failure, ended as a sentence. */
+export function errorSentence(error: unknown): string {
+  const said = isApiError(error)
+    ? (error.detail ?? error.title)
+    : error instanceof Error
+      ? error.message
+      : String(error);
+  return `${said.replace(/[.\s]+$/, '')}.`;
 }
 
 /** The field errors of a refused change (`validation_failed`, `policy_violation`), in order. */
@@ -221,5 +283,6 @@ export function errorFromResponse(input: {
     approvalId: str(p?.approval_id, 128),
     requiredPermission: (str(p?.required_permission, 64) as Permission | null) ?? null,
     module: str(p?.module, 64),
+    capability: str(p?.capability, 64),
   });
 }

@@ -600,6 +600,30 @@ pub struct AlertRecord {
     /// One-line summary.
     #[serde(default)]
     pub summary: Option<String>,
+    /// A silent mute covers it: it is recorded and no destination is told of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    /// What the console's notification routes say of this record. `None` when no route
+    /// concerns it: every destination for alerts gets it, once per alert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<AlertRouting>,
+}
+
+/// The console's notification routes applied to one record. A destination named in neither
+/// list has no route, and is served as its own configuration says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertRouting {
+    /// Destinations with a route that this notification is for: each gets it once, also
+    /// when it already got an earlier one of the same alert.
+    #[serde(default)]
+    pub to: Vec<String>,
+    /// Destinations with a route that this notification is not for.
+    #[serde(default)]
+    pub skip: Vec<String>,
+    /// No destination outside `to` gets it: a route's digest, or a notification raised for
+    /// a route although `stages.alert.emit` leaves it out.
+    #[serde(default)]
+    pub only: bool,
 }
 
 impl AlertRecord {
@@ -629,6 +653,8 @@ impl AlertRecord {
             last_seen: None,
             sources: Vec::new(),
             summary: None,
+            muted: false,
+            routing: None,
         }
     }
 }

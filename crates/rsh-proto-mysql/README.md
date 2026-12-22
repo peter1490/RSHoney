@@ -18,6 +18,12 @@ pub async fn serve_connection(
 
 pub trait MyHandler: Send + Sync + 'static {
     fn on_event(&self, conn: &ConnInfo, event: &MyEvent);
+    /// A credential event: `false` when it could not be kept, and the engine then cuts its
+    /// password from nothing. Default: `on_event`, kept.
+    fn on_credential(&self, conn: &ConnInfo, event: &MyEvent) -> bool;
+    /// Awaited before the next message, within a bound: a caller whose queue is full slows
+    /// the client here instead of dropping credentials. Default: at once.
+    fn wait_for_room(&self) -> BoxFuture<'_, ()>;
     fn tls_upgrader(&self) -> Option<&dyn TlsUpgrader>;
     fn auth_policy(&self) -> &dyn AuthPolicy;
     fn responder(&self) -> &dyn QueryResponder;
@@ -150,6 +156,20 @@ text cells and the column type; a cell that does not fit its type is an anomaly 
 
 An empty response is the empty password. A client is never offered a weaker plugin than the
 matching rule names; a client without `PLUGIN_AUTH` cannot be switched and is refused.
+
+### Passwords written in statements
+
+`secrets::find` finds the passwords a statement sets (`IDENTIFIED …`, `…password = '…'`, and
+connection strings and URLs inside strings). The engine reports each one as a credential and,
+when `on_credential` kept it, cuts it from its events. Literals are decoded as the manuals describe: `E'…'` escapes, `U&'…'`
+with `UESCAPE`, character set introducers (`_utf8mb4'…'`) and hexadecimal. An unquoted value
+ends at a space in a libpq connection string, at `;` in an ODBC one and at `&` in a URL query.
+These rules were not compared with a server.
+
+A caller that takes other text from a statement (a target, a file name, an object name) cuts it
+with `Found::cut_value`. A string continued over lines or comments, as the server joins it, is one password.
+A part of a concatenation (`'a' || 'b'`, `CONCAT(…)`) is not read as one: nothing is reported
+and nothing cut. A password written another way is not found.
 
 ## What is verified against real software, and what is not
 

@@ -127,7 +127,8 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
   in the recording and kept in the world. Forwarding follows the descriptor's `forwarding` section
   (`forward::ConnForward`): persona, refuse, discard, close or the decoy's twin service, never the
   requested host. A Telnet terminal is a pty only in the engine's raw input mode.
-  Window changes are passed on. Exit codes are clamped to 0..=255. A command line that fails
+  Window changes are passed on. An `exec` with a pty (`ssh -t host command`) sends both streams to
+  the terminal with the dialect's line endings. Exit codes are clamped to 0..=255. A command line that fails
   internally gives exit status 1 and a `command_line_unavailable` anomaly. A cancelled run gives no
   exit status.
 - **Per-actor world.** The world is keyed by `ctx.actor` and falls back to `session:<id>`. It is
@@ -141,7 +142,10 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
 - **Telemetry.** Commands go to `rshoney.command`, with the output hash and the stored output body.
   Each file a command creates or changes produces one `rshoney.file` event per path, carrying the
   final content and its stored body. SSH identification, the raw KEXINIT (stored), the negotiated
-  algorithms, HASSH, channel, forwarding, global and channel requests go to `rshoney.ssh`. Telnet
+  algorithms, HASSH, channel, forwarding, global and channel requests go to `rshoney.ssh`. Input
+  that no command reads (`ssh host 'cat > x' < payload`, data for a channel that is not open) is
+  one `rshoney.ssh` event a channel when the connection ends: `refused_bytes`,
+  `refused_messages`, and the first `capture.max_forward_bytes` as the object `refused_data`. Telnet
   login-stage lines and the negotiation fingerprint go to `rshoney.line`. Engine anomalies go to
   `rshoney.anomaly`. A read of a honeytoken path or a served honeytoken goes to `rshoney.honeytoken`.
   Download attempts go to `rshoney.outbound`, as denied or simulated (nothing is fetched). The
@@ -173,20 +177,33 @@ the `cli` engine is exercised end to end. Every persona, dialect, manifest and d
 the tests is illustrative (`UNVERIFIED — not captured from a reference system`). None was captured
 from a reference device.
 
+## Verified against OpenSSH 10.0p1
+
+`tests/it/svc_ssh_captured.rs` serves the captured persona of `rsh-proto-ssh`
+(`captured-openssh-10.0p1`) through the farm and replays the reference's recordings over TCP: the
+engine's scripted client (42 scenarios: authentication, channels, sessions, transport) and 59 raw
+identification and key-exchange probes. All match but `exec-stdin`, `exec-window` and
+`trailing-signal`, see below.
+The two probes that wait out the 120 s login grace time run only in the engine's own test. The
+host keys, command line and filesystem are the test's, not the reference's: what the reference's
+shell prints for real commands is not verified here.
+
 ## Known gaps
 
+- **`exec` takes no input.** `rsh_clishell::ShellSession::exec` has no way to give a command its
+  standard input, so `ssh host 'cat > file' < payload` ends at once, writes an empty file and does
+  not capture the payload (the raw stream holds it encrypted only). OpenSSH waits for the client's
+  end of file. An interactive shell session does read input.
 - No twin hand-over. `ctx.twin` relays HTTP requests and has no way to hand over a stream session.
-- SFTP `statvfs` and hard links are not supported (the engine's defaults answer). Uploads of
-  unknown users are refused. SFTP over a world without a filesystem is refused (build warning).
+- SFTP `statvfs` is not supported (the engine's default answers), although the captured OpenSSH
+  persona advertises it: the numbers would be invented. Uploads of unknown users are refused. SFTP over a world without a filesystem is refused (build warning).
 - rsh-core has no Telnet section. The negotiation fingerprint is sent as `Payload::Line` with verb
   `negotiation` and a `client_fingerprint` extra.
 - The state store cannot list keys, so `OverlayStore::list` returns nothing. Superseded chunks are
   overwritten with a 1-second TTL instead of being deleted.
 - A rename is saved as a delete followed by a create. Inode numbers are not kept across sessions.
-- Hard links in the shell need rsh-clishell's `MemFs` to implement `ShellFs::link` and
-  `supports_links`; today it keeps the trait defaults (no links), so `ln` without `-s` stays a miss
-  and linked world files load and save as separate files. The farm side (forwarding, link-aware load
-  and save) is in place. A broken link group is saved by rewriting its names as separate files.
+- Hard links persist through the shell (`ln`) and SFTP (`hardlink@openssh.com`); a broken link
+  group is saved by rewriting its names as separate files.
 - The `cmd` engine reports POSIX paths of the world copy (`/c/...`) in its file events, and no `cmd`
   dialect exists in the repository other than rsh-clishell's illustrative test fixture, which the
   farm never loads.

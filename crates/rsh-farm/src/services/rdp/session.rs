@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use crate::metrics::Metrics;
 use crate::services::SessionCtx;
 use crate::shared::auth::HoneyAuth;
+use crate::shared::boxed::{self, boxed};
 use crate::shared::text::bounded_json;
 use crate::shared::tls::{
     Captured, DEFAULT_SESSION_CACHE, HandshakeCapture, TlsChannelBindings, tls_payload,
@@ -224,8 +225,8 @@ impl CaptureUpgrader {
                 }
                 None => None,
             };
-            let event = ctx.emitter.event(tls_payload(&captured, reference));
-            self.bridge.push(Work::Ready(Box::new(event)));
+            let event = boxed::event(&ctx.emitter, tls_payload(&captured, reference));
+            self.bridge.push(Work::Ready(event));
         }
         match result {
             Ok((io, summary)) => {
@@ -390,13 +391,14 @@ impl Telemetry {
         actor: String,
         remember: Option<Arc<Authenticated>>,
         max_events: u64,
+        kept_events: Option<u64>,
     ) -> Self {
         Self {
             ctx,
             auth,
             actor,
             remember,
-            budget: Budget::new(max_events, BUDGET),
+            budget: Budget::new(max_events, kept_events, BUDGET),
         }
     }
 
@@ -406,19 +408,19 @@ impl Telemetry {
             match w {
                 Work::Rdp(e) => self.rdp(*e).await,
                 Work::Extension(e) => self.extension(*e).await,
-                Work::Ready(e) => self.emit(*e).await,
+                Work::Ready(e) => self.emit(e).await,
             }
         }
         self
     }
 
-    async fn emit(&mut self, event: Event) {
+    async fn emit(&mut self, event: Box<Event>) {
         let ctx = self.ctx.clone();
         self.budget.emit(&ctx, event).await;
     }
 
     async fn emit_rdp(&mut self, d: RdpDetail) {
-        let e = self.ctx.emitter.event(Payload::Rdp(d));
+        let e = boxed::event(&self.ctx.emitter, Payload::Rdp(d));
         self.emit(e).await;
     }
 
@@ -600,14 +602,16 @@ impl Telemetry {
                 {
                     r.insert(&self.actor);
                 }
-                let e = credential_event(
-                    &self.ctx,
-                    &self.auth,
-                    SERVICE,
-                    &credential,
-                    decision.as_ref(),
-                    extra,
-                );
+                let e = boxed(|| {
+                    credential_event(
+                        &self.ctx,
+                        &self.auth,
+                        SERVICE,
+                        &credential,
+                        decision.as_ref(),
+                        extra,
+                    )
+                });
                 self.emit(e).await;
             }
             RdpEvent::Anomaly {
@@ -618,7 +622,10 @@ impl Telemetry {
             } => {
                 let mut extra = Map::new();
                 extra.insert("stage".into(), json!(label(&stage)));
-                let e = anomaly_event(&self.ctx, SERVICE, &kind, &detail, Some(&excerpt), extra);
+                let shown = self.ctx.emitter.reported().cut_anywhere(&excerpt);
+                let e = boxed(|| {
+                    anomaly_event(&self.ctx, SERVICE, &kind, &detail, Some(&shown), extra)
+                });
                 self.emit(e).await;
             }
             RdpEvent::Disconnect { stage, reason } => {
@@ -698,14 +705,16 @@ impl Telemetry {
                 let mut extra = Map::new();
                 extra.insert("flags".into(), json!(flags));
                 extra.insert("length".into(), json!(length));
-                let e = anomaly_event(
-                    &self.ctx,
-                    SERVICE,
-                    "mac_mismatch",
-                    "a protected client PDU whose MAC did not verify",
-                    None,
-                    extra,
-                );
+                let e = boxed(|| {
+                    anomaly_event(
+                        &self.ctx,
+                        SERVICE,
+                        "mac_mismatch",
+                        "a protected client PDU whose MAC did not verify",
+                        None,
+                        extra,
+                    )
+                });
                 self.emit(e).await;
                 return;
             }

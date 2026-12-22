@@ -11,6 +11,7 @@ use crate::persona::{Smb1FilesPersona, Smb1Legacy};
 use crate::server::file::security_reply;
 use crate::server::smb1::{error_reply, smb1_header};
 use crate::server::{Conn, Target, nt};
+use crate::smb2::msg::LockElement;
 use crate::wire::{Put, Reader, le_u16, le_u32, sub};
 
 pub(super) const SMB1_LOCKING_ANDX: u8 = 0x24;
@@ -28,6 +29,7 @@ const NT_TRANSACT_QUERY_SECURITY_DESC: u16 = 0x0006;
 /// `TypeOfLock` bits of `LOCKING_ANDX`.
 const OPLOCK_RELEASE: u8 = 0x02;
 const LARGE_FILES: u8 = 0x10;
+const SHARED_LOCK: u8 = 0x01;
 
 /// Most transactions waiting for secondary requests, whatever `max_mpx_count` says.
 const MAX_PENDING: usize = 64;
@@ -626,6 +628,8 @@ impl Conn {
                         path,
                         operation: "set_security".into(),
                         target: None,
+                        offset: None,
+                        length: None,
                         accepted: false,
                         status: st.access_denied,
                     });
@@ -740,9 +744,10 @@ impl Conn {
             let bytes = usize::from(r.u16()?);
             let each = if kind & LARGE_FILES != 0 { 20 } else { 10 };
             let ranges = unlocks.checked_add(locks)?.checked_mul(each)?;
-            (ranges <= bytes && ranges <= r.rest().len()).then_some((fid, kind, unlocks, locks))
+            let rest = r.rest();
+            (ranges <= bytes && ranges <= rest.len()).then_some((fid, kind, unlocks, locks, rest))
         })();
-        let Some((fid, kind, unlocks, locks)) = parsed else {
+        let Some((fid, kind, unlocks, locks, data)) = parsed else {
             self.anomaly(AnomalyKind::MalformedRequest, None, "SMB1 LOCKING_ANDX", p);
             return err(st.invalid_parameter);
         };
@@ -751,6 +756,12 @@ impl Conn {
         }
         if kind & OPLOCK_RELEASE != 0 && unlocks == 0 && locks == 0 {
             return Vec::new();
+        }
+        // Nothing is kept, but what was asked is evidence.
+        if let Some(v) = self.legacy_fid(fid, t) {
+            let wanted = locking_ranges(data, kind, unlocks, locks);
+            let report = self.lock_report(u64::from(t.uid), v, &wanted);
+            self.report_lock(report, nt::SUCCESS);
         }
         let uid = le_u16(p, 28).unwrap_or(0);
         let mut m = smb1_header(p, SMB1_LOCKING_ANDX, 0, l.flags, l.flags2, uid);
@@ -764,6 +775,31 @@ impl Conn {
         crate::wire::patch(&mut m, andx_pos, &total.to_le_bytes());
         m
     }
+}
+
+/// The ranges of a `LOCKING_ANDX` (MS-CIFS 2.2.4.32.1), unlocks first, with the flags of an
+/// SMB2 `LOCK` element.
+fn locking_ranges(data: &[u8], kind: u8, unlocks: usize, locks: usize) -> Vec<LockElement> {
+    let mut r = Reader::new(data);
+    let taken = if kind & SHARED_LOCK != 0 { 1 } else { 2 };
+    let mut out = Vec::new();
+    for i in 0..unlocks.saturating_add(locks) {
+        let range = (|| {
+            r.skip(2)?;
+            if kind & LARGE_FILES != 0 {
+                r.skip(2)?;
+                let mut wide = || Some((u64::from(r.u32()?) << 32) | u64::from(r.u32()?));
+                Some((wide()?, wide()?))
+            } else {
+                Some((u64::from(r.u32()?), u64::from(r.u32()?)))
+            }
+        })();
+        let Some((offset, length)) = range else {
+            break;
+        };
+        out.push((offset, length, if i < unlocks { 4 } else { taken }));
+    }
+    out
 }
 
 #[cfg(test)]

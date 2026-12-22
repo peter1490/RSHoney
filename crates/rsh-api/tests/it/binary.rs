@@ -191,7 +191,6 @@ fn with_its_keys_it_serves_and_names_every_stand_in() {
         "backups",
         "case_sync",
         "session_control",
-        "lab_replay",
         "retention",
         "single_sign_on",
     ] {
@@ -203,6 +202,9 @@ fn with_its_keys_it_serves_and_names_every_stand_in() {
     }
     // The audit forwarder comes with `[delivery]`, which is on unless it is turned off.
     assert!(!log.contains("audit_forwarding"), "{log}");
+    // Lab replay has an adapter on the stores (it answers `not_configured` while no lab
+    // worker key exists: `lab_worker`).
+    assert!(!log.contains("\"capability\":\"lab_replay\""), "{log}");
     assert!(log.contains("reviewed stand-in"), "{log}");
     assert!(!log.contains("what it holds is lost on exit"), "{log}");
     assert!(

@@ -8,9 +8,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rsh_base::{AuthDecision, AuthPolicy, BoxFuture, CapturedCredential, ConnInfo, Env};
+use rsh_base::{
+    AuthDecision, AuthPolicy, BoxFuture, CapturedCredential, ConnInfo, Env, TokenExchangeFactory,
+};
 use rsh_proto_ntlm::{NtlmFactory, NtlmPersona};
-use rsh_proto_smb::{BasicHandler, EventSink, FileTimes, MemFs, SmbPersona};
+use rsh_proto_smb::{BasicHandler, CachingScope, EventSink, FileTimes, MemFs, SmbPersona};
 use serde::Deserialize;
 
 /// The fixture directory of the captured reference.
@@ -130,8 +132,21 @@ pub fn handler(env: Arc<dyn Env>, sink: Option<EventSink>) -> Result<Arc<BasicHa
         env,
     )
     .map_err(|e| e.to_string())?;
-    let mut h = BasicHandler::new(Arc::new(ntlm))
-        .with_accounts(c.accounts.iter().map(|a| a.username.clone()));
+    // One scope for every connection, as for clients of one server: they share byte-range
+    // locks, share modes and directory notifications.
+    handler_with(Arc::new(ntlm), sink)
+}
+
+/// The captured content behind another authentication (tests that only look at what happens
+/// after a logon).
+pub fn handler_with(
+    auth: Arc<dyn TokenExchangeFactory>,
+    sink: Option<EventSink>,
+) -> Result<Arc<BasicHandler>, String> {
+    let c = content()?;
+    let mut h = BasicHandler::new(auth)
+        .with_accounts(c.accounts.iter().map(|a| a.username.clone()))
+        .with_caching_scope(Arc::new(CachingScope::new()));
     if let Some(s) = sink {
         h = h.with_sink(s);
     }
@@ -140,7 +155,7 @@ pub fn handler(env: Arc<dyn Env>, sink: Option<EventSink>) -> Result<Arc<BasicHa
         // Entries are listed in the order the reference listed them (its disk order).
         let mut fs = MemFs::new(times, 1).with_insertion_order();
         if share.writable {
-            fs = fs.with_writes(16 * 1024 * 1024);
+            fs = fs.with_writes(64 * 1024 * 1024);
         }
         for e in &share.entries {
             let r = if e.dir {

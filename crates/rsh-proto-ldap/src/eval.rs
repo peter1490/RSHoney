@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::dn::Dn;
 use crate::filter::{Ava, Extensible, Filter, SubstringPart, Substrings};
 use crate::overlay::{OverlayEntry, PrincipalView, Sight, ViewCache, constructed_in_view};
-use crate::schema::{self, OBJECT_CLASS_KEY, RuleKind, Schema, Syntax, base_name};
+use crate::schema::{self, DescriptionKind, OBJECT_CLASS_KEY, RuleKind, Schema, Syntax, base_name};
 use crate::store::{DirectoryStore, Entry, EntryId};
 
 /// Three-valued filter result.
@@ -57,7 +57,7 @@ pub enum AttributeOptions {
 }
 
 /// Matching behaviour as data. Persona section `matching`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MatchingPolicy {
     /// Assertions on attributes the schema does not list.
@@ -82,6 +82,17 @@ pub struct MatchingPolicy {
     /// What an attribute description with options (`cn;lang-en`) names.
     #[serde(default)]
     pub attribute_options: AttributeOptions,
+    /// With `attribute_options: distinct`, the tagging options the server knows, by prefix
+    /// (`lang-`). A description with any other option (`;binary` on a type not transferred
+    /// in binary included) is unrecognised: assertions on it are Undefined, compare answers
+    /// undefinedAttributeType and it selects nothing. Absent: every option but `binary` and
+    /// `range=` tags.
+    #[serde(default)]
+    pub known_options: Option<Vec<String>>,
+    /// An empty assertion value on an attribute that is not of octet syntax is invalid, so
+    /// Undefined, rather than compared.
+    #[serde(default)]
+    pub empty_assertion_undefined: bool,
 }
 
 /// The work budget ran out.
@@ -183,6 +194,8 @@ impl<'a> Evaluator<'a> {
     }
 
     fn is_hidden(&self, key: &str, view: EntryView<'_>) -> bool {
+        // Access rules are about types, their variants included.
+        let key = key.split(';').next().unwrap_or_default();
         (self.hidden)(key) || self.entry_hidden.is_some_and(|f| f(key, view.entry))
     }
 
@@ -221,6 +234,12 @@ impl<'a> Evaluator<'a> {
         )
     }
 
+    /// Charges work done for this evaluation elsewhere.
+    pub(crate) fn charge(&self, steps: u64) {
+        // Over budget shows in `within_budget`.
+        let _ = self.meter.charge(steps);
+    }
+
     /// Whether the budget still holds. [`Evaluator::values`] returns less than everything
     /// once it does not.
     pub fn within_budget(&self) -> Result<(), Exhausted> {
@@ -234,6 +253,13 @@ impl<'a> Evaluator<'a> {
             out.extend(a.values.iter().map(|v| Cow::Borrowed(&*v.bytes)));
         }
         let schema = self.schema();
+        // A description stands for the variants holding its options too.
+        for a in view.entry.attributes.iter().filter(|a| a.key.contains(';')) {
+            let _ = self.meter.charge(1 + a.key.len() as u64 / 64);
+            if *a.key != *key && schema.names(key, &a.key) && !self.is_hidden(&a.key, view) {
+                out.extend(a.values.iter().map(|v| Cow::Borrowed(&*v.bytes)));
+            }
+        }
         // A type stands for its subtypes too.
         let subtypes = schema.subtypes(key);
         if !subtypes.is_empty() {
@@ -335,7 +361,7 @@ impl<'a> Evaluator<'a> {
     fn key_for(&self, desc: &[u8], view: EntryView<'_>) -> Result<String, Tri> {
         let text = String::from_utf8_lossy(desc);
         let schema = self.schema();
-        let key = schema.canonical(&text);
+        let key = self.description_key(&text);
         if self.policy.hidden_is_undefined && self.is_hidden(&key, view) {
             return Err(Tri::Undefined);
         }
@@ -343,7 +369,7 @@ impl<'a> Evaluator<'a> {
             .store
             .constructed_rules()
             .iter()
-            .any(|r| schema.canonical(r.attribute()) == key);
+            .any(|r| schema.canonical(r.attribute()) == schema.canonical(&text));
         if !schema.is_known(&text) && !constructed {
             match self.policy.unknown_attribute {
                 UnknownEval::Undefined => return Err(Tri::Undefined),
@@ -351,25 +377,60 @@ impl<'a> Evaluator<'a> {
                 UnknownEval::Evaluate => {}
             }
         }
-        if self.tagged(&text) {
-            return Err(Tri::False);
+        if let Some(t) = self.options_verdict(&text, view) {
+            return Err(t);
         }
         Ok(key)
     }
 
-    /// Whether `desc` names a tagged variant the directory holds no values of.
-    fn tagged(&self, desc: &str) -> bool {
-        self.policy.attribute_options == AttributeOptions::Distinct
-            && schema::has_tagging_option(desc)
+    /// The key `desc` is looked up by. Its options are the client's, so reading them is
+    /// charged.
+    fn description_key(&self, desc: &str) -> String {
+        // Over budget shows in `within_budget`.
+        let _ = self.meter.charge(desc.len() as u64 / 64);
+        if self.policy.attribute_options == AttributeOptions::Distinct {
+            self.schema().variant_key(desc)
+        } else {
+            self.schema().canonical(desc)
+        }
+    }
+
+    /// What the options of `desc` make of an assertion on it, when they settle it: false
+    /// for a tagged variant the entry does not hold, Undefined for a description the server
+    /// does not recognise.
+    fn options_verdict(&self, desc: &str, view: EntryView<'_>) -> Option<Tri> {
+        if self.policy.attribute_options != AttributeOptions::Distinct {
+            return None;
+        }
+        let variant = match &self.policy.known_options {
+            None => schema::has_tagging_option(desc),
+            Some(known) => match self.schema().description_kind(desc, known) {
+                DescriptionKind::Attribute => false,
+                DescriptionKind::Variant => true,
+                DescriptionKind::Unrecognised => return Some(Tri::Undefined),
+            },
+        };
+        if !variant {
+            return None;
+        }
+        let key = self.schema().variant_key(desc);
+        // Each of the entry's attributes may be compared with the name, once per filter
+        // item: over budget shows in `within_budget`.
+        let mut compared = 0u64;
+        let held = view.entry.attributes.iter().any(|a| {
+            compared = compared.saturating_add(1);
+            self.schema().names(&key, &a.key)
+        });
+        let _ = self.meter.charge(compared + desc.len() as u64 / 64);
+        (!held).then_some(Tri::False)
     }
 
     fn present(&self, desc: &[u8], view: EntryView<'_>) -> Tri {
-        let schema = self.schema();
         let text = String::from_utf8_lossy(desc);
-        if self.tagged(&text) {
-            return Tri::False;
+        if let Some(t) = self.options_verdict(&text, view) {
+            return t;
         }
-        let key = schema.canonical(&text);
+        let key = self.description_key(&text);
         if key == OBJECT_CLASS_KEY && self.policy.objectclass_always_present {
             return Tri::True;
         }
@@ -405,6 +466,9 @@ impl<'a> Evaluator<'a> {
             }
         }
         let syntax = self.schema().syntax(&key);
+        if self.policy.empty_assertion_undefined && a.value.is_empty() && syntax != Syntax::Octet {
+            return Ok(Tri::Undefined);
+        }
         self.match_syntax(syntax, &key, &a.value, view)
     }
 

@@ -10,13 +10,14 @@ import {
   Textarea,
   TextInput,
   useToast,
+  failureTitle,
 } from '@/components';
 import { SEVERITIES, SEVERITY_LABEL } from '@/domain/vocab';
 import { useAddCaseItem, useCreateCase } from './data';
 import { ITEM_KIND_LABEL } from './ui';
 import styles from './cases.module.css';
 import { type AttachTarget } from '@/app/paths';
-import { fieldErrorsOf } from '@/api';
+import { fieldErrorsOf, outcomeUnknown } from '@/api';
 
 const NO_SEVERITY = '';
 
@@ -70,10 +71,13 @@ export function NewCaseDialog({
       try {
         await addItem.add(caseId, { kind: attach.kind, ref_id: attach.ref });
       } catch (err) {
+        const what = ITEM_KIND_LABEL[attach.kind].toLowerCase();
+        const unsure = `The case was opened. Attaching the ${what}: outcome unknown`;
         toast.show({
-          title: `The case was opened, but the ${ITEM_KIND_LABEL[attach.kind].toLowerCase()} was not attached`,
+          title: failureTitle(err, `The case was opened, but the ${what} was not attached`, unsure),
           description: describeError(err),
-          tone: 'warning',
+          // An unknown outcome stays on screen until it is closed.
+          tone: outcomeUnknown(err) ? 'danger' : 'warning',
         });
       }
     }

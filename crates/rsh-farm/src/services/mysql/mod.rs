@@ -33,8 +33,8 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use rsh_base::{AuthPolicy, BoxFuture, BoxedIo, CapturedCredential, ConnInfo, Transport};
 use rsh_proto_mysql::{
-    Classifier, Heuristics, MyEvent, MyHandler, MyPersona, QueryResponder, RecordedResponder,
-    UploadSink, auth,
+    Classifier, Heuristics, MyEvent, MyEventKind, MyHandler, MyPersona, QueryResponder,
+    RecordedResponder, UploadSink, auth,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -278,6 +278,9 @@ impl MyInstance {
     }
 
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
+        // Statements and parameters, uploads and classification targets are cut at these.
+        ctx.emitter
+            .engine_cuts(&[self.persona.limits.max_event_bytes, 1024, 512]);
         let (queue, rx) = EventQueue::<MyEvent>::new(
             &ctx,
             self.bridge.event_queue.max(16),
@@ -291,6 +294,7 @@ impl MyInstance {
         let events: Arc<dyn EventPush> = queue.clone();
         let session = Arc::new(MySession {
             queue: queue.clone(),
+            credential_wait: Duration::from_millis(self.bridge.credential_wait_ms),
             tls: self
                 .tls
                 .as_ref()
@@ -376,6 +380,8 @@ impl ServiceInstance for MyInstance {
 /// The engine's view of the farm for one session.
 struct MySession {
     queue: Arc<EventQueue<MyEvent>>,
+    /// Longest wait for room in the queue before the engine reads more.
+    credential_wait: Duration,
     tls: Option<CapturingUpgrader>,
     auth: Arc<HoneyAuth>,
     responder: SessionResponder,
@@ -386,8 +392,30 @@ struct MySession {
 }
 
 impl MyHandler for MySession {
-    fn on_event(&self, _conn: &ConnInfo, event: &MyEvent) {
-        self.queue.push(event.clone());
+    fn on_event(&self, conn: &ConnInfo, event: &MyEvent) {
+        if matches!(event.kind, MyEventKind::Credential { .. }) {
+            self.on_credential(conn, event);
+        } else {
+            self.queue.push(event.clone());
+        }
+    }
+
+    fn on_credential(&self, _conn: &ConnInfo, event: &MyEvent) -> bool {
+        // A credential is noted at once, before the responder is asked about the statement
+        // that writes it: what the responder reports of that statement is cut by it. One the
+        // queue cannot take is in no event, so it is cut nowhere.
+        let kept = self.queue.push_credential(event.clone());
+        if kept && let MyEventKind::Credential { credential, .. } = &event.kind {
+            self.queue
+                .emitter()
+                .reported()
+                .note_queued(&credential.secret);
+        }
+        kept
+    }
+
+    fn wait_for_room(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.queue.room(self.credential_wait))
     }
 
     fn tls_upgrader(&self) -> Option<&dyn rsh_base::TlsUpgrader> {

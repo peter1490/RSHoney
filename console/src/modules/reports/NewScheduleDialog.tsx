@@ -1,10 +1,18 @@
 import { useState } from 'react';
-import type { Cadence, NewReportSchedule, ReportFormat, ReportKind, Weekday } from '@/api/schemas';
+import type {
+  Cadence,
+  NewReportSchedule,
+  ReportFormat,
+  ReportKind,
+  ScheduleView,
+  Weekday,
+} from '@/api/schemas';
 import { useOperationAccess, usePermission } from '@/auth';
 import {
   Banner,
   Button,
   Checkbox,
+  ConfirmDialog,
   describeError,
   Dialog,
   Field,
@@ -12,47 +20,67 @@ import {
   Textarea,
   TextInput,
   useToast,
+  failureTitle,
 } from '@/components';
 import { CADENCES, REPORT_FORMATS, REPORT_KINDS, WEEKDAYS } from './catalog';
-import { useCreateSchedule } from './data';
+import { useCreateSchedule, useDeleteSchedule, useReplaceSchedule } from './data';
 import { CADENCE_LABEL, FORMAT_LABEL, KIND_LABEL, SUBJECT_OF, WEEKDAY_LABEL } from './ui';
 import styles from './reports.module.css';
-import { fieldErrorsOf } from '@/api';
+import { fieldErrorsOf, useNotConfigured } from '@/api';
 
 const HOURS = Array.from({ length: 24 }, (_, h) => h);
 
 /**
  * Schedules a report (`createReportSchedule`): kind and subject, cadence (weekday for weekly, day
  * 1–28 for monthly), hour in UTC, format, and recipients, who are principals of the organisation
- * only (`user:…`, `group:…`); the API refuses outside addresses.
+ * only (`user:…`, `group:…`); the API refuses outside addresses. With `current`, changes it
+ * (`replaceReportSchedule`, which is also how one is paused) or deletes it, with If-Match.
  */
-export function NewScheduleDialog({ onClose }: { onClose: () => void }) {
+export function NewScheduleDialog({
+  current,
+  onClose,
+}: {
+  current?: ScheduleView;
+  onClose: () => void;
+}) {
   const toast = useToast();
   const create = useCreateSchedule();
-  const access = useOperationAccess('createReportSchedule');
+  const replace = useReplaceSchedule();
+  const remove = useDeleteSchedule();
+  const operation = current ? 'replaceReportSchedule' : 'createReportSchedule';
+  const access = useOperationAccess(operation);
+  const deleteAccess = useOperationAccess('deleteReportSchedule');
   const internalsAllowed = usePermission('deception.manage');
-  const [name, setName] = useState('');
-  const [kind, setKind] = useState<ReportKind>('weekly_soc_digest');
-  const [subject, setSubject] = useState('');
-  const [cadence, setCadence] = useState<Cadence>('weekly');
-  const [weekday, setWeekday] = useState<Weekday>('monday');
-  const [dayOfMonth, setDayOfMonth] = useState('1');
-  const [hour, setHour] = useState('7');
-  const [format, setFormat] = useState<ReportFormat>('html');
-  const [recipients, setRecipients] = useState('');
-  const [enabled, setEnabled] = useState(true);
-  const [internals, setInternals] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [name, setName] = useState(current?.name ?? '');
+  const [kind, setKind] = useState<ReportKind>(current?.kind ?? 'weekly_soc_digest');
+  const [subject, setSubject] = useState(current?.subject ?? '');
+  const [cadence, setCadence] = useState<Cadence>(current?.cadence ?? 'weekly');
+  const [weekday, setWeekday] = useState<Weekday>(current?.weekday ?? 'monday');
+  const [dayOfMonth, setDayOfMonth] = useState(String(current?.day_of_month ?? 1));
+  const [hour, setHour] = useState(String(current?.hour_utc ?? 7));
+  const [format, setFormat] = useState<ReportFormat>(current?.format ?? 'html');
+  const [recipients, setRecipients] = useState((current?.recipients ?? []).join('\n'));
+  const [enabled, setEnabled] = useState(current?.enabled ?? true);
+  const [internals, setInternals] = useState(current?.include_internals ?? false);
   const [error, setError] = useState<unknown>(null);
   const errors = fieldErrorsOf(error);
   const needsSubject = SUBJECT_OF[kind];
+  // A server without a notifier refuses a schedule with recipients, and takes one without.
+  const noDelivery = useNotConfigured(
+    operation,
+    /[^\s,]/.test(recipients) ? 'recipients' : undefined,
+  );
 
   const blocked = !access.allowed
     ? access.reason
-    : name.trim() === ''
-      ? 'Name the schedule'
-      : needsSubject && subject.trim() === ''
-        ? `Name the ${needsSubject.label.toLowerCase()}`
-        : null;
+    : noDelivery
+      ? noDelivery.detail
+      : name.trim() === ''
+        ? 'Name the schedule'
+        : needsSubject && subject.trim() === ''
+          ? `Name the ${needsSubject.label.toLowerCase()}`
+          : null;
 
   const submit = async () => {
     if (blocked) return;
@@ -74,34 +102,64 @@ export function NewScheduleDialog({ onClose }: { onClose: () => void }) {
       include_internals: internals,
     };
     try {
-      await create.create(body);
-      toast.show({ title: 'Report scheduled', tone: 'success' });
+      if (current) await replace.replace(current, body);
+      else await create.create(body);
+      toast.show({ title: current ? 'Schedule saved' : 'Report scheduled', tone: 'success' });
       onClose();
     } catch (err) {
       setError(err);
     }
   };
 
+  if (current && confirming)
+    return (
+      <ConfirmDialog
+        title={`Delete ${current.name}`}
+        description="No further report is produced on this schedule. The reports it produced stay."
+        confirmLabel="Delete the schedule"
+        error={remove.error}
+        onClose={() => setConfirming(false)}
+        onConfirm={async () => {
+          await remove.remove(current);
+          toast.show({ title: 'Schedule deleted', tone: 'success' });
+          onClose();
+        }}
+      />
+    );
+
   return (
     <Dialog
       open
       onClose={onClose}
-      title="Schedule a report"
+      title={current ? `Schedule ${current.name}` : 'Schedule a report'}
       description="Scheduled reports go to principals of the organisation only."
       size="lg"
       footer={
         <>
+          {current && (
+            <Button
+              variant="danger"
+              disabled={!deleteAccess.allowed}
+              title={deleteAccess.allowed ? undefined : deleteAccess.reason}
+              onClick={() => {
+                remove.reset();
+                setConfirming(true);
+              }}
+            >
+              Delete
+            </Button>
+          )}
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
           <Button
             variant="primary"
-            loading={create.isPending}
+            loading={create.isPending || replace.isPending}
             disabled={blocked !== null}
             title={blocked ?? undefined}
             onClick={() => void submit()}
           >
-            Schedule
+            {current ? 'Save' : 'Schedule'}
           </Button>
         </>
       }
@@ -115,7 +173,7 @@ export function NewScheduleDialog({ onClose }: { onClose: () => void }) {
         }}
       >
         {error !== null && Object.keys(errors).length === 0 && (
-          <Banner tone="danger" label="Schedule refused">
+          <Banner tone="danger" label={failureTitle(error, 'Schedule refused')}>
             {describeError(error)}
           </Banner>
         )}

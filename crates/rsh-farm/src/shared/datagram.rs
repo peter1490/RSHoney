@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::events::Emitter;
+use crate::shared::boxed;
 
 /// Rounds of the fold loop for one datagram (each round waits for the engine's next timer).
 const MAX_FOLD_ROUNDS: usize = 64;
@@ -660,7 +661,7 @@ pub struct Item {
     pub dedup: String,
     /// The event to publish when this is the first of its kind in the window; `None` for
     /// items that are only counted.
-    pub event: Option<Event>,
+    pub event: Option<Box<Event>>,
 }
 
 impl Item {
@@ -962,7 +963,7 @@ impl Aggregator {
         wall: Timestamp,
         item: Item,
         current: &ConnInfo,
-    ) -> Option<Event> {
+    ) -> Option<Box<Event>> {
         let hash = self.hasher.hash_one(item.dedup.as_str());
         let credential = item.is_credential();
         let mut category = item.category;
@@ -1152,8 +1153,8 @@ pub fn restamp(
 
 /// Builds the summary event of a closed window: `payload` carries `aggregate` in its extra
 /// keys (the caller chooses the dataset), stamped for the window's source.
-pub fn summary_event(emitter: &Emitter, payload: Payload, summary: &Summary) -> Event {
-    let mut e = emitter.event(payload);
+pub fn summary_event(emitter: &Emitter, payload: Payload, summary: &Summary) -> Box<Event> {
+    let mut e = boxed::event(emitter, payload);
     e.event.action = Some("datagram-summary".into());
     e.event.start = Some(summary.start);
     e.event.end = Some(summary.end);
@@ -1219,7 +1220,7 @@ pub async fn serve<E: Engine>(
         out
     };
     for e in events {
-        ctx.emitter.emit(e).await;
+        boxed::emit(&ctx.emitter, e).await;
     }
     ran.replies
 }
@@ -1257,7 +1258,7 @@ pub async fn tick<E: Engine>(
         out
     };
     for e in events {
-        ctx.emitter.emit(e).await;
+        boxed::emit(&ctx.emitter, e).await;
     }
     step.outs
         .into_iter()
@@ -1297,7 +1298,7 @@ pub async fn shutdown<E: Engine>(
         out
     };
     for e in events {
-        ctx.emitter.emit(e).await;
+        boxed::emit(&ctx.emitter, e).await;
     }
 }
 
@@ -1355,7 +1356,7 @@ mod tests {
             source: IpAddr::from(ip),
             category: kind.into(),
             dedup: kind.into(),
-            event: Some(e),
+            event: Some(Box::new(e)),
         }
     }
 

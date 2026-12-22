@@ -331,6 +331,101 @@ async fn openssh_login_exec_files_events_and_host_key_across_restart() {
     farm.stop().await;
 }
 
+/// `ssh -L` to a socket path (`/var/run/docker.sock` is a common first look): nothing is
+/// connected, and the event names the path.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openssh_forward_to_a_socket_path_is_recorded() {
+    const TARGET: &str = "/var/run/docker.sock";
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("skipped: no OpenSSH client on PATH");
+        return;
+    };
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut NodeConfig, _| shell_catalog(c))),
+        decoys_from: Some(Box::new(|f: &Fleet| vec![shell_decoy(f)])),
+        ..FarmOpts::default()
+    })
+    .await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+    let local = ssh.dir.path().join("l.sock");
+    let forward = format!("{}:{TARGET}", local.display());
+    let mut child = ssh
+        .command(port, USER, PASSWORD, false, &["-N", "-L", &forward])
+        .spawn()
+        .unwrap_or_else(|e| panic!("ssh: {e}"));
+    let mut stream = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(s) = tokio::net::UnixStream::connect(&local).await {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the client opened no local socket"));
+    let _ = stream.write_all(b"GET /version HTTP/1.0\r\n\r\n").await;
+    // Refused: the client closes our end.
+    let mut answer = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut answer)).await;
+    assert!(read.is_ok(), "the forward was neither refused nor closed");
+    let _ = child.kill().await;
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let ssh_events = of_dataset(&events, "rshoney.ssh");
+    assert!(
+        ssh_events
+            .iter()
+            .any(|e| str_at(e, "/rshoney/ssh/socket_path") == Some(TARGET)),
+        "{}",
+        dump(&ssh_events)
+    );
+    farm.stop().await;
+}
+
+/// `ssh host command < payload`, the usual way to drop a file without `scp`: what the command
+/// did not read is kept as an object, in one event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openssh_input_that_no_command_reads_is_kept() {
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("skipped: no OpenSSH client on PATH");
+        return;
+    };
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut NodeConfig, _| shell_catalog(c))),
+        decoys_from: Some(Box::new(|f: &Fleet| vec![shell_decoy(f)])),
+        ..FarmOpts::default()
+    })
+    .await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+    let payload = ssh.dir.path().join("payload");
+    let content = b"#!/bin/sh\necho dropped over stdin\n";
+    std::fs::write(&payload, content).unwrap_or_else(|e| panic!("{e}"));
+    let input = std::fs::File::open(&payload).unwrap_or_else(|e| panic!("{e}"));
+    let mut c = ssh.command(port, USER, PASSWORD, false, &[]);
+    c.arg("cat > /tmp/dropper.sh")
+        .stdin(std::process::Stdio::from(input));
+    let run = tokio::time::timeout(Duration::from_secs(60), c.output()).await;
+    assert!(run.is_ok_and(|r| r.is_ok()), "ssh did not end");
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let ssh_events = of_dataset(&events, "rshoney.ssh");
+    let digest = sha_hex(content);
+    let refused: Vec<_> = ssh_events
+        .iter()
+        .filter(|e| e.pointer("/rshoney/ssh/refused_bytes").is_some())
+        .collect();
+    assert_eq!(refused.len(), 1, "{}", dump(&ssh_events));
+    assert_eq!(
+        str_at(refused[0], "/rshoney/ssh/refused_data/sha256"),
+        Some(digest.as_str()),
+        "{}",
+        dump(&ssh_events)
+    );
+    assert_eq!(farm.object(&digest).as_deref(), Some(&content[..]));
+    farm.stop().await;
+}
+
 /// The honey passwords typed at the Telnet login and inside commands, file names and
 /// arguments never reach a published event or a log line at TRACE level.
 #[tokio::test]
@@ -373,6 +468,72 @@ async fn telnet_honey_passwords_never_reach_an_event_or_a_log_line() {
         "nothing was redacted"
     );
     assert_secrets_absent(&farm, &logs, &[PASSWORD, "battery-staple"]);
+}
+
+/// The answer of a shell that refused to nest further (the fixture's wording).
+const TOO_DEEP: &str = "nesting too deep";
+
+/// Functions that call themselves until the shell refuses, with little and with much nested in
+/// each level: 30 compounds is the most a function body may hold.
+fn deepest_lines() -> Vec<String> {
+    let mut lines = Vec::new();
+    for n in [1, 8, 30] {
+        let nest = |open: &str, inner: &str, close: &str| {
+            format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+        };
+        for body in [
+            nest("{ ", "f", "; }"),
+            nest("( ", "f", " )"),
+            nest("if true; then ", "f", "; fi"),
+            nest("case a in a) ", "f", ";; esac"),
+            format!("echo {}", nest("${a:-", "$(f)", "}")),
+            format!("echo {}", nest("$((1+", "$(f)", "))")),
+            format!("echo {}", nest("\"$(echo ", "$(f)", ")\"")),
+            nest("{ ", "eval f", "; }"),
+        ] {
+            lines.push(format!("f() {{ {body}; }}; f"));
+        }
+    }
+    lines
+}
+
+/// The shell stops nesting before a worker's 2 MiB stack ends, with the frames the node needs
+/// to reach it (over SSH they are deeper; skipped when there is no OpenSSH client).
+#[test]
+fn the_deepest_recursion_fits_in_a_worker_stack() {
+    on_worker_stacks(2 << 20, async {
+        let front = Arc::new(ChannelFrontend::new(64));
+        let mut farm = channel_farm(front.clone()).await;
+        // A session each: some refusals end it, as a crashed shell would.
+        for (port, line) in (41100..).zip(deepest_lines()) {
+            let mut t = telnet(&front, peer(7, port)).await;
+            t.login(USER, PASSWORD)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            t.send(format!("{line}\r").as_bytes()).await;
+            t.read_until(TOO_DEEP)
+                .await
+                .unwrap_or_else(|e| panic!("{line}: {e}"));
+        }
+        farm.stop().await;
+
+        let Some(ssh) = OpenSsh::find() else {
+            eprintln!("SSH part skipped: no OpenSSH client on PATH");
+            return;
+        };
+        let mut farm = Farm::start(FarmOpts {
+            configure: Some(Box::new(|c: &mut NodeConfig, _| shell_catalog(c))),
+            decoys_from: Some(Box::new(|f: &Fleet| vec![shell_decoy(f)])),
+            ..FarmOpts::default()
+        })
+        .await;
+        let port = farm.addr(DECOY_IP, SSH_PORT).port();
+        for line in deepest_lines() {
+            let r = ssh.exec(port, USER, PASSWORD, false, &line).await;
+            assert!(format!("{r:?}").contains(TOO_DEEP), "{line}: {r:?}");
+        }
+        farm.stop().await;
+    });
 }
 
 /// The same over SSH, with the system OpenSSH client (skipped when absent).

@@ -61,7 +61,7 @@ are audited as `failed` by the framework. Tests: `downloads_never_hand_a_browser
 
 | Port | Default | Production |
 |---|---|---|
-| `dyn LabReplayQueue` | `MemoryLabReplayQueue` | `rsh-lab` replay jobs (lab network only) |
+| `dyn LabReplayQueue` | `MemoryLabReplayQueue` | `backend/lab.rs`: a lab job, worked by `rsh-lab serve` against a reference without network |
 | `dyn CaseOpener` | `DirectoryCaseOpener` over the cases module's `CaseDirectory::create` (session attached) | the external case tool |
 | `dyn BlockingFeed` | `PublicationBlockingFeed`: the oldest active internal blocking feed carrying addresses, through the sharing module's `PublicationEngine` (`no_feed` without one); `MemoryBlockingFeed` for tests | `PublicationEngine` over `rsh_publish::FeedCompiler` |
 | `dyn AllowList` | `MemoryAllowList::with_shared`: the sharing allow-list (`network` entries), known scanners, in-process entries | same |
@@ -79,6 +79,13 @@ manual block (honey-credential evidence is not visible in session summaries).
 
 - The default allow-list does not read the sharing module's allow-list (kept decoupled while
   that module changes); production wiring should pass one `AllowList` built over both.
+- Lab evidence is written by the worker's results (`profiles::lab`). Each request is replayed on
+  its own connection, without the session before it. The farm keeps request and response
+  bodies, not whole messages: a request without its request line is listed with that reason, and
+  a comparison with a body-only decoy answer compares bodies. `replay_in_lab` answers
+  `not_configured` while no lab worker has a usable key. Its 202 carries
+  `lab.worker_last_seen` (null: never). A replay waiting for a worker is shown on the session,
+  also after a lapsed lease; it can be cancelled (`cancelLabJob`) and is given up after 7 days.
 - Screen (RDP) replay is not modelled.
 - The default `ObjectCatalog` scans the session store; production needs the object kind stored
   with the object. The magic-byte sniff only covers unknown objects and is a backstop, not a

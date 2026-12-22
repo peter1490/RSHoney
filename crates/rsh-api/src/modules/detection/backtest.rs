@@ -132,7 +132,11 @@ impl BacktestSource for EventStoreSource {
                 order: Order::OldestFirst,
             };
             let mut scan = Scan::default();
-            let mut rows = self.events.export(&query).await.map_err(|e| e.to_string())?;
+            let mut rows = self
+                .events
+                .export(&query)
+                .await
+                .map_err(|e| e.to_string())?;
             while let Some(row) = rows.next().await {
                 let row = match row {
                     Ok(r) => r,
@@ -437,10 +441,7 @@ impl BacktestScheduler {
         // Oldest first: job identifiers are UUIDv7.
         queued.sort_by(|a, b| a.0.cmp(&b.0));
         for (key, v) in queued {
-            match self
-                .one(state, &ports, &key, v.revision, v.value)
-                .await
-            {
+            match self.one(state, &ports, &key, v.revision, v.value).await {
                 Ok(true) => pass.finished += 1,
                 Ok(false) => {}
                 Err(e) => {

@@ -17,15 +17,17 @@ memchr = "2.8"
 parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_yaml_ng = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Tests only: a paused clock, so that idle timeouts pass at once.
+tokio = { workspace = true, features = ["test-util"] }
 proptest = { workspace = true }
 rcgen = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
 # Real LDAP client for interoperability tests (pure Rust, rustls with the ring provider).
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

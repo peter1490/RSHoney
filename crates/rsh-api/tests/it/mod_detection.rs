@@ -7,6 +7,7 @@ use super::common;
 #[path = "../fixtures/mod-ops/support.rs"]
 mod support;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use std::net::SocketAddr;
@@ -550,9 +551,174 @@ async fn alert_rules_are_validated_versioned_and_backtested() {
     assert_eq!(ids(&r), ["fortios.login"]);
 }
 
+/// A disabled route silences its destination: the answer to a write that leaves no alert
+/// destination enabled says so.
+#[tokio::test]
+async fn disabling_the_last_alert_destination_is_said() {
+    let channels = |names: &[(&str, &str)]| {
+        Some(LoadedAlertConfig {
+            loaded_at: Timestamp::from_unix_seconds(common::START as i64).unwrap(),
+            rules: BTreeMap::new(),
+            channels: names
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            refused: None,
+            lists_refused: None,
+        })
+    };
+    let live = Arc::new(MemoryLiveAlertConfig::default());
+    live.report(channels(&[("soc-chat", "chat"), ("siem", "intake")]));
+    let port = live.clone();
+    let w = World::new(move |b| b.with_port::<dyn LiveAlertConfig>(port)).await;
+    let c = w.h.contract();
+    let det = w.h.token("dee", &["detection"]);
+    let create = async |name: &str, channel: &str, enabled: bool| {
+        let route = json!({"name": name, "channel": channel, "min_severity": "low",
+                           "enabled": enabled});
+        let r = w.h.post("/api/v1/detection/routes", &det, route).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+        c.check("createNotificationRoute", &r);
+        r
+    };
+    // The chat destination has no route: it still gets alerts.
+    let siem = create("siem", "siem", false).await;
+    assert!(siem.json.get("warning").is_none(), "{}", siem.text());
+    let chat = create("soc-chat", "chat", true).await;
+    assert!(chat.json.get("warning").is_none(), "{}", chat.text());
+    // Disabling it leaves none.
+    let mut off = chat.json["spec"].clone();
+    off["enabled"] = json!(false);
+    let path = format!("/api/v1/detection/routes/{}", off["id"].as_str().unwrap());
+    let r = put(&w, &path, &det, &chat.etag(), off).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    c.check("replaceNotificationRoute", &r);
+    let warning = r.json["warning"].as_str().unwrap_or_default();
+    assert!(
+        warning.starts_with("no destination receives alerts"),
+        "{}",
+        r.text()
+    );
+    // It is said of the write, not of the record.
+    let r = w.h.get(&path, &det).await;
+    assert!(r.json.get("warning").is_none(), "{}", r.text());
+    c.check("getNotificationRoute", &r);
+    // A creation says it too, and nothing is said when the destinations are not known.
+    live.report(channels(&[
+        ("siem", "intake"),
+        ("soc-chat", "chat"),
+        ("pager", "paging"),
+    ]));
+    let pager = create("pager", "paging", false).await;
+    assert!(pager.json["warning"].is_string(), "{}", pager.text());
+    live.report(None);
+    let later = create("later", "webhook", false).await;
+    assert!(later.json.get("warning").is_none(), "{}", later.text());
+}
+
+/// The engines take the console's records as a set: one they cannot take holds back every
+/// change. Whoever writes or reads one of them sees why.
+#[tokio::test]
+async fn a_refused_configuration_is_said_where_it_is_written() {
+    const WHY: &str = "rule old.rule: unknown field `colour`";
+    let loaded = |refused: Option<&str>| {
+        Some(LoadedAlertConfig {
+            loaded_at: Timestamp::from_unix_seconds(common::START as i64).unwrap(),
+            rules: BTreeMap::new(),
+            channels: [("siem".to_owned(), "intake".to_owned())].into(),
+            refused: refused.map(str::to_owned),
+            lists_refused: None,
+        })
+    };
+    let live = Arc::new(MemoryLiveAlertConfig::default());
+    live.report(loaded(Some(WHY)));
+    let port = live.clone();
+    let w = World::new(move |b| b.with_port::<dyn LiveAlertConfig>(port)).await;
+    let c = w.h.contract();
+    let det = w.h.token("dee", &["detection"]);
+    let when = json!({"field": "url.original", "contains": "login"});
+    let tomorrow = "2026-01-02T00:00:00Z";
+    let writes = [
+        (
+            "/api/v1/detection/rules",
+            "createAlertRule",
+            "getAlertRule",
+            "listAlertRules",
+            rule("new.rule", 1, when),
+        ),
+        (
+            "/api/v1/suppressions",
+            "createSuppression",
+            "getSuppression",
+            "listSuppressions",
+            json!({"name": "quiet", "kind": "mute", "reason": "noise", "expires_at": tomorrow,
+                   "filter": "rule:new.rule"}),
+        ),
+        (
+            "/api/v1/detection/routes",
+            "createNotificationRoute",
+            "getNotificationRoute",
+            "listNotificationRoutes",
+            json!({"name": "siem", "channel": "siem", "min_severity": "low"}),
+        ),
+        (
+            "/api/v1/detection/maintenance-windows",
+            "createMaintenanceWindow",
+            "getMaintenanceWindow",
+            "listMaintenanceWindows",
+            json!({"reason": "patching", "decoys": ["web-1"], "start": "2026-01-01T06:00:00Z",
+                   "end": tomorrow}),
+        ),
+        (
+            "/api/v1/detection/known-scanners",
+            "addKnownScanner",
+            "getKnownScanner",
+            "listKnownScanners",
+            json!({"name": "survey", "networks": ["198.51.100.0/24"], "reason": "research"}),
+        ),
+    ];
+    let mut written = Vec::new();
+    for (path, create, get, list, body) in writes {
+        live.report(loaded(Some(WHY)));
+        let r = w.h.post(path, &det, body).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{path}: {}", r.text());
+        c.check(create, &r);
+        assert_eq!(r.json["refused"], WHY, "{path}: {}", r.text());
+        let id = r.json["id"].as_str().unwrap().to_owned();
+        let one = format!("{path}/{id}");
+        let r = w.h.get(&one, &det).await;
+        assert_eq!(r.json["refused"], WHY, "{path}: {}", r.text());
+        c.check(get, &r);
+        let r = w.h.get(path, &det).await;
+        assert_eq!(r.json["items"][0]["refused"], WHY, "{path}: {}", r.text());
+        c.check(list, &r);
+        written.push((one, get));
+    }
+    // Taken again: nothing is said.
+    live.report(loaded(None));
+    for (one, get) in written {
+        let r = w.h.get(&one, &det).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert!(r.json.get("refused").is_none(), "{}", r.text());
+        c.check(get, &r);
+    }
+}
+
 #[tokio::test]
 async fn routes_windows_and_scanners() {
-    let (w, _) = world().await;
+    // The engine delivers alerts to a chat and a mail-like intake destination.
+    let live = Arc::new(MemoryLiveAlertConfig::default());
+    live.report(Some(LoadedAlertConfig {
+        loaded_at: Timestamp::from_unix_seconds(common::START as i64).unwrap(),
+        rules: BTreeMap::new(),
+        channels: [("soc-chat", "chat"), ("siem", "intake")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .into(),
+        refused: None,
+        lists_refused: None,
+    }));
+    let port = live.clone();
+    let w = World::new(move |b| b.with_port::<dyn LiveAlertConfig>(port)).await;
     let c = w.h.contract();
     let det = w.h.token("dee", &["detection"]);
     let dec = w.h.token("dec", &["deception"]);
@@ -577,6 +743,44 @@ async fn routes_windows_and_scanners() {
         .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
     c.check("createNotificationRoute", &r);
+    // A route nothing could deliver is refused: no such destination, one of another kind,
+    // e-mail, an integration of its own, a name already routed.
+    for (body, field) in [
+        (json!({"name": "pager", "channel": "paging"}), "name"),
+        (json!({"name": "siem", "channel": "chat"}), "channel"),
+        (json!({"name": "siem", "channel": "email"}), "channel"),
+        (
+            json!({"name": "siem", "channel": "siem",
+                   "integration": "int_01890a5d-ac96-774b-bcce-b302099a8057"}),
+            "integration",
+        ),
+        (json!({"name": "soc-chat", "channel": "chat"}), "name"),
+    ] {
+        let mut body = body;
+        body["min_severity"] = json!("low");
+        let r = w.h.post("/api/v1/detection/routes", &det, body).await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+        assert!(r.text().contains(field), "{field}: {}", r.text());
+        c.check("createNotificationRoute", &r);
+    }
+    // A SIEM route goes through an intake; a disabled one sends nothing and may wait for its
+    // destination, but cannot be enabled before it exists.
+    let body = json!({"name": "siem", "channel": "siem", "min_severity": "low"});
+    let r = w.h.post("/api/v1/detection/routes", &det, body).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let mut later = json!({"name": "later", "channel": "paging", "min_severity": "low",
+                           "enabled": false});
+    let r =
+        w.h.post("/api/v1/detection/routes", &det, later.clone())
+            .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let id = r.json["spec"]["id"].as_str().unwrap().to_owned();
+    later["id"] = json!(id);
+    later["enabled"] = json!(true);
+    let path = format!("/api/v1/detection/routes/{id}");
+    let r = put(&w, &path, &det, &r.etag(), later).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    c.check("replaceNotificationRoute", &r);
 
     // Maintenance windows: bounded length.
     let mw = json!({"reason": "patching", "decoys": [support::decoy()],
@@ -1123,6 +1327,9 @@ async fn a_rule_is_enforced_only_while_the_engine_runs_that_revision() {
         live.report(Some(LoadedAlertConfig {
             loaded_at,
             rules: [("live.login".to_owned(), revision)].into(),
+            channels: BTreeMap::new(),
+            refused: None,
+            lists_refused: None,
         }));
     };
     loads(written, stored.revision);

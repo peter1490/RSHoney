@@ -1,11 +1,17 @@
 //! The stream engine: framing, dispatch, reactions, responses.
 
 mod bind;
+mod control;
 mod layer;
 mod ops;
+mod order;
 mod persist;
 mod plan;
+mod record;
 mod search;
+
+pub(crate) use bind::refused_credential;
+pub(crate) use record::{Holds, holds, unread_event};
 
 use std::collections::{HashSet, VecDeque};
 use std::future::poll_fn;
@@ -23,13 +29,14 @@ use crate::eval::{EntryView, Evaluator, Tri};
 use crate::events::{AnomalyKind, EndReason, IdentityClass, LdapEvent, LdapHandler, LdapSummary};
 use crate::filter::Filter;
 use crate::msg::{
-    self, Control, DecodeFailure, Decoded, LdapMessage, LdapResult, ProtocolOp, encode_message,
+    self, Control, DecodeFailure, Decoded, LdapMessage, LdapResult, ProtocolOp, Surplus,
+    SurplusSite, encode_message,
 };
 use crate::octets::Octets;
 use crate::overlay::PrincipalView;
 use crate::persona::{
-    ClassPolicy, ControlKind, Delay, LdapPersona, MatchedDn, MethodMatch, Outcome, PersonaError,
-    Reaction, Situation, TokenField, TransportMatch, expand_template,
+    ClassPolicy, ControlKind, Delay, Diagnostic, LdapPersona, MatchedDn, MethodMatch, Outcome,
+    PersonaError, Reaction, Situation, TokenField, TransportMatch, expand_template,
 };
 use crate::store::DirectoryStore;
 use crate::store::{Entry, EntryId};
@@ -67,6 +74,7 @@ pub async fn serve_connection(
         inbuf: Vec::new(),
         queue: VecDeque::new(),
         eof: false,
+        gone: None,
         muted: false,
         waited: false,
         zero_cookie_given: false,
@@ -79,7 +87,9 @@ pub async fn serve_connection(
         pages: Vec::new(),
         cookie_counter: 0,
         bound_ndn: None,
+        operation: control::Operation::default(),
         persist: Vec::new(),
+        framing_lost: false,
         template_counter: 0,
         summary: LdapSummary {
             tls,
@@ -234,6 +244,8 @@ pub(crate) struct Tpl {
     pub class: String,
     pub other: String,
     pub change: &'static str,
+    /// The persona's answer to a faulty control, ahead of the situation.
+    pub fault: Option<Box<Diagnostic>>,
 }
 
 pub(crate) enum Incoming {
@@ -272,6 +284,8 @@ pub(crate) struct Conn {
     inbuf: Vec<u8>,
     queue: VecDeque<Incoming>,
     eof: bool,
+    /// Set once the client takes nothing more.
+    gone: Option<Gone>,
     /// The search being served was given up before it started: nothing is sent for it.
     pub(crate) muted: bool,
     /// The request being served had arrived before the one ahead of it was done with.
@@ -290,12 +304,26 @@ pub(crate) struct Conn {
     pub cookie_counter: u64,
     /// Normalised DN of the bound identity (its entry, or the bind name).
     pub bound_ndn: Option<String>,
+    /// What the controls of the request being served change about it.
+    pub(crate) operation: control::Operation,
     /// Open persistent and synchronising searches.
     pub(crate) persist: Vec<persist::Persistent>,
+    /// A message that does not decode, or bytes that frame none, were received: what
+    /// follows cannot be cut into requests with certainty.
+    pub(crate) framing_lost: bool,
     /// Counter of persona BER templates on this connection.
     pub template_counter: u64,
     pub summary: LdapSummary,
     started: tokio::time::Instant,
+}
+
+/// A client that takes nothing more: what it had already sent is still read and
+/// recorded, unanswered, within `connection.close_grace_ms` and `close_grace_bytes`.
+struct Gone {
+    /// How the connection ends.
+    end: EndReason,
+    until: tokio::time::Instant,
+    left: usize,
 }
 
 /// What woke a wait for input.
@@ -417,6 +445,7 @@ impl Conn {
 
     /// Whether canonical attribute `key` is hidden from the current identity.
     pub fn hidden_attr(&self, key: &str) -> bool {
+        let key = key.split(';').next().unwrap_or_default();
         self.cp.never.contains(key)
             || self
                 .cp
@@ -428,6 +457,8 @@ impl Conn {
     /// Whether canonical attribute `key` of the entry `ndn` is hidden from the current
     /// identity (class rules, then self-only attributes on other entries).
     pub fn hidden_attr_on(&self, key: &str, ndn: &str) -> bool {
+        // Access rules are about types, their variants included.
+        let key = key.split(';').next().unwrap_or_default();
         self.hidden_attr(key)
             || (self.self_only_keys().contains(key) && self.bound_ndn.as_deref() != Some(ndn))
     }
@@ -463,7 +494,10 @@ impl Conn {
             };
         };
         let principal = self.identity.principal().unwrap_or_default().to_owned();
-        let diagnostic = t.situation.and_then(|s| self.p.diagnostics.get(&s));
+        let diagnostic = t
+            .fault
+            .as_deref()
+            .or_else(|| t.situation.and_then(|s| self.p.diagnostics.get(&s)));
         let (result_code, message) = match diagnostic {
             Some(d) => (d.code.unwrap_or(spec.code), &d.message),
             None => (spec.code, &spec.message),
@@ -487,6 +521,10 @@ impl Conn {
                 _ => return None,
             })
         };
+        let mut message = expand_template(message, &vars);
+        if let Some(note) = self.operation.note.as_ref().filter(|_| message.is_empty()) {
+            message.clone_from(note);
+        }
         LdapResult {
             code: result_code,
             matched_dn: Octets::from(match spec.matched_dn {
@@ -495,7 +533,7 @@ impl Conn {
                 MatchedDn::Closest => t.matched.clone(),
                 MatchedDn::Request => t.dn.clone(),
             }),
-            message: Octets::from(expand_template(message, &vars)),
+            message: Octets::from(message),
             referral: spec.referral.as_ref().map(|urls| {
                 urls.iter()
                     .map(|u| Octets::from(expand_template(u, &vars)))
@@ -504,7 +542,46 @@ impl Conn {
         }
     }
 
+    /// Whether a write has failed: nothing is sent any more.
+    pub(crate) fn gone(&self) -> bool {
+        self.gone.is_some()
+    }
+
+    /// The client takes nothing more; the connection will end with `end`.
+    fn peer_gone(&mut self, end: EndReason) {
+        let c = &self.p.connection;
+        let now = tokio::time::Instant::now();
+        self.gone = Some(Gone {
+            end,
+            until: now
+                .checked_add(Duration::from_millis(c.close_grace_ms))
+                .unwrap_or(now),
+            left: c.close_grace_bytes,
+        });
+    }
+
+    /// How long the authentication policy may take: its own limit, and no longer than the
+    /// connection or the time left to a client that is gone.
+    pub(crate) fn policy_wait(&self) -> Duration {
+        let c = &self.p.connection;
+        let lifetime = Duration::from_secs(c.max_connection_secs);
+        let mut wait = Duration::from_millis(c.auth_wait_ms)
+            .min(lifetime.saturating_sub(self.started.elapsed()));
+        if let Some(g) = &self.gone {
+            wait = wait.min(
+                g.until
+                    .saturating_duration_since(tokio::time::Instant::now()),
+            );
+        }
+        wait
+    }
+
+    /// Writes `message`. A failed write is not an error here: what the client had sent
+    /// is still to be recorded (see [`Gone`]).
     async fn send(&mut self, message: &[u8]) -> Result<(), EndReason> {
+        if self.gone() {
+            return Ok(());
+        }
         let sealed = match self.layer.as_mut() {
             Some(l) => l.seal(message).ok_or(EndReason::SaslLayer)?,
             None => message.into(),
@@ -519,16 +596,16 @@ impl Conn {
             io.flush().await
         };
         match tokio::time::timeout(idle, fut).await {
-            Err(_) => Err(EndReason::IdleTimeout),
-            Ok(Err(e)) => Err(EndReason::Io {
+            Err(_) => self.peer_gone(EndReason::IdleTimeout),
+            Ok(Err(e)) => self.peer_gone(EndReason::Io {
                 error: e.to_string(),
             }),
             Ok(Ok(())) => {
                 self.summary.bytes_out = self.summary.bytes_out.saturating_add(bytes.len() as u64);
                 self.summary.largest_write = self.summary.largest_write.max(bytes.len());
-                Ok(())
             }
         }
+        Ok(())
     }
 
     pub async fn send_msg(
@@ -576,7 +653,15 @@ impl Conn {
     }
 
     pub async fn send_notice(&mut self, o: Outcome) -> Result<(), EndReason> {
-        let result = self.result(o, &Tpl::default());
+        self.send_notice_with(o, &Tpl::default()).await
+    }
+
+    pub(crate) async fn send_notice_with(
+        &mut self,
+        o: Outcome,
+        tpl: &Tpl,
+    ) -> Result<(), EndReason> {
+        let result = self.result(o, tpl);
         let name = self.p.malformed.notice_name.clone().map(Octets::from);
         self.send_msg(
             0,
@@ -606,6 +691,11 @@ impl Conn {
                 self.send_notice(outcome).await?;
                 Err(end)
             }
+            Reaction::NoticeTwice { outcome } => {
+                self.send_notice(outcome).await?;
+                self.send_notice(outcome).await?;
+                Err(end)
+            }
             Reaction::Respond {
                 outcome,
                 then_close,
@@ -626,7 +716,8 @@ impl Conn {
 
     /// Pads processing time up to a delay drawn from `d`.
     pub async fn pace(&mut self, d: Delay, t0: Duration) {
-        if d.max_ms == 0 {
+        // Nobody is there to time an answer.
+        if d.max_ms == 0 || self.gone() {
             return;
         }
         let span = d.max_ms.saturating_sub(d.min_ms);
@@ -689,55 +780,65 @@ impl Conn {
         self.enforces(fault).then_some(fault)
     }
 
-    /// Checks controls: unknown ones are reported; an unrecognised critical control, or a
-    /// critical control that does not apply to this operation, gives the outcome to answer.
-    pub fn check_controls(
-        &mut self,
-        id: i64,
+    /// The reaction to controls that break the message itself: trailing elements a server
+    /// would read as the next control, or an assertion that is not a filter (a search
+    /// answers that one in its own order).
+    fn control_fault(
+        &self,
+        op: &ProtocolOp,
         controls: &[Control],
-        applies: &dyn Fn(&ControlKind) -> bool,
-        tpl: &mut Tpl,
-    ) -> Option<Outcome> {
-        let mut manage = false;
-        for c in controls {
+        surplus: &[Surplus],
+    ) -> Option<Reaction> {
+        let kind = |c: &Control| {
             let oid = lossy(&c.oid);
-            match self
-                .p
+            self.p
                 .controls
                 .iter()
                 .find(|s| s.oid == oid)
-                .map(|s| s.kind.clone())
-            {
-                None => {
-                    self.anomaly(
-                        AnomalyKind::UnknownControl,
-                        Some(id),
-                        oid.clone(),
-                        Vec::new(),
-                        &[],
-                    );
-                    if c.critical() {
-                        tpl.oid = oid;
-                        return Some(Outcome::UnavailableCriticalExtension);
-                    }
-                }
-                Some(k) => {
-                    if !applies(&k) && !matches!(k, ControlKind::Ignore) && c.critical() {
-                        tpl.oid = oid;
-                        tpl.situation = Some(Situation::ControlNotApplicable);
-                        return Some(Outcome::UnavailableCriticalExtension);
-                    }
-                    if k == ControlKind::ManageDsaIt && applies(&k) {
-                        if let Some(situation) = self.manage_dsa_it_fault(c, manage) {
-                            tpl.situation = Some(situation);
-                            return Some(Outcome::ProtocolError);
-                        }
-                        manage = true;
-                    }
-                }
+                .map(|s| &s.kind)
+        };
+        if let Some(r) = self.p.malformed.control_surplus
+            && let Some(first) = surplus
+                .iter()
+                .filter(|s| {
+                    s.elements
+                        .first()
+                        .is_some_and(|e| e.0.first() != Some(&0x30))
+                })
+                .filter_map(|s| match s.site {
+                    SurplusSite::Control(i) => usize::try_from(i).ok(),
+                    _ => None,
+                })
+                .min()
+        {
+            // A fault of an earlier control, or of this one, is answered first.
+            let answered = controls
+                .iter()
+                .take(first.saturating_add(1))
+                .any(|c| match kind(c) {
+                    None => c.critical(),
+                    Some(ControlKind::ManageDsaIt) => self.manage_dsa_it_fault(c, false).is_some(),
+                    Some(_) => false,
+                });
+            if !answered {
+                return Some(r);
             }
         }
-        None
+        let r = self.p.malformed.assertion_value?;
+        if matches!(op, ProtocolOp::SearchRequest(_)) {
+            return None;
+        }
+        let ctx = DecodeCtx::new(self.p.limits.decode, self.p.tolerance);
+        controls
+            .iter()
+            .filter(|c| kind(c) == Some(&ControlKind::Assertion))
+            .any(|c| {
+                matches!(
+                    search::parse_assertion(c.value.as_ref().map(|v| v.0.as_slice()), &ctx),
+                    Err(search::AssertionFault::Undecodable)
+                )
+            })
+            .then_some(r)
     }
 
     /// The first security rule matching this bind, if any.
@@ -760,6 +861,143 @@ impl Conn {
     // -----------------------------------------------------------------------------------------
     // Input
     // -----------------------------------------------------------------------------------------
+
+    /// Takes what the client sent behind the request being served: the bytes as they
+    /// arrived, and the requests they make.
+    pub(super) fn take_pipelined(&mut self) -> (Vec<u8>, Vec<Incoming>) {
+        let mut bytes = Vec::new();
+        let mut held: Vec<Incoming> = self.queue.drain(..).collect();
+        for incoming in &held {
+            match incoming {
+                Incoming::Msg { raw, .. }
+                | Incoming::Bad { raw, .. }
+                | Incoming::Unframeable { raw, .. }
+                | Incoming::Wrapped { raw } => bytes.extend_from_slice(raw),
+            }
+        }
+        let mut rest = std::mem::take(&mut self.inbuf);
+        bytes.extend_from_slice(&rest);
+        let cap = self.p.limits.max_event_bytes;
+        let limits = self.decode_limits();
+        // Every whole request is told apart, whatever their number: a password must not
+        // depend on what stands before it.
+        let mut at = 0;
+        while let Some((incoming, used)) = frame_at(
+            rest.get(at..).unwrap_or_default(),
+            limits,
+            self.p.tolerance,
+            cap,
+        ) {
+            held.push(incoming);
+            at = at.saturating_add(used);
+        }
+        rest.drain(..at.min(rest.len()));
+        if !rest.is_empty() {
+            held.push(Incoming::Wrapped { raw: rest });
+        }
+        (bytes, held)
+    }
+
+    /// Records what was received and will not be served, however the connection ends:
+    /// every whole request, then the piece of one that is left.
+    async fn record_rest(&mut self) {
+        while let Some(incoming) = self.queue.pop_front() {
+            self.record_unserved(incoming);
+        }
+        // What the transport has already delivered is read too, without waiting for more.
+        let mut left = self
+            .gone
+            .as_ref()
+            .map_or(self.p.connection.close_grace_bytes, |g| g.left);
+        while !self.eof && left > 0 {
+            let Some(n) = self.read_available().await else {
+                break;
+            };
+            left = left.saturating_sub(n);
+            // Behind a security layer each buffer is opened as it comes.
+            if self.layer.is_some() {
+                self.record_whole();
+            }
+        }
+        self.record_whole();
+        let mut raw = self
+            .layer
+            .as_mut()
+            .map(|l| std::mem::take(&mut l.plain))
+            .unwrap_or_default();
+        raw.append(&mut self.inbuf);
+        if !raw.is_empty() {
+            self.request_anomaly(
+                AnomalyKind::Unframeable,
+                None,
+                "connection closed inside a message",
+                Vec::new(),
+                &raw,
+                true,
+            );
+        }
+    }
+
+    /// Records the whole requests at the start of the input, once nothing more is read.
+    /// Garbage that declared more than what came is cut at the request behind it.
+    fn record_whole(&mut self) {
+        if self.layer.is_some() {
+            while let Some(incoming) = self.try_frame() {
+                self.record_unserved(incoming);
+            }
+            return;
+        }
+        let input = std::mem::take(&mut self.inbuf);
+        let cap = self.p.limits.max_event_bytes;
+        let limits = self.decode_limits();
+        // One pass: the input can be large, and made of many small things.
+        let mut at = 0;
+        loop {
+            let rest = input.get(at..).unwrap_or_default();
+            if let Some((incoming, used)) = frame_at(rest, limits, self.p.tolerance, cap) {
+                self.record_unserved(incoming);
+                at = at.saturating_add(used);
+                continue;
+            }
+            if rest.first().is_none_or(|b| *b == 0x30) {
+                break;
+            }
+            let end = record::garbage_end(rest);
+            let Some(garbage) = rest.get(..end).filter(|_| end < rest.len()) else {
+                break;
+            };
+            self.record_unserved(Incoming::Wrapped {
+                raw: garbage.to_vec(),
+            });
+            at = at.saturating_add(end);
+        }
+        self.inbuf = input.get(at..).unwrap_or_default().to_vec();
+    }
+
+    /// Records one thing received and not served: a request by the event of its
+    /// operation, anything else by an anomaly, which quotes it only where it can hold no
+    /// secret and is not the tail of a request cut apart.
+    fn record_unserved(&mut self, incoming: Incoming) {
+        match incoming {
+            Incoming::Msg { .. } => {
+                self.record_dropped(vec![incoming]);
+            }
+            Incoming::Bad { raw, .. }
+            | Incoming::Unframeable { raw, .. }
+            | Incoming::Wrapped { raw } => {
+                self.framing_lost |= raw.first() != Some(&0x30);
+                self.request_anomaly(
+                    AnomalyKind::Unframeable,
+                    None,
+                    "received and not served",
+                    Vec::new(),
+                    &raw,
+                    true,
+                );
+                self.framing_lost = true;
+            }
+        }
+    }
 
     fn try_frame(&mut self) -> Option<Incoming> {
         let cap = self.p.limits.max_event_bytes;
@@ -815,6 +1053,10 @@ impl Conn {
     async fn read_more(&mut self) -> Result<(), EndReason> {
         // Nothing stays gathered while the server waits.
         self.send_gathered().await?;
+        if self.gone.is_some() {
+            self.read_the_rest().await;
+            return Ok(());
+        }
         let lifetime = Duration::from_secs(self.p.connection.max_connection_secs);
         let remaining = lifetime
             .checked_sub(self.started.elapsed())
@@ -878,10 +1120,38 @@ impl Conn {
         }
     }
 
+    /// Reads what the client had sent before it stopped taking answers.
+    async fn read_the_rest(&mut self) {
+        let (Some(gone), Some(io)) = (self.gone.as_mut(), self.io.as_mut()) else {
+            self.eof = true;
+            return;
+        };
+        if gone.left == 0 {
+            self.eof = true;
+            return;
+        }
+        self.inbuf.reserve(16 * 1024);
+        match tokio::time::timeout_at(gone.until, io.read_buf(&mut self.inbuf)).await {
+            Ok(Ok(n)) if n > 0 => {
+                gone.left = gone.left.saturating_sub(n);
+                self.summary.bytes_in = self.summary.bytes_in.saturating_add(n as u64);
+            }
+            _ => self.eof = true,
+        }
+    }
+
     async fn next_incoming(&mut self) -> Result<Option<Incoming>, EndReason> {
         // Whether the next message was already here, behind the one just served.
         self.waited = true;
         loop {
+            // Out of time to serve a client that is gone: the rest is only recorded.
+            if self
+                .gone
+                .as_ref()
+                .is_some_and(|g| tokio::time::Instant::now() >= g.until)
+            {
+                return Ok(None);
+            }
             if let Some(i) = self.queue.pop_front() {
                 return Ok(Some(i));
             }
@@ -889,21 +1159,6 @@ impl Conn {
                 return Ok(Some(i));
             }
             if self.eof {
-                let mut raw = self
-                    .layer
-                    .as_mut()
-                    .map(|l| std::mem::take(&mut l.plain))
-                    .unwrap_or_default();
-                raw.append(&mut self.inbuf);
-                if !raw.is_empty() {
-                    self.anomaly(
-                        AnomalyKind::Unframeable,
-                        None,
-                        "connection closed inside a message",
-                        Vec::new(),
-                        &raw,
-                    );
-                }
                 return Ok(None);
             }
             self.read_more().await?;
@@ -919,27 +1174,17 @@ impl Conn {
             && self.queue.len() < max
             && self.inbuf.len() < self.decode_limits().max_message_bytes
         {
-            let Some(io) = self.io.as_mut() else {
+            // What is read for a client that is gone counts against its allowance.
+            if let Some(g) = &self.gone
+                && (g.left == 0 || tokio::time::Instant::now() >= g.until)
+            {
+                break;
+            }
+            let Some(n) = self.read_available().await else {
                 break;
             };
-            let mut tmp = [0u8; 4096];
-            let res = poll_fn(|cx| {
-                let mut rb = ReadBuf::new(&mut tmp);
-                match Pin::new(&mut *io).poll_read(cx, &mut rb) {
-                    Poll::Ready(Ok(())) => Poll::Ready(Some(Ok(rb.filled().len()))),
-                    Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
-                    Poll::Pending => Poll::Ready(None),
-                }
-            })
-            .await;
-            match res {
-                Some(Ok(0)) | Some(Err(_)) => self.eof = true,
-                Some(Ok(n)) => {
-                    self.summary.bytes_in = self.summary.bytes_in.saturating_add(n as u64);
-                    self.inbuf
-                        .extend_from_slice(tmp.get(..n).unwrap_or_default());
-                }
-                None => break,
+            if let Some(g) = self.gone.as_mut() {
+                g.left = g.left.saturating_sub(n);
             }
             while self.queue.len() < max {
                 match self.try_frame() {
@@ -952,6 +1197,34 @@ impl Conn {
             match self.try_frame() {
                 Some(i) => self.queue.push_back(i),
                 None => break,
+            }
+        }
+    }
+
+    /// Appends what the transport has ready, without waiting. `None` when there is
+    /// nothing now; the end of the stream counts as `Some(0)` and sets `eof`.
+    async fn read_available(&mut self) -> Option<usize> {
+        let io = self.io.as_mut()?;
+        let mut tmp = [0u8; 4096];
+        let res = poll_fn(|cx| {
+            let mut rb = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut *io).poll_read(cx, &mut rb) {
+                Poll::Ready(Ok(())) => Poll::Ready(Some(Ok(rb.filled().len()))),
+                Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
+                Poll::Pending => Poll::Ready(None),
+            }
+        })
+        .await;
+        match res? {
+            Ok(0) | Err(_) => {
+                self.eof = true;
+                Some(0)
+            }
+            Ok(n) => {
+                self.summary.bytes_in = self.summary.bytes_in.saturating_add(n as u64);
+                self.inbuf
+                    .extend_from_slice(tmp.get(..n).unwrap_or_default());
+                Some(n)
             }
         }
     }
@@ -1017,6 +1290,13 @@ impl Conn {
     // -----------------------------------------------------------------------------------------
 
     async fn run(&mut self) -> EndReason {
+        let end = self.serve_requests().await;
+        self.record_rest().await;
+        // A failed write is how the connection ended, whatever was read afterwards.
+        self.gone.take().map_or(end, |g| g.end)
+    }
+
+    async fn serve_requests(&mut self) -> EndReason {
         loop {
             let inc = match self.next_incoming().await {
                 Ok(Some(i)) => i,
@@ -1027,6 +1307,7 @@ impl Conn {
                 return e;
             }
             if !self.persist.is_empty()
+                && !self.gone()
                 && let Err(e) = self.push_persistent().await
             {
                 return e;
@@ -1042,17 +1323,27 @@ impl Conn {
                 let tag = op_tag(&decoded.message.op);
                 if self.summary.messages > self.p.connection.max_operations {
                     let r = self.p.connection.over_operations;
+                    let controls = decoded.message.controls.unwrap_or_default();
+                    self.record_refused(
+                        id,
+                        decoded.message.op,
+                        &controls,
+                        decoded.filter_raw,
+                        &raw,
+                        record::outcome_of(r),
+                    );
                     return self
                         .react(r, Some(id), tag, &Tpl::default(), EndReason::MaxOperations)
                         .await;
                 }
                 if !decoded.deviations.is_empty() {
-                    self.anomaly(
+                    self.request_anomaly(
                         AnomalyKind::BerDeviation,
                         Some(id),
                         "tolerated BER deviation",
                         decoded.deviations.clone(),
                         &raw,
+                        false,
                     );
                 }
                 if self.sasl.is_some() && !matches!(decoded.message.op, ProtocolOp::BindRequest(_))
@@ -1094,13 +1385,16 @@ impl Conn {
                         by_part.unwrap_or(self.p.malformed.bad_operation),
                     ),
                 };
-                self.anomaly(
+                self.request_anomaly(
                     kind,
                     failure.message_id,
-                    failure.error.to_string(),
+                    &failure.error.to_string(),
                     failure.deviations.clone(),
                     &raw,
+                    true,
                 );
+                // Its length may have been wrong: what follows is not certain either.
+                self.framing_lost = true;
                 self.react(
                     reaction,
                     failure.message_id,
@@ -1117,19 +1411,21 @@ impl Conn {
                     }
                     _ => (AnomalyKind::Unframeable, self.p.malformed.undecodable),
                 };
-                self.anomaly(kind, None, error.to_string(), Vec::new(), &raw);
+                self.request_anomaly(kind, None, &error.to_string(), Vec::new(), &raw, true);
+                self.framing_lost = true;
                 self.react(reaction, None, None, &Tpl::default(), EndReason::Malformed)
                     .await?;
                 // Framing is lost: the stream cannot continue.
                 Err(EndReason::Malformed)
             }
             Incoming::Wrapped { raw } => {
-                self.anomaly(
+                self.request_anomaly(
                     AnomalyKind::SaslWrappedTraffic,
                     None,
                     "SASL security layer traffic",
                     Vec::new(),
                     &raw,
+                    true,
                 );
                 let r = self.p.sasl.on_wrapped_traffic;
                 self.react(r, None, None, &Tpl::default(), EndReason::SaslLayer)
@@ -1148,7 +1444,30 @@ impl Conn {
         let id = message.message_id;
         let tag = op_tag(&message.op);
         let controls = message.controls.unwrap_or_default();
-        match message.op {
+        if let Some(r) = self.control_fault(&message.op, &controls, &message.surplus) {
+            let outcome = record::outcome_of(r);
+            self.record_refused(id, message.op, &controls, filter_raw, &raw, outcome);
+            return self
+                .react(r, Some(id), tag, &Tpl::default(), EndReason::Malformed)
+                .await;
+        }
+        let served = self
+            .serve(message.op, id, tag, controls, filter_raw, raw)
+            .await;
+        self.end_operation();
+        served
+    }
+
+    async fn serve(
+        &mut self,
+        op: ProtocolOp,
+        id: i64,
+        tag: Option<Tag>,
+        controls: Vec<Control>,
+        filter_raw: Option<Vec<u8>>,
+        raw: Vec<u8>,
+    ) -> Result<(), EndReason> {
+        match op {
             ProtocolOp::BindRequest(b) => self.bind(id, b, &controls).await,
             ProtocolOp::UnbindRequest => {
                 self.emit(LdapEvent::Unbind { message_id: id });
@@ -1176,24 +1495,26 @@ impl Conn {
                 self.extended(id, name, value, &controls).await
             }
             ProtocolOp::Unknown { tag: t, .. } => {
-                self.anomaly(
+                self.request_anomaly(
                     AnomalyKind::UnknownOperation,
                     Some(id),
-                    t.to_string(),
+                    &t.to_string(),
                     Vec::new(),
                     &raw,
+                    true,
                 );
                 let r = self.p.malformed.unknown_operation;
                 self.react(r, Some(id), Some(t), &Tpl::default(), EndReason::Malformed)
                     .await
             }
             other => {
-                self.anomaly(
+                self.request_anomaly(
                     AnomalyKind::ResponseFromClient,
                     Some(id),
                     other.name(),
                     Vec::new(),
                     &raw,
+                    true,
                 );
                 let r = self.p.malformed.response_from_client;
                 self.react(r, Some(id), tag, &Tpl::default(), EndReason::Malformed)
@@ -1238,36 +1559,63 @@ fn op_tag(op: &ProtocolOp) -> Option<Tag> {
     ))
 }
 
-/// The next message at the start of `buf`, once it is whole.
+/// The next message at the start of `buf`, once it is whole, taken out of it.
 fn frame(
     buf: &mut Vec<u8>,
     limits: ber::DecodeLimits,
     tolerance: ber::Tolerance,
     cap: usize,
 ) -> Option<Incoming> {
+    let (incoming, used) = frame_at(buf, limits, tolerance, cap)?;
+    buf.drain(..used.min(buf.len()));
+    Some(incoming)
+}
+
+/// The next message at the start of `buf`, once it is whole, and its length. Bytes that
+/// frame nothing are taken whole (the event keeps the first `cap`).
+fn frame_at(
+    buf: &[u8],
+    limits: ber::DecodeLimits,
+    tolerance: ber::Tolerance,
+    cap: usize,
+) -> Option<(Incoming, usize)> {
     if buf.is_empty() {
         return None;
     }
     let ctx = DecodeCtx::new(limits, tolerance);
     match ber::frame_len(buf, &ctx) {
         Ok(Some(n)) => {
-            let frame: Vec<u8> = buf.drain(..n.min(buf.len())).collect();
-            Some(match msg::decode_message(&frame, limits, tolerance) {
+            let n = n.min(buf.len());
+            if n == 0 {
+                return None;
+            }
+            let mut frame = buf.get(..n).unwrap_or_default().to_vec();
+            let mut used = n;
+            let incoming = match msg::decode_message(&frame, limits, tolerance) {
                 Ok(d) => Incoming::Msg {
                     decoded: Box::new(d),
                     raw: frame,
                 },
-                Err(failure) => Incoming::Bad {
-                    failure,
-                    raw: frame,
-                },
-            })
+                Err(failure) => {
+                    // What is not even a sequence declares any length: the garbage runs
+                    // to the next request, whatever it declared.
+                    if frame.first() != Some(&0x30) {
+                        used = record::garbage_end(buf);
+                        frame = buf.get(..used).unwrap_or_default().to_vec();
+                    }
+                    Incoming::Bad {
+                        failure,
+                        raw: frame,
+                    }
+                }
+            };
+            Some((incoming, used))
         }
         Ok(None) => None,
         Err(error) => {
-            let raw = buf.get(..buf.len().min(cap)).unwrap_or_default().to_vec();
-            buf.clear();
-            Some(Incoming::Unframeable { error, raw })
+            let used = record::garbage_end(buf);
+            let raw = buf.get(..used.min(cap)).unwrap_or_default().to_vec();
+            Some((Incoming::Unframeable { error, raw }, used))
         }
     }
 }

@@ -7,6 +7,7 @@
 //! configuration, the telemetry queue, the running sessions); [`ConnRuntime::interactive`]
 //! and [`ConnRuntime::exec`] run one channel.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,6 +21,7 @@ use rsh_clishell::engine::Stream;
 use rsh_clishell::event::TermSize;
 use rsh_clishell::hooks::{DenyFetch, FetchOutcome, HoneytokenHook, NoHoneytokens, SecretRequest};
 use rsh_clishell::shell::{CompiledShell, ShellDialect, ShellPersona};
+use rsh_clishell::term::translate_newlines;
 use rsh_clishell::{
     EventRecord, Hooks, Limits, SessionOptions, SessionParams, ShellEvent, ShellObserver,
     ShellSession,
@@ -380,6 +382,15 @@ impl CommandLine {
                     .unwrap_or_else(|| username.to_owned()),
             ],
             Prepared::Cli { .. } => Vec::new(),
+        }
+    }
+
+    /// The line ending the dialect's terminal sends.
+    fn newline(&self) -> &str {
+        match &self.engine {
+            Prepared::Shell { dialect, .. } => &dialect.dialect.terminal.newline,
+            Prepared::Cli { dialect, .. } => &dialect.dialect.terminal.newline,
+            Prepared::Cmd { dialect, .. } => &dialect.dialect.terminal.newline,
         }
     }
 
@@ -800,12 +811,14 @@ impl ConnRuntime {
     }
 
     /// Runs one command and writes its output (with the dialect's delays) to `stdout` and
-    /// `stderr`.
+    /// `stderr`. With `pty` (`ssh -t host command`) both streams go to `stdout`, the
+    /// terminal, with the dialect's line endings.
     pub async fn exec<W1, W2>(
         &self,
         channel: u32,
         username: &str,
         command: &[u8],
+        pty: bool,
         stdout: &mut W1,
         stderr: &mut W2,
     ) -> Result<RunEnd, String>
@@ -819,6 +832,7 @@ impl ConnRuntime {
         let _guard = self.active.enter();
         let mut session = Box::pin(self.open(channel, username, None, None)).await?;
         let max_delay = self.cmd.limits.max_delay_ms;
+        let tty = pty.then(|| self.cmd.newline().as_bytes());
         let work = async {
             let result = Box::pin(session.exec(command)).await;
             for chunk in &result.chunks {
@@ -827,10 +841,14 @@ impl ConnRuntime {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                 }
                 let w: &mut (dyn AsyncWrite + Unpin + Send) = match chunk.stream {
-                    Stream::Stdout => stdout,
-                    Stream::Stderr => stderr,
+                    Stream::Stderr if tty.is_none() => stderr,
+                    _ => stdout,
                 };
-                if w.write_all(&chunk.bytes).await.is_err() {
+                let bytes = match tty {
+                    Some(newline) => Cow::Owned(translate_newlines(&chunk.bytes, newline)),
+                    None => Cow::Borrowed(chunk.bytes.as_slice()),
+                };
+                if w.write_all(&bytes).await.is_err() {
                     break;
                 }
             }

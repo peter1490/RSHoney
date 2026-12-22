@@ -656,6 +656,12 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
         Duration::from_secs(30),
         std::future::pending(),
     ));
+    // Lab jobs no worker takes: expired, or put back when a lease lapsed.
+    let sweeping = tokio::spawn(rsh_api::modules::profiles::lab::run_sweep(
+        app.state().clone(),
+        Duration::from_secs(30),
+        std::future::pending(),
+    ));
     // Queued back-tests, over the events store.
     let backtesting = tokio::spawn(
         rsh_api::modules::detection::backtest::BacktestScheduler::default().run(
@@ -690,5 +696,6 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
     if let Some(t) = polling {
         t.abort();
     }
+    sweeping.abort();
     served
 }

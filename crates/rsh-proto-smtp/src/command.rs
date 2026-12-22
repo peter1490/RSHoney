@@ -1,6 +1,7 @@
 //! Command-line parsing under the persona's tolerance rules. Works on raw bytes; never panics.
 
-use crate::persona::SyntaxRules;
+use crate::address;
+use crate::persona::{EnvelopeSyntax, SyntaxRules};
 use crate::sink::MailParam;
 
 /// Longest verb accepted.
@@ -114,6 +115,8 @@ pub(crate) struct PathArgs {
     pub address: String,
     /// The address contains non-ASCII characters.
     pub non_ascii: bool,
+    /// Its domain does (`EnvelopeSyntax::Tokens`): only `SMTPUTF8` allows that.
+    pub domain_non_ascii: bool,
     /// ESMTP parameters (keyword upper case).
     pub params: Vec<MailParam>,
     /// The parameters as sent, in the same order (for `{param}`).
@@ -162,6 +165,9 @@ pub(crate) fn parse_path(
     if trim_ws(rest).is_empty() {
         return Err(PathError::Command);
     }
+    if rules.envelope == EnvelopeSyntax::Tokens {
+        return parse_tokens_path(rest, rules, null_ok, max_path);
+    }
     let (path, after) = if rest.first() == Some(&b'<') {
         let mut inner = rest.get(1..).unwrap_or(&[]);
         let mut depth = 1usize;
@@ -196,6 +202,61 @@ pub(crate) fn parse_path(
     Ok(PathArgs {
         address: address.to_owned(),
         non_ascii: !address.is_ascii(),
+        domain_non_ascii: false,
+        params,
+        raw_params,
+    })
+}
+
+/// A path and its parameters under `EnvelopeSyntax::Tokens`; `rest` starts with the path.
+fn parse_tokens_path(
+    rest: &[u8],
+    rules: &SyntaxRules,
+    null_ok: bool,
+    max_path: usize,
+) -> Result<PathArgs, PathError> {
+    if rest.first() != Some(&b'<') && !rules.allow_missing_brackets {
+        return Err(PathError::Address);
+    }
+    let (path, after) = rest
+        .split_at_checked(address::word_end(rest))
+        .ok_or(PathError::Address)?;
+    if path.len() > max_path {
+        return Err(PathError::Address);
+    }
+    let mailbox = address::read_mailbox(path).map_err(|()| PathError::Address)?;
+    if (mailbox.address.is_empty() && !null_ok)
+        || (rules.refuse_leading_hyphen && mailbox.address.starts_with('-'))
+    {
+        return Err(PathError::Address);
+    }
+    if !rules.allow_bare_local_part
+        && !mailbox.address.is_empty()
+        && !mailbox.address.contains('@')
+        && !mailbox.address.eq_ignore_ascii_case("postmaster")
+    {
+        return Err(PathError::Address);
+    }
+    let mut params = Vec::new();
+    let mut raw_params = Vec::new();
+    for word in address::words(after, MAX_PARAMS).ok_or(PathError::Params)? {
+        let (keyword, value) = match word.iter().position(|&b| b == b'=') {
+            Some(i) => {
+                let (k, v) = word.split_at(i);
+                (k, Some(v.get(1..).unwrap_or(&[])))
+            }
+            None => (word, None),
+        };
+        params.push(MailParam {
+            keyword: String::from_utf8_lossy(keyword).to_ascii_uppercase(),
+            value: value.map(|v| String::from_utf8_lossy(v).into_owned()),
+        });
+        raw_params.push(String::from_utf8_lossy(word).into_owned());
+    }
+    Ok(PathArgs {
+        non_ascii: !mailbox.address.is_ascii(),
+        domain_non_ascii: mailbox.domain_non_ascii,
+        address: mailbox.address,
         params,
         raw_params,
     })
@@ -308,6 +369,11 @@ pub(crate) fn parse_params(s: &[u8]) -> Result<(Vec<MailParam>, Vec<String>), ()
 
 /// Decodes RFC 3461 xtext (`+HH` escapes). `None` when it is not valid xtext.
 pub(crate) fn xtext_decode(s: &str) -> Option<String> {
+    xtext_decode_bytes(s).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// The bytes of an xtext value; `None` when it is not xtext.
+pub(crate) fn xtext_decode_bytes(s: &str) -> Option<Vec<u8>> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0usize;
@@ -330,7 +396,7 @@ pub(crate) fn xtext_decode(s: &str) -> Option<String> {
             return None;
         }
     }
-    Some(String::from_utf8_lossy(&out).into_owned())
+    Some(out)
 }
 
 /// Parses `BDAT <size> [LAST]`.
@@ -375,6 +441,8 @@ mod tests {
             tab_separates: false,
             allow_bare_local_part: false,
             nested_brackets: false,
+            envelope: EnvelopeSyntax::Literal,
+            refuse_leading_hyphen: false,
         }
     }
 

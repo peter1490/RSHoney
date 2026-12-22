@@ -1,9 +1,10 @@
 //! `listCapabilities` says what the `501 not_configured` answers say: every entry of the list is
 //! asked for on a server without the adapter, and the answer is compared with it.
 //!
-//! Two or three applications share one storage: `full` keeps the development stand-ins and files
-//! the records some operations act on, `bare` has no adapter at all, `undelivered` runs report
-//! schedules but tells nobody.
+//! Three applications share one storage: `full` keeps the development stand-ins and files the
+//! records some operations act on, `bare` has only the adapters the stores bring, `undelivered`
+//! also runs report schedules but tells nobody. A fourth, `storeless`, has not even the stores:
+//! it is asked for what the stores bring.
 
 use super::common;
 
@@ -25,6 +26,9 @@ use rsh_api::modules::credentials::{
     CredentialAttempt, CredentialStore, MemoryCredentialStore, StoredAttempt,
 };
 use rsh_api::modules::detection::drafts::DraftRecord;
+use rsh_api::modules::detection::live::{
+    LiveAlertConfig, LoadedAlertConfig, MemoryLiveAlertConfig,
+};
 use rsh_api::modules::exploits::model::ExploitRecord;
 use rsh_api::modules::exploits::stats::{ExploitStats, MemoryExploitStats};
 use rsh_api::modules::profiles::model::{BundleRecord, Miss};
@@ -172,6 +176,19 @@ impl Shared {
     }
 
     async fn app(&self, f: impl FnOnce(ApiBuilder) -> ApiBuilder) -> Harness {
+        Harness::build_on(self.backend.clone(), relaxed(), |b| f(self.ports(b))).await
+    }
+
+    /// An application without the stores, and without any other adapter.
+    async fn storeless(&self) -> Harness {
+        Harness::build(relaxed(), |b| {
+            self.ports(b).with_stand_ins(StandInPolicy::Development)
+        })
+        .await
+    }
+
+    /// What every application of the test is given.
+    fn ports(&self, b: ApiBuilder) -> ApiBuilder {
         let share = ShareSettings {
             destinations: vec![ShareDestination {
                 id: "partner-cert".into(),
@@ -193,17 +210,14 @@ impl Shared {
             }),
             ..ValiditySettings::default()
         };
-        Harness::build_on(self.backend.clone(), relaxed(), |b| {
-            f(b.with_port::<dyn SessionStore>(self.sessions.clone())
-                .with_port::<dyn ArtifactCatalog>(self.catalog.clone())
-                .with_port::<dyn ExploitStats>(self.stats.clone())
-                .with_port::<dyn ProfileRegistry>(self.registry.clone())
-                .with_port::<dyn CredentialStore>(self.credentials.clone())
-                .with_port::<dyn SecretBox>(self.sbox.clone())
-                .with_port::<ShareSettings>(Arc::new(share))
-                .with_port::<ValiditySettings>(Arc::new(validity)))
-        })
-        .await
+        b.with_port::<dyn SessionStore>(self.sessions.clone())
+            .with_port::<dyn ArtifactCatalog>(self.catalog.clone())
+            .with_port::<dyn ExploitStats>(self.stats.clone())
+            .with_port::<dyn ProfileRegistry>(self.registry.clone())
+            .with_port::<dyn CredentialStore>(self.credentials.clone())
+            .with_port::<dyn SecretBox>(self.sbox.clone())
+            .with_port::<ShareSettings>(Arc::new(share))
+            .with_port::<ValiditySettings>(Arc::new(validity))
     }
 }
 
@@ -401,6 +415,21 @@ async fn records(full: &Harness, shared: &Shared) -> Records {
     }
 }
 
+/// Files a miss in `h`.
+async fn file_miss(h: &Harness) -> String {
+    let ids = TestEnv::new(common::START, 99);
+    let id = MissId::generate(&ids).to_string();
+    let mut miss = estate()["misses"][0].clone();
+    miss["id"] = json!(id);
+    h.app
+        .port::<dyn Repository<Miss>>()
+        .unwrap()
+        .insert(&id, serde_json::from_value::<Miss>(miss).unwrap())
+        .await
+        .unwrap();
+    id
+}
+
 /// What only `bare` needs, filed through it.
 struct Local {
     case: String,
@@ -422,17 +451,8 @@ async fn local(bare: &Harness, shared: &Shared) -> Local {
                       "forward_audit": false});
     let integration = created(bare, "/api/v1/admin/integrations", &ada, body).await;
 
-    let ids = TestEnv::new(common::START, 99);
-    let miss_id = MissId::generate(&ids).to_string();
-    let mut miss = estate()["misses"][0].clone();
-    miss["id"] = json!(miss_id);
-    bare.app
-        .port::<dyn Repository<Miss>>()
-        .unwrap()
-        .insert(&miss_id, serde_json::from_value::<Miss>(miss).unwrap())
-        .await
-        .unwrap();
-
+    let miss_id = file_miss(bare).await;
+    let ids = TestEnv::new(common::START, 100);
     let persona = rsh_core::PersonaId::generate(&ids);
     let spec: Decoy = serde_json::from_value(json!({
         "id": shared.decoy, "name": "edge", "persona": persona, "profiles": [],
@@ -594,6 +614,11 @@ fn request(
             ADA,
             format!("/api/v1/misses/{}/replay", local().miss),
             json!({}),
+        ),
+        ("createProfileLabJob", _) => post(
+            DEC,
+            format!("/api/v1/profiles/{}/lab-jobs", shared.profile),
+            json!({"version": "1.0.0", "kind": "score"}),
         ),
         ("replaceRetention", _) => put(
             ADA,
@@ -827,7 +852,18 @@ async fn refused_as_listed(
 #[tokio::test]
 async fn the_list_says_what_the_refusals_say() {
     let shared = Shared::new().await;
-    let full = shared.app(|b| b).await;
+    // The workers of `full` say they deliver to the destination its route names.
+    let engines = Arc::new(MemoryLiveAlertConfig::default());
+    engines.report(Some(LoadedAlertConfig {
+        loaded_at: at(0),
+        rules: BTreeMap::new(),
+        channels: BTreeMap::from([("soc-chat".to_owned(), "chat".to_owned())]),
+        refused: None,
+        lists_refused: None,
+    }));
+    let full = shared
+        .app(|b| b.with_port::<dyn LiveAlertConfig>(engines))
+        .await;
     let records = records(&full, &shared).await;
     let bare = shared
         .app(|b| b.with_stand_ins(StandInPolicy::Development))
@@ -839,17 +875,25 @@ async fn the_list_says_what_the_refusals_say() {
         })
         .await;
     let local = local(&bare, &shared).await;
+    let storeless = shared.storeless().await;
 
     let without = list(&bare, "viewer").await;
     let ids: Vec<&str> = without.iter().map(|c| c["id"].as_str().unwrap()).collect();
     let names: Vec<&str> = CAPABILITIES.iter().map(|c| c.name).collect();
     assert_eq!(ids, names);
     for (entry, capability) in without.iter().zip(CAPABILITIES) {
-        assert_eq!(entry["configured"], false, "{entry}");
+        assert_eq!(entry["configured"], brought_by_the_stores(entry), "{entry}");
         assert_eq!(entry["detail"], capability.detail, "{entry}");
+        // Compared as a set: a test build keeps members in the order they were written.
+        let members: BTreeSet<&str> = entry
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         assert_eq!(
-            entry.as_object().unwrap().keys().collect::<Vec<_>>(),
-            ["configured", "detail", "id", "operations"],
+            members,
+            BTreeSet::from(["configured", "detail", "id", "operations"]),
             "names and fixed texts only"
         );
     }
@@ -861,16 +905,22 @@ async fn the_list_says_what_the_refusals_say() {
     }
     let partly = list(&undelivered, "analyst").await;
     for entry in &partly {
-        let expected = entry["id"] == "report_schedules";
+        let expected = entry["id"] == "report_schedules" || brought_by_the_stores(entry);
         assert_eq!(entry["configured"], expected, "{entry}");
     }
 
     for entry in &without {
         // In `bare` schedules are refused first; delivery needs the runner.
-        if entry["id"] != "report_delivery" {
+        if entry["id"] != "report_delivery" && !brought_by_the_stores(entry) {
             refused_as_listed(&bare, entry, &shared, &records, Some(&local)).await;
         }
     }
+    let nothing = list(&storeless, "viewer").await;
+    let at_all: Vec<_> = nothing
+        .iter()
+        .filter(|c| c["configured"] != false)
+        .collect();
+    assert!(at_all.is_empty(), "{at_all:?}");
     let delivery = partly
         .iter()
         .find(|c| c["id"] == "report_delivery")
@@ -889,6 +939,19 @@ async fn the_list_says_what_the_refusals_say() {
         .filter(|a| a.action == "admin.change.execute")
         .collect();
     assert!(executed.is_empty(), "{executed:?}");
+
+    let local = Local {
+        miss: file_miss(&storeless).await,
+        ..local
+    };
+    for entry in nothing.iter().filter(|c| brought_by_the_stores(c)) {
+        refused_as_listed(&storeless, entry, &shared, &records, Some(&local)).await;
+    }
+}
+
+/// The capabilities every server on the stores has: the lab keeps its records there.
+fn brought_by_the_stores(entry: &Value) -> bool {
+    ["lab_replay", "fidelity_lab"].contains(&entry["id"].as_str().unwrap())
 }
 
 #[tokio::test]

@@ -195,6 +195,8 @@ fn everything() -> SmtpPersona {
         bad_value: None,
         max_value_length: Some(255),
         value_too_long: None,
+        values_end_at_nul: true,
+        value_mask: Some('?'),
         effects: None,
     };
     let mut proxy = proxy;
@@ -209,6 +211,7 @@ fn everything() -> SmtpPersona {
                 words: vec!["[UNAVAILABLE]".into()],
                 form: Some(form),
                 max_length: Some(64),
+                echo_masked: " \"();<>@\\".into(),
             },
         );
     }

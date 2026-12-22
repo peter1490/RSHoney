@@ -1,7 +1,7 @@
 import { Download } from 'lucide-react';
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router';
-import { isApiError } from '@/api';
+import { isApiError, outcomeUnknown } from '@/api';
 import type { SessionSummary } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
@@ -9,8 +9,10 @@ import { useTimeRange } from '@/app/time';
 import { usePermission } from '@/auth';
 import {
   Button,
+  describeError,
   EmptyState,
   ErrorState,
+  failureTitle,
   MenuButton,
   Page,
   PageHeader,
@@ -22,6 +24,7 @@ import { formatInt } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
 import { SESSION_COLUMNS } from './columns';
+import { SavedSearchDialog } from './SavedSearchDialog';
 import {
   useCreateSavedSearch,
   useDeleteSavedSearch,
@@ -59,6 +62,7 @@ export function SessionsSearchPage() {
   const fields = useListFields('searchSessions');
   const saved = useSavedSessionSearches();
   const createSaved = useCreateSavedSearch();
+  const [editing, setEditing] = useState<string | null>(null);
   const deleteSaved = useDeleteSavedSearch();
   const runExport = useSessionExport();
   const exportAllowed = usePermission('data.read');
@@ -104,14 +108,21 @@ export function SessionsSearchPage() {
     try {
       await deleteSaved(view);
     } catch (err) {
-      if (isApiError(err) && err.isPreconditionFailed) {
-        void saved.refetch();
-        toast.show({
-          title: 'That saved search changed',
-          description: 'Someone edited it after it was loaded. The list was reloaded.',
-          tone: 'warning',
-        });
-      } else throw err;
+      const stale = isApiError(err) && err.isPreconditionFailed;
+      if (stale || outcomeUnknown(err)) void saved.refetch();
+      toast.show(
+        stale
+          ? {
+              title: 'That saved search changed',
+              description: 'Someone edited it after it was loaded. The list was reloaded.',
+              tone: 'warning',
+            }
+          : {
+              title: failureTitle(err, 'Saved search not deleted', 'Deletion: outcome unknown'),
+              description: describeError(err),
+              tone: 'danger',
+            },
+      );
     }
   };
 
@@ -135,6 +146,7 @@ export function SessionsSearchPage() {
           savedSearches={savedQueries}
           onSaveSearch={(name, q) => createSaved(name, q, search.sort)}
           onDeleteSavedSearch={removeSaved}
+          onEditSavedSearch={setEditing}
           busy={result.isFetching}
           label="Session query"
           placeholder="e.g. severity:high source.ip:203.0.113.0/24 -source_class:research_scanner"
@@ -145,6 +157,14 @@ export function SessionsSearchPage() {
               <li key={i}>{e.message}</li>
             ))}
           </ul>
+        )}
+        {editing && (
+          <SavedSearchDialog
+            key={editing}
+            id={editing}
+            currentQuery={query}
+            onClose={() => setEditing(null)}
+          />
         )}
       </div>
       {result.isError && result.rows.length === 0 && filterErrors.length === 0 ? (

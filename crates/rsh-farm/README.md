@@ -16,8 +16,9 @@ never accepts pushed configuration: it pulls a signed document and verifies it.
 | Module | Role |
 |---|---|
 | `config` | `NodeConfig`: one YAML file plus `RSH_*` overrides; `validate()` |
-| `desired` | `DesiredStateManager`: file or control-plane URL (reqwest + rustls/ring, `Authorization: Bearer` node token), Ed25519 verification against pinned keys, rollback protection, last good state on disk |
-| `catalog` | Local documents by name: personas, profile bundles (manifest hash, optional digest pin, signature slot), TLS personas, certificates (generated once, cached under the state dir), HTTP/2 and NTLM personas, service descriptors; `ReadScope` records the documents a build read |
+| `desired` | `DesiredStateManager`: file or control-plane URL (reqwest + rustls/ring, `Authorization: Bearer` node token), Ed25519 verification against pinned keys, rollback protection, last good state on disk. The only module that speaks HTTP to the control plane |
+| `catalog` | Documents by name: personas, profile bundles (manifest hash, optional digest pin, signature slot), TLS personas, certificates (generated once, cached under the state dir), HTTP/2 and NTLM personas, service descriptors; personas and releases the control plane delivers come before the local files; `ReadScope` records the documents a build read |
+| `catalog::delivery` | `Delivery`: fetches the signed node catalogue and what this node's decoys refer to, verifies and stores it, reports what runs (below) |
 | `decoy` | `BuiltDecoy`: one immutable decoy version (routes, session token, kill state, documents read); `input_fingerprint` |
 | `reconcile` | `Reconciler`: per-decoy build, atomic routing-table swap, rollback to the previous version on failure, report; `stale()` lists decoys whose inputs changed on disk |
 | `frontend` | `Frontend` trait (streams; datagrams on a channel of their own; decoy resolved from the local address); `socket` (kernel sockets, `bind_map`, ephemeral ports for tests), `channel` (in-memory), `data` (data listeners), `tunnel` (below) |
@@ -101,6 +102,14 @@ JSON `CheckReport` and exits 0 only when usable. JSON logs on stderr (`RUST_LOG`
 SIGINT drains; SIGUSR1 engages the node kill switch; SIGHUP rebuilds the decoys whose
 catalogue documents changed.
 
+A decoy version that fails to build is not built again while what it failed with stays as it
+was: its desired-state entry, its persona, its releases and the catalogue documents the build
+read or looked for. A new desired-state generation or SIGHUP builds it again. The running
+version, if any, keeps serving.
+
+`--check` also fetches and verifies what the control plane delivers, as the node would, and
+writes and removes nothing.
+
 `--check` also reads what the start reads and fails where the start would: an empty, malformed or
 missing recorder or honeytoken key, a corrupt manifest chain checkpoint, a state, spool or
 recording directory that is a file or that the user running the check cannot write in, spool and
@@ -132,12 +141,16 @@ Names are `rsh_farm_` plus the name below; no labels.
 ## Configuration reference
 
 Top-level sections (all `deny_unknown_fields`): `node` (name, state_dir, assignment
-`all`/`labelled` on label `rsh.farm-node`), `desired_state` (file | url + ca_file +
+`all`/`labelled` on label `rsh.farm-node`; a decoy labelled for another node is never served
+or fetched here, whatever the assignment), `desired_state` (file | url + ca_file +
 token_file, poll_interval_ms, timeout_ms, max_document_bytes, trusted_keys `key_id → hex`),
 `catalog`
 (personas, bundles `name@version → path | {path, sha256}`, bundle_keys,
 require_bundle_signature, tls_personas, certificates, h2_personas, h2_by_profile,
-ntlm_personas, ntlm_by_profile, descriptors, plus `*_dir` variants), `frontend` (kind
+ntlm_personas, ntlm_by_profile, descriptors, plus `*_dir` variants, `delivery` {enabled true,
+max_file_bytes 16 MiB, max_release_bytes 64 MiB, max_files 2000, max_world_bytes 64 MiB,
+max_store_bytes 512 MiB}),
+`frontend` (kind
 `socket`/`tunnel`, bind_map, ephemeral_ports, accept_queue, datagram_queue 1024,
 max_datagram_bytes, `data_listeners` (see `SERVICES.md`), `tunnel` (below)),
 `limits` (max_sessions, max_sessions_per_source 64, max_sessions_per_decoy 512,
@@ -160,13 +173,26 @@ for a URL, none for a file), dark_after_ms 86400000 (1000..=86400000, in force w
 max_age_ms), max_clock_skew_ms 3600000}; a URL uses `desired_state.ca_file` and `token_file`), `ops` (listen, default 127.0.0.1:9101; non-loopback refused unless
 allow_non_loopback), `http` (default_conn_policy, store_bodies_from, handlers,
 ntlm_verdict_mechanisms (profile extractor mechanisms that take the NTLM exchange's verdict;
-empty: off), `handler_state` {enabled (true), max_vars 64, max_key_bytes 128,
+empty: off; below), `handler_state` {enabled (true), max_vars 64, max_key_bytes 128,
 max_value_bytes 4096, session_ttl_secs 86400, actor_ttl_secs 2592000}: WASM handler state
 kept in the state store), `honeytokens` (values, key_file, derived_hex_digits; keyring_file
 and kinds_file (the platform's rsh-honeytoken keyring and kind descriptors, the pipeline's
 files: tokens whose kind maps to a descriptor are minted, not derived), kinds (declared kind
 → descriptor), tokens (`<pack>/<token>` → descriptor), min_tag_bits 20, max_placements
 65536; placements kept in `state_dir/honeytoken-placements.json`).
+
+**NTLM verdicts.** For a profile without `token_exchange` extractors, the farm runs the
+NTLM/Negotiate exchange of `ntlm_by_profile` itself and hands the profile runtime the
+request's verdict (`rsh_profile::RequestExtras`) under each mechanism of
+`http.ntlm_verdict_mechanisms`, for example `[ntlm]` with an extractor
+`{ id: ntlm, mechanism: ntlm, scheme: { external: {} } }`. Routes then match
+`auth: { state: …, extractor: ntlm }`: `accepted` or `rejected` when the exchange completes,
+`challenged` while it goes on (`${auth.challenge}` is the server's token), `failed` for a token
+that does not decode (`malformed`) and for any other `Authorization` header, HTTP/2 or a
+profile without an NTLM persona (`unsupported`). Without an `Authorization` header there is no
+verdict. The honey accounts are never asked for such a mechanism, and only the exchange's own
+credential is reported. An external extractor whose mechanism is not named extracts nothing
+(warned at build).
 
 **Desired state and twins.** `twin_pools` size the twin kinds (`kind_by_pool`, else the pool
 name): at start, from the last good desired state, warm twins `min(min_warm, max_twins)`,
@@ -205,6 +231,25 @@ control plane refused this node's token (HTTP 401)`; `--check` reports it, or a 
 malformed file, as an error even when a last good copy exists; the running node keeps its
 current state and counts it (`desired_state_refused`). A pull that delivers nothing is counted
 as `desired_state_unreachable` instead.
+
+**Documents for this node.** The control plane names the farm node inside what it signs
+(`audience`), and `node.name` must be that name. A desired state or a node catalogue that
+names another node is refused. One that names no node is taken until the node has verified one
+that names it, and refused from then on, also after a restart. This holds for a
+`desired_state.file` used beside the URL too. A removed node is told to go `down`: it drains,
+and its kill switches still reach it until it has said so.
+
+**What a node says it applies.** Only what a restart would still know. The applied desired
+state is written to `state_dir` (synced, then renamed); while that fails the node reports the
+generation that is on disk, names the failure (`not_stored`) in its report and in `/readyz`,
+and writes again at every poll. The kill list likewise: its generation is that of the list on
+disk, and its status `unsaved` instead of `applied`. A node without `state_dir` keeps nothing:
+it reports what it applied and serves nothing after a restart until it is given a document.
+
+**A node that refuses is seen refusing.** A refused desired state goes in the next report with
+a code (`wrong_node`, `unnamed`, `bad_signature`, `unreadable`, `outdated`, `too_large`), and
+fleet health says what to do. A node with a control plane and no catalogue delivery reports
+too (`local_content`). A refused kill list is the status `refused` of its next pull.
 
 **Tunnel frontend (`frontend.kind: tunnel`).** Thin sensors (rsh-edge) capture the packets
 sent to decoy addresses on their segment and forward them through WireGuard to the node,
@@ -293,6 +338,47 @@ engine in this build can be served by the relay alone (route `twin-relay`). Refu
 for a decoy whose egress is `deny_all`, unknown service) go to the engine or are closed.
 See `SERVICES.md`.
 
+## Delivered personas and releases
+
+With `desired_state.url`, `node.state_dir` and `catalog.delivery.enabled` (the default), the
+node also pulls the signed node catalogue from the routes beside the desired state
+(`…/catalogue`, `…/objects/{sha256}`, `…/report`), at each poll. The wire format and the
+refusal rules are in `rsh-core`'s README ("Node catalogue"). The node takes only what the
+decoys it serves refer to: their personas, profile releases and the generated worlds those
+personas take content from (`Catalog::world`).
+
+Which wins:
+
+- A persona or release the catalogue names is the delivered one. A local file of the same
+  name is not used, even when the delivered one cannot be taken: the decoy is not started and
+  the node says why.
+- A name the catalogue does not list is read from the local files (`catalog.personas`,
+  `catalog.bundles`).
+- The node's own policy applies to delivered releases too: `bundle_keys`,
+  `require_bundle_signature` (default true: an unsigned upload is refused), `require_gate_pass`,
+  and a digest pinned in `catalog.bundles`.
+- Handler modules (`handlers/*.wasm`) run only from releases whose signature verified under
+  `bundle_keys`. A decoy with any other release, delivered or local, is served without the
+  WebAssembly host (possible only with `require_bundle_signature` off).
+- TLS, HTTP/2 and NTLM personas, certificates and service descriptors stay local files.
+- A release the catalogue no longer names (a withdrawn one) keeps running until the node
+  restarts or the decoy changes. The control plane's health view says so.
+
+Content is stored by hash under `state_dir/delivery`, readable by the node only, written to a
+temporary file and renamed. Each object of a release is stored once its hash matches, so that
+a release of more objects than the control plane answers in one round is completed over the
+next ones; those of a release refused for good are removed. A release is used only once it is
+whole and passes the node's policy, and one that could not fit in `max_store_bytes` is not
+fetched. A version refused for what it is (signature, format, the node's policy and limits) is
+not fetched again until the catalogue names another one, or the node restarts. A new version that cannot be taken (unreachable, missing, wrong hash, unsigned or wrongly signed,
+over a limit, a full disk, an older or forged catalogue) changes nothing: the version held
+keeps being served, across restarts too, where it is verified again. A changed persona or
+release rebuilds the decoys that use it and no other.
+
+The node tells the control plane which release each decoy runs and where it came from, what
+it could not get (closed codes) and which decoys are not built as published. It sends this
+when it changes, and every 10 minutes.
+
 ## Persona and descriptor inputs (rule R1)
 
 Nothing fingerprintable is a constant in this crate. Banners, bytes, headers, delays, TLS
@@ -314,7 +400,8 @@ annotations (credentials removed), vuln CVEs and attack stage, miss reason, twin
 `rshoney.capture.request_body_sha256`. Credentials go only in `rshoney.credential` events
 (`honey_account`, `result`). TLS events carry JA3/JA4 and the stored ClientHello's hash.
 Honeytokens planted by a route produce `rshoney.honeytoken` (`emitted`, keyed value hash).
-Every session ends with a `rshoney.connection` `close` summary carrying byte counts, duration,
+An SMB path anomaly is reported once for a path, not once for each call on it. Every session
+ends with a `rshoney.connection` `close` summary carrying byte counts, duration,
 close reason (`panic`, `max_duration`, …) and `rshoney.capture.manifest_sha256`. Datagrams
 beyond the per-source budget share an aggregate session closed by one summary
 (`event.action: datagram-summary`, `rshoney.connection.aggregate` with counts of datagrams,
@@ -323,14 +410,61 @@ anomalies (`rshoney.anomaly`, protocol `farm` or the engine): `budget_refused` (
 per source and window, plus a window summary) and `events_dropped` (a service queue dropped
 events; a few events per session, never one per drop).
 
-**Redaction.** The `Emitter` redacts every event before it is published: any honey password
-of the decoy's persona accounts (enabled or not) is replaced by `[redacted]` wherever it
-occurs as a substring of a string field, whichever service built the event
-(`shared::auth::HoneyAuth::redact_json`). Services also redact at the source (statement
-text, credential identity fields), so the central pass is a second line. Counters:
-`events_redacted`, `events_redaction_failed` (an event that could not be re-read is dropped,
-not published). The persona's fact tree given to documents and placeholders has no
-`accounts[].password` and no `certificates[].reference`.
+**Redaction.** Passwords belong in `rshoney.credential` events, where they are sealed or
+redacted downstream. One rule (`shared::redact`): **only bytes that a credential event of the
+same session reports are cut, and nothing else is.** The emitter notes what each credential
+event reports (`Emitter::reported`), takes it back when that event is dropped, and every
+function that cuts takes that record as its input. A password is cut where it stands: the rest
+of the statement, header or line stays readable. What no event reports (a line cut short, a
+`Basic` value that is not base64, a payload in the place of a password, anything past a limit)
+stays as sent: it is evidence.
+
+Where a reported password is cut, always where it was read:
+
+* **SQL** (PostgreSQL, MySQL, TDS): in the statement that writes it, and in the targets, names
+  and command lines taken from it (one that is the password whole is cut, unless the request
+  also writes that literal as something else). A TDS call: the argument it was read from, not
+  every argument with the same text. A string continued over lines or comments is one
+  password. A part of a concatenation (`'a' || 'b'`, `CONCAT(…)`) is reported by nothing and
+  cut nowhere. `password=@p`, with `@p` a variable of the request, names no password.
+* **HTTP**: the `Authorization` and `Proxy-Authorization` credentials, the password of a
+  `user:password@` URL (reported percent-decoded, as a `url_userinfo` credential), and the
+  header, query parameter or cookie the profile reads a password from. The same text anywhere
+  else stays: it is what the client sent as something else. So does the same base64 in
+  `X-Auth`, in a cookie the profile does not name, or in any other field.
+* The authentication lines of an anomaly excerpt (IMAP, POP3, FTP), held until the command
+  reports; RDP excerpt bytes, as text or UTF-16LE.
+
+The LDAP and SMTP engines hide the passwords of their own events: the farm cuts nothing there.
+
+**Credentials under load.** A password is cut only once its credential event has a place. A
+service event queue keeps 64 slots past `event_queue` for credential events alone, and the
+PostgreSQL, MySQL and Redis engines wait for room, at most `credential_wait_ms` (1000 by
+default, `bridge` or `capture` section of the service descriptor), before they take the next
+command: a flood is slowed instead of losing evidence. A credential event that still finds no
+room, or that the sink refuses, is dropped and counted, reports nothing, and its password is
+cut from no other event. Residual: a sink that refuses an event after the queue took it loses
+a password the engine has already cut from its own record.
+
+Apart from that rule, the `Emitter` redacts every event: any honey password of the decoy's
+persona accounts (enabled or not) is replaced by `[redacted]` wherever it occurs as a
+substring of a string field (`shared::auth::HoneyAuth::redact_json`), and no length limit
+keeps the start of one. Counters: `events_redacted`, `events_redaction_failed` (an event that
+could not be re-read is dropped, not published). The persona's fact tree given to documents
+and placeholders has no `accounts[].password` and no `certificates[].reference`. Possibly
+holding a password an attacker typed: shell command lines, stored statements, uploaded
+content, session recordings, LDAP search filters and CredSSP token excerpts (NTLM hash
+material). Not covered: in a PostgreSQL query of several statements, the text of those after a
+failing one is in no event (only the passwords they write are reported).
+
+**Event budget (SMB, RDP).** A session publishes at most `limits.max_events` events. Each of
+credentials, commands, files, honeytokens and outbound attempts has `limits.kept_events` of
+them to itself (absent: a twentieth of `max_events`, at least one; never more than a fifth).
+What is left is for any event: anomalies and protocol events live there, and so do those five
+kinds once their own share is used. So each session publishes at least `kept_events` events of
+each of the five kinds, however many of the others it causes. Nothing more is promised: past
+its share and the common part, an event is dropped and counted, and a dropped credential
+event's password is cut from no other event.
 
 **Contract with the pipeline.** Every bus message carries `Content-Type`,
 `Rsh-Schema-Version: 1`, `Rsh-Producer-Id: <producer id>` and `Nats-Msg-Id: <event id>`
@@ -388,7 +522,7 @@ starts from the current time in microseconds. Two nodes must not share a produce
   synced) and applied at start before anything is served. A stored file that is there and
   cannot be used (empty, damaged, signed with a key that is no longer trusted) stops
   everything until a current list is accepted. A list that cannot be stored is applied,
-  stored again at every poll and reported until it is. After a restore of the control plane
+  stored again at every poll and reported as `unsaved` until it is. After a restore of the control plane
   from a backup the older list only adds switches, until the control plane publishes past the
   node's generation (`deploy/runbooks/kill-switches.md`).
 - The local files fail closed: a file or directory that cannot be read keeps the last known
@@ -447,7 +581,10 @@ events, manifests verify, state across requests and sessions, honey login, degra
 vuln annotations, honeytokens), `twin` (miss to a twin with both sides recorded, containment
 and recorder failures), `bus` (outage, spool, recovery without loss or duplicates),
 `reconcile` (add/change/remove, rollback, signature refusal, last good state across restart,
-desired-state drain), `kill_switches` (every scope of the signed list and its release;
+desired-state drain), `core_delivery` (delivered content served and reported, restart without
+a control plane, only the affected decoys rebuilt, every refusal of a newer release or
+catalogue, no local fallback, a damaged store, a full disk, rate-limit answers),
+`kill_switches` (every scope of the signed list and its release;
 unreachable, wrongly signed and unreadable lists; sessions of replaced decoy versions; a kill
 during a rebuild, while a connection waits for a session slot and during twin acquisition; the
 desired state's twin switch; unapproved egress; the time to effect on a manual clock;
@@ -481,13 +618,25 @@ transfer at full speed; an edited stack persona reaches its running address with
 restart, the next replies carry it and an open connection survives), `core_handover` (twin first with both
 sides recorded; refusal to the engine or closed; only lease endpoints; kill switches end
 relays promptly; a twin with egress refused for a `deny_all` decoy). The service suites (`svc_*`) need `--features all-services`.
+A service function that holds events by value can need hundreds of KiB of stack, and an
+overflow aborts the node. Sessions of SMB, RDP and LDAP run on 768 KiB workers, SNMP and IKE
+on 640 KiB, and command lines that recurse as deeply as the shell allows on a production
+worker's 2 MiB. The bounds were measured on debug builds on macOS arm64 only.
 No test talks to a real S3 store: the RustFS image is not present on the build machine
 (only an untagged layer), and the task forbids pulling it.
 
 ## Verified against a real system vs assumed
 
-Nothing in this crate was compared with a real appliance; wire fidelity is the engines' and
-the profiles' business. Assumed here: delays rounded up to whole milliseconds on HTTP/1;
+Wire fidelity is the engines' and the profiles' business. The captured service personas are
+replayed through the farm against what their reference servers answered
+(`tests/it/svc_*_captured.rs`): Redis 8.12.2, MySQL 8.4.13, PostgreSQL 18.7, vsftpd 3.0.5,
+OpenSSH 10.0p1 and Postfix 3.10.13; what a replay leaves out is listed in its test and the
+service's README. OpenLDAP 2.6.10 and Samba 4.22.11 are compared with their engines run in process: how close
+the engines are to those references is the engines' matter (`svc_ldap_captured` names the
+scenarios that differ from OpenLDAP). The captured TLS personas of `profiles/tls` are served
+through the farm for HTTPS (Apache 2.4.72, nginx 1.30.9, WordPress 7.2.0: suite order and
+ALPN are checked, the handshake bytes are rsh-tls's business), FTP, SMTP and LDAP. No
+appliance was compared. Assumed here: delays rounded up to whole milliseconds on HTTP/1;
 HTTP/2 requests of one connection are answered one at a time; an HTTP/2 answer with no
 status code resets the stream; a miss with no degraded answer closes the connection without
 an answer; the twin connection is reused while answers are length-delimited. Tunnel: the
@@ -498,6 +647,10 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
 
 ## Known gaps
 
+- Delivery: a delivered world is checked and held (`Catalog::world(id)`), but no service takes
+  content from it yet. A world generated again is published at a node's next pull. A node without `node.state_dir` does not
+  pull the node catalogue. The HTTPS routes are exercised end to end by
+  `rsh-api`'s tests, not against a deployed control plane.
 - Kill switches: the list names sensors and groups, not addresses; a node resolves them with
   the sensors and decoys of the last desired state it verified (and `frontend.tunnel`'s static
   sensors), so a sensor or group it has never heard of stops nothing until it does. A switch
@@ -507,6 +660,9 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
 - HTTP/HTTPS, SSH, Telnet, SMTP, IMAP, POP3, SNMP and IKE are attached; see `SERVICES.md`
   for the rest and what each engine needs.
 - The S3 sink is tested against rsh-store's in-memory double only, not a real S3 or RustFS.
+- SFTP `hard_link` lets a user link a file they do not own. Linux with
+  `fs.protected_hardlinks=1` refuses that. Not captured (the capture only links over an
+  existing name): assumed.
 - `AuthPolicy::known_password` (rsh-base) still hands the clear password to engines that
   derive keys from it; removing it needs a proof-verification method in rsh-base and the
   engines moving to it.
@@ -537,12 +693,10 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   registry (`state_dir/honeytoken-registry.jsonl`) holds the planted values; two tokens whose
   placement numbers collide share one placement (and value); a registry write that fails
   while serving is logged and the value is kept for the life of the process only.
-- NTLM verdicts reach profile extractors only for the mechanisms listed in
-  `http.ntlm_verdict_mechanisms`, and only on the exchange that completed the handshake
-  (the runtime's `RequestExtras` verdict input is not used yet). A profile with
-  `token_exchange` extractors runs NTLM/Negotiate in the runtime; the farm's own stepping is
-  kept for the others. Digest credentials the engine captures have no verifier (the auth
-  policy rejects them). WASM handler state lives in the node's state store (not shared
+- A verdict covers one request: a request after the handshake, on the same connection and
+  without `Authorization`, has none (the profile keeps the login with its own session or flow
+  state). Digest credentials the engine captures have no verifier (the auth policy rejects
+  them). WASM handler state lives in the node's state store (not shared
   between nodes unless `state.kind: bus_kv`); `state.kind: bus_kv` with NATS needs the bus
   reachable at start; `handler_state.session_ttl_secs` and `actor_ttl_secs` are ignored; the
   state changes of a handler that returns no response are dropped.
@@ -568,11 +722,9 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   start, closed at `CLOSE` / transfer end and at every teardown); SMB handles are matched to
   engine opens by path because `rsh-proto-smb` exposes no open identity, and FTP downloads
   stay path-based (see the service READMEs).
-- SMB alternate data streams (`shares.*.alternate_streams`, default false) reach the share's
-  world only: `rsh-proto-smb` refuses named streams and answers stream queries from its
-  persona, with no filesystem hook to ask `Vfs::list_streams`.
-- Shell hard links: the farm forwards `ln` and saves link groups with `Vfs::link`, but
-  rsh-clishell's `MemFs` does not implement links yet, so they stay off until it does.
+- Redis persistence does not keep sorted sets and streams (`rsh-proto-redis` gives no public
+  way to export or restore them): a session that changed some reports `keyspace_not_saved`.
+- SSH `exec` takes no standard input (`rsh-clishell` has no entry point for it).
 - Windows `cmd` (`command_line.engine: cmd`, SSH and Telnet): runs only with a
   `cmd-dialect/<name>` the catalogue maps; no dialect ships with the farm.
 - Recorder: with a durable sink the chain checkpoint is required (`recorder.checkpoint_file`,

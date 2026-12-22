@@ -1,6 +1,6 @@
 //! Typed telemetry emitted through [`crate::SshHandler::event`].
 
-use rsh_base::{AuthDecision, CapturedCredential};
+use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret};
 use serde::{Deserialize, Serialize};
 
 use crate::algorithms::{KexInit, Negotiated};
@@ -134,6 +134,10 @@ pub struct AuthAttempt {
     pub signature: Option<SignatureCheck>,
     /// Password change requests: the new password (lossy).
     pub new_password: Option<String>,
+    /// Password change requests: the new password with its bytes as sent
+    /// (`plaintext_bytes` when they are not UTF-8).
+    #[serde(default)]
+    pub new_secret: Option<CapturedSecret>,
     /// Keyboard-interactive: all responses (lossy).
     pub responses: Vec<String>,
     /// Public key: the certificate, when the key is one.
@@ -251,6 +255,10 @@ pub enum SshEvent {
         max_packet: u32,
         /// Refusal code if refused.
         refused: Option<u32>,
+        /// The path a `direct-streamlocal@openssh.com` open names (lossy): its target is
+        /// reported nowhere else.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        socket_path: Option<String>,
     },
     /// Local forwarding attempt (`direct-tcpip`). Nothing is connected.
     DirectTcpip {
@@ -376,6 +384,12 @@ pub enum SshEvent {
         stream: DataStream,
         /// The bytes.
         data: Vec<u8>,
+        /// The server gave them to no program: they were past a window or a packet limit,
+        /// for a channel that is not open, or on a session with nothing to read them
+        /// (before its program, after its input ended, or extended data). Nothing else
+        /// records them.
+        #[serde(default)]
+        refused: bool,
     },
     /// A session ended and its exit status was sent.
     SessionEnded {

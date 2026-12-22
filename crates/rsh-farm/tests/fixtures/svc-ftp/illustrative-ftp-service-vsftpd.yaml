@@ -5,7 +5,7 @@
 # place); the TLS persona, the certificate and every bound below are the farm's, not observed.
 persona: captured-vsftpd-3.0.5
 tls:
-  tls_persona: illustrative-modern
+  tls_persona: captured-vsftpd-3.0.5
   certificate: ftp
 filesystem:
   seed: captured-vsftpd-3.0.5

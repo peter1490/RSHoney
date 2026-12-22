@@ -1,0 +1,41 @@
+# UNVERIFIED — not captured from a reference system
+#
+# The `public` share of the lab reference, written from the reference's Dockerfile as
+# rsh-proto-smb's content.yaml lists it. Entries are in the order the reference listed them.
+rules:
+  flavor: windows
+  case_sensitive: false
+  dotdot: lexical
+  max_component_len: 255
+  max_path_len: 4096
+  max_depth: 64
+  max_symlink_hops: 31
+  drives: []
+  reserved_names: []
+  reserved_names_with_extension: false
+  strip_trailing_dots_spaces: false
+  strip_default_stream: true
+  short_names: false
+  dir_link_count: one
+  block_size: 4096
+defaults:
+  file_mode: "0644"
+  dir_mode: "0755"
+  symlink_mode: "0777"
+  uid: 0
+  gid: 0
+  owner: 'NWT-FS01\root'
+  file_attributes: []
+  dir_attributes: []
+  mtime: "2026-03-02T08:15:00Z"
+  dir_size: 0
+  first_inode: 5
+entries:
+  - path: '\opening-hours.txt'
+    type: file
+    content: { inline: "Opening hours: Mon-Fri 08:00-18:00\n" }
+  - path: '\brochures'
+    type: dir
+  - path: '\brochures\catalogue-2026.txt'
+    type: file
+    content: { inline: "Northwind Trading product brochure (placeholder)\n" }

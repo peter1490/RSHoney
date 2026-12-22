@@ -11,9 +11,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use crate::backend::{ChannelReader, ChannelWriter, ExitStatus, SessionIo};
 use crate::files::{
     DirEntry, FileAttributes, FileEvent, FileProtocol, FsError, OpenFlags, ScpMode, file_name,
-    name_from_wire, name_to_wire, resolve_named,
+    name_from_wire, name_to_wire, parent_of, resolve_named,
 };
-use crate::persona::{ScpPersona, ScpProtocolError, wildcard_match};
+use crate::glob::{Pattern, Quotable, braces};
+use crate::persona::{ScpPersona, ScpProtocolError};
 use crate::transfer::{Capture, FileService, expand};
 
 /// A parsed SCP command line.
@@ -25,10 +26,14 @@ pub(crate) struct ScpCommand {
     pub preserve: bool,
     pub target_is_dir: bool,
     pub paths: Vec<String>,
+    /// For each path: what it is matched with, its quoted wildcards made literal.
+    pub patterns: Vec<String>,
     /// For each path: it holds a wildcard the shell would expand.
     pub expand: Vec<bool>,
     /// For each path: it starts with an unquoted `~/` (or is `~`).
     pub from_home: Vec<bool>,
+    /// Characters read and written to expand the braces.
+    pub brace_work: u64,
 }
 
 /// Longest command handled.
@@ -36,130 +41,58 @@ const MAX_COMMAND: usize = 8192;
 /// Options of the remote `scp` that take an argument.
 const OPTIONS_WITH_ARGUMENT: &str = "cDFiJlMoPSX";
 
-/// Most paths a command may name once its braces are expanded.
-const MAX_WORDS: usize = 256;
+/// Characters read, matched or written that make one step of `limits.max_expansion_steps`.
+const WORK_PER_STEP: u64 = 32;
+
+/// Steps of wildcard expansion between two yields to the runtime's other tasks.
+const STEPS_PER_YIELD: u64 = 256;
+
+/// `word` followed by the path components `parts`.
+fn joined(word: &str, parts: &[&str]) -> String {
+    let mut out = word.to_owned();
+    for part in parts {
+        if !out.is_empty() && !out.ends_with('/') {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    out
+}
 
 /// A word of the command line.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Word {
-    text: String,
-    /// It holds a wildcard that was not quoted, which the shell would have expanded.
-    wild: bool,
+    /// Its characters once the quotes are removed.
+    chars: Vec<Quotable>,
+    /// Quotes or a backslash were part of it, if only around nothing.
+    quoted: bool,
     /// It holds a `{` that was not quoted.
     brace: bool,
     /// It holds an unquoted `~` where a path may start: first, or in braces.
     tilde: bool,
 }
 
-/// Expands the first `{a,b}` of `word` into one word for each alternative: `None` when there
-/// is none (`{a}` and an unmatched brace stand for themselves).
-fn split_brace(word: &str) -> Option<Vec<String>> {
-    let mut opening = 0usize;
-    while let Some(at) = word.get(opening..)?.find('{') {
-        let open = opening.saturating_add(at);
-        let inside = open.saturating_add(1);
-        let (mut depth, mut start, mut parts) = (0u32, inside, Vec::new());
-        for (i, c) in word.get(inside..)?.char_indices() {
-            let here = inside.saturating_add(i);
-            match c {
-                '{' => depth = depth.saturating_add(1),
-                '}' if depth > 0 => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    parts.push(word.get(start..here)?);
-                    start = here.saturating_add(1);
-                }
-                '}' if !parts.is_empty() => {
-                    parts.push(word.get(start..here)?);
-                    let (head, tail) = (word.get(..open)?, word.get(here.saturating_add(1)..)?);
-                    return Some(parts.iter().map(|p| format!("{head}{p}{tail}")).collect());
-                }
-                '}' => break,
-                _ => {}
-            }
-        }
-        opening = inside;
-    }
-    None
+fn text(chars: &[Quotable]) -> String {
+    chars.iter().map(|(c, _)| *c).collect()
 }
 
-/// Every word `word` stands for once its braces are expanded, in the shell's order. A word
-/// that stands for more than [`MAX_WORDS`] is left as it is.
-fn braces(word: &str) -> Vec<String> {
-    let mut todo = vec![word.to_owned()];
-    let mut out = Vec::new();
-    while let Some(next) = todo.pop() {
-        match split_brace(&next) {
-            Some(parts) => todo.extend(parts.into_iter().rev()),
-            None => out.push(next),
-        }
-        if todo.len().saturating_add(out.len()) > MAX_WORDS {
-            return vec![word.to_owned()];
+/// A wildcard the shell would expand.
+fn wildcard(&(c, quoted): &Quotable) -> bool {
+    !quoted && matches!(c, '*' | '?' | '[')
+}
+
+/// The pattern of a word: a quoted wildcard is one character like any other, written as the
+/// set that holds it alone.
+fn pattern(chars: &[Quotable]) -> String {
+    let mut out = String::with_capacity(chars.len());
+    for &(c, quoted) in chars {
+        if quoted && matches!(c, '*' | '?' | '[') {
+            out.extend(['[', c, ']']);
+        } else {
+            out.push(c);
         }
     }
     out
-}
-
-/// Whether the `[…]` at the start of `p` takes `c`, and its length; `None` when it is not
-/// closed (`[` then stands for itself).
-fn class_takes(p: &[char], c: char) -> Option<(bool, usize)> {
-    let negated = matches!(p.get(1), Some('!' | '^'));
-    let first = if negated { 2 } else { 1 };
-    let mut i = first;
-    let mut found = false;
-    loop {
-        let low = *p.get(i)?;
-        if low == ']' && i > first {
-            return Some((found != negated, i.saturating_add(1)));
-        }
-        let end = i.saturating_add(2);
-        match (p.get(i.saturating_add(1)), p.get(end)) {
-            (Some('-'), Some(high)) if *high != ']' => {
-                found |= (low..=*high).contains(&c);
-                i = end.saturating_add(1);
-            }
-            _ => {
-                found |= low == c;
-                i = i.saturating_add(1);
-            }
-        }
-    }
-}
-
-/// A shell pattern (`*`, `?`, `[…]`) against a file name.
-fn glob_match(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let n: Vec<char> = name.chars().collect();
-    let (mut pi, mut ni) = (0usize, 0usize);
-    let mut star: Option<(usize, usize)> = None;
-    while let Some(c) = n.get(ni) {
-        let step = match p.get(pi) {
-            Some('*') => {
-                star = Some((pi, ni));
-                pi = pi.saturating_add(1);
-                continue;
-            }
-            Some('?') => Some(1),
-            Some('[') => match class_takes(p.get(pi..).unwrap_or(&[]), *c) {
-                Some((taken, len)) => taken.then_some(len),
-                None => (*c == '[').then_some(1),
-            },
-            Some(x) => (x == c).then_some(1),
-            None => None,
-        };
-        match (step, star) {
-            (Some(len), _) => {
-                pi = pi.saturating_add(len);
-                ni = ni.saturating_add(1);
-            }
-            (None, Some((at, from))) => {
-                pi = at.saturating_add(1);
-                ni = from.saturating_add(1);
-                star = Some((at, ni));
-            }
-            (None, None) => return false,
-        }
-    }
-    p.get(pi..).unwrap_or(&[]).iter().all(|c| *c == '*')
 }
 
 /// Splits a command into words the way a POSIX shell would for a simple command: quotes and
@@ -180,44 +113,45 @@ fn words(command: &str) -> Option<Vec<Word>> {
             }
             '\'' => {
                 in_word = true;
+                word.quoted = true;
                 loop {
                     match chars.next() {
                         Some('\'') => break,
-                        Some(x) => word.text.push(x),
+                        Some(x) => word.chars.push((x, true)),
                         None => return None,
                     }
                 }
             }
             '"' => {
                 in_word = true;
+                word.quoted = true;
                 loop {
                     match chars.next() {
                         Some('"') => break,
                         Some('\\') => match chars.next() {
-                            Some(x @ ('"' | '\\' | '$' | '`')) => word.text.push(x),
-                            Some(x) => {
-                                word.text.push('\\');
-                                word.text.push(x);
-                            }
+                            Some(x @ ('"' | '\\' | '$' | '`')) => word.chars.push((x, true)),
+                            Some(x) => word.chars.extend([('\\', true), (x, true)]),
                             None => return None,
                         },
                         Some('$' | '`') => return None,
-                        Some(x) => word.text.push(x),
+                        Some(x) => word.chars.push((x, true)),
                         None => return None,
                     }
                 }
             }
             '\\' => {
                 in_word = true;
-                word.text.push(chars.next()?);
+                word.quoted = true;
+                // At the very end of the line the shell keeps it.
+                word.chars.push((chars.next().unwrap_or('\\'), true));
             }
             ';' | '|' | '&' | '<' | '>' | '`' | '$' | '(' | ')' | '\n' | '\r' => return None,
             other => {
-                word.tilde |= other == '~' && (!in_word || word.text.ends_with(['{', ',']));
+                word.tilde |= other == '~'
+                    && (!in_word || matches!(word.chars.last(), Some(('{' | ',', false))));
                 in_word = true;
-                word.wild |= matches!(other, '*' | '?' | '[');
                 word.brace |= other == '{';
-                word.text.push(other);
+                word.chars.push((other, false));
             }
         }
     }
@@ -246,8 +180,8 @@ pub(crate) fn parse_command(
         return None;
     }
     let words = words(&name_from_wire(command))?;
-    let first = &words.first()?.text;
-    let base = first.rsplit('/').next().unwrap_or(first);
+    let first = text(&words.first()?.chars);
+    let base = first.rsplit('/').next().unwrap_or(&first);
     let program = persona.programs.iter().find(|p| *p == base)?.clone();
     let mut cmd = ScpCommand {
         program,
@@ -256,12 +190,14 @@ pub(crate) fn parse_command(
         preserve: false,
         target_is_dir: false,
         paths: Vec::new(),
+        patterns: Vec::new(),
         expand: Vec::new(),
         from_home: Vec::new(),
+        brace_work: 0,
     };
     let (mut sink, mut source) = (false, false);
     let mut i = 1usize;
-    while let Some(w) = words.get(i).map(|w| &w.text) {
+    while let Some(w) = words.get(i).map(|w| text(&w.chars)) {
         if w == "--" {
             i = i.saturating_add(1);
             break;
@@ -290,19 +226,40 @@ pub(crate) fn parse_command(
         }
         i = i.saturating_add(1);
     }
+    let (mut room, mut work) = (
+        persona.limits.max_brace_words,
+        persona.limits.max_brace_work,
+    );
     for word in words.get(i..).unwrap_or(&[]) {
-        let paths = if word.brace && persona.shell_expansion {
-            braces(&word.text)
-        } else {
-            vec![word.text.clone()]
-        };
-        for path in paths {
-            let home = word.tilde && (path == "~" || path.starts_with("~/"));
+        // A word the braces of which are past the bounds stands as it was written.
+        let expanded = (word.brace && persona.shell_expansion)
+            .then(|| braces(&word.chars, room, &mut work))
+            .flatten();
+        if let Some(made) = expanded.as_ref().filter(|made| made.len() > 1) {
+            room = room.saturating_sub(made.len());
+        }
+        let braced = expanded.is_some();
+        for chars in expanded.unwrap_or_else(|| vec![word.chars.clone()]) {
+            // The shell drops a word braces left empty, unless quotes were part of it.
+            if braced && chars.is_empty() && !word.quoted {
+                continue;
+            }
+            let path = text(&chars);
+            let wild = chars.iter().any(wildcard);
+            let home = word.tilde
+                && chars.iter().take(2).all(|(_, quoted)| !quoted)
+                && (path == "~" || path.starts_with("~/"));
+            cmd.patterns.push(if wild && persona.shell_expansion {
+                pattern(&chars)
+            } else {
+                path.clone()
+            });
             cmd.from_home.push(home && persona.shell_expansion);
-            cmd.expand.push(word.wild);
+            cmd.expand.push(wild);
             cmd.paths.push(path);
         }
     }
+    cmd.brace_work = persona.limits.max_brace_work.saturating_sub(work);
     match (sink, source) {
         (true, false) if cmd.paths.len() == 1 => cmd.mode = ScpMode::Sink,
         (false, true) if !cmd.paths.is_empty() => cmd.mode = ScpMode::Source,
@@ -333,6 +290,9 @@ struct Scp {
     records: u64,
     /// Upload in progress (finalised as incomplete if the transfer is cut off).
     current: Option<Capture>,
+    /// What is left of `limits.max_expansion_steps`, and the steps since the last yield.
+    steps_left: u64,
+    unyielded: u64,
 }
 
 impl Drop for Scp {
@@ -399,6 +359,11 @@ pub(crate) async fn serve(
         command: String::from_utf8_lossy(raw).into_owned(),
     });
     let home = svc.home(persona.limits.max_path).await;
+    // The braces have had their share of what the command may spend.
+    let steps_left = persona
+        .limits
+        .max_expansion_steps
+        .saturating_sub(cmd.brace_work / WORK_PER_STEP);
     let mut s = Scp {
         p: persona,
         svc,
@@ -410,6 +375,8 @@ pub(crate) async fn serve(
         files: 0,
         records: 0,
         current: None,
+        steps_left,
+        unyielded: 0,
     };
     let _ = match s.cmd.mode {
         ScpMode::Sink => s.sink().await,
@@ -429,19 +396,14 @@ pub(crate) async fn serve(
 impl Scp {
     /// The command's path number `i` after the shell put the home directory in.
     fn named(&self, i: usize) -> String {
-        let raw = self.cmd.paths.get(i).cloned().unwrap_or_default();
+        self.in_home(i, &self.cmd.paths)
+    }
+
+    fn in_home(&self, i: usize, words: &[String]) -> String {
+        let raw = words.get(i).cloned().unwrap_or_default();
         match (self.cmd.from_home.get(i), raw.strip_prefix('~')) {
             (Some(true), Some(rest)) => format!("{}{rest}", self.home),
             _ => raw,
-        }
-    }
-
-    /// Whether `name` matches a wildcard pattern of the command line.
-    fn matches(&self, pattern: &str, name: &str) -> bool {
-        if self.p.shell_expansion {
-            glob_match(pattern, name)
-        } else {
-            wildcard_match(pattern, name)
         }
     }
 
@@ -480,6 +442,10 @@ impl Scp {
     }
 
     async fn send(&mut self, bytes: &[u8]) -> Result<(), Stop> {
+        // A download has nowhere to go once the client is done with the channel.
+        if matches!(self.cmd.mode, ScpMode::Source) && self.out.is_closing() {
+            return Err(Stop::Gone);
+        }
         match tokio::time::timeout(self.timeout(), self.out.write_all(bytes)).await {
             Ok(Ok(())) => Ok(()),
             _ => Err(Stop::Gone),
@@ -664,7 +630,12 @@ impl Scp {
                     if kind == b'D' {
                         self.receive_dir(&dest, &shown, mode, &mut dirs).await?;
                     } else if self.p.posix_paths && shown.ends_with('/') {
-                        let error = FsError::IsADirectory;
+                        // `open(2)` looks the holding directory up before it refuses.
+                        let error = match self.stat(&parent_of(&dest)).await {
+                            Ok(a) if a.is_dir() => FsError::IsADirectory,
+                            Ok(_) => FsError::NotADirectory,
+                            Err(e) => e,
+                        };
                         self.svc.operation("scp:C", &dest, None, Some(error), None);
                         self.warn(&shown, self.reason(error)).await?;
                     } else {
@@ -824,38 +795,32 @@ impl Scp {
                 self.warn(&raw, self.reason(FsError::InvalidPath)).await?;
                 continue;
             };
-            let name = file_name(&path);
-            if expand && name.contains(['*', '?', '[']) {
-                let parent = crate::files::parent_of(&path);
-                let pattern = name.to_owned();
-                let entries = self
-                    .svc
-                    .call(self.svc.fs.read_dir(&self.svc.ctx, &parent))
-                    .await
-                    .unwrap_or_default();
-                let mut matched: Vec<String> = entries
-                    .into_iter()
-                    .filter(|e| {
-                        // A leading dot must be matched by a dot.
-                        (pattern.starts_with('.') || !e.name.starts_with('.'))
-                            && self.matches(&pattern, &e.name)
-                    })
-                    .map(|e| format!("{}/{}", parent.trim_end_matches('/'), e.name))
-                    .collect();
-                matched.sort();
+            if expand && raw.contains(['*', '?', '[']) {
+                let pattern = self.in_home(i, &self.cmd.patterns);
+                let Some(matched) = self.expanded(&pattern).await else {
+                    self.svc.operation(
+                        "scp:expansion-limit",
+                        &path,
+                        None,
+                        Some(FsError::Failure),
+                        None,
+                    );
+                    let reason = self.reason(self.p.expansion_limit_error);
+                    let shown = self.shown(&path, &raw);
+                    self.warn(&shown, reason).await?;
+                    continue;
+                };
                 if matched.is_empty() {
                     let reason = self.reason(FsError::NotFound);
                     let shown = self.shown(&path, &raw);
                     self.warn(&shown, reason).await?;
                 }
-                let prefix = raw.rsplit_once('/').map_or("", |(dir, _)| dir);
-                for m in matched {
-                    let given = match (prefix, file_name(&m)) {
-                        ("", name) if !raw.starts_with('/') => name.to_owned(),
-                        (dir, name) => format!("{dir}/{name}"),
-                    };
-                    let shown = self.shown(&m, &given);
-                    Box::pin(self.send_entry(m, shown, 0)).await?;
+                for word in matched {
+                    let max = self.p.limits.max_path;
+                    if let Some(m) = resolve_named(&self.home, &word, max) {
+                        let shown = self.shown(&m, &word);
+                        Box::pin(self.send_entry(m, shown, 0)).await?;
+                    }
                 }
             } else {
                 let shown = self.shown(&path, &raw);
@@ -863,6 +828,126 @@ impl Scp {
             }
         }
         Ok(())
+    }
+
+    /// Takes `cost` steps of what the command may put into its wildcards; `false` when
+    /// there are not that many left. Lets other tasks run now and then: a file system that
+    /// answers at once would otherwise hold the runtime's thread.
+    async fn step(&mut self, cost: u64) -> bool {
+        let Some(left) = self.steps_left.checked_sub(cost) else {
+            self.steps_left = 0;
+            return false;
+        };
+        self.steps_left = left;
+        self.unyielded = self.unyielded.saturating_add(cost);
+        if self.unyielded >= STEPS_PER_YIELD {
+            self.unyielded = 0;
+            tokio::task::yield_now().await;
+        }
+        true
+    }
+
+    /// One step for something done (a listing, a name, a lookup) over `characters` of
+    /// reading, matching or writing: one more for each [`WORK_PER_STEP`] of them.
+    async fn charge(&mut self, characters: usize) -> bool {
+        let characters = u64::try_from(characters).unwrap_or(u64::MAX);
+        self.step((characters / WORK_PER_STEP).saturating_add(1))
+            .await
+    }
+
+    /// What the shell makes of a word with wildcards, written as the client wrote the word:
+    /// each component that holds one is matched against the names in its directory. Sorted;
+    /// empty when nothing matches. No more than `limits.max_files` words are made. `None`:
+    /// the command's `limits.max_expansion_steps` are used up.
+    async fn expanded(&mut self, word: &str) -> Option<Vec<String>> {
+        let most = usize::try_from(self.p.limits.max_files).unwrap_or(usize::MAX);
+        let max_path = self.p.limits.max_path;
+        let absolute = word.starts_with('/');
+        let mut words = vec![String::from(if absolute { "/" } else { "" })];
+        // Plain components since the last wildcard: written on the words only when they
+        // are used, so that a long tail is not copied once for each of its components.
+        let mut plain: Vec<&str> = Vec::new();
+        for part in word.split('/').skip(usize::from(absolute)) {
+            if !part.contains(['*', '?', '[']) {
+                plain.push(part);
+                continue;
+            }
+            if !self.charge(part.len()).await {
+                return None;
+            }
+            let pattern = Pattern::new(part, self.p.shell_expansion);
+            // A leading dot must be matched by a dot.
+            let dotted = part.starts_with('.');
+            let mut next = Vec::new();
+            for word in &words {
+                if next.len() >= most {
+                    break;
+                }
+                let dir = joined(word, &plain);
+                if !self.charge(dir.len()).await {
+                    return None;
+                }
+                let Some(path) = resolve_named(&self.home, &dir, max_path) else {
+                    continue;
+                };
+                let listing = self.svc.fs.read_dir(&self.svc.ctx, &path);
+                let entries = self.svc.call(listing).await.unwrap_or_default();
+                // A listing costs what it holds, read to the end here or not.
+                if !self.charge(entries.len()).await {
+                    return None;
+                }
+                for e in entries {
+                    if next.len() >= most {
+                        break;
+                    }
+                    let name: Vec<char> = e.name.chars().collect();
+                    let allowed = self.steps_left.saturating_mul(WORK_PER_STEP);
+                    let mut left = allowed;
+                    // `None`: the match alone is past what is left, and so is its charge.
+                    let taken = if dotted || !e.name.starts_with('.') {
+                        pattern.matches(&name, &mut left)
+                    } else {
+                        Some(false)
+                    };
+                    let matched = usize::try_from(allowed.saturating_sub(left));
+                    let characters = matched.unwrap_or(usize::MAX).saturating_add(name.len());
+                    if !self.charge(characters).await {
+                        return None;
+                    }
+                    if taken? {
+                        let made = joined(&dir, &[&e.name]);
+                        if !self.charge(made.len()).await {
+                            return None;
+                        }
+                        next.push(made);
+                    }
+                }
+            }
+            words = next;
+            plain.clear();
+        }
+        // A plain component after the last wildcard: the result must be looked up.
+        if !plain.is_empty() {
+            let mut present = Vec::new();
+            for word in words {
+                let w = joined(&word, &plain);
+                if !self.charge(w.len()).await {
+                    return None;
+                }
+                let Some(path) = resolve_named(&self.home, &w, max_path) else {
+                    continue;
+                };
+                let looked = self.svc.fs.stat(&self.svc.ctx, &path, false);
+                if let Ok(a) = self.svc.call(looked).await
+                    && (!w.ends_with('/') || a.is_dir())
+                {
+                    present.push(w);
+                }
+            }
+            words = present;
+        }
+        words.sort();
+        Some(words)
     }
 
     async fn send_entry(&mut self, path: String, shown: String, depth: u32) -> Result<(), Stop> {
@@ -1130,24 +1215,70 @@ mod tests {
         assert_eq!(cmd.unwrap().paths.len(), 1);
     }
 
+    /// The bound on the words braces make is one for the command, not one for each word.
     #[test]
-    fn shell_patterns() {
-        for (pattern, name, want) in [
-            ("[ab]1.log", "a1.log", true),
-            ("[ab]1.log", "c1.log", false),
-            ("[!b]*.log", "a1.log", true),
-            ("[!b]*.log", "b1.log", false),
-            ("[^b]x", "bx", false),
-            ("[a-c]?", "b9", true),
-            ("[a-c]?", "d9", false),
-            ("[]x]", "]", true),
-            ("[x-]", "-", true),
-            ("[ab", "[ab", true),
-            ("*[0-9].l*g", "a1b2.long", true),
-            ("*", "", true),
-            ("a*b", "acd", false),
+    fn braces_make_no_more_words_for_a_command_however_they_are_spread() {
+        let eight = "{a,b}".repeat(8);
+        let line = format!("scp -f {eight} {eight}");
+        let cmd = parse_command(line.as_bytes(), &persona(true))
+            .and_then(Result::ok)
+            .unwrap();
+        assert_eq!(cmd.paths.len(), 257);
+        assert_eq!(cmd.paths.last(), Some(&eight));
+    }
+
+    /// Expected values: the words bash 5.2 passes on.
+    #[test]
+    fn braces_and_quotes_make_the_words_the_shell_makes() {
+        let paths = |line: &str| {
+            let command = format!("scp -f {line}");
+            let cmd = parse_command(command.as_bytes(), &persona(true)).expect("scp");
+            cmd.map(|c| c.paths)
+        };
+        for (line, want) in [
+            // A word braces leave empty is dropped, unless quotes are part of it.
+            ("{nope,}", vec!["nope"]),
+            ("x{nope,}", vec!["xnope", "x"]),
+            ("{,a,}", vec!["a"]),
+            (r#"""{a,}"#, vec!["a", ""]),
+            (r#"{a,}"""#, vec!["a", ""]),
+            ("{x}y,z}", vec!["x}y", "z"]),
+            (r"{a\,b}", vec!["{a,b}"]),
+            (r"{a,'{b,c}'}", vec!["a", "{b,c}"]),
+            // An escaped backslash is one, and one at the very end of the line stays.
+            (r"zz\\", vec![r"zz\"]),
+            (r"zz\", vec![r"zz\"]),
         ] {
-            assert_eq!(glob_match(pattern, name), want, "{pattern} {name}");
+            let want: Vec<String> = want.iter().map(|w| (*w).to_owned()).collect();
+            let got = paths(line).unwrap_or_else(|why| panic!("{line}: {why:?}"));
+            assert_eq!(got, want, "{line}");
+        }
+        // Nothing left to name.
+        assert_eq!(paths("{,}"), Err(Unserved::Usage));
+
+        // A quoted wildcard is one character like any other, also in a word that has
+        // another one; what the word is called stays as it was written.
+        for (line, path, matched, not) in [
+            (r"a\**", "a**", ["a*", "a**", "a*x"], "ab"),
+            (r#""a*"*"#, "a**", ["a*", "a**", "a*x"], "ab"),
+            (r"a\[b]*", "a[b]*", ["a[b]", "a[b]x", "a[b]*"], "ab"),
+            (r#""["a]*"#, "[a]*", ["[a]", "[a]x", "[a]]"], "a"),
+        ] {
+            let command = format!("scp -f {line}");
+            let cmd = parse_command(command.as_bytes(), &persona(true))
+                .and_then(Result::ok)
+                .unwrap();
+            assert_eq!(cmd.paths, [path], "{line}");
+            assert_eq!(cmd.expand, [true], "{line}");
+            let pattern = Pattern::new(&cmd.patterns[0], true);
+            let is = |name: &str| {
+                let name: Vec<char> = name.chars().collect();
+                pattern.matches(&name, &mut u64::MAX.clone()) == Some(true)
+            };
+            for name in matched {
+                assert!(is(name), "{line}: {name}");
+            }
+            assert!(!is(not), "{line}: {not}");
         }
     }
 
@@ -1175,15 +1306,10 @@ mod tests {
             for shell in [false, true] {
                 if let Some(Ok(cmd)) = parse_command(&command, &persona(shell)) {
                     prop_assert_eq!(cmd.paths.len(), cmd.expand.len());
+                    prop_assert_eq!(cmd.paths.len(), cmd.patterns.len());
                     prop_assert_eq!(cmd.paths.len(), cmd.from_home.len());
                 }
             }
-        }
-
-        #[test]
-        fn patterns_never_panic(pattern in "[a-c*?!^\\[\\]-]{0,24}", name in "[a-c\\[\\]-]{0,24}") {
-            let _ = glob_match(&pattern, &name);
-            let _ = braces(&pattern.replace('!', "{").replace('^', "}").replace('-', ","));
         }
 
         #[test]

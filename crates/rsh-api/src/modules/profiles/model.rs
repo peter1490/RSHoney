@@ -12,6 +12,9 @@ use crate::ids::{ApprovalId, LabReplayId, MissId};
 use crate::list::FieldSet;
 use crate::macros::api_enum;
 use crate::modules::fleet::model::{ProfileVersion, ReleaseChannel};
+use crate::modules::profiles::lab::model::{
+    DriftSummary, LabPresence, LabProvenance, LabResponse, LabWorkerRef,
+};
 use crate::modules::shared::View;
 
 api_enum! {
@@ -182,12 +185,15 @@ pub struct LayerScore {
 pub struct SetScore {
     /// Set.
     pub set: String,
-    /// Probes replayed.
+    /// Probes compared.
     pub probes: u64,
     /// Byte parity, 0–1.
     pub byte_parity: f64,
-    /// LabVerdict.
+    /// LabVerdict. `pass` needs probes, all of them identical.
     pub verdict: LabVerdict,
+    /// Kept out of the compilation. The sets that are not add up to the report's byte parity.
+    #[serde(default)]
+    pub held_out: bool,
 }
 
 /// The lab's scorecard of one profile version.
@@ -211,6 +217,18 @@ pub struct Scorecard {
     /// Corpus sets.
     #[serde(default)]
     pub sets: Vec<SetScore>,
+    /// What the lab noted about the measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// What it was measured against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<LabProvenance>,
+    /// The lab job that made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<LabReplayId>,
+    /// The worker that reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<LabWorkerRef>,
 }
 
 /// Byte parity of a diff.
@@ -293,6 +311,21 @@ pub struct DiffReport {
     pub timing_passed: Option<bool>,
     /// Probes.
     pub probes: Vec<ProbeDiff>,
+    /// Probes the lab left out of its report, which holds a bounded number.
+    #[serde(default)]
+    pub not_reported: u64,
+    /// What the lab noted about the measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// What it was measured against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<LabProvenance>,
+    /// The lab job that made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<LabReplayId>,
+    /// The worker that reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<LabWorkerRef>,
 }
 
 /// Query of `getProfileDiff`.
@@ -321,6 +354,15 @@ pub struct ProfileDiff {
     pub report: DiffReport,
     /// Probes left out by `probe`, `failed_only` or `limit`.
     pub omitted: u64,
+}
+
+/// Query of `deleteCorpusSet`.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CorpusDeleteQuery {
+    /// Only this version (default: every version of the set).
+    #[serde(default)]
+    pub version: Option<u32>,
 }
 
 /// Query of `getFidelityScorecard`.
@@ -356,15 +398,21 @@ pub struct VersionScore {
     /// Release channel (absent when not registered for deployment).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel: Option<ReleaseChannel>,
-    /// Gate as the registry records it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gate: Option<GateState>,
+    /// Gate as the registry records it (`not_measured` when the registry does not know the
+    /// bundle: never taken for a pass).
+    pub gate: GateState,
     /// Signature as the registry records it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<SignatureState>,
     /// The lab's scorecard, when measured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scorecard: Option<Scorecard>,
+    /// The last drift check of this bundle, when one ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift: Option<DriftSummary>,
+    /// The latest gate override of this version, requested or used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_override: Option<GateOverride>,
 }
 
 /// Fidelity of a profile, per version and per layer.
@@ -402,6 +450,9 @@ pub struct VersionSummary {
     pub digest_matches: Option<bool>,
     /// Decoys bound to it.
     pub decoys: u64,
+    /// The latest gate override of this version, requested or used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_override: Option<GateOverride>,
 }
 
 /// A profile with its versions.
@@ -606,6 +657,13 @@ pub struct ProposedRoute {
     /// Replay that produced it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<LabReplayId>,
+    /// The worker that reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<LabWorkerRef>,
+    /// Always false for a route the lab proposes: a person approves it by releasing a bundle
+    /// that holds it.
+    #[serde(default)]
+    pub approved: bool,
 }
 
 /// A queued lab job.
@@ -629,6 +687,18 @@ pub struct LabJob {
     pub queued_at: Timestamp,
     /// Requester.
     pub queued_by: String,
+    /// The worker that took it, and reported what follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<LabWorkerRef>,
+    /// The reference's answer (the digest of its bytes, not the bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<LabResponse>,
+    /// What the answer was measured against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<LabProvenance>,
+    /// Why it failed, or what the lab noted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// How a miss was closed.
@@ -768,6 +838,8 @@ pub struct ReplayAccepted {
     pub job: LabJob,
     /// The miss after the change.
     pub miss: MissView,
+    /// Whether a lab worker is there to take it.
+    pub lab: LabPresence,
 }
 
 /// Request to close a miss.
@@ -892,6 +964,9 @@ pub struct PromotionOutcome {
     /// The override, when one was requested or used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate_override: Option<GateOverride>,
+    /// The fidelity gate the registry recorded for the version promoted (`not_measured` when it
+    /// records none: never reported as passed).
+    pub gate: GateStatus,
 }
 
 /// Vuln packs of one bound profile.

@@ -25,7 +25,112 @@ activation; `replaceDecoy` applies it when a deployed decoy changes persona;
 publishes the kill list and the desired state and answers `SensorWritten`; `deleteSensor`
 publishes too.
 
+## What farm nodes get (`delivery.rs`; node side in `rsh-farm`)
+
+| Operation | Route | Who | Notes |
+|---|---|---|---|
+| `pullNodeCatalogue` | `GET /api/v1/nodes/catalogue` | farm node token | The node's signed catalogue of the last publication (`rshoney.node-catalogue.v1`); `404` when none. It names its node (`audience`). |
+| `pullNodeObject` | `GET /api/v1/nodes/objects/{sha256}` | farm node token | One object the node's published catalogue names, or a file of one of its releases, as published: a persona replaced since is served as it was, until another publication. `no-store`. |
+| `reportNodeContent` | `POST /api/v1/nodes/report` | farm node token | Which release each decoy runs, what could not be taken, which decoys are not built. `204`. A report that differs from the node's last one is audited (`nodes.content.report`), at most once a minute per node: the record says how many changes went unrecorded (`unrecorded_changes`), and a change held back is recorded once the minute is over, at the node's next kill-list pull or report. Refused reports are recorded once a minute per node too, with a count (`unrecorded_refusals`); each API instance counts its own. Shown as `content` in `getFleetHealth`, with its age; see below. |
+| `uploadProfileBundle` | `PUT /api/v1/profile-versions/{id}/bundle` | `deception.manage` | Body `{files: {path: base64}}`. The manifest must be the registered `bundle_sha256`; the bundle is loaded as a node loads it, and must be the version it is uploaded to. Limits: 32 MiB body, 24 MiB of files, 16 MiB a file, 2000 files. Files go to the profiles bucket. |
+
+- A publication signs, for each registered farm node, its desired state (`farm:<node>`) and
+  its catalogue (same key, same generation): the decoys that no `rsh.farm-node` label gives to
+  another node, their personas, and the releases they bind that have been uploaded. A version
+  not uploaded is not in it: nodes read their own files for it. A node registered after a
+  publication gets its documents, derived from it, at its first pull. The complete `farm`
+  document is no longer served to nodes.
+- Both name the node they are for (`audience`), and the desired state lists no other farm
+  node. A node refuses another node's document, and a document without a name once it has
+  seen one with it. **Upgrade farm nodes before the control plane**: a node built before
+  `audience` existed refuses the new documents and keeps what it holds. A node whose
+  `node.name` is not its name here refuses them too (`wrong_node`).
+- A node's report says what it applies only when a restart would still know it, and why it
+  does not take what it was given (`desired_state_problems`: `wrong_node`, `unnamed`,
+  `bad_signature`, `unreadable`, `outdated`, `too_large`, `not_stored`). Fleet health shows
+  each with what to do, also on a `leaving` row; a kill list it refuses or could not store
+  (`refused`, `unsaved`) too. **After this upgrade**, look at fleet health: a node shown
+  refusing was not obeying pauses, withdrawals or stops. A node built before these codes
+  says nothing when it refuses, and shows as `unknown` or behind.
+- Replacing a persona that a deployed decoy uses publishes; use is checked again after the
+  write. `replacePersona` answers `publication`, and `publication_error` when the nodes do not
+  have the change. The publication record keeps the persona documents and release file lists
+  its catalogues name (honey passwords included), so what a node was told of stays fetchable.
+- A publication is flagged (`pending_publication`) before its first signature and cleared
+  when it succeeds, and runs in a task of its own: a request that is cut off, a client that
+  goes away or a crash leaves it flagged. A node's next desired-state pull publishes it, at
+  most once in 30 s, for whoever made the change. A world generated again is flagged too.
+  Persona, sensor and farm-node changes are flagged before they are written. At most 16
+  publications run or wait at once: one more answers `503`, stays flagged and is published
+  at a node's pull.
+- When only catalogues could not be built (`stale_catalogues`), they alone are built again,
+  for the same generation: after 30 s, then twice as long each time, up to an hour. One audit
+  record (`fleet.catalogue.publish`) says when one is built.
+- A persona holds honey passwords. They leave the control plane to farm nodes only, in this
+  object, and no answer without `deception.manage`, event or log line carries them.
+- `getFleetHealth` compares a node's report with what that node was published. It is
+  `lagging`, with the reason, when it lacks content, did not build a decoy, runs another
+  bundle than the published (or registered) one, runs a withdrawn release (**a node keeps a
+  withdrawn release until it restarts or the decoy changes**), names a decoy it was not
+  given, or its report is 20 minutes old (nodes send an unchanged one every 10). It also
+  says when the node misses a publication of the desired state or the catalogue made two
+  minutes ago or more, however many came since (the recent ones are kept with the published
+  documents, one for every few seconds), and names the decoys it was given and does not
+  report (not when it is stopped, its lists are full, or it serves only labelled decoys). A
+  catalogue the API cannot build is said in that node's row.
+- A decoy whose `rsh.farm-node` label names no registered node is served nowhere; its health
+  row says so.
+- A catalogue names releases of `canary` and `fleet` versions: an upload alone reaches no
+  node. A `development` version goes only to a farm node whose label
+  `rsh.development-releases` gives the reason (1 to 500 characters, audited with the node,
+  shown in its health row); a `withdrawn` one to none. The upload says in `publication_error`
+  when no node gets it. A change of channel or of that label goes out at a node's next pull.
+- A publication never reads the object store, and a catalogue that cannot be built never
+  keeps the desired state back: the node's previous catalogue stays (logged). A pause or a
+  withdrawal does not wait on content.
+- `worlds` lists the generated world of every `world:<id>/…` content root of a delivered
+  persona: the frozen bytes the world engine kept, at most 64 MiB, whose size the world engine
+  records. A world whose generated content has an error-level finding is not listed. A
+  deployment without the world engine lists none.
+
+## Removing a farm node (`leaving.rs`)
+
+Deleting or retiring a farm node does not take its token away at once: a node with no token
+keeps serving and gets no kill switch.
+
+- Before the change, a **leaving** record binds the node's credential ids (one record per
+  machine), and every other credential of the node is revoked. A change that cannot do both is
+  refused. Tokens are then revoked even if the change itself is refused.
+- A record stops a machine only once the change is stored: the record is marked deleted
+  (tried again while the store refuses), or the node's record says `retired`. A refused change,
+  and a node table that is lost or restored, stop none. A deletion that could never be marked
+  stops nothing either: its row says `its removal was not recorded` (revoke the credential).
+- The change is flagged, then published. Any change of a farm node's `state` publishes at once.
+- While leaving, the node is given a signed desired state that holds only itself, `down`, and
+  an empty catalogue. Objects answer `404`. The kill list and the report are still served.
+  Its credential cannot be rotated (`409`). The documents are kept apart (`leaving:<node>`),
+  so a new node of the same name is never served them.
+- Sensors see it `down`. Health and the node list of a kill switch show it as `leaving`.
+- Its credential is revoked once it reports that generation with no release and a kill list
+  applied.
+- **A node that never answers keeps a valid credential until it expires** (the lifetime it was
+  issued with, at most 400 days unless the deployment allows more), or until it is revoked.
+  That credential still opens: the desired state with only itself `down`, an empty catalogue,
+  the report route, and the kill list, which names the decoys, sensors and sessions under a
+  switch and the farm nodes. No object. Its `leaving` row says the date.
+- `revokeNodeCredential` is the immediate route, for a dead or captured machine. A node that
+  still runs then gets nothing more: it keeps what it holds and stops everything when its last
+  kill list is a day old. So its row stays until a day after it was last heard, then goes.
+- Credentials never used, or expired for a day, hold nothing: they go at once.
+- Bringing a retired node back before it stopped ends the leaving: the same token serves.
+- Only a signed document stops a node. A `401`, `403` or `404` stops none.
+
 ## Kill switches (FR-51, FR-53; node side in `rsh-farm`)
+- The kill list is served to every farm node that holds a credential, registered or not, and
+  has its own rate limit per node. It is one signed document for all: every node that pulls
+  it sees the ids of the decoys, sensors and sessions under a switch and the names of the
+  nodes. The farm desired state still lists all sensors (nodes need them for tunnel keys and
+  to resolve switches).
 
 - **One person engages, two release.** `engageKillSwitch` records the switch with the states it
   is about to change (`previous`), publishes the kill list, changes the records, then

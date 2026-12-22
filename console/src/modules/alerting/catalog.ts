@@ -102,6 +102,22 @@ export const WEBHOOK_CATALOG: FieldCatalog = {
   ],
 };
 
+export const DELIVERY_CATALOG: FieldCatalog = {
+  operation_id: 'listDeliveries',
+  default_sort: '-created_at',
+  time_field: 'created_at',
+  fields: [
+    f('id', 'keyword', 'Identifier.'),
+    f('destination', 'keyword', 'Webhook or `notifications`.'),
+    f('event', 'keyword', 'Event.'),
+    f('dead', 'keyword', 'Why it was given up (dead letters only).', {
+      values: ['permanent', 'retries_exhausted', 'queue_full', 'shutdown'],
+    }),
+    f('attempts', 'number', 'Attempts started.', { sortable: true }),
+    f('created_at', 'date', 'When it was queued.', { sortable: true }),
+  ],
+};
+
 export const SUPPRESSION_CATALOG: FieldCatalog = {
   operation_id: 'listSuppressions',
   default_sort: '-created_at',

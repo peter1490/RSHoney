@@ -129,16 +129,18 @@ impl StoreFleetTelemetry {
         let mut nodes = BTreeMap::new();
         for (_, v) in self.reports.scan_readable(MAX_REPORTS).await? {
             let report = v.value;
-            let Some((_, name)) = report.node.split_once(':') else {
+            let Some((kind, name)) = report.node.split_once(':') else {
                 continue;
             };
+            // A farm node's kill list is judged by the health view, which reads the report.
+            let judged = kind == "farm_node";
             nodes.insert(
                 name.to_owned(),
                 NodeTelemetry {
                     last_report_at: Some(report.reported_at),
                     applied_generation: None,
                     active_sessions: None,
-                    error: (report.status != "applied")
+                    error: (!judged && report.status != "applied")
                         .then(|| format!("kill list {}", report.status)),
                 },
             );

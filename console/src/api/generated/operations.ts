@@ -6387,7 +6387,11 @@ export interface OperationMeta {
   /** A list endpoint (`q`, `sort`, `cursor`, `limit`, field catalog). */
   readonly list: boolean;
   readonly stream: boolean;
-  readonly access: { readonly kind: string; readonly permissions: readonly S.Permission[] };
+  /** How the API decides who may call it; a new kind is a type error in `access.ts`. */
+  readonly access: {
+    readonly kind: "any_of" | "authenticated" | "feed_key" | "node" | "permission" | "public";
+    readonly permissions: readonly S.Permission[];
+  };
   readonly audit: string;
 }
 

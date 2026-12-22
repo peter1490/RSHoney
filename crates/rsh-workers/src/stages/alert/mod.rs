@@ -29,10 +29,11 @@
 
 mod caps;
 mod clock;
+mod console;
 pub mod persist;
 mod view;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,18 +41,20 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rsh_alert::{
     Alert, AlertAction, CachedStateStore, Digest, DigestReason, Engine, EngineConfig,
-    EngineSnapshot, MemoryStateStore, RulePack, StateStore, StateWrite,
+    EngineSnapshot, MemoryStateStore, RoutedAlert, RulePack, StateStore, StateWrite,
 };
 use rsh_core::Severity;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::console::ConsoleFeed;
 use crate::error::WorkerError;
 use crate::idempotency::sha256;
 use crate::item::{ItemKind, WorkItem, caps as capability};
 use crate::partition::{Partition, PartitionHints};
 use crate::records::{
-    AlertAction as RecordAction, AlertRecord, AlertState, Derived, DerivedRecord, SessionPhase,
+    AlertAction as RecordAction, AlertRecord, AlertRouting, AlertState, Derived, DerivedRecord,
+    SessionPhase,
 };
 use crate::stage::{
     FailurePolicy, LaneInfo, PassThrough, Stage, StageContext, StageError, StageRegistration,
@@ -61,6 +64,7 @@ use crate::stages::sessionise::activity_time;
 
 use self::caps::{Capped, Caps, Pending};
 use self::clock::{LaneEnv, UNSET};
+use self::console::{Console, mark_lists};
 pub use self::persist::{AlertStateStore, StatePersistConfig};
 use self::persist::{Persist, PersistTally, Warm};
 
@@ -274,7 +278,8 @@ const MAX_TEXT: usize = 65_536;
 const MAX_DOCS: usize = 4096;
 
 impl AlertStageConfig {
-    fn validate(&self, pack: Option<&RulePack>) -> Result<(), String> {
+    /// `console`: rules may come from the console, after this check.
+    fn validate(&self, pack: Option<&RulePack>, console: bool) -> Result<(), String> {
         let rc = &self.rate_caps;
         if rc.window_secs == 0 || rc.window_secs > 86_400 {
             return Err("rate_caps.window_secs must be between 1 and 86400".into());
@@ -299,6 +304,7 @@ impl AlertStageConfig {
                 ));
             }
             if let Some(p) = pack
+                && !console
                 && p.rule(rule).is_none()
             {
                 return Err(format!(
@@ -323,7 +329,7 @@ impl AlertStageConfig {
                 "inputs.max_documents_per_item must be between 1 and {MAX_DOCS}"
             ));
         }
-        if self.rules_file.is_none() && self.engine_file.is_some() {
+        if self.rules_file.is_none() && self.engine_file.is_some() && !console {
             return Err("engine_file is set but rules_file is not".into());
         }
         let d = &self.digests;
@@ -344,17 +350,29 @@ fn read(path: &Path) -> Result<String, String> {
 /// What every lane shares.
 struct Shared {
     cfg: AlertStageConfig,
+    /// The file's pack (empty without `rules_file`).
     pack: RulePack,
+    /// The file's pack as written: the console's rules are merged into it.
+    file_pack: Option<Value>,
+    /// The file's engine configuration.
     engine_cfg: EngineConfig,
+    /// What the engine is built with: the file's, with room for the console's mutes.
+    lane_cfg: EngineConfig,
+    console: Option<ConsoleFeed>,
 }
+
+/// Longest console mute the engine accepts: the API bounds them
+/// (`suppression_max_lifetime`), not the file's `max_mute`, which is for the file's mutes.
+const CONSOLE_MAX_MUTE: rsh_alert::time::Millis = rsh_alert::time::Millis::days(400);
 
 /// Registration.
 pub fn registration() -> StageRegistration {
     StageRegistration::new(SPEC, |setup| {
         let cfg: AlertStageConfig = setup.parse_config()?;
         let fail = |m: String| WorkerError::setup(NAME, m);
-        let Some(rules_file) = cfg.rules_file.clone() else {
-            cfg.validate(None).map_err(fail)?;
+        let console = setup.services.get::<ConsoleFeed>();
+        if cfg.rules_file.is_none() && console.is_none() {
+            cfg.validate(None, false).map_err(fail)?;
             tracing::warn!(
                 stage = NAME,
                 "no rules_file configured: no rule is loaded, the alert stage raises nothing"
@@ -363,15 +381,24 @@ pub fn registration() -> StageRegistration {
                 Ok(Box::new(PassThrough))
             };
             return Ok(Arc::new(factory) as Arc<dyn crate::stage::LaneFactory>);
+        }
+        let (pack, file_pack) = match &cfg.rules_file {
+            Some(file) => {
+                let text = read(file).map_err(fail)?;
+                let pack = RulePack::from_yaml(&text)
+                    .map_err(|e| fail(format!("{}: {e}", file.display())))?;
+                let value = rsh_alert::rule::yaml_to_json(&text, rsh_alert::rule::MAX_PACK_BYTES)
+                    .map_err(|e| fail(format!("{}: {e}", file.display())))?;
+                (pack, Some(value))
+            }
+            None => (RulePack::default(), None),
         };
-        let pack = RulePack::from_yaml(&read(&rules_file).map_err(fail)?)
-            .map_err(|e| fail(format!("{}: {e}", rules_file.display())))?;
         let engine_cfg = match &cfg.engine_file {
             Some(p) => EngineConfig::from_yaml(&read(p).map_err(fail)?)
                 .map_err(|e| fail(format!("{}: {e}", p.display())))?,
             None => EngineConfig::default(),
         };
-        cfg.validate(Some(&pack)).map_err(fail)?;
+        cfg.validate(Some(&pack), console.is_some()).map_err(fail)?;
         // Builds an engine once: mutes, windows, suppression lists and destinations are
         // checked here, so `--check` reports them.
         Engine::with_config(
@@ -402,10 +429,17 @@ pub fn registration() -> StageRegistration {
                 "alert first-seen memory kept in the checkpoints only (no state store)"
             );
         }
+        let mut lane_cfg = engine_cfg.clone();
+        if console.is_some() {
+            lane_cfg.max_mute = lane_cfg.max_mute.max(CONSOLE_MAX_MUTE);
+        }
         let shared = Arc::new(Shared {
             cfg,
             pack,
+            file_pack,
             engine_cfg,
+            lane_cfg,
+            console,
         });
         let env = setup.env.clone();
         let check_only = setup.check_only;
@@ -415,13 +449,20 @@ pub fn registration() -> StageRegistration {
                 Some(_) => Box::new(CachedStateStore::new(shared.cfg.state.cache.clone())),
                 None => Box::new(MemoryStateStore::default()),
             };
-            let engine = Engine::with_config(
+            let mut engine = Engine::with_config(
                 shared.pack.clone(),
                 store,
                 clock.clone(),
-                shared.engine_cfg.clone(),
+                shared.lane_cfg.clone(),
             )
             .map_err(|e| WorkerError::setup(NAME, format!("engine configuration: {e}")))?;
+            // What the console holds is in force from the first item (and its first-seen
+            // rules are among those whose memory is reloaded below).
+            let mut console = shared.console.clone().map(Console::new);
+            if let Some(c) = console.as_mut() {
+                let closed = c.apply(&mut engine, shared.file_pack.as_ref(), &shared.engine_cfg);
+                debug_assert!(closed.is_empty(), "a new engine has no alert to close");
+            }
             // Cold-start reload, in the background from the start (the first item waits
             // for it, bounded); a restored checkpoint carries the memory as well.
             let warm = match &persist {
@@ -449,6 +490,7 @@ pub fn registration() -> StageRegistration {
                 staged: Vec::new(),
                 last_digest_flush_ms: None,
                 dropped: (0, 0),
+                console,
             }))
         };
         Ok(Arc::new(factory) as Arc<dyn crate::stage::LaneFactory>)
@@ -471,6 +513,9 @@ struct Snapshot {
     /// Lane time of the last forced digest release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_digest_flush_ms: Option<i64>,
+    /// The console's set the engine ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    console: Option<console::Saved>,
 }
 
 /// The stage instance of one lane.
@@ -480,7 +525,6 @@ struct AlertStage {
     clock: Arc<LaneEnv>,
     caps: Caps,
     ticks: u64,
-    #[allow(dead_code)]
     lane: LaneInfo,
     /// The store of the first-seen memory.
     persist: Option<Persist>,
@@ -494,6 +538,8 @@ struct AlertStage {
     last_digest_flush_ms: Option<i64>,
     /// State writes the store refused or that were too large, for the next tick's counters.
     dropped: (u64, u64),
+    /// The console's configuration, when the store is in use.
+    console: Option<Console>,
 }
 
 fn severity_of(s: rsh_alert::Severity) -> Severity {
@@ -554,6 +600,23 @@ fn public_id(alert: &Alert) -> String {
         }
         _ => alert.id.clone(),
     }
+}
+
+/// What the console's routes say of a notification the engine addressed to `routes`:
+/// `managed` are the destinations that have a console route.
+fn routing_of(managed: &BTreeSet<String>, routes: &[RoutedAlert]) -> Option<AlertRouting> {
+    if managed.is_empty() {
+        return None;
+    }
+    let (to, skip) = managed
+        .iter()
+        .cloned()
+        .partition(|m| routes.iter().any(|r| &r.destination == m));
+    Some(AlertRouting {
+        to,
+        skip,
+        only: false,
+    })
 }
 
 /// The record of an engine action on `alert`.
@@ -637,6 +700,8 @@ fn record_of(alert: &Alert, action: &str, t: &TextLimits) -> AlertRecord {
         last_seen: rsh_core::Timestamp::from_unix_millis(alert.last_seen.0),
         sources: listed(e.source.iter(), t.max_listed),
         summary: Some(clean(&alert.summary, t.max_reason_chars)),
+        muted: alert.silenced,
+        routing: None,
     }
 }
 
@@ -649,7 +714,6 @@ fn digest_reason(r: DigestReason) -> &'static str {
 
 /// The record of a released digest.
 fn digest_record(d: &Digest, rule: &str, t: &TextLimits) -> AlertRecord {
-    use std::collections::BTreeSet;
     let mut sessions: BTreeSet<&String> = BTreeSet::new();
     let mut actors: BTreeSet<&String> = BTreeSet::new();
     let mut sources: BTreeSet<&String> = BTreeSet::new();
@@ -724,6 +788,8 @@ fn digest_record(d: &Digest, rule: &str, t: &TextLimits) -> AlertRecord {
             ),
             t.max_reason_chars,
         )),
+        muted: false,
+        routing: None,
     }
 }
 
@@ -794,7 +860,30 @@ impl AlertStage {
         if skipped > 0 {
             cx.count("documents_skipped", skipped);
         }
+        if let Some(c) = &self.console {
+            mark_lists(&mut docs, &c.lists(), c.now_ms());
+        }
         docs
+    }
+
+    /// Gives the engine what the console holds, when it changed.
+    fn apply_console(&mut self) -> Vec<AlertAction> {
+        let shared = self.shared.clone();
+        match self.console.as_mut() {
+            Some(c) => c.apply(
+                &mut self.engine,
+                shared.file_pack.as_ref(),
+                &shared.engine_cfg,
+            ),
+            None => Vec::new(),
+        }
+    }
+
+    async fn report_console(&mut self, cx: &StageContext<'_>) {
+        let lane = self.lane.lane;
+        if let Some(c) = self.console.as_mut() {
+            c.report(lane, cx).await;
+        }
     }
 
     /// Turns engine actions into records, through the caps. Returns the records to emit.
@@ -804,14 +893,57 @@ impl AlertStage {
         let mut new = Vec::new();
         let mut suppressed = 0u64;
         let mut digests = 0u64;
+        let managed = self
+            .console
+            .as_ref()
+            .map(console::Console::routes)
+            .unwrap_or_default();
+        // Destinations nothing may be sent to.
+        let closed = self
+            .console
+            .as_ref()
+            .map(console::Console::closed)
+            .unwrap_or_default();
         for a in actions {
             if let AlertAction::Digest { digest } = &a {
                 digests = digests.saturating_add(1);
-                let dg = &self.cfg().digests;
-                if !dg.emit {
+                // What was held for it before is not delivered either.
+                if closed.contains(&digest.destination) {
+                    cx.count("digests_held_back", 1);
                     continue;
                 }
-                let rec = digest_record(digest, &dg.rule, &text);
+                let dg = &self.cfg().digests;
+                let routed = managed.contains(&digest.destination);
+                // What was held for a route since deleted comes back when it goes.
+                let orphaned = self
+                    .console
+                    .as_ref()
+                    .is_some_and(|c| c.orphaned(&digest.destination));
+                // A console route's digest is how its held notifications reach it.
+                if !dg.emit && !routed && !orphaned {
+                    continue;
+                }
+                let mut rec = digest_record(digest, &dg.rule, &text);
+                // The digest is its own destination's and no other's.
+                rec.routing = (!managed.is_empty() || orphaned || !closed.is_empty()).then(|| {
+                    let (mut to, mut skip): (Vec<_>, Vec<_>) = managed
+                        .iter()
+                        .cloned()
+                        .partition(|m| *m == digest.destination);
+                    if orphaned {
+                        to.push(digest.destination.clone());
+                    }
+                    for name in &closed {
+                        if !skip.contains(name) {
+                            skip.push(name.clone());
+                        }
+                    }
+                    AlertRouting {
+                        to,
+                        skip,
+                        only: routed || orphaned,
+                    }
+                });
                 let key = format!(
                     "alert:digest:{}:{}",
                     crate::idempotency::sanitize_key_part(&digest.destination),
@@ -825,25 +957,55 @@ impl AlertStage {
                 ));
                 continue;
             }
-            let (alert, action, number) = match &a {
-                AlertAction::Opened { alert, .. } if emit.opened => (alert, "opened", None),
+            let (alert, routes, action, number, emitted) = match &a {
+                AlertAction::Opened { alert, routes } => {
+                    (alert, routes, "opened", None, emit.opened)
+                }
                 AlertAction::Updated {
                     alert,
                     renotified: true,
-                    ..
-                } if emit.renotified => (alert, "renotified", Some(u64::from(alert.notifications))),
+                    routes,
+                } => (
+                    alert,
+                    routes,
+                    "renotified",
+                    Some(u64::from(alert.notifications)),
+                    // The first notification of an alert opened under a silent mute stands
+                    // for its opening.
+                    emit.renotified || (alert.notifications == 1 && emit.opened),
+                ),
                 AlertAction::Updated {
                     alert,
                     renotified: false,
-                    ..
-                } if emit.updated => (alert, "updated", Some(alert.count)),
-                AlertAction::Closed { alert, .. } if emit.closed => (alert, "closed", None),
+                    routes,
+                } => (alert, routes, "updated", Some(alert.count), emit.updated),
+                AlertAction::Closed { alert, routes } => {
+                    (alert, routes, "closed", None, emit.closed)
+                }
                 AlertAction::Suppressed { .. } => {
                     suppressed = suppressed.saturating_add(1);
                     continue;
                 }
                 _ => continue,
             };
+            let mut routing = routing_of(&managed, routes);
+            if !closed.is_empty() {
+                let r = routing.get_or_insert_with(AlertRouting::default);
+                r.to.retain(|name| !closed.contains(name));
+                for name in &closed {
+                    if !r.skip.contains(name) {
+                        r.skip.push(name.clone());
+                    }
+                }
+            }
+            // What a console route asks for is raised whatever `emit` leaves out, for the
+            // destinations of those routes alone.
+            if !emitted {
+                match routing.as_mut() {
+                    Some(r) if !r.to.is_empty() => r.only = true,
+                    _ => continue,
+                }
+            }
             if action == "opened" {
                 cx.count("alerts_opened", 1);
             }
@@ -852,7 +1014,8 @@ impl AlertStage {
                 Some(n) => format!("alert:{id}:{action}:{n}"),
                 None => format!("alert:{id}:{action}"),
             };
-            let rec = record_of(alert, action, &text);
+            let mut rec = record_of(alert, action, &text);
+            rec.routing = routing;
             let severity = rec.severity;
             new.push((
                 alert.rule_id.clone(),
@@ -897,6 +1060,11 @@ impl AlertStage {
         cx.gauge("rate_cap_queue", self.caps.queued() as f64);
         let mut out = r.out;
         let window = self.caps.window_start_ms();
+        let closed = self
+            .console
+            .as_ref()
+            .map(console::Console::closed)
+            .unwrap_or_default();
         for (rule, severity, why) in r.newly_capped {
             let which = match why {
                 Capped::Rule => "per-rule",
@@ -933,6 +1101,13 @@ impl AlertStage {
                 last_seen: rsh_core::Timestamp::from_unix_millis(window),
                 sources: Vec::new(),
                 summary: None,
+                muted: false,
+                // A closed destination gets nothing, engine notices included.
+                routing: (!closed.is_empty()).then(|| AlertRouting {
+                    to: Vec::new(),
+                    skip: closed.iter().cloned().collect(),
+                    only: false,
+                }),
             };
             out.push(Pending {
                 seq: u64::MAX,
@@ -1025,13 +1200,16 @@ impl Stage for AlertStage {
             self.warm_waited = true;
             self.apply_warm(wait, cx).await;
         }
+        // Between two items: the whole of the console's configuration changes at once.
+        let mut actions = self.apply_console();
+        self.report_console(cx).await;
         let docs = self.documents(item, cx);
-        if docs.is_empty() && self.caps.queued() == 0 {
+        if docs.is_empty() && self.caps.queued() == 0 && actions.is_empty() {
             return Ok(());
         }
         cx.count("documents", docs.len() as u64);
         self.clock.begin_item(cx.item_env(item));
-        let actions = self.evaluate(docs);
+        actions.extend(self.evaluate(docs));
         self.clock.end_item();
         let out = self.records(actions, cx);
         cx.gauge("open_alerts", self.engine.open_alerts().len() as f64);
@@ -1054,7 +1232,8 @@ impl Stage for AlertStage {
         } else {
             now_ms
         });
-        let mut actions = self.engine.tick(now);
+        let mut actions = self.apply_console();
+        actions.extend(self.engine.tick(now));
         let every = i64::try_from(self.cfg().digests.flush_every_secs)
             .unwrap_or(i64::MAX / 1000)
             .saturating_mul(1000);
@@ -1069,6 +1248,7 @@ impl Stage for AlertStage {
             }
         }
         self.clock.end_item();
+        self.report_console(cx).await;
         if self.persist.is_some() {
             let (rejected, too_large) = std::mem::take(&mut self.dropped);
             for (name, n) in [
@@ -1144,6 +1324,12 @@ impl Stage for AlertStage {
         }
     }
 
+    async fn shutdown(&mut self) {
+        if let Some(c) = &mut self.console {
+            c.withdraw(self.lane.lane).await;
+        }
+    }
+
     fn snapshot(&self) -> Result<Option<Vec<u8>>, StageError> {
         let snap = Snapshot {
             format: SNAPSHOT_FORMAT,
@@ -1153,6 +1339,7 @@ impl Stage for AlertStage {
             caps: self.caps.clone(),
             state_writes: self.staged.iter().map(|(_, w)| w.clone()).collect(),
             last_digest_flush_ms: self.last_digest_flush_ms,
+            console: self.console.as_ref().and_then(console::Console::saved),
         };
         serde_json::to_vec(&snap)
             .map(Some)
@@ -1169,6 +1356,16 @@ impl Stage for AlertStage {
             )));
         }
         self.clock.set(snap.clock_ms);
+        // The console's rules first: the engine drops the state of a rule it does not have.
+        if let (Some(c), Some(saved)) = (self.console.as_mut(), snap.console) {
+            let shared = &self.shared;
+            c.restore(
+                saved,
+                &mut self.engine,
+                shared.file_pack.as_ref(),
+                &shared.engine_cfg,
+            );
+        }
         let report = self
             .engine
             .restore(snap.engine)

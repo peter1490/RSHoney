@@ -1,8 +1,10 @@
 import { useState } from 'react';
-import type { KillSwitch, DecoyView } from '@/api/schemas';
+import type { KillSwitch, DecoyView, DecoyWritten } from '@/api/schemas';
 import { useOperationAccess, type Decision } from '@/auth';
-import { Button, ConfirmDialog, useToast } from '@/components';
-import { useDeleteDecoy, useSetDecoyLifecycle } from './data';
+import { Button, ConfirmDialog, useToast, Dialog } from '@/components';
+import { facesInternet } from './addresses';
+import { useDeleteDecoy, useInternalRanges, useSetDecoyLifecycle } from './data';
+import { needsAttention, PublicationResult } from './PublicationResult';
 import { DecoyEditDialog } from './DecoyEditDialog';
 import { DecoyRotateDialog } from './DecoyRotateDialog';
 import { isStale, styles } from './ui';
@@ -49,6 +51,8 @@ export function DecoyActions({ decoy, etag, covering, onReload, onDeleted }: Dec
   const replaceAccess = useOperationAccess('replaceDecoy');
   const deleteAccess = useOperationAccess('deleteDecoy');
   const lifecycle = useSetDecoyLifecycle();
+  const ranges = useInternalRanges();
+  const [written, setWritten] = useState<DecoyWritten | null>(null);
   const remove = useDeleteDecoy();
   const state = decoy.spec.lifecycle;
   const name = decoy.spec.name ?? decoy.id;
@@ -67,8 +71,14 @@ export function DecoyActions({ decoy, etag, covering, onReload, onDeleted }: Dec
       ifMatch: etag,
     });
     close();
+    const now = res.body.spec.lifecycle.replace(/_/g, ' ');
+    // The record changed; whether the nodes have it is kept on screen when they do not.
+    if (needsAttention(res.body)) return setWritten(res.body);
     toast.show({
-      title: `${name} is now ${res.body.spec.lifecycle.replace(/_/g, ' ')}`,
+      title: `${name} is now ${now}`,
+      ...(res.body.publication
+        ? { description: `Published as generation ${res.body.publication.generation}.` }
+        : {}),
       tone: 'success',
     });
   };
@@ -139,7 +149,9 @@ export function DecoyActions({ decoy, etag, covering, onReload, onDeleted }: Dec
           description={
             isInternetFacing(decoy.spec.exposure)
               ? `It will answer on ${addresses}, reachable from the internet (${EXPOSURE_CLASS_LABEL[decoy.spec.exposure].toLowerCase()}).`
-              : `It will answer on ${addresses}.`
+              : facesInternet(decoy.spec, ranges.data?.ranges ?? [])
+                ? `It will answer on ${addresses}, which is not an internal address: it is reachable from the internet whatever its class says, and deploying it takes the exposure approval.`
+                : `It will answer on ${addresses}.`
           }
           confirmLabel={activate}
           tone="primary"
@@ -201,6 +213,24 @@ export function DecoyActions({ decoy, etag, covering, onReload, onDeleted }: Dec
         >
           {isStale(remove.error) && reload}
         </ConfirmDialog>
+      )}
+      {written && (
+        <Dialog
+          open
+          onClose={() => setWritten(null)}
+          title={`${name} is now ${written.spec.lifecycle.replace(/_/g, ' ')}`}
+          footer={
+            <Button variant="primary" onClick={() => setWritten(null)}>
+              Close
+            </Button>
+          }
+        >
+          <PublicationResult
+            result={written}
+            recorded="Decoy state saved"
+            retry="Publish the desired state again from the Desired state page."
+          />
+        </Dialog>
       )}
       {open === 'rotate' && (
         <DecoyRotateDialog decoy={decoy} etag={etag} onClose={close} onReload={onReload} />

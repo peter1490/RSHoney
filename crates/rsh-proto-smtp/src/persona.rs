@@ -411,6 +411,14 @@ pub struct ProxyCommandConfig {
     /// A longer value. Absent: `bad_value`, or else `syntax`.
     #[serde(default)]
     pub value_too_long: Option<Reply>,
+    /// The decoded value ends at its first NUL, as a C string does (`NAME=a+00b` is `a`).
+    #[serde(default)]
+    pub values_end_at_nul: bool,
+    /// What `{value}` shows for each byte of a refused value that is not printable (ASCII
+    /// control, DEL, or not UTF-8) and for each character its attribute masks
+    /// (`values.<name>.echo_masked`). Absent: control characters are left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_mask: Option<char>,
     /// XCLIENT only: what the claims change. Absent: they are only recorded.
     #[serde(default)]
     pub effects: Option<XclientEffects>,
@@ -429,6 +437,9 @@ pub struct ProxyValue {
     /// Longest value of that form, in bytes.
     #[serde(default)]
     pub max_length: Option<usize>,
+    /// Characters of a refused value that `{value}` shows as the command's `value_mask`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub echo_masked: String,
 }
 
 /// A form of XCLIENT or XFORWARD value.
@@ -760,6 +771,45 @@ pub struct SyntaxRules {
     /// Angle brackets may be nested around a path (`<<a@b>>` is `<a@b>`).
     #[serde(default)]
     pub nested_brackets: bool,
+    /// How MAIL, RCPT and VRFY addresses and ESMTP parameters are read.
+    #[serde(default)]
+    pub envelope: EnvelopeSyntax,
+    /// An address (quoting removed) that starts with `-` is a syntax error.
+    #[serde(default)]
+    pub refuse_leading_hyphen: bool,
+}
+
+/// How envelope addresses and parameters are read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvelopeSyntax {
+    /// The address as written between the brackets (quoted local parts allowed), and
+    /// parameters of the form `KEY[=VALUE]`; anything else is a syntax error.
+    #[default]
+    Literal,
+    /// The address as RFC 822 tokens: comments and blanks are dropped, a quoted string or
+    /// `\x` stands for its text, control characters show as spaces, `,` and `;` separate
+    /// addresses (only one may be non-empty), `phrase <address>` is the address, trailing
+    /// `>`s are ignored, and the domain must be a host name or an address literal
+    /// (`[IPv4]`, `[IPv6:...]`). `nested_brackets` does not apply: one layer of outer
+    /// brackets is removed. Parameters are words split at blanks outside quotes and
+    /// brackets, taken whole; one that is not known is answered as not implemented.
+    Tokens,
+}
+
+/// How DSN parameter values are read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DsnSyntax {
+    /// RFC 3461: `NOTIFY` items are exact, `ENVID` is xtext of at most 100 bytes, `ORCPT`
+    /// is `type;xtext` with a non-empty address.
+    #[default]
+    Rfc3461,
+    /// Looser and stricter as observed on a reference: empty `NOTIFY` items are ignored,
+    /// `ENVID` may hold `=` and has no length limit but must decode to printable ASCII,
+    /// `ORCPT` needs a type and well-formed `+` escapes only (the address may be empty), and
+    /// each of `RET`, `ENVID`, `NOTIFY` and `ORCPT` is accepted once per command.
+    Relaxed,
 }
 
 /// Behaviour for a command line longer than the limit.
@@ -834,6 +884,34 @@ pub struct Limits {
     /// characters.
     #[serde(default = "default_echo_max")]
     pub echo_max_chars: usize,
+    /// How long, in milliseconds, a client that no longer takes replies is still read, so that
+    /// what it had already sent is recorded. Zero reads nothing more.
+    #[serde(default = "default_close_grace_ms")]
+    pub close_grace_ms: u64,
+    /// Bytes read at most from such a client.
+    #[serde(default = "default_close_grace_bytes")]
+    pub close_grace_bytes: u64,
+    /// How long, in milliseconds, the password policy is waited for. An attempt it has not
+    /// answered by then is refused, and recorded as refused.
+    #[serde(default = "default_auth_wait_ms")]
+    pub auth_wait_ms: u64,
+    /// Bytes kept at most of a line that holds a secret and arrives cut in pieces
+    /// (`command_line_split`).
+    #[serde(default = "default_max_secret_bytes")]
+    pub max_secret_bytes: usize,
+}
+
+fn default_close_grace_ms() -> u64 {
+    2000
+}
+fn default_close_grace_bytes() -> u64 {
+    1 << 20
+}
+fn default_auth_wait_ms() -> u64 {
+    30_000
+}
+fn default_max_secret_bytes() -> usize {
+    1 << 16
 }
 
 fn default_max_path() -> usize {
@@ -1140,6 +1218,9 @@ pub struct MailConfig {
     /// gets its `param_value_errors` entry. Others are accepted as sent.
     #[serde(default)]
     pub dsn_checks: Vec<String>,
+    /// How the values `dsn_checks` names are checked.
+    #[serde(default)]
+    pub dsn_syntax: DsnSyntax,
 }
 
 /// RCPT TO.
@@ -1243,6 +1324,14 @@ pub struct DataConfig {
     /// Chunks larger than this get `bdat_too_large`. Absent: the message size limit.
     #[serde(default)]
     pub bdat_chunk_limit: Option<u64>,
+    /// The chunk limit covers the message received so far (counted as `size_count`) plus the
+    /// announced chunk, not the chunk alone.
+    #[serde(default)]
+    pub bdat_limit_includes_message: bool,
+    /// `BDAT 0` without `LAST`, whatever the state: refused with this reply, and the
+    /// transfer counts as failed. Absent: an empty chunk like any other.
+    #[serde(default)]
+    pub bdat_null: Option<Reply>,
     /// A refused BDAT chunk that is not `LAST` leaves the session in a failed BDAT transfer,
     /// even without a transaction: later chunks are read and discarded with this reply
     /// (`{chunk_size}`), DATA gets `replies.bad_sequence`, `LAST` (or RSET, HELO/EHLO,
@@ -1285,6 +1374,10 @@ pub struct RecipientDirectory {
     /// A quoted local part (`"user"@domain`) is looked up without its quotes.
     #[serde(default)]
     pub unquote_local_part: bool,
+    /// An address literal naming the server's own address is one of its domains: the
+    /// connection's local address, or `[127.0.0.1]`.
+    #[serde(default)]
+    pub own_address_literals: bool,
 }
 
 /// VRFY or EXPN behaviour.
@@ -1406,6 +1499,15 @@ impl SmtpPersona {
         )?;
         check_range("limits.max_session_secs", l.max_session_secs, 1, 7 * 86_400)?;
         check_range("limits.write_timeout_secs", l.write_timeout_secs, 1, 86_400)?;
+        check_range("limits.close_grace_ms", l.close_grace_ms, 0, 60_000)?;
+        check_range("limits.close_grace_bytes", l.close_grace_bytes, 0, 1 << 24)?;
+        check_range("limits.auth_wait_ms", l.auth_wait_ms, 1, 600_000)?;
+        check_range(
+            "limits.max_secret_bytes",
+            l.max_secret_bytes as u64,
+            1024,
+            1 << 22,
+        )?;
         let t = &self.timeouts;
         for (p, v) in [
             ("timeouts.command_secs", t.command_secs),
@@ -1708,6 +1810,7 @@ impl SmtpPersona {
             ("data.bdat_accepted", &d.bdat_accepted),
             ("data.bdat_too_large", &d.bdat_too_large),
             ("data.bdat_discarded", &d.bdat_discarded),
+            ("data.bdat_null", &d.bdat_null),
         ] {
             if let Some(x) = x {
                 f(p, x);

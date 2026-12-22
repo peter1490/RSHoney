@@ -22,6 +22,7 @@ import {
   Textarea,
   TextInput,
   useToast,
+  failureTitle,
 } from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useAddFeedEntries, useEvidenceSessions } from './data';
@@ -258,7 +259,7 @@ export function AddEntriesDialog({
         }}
       >
         {error !== null && Object.keys(errors).length === 0 && (
-          <Banner tone="danger" label="Submission refused">
+          <Banner tone="danger" label={failureTitle(error, 'Submission refused')}>
             {isApiError(error) && error.code === 'conflict'
               ? `${describeError(error)}: this feed takes no more entries.`
               : describeError(error)}

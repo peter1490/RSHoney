@@ -24,16 +24,23 @@ export function Gate({ operation, children }: { operation: OperationId; children
 }
 
 /**
- * A button the caller's access to `operation` may refuse: disabled, with the reason as its title.
- * `disabledReason` disables it for another reason (the object's state).
+ * A button the caller's access to `operation` may refuse: disabled, with the reason as its title
+ * (their roles, or what the server said it has not configured). `disabledReason` disables it for
+ * another reason (the object's state).
  */
 export function GatedButton({
   operation,
+  operationVariant,
   disabledReason,
   disabled,
   ...props
-}: ButtonProps & { operation: OperationId; disabledReason?: string | null }) {
-  const access = useOperationAccess(operation);
+}: ButtonProps & {
+  operation: OperationId;
+  /** The part of the operation this button asks for, when the server refuses by part. */
+  operationVariant?: string;
+  disabledReason?: string | null;
+}) {
+  const access = useOperationAccess(operation, operationVariant);
   const reason = !access.allowed ? access.reason : (disabledReason ?? null);
   return (
     <Button

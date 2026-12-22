@@ -104,9 +104,9 @@ async fn the_credential_of_a_refused_auth_is_recorded() {
     }
 }
 
-/// What no credential event has stays readable in the command event.
+/// A response that does not decode is kept as a credential, and nowhere else.
 #[tokio::test(start_paused = true)]
-async fn an_unreadable_initial_response_is_not_hidden() {
+async fn an_unreadable_initial_response_is_kept_as_a_credential() {
     let mut o = Options::new(exchange());
     o.conn.tls = Some(tls_summary());
     let mut h = start_with(o);
@@ -118,9 +118,17 @@ async fn an_unreadable_initial_response_is_not_hidden() {
     h.client.send("QUIT\r\n").await;
     h.client.read_reply().await;
     let (_, events, _) = h.finish().await;
-    let shown = kinds(&events, |k| {
-        matches!(k, SmtpEventKind::Command { verb, raw, redacted: false, .. }
-            if verb == "AUTH" && raw.ends_with(b"bob:S3kretX"))
+    let kept = kinds(&events, |k| {
+        matches!(k, SmtpEventKind::Credential { credential, decision: AuthDecision::Reject, .. }
+        if credential.secret == CapturedSecret::PlaintextBytes {
+            password: b"bob:S3kretX".to_vec(),
+        })
     });
-    assert_eq!(shown.len(), 1);
+    assert_eq!(kept.len(), 1);
+    let elsewhere: Vec<_> = events
+        .iter()
+        .filter(|e| !matches!(e.kind, SmtpEventKind::Credential { .. }))
+        .filter(|e| format!("{:?}", e.kind).contains("S3kretX"))
+        .collect();
+    assert!(elsewhere.is_empty(), "{elsewhere:?}");
 }

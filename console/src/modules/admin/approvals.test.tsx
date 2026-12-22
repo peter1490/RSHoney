@@ -212,3 +212,18 @@ describe('Approval request', () => {
     expect(screen.getByRole('button', { name: 'New request' })).toBeDisabled();
   });
 });
+
+describe('Approval kinds', () => {
+  it('filters on every kind of the contract and files only the fleet kinds by hand', async () => {
+    const user = userEvent.setup();
+    renderApp({ path: paths.approvals(), roles: ['admin'] });
+    const filter = await screen.findByRole('combobox', { name: 'Kind' });
+    expect(within(filter).getByRole('option', { name: 'Disclose to a third party' })).toBeVisible();
+    expect(within(filter).getAllByRole('option')).toHaveLength(13);
+    await user.click(screen.getByRole('button', { name: 'New request' }));
+    const dialog = screen.getByRole('dialog', { name: 'Request a two-person change' });
+    expect(
+      within(within(dialog).getByRole('combobox', { name: 'Kind' })).getAllByRole('option'),
+    ).toHaveLength(4);
+  });
+});

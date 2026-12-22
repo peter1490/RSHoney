@@ -56,9 +56,18 @@ export const WEBHOOK_EVENT_LABEL: Record<S.WebhookEvent, string> = {
   'honeytoken.tripped': 'Honeytoken tripped',
   'artifact.captured': 'Artifact captured',
   'fidelity.event': 'Fidelity event',
+  'report.ready': 'Scheduled report ready',
   ping: 'Ping (tests)',
 };
 export const WEBHOOK_EVENTS = keys(WEBHOOK_EVENT_LABEL);
+
+/** Why a delivery was given up (`DeliveryView.dead`). */
+export const DEAD_REASON_LABEL: Record<S.DeadReason, string> = {
+  permanent: 'Refused by the receiver, or not allowed to be sent there',
+  retries_exhausted: 'Every attempt failed',
+  queue_full: 'The queue was full',
+  shutdown: 'The server stopped before it went out',
+};
 
 export const DRAFT_FORMAT_LABEL: Record<S.DraftFormat, string> = {
   sigma: 'Sigma',

@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api';
@@ -93,6 +93,32 @@ describe('routing: notification routes', () => {
     expect(await screen.findByText('Route deleted')).toBeInTheDocument();
     const after = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
     expect(after.some((r) => r.id === chat.id)).toBe(false);
+  });
+});
+
+describe('routing: what the server cannot apply', () => {
+  it('does not offer the refused save again when the dialog is opened again', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime({ roles: ['detection'], unconfigured: ['live_alert_config'] });
+    const routes = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
+    const chat = routes.find((r) => r.spec.name === 'chat-soc');
+    if (!chat) throw new Error('no route');
+    const call = vi.spyOn(runtime.transport, 'call');
+    const { router } = renderApp({
+      path: `${paths.alertRouting('routes')}&edit=${chat.id}`,
+      runtime,
+    });
+    const dialog = await screen.findByRole('dialog', { name: 'Route chat-soc' });
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    expect(
+      await within(dialog).findByText(/Not configured|nothing was stored/),
+    ).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await act(() => router.navigate(`${paths.alertRouting('routes')}&edit=${chat.id}`));
+    const again = await screen.findByRole('dialog', { name: 'Route chat-soc' });
+    expect(within(again).getByRole('button', { name: 'Save' })).toBeDisabled();
+    expect(again).toHaveTextContent('nothing was stored');
+    expect(call.mock.calls.filter(([id]) => id === 'replaceNotificationRoute')).toHaveLength(1);
   });
 });
 

@@ -165,12 +165,16 @@ export const SCOPE_LABEL: Record<KillSwitchScope, string> = {
 
 /** What engaging a switch of this scope does, as `engageKillSwitch` describes it. */
 export const SCOPE_EFFECT: Record<KillSwitchScope, string> = {
-  session: 'The session is cut off. Nothing else changes.',
+  session: 'The session is cut off. Nothing else changes, and there is nothing to release.',
   decoy: 'The decoy is paused and withdrawn from the signed desired state.',
-  sensor: 'The sensor is marked down: every decoy it exposes stops answering.',
-  sensor_group: 'Every decoy of the group is paused.',
-  twin_farm: 'Every farm node is marked down: twins and the replica stop answering.',
-  global: 'Every decoy is paused and every farm node marked down.',
+  sensor:
+    'The sensor is marked down and its authorisation withdrawn: the decoys it carries stop answering.',
+  sensor_group:
+    'Every decoy of the group is paused, and the authorisation of its sensors is withdrawn.',
+  twin_farm:
+    'No session is handed to a twin any more. Replicas keep answering and farm nodes keep serving.',
+  global:
+    'Every decoy is paused, every farm node marked down and the authorisation of every sensor withdrawn.',
 };
 
 /** Scopes whose switch names a target. */

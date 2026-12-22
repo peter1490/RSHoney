@@ -16,7 +16,8 @@ use rsh_base::SystemEnv;
 use rsh_farm::NodeConfig;
 use rsh_farm::frontend::Endpoint;
 use rsh_farm::frontend::channel::ChannelFrontend;
-use rsh_proto_ldap::msg::Control;
+use rsh_proto_ldap::filter::Ava;
+use rsh_proto_ldap::msg::{Change, CompareRequest, Control, ModifyRequest, PartialAttribute};
 use rsh_proto_ldap::{Octets, ProtocolOp};
 use rsh_proto_ntlm::NegotiateFlags;
 use rsh_proto_ntlm::client::{ClientMode, NtlmClient};
@@ -34,6 +35,159 @@ fn people(uid: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 // LDAP over TCP: binds, searches, telemetry
 // ---------------------------------------------------------------------------------------------
+
+/// Passwords a client writes, changes or sends in a faulty message are in credential events
+/// only: not in the write event's values, not in the extended operation's, not in the bytes an
+/// anomaly shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn passwords_written_or_changed_are_in_credential_events_only() {
+    let mut d = DirFarm::start(DirOpts::ldap()).await;
+    let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+    assert_eq!(c.bind(&people(ALICE.0), ALICE.1).await.code, 0);
+    let change = |operation: i64, value: &str| Change {
+        operation,
+        modification: PartialAttribute {
+            name: Octets(b"userPassword".to_vec()),
+            values: vec![Octets(value.as_bytes().to_vec())],
+        },
+    };
+    c.send(ProtocolOp::ModifyRequest(ModifyRequest {
+        dn: Octets(people(ALICE.0).into_bytes()),
+        changes: vec![change(1, "Atk-Deleted-1"), change(0, "Atk-Added-2")],
+    }))
+    .await;
+    let _ = c.recv().await;
+    // PasswordModifyRequestValue: [1] oldPasswd, [2] newPasswd.
+    let mut body = Vec::new();
+    for (tag, value) in [(0x81u8, "Atk-Former-3"), (0x82, "Atk-Chosen-4")] {
+        body.extend([tag, value.len() as u8]);
+        body.extend(value.as_bytes());
+    }
+    let mut value = vec![0x30, body.len() as u8];
+    value.extend(body);
+    let _ = c.extended("1.3.6.1.4.1.4203.1.11.1", Some(value)).await;
+    // A simple bind whose length is written the long way: tolerated, and reported.
+    let password = "Atk-Bytes-5";
+    let mut bind = vec![
+        0x02,
+        0x01,
+        0x03,
+        0x04,
+        0x01,
+        b'x',
+        0x80,
+        password.len() as u8,
+    ];
+    bind.extend(password.as_bytes());
+    let mut message = vec![0x02, 0x01, 0x09, 0x60, 0x81, bind.len() as u8];
+    message.extend(bind);
+    let mut frame = vec![0x30, message.len() as u8];
+    frame.extend(message);
+    c.send_raw(&frame).await;
+    let _ = c.recv().await;
+    drop(c);
+    let events = d.farm.wait_summaries(1).await;
+    d.farm.stop().await;
+    assert_events_valid(&events);
+
+    let (credentials, outside): (Vec<String>, Vec<String>) = d
+        .farm
+        .publisher
+        .messages()
+        .iter()
+        .map(|m| String::from_utf8_lossy(&m.payload).into_owned())
+        .partition(|p| p.contains("\"rshoney.credential\""));
+    assert!(
+        outside.iter().any(|p| p.contains("\"rshoney.anomaly\"")),
+        "no anomaly: {outside:?}"
+    );
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    for secret in [
+        "Atk-Deleted-1",
+        "Atk-Added-2",
+        "Atk-Former-3",
+        "Atk-Chosen-4",
+        "Atk-Bytes-5",
+    ] {
+        assert!(
+            credentials.iter().any(|p| p.contains(secret)),
+            "no credential for {secret}: {credentials:?}"
+        );
+        for p in &outside {
+            assert!(
+                !p.contains(secret) && !p.contains(&hex(secret)),
+                "{secret}: {p}"
+            );
+        }
+    }
+}
+
+/// A request that deletes many password values loses none of them: each is in one credential
+/// event, and in no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_deleted_password_value_is_reported() {
+    let mut d = DirFarm::start(DirOpts::ldap()).await;
+    let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+    assert_eq!(c.bind(&people(ALICE.0), ALICE.1).await.code, 0);
+    let deleted: Vec<String> = (1..=20).map(|i| format!("Atk-Value-{i:02}")).collect();
+    c.send(ProtocolOp::ModifyRequest(ModifyRequest {
+        dn: Octets(people(ALICE.0).into_bytes()),
+        changes: vec![Change {
+            operation: 1,
+            modification: PartialAttribute {
+                name: Octets(b"userPassword".to_vec()),
+                values: deleted
+                    .iter()
+                    .map(|v| Octets(v.as_bytes().to_vec()))
+                    .collect(),
+            },
+        }],
+    }))
+    .await;
+    assert!(c.recv().await.is_some());
+    c.unbind().await;
+    let v = d.farm.wait_summaries(1).await;
+    d.farm.stop().await;
+    let creds = credentials(&v, "ldap");
+    for secret in &deleted {
+        let holding: Vec<&Value> = v
+            .iter()
+            .filter(|e| e.to_string().contains(secret))
+            .collect();
+        assert_eq!(holding.len(), 1, "{secret}: {holding:#?}");
+        assert!(creds.iter().any(|c| *c == holding[0]), "{}", holding[0]);
+    }
+}
+
+/// The LDAP events of a bind, a search and a CLDAP query fit in a small part of a stack.
+#[test]
+fn ldap_sessions_fit_in_a_small_part_of_a_worker_stack() {
+    on_worker_stacks(SMALL_STACK, async {
+        let mut d = DirFarm::start(DirOpts::ldap()).await;
+        let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+        assert_eq!(c.bind(&people(ALICE.0), ALICE.1).await.code, 0);
+        assert_eq!(c.search(BASE_DN, 2, "(objectClass=*)", &[]).await.code(), 0);
+        drop(c);
+        let udp = Udp::new().await;
+        let query = cldap_query(
+            7,
+            "(&(clientTag=abc)(dnsDomain=corp.example))",
+            &["serverPing"],
+        );
+        assert!(
+            udp.ask(d.udp(LDAP), &query).await.is_some(),
+            "no CLDAP reply"
+        );
+        let v = d
+            .farm
+            .wait_for("ldap events", |v| {
+                !ldap_ops(v, "search").is_empty() && !ldap_ops(v, "cldap").is_empty()
+            })
+            .await;
+        assert!(!of_dataset(&v, "rshoney.credential").is_empty(), "{v:?}");
+        d.farm.stop().await;
+    });
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ldap_binds_searches_and_reconnaissance_telemetry() {
@@ -157,6 +311,95 @@ async fn ldap_binds_searches_and_reconnaissance_telemetry() {
                 .is_some_and(|p| p.contains("svc-backup") && p.contains("servicePrincipal"))),
         "{emitted:?}"
     );
+    assert_events_valid(&v);
+    d.farm.stop().await;
+}
+
+/// A password sent outside a bind is in one credential event, and in no other event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ldap_passwords_outside_a_bind_are_one_credential_each() {
+    const PASSWD: &str = "1.3.6.1.4.1.4203.1.11.1";
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag, u8::try_from(content.len()).unwrap()];
+        out.extend_from_slice(content);
+        out
+    }
+    let mut d = DirFarm::start(DirOpts::ldap()).await;
+    let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+    let me = people(ALICE.0);
+    assert_eq!(c.bind(&me, ALICE.1).await.code, 0);
+    let password = |value: &str| (Octets::from("userPassword"), Octets::from(value));
+
+    let (attribute, value) = password("Compared-4411");
+    c.send(ProtocolOp::CompareRequest(CompareRequest {
+        dn: Octets::from(me.as_str()),
+        ava: Ava { attribute, value },
+    }))
+    .await;
+    assert!(c.recv().await.is_some());
+    c.search(BASE_DN, 2, "(userPassword=Asserted-5522)", &["cn"])
+        .await;
+    let change = |operation, value: &str| {
+        let (name, value) = password(value);
+        Change {
+            operation,
+            modification: PartialAttribute {
+                name,
+                values: vec![value],
+            },
+        }
+    };
+    c.send(ProtocolOp::ModifyRequest(ModifyRequest {
+        dn: Octets::from(me.as_str()),
+        changes: vec![change(1, "Deleted-6633"), change(0, "Written-7744")],
+    }))
+    .await;
+    assert!(c.recv().await.is_some());
+    let modify = [tlv(0x80, me.as_bytes()), tlv(0x82, b"Changed-8855")].concat();
+    c.extended(PASSWD, Some(tlv(0x30, &modify))).await;
+    let generate = tlv(0x30, &tlv(0x80, me.as_bytes()));
+    let answered = c.extended(PASSWD, Some(generate)).await;
+    c.unbind().await;
+
+    let v = d.farm.wait_summaries(1).await;
+    let creds = credentials(&v, "ldap");
+    for (mechanism, secret) in [
+        ("ldap-password-compare", "Compared-4411"),
+        ("ldap-password-filter", "Asserted-5522"),
+        ("ldap-password-delete", "Deleted-6633"),
+        ("ldap-password-write", "Written-7744"),
+        ("ldap-password-write", "Changed-8855"),
+    ] {
+        let holding: Vec<&Value> = v
+            .iter()
+            .filter(|e| e.to_string().contains(secret))
+            .collect();
+        assert_eq!(holding.len(), 1, "{secret}: {holding:#?}");
+        assert!(creds.iter().any(|c| *c == holding[0]), "{}", holding[0]);
+        assert!(
+            holding[0].to_string().contains(mechanism),
+            "{mechanism}: {}",
+            holding[0]
+        );
+    }
+    let modifies = ldap_ops(&v, "password_modify");
+    let given: Vec<_> = modifies
+        .iter()
+        .map(|e| e.pointer("/rshoney/ldap/new_password_given"))
+        .collect();
+    assert_eq!(
+        given,
+        [Some(&Value::Bool(true)), Some(&Value::Bool(false))],
+        "{modifies:#?}"
+    );
+    // Only the password the server generated is on the operation's own credential.
+    let generated: Vec<_> = creds
+        .iter()
+        .filter_map(|c| str_at(c, "/rshoney/credential/new_password"))
+        .collect();
+    assert_eq!(answered.code, 0, "{answered:?}");
+    assert_eq!(generated.len(), 1, "{creds:#?}");
+    assert!(!generated[0].contains('*'), "{generated:?}");
     assert_events_valid(&v);
     d.farm.stop().await;
 }

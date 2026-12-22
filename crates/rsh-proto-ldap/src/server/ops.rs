@@ -5,10 +5,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use rsh_base::{CapturedCredential, CapturedSecret};
+use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret};
 
 use super::bind::{secret_of, split_name};
-use super::{Conn, Identity, Incoming, Tpl, lossy};
+use super::record::{Holds, PASSWD_MODIFY_OID};
+use super::search::{AssertionFault, parse_assertion};
+use super::{Conn, Identity, Tpl, lossy};
 use crate::ber::{DecodeCtx, Reader, Tag};
 use crate::dn::{self, Ava, Dn};
 use crate::eval::{AttributeOptions, EntryView, Evaluator, UnknownEval};
@@ -22,54 +24,51 @@ use crate::overlay::{
     ChangeKind, ChangeNote, OverlayEntry, OverlayLimits, PrincipalView, has_children,
 };
 use crate::persona::{
-    ControlKind, ExtendedKind, GeneratedPassword, IntermediateSpec, OperationalSource, Outcome,
-    PipelinedAction, Situation, TemplateInput, WriteMode, Writer, expand_template,
+    ControlKind, ControlOp, ExtendedKind, ExtendedSpec, GeneratedPassword, IntermediateSpec,
+    OperationalSource, Outcome, PipelinedAction, Situation, TemplateInput, WriteMode, Writer,
+    expand_template,
 };
-use crate::schema::{self, OBJECT_CLASS_KEY, PasswordEncoding, Schema, Syntax};
+use crate::schema::{DescriptionKind, OBJECT_CLASS_KEY, PasswordEncoding, Schema, Syntax};
+use crate::secrets;
 use crate::store::{Attribute, ConstructedRule, DirectoryStore, Entry, Value};
 
-/// Decodes a written password value.
-fn decode_password(enc: PasswordEncoding, v: &[u8]) -> CapturedSecret {
-    match enc {
-        PasswordEncoding::Plain => secret_of(v),
-        PasswordEncoding::Utf16leQuoted => {
-            let units: Vec<u16> = v
-                .chunks(2)
-                .map(|c| {
-                    let lo = c.first().copied().unwrap_or(0);
-                    let hi = c.get(1).copied().unwrap_or(0);
-                    u16::from_le_bytes([lo, hi])
-                })
-                .collect();
-            match String::from_utf16(&units) {
-                Ok(s) if v.len().is_multiple_of(2) => {
-                    let t = s
-                        .strip_prefix('"')
-                        .and_then(|x| x.strip_suffix('"'))
-                        .unwrap_or(&s);
-                    CapturedSecret::Plaintext {
-                        password: t.to_owned(),
-                    }
-                }
-                _ => CapturedSecret::PlaintextBytes {
-                    password: v.to_vec(),
-                },
-            }
-        }
+/// The key of a description in a write: tagged variants apart where the persona keeps them so.
+fn write_key(schema: &Schema, desc: &str, distinct: bool) -> String {
+    if distinct {
+        schema.variant_key(desc)
+    } else {
+        schema.canonical(desc)
+    }
+}
+
+/// The type of `name` followed by the options of `key`.
+fn described(name: &str, key: &str) -> String {
+    let options = key.find(';').and_then(|i| key.get(i..)).unwrap_or_default();
+    format!("{}{options}", dn_attr_name(name))
+}
+
+/// How a diagnostic names a description: the schema's name of the type and, where variants
+/// are apart, their options.
+fn label(schema: &Schema, desc: &str, distinct: bool) -> String {
+    let named = schema_name(schema, desc);
+    if distinct {
+        described(&named, &schema.variant_key(desc))
+    } else {
+        named
     }
 }
 
 /// Builds the attributes of an entry from request attributes, merging repeated names.
-fn attributes_from(schema: &Schema, list: &[PartialAttribute]) -> Vec<Attribute> {
+fn attributes_from(schema: &Schema, list: &[PartialAttribute], distinct: bool) -> Vec<Attribute> {
     let mut out: Vec<Attribute> = Vec::new();
     for pa in list {
         let name = lossy(&pa.name);
-        let key = schema.canonical(&name);
+        let key = write_key(schema, &name, distinct);
         let values = pa.values.iter().map(|v| Value::new(v.0.clone()));
         match out.iter_mut().find(|a| *a.key == *key) {
             Some(a) => a.values.extend(values),
             None => out.push(Attribute {
-                name: Arc::from(dn_attr_name(&name)),
+                name: Arc::from(described(&name, &key).as_str()),
                 key: Arc::from(key.as_str()),
                 values: values.collect(),
             }),
@@ -214,18 +213,37 @@ fn schema_name(schema: &Schema, desc: &str) -> String {
         .map_or_else(|| desc.to_owned(), |d| d.name.clone())
 }
 
-/// Applies the changes of a modify request to `e`, which may not grow past `max_bytes`.
+/// How the changes of a modify request apply.
+#[derive(Clone, Copy)]
+struct ChangeRules {
+    /// The persona's write checks are made.
+    strict: bool,
+    /// The permissive modify control.
+    permissive: bool,
+    replaced_last: bool,
+    /// The entry may not grow past this.
+    max_bytes: usize,
+    /// Tagged variants are attributes of their own.
+    distinct: bool,
+}
+
+/// Applies the changes of a modify request to `e`.
 fn apply_changes(
     schema: &Schema,
     e: &mut Entry,
     changes: &[Change],
-    strict: bool,
-    replaced_last: bool,
-    max_bytes: usize,
+    rules: ChangeRules,
 ) -> Result<(), Refusal> {
+    let ChangeRules {
+        strict,
+        permissive,
+        replaced_last,
+        max_bytes,
+        distinct,
+    } = rules;
     for ch in changes {
         let name = lossy(&ch.modification.name);
-        let key = schema.canonical(&name);
+        let key = write_key(schema, &name, distinct);
         let vals: Vec<&[u8]> = ch
             .modification
             .values
@@ -233,14 +251,14 @@ fn apply_changes(
             .map(|v| v.0.as_slice())
             .collect();
         let fresh = |vals: Vec<&[u8]>| Attribute {
-            name: Arc::from(dn_attr_name(&name)),
+            name: Arc::from(described(&name, &key).as_str()),
             key: Arc::from(key.as_str()),
             values: vals.into_iter().map(|v| Value::new(v.to_vec())).collect(),
         };
         let no_values = |change: &'static str| Refusal {
             change,
             ..Refusal::new(Outcome::ProtocolError, Situation::ChangeNeedsValues)
-                .attribute(schema_name(schema, &name))
+                .attribute(label(schema, &name, distinct))
         };
         match ch.operation {
             0 => {
@@ -257,14 +275,14 @@ fn apply_changes(
                         for (i, v) in vals.into_iter().enumerate() {
                             if present.insert(value_key(schema, &key, v)) {
                                 a.values.push(Value::new(v.to_vec()));
-                            } else if strict {
+                            } else if strict && !permissive {
                                 return Err(Refusal {
                                     change: "add",
                                     ..Refusal::new(
                                         Outcome::AttributeOrValueExists,
                                         Situation::ValueExists,
                                     )
-                                    .attribute(schema_name(schema, &name))
+                                    .attribute(label(schema, &name, distinct))
                                     .index(i)
                                 });
                             }
@@ -277,9 +295,12 @@ fn apply_changes(
                 let missing = |s: Situation| Refusal {
                     change: "delete",
                     ..Refusal::new(Outcome::NoSuchAttribute, s)
-                        .attribute(schema_name(schema, &name))
+                        .attribute(label(schema, &name, distinct))
                 };
                 let Some(pos) = e.attributes.iter().position(|a| *a.key == *key) else {
+                    if permissive {
+                        continue;
+                    }
                     return Err(missing(Situation::AttributeMissing));
                 };
                 if vals.is_empty() {
@@ -304,7 +325,11 @@ fn apply_changes(
                         },
                     );
                     if named.values().any(|n| *n > 0) {
-                        return Err(missing(Situation::ValueMissing));
+                        return Err(missing(if permissive {
+                            Situation::PermissiveValueMissing
+                        } else {
+                            Situation::ValueMissing
+                        }));
                     }
                     if a.values.is_empty() {
                         e.attributes.remove(pos);
@@ -339,7 +364,7 @@ fn apply_changes(
                     return Err(Refusal {
                         change: "increment",
                         ..Refusal::new(Outcome::NoSuchAttribute, Situation::AttributeMissing)
-                            .attribute(schema_name(schema, &name))
+                            .attribute(label(schema, &name, distinct))
                     });
                 };
                 for v in &mut a.values {
@@ -456,6 +481,48 @@ struct PasswdModify {
     new: Option<Vec<u8>>,
 }
 
+/// How the value of `description` is read as a password, when it holds one.
+fn password_encoding(schema: &Schema, description: &str) -> Option<PasswordEncoding> {
+    schema.attr(description).and_then(|d| d.password)
+}
+
+/// The credential of a password modify: the old password, when it was sent.
+fn password_credential(
+    username: Option<String>,
+    domain: Option<String>,
+    old: Option<&[u8]>,
+) -> CapturedCredential {
+    CapturedCredential {
+        mechanism: "ldap-password-modify".into(),
+        username,
+        domain,
+        workstation: None,
+        secret: old.map(secret_of).unwrap_or(CapturedSecret::None),
+    }
+}
+
+fn extended_kind_name(spec: Option<&ExtendedSpec>) -> &'static str {
+    match spec.map(|s| &s.kind) {
+        None => "unsupported",
+        Some(ExtendedKind::StartTls) => "start_tls",
+        Some(ExtendedKind::WhoAmI { .. }) => "who_am_i",
+        Some(ExtendedKind::PasswordModify { .. }) => "password_modify",
+        Some(ExtendedKind::Refuse { .. }) => "refused",
+        Some(ExtendedKind::Cancel) => "cancel",
+        Some(ExtendedKind::Static { .. }) => "static",
+    }
+}
+
+/// What a write asks for.
+struct WriteFacts {
+    name: &'static str,
+    dn: Octets,
+    /// Modify operation code (`-1` for adds) and attribute.
+    changes: Vec<(i64, PartialAttribute)>,
+    new_rdn: Option<Octets>,
+    new_superior: Option<Octets>,
+}
+
 fn parse_passwd_modify(v: &[u8], ctx: &DecodeCtx) -> Option<PasswdModify> {
     let mut out = PasswdModify::default();
     if v.is_empty() {
@@ -481,6 +548,27 @@ impl Conn {
         let principal = self.identity.principal()?;
         let h = Arc::clone(&self.h);
         Some(h.overlay()?.view(principal))
+    }
+
+    /// Whether the authentication policy accepts the old password of a password change
+    /// for its target, as it would a simple bind.
+    async fn old_password_verified(&mut self, pm: &PasswdModify, target: Option<&str>) -> bool {
+        let (Some(old), Some(target)) = (pm.old.as_deref(), target) else {
+            return false;
+        };
+        if old.is_empty() {
+            return false;
+        }
+        let (username, domain) = split_name(target);
+        let cred = CapturedCredential {
+            mechanism: "simple-bind".into(),
+            username: Some(username),
+            domain,
+            workstation: None,
+            secret: secret_of(old),
+        };
+        let decision = self.password_decision(target.as_bytes(), old, &cred).await;
+        matches!(decision, AuthDecision::Accept { .. })
     }
 
     /// Why the target or the new password of a password modify request is not accepted,
@@ -543,14 +631,7 @@ impl Conn {
         };
         let outcome = self.compare_outcome(id, &c, controls, &mut tpl);
         let res = self.result(outcome, &tpl);
-        self.emit(LdapEvent::Compare {
-            message_id: id,
-            dn: c.dn.clone(),
-            attribute: c.ava.attribute.clone(),
-            value: c.ava.value.clone(),
-            outcome,
-            result_code: res.code,
-        });
+        self.emit_compare(id, c, outcome, res.code);
         self.pace(self.p.pacing.other, t0).await;
         self.send_msg(id, ProtocolOp::CompareResponse(res), None)
             .await
@@ -562,7 +643,7 @@ impl Conn {
         controls: &[Control],
         entry: &Entry,
         id: Option<crate::store::EntryId>,
-    ) -> Option<Outcome> {
+    ) -> Option<(Outcome, Option<Situation>)> {
         let p = Arc::clone(&self.p);
         let c = controls.iter().find(|c| {
             let oid = lossy(&c.oid);
@@ -571,20 +652,10 @@ impl Conn {
                 .any(|s| s.oid == oid && s.kind == ControlKind::Assertion)
         })?;
         let ctx = DecodeCtx::new(p.limits.decode, p.tolerance);
-        let v = c.value.as_ref()?;
-        let mut r = Reader::new(v, &ctx);
-        let Ok(t) = r.read() else {
-            return Some(Outcome::ProtocolError);
-        };
-        let Ok(f) = crate::filter::decode_filter(
-            &r,
-            &t,
-            crate::filter::FilterLimits {
-                max_items: ctx.limits.max_filter_items,
-                max_depth: ctx.limits.max_filter_depth,
-            },
-        ) else {
-            return Some(Outcome::ProtocolError);
+        let f = match parse_assertion(c.value.as_ref().map(|v| v.0.as_slice()), &ctx) {
+            Ok(f) => f,
+            Err(AssertionFault::Undecodable) => return Some((Outcome::ProtocolError, None)),
+            Err(AssertionFault::Missing(s)) => return Some((Outcome::ProtocolError, Some(s))),
         };
         let h = Arc::clone(&self.h);
         let hidden = self.hidden_keys();
@@ -604,8 +675,20 @@ impl Conn {
         .with_overlay(view.as_ref());
         match ev.eval(&f, EntryView { entry, id }) {
             Ok(crate::eval::Tri::True) => None,
-            _ => Some(Outcome::AssertionFailed),
+            _ => Some((Outcome::AssertionFailed, None)),
         }
+    }
+
+    /// Whether the request carries a no-operation control the persona answers.
+    fn no_operation(&self, controls: &[Control]) -> bool {
+        self.enforces(Situation::NoOperation)
+            && controls.iter().any(|c| {
+                let oid = lossy(&c.oid);
+                self.p
+                    .controls
+                    .iter()
+                    .any(|s| s.oid == oid && s.kind == ControlKind::NoOperation)
+            })
     }
 
     /// Compare against the persona's root entry.
@@ -651,12 +734,7 @@ impl Conn {
         controls: &[Control],
         tpl: &mut Tpl,
     ) -> Outcome {
-        if let Some(o) = self.check_controls(
-            id,
-            controls,
-            &|k| matches!(k, ControlKind::ManageDsaIt | ControlKind::Assertion),
-            tpl,
-        ) {
+        if let Some(o) = self.check_controls(id, controls, ControlOp::Compare, tpl) {
             return o;
         }
         let policy = self.class_policy();
@@ -682,11 +760,28 @@ impl Conn {
             tpl.matched = Self::closest(store, view.as_ref(), &ndn);
             return Outcome::NoSuchObject;
         }
-        if let Some(o) = self.assertion_outcome(controls, &e, eid) {
+        if let Some((o, situation)) = self.assertion_outcome(controls, &e, eid) {
+            tpl.situation = situation;
             return o;
         }
         let attr = lossy(&c.ava.attribute);
-        let key = schema.canonical(&attr);
+        let distinct = p.matching.attribute_options == AttributeOptions::Distinct;
+        let key = write_key(schema, &attr, distinct);
+        // A description that is not one, or with an option the server does not know.
+        if self.enforces(Situation::FilterAttributeInvalid)
+            && !attr
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-;.".contains(&b))
+        {
+            tpl.situation = Some(Situation::FilterAttributeInvalid);
+            return Outcome::UndefinedAttribute;
+        }
+        if p.matching.attribute_options == AttributeOptions::Distinct
+            && let Some(known) = &p.matching.known_options
+            && schema.description_kind(&attr, known) == DescriptionKind::Unrecognised
+        {
+            return Outcome::UndefinedAttribute;
+        }
         if self.hidden_attr_on(&key, &e.ndn) {
             return Outcome::InsufficientAccess;
         }
@@ -718,9 +813,6 @@ impl Conn {
             tpl.situation = Some(Situation::CompareValueInvalid);
             return Outcome::InvalidAttributeSyntax;
         }
-        // A tagged variant of the attribute, which holds no values.
-        let tagged = p.matching.attribute_options == AttributeOptions::Distinct
-            && schema::has_tagging_option(&attr);
         let none = |_: &str| false;
         let evaluator = Evaluator::new(
             store,
@@ -741,7 +833,7 @@ impl Conn {
             });
             self.summary.honeytokens.insert(t.to_string());
         }
-        if values.is_empty() || tagged {
+        if values.is_empty() {
             return if schema.is_known(&attr) {
                 Outcome::NoSuchAttribute
             } else {
@@ -772,40 +864,289 @@ impl Conn {
         Outcome::CompareTrue
     }
 
-    /// Captures passwords written through add or modify.
-    fn capture_password_writes(
+    /// Takes the passwords an add or a modify carries out of its changes, one credential
+    /// event each.
+    fn take_written_passwords(
         &mut self,
         id: i64,
-        dn_bytes: &Octets,
-        attrs: &[(i64, &PartialAttribute)],
+        dn: &Octets,
+        changes: &mut [(i64, PartialAttribute)],
     ) {
         let h = Arc::clone(&self.h);
         let schema = h.directory().schema();
-        let dn_text = lossy(dn_bytes);
-        for (op, pa) in attrs {
-            if *op == 1 || *op == 3 {
-                continue;
-            }
-            let name = lossy(&pa.name);
-            let Some(enc) = schema.attr(&name).and_then(|d| d.password) else {
-                continue;
+        for (operation, attribute) in changes {
+            // Modify operation 1 deletes the values it names.
+            let mechanism = if *operation == 1 {
+                "ldap-password-delete"
+            } else {
+                "ldap-password-write"
             };
-            for v in &pa.values {
-                let (user, domain) = split_name(&dn_text);
-                self.emit(LdapEvent::PasswordWrite {
-                    message_id: id,
-                    dn: dn_bytes.clone(),
-                    attribute: name.clone(),
-                    credential: CapturedCredential {
-                        mechanism: "ldap-password-write".into(),
-                        username: Some(user),
-                        domain,
-                        workstation: None,
-                        secret: decode_password(enc, v),
-                    },
-                });
+            for v in &mut attribute.values {
+                if let Some(secret) = secrets::take(schema, &attribute.name.0, v) {
+                    self.keep_password(id, dn, &attribute.name, mechanism, secret);
+                }
             }
         }
+    }
+
+    /// Counts a write, captures the passwords it carries and returns what it asks for
+    /// (`None`: not a write).
+    fn write_facts(&mut self, id: i64, op: &ProtocolOp) -> Option<WriteFacts> {
+        let (name, dn, changes, new_rdn, new_superior) = match op {
+            ProtocolOp::AddRequest(a) => (
+                "add",
+                a.dn.clone(),
+                a.attributes.iter().map(|x| (-1, x.clone())).collect(),
+                None,
+                None,
+            ),
+            ProtocolOp::ModifyRequest(m) => (
+                "modify",
+                m.dn.clone(),
+                m.changes
+                    .iter()
+                    .map(|c| (c.operation, c.modification.clone()))
+                    .collect(),
+                None,
+                None,
+            ),
+            ProtocolOp::DelRequest(d) => ("delete", d.clone(), Vec::new(), None, None),
+            ProtocolOp::ModifyDnRequest(m) => (
+                "modify_dn",
+                m.dn.clone(),
+                Vec::new(),
+                Some(m.new_rdn.clone()),
+                m.new_superior.clone(),
+            ),
+            _ => return None,
+        };
+        self.summary.writes = self.summary.writes.saturating_add(1);
+        let mut facts = WriteFacts {
+            name,
+            dn,
+            changes,
+            new_rdn,
+            new_superior,
+        };
+        self.take_written_passwords(id, &facts.dn, &mut facts.changes);
+        Some(facts)
+    }
+
+    /// Keeps the passwords an accepted add or modify wrote, for its author's next bind.
+    fn remember_written(&self, op: &ProtocolOp, dn: &Octets) {
+        let h = Arc::clone(&self.h);
+        let schema = h.directory().schema();
+        let attributes: Vec<(i64, &PartialAttribute)> = match op {
+            ProtocolOp::AddRequest(a) => a.attributes.iter().map(|x| (-1, x)).collect(),
+            ProtocolOp::ModifyRequest(m) => m
+                .changes
+                .iter()
+                .map(|c| (c.operation, &c.modification))
+                .collect(),
+            ProtocolOp::DelRequest(d) => {
+                if let (Some(o), Ok(ndn)) = (h.overlay(), schema.normalize_dn(d)) {
+                    o.remove_account(&h.author(&self.conn), &ndn);
+                }
+                return;
+            }
+            ProtocolOp::ModifyDnRequest(m) => {
+                if let (Some(o), Ok(from)) = (h.overlay(), schema.normalize_dn(&m.dn)) {
+                    let parent = match &m.new_superior {
+                        Some(s) => lossy(s),
+                        None => dn::split_first(&from).1.to_owned(),
+                    };
+                    let new_dn = match parent.is_empty() {
+                        true => lossy(&m.new_rdn),
+                        false => format!("{},{parent}", lossy(&m.new_rdn)),
+                    };
+                    if let Ok(to) = schema.normalize_dn(new_dn.as_bytes()) {
+                        o.rename_account(&h.author(&self.conn), &from, &to);
+                    }
+                }
+                return;
+            }
+            _ => return,
+        };
+        // Deleting a password beside the new one replaces it, as a password change does.
+        let is_password =
+            |pa: &PartialAttribute| password_encoding(schema, &lossy(&pa.name)).is_some();
+        let deleted = attributes.iter().any(|(o, a)| *o == 1 && is_password(a));
+        let mut values = Vec::new();
+        let mut replaced = deleted;
+        for (operation, attribute) in &attributes {
+            let Some(encoding) = password_encoding(schema, &lossy(&attribute.name)) else {
+                continue;
+            };
+            if !matches!(operation, -1 | 0 | 2) {
+                continue;
+            }
+            replaced |= matches!(operation, -1 | 2);
+            values.extend(
+                attribute
+                    .values
+                    .iter()
+                    .filter_map(|v| match secrets::decode_password(encoding, v) {
+                        CapturedSecret::Plaintext { password } => Some(password.into_bytes()),
+                        CapturedSecret::PlaintextBytes { password } => Some(password),
+                        _ => None,
+                    })
+                    // A stored hash (`{SSHA}…`) does not say which password it is.
+                    .filter(|p| !p.starts_with(b"{")),
+            );
+        }
+        if let Ok(ndn) = schema.normalize_dn(dn) {
+            self.remember_password(&ndn, values, replaced);
+        }
+    }
+
+    /// Keeps a password written to the entry `ndn` (see [`Conn::password_decision`]).
+    fn remember_password(&self, ndn: &str, values: Vec<Vec<u8>>, replaced: bool) {
+        let h = Arc::clone(&self.h);
+        let Some(overlay) = h.overlay() else {
+            return;
+        };
+        if values.is_empty() {
+            return;
+        }
+        let principal = (self.bound_ndn.as_deref() == Some(ndn))
+            .then(|| self.identity.principal().map(str::to_owned))
+            .flatten();
+        overlay.set_password(&h.author(&self.conn), ndn, values, replaced, principal);
+    }
+
+    /// Records a write that meets a reaction instead of being performed.
+    pub(super) fn record_write(
+        &mut self,
+        id: i64,
+        op: &ProtocolOp,
+        controls: &[Control],
+        outcome: Outcome,
+    ) {
+        let Some(facts) = self.write_facts(id, op) else {
+            return;
+        };
+        let result_code = self.result(outcome, &Tpl::default()).code;
+        let mut controls = controls.to_vec();
+        self.take_control_passwords(id, &facts.dn, &mut controls);
+        self.emit(LdapEvent::Write(Box::new(WriteEvent {
+            message_id: id,
+            op: facts.name.to_owned(),
+            dn: facts.dn,
+            changes: facts.changes,
+            new_rdn: facts.new_rdn,
+            new_superior: facts.new_superior,
+            accepted: false,
+            outcome,
+            result_code,
+            principal: self.identity.principal().map(str::to_owned),
+            controls,
+            sensitive_attributes: BTreeSet::new(),
+        })));
+    }
+
+    /// Records a password modify that was not looked at: refused early, or unreadable.
+    fn record_password_modify(&mut self, id: i64, value: &Octets, outcome: Outcome) {
+        let ctx = DecodeCtx::new(self.p.limits.decode, self.p.tolerance);
+        let Some(pm) = parse_passwd_modify(&value.0, &ctx) else {
+            self.anomaly(
+                AnomalyKind::BadOperation,
+                Some(id),
+                format!("password modify value ({} bytes withheld)", value.0.len()),
+                Vec::new(),
+                &[],
+            );
+            let cap = self.p.limits.max_event_bytes;
+            let bytes = value.0.get(..value.0.len().min(cap)).unwrap_or_default();
+            self.emit(LdapEvent::PasswordModify {
+                message_id: id,
+                user_identity: None,
+                credential: CapturedCredential {
+                    mechanism: "ldap-password-modify".into(),
+                    username: None,
+                    domain: None,
+                    workstation: None,
+                    secret: CapturedSecret::PlaintextBytes {
+                        password: bytes.to_vec(),
+                    },
+                },
+                new_password: None,
+                outcome,
+            });
+            return;
+        };
+        let (username, domain) = self.password_user(&pm);
+        let new_password = self.take_new_password(id, pm.user.as_deref(), pm.new.as_deref());
+        self.emit(LdapEvent::PasswordModify {
+            message_id: id,
+            user_identity: pm.user.map(Octets),
+            credential: password_credential(username, domain, pm.old.as_deref()),
+            new_password,
+            outcome,
+        });
+    }
+
+    /// The new password a client sends with a password modify goes into a credential event
+    /// of its own; what is returned stands for it in the operation's event.
+    fn take_new_password(
+        &mut self,
+        id: i64,
+        user: Option<&[u8]>,
+        new: Option<&[u8]>,
+    ) -> Option<Octets> {
+        let new = new?;
+        if !new.is_empty() {
+            let dn = user
+                .map(<[u8]>::to_vec)
+                .or_else(|| self.bound_ndn.clone().map(String::into_bytes))
+                .unwrap_or_default();
+            let attribute = Octets::from("userPassword");
+            let secret = secrets::decode_password(PasswordEncoding::Plain, new);
+            self.keep_password(id, &Octets(dn), &attribute, "ldap-password-write", secret);
+        }
+        Some(Octets(vec![b'*'; new.len()]))
+    }
+
+    /// Whose password a password modify changes: the identity it names, else the bound
+    /// one.
+    fn password_user(&self, pm: &PasswdModify) -> (Option<String>, Option<String>) {
+        let user = pm
+            .user
+            .as_deref()
+            .map(lossy)
+            .or_else(|| self.identity.principal().map(str::to_owned));
+        match user {
+            Some(u) => {
+                let (u, d) = split_name(&u);
+                (Some(u), d)
+            }
+            None => (None, None),
+        }
+    }
+
+    /// Records an extended operation that meets a reaction instead of being performed.
+    pub(super) fn record_extended(
+        &mut self,
+        id: i64,
+        name: Octets,
+        value: Option<Octets>,
+        outcome: Outcome,
+    ) {
+        let oid = lossy(&name);
+        let spec = self.p.extended.iter().find(|s| s.oid == oid);
+        let kind = extended_kind_name(spec);
+        let password = kind == "password_modify" || oid == PASSWD_MODIFY_OID;
+        if password && let Some(v) = &value {
+            self.record_password_modify(id, v, outcome);
+        }
+        let result_code = self.result(outcome, &Tpl::default()).code;
+        self.emit(LdapEvent::Extended {
+            message_id: id,
+            oid: name,
+            kind: kind.into(),
+            value: if password { None } else { value },
+            outcome,
+            result_code,
+        });
     }
 
     pub(crate) async fn write(
@@ -815,40 +1156,16 @@ impl Conn {
         controls: &[Control],
     ) -> Result<(), EndReason> {
         let t0 = self.env.monotonic();
-        self.summary.writes = self.summary.writes.saturating_add(1);
-        type Facts = (&'static str, Octets, Vec<(i64, PartialAttribute)>);
-        let ((name, dn_bytes, changes), new_rdn, new_superior): (Facts, _, _) = match &op {
-            ProtocolOp::AddRequest(a) => (
-                (
-                    "add",
-                    a.dn.clone(),
-                    a.attributes.iter().map(|x| (-1, x.clone())).collect(),
-                ),
-                None,
-                None,
-            ),
-            ProtocolOp::ModifyRequest(m) => (
-                (
-                    "modify",
-                    m.dn.clone(),
-                    m.changes
-                        .iter()
-                        .map(|c| (c.operation, c.modification.clone()))
-                        .collect(),
-                ),
-                None,
-                None,
-            ),
-            ProtocolOp::DelRequest(d) => (("delete", d.clone(), Vec::new()), None, None),
-            ProtocolOp::ModifyDnRequest(m) => (
-                ("modify_dn", m.dn.clone(), Vec::new()),
-                Some(m.new_rdn.clone()),
-                m.new_superior.clone(),
-            ),
-            _ => return Ok(()),
+        let Some(WriteFacts {
+            name,
+            dn: dn_bytes,
+            changes,
+            new_rdn,
+            new_superior,
+        }) = self.write_facts(id, &op)
+        else {
+            return Ok(());
         };
-        let refs: Vec<(i64, &PartialAttribute)> = changes.iter().map(|(o, a)| (*o, a)).collect();
-        self.capture_password_writes(id, &dn_bytes, &refs);
         let mut tpl = Tpl {
             dn: lossy(&dn_bytes),
             op: name.to_owned(),
@@ -860,7 +1177,12 @@ impl Conn {
             Ok(reads) => (Outcome::WriteAccepted, reads),
             Err(refusal) => (refusal.apply(&mut tpl), Vec::new()),
         };
+        if outcome == Outcome::WriteAccepted {
+            self.remember_written(&op, &dn_bytes);
+        }
         let res = self.result(outcome, &tpl);
+        let mut recorded = controls.to_vec();
+        self.take_control_passwords(id, &dn_bytes, &mut recorded);
         self.emit(LdapEvent::Write(Box::new(WriteEvent {
             message_id: id,
             op: name.to_owned(),
@@ -872,7 +1194,7 @@ impl Conn {
             outcome,
             result_code: res.code,
             principal: self.identity.principal().map(str::to_owned),
-            controls: controls.to_vec(),
+            controls: recorded,
             sensitive_attributes,
         })));
         self.pace(self.p.pacing.other, t0).await;
@@ -983,6 +1305,10 @@ impl Conn {
                 OperationalSource::Value { value } => Some(value.render(self.env.now())),
             };
             let key = schema.canonical(&a.name);
+            // Under relax rules an add keeps what the client sent.
+            if added && self.relaxed() && e.get(&key).is_some() {
+                continue;
+            }
             e.attributes.retain(|x| *x.key != *key);
             if let Some(v) = value {
                 e.attributes.push(Attribute {
@@ -997,9 +1323,10 @@ impl Conn {
     /// The values a request gives an attribute, where the persona checks them.
     fn check_values(&self, schema: &Schema, name: &str, values: &[Octets]) -> Result<(), Refusal> {
         let key = schema.canonical(name);
+        let distinct = self.p.matching.attribute_options == AttributeOptions::Distinct;
         let at = |s: Situation, outcome: Outcome, i: usize| {
             Refusal::new(outcome, s)
-                .attribute(schema_name(schema, name))
+                .attribute(label(schema, name, distinct))
                 .index(i)
         };
         if key == OBJECT_CLASS_KEY
@@ -1012,6 +1339,12 @@ impl Conn {
                 Outcome::InvalidAttributeSyntax,
                 i,
             ));
+        }
+        if values.len() > 1
+            && self.enforces(Situation::SingleValued)
+            && schema.attr(&key).is_some_and(|d| d.single_valued)
+        {
+            return Err(at(Situation::SingleValued, Outcome::ConstraintViolation, 0));
         }
         if self.enforces(Situation::ValueInvalid)
             && let Some(i) = values.iter().position(|v| !valid_value(schema, &key, v))
@@ -1038,8 +1371,14 @@ impl Conn {
         Ok(())
     }
 
+    /// Whether the request may send attributes users cannot modify (relax rules).
+    fn relaxed(&self) -> bool {
+        self.operation.relax && self.identity.class() == IdentityClass::Privileged
+    }
+
     /// The checks of a request that need no entry, made only where the persona asks.
     fn check_request(&self, schema: &Schema, op: &ProtocolOp) -> Result<(), Refusal> {
+        let distinct = self.p.matching.attribute_options == AttributeOptions::Distinct;
         let type_checks = |name: &str| -> Result<(), Refusal> {
             if self.enforces(Situation::AttributeUndefined) && !schema.is_known(name) {
                 return Err(Refusal::new(
@@ -1048,7 +1387,27 @@ impl Conn {
                 )
                 .attribute(name));
             }
+            if distinct
+                && let Some(known) = &self.p.matching.known_options
+                && schema.description_kind(name, known) == DescriptionKind::Unrecognised
+            {
+                let binary = name
+                    .split(';')
+                    .skip(1)
+                    .any(|o| o.eq_ignore_ascii_case("binary"));
+                let situation = if binary {
+                    Situation::BinaryOptionUnsupported
+                } else {
+                    Situation::AttributeOptionUnknown
+                };
+                if self.enforces(situation) {
+                    return Err(
+                        Refusal::new(Outcome::UndefinedAttributeType, situation).attribute(name)
+                    );
+                }
+            }
             if self.enforces(Situation::NoUserModification)
+                && !self.relaxed()
                 && schema.attr(name).is_some_and(|d| d.no_user_modification)
             {
                 return Err(Refusal::new(
@@ -1078,27 +1437,26 @@ impl Conn {
                         ));
                     }
                     self.check_values(schema, &name, &x.values)?;
-                    let mut description = schema.canonical(&name);
-                    if self.p.matching.attribute_options == AttributeOptions::Distinct {
-                        // A tagged variant is a description of its own.
-                        let mut options: Vec<String> = name
-                            .split(';')
-                            .skip(1)
-                            .map(str::to_ascii_lowercase)
-                            .collect();
-                        options.sort_unstable();
-                        for option in options {
-                            description.push(';');
-                            description.push_str(&option);
-                        }
-                    }
+                    let description = write_key(schema, &name, distinct);
                     if !seen.insert(description) && self.enforces(Situation::AttributeRepeated) {
                         return Err(Refusal::new(
                             Outcome::AttributeOrValueExists,
                             Situation::AttributeRepeated,
                         )
-                        .attribute(schema_name(schema, &name)));
+                        .attribute(label(schema, &name, distinct)));
                     }
+                }
+                if schema.has_object_classes()
+                    && self.enforces(Situation::ObjectClassMissing)
+                    && !a
+                        .attributes
+                        .iter()
+                        .any(|x| schema.canonical(&lossy(&x.name)) == OBJECT_CLASS_KEY)
+                {
+                    return Err(Refusal::new(
+                        Outcome::ObjectClassViolation,
+                        Situation::ObjectClassMissing,
+                    ));
                 }
             }
             ProtocolOp::ModifyRequest(m) => {
@@ -1162,9 +1520,11 @@ impl Conn {
         e: &Entry,
         requested: &[String],
     ) -> Option<Refusal> {
-        let named = |key: &str| schema_name(schema, key);
+        let distinct = self.p.matching.attribute_options == AttributeOptions::Distinct;
+        let named = |key: &str| label(schema, key, distinct);
+        let kind = |key: &str| key.split(';').next().unwrap_or_default().to_owned();
         for k in requested {
-            if schema.attr(k).is_some_and(|d| d.no_user_modification) {
+            if !self.relaxed() && schema.attr(k).is_some_and(|d| d.no_user_modification) {
                 return Some(
                     Refusal::new(Outcome::ConstraintViolation, Situation::NoUserModification)
                         .attribute(named(k)),
@@ -1187,9 +1547,13 @@ impl Conn {
             }
             let def = schema.attr(&a.key);
             if def.is_some_and(|d| d.single_valued) && a.values.len() > 1 {
+                let situation = if self.enforces(Situation::SingleValuedAdd) {
+                    Situation::SingleValuedAdd
+                } else {
+                    Situation::SingleValued
+                };
                 return Some(
-                    Refusal::new(Outcome::ConstraintViolation, Situation::SingleValued)
-                        .attribute(named(&a.key)),
+                    Refusal::new(Outcome::ConstraintViolation, situation).attribute(named(&a.key)),
                 );
             }
             if let Some(i) = a
@@ -1242,27 +1606,8 @@ impl Conn {
                 });
             }
         }
-        for m in &req.must {
-            if e.get(m).is_none() {
-                let class = schema.requiring_class(&classes, m).unwrap_or_default();
-                return violation(Situation::AttributeRequired).map(|r| Refusal {
-                    class: class.to_owned(),
-                    ..r.attribute(named(m))
-                });
-            }
-        }
-        if !req.open {
-            for a in &e.attributes {
-                if !schema.is_operational(&a.key)
-                    && !own.contains(&*a.key)
-                    && !req.may.iter().any(|k| *k == *a.key)
-                {
-                    return violation(Situation::AttributeNotAllowed)
-                        .map(|r| r.attribute(named(&a.key)));
-                }
-            }
-        }
-        // The RDN's values must be among the entry's.
+        // The RDN's values must be among the entry's: reported before a missing required
+        // attribute (pm-delreqattr-*).
         if let Ok(parsed) = Dn::parse(e.dn.as_bytes())
             && let Some(first) = parsed.rdns.first()
         {
@@ -1274,10 +1619,36 @@ impl Conn {
                         .any(|v| same_value(schema, &key, &v.bytes, &ava.value))
                 });
                 if !present {
+                    let situation = if e.get(&key).is_none()
+                        && self.enforces(Situation::NamingAttributeAbsent)
+                    {
+                        Situation::NamingAttributeAbsent
+                    } else {
+                        Situation::NamingAttributeRemoved
+                    };
                     return Some(
-                        Refusal::new(Outcome::NotAllowedOnRdn, Situation::NamingAttributeRemoved)
-                            .attribute(named(&key)),
+                        Refusal::new(Outcome::NotAllowedOnRdn, situation).attribute(named(&key)),
                     );
+                }
+            }
+        }
+        for m in &req.must {
+            if !e.attributes.iter().any(|a| kind(&a.key) == **m) {
+                let class = schema.requiring_class(&classes, m).unwrap_or_default();
+                return violation(Situation::AttributeRequired).map(|r| Refusal {
+                    class: class.to_owned(),
+                    ..r.attribute(named(m))
+                });
+            }
+        }
+        if !req.open {
+            for a in &e.attributes {
+                if !schema.is_operational(&a.key)
+                    && !own.contains(&*a.key)
+                    && !req.may.iter().any(|k| *k == kind(&a.key))
+                {
+                    return violation(Situation::AttributeNotAllowed)
+                        .map(|r| r.attribute(named(&a.key)));
                 }
             }
         }
@@ -1300,10 +1671,24 @@ impl Conn {
                 _ => continue,
             };
             let ctx = DecodeCtx::new(p.limits.decode, p.tolerance);
+            let missing = match c.value.as_ref() {
+                None if post => Some(Situation::PostReadAbsent),
+                None => Some(Situation::PreReadAbsent),
+                Some(v) if v.0.is_empty() && post => Some(Situation::PostReadEmpty),
+                Some(v) if v.0.is_empty() => Some(Situation::PreReadEmpty),
+                Some(_) => None,
+            };
+            if let Some(situation) = missing.filter(|s| self.enforces(*s)) {
+                return Err(Refusal::new(Outcome::ProtocolError, situation));
+            }
             let attributes = c.value.as_ref().and_then(|v| {
                 let mut r = Reader::new(v, &ctx);
-                let seq = r.expect(Tag::SEQUENCE, "attribute selection").ok()?;
-                let mut inner = r.child(&seq).ok()?;
+                // A server reading the value as a stream takes any outer tag.
+                let seq = r.read().ok()?;
+                if seq.tag != Tag::SEQUENCE && !p.tolerance.wrong_tag {
+                    return None;
+                }
+                let mut inner = Reader::new(seq.value, &ctx);
                 let mut list = Vec::new();
                 while !inner.is_empty() {
                     let t = inner.read().ok()?;
@@ -1312,7 +1697,7 @@ impl Conn {
                         return None;
                     }
                 }
-                r.is_empty().then_some(list)
+                (r.is_empty() || p.tolerance.trailing_data).then_some(list)
             });
             let Some(attributes) = attributes else {
                 self.anomaly(
@@ -1329,6 +1714,25 @@ impl Conn {
                 };
                 return Err(Refusal::new(Outcome::ProtocolError, situation));
             };
+            let mut attributes = attributes;
+            if self.enforces(Situation::ReadAttributeUnknown) {
+                let schema = self.h.directory().schema();
+                let special = |a: &[u8]| matches!(a, b"*" | b"+" | b"1.1");
+                let unknown = |a: &Octets| !special(&a.0) && !schema.is_known(&lossy(&a.0));
+                if let Some(a) = attributes.iter().find(|a| unknown(a)) {
+                    if c.critical() {
+                        return Err(Refusal::new(
+                            Outcome::UndefinedAttribute,
+                            Situation::ReadAttributeUnknown,
+                        )
+                        .attribute(lossy(&a.0)));
+                    }
+                    attributes.retain(|a| !unknown(a));
+                    if attributes.is_empty() {
+                        attributes.push(Octets(b"1.1".to_vec()));
+                    }
+                }
+            }
             // One of each kind; a repeated one changes nothing.
             if !out.iter().any(|x| x.post == post) {
                 out.push(ReadRequest {
@@ -1409,18 +1813,13 @@ impl Conn {
         disclosed: &mut BTreeSet<String>,
     ) -> Result<Vec<Control>, Refusal> {
         let adds = matches!(op, ProtocolOp::AddRequest(_));
-        let deletes = matches!(op, ProtocolOp::DelRequest(_));
-        if let Some(o) = self.check_controls(
-            id,
-            controls,
-            &|k| match k {
-                ControlKind::ManageDsaIt | ControlKind::Assertion => true,
-                ControlKind::PreRead => !adds,
-                ControlKind::PostRead => !deletes,
-                _ => false,
-            },
-            tpl,
-        ) {
+        let kind = match op {
+            ProtocolOp::AddRequest(_) => ControlOp::Add,
+            ProtocolOp::DelRequest(_) => ControlOp::Delete,
+            ProtocolOp::ModifyDnRequest(_) => ControlOp::Rename,
+            _ => ControlOp::Modify,
+        };
+        if let Some(o) = self.check_controls(id, controls, kind, tpl) {
             return Err(Refusal {
                 situation: tpl.situation,
                 ..o.into()
@@ -1500,6 +1899,12 @@ impl Conn {
             ProtocolOp::ModifyRequest(_) if ndn.is_empty() => {
                 Some((Situation::ModifyRootDse, Outcome::UnwillingToPerform))
             }
+            ProtocolOp::ModifyDnRequest(_) if ndn.is_empty() => {
+                Some((Situation::RenameRootDse, Outcome::UnwillingToPerform))
+            }
+            ProtocolOp::AddRequest(_) if subschema(&ndn) => {
+                Some((Situation::AddSubschema, Outcome::EntryAlreadyExists))
+            }
             ProtocolOp::DelRequest(_) if subschema(&ndn) => {
                 Some((Situation::DeleteSubschema, Outcome::UnwillingToPerform))
             }
@@ -1530,6 +1935,7 @@ impl Conn {
         });
         let view = self.current_view();
         let view = view.as_ref();
+        let distinct = p.matching.attribute_options == AttributeOptions::Distinct;
         let limits = OverlayLimits {
             max_entries_per_principal: p.writes.max_entries_per_principal,
             max_bytes_per_principal: p.writes.max_bytes_per_principal,
@@ -1554,11 +1960,11 @@ impl Conn {
                     tpl.matched = Self::closest(store, view, &ndn);
                     return Err(Outcome::NoSuchObject.into());
                 }
-                if !self.may_write(schema, &ndn, None) {
-                    return Err(self.denied(Situation::AddDenied));
-                }
                 if exists {
                     return Err(Outcome::EntryAlreadyExists.into());
+                }
+                if !self.may_write(schema, &ndn, None) {
+                    return Err(self.denied(Situation::AddDenied));
                 }
                 if let Some(o) = refusal {
                     return Err(o.into());
@@ -1566,7 +1972,7 @@ impl Conn {
                 let mut entry = Entry {
                     dn: lossy(&a.dn).into(),
                     ndn: ndn.clone().into(),
-                    attributes: attributes_from(schema, &a.attributes),
+                    attributes: attributes_from(schema, &a.attributes, distinct),
                     token: None,
                 };
                 if let Ok(parsed) = Dn::parse(&a.dn)
@@ -1578,7 +1984,7 @@ impl Conn {
                     let requested: Vec<String> = a
                         .attributes
                         .iter()
-                        .map(|x| schema.canonical(&lossy(&x.name)))
+                        .map(|x| write_key(schema, &lossy(&x.name), distinct))
                         .collect();
                     if let Some(refusal) = self.schema_violation(schema, &entry, &requested) {
                         return Err(refusal);
@@ -1603,8 +2009,11 @@ impl Conn {
                     tpl.matched = Self::closest(store, view, &ndn);
                     return Err(Outcome::NoSuchObject.into());
                 }
-                if let Some(o) = self.assertion_outcome(controls, &e, eid) {
-                    return Err(o.into());
+                if let Some((o, situation)) = self.assertion_outcome(controls, &e, eid) {
+                    return Err(Refusal {
+                        situation,
+                        ..o.into()
+                    });
                 }
                 if let Some(o) = refusal {
                     return Err(o.into());
@@ -1636,8 +2045,11 @@ impl Conn {
                     tpl.matched = Self::closest(store, view, &ndn);
                     return Err(Outcome::NoSuchObject.into());
                 }
-                if let Some(o) = self.assertion_outcome(controls, &e, eid) {
-                    return Err(o.into());
+                if let Some((o, situation)) = self.assertion_outcome(controls, &e, eid) {
+                    return Err(Refusal {
+                        situation,
+                        ..o.into()
+                    });
                 }
                 if let Some(o) = refusal {
                     return Err(o.into());
@@ -1653,14 +2065,14 @@ impl Conn {
                 effect.before = Some(e.clone().into_owned());
                 let before = e.get(OBJECT_CLASS_KEY).cloned();
                 let mut next = e.into_owned();
-                apply_changes(
-                    schema,
-                    &mut next,
-                    &m.changes,
-                    checks,
-                    p.writes.replaced_attribute_last,
-                    p.writes.max_bytes_per_principal,
-                )?;
+                let rules = ChangeRules {
+                    strict: checks,
+                    permissive: self.operation.permissive,
+                    replaced_last: p.writes.replaced_attribute_last,
+                    max_bytes: p.writes.max_bytes_per_principal,
+                    distinct,
+                };
+                apply_changes(schema, &mut next, &m.changes, rules)?;
                 if checks {
                     if let Some((class, other)) =
                         structural_class_change(schema, before.as_ref(), next.get(OBJECT_CLASS_KEY))
@@ -1677,7 +2089,7 @@ impl Conn {
                     let requested: Vec<String> = m
                         .changes
                         .iter()
-                        .map(|c| schema.canonical(&lossy(&c.modification.name)))
+                        .map(|c| write_key(schema, &lossy(&c.modification.name), distinct))
                         .collect();
                     if let Some(refusal) = self.schema_violation(schema, &next, &requested) {
                         return Err(refusal);
@@ -1704,6 +2116,9 @@ impl Conn {
         let Some(overlay) = overlay else {
             return Err(Outcome::WriteRefused.into());
         };
+        if self.no_operation(controls) {
+            return Err(Refusal::new(Outcome::Success, Situation::NoOperation));
+        }
         let mut responses = Vec::new();
         if let Some(entry) = &effect.before {
             for r in reads.iter().filter(|r| !r.post) {
@@ -1793,6 +2208,13 @@ impl Conn {
         let ndn = schema
             .normalize_dn(&m.dn)
             .map_err(|_| Outcome::InvalidDnSyntax)?;
+        if p.writes.rename_access_first
+            && refusal.is_none()
+            && !self.may_write(schema, &ndn, None)
+            && Self::lookup_view(store, view, dn::split_first(&ndn).1).is_some()
+        {
+            return Err(self.denied(Situation::RenameDenied));
+        }
         let Some((e, eid)) = Self::lookup_view(store, view, &ndn) else {
             tpl.matched = Self::closest(store, view, &ndn);
             return Err(Outcome::NoSuchObject.into());
@@ -1801,8 +2223,11 @@ impl Conn {
             tpl.matched = Self::closest(store, view, &ndn);
             return Err(Outcome::NoSuchObject.into());
         }
-        if let Some(o) = self.assertion_outcome(controls, &e, eid) {
-            return Err(o.into());
+        if let Some((o, situation)) = self.assertion_outcome(controls, &e, eid) {
+            return Err(Refusal {
+                situation,
+                ..o.into()
+            });
         }
         if let Some(o) = refusal {
             return Err(o.into());
@@ -1847,9 +2272,9 @@ impl Conn {
         };
         let (parent_dn, parent_ndn): (Cow<'_, str>, String) = match &m.new_superior {
             Some(s) => {
-                let pn = schema
-                    .normalize_dn(s)
-                    .map_err(|_| Outcome::InvalidDnSyntax)?;
+                let pn = schema.normalize_dn(s).map_err(|_| {
+                    Refusal::new(Outcome::InvalidDnSyntax, Situation::NewSuperiorInvalid)
+                })?;
                 match Self::lookup_view(store, view, &pn) {
                     Some((pe, _)) => (Cow::Owned(pe.dn.to_string()), pn),
                     None => {
@@ -2011,15 +2436,10 @@ impl Conn {
             ..Tpl::default()
         };
         let spec = p.extended.iter().find(|s| s.oid == oid).cloned();
-        let kind_name = match spec.as_ref().map(|s| &s.kind) {
-            None => "unsupported",
-            Some(ExtendedKind::StartTls) => "start_tls",
-            Some(ExtendedKind::WhoAmI { .. }) => "who_am_i",
-            Some(ExtendedKind::PasswordModify { .. }) => "password_modify",
-            Some(ExtendedKind::Refuse { .. }) => "refused",
-            Some(ExtendedKind::Cancel) => "cancel",
-            Some(ExtendedKind::Static { .. }) => "static",
-        };
+        let kind_name = extended_kind_name(spec.as_ref());
+        // A password modify is captured as one whether or not it is looked at.
+        let is_password = kind_name == "password_modify" || oid == PASSWD_MODIFY_OID;
+        let mut password_recorded = false;
         let echo = match &spec {
             Some(s) => s.response_name,
             None => p.encoding.echo_unknown_extended_name,
@@ -2029,7 +2449,7 @@ impl Conn {
         let mut cancelled: Option<i64> = None;
         let mut intermediates: Vec<IntermediateSpec> = Vec::new();
         let outcome = 'o: {
-            if let Some(o) = self.check_controls(id, controls, &|_| false, &mut tpl) {
+            if let Some(o) = self.check_controls(id, controls, ControlOp::Extended, &mut tpl) {
                 break 'o o;
             }
             let Some(spec) = &spec else {
@@ -2071,6 +2491,10 @@ impl Conn {
                     let Some(v) = &value else {
                         break 'o Outcome::CancelMissingId;
                     };
+                    if v.is_empty() && self.enforces(Situation::CancelValueEmpty) {
+                        tpl.situation = Some(Situation::CancelValueEmpty);
+                        break 'o Outcome::ProtocolError;
+                    }
                     let Some(target) = super::persist::parse_cancel(v, &ctx) else {
                         tpl.situation = Some(Situation::CancelValueInvalid);
                         self.anomaly(
@@ -2084,6 +2508,9 @@ impl Conn {
                     };
                     if self.persist.iter().any(|x| x.message_id == target) {
                         cancelled = Some(target);
+                        Outcome::CancelSuccess
+                    } else if target == id && self.enforces(Situation::CancelSelf) {
+                        tpl.situation = Some(Situation::CancelSelf);
                         Outcome::CancelSuccess
                     } else {
                         Outcome::CancelNoSuchOperation
@@ -2113,44 +2540,37 @@ impl Conn {
                     generate,
                     other_users,
                     with_old_password,
+                    verify_old_password,
                 } => {
                     let ctx = DecodeCtx::new(p.limits.decode, p.tolerance);
                     let raw = value.as_ref().map(|v| v.0.as_slice()).unwrap_or_default();
                     let Some(pm) = parse_passwd_modify(raw, &ctx) else {
-                        self.anomaly(
-                            AnomalyKind::BadOperation,
-                            Some(id),
-                            "password modify value",
-                            Vec::new(),
-                            raw,
-                        );
                         break 'o Outcome::ProtocolError;
                     };
-                    let user_text = pm
+                    let user_target = pm
                         .user
                         .as_deref()
                         .map(lossy)
                         .or_else(|| self.identity.principal().map(str::to_owned));
-                    let (username, domain) = match user_text {
-                        Some(u) => {
-                            let (u, d) = split_name(&u);
-                            (Some(u), d)
-                        }
-                        None => (None, None),
-                    };
+                    let (username, domain) = self.password_user(&pm);
                     let h = Arc::clone(&self.h);
                     let other = pm.user.as_deref().is_some_and(|u| {
                         h.directory().schema().normalize_dn(u).ok() != self.bound_ndn
                     });
                     let mut generated: Option<String> = None;
-                    let refused = self.password_refusal(&pm, with_old_password.is_some());
+                    let old_verified = *verify_old_password
+                        && self
+                            .old_password_verified(&pm, user_target.as_deref())
+                            .await;
+                    let old_answered = with_old_password.is_some() && !old_verified;
+                    let refused = self.password_refusal(&pm, old_answered);
                     if let Some((_, situation)) = refused {
                         tpl.situation = situation;
                     }
                     let outcome = match (other_users, with_old_password) {
                         _ if refused.is_some() => refused.map_or(Outcome::ProtocolError, |r| r.0),
                         (Some(o), _) if other => *o,
-                        (_, Some(o)) if pm.old.is_some() => *o,
+                        (_, Some(o)) if pm.old.is_some() && !old_verified => *o,
                         _ if *accept && self.identity.principal().is_some() => {
                             if pm.new.is_none()
                                 && let Some(g) = generate
@@ -2172,21 +2592,28 @@ impl Conn {
                         }
                         _ => Outcome::PasswordModifyRefused,
                     };
+                    if outcome == Outcome::PasswordModifyAccepted {
+                        let ndn = match pm.user.as_deref() {
+                            Some(user) => self.account(user),
+                            None => self.bound_ndn.clone(),
+                        };
+                        let new = pm
+                            .new
+                            .clone()
+                            .or_else(|| generated.as_ref().map(|g| g.clone().into_bytes()));
+                        if let (Some(ndn), Some(new)) = (ndn, new) {
+                            self.remember_password(&ndn, vec![new], true);
+                        }
+                    }
+                    password_recorded = true;
+                    let new_password = self
+                        .take_new_password(id, pm.user.as_deref(), pm.new.as_deref())
+                        .or(generated.map(Octets::from));
                     self.emit(LdapEvent::PasswordModify {
                         message_id: id,
                         user_identity: pm.user.map(Octets),
-                        credential: CapturedCredential {
-                            mechanism: "ldap-password-modify".into(),
-                            username,
-                            domain,
-                            workstation: None,
-                            secret: pm
-                                .old
-                                .as_deref()
-                                .map(secret_of)
-                                .unwrap_or(CapturedSecret::None),
-                        },
-                        new_password: pm.new.map(Octets).or(generated.map(Octets::from)),
+                        credential: password_credential(username, domain, pm.old.as_deref()),
+                        new_password,
                         outcome,
                     });
                     outcome
@@ -2208,16 +2635,18 @@ impl Conn {
                 }
             }
         };
+        if is_password
+            && !password_recorded
+            && let Some(v) = &value
+        {
+            self.record_password_modify(id, v, outcome);
+        }
         let res = self.result(outcome, &tpl);
         self.emit(LdapEvent::Extended {
             message_id: id,
             oid: name.clone(),
             kind: kind_name.into(),
-            value: if kind_name == "password_modify" {
-                None
-            } else {
-                value.clone()
-            },
+            value: if is_password { None } else { value.clone() },
             outcome,
             result_code: res.code,
         });
@@ -2266,28 +2695,28 @@ impl Conn {
     async fn start_tls(&mut self, id: i64) -> Result<(), EndReason> {
         let action = self.p.start_tls.pipelined;
         // Bytes the client sent after the request, before seeing the response.
-        let mut pipelined: Vec<u8> = Vec::new();
-        for inc in self.queue.drain(..) {
-            match inc {
-                Incoming::Msg { raw, .. }
-                | Incoming::Bad { raw, .. }
-                | Incoming::Unframeable { raw, .. }
-                | Incoming::Wrapped { raw } => pipelined.extend_from_slice(&raw),
-            }
-        }
-        pipelined.append(&mut self.inbuf);
+        let (pipelined, held) = self.take_pipelined();
         let count = pipelined.len();
         if count > 0 {
+            let whole = self.holds(&pipelined) != Holds::Nothing;
+            let secret = self.record_dropped(held) || whole;
             self.anomaly(
                 AnomalyKind::StartTlsPipelined,
                 Some(id),
-                format!("{count} bytes before the TLS handshake"),
+                format!(
+                    "{count} bytes before the TLS handshake{}",
+                    if secret { " (withheld)" } else { "" }
+                ),
                 Vec::new(),
-                &pipelined,
+                if secret { &[] } else { &pipelined },
             );
             if action == PipelinedAction::Close {
                 return Err(EndReason::StartTlsPipelined);
             }
+        }
+        // No handshake with a client that is gone.
+        if self.gone() {
+            return Ok(());
         }
         let h = Arc::clone(&self.h);
         let Some(upgrader) = h.tls_upgrader() else {

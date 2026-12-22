@@ -134,6 +134,8 @@ pub enum KillStatus {
     Refused,
     /// The last fetch failed.
     Unreachable,
+    /// Applied, but not on disk: a restart would not know it.
+    Unsaved,
 }
 
 impl KillStatus {
@@ -145,6 +147,7 @@ impl KillStatus {
             KillStatus::Stale => "stale",
             KillStatus::Refused => "refused",
             KillStatus::Unreachable => "unreachable",
+            KillStatus::Unsaved => "unsaved",
         }
     }
 }
@@ -290,6 +293,8 @@ pub struct KillSwitches {
     behind: bool,
     too_large: bool,
     unsaved: bool,
+    /// Generation of the list in the state file (0: none).
+    stored: u64,
 }
 
 impl std::fmt::Debug for KillSwitches {
@@ -325,6 +330,7 @@ impl KillSwitches {
             behind: false,
             too_large: false,
             unsaved: false,
+            stored: 0,
         })
     }
 
@@ -372,6 +378,7 @@ impl KillSwitches {
             self.saved = issued;
             self.saved_age = ns(Duration::from_secs(stored.age_secs));
             self.newest = self.newest.max(list.generation);
+            self.stored = list.generation;
             self.full = Some(Full { list, raw });
         }
         Ok(())
@@ -596,6 +603,7 @@ impl KillSwitches {
         self.unsaved = result.is_err();
         if result.is_ok() {
             (self.saved, self.saved_age) = (heard, age);
+            self.stored = self.generation();
         }
         result.map_err(|e| ControlError::Stored(e.to_string()))
     }
@@ -610,7 +618,23 @@ impl KillSwitches {
         self.full.as_ref().map_or(0, |f| f.list.generation)
     }
 
-    /// What the next fetch reports.
+    /// What the next fetch tells the control plane: the generation and the status. While the
+    /// applied list is not stored, it is the generation that is, and never `applied`: the
+    /// control plane takes a sensor's credential away on that word, and a restart must not
+    /// undo what it was said to apply.
+    pub fn reported(&self, monotonic: Duration) -> (u64, KillStatus) {
+        let status = self.status(monotonic);
+        if !self.unsaved {
+            return (self.generation(), status);
+        }
+        let status = match status {
+            KillStatus::Applied => KillStatus::Unsaved,
+            other => other,
+        };
+        (self.stored, status)
+    }
+
+    /// How the applied list stands.
     pub fn status(&self, monotonic: Duration) -> KillStatus {
         match self.status {
             KillStatus::Applied if self.age(monotonic).is_none_or(|a| a > self.current_age) => {

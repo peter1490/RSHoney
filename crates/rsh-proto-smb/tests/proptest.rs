@@ -93,6 +93,211 @@ fn feed_with(persona: SmbPersona, input: &[u8]) {
     });
 }
 
+/// The illustrative persona with every file-server section of the captured one.
+fn file_server_persona() -> SmbPersona {
+    let captured: SmbPersona =
+        serde_yaml_ng::from_str(include_str!("fixtures/captured-samba-4.22.11/persona.yaml"))
+            .unwrap_or_else(|e| panic!("{e}"));
+    let mut p = persona();
+    p.files.byte_range_locks = captured.files.byte_range_locks;
+    p.files.create = captured.files.create;
+    p.files.query = captured.files.query;
+    p.files.alternate_name = captured.files.alternate_name;
+    p.files.notify = captured.files.notify;
+    p.files.search = captured.files.search;
+    p.files.set_info = captured.files.set_info;
+    p.ioctl.files = captured.ioctl.files;
+    p.ioctl.network_interface = captured.ioctl.network_interface;
+    p.tree.bare_share_names = true;
+    p.status.invalid_lock_range = captured.status.invalid_lock_range;
+    p.status.empty_search_pattern = captured.status.empty_search_pattern;
+    p.status.open_by_file_id = captured.status.open_by_file_id;
+    p
+}
+
+/// One request on an open handle: arbitrary bytes, made to reach past the first checks.
+#[derive(Clone, Debug)]
+struct OnHandle {
+    command: u16,
+    handle: usize,
+    code: u32,
+    kind: (u8, u8),
+    body: Vec<u8>,
+}
+
+fn on_handle() -> impl Strategy<Value = OnHandle> {
+    let command = prop_oneof![
+        Just(5u16),
+        Just(6),
+        Just(8),
+        Just(9),
+        Just(10),
+        Just(11),
+        Just(14),
+        Just(15),
+        Just(16),
+        Just(17),
+    ];
+    let code = prop_oneof![
+        Just(0x0009_00C0u32),
+        Just(0x0009_00C4),
+        Just(0x0009_40CF),
+        Just(0x0009_80C8),
+        Just(0x0014_0078),
+        Just(0x0014_40F2),
+        Just(0x0014_80F2),
+        Just(0x0014_01FC),
+    ];
+    let kind = prop_oneof![(Just(1u8), 0u8..72), (1u8..5, any::<u8>())];
+    let body = prop_oneof![
+        proptest::collection::vec(any::<u8>(), 0..160),
+        // Small numbers: lengths, offsets and counts that pass their checks.
+        proptest::collection::vec(prop_oneof![3 => Just(0u8), 1 => 0u8..8], 0..160),
+    ];
+    (command, 0usize..3, code, kind, body).prop_map(|(command, handle, code, kind, body)| {
+        OnHandle {
+            command,
+            handle,
+            code,
+            kind,
+            body,
+        }
+    })
+}
+
+/// `request` as a body on one of `handles`, with the resume key of the first where a copy
+/// wants one.
+fn body_on(request: &OnHandle, handles: &[[u8; 16]]) -> Vec<u8> {
+    let fid = handles[request.handle % handles.len()];
+    let tail = &request.body;
+    let mut b = vec![0u8; 0];
+    let put = |b: &mut Vec<u8>, at: usize, v: &[u8]| {
+        if b.len() < at + v.len() {
+            b.resize(at + v.len(), 0);
+        }
+        b[at..at + v.len()].copy_from_slice(v);
+    };
+    b.extend_from_slice(tail);
+    let structure: u16 = match request.command {
+        5 => 57,
+        6 => 24,
+        8 => 49,
+        9 => 49,
+        10 => 48,
+        11 => 57,
+        14 => 33,
+        15 => 32,
+        16 => 41,
+        _ => 33,
+    };
+    put(&mut b, 0, &structure.to_le_bytes());
+    match request.command {
+        5 => {
+            // A short name of a few letters, wherever the rest points.
+            put(&mut b, 44, &120u16.to_le_bytes());
+            put(&mut b, 46, &6u16.to_le_bytes());
+            put(&mut b, 56, &[b'a', 0, b'.', 0, b'b', 0]);
+        }
+        6 => put(&mut b, 8, &fid),
+        8 => put(&mut b, 16, &fid),
+        9 => {
+            put(&mut b, 2, &112u16.to_le_bytes());
+            let length = u32::try_from(b.len().saturating_sub(48)).unwrap_or(0);
+            put(&mut b, 4, &length.to_le_bytes());
+            put(&mut b, 16, &fid);
+        }
+        10 => put(&mut b, 8, &fid),
+        11 => {
+            put(&mut b, 4, &request.code.to_le_bytes());
+            let all = [0xFF; 16];
+            let target = if request.code == 0x0014_01FC {
+                all
+            } else {
+                fid
+            };
+            put(&mut b, 8, &target);
+            let input = u32::try_from(b.len().saturating_sub(56)).unwrap_or(0);
+            put(&mut b, 24, &120u32.to_le_bytes());
+            put(&mut b, 28, &input.to_le_bytes());
+            put(&mut b, 44, &65_536u32.to_le_bytes());
+            put(&mut b, 48, &1u32.to_le_bytes());
+            if matches!(request.code, 0x0014_40F2 | 0x0014_80F2) && input >= 24 {
+                put(&mut b, 56, &handles[0]);
+                put(&mut b, 72, &0x0014_0078u32.to_le_bytes());
+                put(&mut b, 76, &[0; 4]);
+                put(&mut b, 80, &1u32.to_le_bytes());
+            }
+        }
+        14 => {
+            put(&mut b, 2, &[request.kind.1 % 40, request.kind.0 & 0x13]);
+            put(&mut b, 8, &fid);
+            let length = u16::try_from(b.len().saturating_sub(32)).unwrap_or(0);
+            put(&mut b, 24, &96u16.to_le_bytes());
+            put(&mut b, 26, &length.to_le_bytes());
+            put(&mut b, 28, &4096u32.to_le_bytes());
+        }
+        15 => {
+            put(&mut b, 4, &4096u32.to_le_bytes());
+            put(&mut b, 8, &fid);
+        }
+        16 => {
+            put(&mut b, 2, &[request.kind.0, request.kind.1]);
+            put(&mut b, 24, &fid);
+        }
+        _ => {
+            put(&mut b, 2, &[request.kind.0, request.kind.1]);
+            let length = u32::try_from(b.len().saturating_sub(32)).unwrap_or(0);
+            put(&mut b, 4, &length.to_le_bytes());
+            put(&mut b, 8, &96u16.to_le_bytes());
+            put(&mut b, 16, &fid);
+        }
+    }
+    b
+}
+
+/// Sends `requests` on a session with a file, a second file and a directory open; the engine
+/// must still answer an `ECHO` at the end.
+fn feed_file_server(requests: &[OnHandle]) {
+    runtime().block_on(async {
+        let mut r = start_with(file_server_persona());
+        let c = &mut r.client;
+        c.negotiate(&[0x0202, 0x0210]).await;
+        assert_eq!(c.login(HONEY_USER, HONEY_PASS, None).await.status(), 0);
+        c.tree_connect("Public").await;
+        let mut handles = Vec::new();
+        for (name, disposition, options) in [("p.bin", 3, 0x40), ("q.bin", 3, 0x40), ("", 1, 1)] {
+            let body = Client::create_body(name, 0x0012_019F, disposition, options, &[]);
+            let answer = c.call(cmd::CREATE, &body).await;
+            assert_eq!(answer.status(), 0, "{name:?} opens");
+            handles.push(answer.file_id());
+        }
+        for request in requests {
+            let body = body_on(request, &handles);
+            let message = c.message(request.command, &body, false);
+            c.send_frame(&message).await;
+        }
+        let echo = c.message(cmd::ECHO, &Client::simple_body(4), false);
+        c.send_frame(&echo).await;
+        loop {
+            let Some((_, frame)) = c.recv_frame().await else {
+                break;
+            };
+            if split_compound(&frame)
+                .iter()
+                .any(|a| a.command() == cmd::ECHO)
+            {
+                break;
+            }
+        }
+        drop(r.client);
+        tokio::time::timeout(Duration::from_secs(20), r.task)
+            .await
+            .unwrap_or_else(|_| panic!("engine did not terminate"))
+            .unwrap_or_else(|e| panic!("engine panicked: {e}"))
+            .unwrap_or_else(|e| panic!("engine error: {e}"));
+    });
+}
+
 /// Records the bytes of a valid anonymous session that walks most commands.
 async fn anonymous_script() -> Vec<u8> {
     let mut r = start();
@@ -411,6 +616,13 @@ proptest! {
             input.extend_from_slice(&m);
         }
         feed(&input);
+    }
+
+    #[test]
+    fn requests_on_open_handles_never_panic(
+        requests in proptest::collection::vec(on_handle(), 1..24)
+    ) {
+        feed_file_server(&requests);
     }
 
     #[test]

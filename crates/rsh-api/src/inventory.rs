@@ -35,6 +35,7 @@ use crate::modules::detection::webhooks::WebhookSender;
 use crate::modules::exploits::exposure::ExposureCorrelator;
 use crate::modules::exploits::novelty::NoveltyQueue;
 use crate::modules::exploits::stats::ExploitStats;
+use crate::modules::fleet::delivery::{BundleLimits, BundleObjects};
 use crate::modules::fleet::health::{FleetTelemetry, HealthPolicy};
 use crate::modules::fleet::model::{KillSwitchNotifier, Signer};
 use crate::modules::fleet::state::FleetLocks;
@@ -136,40 +137,79 @@ pub const HANDOFFS: &[Handoff] = &[
         "rsh-workers/src/sinks/store/derived.rs",
         "get::<AlertDetails>",
     ),
-    // Not taken up yet.
-    unread("alert_rule", "rules for the alert engine"),
-    unread("suppression", "suppressions for the alert engine"),
-    unread("table:SuppressionRule", "suppressions, typed"),
-    unread("notification_route", "routes for the alert engine"),
-    unread("maintenance_window", "windows for the alert engine"),
-    unread(
+    read(
+        "persona",
+        "personas for the farm nodes (the signed node catalogue)",
+        "rsh-api/src/modules/fleet/delivery.rs",
+        "repo_of::<Persona>",
+    ),
+    read(
+        "profile_version",
+        "profile releases for the farm nodes (the signed node catalogue)",
+        "rsh-api/src/modules/fleet/delivery.rs",
+        "repo_of::<ProfileVersion>",
+    ),
+    read(
+        "placement",
+        "where honeytokens are planted, which the pipeline writes into their trips",
+        "rsh-workers/src/sinks/store/derived.rs",
+        "PLACEMENT_INDEX",
+    ),
+    read(
+        "generated_world",
+        "generated worlds for the farm nodes (the signed node catalogue)",
+        "rsh-api/src/modules/fleet/delivery.rs",
+        "Repository<GeneratedWorld>",
+    ),
+    read(
+        "alert_rule",
+        "rules for the alert engine",
+        "rsh-workers/src/console/mod.rs",
+        "collection(\"alert_rule\")",
+    ),
+    read(
+        "suppression",
+        "suppressions for the alert engine, through their typed table",
+        "rsh-workers/src/console/mod.rs",
+        "list::<SuppressionRule>",
+    ),
+    read(
+        "table:SuppressionRule",
+        "suppressions, typed",
+        "rsh-workers/src/console/mod.rs",
+        "list::<SuppressionRule>",
+    ),
+    read(
+        "notification_route",
+        "routes for the alert engine",
+        "rsh-workers/src/console/mod.rs",
+        "up_to(\"notification_route\"",
+    ),
+    read(
+        "maintenance_window",
+        "windows for the alert engine",
+        "rsh-workers/src/console/mod.rs",
+        "collection(\"maintenance_window\")",
+    ),
+    read(
         "known_scanner",
-        "scanners; this API's response guard reads them, the pipeline reads its own files",
+        "scanners, for this API's response guard and the pipeline's stages",
+        "rsh-workers/src/console/mod.rs",
+        "list(\"known_scanner\")",
     ),
-    unread(
+    read(
         "allow_entry",
-        "the allow-list; this API applies it to what it serves, the pipeline's publisher \
-         reads its own file",
+        "the allow-list, for what this API serves and what the pipeline publishes",
+        "rsh-workers/src/console/mod.rs",
+        "list(\"allow_entry\")",
     ),
-    unread("persona", "personas for the nodes"),
     unread("table:PersonaRow", "personas, typed"),
-    unread("profile_version", "profile releases for the nodes"),
     unread("table:ProfileRow", "profile releases, typed"),
     unread("table:DecoyRow", "decoys, typed"),
     unread("table:SensorRow", "sensors, typed"),
     unread("table:DesiredStateDoc", "published states, typed"),
     unread("table:IntegrationRow", "integrations, typed"),
     unread("integration_record", "settings of the tools to connect to"),
-    unread("corpus_set", "traffic for the fidelity lab"),
-    unread(
-        "gate_override",
-        "fidelity gate overrides for the release pipeline",
-    ),
-    unread(
-        "placement",
-        "where honeytokens are planted, for the pipeline",
-    ),
-    unread("generated_world", "world content for the nodes"),
     unread(
         "estate_exposure",
         "whether we run what a vulnerability affects and how many assets are exposed, for \
@@ -237,8 +277,8 @@ capabilities! {
     AUDIT_FORWARDING = "audit_forwarding":
         "no audit forwarder is configured on this server; the audit log would not be sent";
     LIVE_ALERT_CONFIG = "live_alert_config":
-        "nothing on this server applies the console's alert configuration to the alert engine, \
-         which reads its own files; nothing was stored";
+        "this server has no documents shared with the workers, so nothing says the alert engine \
+         would apply this; nothing was stored";
     WEBHOOKS = "webhooks":
         "webhook delivery is not configured on this server; nothing would be sent";
     NOTIFICATIONS = "notifications":
@@ -308,6 +348,8 @@ pub const REFUSALS: &[(Capability, &[Refusal])] = &[
             all("getFidelityScorecard"),
             all("getProfileDiff"),
             all("replayMiss"),
+            // Also refused, like a replay, while no lab worker is registered.
+            all("createProfileLabJob"),
         ],
     ),
     (
@@ -482,6 +524,7 @@ pub fn classify(id: TypeId) -> Option<PortClass> {
     table! { id:
         // Computed from the state repositories, or plain configuration with safe defaults.
         Builtin => [
+            BundleLimits,
             dyn OpsecInventory,
             dyn PublicationEngine,
             dyn AllowList,
@@ -502,6 +545,7 @@ pub fn classify(id: TypeId) -> Option<PortClass> {
         ],
         // Nothing useful, or nothing safe, happens without an adapter.
         Required => [
+            BundleObjects,
             dyn AuditLog,
             dyn SessionStore,
             dyn ObjectStore,

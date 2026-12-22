@@ -1084,3 +1084,137 @@ async fn hostile_frames_close_the_connection() {
     r.client.send_frame(&m).await;
     assert!(r.client.recv_frame().await.is_none());
 }
+
+/// Client side of SMB 3.x encryption for the tests (RustCrypto AES-GCM / AES-CCM).
+fn seal(cipher: u16, key: &[u8; 16], nonce: &[u8; 16], sid: u64, plain: &[u8]) -> Vec<u8> {
+    use aes_gcm::aead::inout::InOutBuf;
+    use aes_gcm::aead::{KeyInit, Nonce};
+    use aes_gcm::{AeadInOut, Aes128Gcm};
+    type Ccm = ccm::Ccm<aes::Aes128, ccm::consts::U16, ccm::consts::U11>;
+    let n = if cipher == 1 { 11 } else { 12 };
+    let mut t = b"\xfdSMB".to_vec();
+    t.extend_from_slice(&[0u8; 16]);
+    let mut field = [0u8; 16];
+    field[..n].copy_from_slice(&nonce[..n]);
+    t.extend_from_slice(&field);
+    t.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+    t.extend_from_slice(&0u16.to_le_bytes());
+    t.extend_from_slice(&1u16.to_le_bytes());
+    t.extend_from_slice(&sid.to_le_bytes());
+    let aad = t[20..52].to_vec();
+    let mut buf = plain.to_vec();
+    let tag = if cipher == 1 {
+        let c = Ccm::new_from_slice(key).unwrap_or_else(|_| panic!("key"));
+        let n = Nonce::<Ccm>::try_from(&field[..11]).unwrap_or_else(|_| panic!("nonce"));
+        c.encrypt_inout_detached(&n, &aad, InOutBuf::from(&mut buf[..]))
+            .unwrap_or_else(|_| panic!("seal"))
+            .to_vec()
+    } else {
+        let c = Aes128Gcm::new_from_slice(key).unwrap_or_else(|_| panic!("key"));
+        let n = Nonce::<Aes128Gcm>::try_from(&field[..12]).unwrap_or_else(|_| panic!("nonce"));
+        c.encrypt_inout_detached(&n, &aad, InOutBuf::from(&mut buf[..]))
+            .unwrap_or_else(|_| panic!("seal"))
+            .to_vec()
+    };
+    t[4..20].copy_from_slice(&tag);
+    t.extend_from_slice(&buf);
+    t
+}
+
+fn open_sealed(cipher: u16, key: &[u8; 16], msg: &[u8]) -> Option<Vec<u8>> {
+    use aes_gcm::aead::inout::InOutBuf;
+    use aes_gcm::aead::{KeyInit, Nonce, Tag};
+    use aes_gcm::{AeadInOut, Aes128Gcm};
+    type Ccm = ccm::Ccm<aes::Aes128, ccm::consts::U16, ccm::consts::U11>;
+    let aad = msg.get(20..52)?.to_vec();
+    let mut buf = msg.get(52..)?.to_vec();
+    let ok = if cipher == 1 {
+        let c = Ccm::new_from_slice(key).ok()?;
+        let n = Nonce::<Ccm>::try_from(&msg[20..31]).ok()?;
+        let tag = Tag::<Ccm>::try_from(&msg[4..20]).ok()?;
+        c.decrypt_inout_detached(&n, &aad, InOutBuf::from(&mut buf[..]), &tag)
+            .is_ok()
+    } else {
+        let c = Aes128Gcm::new_from_slice(key).ok()?;
+        let n = Nonce::<Aes128Gcm>::try_from(&msg[20..32]).ok()?;
+        let tag = Tag::<Aes128Gcm>::try_from(&msg[4..20]).ok()?;
+        c.decrypt_inout_detached(&n, &aad, InOutBuf::from(&mut buf[..]), &tag)
+            .is_ok()
+    };
+    ok.then_some(buf)
+}
+
+/// SMB 3.1.1 encryption: a request in a transform message is decrypted with the
+/// client-to-server key, answered in a transform message under the server-to-client key (not
+/// signed), and a message that fails authentication closes the connection.
+async fn encrypted_session(cipher: u16) {
+    let mut r = start();
+    let mut contexts = Client::std_contexts();
+    contexts[1] = (
+        2,
+        [1u16, cipher]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
+    );
+    let neg_body = Client::negotiate_body(&[0x0311], [0x23; 16], &contexts);
+    let m = r.client.message(cmd::NEGOTIATE, &neg_body, false);
+    let mut h = [0u8; 64];
+    sha512_chain(&mut h, &m);
+    r.client.send_frame(&m).await;
+    let neg = r.client.recv().await.remove(0);
+    sha512_chain(&mut h, &neg.raw);
+    r.client.dialect = 0x0311;
+    let ss = r.client.login(HONEY_USER, HONEY_PASS, Some(h)).await;
+    assert_eq!(ss.status(), 0);
+    // Keys use the session's pre-authentication hash (up to the final request).
+    let preauth = r
+        .client
+        .session_preauth
+        .unwrap_or_else(|| panic!("session preauth"));
+    let c2s = kdf(&HONEY_KEY, b"SMBC2SCipherKey\0", &preauth);
+    let s2c = kdf(&HONEY_KEY, b"SMBS2CCipherKey\0", &preauth);
+    let sid = r.client.session_id;
+
+    let plain = r.client.message(
+        cmd::TREE_CONNECT,
+        &Client::tree_connect_body("\\\\FS-STORE-012\\Finance"),
+        false,
+    );
+    let sealed = seal(cipher, &c2s, &[0x5A; 16], sid, &plain);
+    r.client.send_frame(&sealed).await;
+    let (_, resp) = r
+        .client
+        .recv_frame()
+        .await
+        .unwrap_or_else(|| panic!("encrypted response"));
+    assert_eq!(&resp[..4], b"\xfdSMB", "response is a transform message");
+    assert_eq!(le64(&resp, 44), sid);
+    assert_eq!(le32(&resp, 36) as usize, resp.len() - 52);
+    let inner = open_sealed(cipher, &s2c, &resp).unwrap_or_else(|| panic!("decrypts"));
+    assert_eq!(&inner[..4], b"\xfeSMB");
+    assert_eq!(le32(&inner, 8), 0, "tree connect succeeds");
+    assert_eq!(
+        le32(&inner, 16) & 0x8,
+        0,
+        "encrypted responses are not signed"
+    );
+
+    // A tampered message closes the connection.
+    let plain = r.client.message(cmd::ECHO, &Client::simple_body(4), false);
+    let mut sealed = seal(cipher, &c2s, &[0x5B; 16], sid, &plain);
+    let last = sealed.len() - 1;
+    sealed[last] ^= 1;
+    r.client.send_frame(&sealed).await;
+    assert!(r.client.recv_frame().await.is_none(), "connection closed");
+}
+
+#[tokio::test]
+async fn encryption_aes_128_gcm() {
+    encrypted_session(2).await;
+}
+
+#[tokio::test]
+async fn encryption_aes_128_ccm() {
+    encrypted_session(1).await;
+}

@@ -27,7 +27,7 @@ use rsh_core::{ExposureClass, Severity};
 use rsh_store::StoreError;
 use rsh_store::state::model::{
     Actor, ActorLink, Alert, AlertStatus, Campaign, CampaignStatus, Feed, Honeytoken, Indicator,
-    ObjectKind, ObjectRecord, Tlp, TokenState, TokenTrip, kind as model,
+    ObjectKind, ObjectRecord, Setting, Tlp, TokenState, TokenTrip, kind as model,
 };
 use rsh_store::state::{
     AlertDetails, Cond, Entity, FindingRow, ListQuery, SessionRow, SourceLinkRow, SqlValue,
@@ -39,16 +39,64 @@ use serde_json::{Value, json};
 use super::docs::{DocKind, DocMode, DocOutcome, DocStore};
 use super::ids::{derived_id, micros};
 use super::mapping::{
-    ActorSpec, AlertSpec, CLUSTER_REVISION_TAG, CampaignSpec, DocPut, FeedRef, IndicatorSpec,
-    LinkSpec, MAX_TAGS, ObjectSpec, Projection, TripSpec, doc_of, projections,
+    ActorSpec, AlertSpec, CLUSTER_REVISION_TAG, CampaignSpec, CampaignStateSpec, DocPut, FeedRef,
+    IndicatorSpec, LinkSpec, MAX_TAGS, ObjectSpec, Projection, TripSpec, doc_of, projections,
 };
-use crate::records::Derived;
+use crate::records::{Derived, PlacementInfo};
 use crate::sinks::{DerivedStore, SinkError, SinkPolicy};
+
+/// Key prefix of the rows where the API lists a token's placements, `placement-of/<token
+/// uuid>` in `settings` (`rsh-api`, `backend/projections.rs`).
+const PLACEMENT_INDEX: &str = "placement-of/";
+
+/// The placements of a token, as the API indexes them (no token value).
+#[derive(Debug, Serialize, Deserialize)]
+struct Placed {
+    placements: Vec<PlacedOn>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PlacedOn {
+    placement_id: String,
+    decoy_id: Option<String>,
+    location: String,
+    method: String,
+    session_id: Option<String>,
+}
+
+/// Writes into a trip's detail where its token was planted: every placement under `placed`,
+/// and `planted` (decoy, location) only when there is exactly one, so that the trip never
+/// guesses which copy of the value was used.
+fn name_placement(detail: &mut Value, token: &str, placed: &Placed) {
+    let Value::Object(map) = detail else {
+        return;
+    };
+    map.insert("placed".into(), json!(placed));
+    if map.get("planted").is_some_and(|p| !p.is_null()) || placed.truncated {
+        return;
+    }
+    if let [one] = placed.placements.as_slice() {
+        map.insert(
+            "planted".into(),
+            json!(PlacementInfo {
+                honeytoken_id: Some(token.to_owned()),
+                decoy_id: one.decoy_id.clone(),
+                session_id: one.session_id.clone(),
+                planted_in: Some(one.location.clone()),
+                campaign: None,
+            }),
+        );
+    }
+}
 
 /// Read-merge-write attempts on a row before reporting contention (retryable).
 const ROW_ATTEMPTS: usize = 8;
 /// `CloseReason::Superseded` as a row holds it.
 const SUPERSEDED: &str = "superseded";
+/// Most links of one campaign looked through when its membership is replaced.
+const MAX_CAMPAIGN_LINKS: usize = 16_384;
 /// Most entries in each in-memory lookup cache (cleared when full).
 const CACHE_ENTRIES: usize = 50_000;
 
@@ -267,6 +315,19 @@ impl StoreDerivedSink {
                 Projection::TokenTrip(s) => self.trip(s).await,
                 Projection::Actor(s) => self.actor(s).await.map(|(_, o)| o),
                 Projection::Campaign(s) => self.campaign(s).await,
+                Projection::CampaignState(s) => self.campaign_state(s).await,
+                Projection::CampaignAbsorbed(name) => {
+                    let nobody = BTreeMap::new();
+                    self.drop_campaign_links(name, &nobody, true)
+                        .await
+                        .map(|(removed, _)| {
+                            if removed {
+                                RowOutcome::Written
+                            } else {
+                                RowOutcome::Unchanged
+                            }
+                        })
+                }
                 Projection::ActorLink(s) => self.link(s).await,
                 Projection::Object(s) => self.object(s).await,
                 Projection::Session(r) => self.session_row(r).await,
@@ -1026,6 +1087,24 @@ impl StoreDerivedSink {
         })
     }
 
+    /// Where the API says `token` was planted; `None` when it lists nothing (or nothing
+    /// readable, which is logged and does not hold the trip back).
+    async fn placed(&self, token: Id<core::Honeytoken>) -> Result<Option<Placed>, StoreError> {
+        let key = format!("{PLACEMENT_INDEX}{}", token.uuid());
+        let q = ListQuery::new(1).when(Cond::Eq("key".into(), SqlValue::Text(key)));
+        let Some(row) = self.state.list::<Setting>(&q).await?.items.pop() else {
+            return Ok(None);
+        };
+        match serde_json::from_value::<Placed>(row.record.value) {
+            Ok(p) if !p.placements.is_empty() => Ok(Some(p)),
+            Ok(_) => Ok(None),
+            Err(e) => {
+                tracing::warn!(token = %token, error = %e, "placement index does not read");
+                Ok(None)
+            }
+        }
+    }
+
     async fn trip(&self, s: &TripSpec) -> Result<RowOutcome, StoreError> {
         let token = match s.token {
             Some(id) => self.state.get::<Honeytoken>(id).await?,
@@ -1045,13 +1124,17 @@ impl StoreDerivedSink {
         };
         let mut outcome = RowOutcome::Unchanged;
         if self.state.get::<TokenTrip>(id).await?.is_none() {
+            let mut detail = s.detail.clone();
+            if let Some(placed) = self.placed(token_id).await? {
+                name_placement(&mut detail, &token_id.to_string(), &placed);
+            }
             let row = TokenTrip {
                 id,
                 token_id,
                 tripped_at,
                 source_ip: s.source_ip,
                 event_key: s.event_key.clone(),
-                detail: s.detail.clone(),
+                detail,
             };
             match self.state.create(self.actor_name(), &row).await {
                 Ok(_) => outcome = RowOutcome::Written,
@@ -1234,6 +1317,160 @@ impl StoreDerivedSink {
         Err(contention("campaigns"))
     }
 
+    /// Makes a campaign's row and membership what `s` says: a split moves actors out of a
+    /// campaign and into another with no event of their own.
+    async fn campaign_state(&self, s: &CampaignStateSpec) -> Result<RowOutcome, StoreError> {
+        let mut outcome = self
+            .campaign(&CampaignSpec {
+                name: s.name.clone(),
+                status: None,
+                first_seen: s.first_seen,
+                last_seen: s.last_seen,
+                tags: Vec::new(),
+            })
+            .await?;
+        if matches!(outcome, RowOutcome::Skipped) {
+            return Ok(outcome);
+        }
+        let by_name =
+            ListQuery::new(1).when(Cond::Eq("name".into(), SqlValue::Text(s.name.clone())));
+        let mut done = false;
+        for _ in 0..ROW_ATTEMPTS {
+            let found = self.state.list::<Campaign>(&by_name).await?;
+            let Some(cur) = found.items.into_iter().next() else {
+                return Ok(RowOutcome::Skipped);
+            };
+            let mut n = cur.record.clone();
+            n.first_seen = micros(s.first_seen);
+            n.last_seen = micros(s.last_seen);
+            n.tags.retain(|t| !is_theme_tag(t));
+            n.tags = merge_tags(&n.tags, &s.themes);
+            // An analyst's `closed` stands.
+            if n.status != CampaignStatus::Closed {
+                n.status = if s.ongoing {
+                    CampaignStatus::Active
+                } else {
+                    CampaignStatus::Dormant
+                };
+            }
+            if n == cur.record {
+                done = true;
+                break;
+            }
+            match self
+                .state
+                .update(self.actor_name(), &n, cur.meta.revision)
+                .await
+            {
+                Ok(_) => {
+                    outcome = RowOutcome::Written;
+                    done = true;
+                    break;
+                }
+                Err(StoreError::Conflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if !done {
+            return Err(contention("campaigns"));
+        }
+
+        let mut wanted = BTreeMap::new();
+        for (actor, role) in &s.members {
+            // Only an actor nothing has stored yet is created: a split is no activity of
+            // its actors.
+            let id = match self.actor_of(actor).await? {
+                Some(id) => Some(id),
+                None => {
+                    self.actor(&ActorSpec {
+                        cluster: actor.clone(),
+                        at: s.at,
+                        tags: Vec::new(),
+                    })
+                    .await?
+                    .0
+                }
+            };
+            if let Some(id) = id {
+                wanted.insert(id, (actor.as_str(), role.as_str()));
+            }
+        }
+        let (removed, kept) = self
+            .drop_campaign_links(&s.name, &wanted, s.complete)
+            .await?;
+        if removed {
+            outcome = RowOutcome::Written;
+        }
+        for (actor, (cluster, role)) in wanted {
+            if kept.contains(&actor) {
+                continue;
+            }
+            let link = LinkSpec {
+                actor: cluster.to_owned(),
+                at: s.at,
+                target_kind: "campaign",
+                target: s.name.clone(),
+                relation: role.to_owned(),
+                confidence: 1.0,
+                evidence: s.evidence.clone(),
+            };
+            // The row exists: the link alone is written, so that the actor's dates stay.
+            let written = self.actor_link(actor, &link).await?;
+            if matches!(written, RowOutcome::Written) {
+                outcome = written;
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Removes the `actor_links` of campaign `name` that `wanted` (actor → cluster identifier
+    /// and role) does not account for; unless `complete`, those of actors it does not name
+    /// stay. Answers whether any was removed, and the wanted actors already linked as said.
+    async fn drop_campaign_links(
+        &self,
+        name: &str,
+        wanted: &BTreeMap<Id<core::Actor>, (&str, &str)>,
+        complete: bool,
+    ) -> Result<(bool, HashSet<Id<core::Actor>>), StoreError> {
+        let mut query = ListQuery::new(self.state.limits().max_list_rows.max(1))
+            .when(Cond::Eq(
+                "target_kind".into(),
+                SqlValue::Text("campaign".into()),
+            ))
+            .when(Cond::Eq("target".into(), SqlValue::Text(name.to_owned())));
+        let mut stored = Vec::new();
+        loop {
+            let page = self.state.list::<ActorLink>(&query).await?;
+            stored.extend(page.items);
+            match page.next {
+                Some(next) if stored.len() < MAX_CAMPAIGN_LINKS => query.after = Some(next),
+                _ => break,
+            }
+        }
+        let (mut removed, mut kept) = (false, HashSet::new());
+        for l in stored {
+            let actor = l.record.actor_id;
+            let stays = match wanted.get(&actor) {
+                Some((_, role)) => *role == l.record.relation,
+                None => !complete,
+            };
+            if stays {
+                kept.insert(actor);
+                continue;
+            }
+            match self
+                .state
+                .delete::<ActorLink>(self.actor_name(), l.record.id, l.meta.revision)
+                .await
+            {
+                // Already gone: a replay, or another writer.
+                Ok(_) | Err(StoreError::NotFound { .. }) => removed = true,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((removed, kept))
+    }
+
     async fn link(&self, s: &LinkSpec) -> Result<RowOutcome, StoreError> {
         let (actor, _) = self
             .actor(&ActorSpec {
@@ -1245,6 +1482,15 @@ impl StoreDerivedSink {
         let Some(actor) = actor else {
             return Ok(RowOutcome::Skipped);
         };
+        self.actor_link(actor, s).await
+    }
+
+    /// The link row of `s`, on an actor row that exists.
+    async fn actor_link(
+        &self,
+        actor: Id<core::Actor>,
+        s: &LinkSpec,
+    ) -> Result<RowOutcome, StoreError> {
         let at = micros(s.at);
         let Some(id) = derived_id::<model::ActorLink>(
             at.unix_millis(),
@@ -1409,6 +1655,13 @@ fn max_severity(a: Option<Severity>, b: Option<Severity>) -> Option<Severity> {
         (x, None) => x,
         (None, y) => y,
     }
+}
+
+/// Whether a campaign tag is one of its themes.
+fn is_theme_tag(t: &str) -> bool {
+    ["vuln:", "payload_family:", "artifact:"]
+        .iter()
+        .any(|p| t.starts_with(p))
 }
 
 fn contention(table: &str) -> StoreError {
@@ -1774,5 +2027,78 @@ mod tests {
             .unwrap();
         let again = state.list::<TokenTrip>(&ListQuery::new(10)).await.unwrap();
         assert_eq!(again.items.len(), 1);
+    }
+
+    /// The API lists where a token was planted (`placement-of/<token uuid>`): the trip names
+    /// the decoy and the file when there is one place, and only lists them when there are two.
+    #[tokio::test]
+    async fn a_trip_names_where_its_token_was_planted() {
+        let env: Arc<dyn Env> = Arc::new(TestEnv::new(1_797_000_000, 9));
+        let state: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new(env.clone()));
+        let docs = DocStore::new(
+            Arc::new(MemoryCasActorStateStore::new(env.clone())),
+            4,
+            DocRetention::default(),
+        );
+        let sink = StoreDerivedSink::new(
+            docs,
+            state.clone(),
+            DerivedMappingConfig::default(),
+            crate::sinks::SinkPolicy::default(),
+        );
+        let placed = |ids: &[&str]| {
+            json!({"placements": ids.iter().map(|d| json!({
+                "placement_id": format!("plc_{d}"),
+                "decoy_id": format!("dcy_{d}"),
+                "location": format!("/srv/{d}/.env"),
+                "method": "planted",
+                "session_id": null,
+            })).collect::<Vec<_>>()})
+        };
+        let mut rows = Vec::new();
+        for (n, ids) in [(11u32, &["one"][..]), (12, &["a", "b"][..])] {
+            let token = Honeytoken {
+                id: Id::generate(env.as_ref()),
+                kind: "illustrative-demo-api-key".into(),
+                label: "demo".into(),
+                decoy_id: None,
+                placement: Some(format!("minter:{n}")),
+                fingerprint: format!("fp-{n}"),
+                state: TokenState::Planted,
+            };
+            state.create("test", &token).await.unwrap();
+            let index = Setting {
+                id: Id::generate(env.as_ref()),
+                key: format!("{PLACEMENT_INDEX}{}", token.id.uuid()),
+                value: placed(ids),
+            };
+            state.create("test", &index).await.unwrap();
+            rows.push(token.id);
+        }
+        sink.write(&[
+            trip("illustrative-demo-api-key", 11, 1),
+            trip("illustrative-demo-api-key", 12, 2),
+        ])
+        .await
+        .unwrap();
+        let trips = state
+            .list::<TokenTrip>(&ListQuery::new(10))
+            .await
+            .unwrap()
+            .items;
+        let of = |id| {
+            trips
+                .iter()
+                .find(|t| t.record.token_id == id)
+                .map(|t| t.record.detail.clone())
+                .unwrap()
+        };
+        let one = of(rows[0]);
+        assert_eq!(one["planted"]["decoy_id"], json!("dcy_one"));
+        assert_eq!(one["planted"]["planted_in"], json!("/srv/one/.env"));
+        assert_eq!(one["placed"]["placements"][0]["method"], json!("planted"));
+        let two = of(rows[1]);
+        assert!(two["planted"].is_null(), "never a guess: {two}");
+        assert_eq!(two["placed"]["placements"].as_array().unwrap().len(), 2);
     }
 }

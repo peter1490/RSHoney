@@ -12,8 +12,8 @@ use std::time::Duration;
 use common::*;
 use proptest::prelude::*;
 use rsh_base::{
-    AuthDecision, AuthPolicy, BoxFuture, CapturedCredential, ConnInfo, Env, MessageProtection,
-    SecurityContext, TestEnv,
+    AuthDecision, AuthPolicy, BoxFuture, CapturedCredential, CapturedSecret, ConnInfo, Env,
+    MessageProtection, SecurityContext, TestEnv,
 };
 use rsh_proto_ldap::msg::{BindAuth, BindRequest, decode_message, encode_minimal};
 use rsh_proto_ldap::{
@@ -349,6 +349,59 @@ async fn plain_requests_before_the_first_buffer_are_served_plain() {
     assert!(w.wrapped);
 }
 
+/// Behind a layer too, what was sent is recorded when a request ends the connection, and
+/// when it ends inside one.
+#[tokio::test]
+async fn passwords_behind_the_end_of_a_layered_connection_are_recorded() {
+    for cut in [false, true] {
+        let s = Setup::new("alpha");
+        let mut w = start(&s);
+        assert_eq!(
+            w.bind("alice", "Alice-Pass-1", PLAIN_FLAGS | SIGN | SEAL)
+                .await,
+            0
+        );
+        let mut both = w.message(ProtocolOp::UnbindRequest);
+        both.extend(w.message(simple_bind(ALICE, "Zq9xK4wVu7Rn2TbE")));
+        let mut last = w.message(simple_bind(ALICE, "Mh3pY8dLs5Cj1Gf6"));
+        // Cut short: the last byte of the password is never sent.
+        if cut {
+            last.pop();
+        }
+        // Two requests in one buffer, one in the next.
+        let mut bytes = w.buffer(&both);
+        bytes.extend(w.buffer(&last));
+        w.write(&bytes).await;
+        while w.more().await {}
+
+        let events = s.recorder.events();
+        for secret in ["Zq9xK4wVu7Rn2TbE", "Mh3pY8dLs5Cj1Gf"] {
+            let holding = events
+                .iter()
+                .filter_map(|e| match e {
+                    LdapEvent::Bind(b) => b.credential.as_ref(),
+                    LdapEvent::PasswordWrite { credential, .. } => Some(credential),
+                    _ => None,
+                })
+                .filter(|c| {
+                    let bytes: &[u8] = match &c.secret {
+                        CapturedSecret::Plaintext { password } => password.as_bytes(),
+                        CapturedSecret::PlaintextBytes { password } => password,
+                        _ => &[],
+                    };
+                    bytes.windows(secret.len()).any(|w| w == secret.as_bytes())
+                })
+                .count();
+            assert_eq!(holding, 1, "cut {cut}: {secret} in {events:?}");
+        }
+        for (_, raw) in anomalies(&s) {
+            for start in [b"Zq9xK4wV", b"Mh3pY8dL"] {
+                assert!(!raw.windows(8).any(|w| w == start), "cut {cut}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_token_that_does_not_verify_ends_the_connection() {
     for damage in [
@@ -426,7 +479,7 @@ port = int(sys.argv[1])
 real = socket.getaddrinfo
 socket.getaddrinfo = lambda h, p, *a, **k: real(h, port if p == 389 else p, *a, **k)
 from impacket.ldap import ldap, ldapasn1
-c = ldap.LDAPConnection("ldap://127.0.0.1", "dc=corp,dc=example")
+c = ldap.LDAPConnection(sys.argv[2], "dc=corp,dc=example")
 c.login("alice", "Alice-Pass-1", "CORP")
 print("bound")
 for f in ("(uid=bob)", "(&(objectClass=*)(uid=carol))", "(|(uid=bob)(uid=carol))"):
@@ -469,8 +522,10 @@ async fn impacket_sealed_and_signed_sessions() {
     });
     let name = format!("rsh-proto-ldap-impacket-sasl-{}", std::process::id());
     let run = tokio::process::Command::new("docker")
-        .args(["run", "--rm", "--name", &name, "--network", "host"])
+        .args(["run", "--rm", "--name", &name])
+        .args(DOCKER_NET)
         .args(["--memory", "256m", IMAGE, "-c", CLIENT, &port])
+        .arg(format!("ldap://{DOCKER_HOST}"))
         .kill_on_drop(true)
         .output();
     let Ok(out) = tokio::time::timeout(Duration::from_secs(60), run).await else {
@@ -642,13 +697,13 @@ async fn notifications_are_not_held_back() {
     let mut s = Setup::new("alpha");
     let mut p = (*s.persona).clone();
     p.controls.retain(|c| c.oid != PSEARCH);
-    p.controls.push(rsh_proto_ldap::persona::ControlSpec {
-        oid: PSEARCH.into(),
-        kind: rsh_proto_ldap::persona::ControlKind::PersistentSearch {
+    p.controls.push(rsh_proto_ldap::persona::ControlSpec::new(
+        PSEARCH,
+        rsh_proto_ldap::persona::ControlKind::PersistentSearch {
             ecn_oid: None,
             max_per_connection: 1,
         },
-    });
+    ));
     s.persona = Arc::new(p);
     let mut w = start(&s);
     let sealed = PLAIN_FLAGS | SIGN | SEAL;
