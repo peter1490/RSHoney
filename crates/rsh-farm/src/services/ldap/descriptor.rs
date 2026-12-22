@@ -85,6 +85,12 @@ pub struct AccountMapping {
     /// (`uid`, `sAMAccountName`). Absent: DN binds match no account.
     #[serde(default)]
     pub dn_attribute: Option<String>,
+    /// DNs that name an account without being entries of the directory (a server's
+    /// configured administrator, such as OpenLDAP's `rootdn`), DN → account name. They are
+    /// compared as the directory normalises DNs. Keys and values may use `{{fact}}`
+    /// placeholders.
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
     /// Domains as clients write them (`CORP` in `CORP\alice`, `corp.example` in
     /// `alice@corp.example`; case-insensitive) → the account domain in the persona (empty:
     /// accounts without a domain). Keys and values may use `{{fact}}` placeholders. A domain

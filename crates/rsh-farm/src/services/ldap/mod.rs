@@ -176,6 +176,11 @@ fn prepare(ctx: &DecoyContext<'_>) -> Result<Built, String> {
         let what = format!("{KIND}/{name} accounts.domains");
         domains.insert(substitute(&what, k, &facts)?, substitute(&what, v, &facts)?);
     }
+    let mut names = BTreeMap::new();
+    for (k, v) in &descriptor.accounts.names {
+        let what = format!("{KIND}/{name} accounts.names");
+        names.insert(substitute(&what, k, &facts)?, substitute(&what, v, &facts)?);
+    }
     if let Some(attr) = &descriptor.accounts.dn_attribute
         && !directory.schema().is_known(attr)
     {
@@ -187,6 +192,7 @@ fn prepare(ctx: &DecoyContext<'_>) -> Result<Built, String> {
         ctx.auth.clone(),
         directory.clone(),
         descriptor.accounts.dn_attribute.clone(),
+        &names,
         &domains,
     ));
     let telemetry = Arc::new(Telemetry {

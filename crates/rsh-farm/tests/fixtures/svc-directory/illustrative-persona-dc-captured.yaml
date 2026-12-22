@@ -1,0 +1,52 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative decoy persona for the farm's replay of the OpenLDAP 2.6.10 capture: the lab
+# accounts the reference was recorded with (the capture's own lab values). Host facts are
+# invented; nothing here was observed.
+persona: dc-01
+host:
+  hostname: ldap
+  fqdn: ldap.northwind-trading.example
+  dns_domain: northwind-trading.example
+os:
+  family: linux
+  name: Illustrative Directory Server
+  version: "1.0"
+timezone: UTC
+install_date: 2025-11-02T10:00:00Z
+last_boot: 2026-02-27T08:00:00Z
+certificates:
+  - id: ldap
+    template: illustrative-chain-rsa
+    subject_cn: ldap.northwind-trading.example
+    subject_alt_names: [ldap.northwind-trading.example, localhost]
+    not_before: 2026-01-01T00:00:00Z
+    not_after: 2030-01-01T00:00:00Z
+accounts:
+  - username: admin
+    password: "LabAdmin-2026"
+    role: administrator
+    honey: true
+    services: [ldap]
+  - username: jsmith
+    password: "Northwind2026!"
+    role: user
+    honey: true
+    services: [ldap]
+  - username: mlopez
+    password: "Welcome123"
+    role: user
+    honey: true
+    services: [ldap]
+  - username: dpatel
+    password: "P@ssw0rd-IT"
+    role: user
+    honey: true
+    services: [ldap]
+  - username: svc-backup
+    password: "backup-2019"
+    role: service
+    honey: true
+    services: [ldap]
+facts:
+  directory:
+    site: Default-Site-Example
