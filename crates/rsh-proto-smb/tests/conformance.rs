@@ -13,8 +13,8 @@ use common::*;
 use rsh_base::{BoxFuture, ConnInfo, TestEnv};
 use rsh_proto_smb::persona::{ContextRule, NoCommon, Smb1Fallback, Smb1Legacy};
 use rsh_proto_smb::{
-    AnomalyKind, BasicHandler, CachingScope, FileMeta, FsError, MemFs, OpenId, OpenIntent,
-    SmbEvent, SmbFilesystem, SmbPath, SmbPersona, serve_connection,
+    AnomalyKind, BasicHandler, CachingScope, FileMeta, FsError, LockRange, MemFs, OpenId,
+    OpenIntent, SmbEvent, SmbFilesystem, SmbPath, SmbPersona, serve_connection,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -790,6 +790,22 @@ async fn smb1_byte_range_locks_are_answered() {
     let range = [1, 0, 0, 0, 0, 0, 4, 0, 0, 0];
     let rsp = s.call(c, smb1::LOCKING, &words(fid, 0, 0, 1), &range).await;
     assert_eq!((status(&rsp), rsp[32], rsp[33]), (0, 2, 0xFF));
+    // Nothing is kept, and what was asked is reported: unlocks first, then locks.
+    let two = [range, [1, 0, 8, 0, 0, 0, 2, 0, 0, 0]].concat();
+    let rsp = s.call(c, smb1::LOCKING, &words(fid, 1, 1, 1), &two).await;
+    assert_eq!(status(&rsp), 0);
+    let wanted = |offset, length, flags| LockRange {
+        offset,
+        length,
+        flags,
+    };
+    assert_eq!(
+        lock_events(&r.events),
+        [
+            (1, vec![wanted(0, 4, 2)], 0),
+            (2, vec![wanted(0, 4, 4), wanted(8, 2, 1)], 0),
+        ]
+    );
     // More ranges announced than sent.
     let rsp = s.call(c, smb1::LOCKING, &words(fid, 0, 0, 5), &range).await;
     assert_eq!(status(&rsp), INVALID_PARAMETER);
@@ -2188,8 +2204,9 @@ async fn a_lease_follows_its_file_to_a_new_name() {
 }
 
 /// The time to acknowledge a break runs out for a holder whose next request is always there
-/// already, too.
-#[tokio::test]
+/// already, too. The clock is paused: it moves only when everything waits on it, so the
+/// outcome does not depend on how busy the machine is.
+#[tokio::test(start_paused = true)]
 async fn a_busy_holder_does_not_outlive_its_break() {
     let fs = Handles {
         delay: Duration::from_millis(100),
@@ -2201,12 +2218,18 @@ async fn a_busy_holder_does_not_outlive_its_break() {
     let mut a = c.pop().unwrap();
     let (_, held) = open_oplock(&mut a, BATCH).await;
     let other = a.open("a.txt", READ_ACCESS, 0x40).await.file_id();
+    // The break is out, and its time runs.
+    let create = create_shared(0, ALL_ACCESS, SHARE_ALL);
+    let id = send(&mut b, cmd::CREATE, &create).await;
+    let async_id = pending(&mut b, id).await;
+    notification(&mut a).await;
+    // All of them are there before the first is served, and serving them takes longer than
+    // the holder has: there is no moment at which only the timer could end its wait.
     for _ in 0..8 {
         send(&mut a, cmd::READ, &Client::read_body(other, 0, 1)).await;
     }
     let ack = send(&mut a, OPLOCK_BREAK, &oplock_ack(LEVEL_II, held)).await;
-    let (_, r) = settled(&mut b, &create_shared(0, ALL_ACCESS, SHARE_ALL)).await;
-    assert_eq!(r.status(), 0);
+    assert_eq!(finished(&mut b, id, async_id).await.status(), 0);
     let late = loop {
         let r = one(&mut a).await;
         if r.message_id() == ack {
@@ -2487,4 +2510,292 @@ async fn a_write_during_a_lease_break_breaks_the_rest() {
     assert_eq!(new_state(&notification(&mut a).await), 0);
     let r = finished(&mut c, id, async_id).await;
     assert_eq!(r.status(), SHARING_VIOLATION);
+}
+
+/// The persona of these tests with what the captured reference serves of byte-range locks,
+/// control codes and change notifications.
+fn serving() -> SmbPersona {
+    let captured: SmbPersona =
+        serde_yaml_ng::from_str(include_str!("fixtures/captured-samba-4.22.11/persona.yaml"))
+            .unwrap_or_else(|e| panic!("{e}"));
+    let mut p = overlay_persona();
+    p.files.byte_range_locks = captured.files.byte_range_locks;
+    p.files.notify = captured.files.notify;
+    p.ioctl.files = captured.ioctl.files;
+    p.status.invalid_lock_range = captured.status.invalid_lock_range;
+    p
+}
+
+const LOCK_EXCLUSIVE: u32 = 0x02;
+const LOCK_UNLOCK: u32 = 0x04;
+const LOCK_NOW: u32 = 0x10;
+const LOCK_NOT_GRANTED: u32 = 0xC000_0055;
+const NOTIFY_ENUM_DIR: u32 = 0x0000_010C;
+
+fn lock_body(id: [u8; 16], ranges: &[(u64, u64, u32)]) -> Vec<u8> {
+    let mut b = 48u16.to_le_bytes().to_vec();
+    b.extend((ranges.len() as u16).to_le_bytes());
+    b.extend([0; 4]);
+    b.extend(id);
+    for (offset, length, flags) in ranges {
+        b.extend(offset.to_le_bytes());
+        b.extend(length.to_le_bytes());
+        b.extend(flags.to_le_bytes());
+        b.extend([0; 4]);
+    }
+    b
+}
+
+/// The interim answer of a request that waits; returns its `AsyncId`.
+async fn waits(c: &mut Client, command: u16, message_id: u64) -> u64 {
+    let r = one(c).await;
+    assert_eq!(
+        (r.command(), r.status(), r.message_id()),
+        (command, PENDING, message_id)
+    );
+    le64(&r.raw, 32)
+}
+
+fn lock_events(events: &Events) -> Vec<(u32, Vec<LockRange>, u32)> {
+    events
+        .lock()
+        .iter()
+        .filter_map(|e| match e {
+            SmbEvent::Lock {
+                elements,
+                ranges,
+                status,
+                ..
+            } => Some((*elements, ranges.clone(), *status)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_resume_key_names_an_open_of_its_own_session_only() {
+    let fs = MemFs::new(t(1_700_000_000), 0x1000).with_writes(1 << 20);
+    fs.add_file("src.bin", b"secret payroll".to_vec(), t(1))
+        .unwrap();
+    let mut c = clients_on(Arc::new(fs), serving(), None, 1, Arc::default()).await;
+    let mut c = c.pop().unwrap();
+    let src = c.open("src.bin", ALL_ACCESS, 0).await.file_id();
+    let r = c
+        .call(cmd::IOCTL, &Client::ioctl_body(src, 0x0014_0078, &[], 32))
+        .await;
+    assert_eq!(r.status(), 0);
+    let mut chunk = r.ioctl_output()[..24].to_vec();
+    chunk.extend(1u32.to_le_bytes());
+    chunk.extend([0; 4]);
+    chunk.extend([0; 16]);
+    chunk.extend(14u32.to_le_bytes());
+    chunk.extend([0; 4]);
+    let copy = async |c: &mut Client, name: &str| {
+        let mut body = Client::create_body(name, ALL_ACCESS, OPEN_IF, 0, &[]);
+        body[3] = 0;
+        let to = c.call(cmd::CREATE, &body).await;
+        assert_eq!(to.status(), 0);
+        let body = Client::ioctl_body(to.file_id(), 0x0014_40F2, &chunk, 12);
+        c.call(cmd::IOCTL, &body).await.status()
+    };
+    // Another session of the same connection, with a tree of its own.
+    let first = (c.session_id, c.tree_id, c.sign);
+    (c.session_id, c.sign) = (0, None);
+    c.login(HONEY_USER, HONEY_PASS, None).await;
+    c.tree_connect("Public").await;
+    assert_ne!(c.session_id, first.0);
+    assert_eq!(copy(&mut c, "stolen.bin").await, NAME_NOT_FOUND);
+    // The key is good where it was made.
+    (c.session_id, c.tree_id, c.sign) = first;
+    assert_eq!(copy(&mut c, "own.bin").await, 0);
+}
+
+#[tokio::test]
+async fn a_lock_that_stops_waiting_leaves_no_trace_in_its_scope() {
+    for ending in ["cancel", "grant", "close"] {
+        let scope = Arc::new(CachingScope::new());
+        let events = Events::default();
+        let mut c = clients_on(
+            writable_public(),
+            serving(),
+            Some(scope.clone()),
+            2,
+            events.clone(),
+        )
+        .await;
+        let mut b = c.pop().unwrap();
+        let mut a = c.pop().unwrap();
+        let held = a.open("f.bin", ALL_ACCESS, 0).await;
+        assert_eq!(held.status(), NAME_NOT_FOUND);
+        let body = Client::create_body("f.bin", ALL_ACCESS, OPEN_IF, 0, &[]);
+        let fa = a.call(cmd::CREATE, &body).await.file_id();
+        let fb = b.call(cmd::CREATE, &body).await.file_id();
+        let range = |flags| [(0, 10, flags)];
+        let r = a
+            .call(cmd::LOCK, &lock_body(fa, &range(LOCK_EXCLUSIVE | LOCK_NOW)))
+            .await;
+        assert_eq!(r.status(), 0);
+        let id = send(&mut b, cmd::LOCK, &lock_body(fb, &range(LOCK_EXCLUSIVE))).await;
+        let async_id = waits(&mut b, cmd::LOCK, id).await;
+        assert_eq!(scope.locked_files(), 1);
+        let unlock = lock_body(fa, &range(LOCK_UNLOCK));
+        let ended = match ending {
+            "cancel" => {
+                let mut m = b.message(cmd::CANCEL, &Client::simple_body(4), false);
+                m[16..20].copy_from_slice(&FLAG_ASYNC.to_le_bytes());
+                m[24..32].copy_from_slice(&id.to_le_bytes());
+                m[32..40].copy_from_slice(&async_id.to_le_bytes());
+                b.sign_message(&mut m);
+                b.send_frame(&m).await;
+                let done = one(&mut b).await;
+                assert_eq!(a.call(cmd::LOCK, &unlock).await.status(), 0);
+                done
+            }
+            "grant" => {
+                assert_eq!(a.call(cmd::LOCK, &unlock).await.status(), 0);
+                let done = one(&mut b).await;
+                let r = b.call(cmd::LOCK, &lock_body(fb, &range(LOCK_UNLOCK))).await;
+                assert_eq!(r.status(), 0);
+                done
+            }
+            _ => {
+                // The close answers, and the waiting request with it, in either order.
+                let close = send(&mut b, cmd::CLOSE, &Client::close_body(fb, 0)).await;
+                let mut both = vec![one(&mut b).await, one(&mut b).await];
+                both.retain(|r| r.message_id() != close);
+                assert_eq!(a.call(cmd::LOCK, &unlock).await.status(), 0);
+                both.remove(0)
+            }
+        };
+        assert_eq!((ended.message_id(), ended.command()), (id, cmd::LOCK));
+        assert_eq!(scope.locked_files(), 0, "{ending}");
+        // One event a request, the waiting one with its final status.
+        let statuses: Vec<u32> = lock_events(&events).iter().map(|e| e.2).collect();
+        let expected = match ending {
+            "cancel" => vec![0, CANCELLED, 0],
+            "grant" => vec![0, 0, 0, 0],
+            _ => vec![0, ended.status(), 0],
+        };
+        let mut sorted = statuses.clone();
+        sorted.sort_unstable();
+        let mut wanted = expected.clone();
+        wanted.sort_unstable();
+        assert_eq!(sorted, wanted, "{ending}: {statuses:x?}");
+    }
+}
+
+#[tokio::test]
+async fn a_lock_request_is_reported_with_a_bounded_list_of_its_ranges() {
+    let mut persona = serving();
+    persona.limits.max_event_bytes = 2 * size_of::<LockRange>() as u32;
+    let scope = Arc::new(CachingScope::new());
+    let events = Events::default();
+    let mut c = clients_on(writable_public(), persona, Some(scope), 2, events.clone()).await;
+    let mut b = c.pop().unwrap();
+    let mut a = c.pop().unwrap();
+    let body = Client::create_body("f.bin", ALL_ACCESS, OPEN_IF, 0, &[]);
+    let fa = a.call(cmd::CREATE, &body).await.file_id();
+    let fb = b.call(cmd::CREATE, &body).await.file_id();
+    let now = LOCK_EXCLUSIVE | LOCK_NOW;
+    let three = [(0, 1, now), (10, 1, now), (20, 1, now)];
+    assert_eq!(a.call(cmd::LOCK, &lock_body(fa, &three)).await.status(), 0);
+    let r = b.call(cmd::LOCK, &lock_body(fb, &[(20, 1, now)])).await;
+    assert_eq!(r.status(), LOCK_NOT_GRANTED);
+    let kept = |r: &[(u64, u64, u32)]| -> Vec<LockRange> {
+        r.iter()
+            .map(|&(offset, length, flags)| LockRange {
+                offset,
+                length,
+                flags,
+            })
+            .collect()
+    };
+    assert_eq!(
+        lock_events(&events),
+        [
+            (3, kept(&three[..2]), 0),
+            (1, kept(&[(20, 1, now)]), LOCK_NOT_GRANTED),
+        ]
+    );
+    // A request that still waits when its connection goes is reported too.
+    let id = send(&mut b, cmd::LOCK, &lock_body(fb, &[(0, 1, LOCK_EXCLUSIVE)])).await;
+    waits(&mut b, cmd::LOCK, id).await;
+    drop(b);
+    for _ in 0..100 {
+        if lock_events(&events).len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        lock_events(&events).last(),
+        Some(&(1, kept(&[(0, 1, LOCK_EXCLUSIVE)]), CANCELLED))
+    );
+}
+
+#[tokio::test]
+async fn a_watch_holds_no_more_bytes_than_it_may() {
+    let mut persona = serving();
+    persona.limits.max_notify_bytes_per_watch = 200;
+    for (name, lost) in [("short".to_owned(), false), ("n".repeat(200), true)] {
+        let mut c = clients_on(writable_public(), persona.clone(), None, 1, Arc::default()).await;
+        let mut c = c.pop().unwrap();
+        let body = Client::create_body("", ALL_ACCESS, 1, DIRECTORY_FILE, &[]);
+        let root = c.call(cmd::CREATE, &body).await.file_id();
+        let mut watch = vec![32, 0, 1, 0, 0, 16, 0, 0];
+        watch.extend(root);
+        watch.extend(0x17Fu32.to_le_bytes());
+        watch.extend([0; 4]);
+        let id = send(&mut c, cmd::CHANGE_NOTIFY, &watch).await;
+        waits(&mut c, cmd::CHANGE_NOTIFY, id).await;
+        let body = Client::create_body(&name, ALL_ACCESS, OPEN_IF, 0, &[]);
+        let create = send(&mut c, cmd::CREATE, &body).await;
+        let mut answers = vec![one(&mut c).await, one(&mut c).await];
+        answers.retain(|r| r.message_id() != create);
+        assert_eq!(answers[0].message_id(), id);
+        assert_eq!(answers[0].status(), if lost { NOTIFY_ENUM_DIR } else { 0 });
+    }
+}
+
+#[tokio::test]
+async fn zeroing_is_bounded_and_its_range_recorded() {
+    let fs = MemFs::new(t(1_700_000_000), 0x1000).with_writes(1 << 20);
+    fs.add_file("data.bin", vec![b'x'; 4096], t(1)).unwrap();
+    let mut persona = serving();
+    persona.limits.max_zero_bytes = 1000;
+    let events = Events::default();
+    let mut c = clients_on(Arc::new(fs), persona, None, 1, events.clone()).await;
+    let mut c = c.pop().unwrap();
+    let file = c.open("data.bin", ALL_ACCESS, 0).await.file_id();
+    // Too much inside the file; a little; and far past the end, where only the file counts.
+    let ranges = [(0, 2000), (0, 500), (4000, 1 << 40)];
+    let mut statuses = Vec::new();
+    for (from, beyond) in ranges {
+        let input = [u64::to_le_bytes(from), u64::to_le_bytes(beyond)].concat();
+        let body = Client::ioctl_body(file, 0x0009_80C8, &input, 0);
+        statuses.push(c.call(cmd::IOCTL, &body).await.status());
+    }
+    assert_eq!(statuses, [INSUFFICIENT_RESOURCES, 0, 0]);
+    let recorded: Vec<_> = events
+        .lock()
+        .iter()
+        .filter_map(|e| match e {
+            SmbEvent::FileModify {
+                operation,
+                offset,
+                length,
+                status,
+                ..
+            } if operation == "set_zero_data" => Some((*offset, *length, *status)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            (Some(0), Some(2000), INSUFFICIENT_RESOURCES),
+            (Some(0), Some(500), 0),
+            (Some(4000), Some((1 << 40) - 4000), 0),
+        ]
+    );
 }

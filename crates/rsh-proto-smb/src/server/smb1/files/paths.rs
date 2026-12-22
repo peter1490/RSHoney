@@ -12,7 +12,7 @@ use crate::fs::{
 };
 use crate::persona::{Smb1FilesPersona, Smb1Legacy};
 use crate::server::file::{BasicError, access, holds_entries, parse_basic_info, range_is_valid};
-use crate::server::path::{Pattern, names_stream, parse_create_name};
+use crate::server::path::{Pattern, names_stream, parse_create_name, within};
 use crate::server::smb1::{error_reply, smb1_header};
 use crate::server::{Conn, Target, file_key, nt};
 use crate::smb2::info::file_class;
@@ -141,7 +141,8 @@ impl Conn {
             }
             _ => (first.clone(), None),
         };
-        let path = match parse_create_name(&checked) {
+        let limits = self.persona.files.path_limits;
+        let path = match within(parse_create_name(&checked), limits) {
             Ok(path) => path,
             Err(e) => {
                 self.anomaly(
@@ -191,7 +192,7 @@ impl Conn {
             }
             _ => {
                 let second = relative(names.get(1).map_or("", String::as_str)).to_owned();
-                let status = match parse_create_name(&second) {
+                let status = match within(parse_create_name(&second), limits) {
                     // Renaming by pattern is not served.
                     _ if has_wildcard(&first) || has_wildcard(&second) => st.object_name_invalid,
                     Err(e) => self.name_status(e),
@@ -225,6 +226,8 @@ impl Conn {
             path: change.path,
             operation: change.operation.into(),
             target: change.target,
+            offset: None,
+            length: None,
             accepted: change.status == nt::SUCCESS,
             status: change.status,
         });
@@ -456,8 +459,9 @@ impl Conn {
                     None => st.invalid_parameter,
                     Some((replace, name)) => {
                         target = Some(name.clone());
-                        match parse_create_name(relative(&name)) {
-                            Err(_) => st.object_name_invalid,
+                        let limits = self.persona.files.path_limits;
+                        match within(parse_create_name(relative(&name)), limits) {
+                            Err(e) => self.name_status(e),
                             Ok(_) if granted & access::DELETE == 0 => st.access_denied,
                             Ok(_) if !writable => st.write_refused,
                             // Renaming a stream is not served.
@@ -507,6 +511,8 @@ impl Conn {
             path: path.to_string(),
             operation: operation.into(),
             target,
+            offset: None,
+            length: None,
             accepted: status == nt::SUCCESS,
             status,
         });
@@ -526,7 +532,8 @@ impl Conn {
             return Err(st.invalid_parameter);
         };
         let name = smb_string(c.params.get(6..).unwrap_or(&[]), c.unicode);
-        let path = match parse_create_name(relative(&name)) {
+        let limits = self.persona.files.path_limits;
+        let path = match within(parse_create_name(relative(&name)), limits) {
             Ok(path) => path,
             Err(e) => return Err(self.name_status(e)),
         };
@@ -556,6 +563,8 @@ impl Conn {
             path: path.to_string(),
             operation: operation.into(),
             target: None,
+            offset: None,
+            length: None,
             accepted: status == nt::SUCCESS,
             status,
         });

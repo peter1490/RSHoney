@@ -7,16 +7,21 @@ use std::time::Duration;
 use super::oplock::{Arbitration, Newcomer};
 use super::path::{
     NameError, Pattern, names_stream, names_unnamed_stream, parse_create_name,
-    parse_create_name_with, renamed_stream, without_stream,
+    parse_create_name_with, renamed_stream, resolve_create_name, within, without_stream,
 };
 use super::{
     Conn, Enumeration, FsOpen, Open, PendingNotify, PendingRead, Reply, Request, Target, file_key,
     nt,
 };
 use crate::events::{AnomalyKind, SessionKind, SessionPrincipal, SmbEvent};
-use crate::fs::{FileMeta, FsError, OpenId, OpenIntent, SmbFilesystem, SmbPath, StreamInfo};
+use crate::fs::{
+    ATTR_DIRECTORY, ATTR_READONLY, BasicInfo, FileMeta, FsError, OpenId, OpenIntent, SmbFilesystem,
+    SmbPath, StreamInfo,
+};
 use crate::host::{Role, ServiceStart};
-use crate::persona::{PipePersona, PipeService, ShareKind, StatusTable};
+use crate::persona::{
+    CreatePersona, PipePersona, PipeService, QueryPersona, ShareKind, StatusTable, VolumePersona,
+};
 use crate::rpc::{HostCtx, RpcCaller, RpcNote, RpcPipe};
 use crate::scope::Sharing;
 use crate::smb2::info::{self, FileInfoCtx};
@@ -56,36 +61,6 @@ const OPT_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 const OPT_DELETE_ON_CLOSE: u32 = 0x0000_1000;
 const OPT_OPEN_BY_FILE_ID: u32 = 0x0000_2000;
 
-/// `SMB2_LOCKFLAG_*`.
-const LOCK_SHARED: u32 = 0x01;
-const LOCK_EXCLUSIVE: u32 = 0x02;
-const LOCK_UNLOCK: u32 = 0x04;
-const LOCK_FAIL_IMMEDIATELY: u32 = 0x10;
-
-/// What is wrong with the parameters of a `LOCK`, if anything (MS-SMB2 3.3.5.14).
-fn check_locks(st: &StatusTable, locks: &[msg::LockElement], range: u32) -> Result<(), u32> {
-    let Some(first) = locks.first() else {
-        return Err(st.invalid_parameter);
-    };
-    let unlocks = first.2 & LOCK_UNLOCK != 0;
-    for (offset, length, flags) in locks {
-        let allowed = if unlocks {
-            *flags == LOCK_UNLOCK
-        } else {
-            let kind = flags & !LOCK_FAIL_IMMEDIATELY;
-            (kind == LOCK_SHARED || kind == LOCK_EXCLUSIVE)
-                && (locks.len() == 1 || flags & LOCK_FAIL_IMMEDIATELY != 0)
-        };
-        if !allowed {
-            return Err(st.invalid_parameter);
-        }
-        if *length > 0 && offset.checked_add(length - 1).is_none() {
-            return Err(range);
-        }
-    }
-    Ok(())
-}
-
 /// Create actions.
 const ACTION_SUPERSEDED: u32 = 0;
 const ACTION_OPENED: u32 = 1;
@@ -113,6 +88,9 @@ pub(crate) fn range_is_valid(offset: u64, length: usize) -> bool {
 const INFO_FILE: u8 = 1;
 const INFO_FILESYSTEM: u8 = 2;
 const INFO_SECURITY: u8 = 3;
+const INFO_QUOTA: u8 = 4;
+/// `SE_DACL_PROTECTED`, in the high byte of a descriptor's control word.
+const SD_DACL_PROTECTED: u8 = 0x10;
 
 /// Maps generic rights to specific file rights.
 pub(crate) fn map_generic(a: u32) -> u32 {
@@ -226,6 +204,174 @@ pub(crate) fn parse_basic_info(
     })
 }
 
+/// File information of class `class`, or the status that answers instead.
+fn file_answer(
+    st: &StatusTable,
+    rules: Option<&QueryPersona>,
+    class: u8,
+    ctx: &FileInfoCtx<'_>,
+) -> Result<(Vec<u8>, usize), u32> {
+    use info::file_class as f;
+    let mut minimum = None;
+    let served = match rules {
+        Some(r) => {
+            if let Some(mask) = r.file_class_access.get(&class)
+                && ctx.granted_access & mask == 0
+            {
+                return Err(st.access_denied);
+            }
+            if let Some(status) = r.file_class_status.get(&class) {
+                return Err(*status);
+            }
+            minimum = r.file_class_minimum.get(&class).copied();
+            match class {
+                f::NAME => r.name_information,
+                f::DISPOSITION | f::ALLOCATION | f::END_OF_FILE => r.set_classes_readable,
+                _ => true,
+            }
+        }
+        None => !matches!(
+            class,
+            f::NAME | f::DISPOSITION | f::ALLOCATION | f::END_OF_FILE
+        ),
+    };
+    let (data, fixed) = served
+        .then(|| info::file_info(class, ctx))
+        .flatten()
+        .ok_or(st.invalid_info_class)?;
+    Ok((data, minimum.map_or(fixed, |m| m as usize)))
+}
+
+/// File-system information of class `class`, or the status that answers instead.
+fn fs_answer(
+    st: &StatusTable,
+    rules: Option<&QueryPersona>,
+    class: u8,
+    volume: &VolumePersona,
+    share: &str,
+) -> Result<(Vec<u8>, usize), u32> {
+    if let Some(status) = rules.and_then(|r| r.fs_class_status.get(&class)) {
+        return Err(*status);
+    }
+    let served = class != info::fs_class::LABEL || rules.is_some_and(|r| r.label_information);
+    let (data, fixed) = served
+        .then(|| info::fs_info(class, volume, share))
+        .flatten()
+        .ok_or(st.invalid_info_class)?;
+    let minimum = rules.and_then(|r| r.fs_class_minimum.get(&class));
+    Ok((data, minimum.map_or(fixed, |m| *m as usize)))
+}
+
+/// `path` with its last component spelt as the filesystem keeps it.
+fn on_disk(path: &SmbPath, name: &str) -> SmbPath {
+    if path.name().eq_ignore_ascii_case(name) && !path.is_root() {
+        path.parent().join(name)
+    } else {
+        path.clone()
+    }
+}
+
+/// The status of a name that does not parse.
+fn name_status(e: NameError, st: &StatusTable) -> u32 {
+    match e {
+        NameError::InvalidParameter => st.invalid_parameter,
+        NameError::PathNotFound => st.object_path_not_found,
+        NameError::NameInvalid => st.object_name_invalid,
+        NameError::SyntaxBad => st.object_path_syntax_bad,
+        NameError::StreamNotFound => st.object_name_not_found,
+    }
+}
+
+/// Whether a `SET_INFO` buffer of file class `class` cannot hold what the class needs.
+fn short_set_buffer(class: u8, data: &[u8]) -> bool {
+    let needs = match class {
+        info::file_class::DISPOSITION => 1,
+        info::file_class::POSITION | info::file_class::END_OF_FILE => 8,
+        info::file_class::ALLOCATION => 8,
+        info::file_class::MODE => 4,
+        _ => return false,
+    };
+    // FILE_WRITE_THROUGH, SEQUENTIAL_ONLY, NO_INTERMEDIATE_BUFFERING, both synchronous I/O
+    // forms and DELETE_ON_CLOSE are the modes there are (MS-FSA 2.1.5.15.6).
+    data.len() < needs
+        || (class == info::file_class::MODE
+            && crate::wire::le_u32(data, 0).is_some_and(|m| m & !0x103E != 0))
+}
+
+fn is_utf16(b: &[u8]) -> bool {
+    let units = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+    char::decode_utf16(units).all(|c| c.is_ok())
+}
+
+fn is_read_only_file(m: &FileMeta) -> bool {
+    !m.is_directory && m.attributes & ATTR_READONLY != 0
+}
+
+/// The status of a `CREATE` that is wrong whatever it names.
+fn refused_request(r: &CreatePersona, c: &msg::CreateReq, invalid: u32) -> Option<u32> {
+    let directory = c.options & OPT_DIRECTORY_FILE != 0;
+    let replaces = matches!(
+        c.disposition,
+        disposition::SUPERSEDE | disposition::OVERWRITE | disposition::OVERWRITE_IF
+    );
+    let bad_context = r.strict_contexts
+        && c.contexts.iter().any(|(name, data)| match name.as_slice() {
+            n if n.len() < 4 => true,
+            b"RqLs" => data.len() != 32 && data.len() != 52,
+            b"DHnQ" => data.len() != 16,
+            b"AlSi" => data.len() != 8,
+            _ => false,
+        });
+    if bad_context {
+        Some(invalid)
+    } else if c.impersonation_level > r.max_impersonation_level {
+        Some(r.bad_impersonation_level)
+    } else if c.options & r.refused_options != 0
+        || c.disposition > disposition::OVERWRITE_IF
+        || (r.refuse_directory_replace
+            && directory
+            && (c.options & OPT_NON_DIRECTORY_FILE != 0 || replaces))
+    {
+        Some(invalid)
+    } else {
+        None
+    }
+}
+
+/// The status of a `CREATE` that the attributes of what it names refuse.
+fn refused_on(
+    r: &CreatePersona,
+    meta: &FileMeta,
+    c: &msg::CreateReq,
+    explicit: u32,
+    access_denied: u32,
+) -> Option<u32> {
+    let replaces = matches!(
+        c.disposition,
+        disposition::SUPERSEDE | disposition::OVERWRITE | disposition::OVERWRITE_IF
+    );
+    if is_read_only_file(meta) {
+        if explicit & r.read_only_denies != 0 {
+            return Some(access_denied);
+        }
+        if c.options & OPT_DELETE_ON_CLOSE != 0 {
+            return Some(r.cannot_delete);
+        }
+    }
+    (replaces && meta.attributes & r.replace_must_repeat & !c.file_attributes != 0)
+        .then_some(access_denied)
+}
+
+/// The attributes of a file or directory that a `CREATE` asking for `requested` makes.
+fn stored_attributes(r: &CreatePersona, requested: u32, directory: bool) -> u32 {
+    let kept = requested & r.kept_attributes;
+    if directory {
+        kept | ATTR_DIRECTORY
+    } else {
+        kept | r.new_file_attributes
+    }
+}
+
 fn attrs_of(m: &FileMeta) -> msg::OpenAttrs {
     msg::OpenAttrs {
         creation_time: m.creation_time,
@@ -257,9 +403,14 @@ impl Conn {
         if let Some(o) = self.opens.remove(&volatile) {
             self.scope_dirty = true;
             self.notifies.retain(|n| n.volatile != volatile);
+            self.end_watch(volatile);
             self.pending_reads.retain(|r| r.volatile != volatile);
+            self.release_locks(volatile);
             self.release_lease(&o);
             if let Target::File { path, handle, .. } = &o.target {
+                if o.bytes_written > 0 {
+                    self.report(&o.share_name, path, None, |r| &r.file_write_closed);
+                }
                 self.emit(SmbEvent::FileClose {
                     open: handle.id,
                     session_id: o.session_id,
@@ -285,8 +436,9 @@ impl Conn {
             mine
         };
         for n in pending {
-            self.complete_notify(&n, nt::NOTIFY_CLEANUP);
+            self.complete_notify(&n, nt::NOTIFY_CLEANUP, None);
         }
+        self.end_watch(volatile);
         let (reads, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_reads)
             .into_iter()
             .partition(|r| r.volatile == volatile);
@@ -295,11 +447,17 @@ impl Conn {
         for r in reads {
             self.complete_read(&r, st.pending_read_closed.unwrap_or(st.pipe_empty), &[]);
         }
+        self.release_locks(volatile);
         self.release_lease(&o);
         if let Target::File {
-            path, fs, handle, ..
+            path,
+            fs,
+            handle,
+            meta,
+            ..
         } = &o.target
         {
+            let mut deleted = false;
             if o.delete_on_close && self.share_writable(o.share_index, fs) {
                 let now = self.now_filetime();
                 let status = match fs.delete_open(handle.id, path, now).await {
@@ -312,10 +470,24 @@ impl Conn {
                     path: path.to_string(),
                     operation: "delete".into(),
                     target: None,
+                    offset: None,
+                    length: None,
                     accepted: status == nt::SUCCESS,
                     status,
                     open: Some(handle.id),
                 });
+                if status == nt::SUCCESS {
+                    deleted = true;
+                    if meta.is_directory {
+                        self.report_gone(&o.share_name, path);
+                        self.report(&o.share_name, path, None, |r| &r.directory_deleted);
+                    } else {
+                        self.report(&o.share_name, path, None, |r| &r.file_deleted);
+                    }
+                }
+            }
+            if !deleted && o.bytes_written > 0 {
+                self.report(&o.share_name, path, None, |r| &r.file_write_closed);
             }
             self.emit(SmbEvent::FileClose {
                 open: handle.id,
@@ -340,6 +512,9 @@ impl Conn {
         };
         *path = to;
         let (file, key) = (o.file_key(), o.lease_key);
+        if let Some(file) = &file {
+            self.locks.rename(volatile, file);
+        }
         if let (Some(file), Some(lease)) = (file, key.and_then(|k| self.leases.get_mut(&k))) {
             lease.file = file;
         }
@@ -395,9 +570,7 @@ impl Conn {
             );
             return Reply::err(st.invalid_parameter);
         };
-        if c.name.len() % 2 != 0 {
-            return Reply::err(st.invalid_parameter);
-        }
+        let odd = c.name.len() % 2 != 0;
         let name = from_utf16le(&c.name);
         let Some(tree) = self.tree(req) else {
             return Reply::err(st.network_name_deleted);
@@ -420,6 +593,15 @@ impl Conn {
         }
         if c.desired_access & access::ACCESS_SYSTEM_SECURITY != 0 {
             return Reply::err(st.privilege_not_held);
+        }
+        if kind != ShareKind::Pipe
+            && let Some(rules) = self.persona.files.create
+        {
+            if odd || !is_utf16(&c.name) {
+                return Reply::err(rules.illegal_character);
+            }
+        } else if odd {
+            return Reply::err(st.invalid_parameter);
         }
         match (kind, fs) {
             (ShareKind::Pipe, _) => self.create_pipe(req, &name, &c, &share_name, share_index),
@@ -500,7 +682,8 @@ impl Conn {
             last_write_time: po.time,
             change_time: po.time,
         };
-        let mut r = Reply::ok(msg::create_response(0, ACTION_OPENED, &attrs, file_id, &[]));
+        let body = msg::create_response(0, ACTION_OPENED, &attrs, file_id, &[], self.pads_empty());
+        let mut r = Reply::ok(body);
         r.file_id = Some(file_id);
         r
     }
@@ -557,15 +740,20 @@ impl Conn {
                 action,
                 status,
             };
-        let path = match parse_create_name_with(name, fs.has_streams()) {
+        let rules = p.files.create;
+        if let Some(status) = rules.and_then(|r| refused_request(&r, c, st.invalid_parameter)) {
+            self.emit(event(status, None, name.to_owned(), false));
+            return Some(Reply::err(status));
+        }
+        let parsed = if rules.is_some_and(|r| r.resolve_dot_names) {
+            resolve_create_name(name, fs.has_streams())
+        } else {
+            parse_create_name_with(name, fs.has_streams())
+        };
+        let path = match within(parsed, p.files.path_limits) {
             Ok(p) => p,
             Err(e) => {
-                let status = match e {
-                    NameError::InvalidParameter => st.invalid_parameter,
-                    NameError::NameInvalid => st.object_name_invalid,
-                    NameError::SyntaxBad => st.object_path_syntax_bad,
-                    NameError::StreamNotFound => st.object_name_not_found,
-                };
+                let status = name_status(e, &st);
                 self.anomaly(
                     AnomalyKind::SuspiciousPath,
                     Some(cmd::CREATE),
@@ -587,8 +775,9 @@ impl Conn {
             self.emit(event(status, None, display, false));
             return Some(Reply::err(status));
         }
-        let granted = if c.desired_access & access::MAXIMUM_ALLOWED != 0 {
-            maximal | map_generic(c.desired_access & !access::MAXIMUM_ALLOWED)
+        let explicit = map_generic(c.desired_access & !access::MAXIMUM_ALLOWED);
+        let mut granted = if c.desired_access & access::MAXIMUM_ALLOWED != 0 {
+            maximal | explicit
         } else {
             map_generic(c.desired_access)
         };
@@ -598,9 +787,18 @@ impl Conn {
         }
         let dir_required = c.options & OPT_DIRECTORY_FILE != 0;
         let nondir_required = c.options & OPT_NON_DIRECTORY_FILE != 0;
-        if c.options & OPT_DELETE_ON_CLOSE != 0 && granted & access::DELETE == 0 {
-            self.emit(event(st.access_denied, None, display, false));
-            return Some(Reply::err(st.access_denied));
+        if c.options & OPT_DELETE_ON_CLOSE != 0 {
+            let status = if granted & access::DELETE == 0 {
+                Some(rules.map_or(st.access_denied, |r| r.delete_on_close_without_delete))
+            } else if path.is_root() {
+                rules.map(|r| r.root_delete_on_close)
+            } else {
+                None
+            };
+            if let Some(status) = status {
+                self.emit(event(status, None, display, false));
+                return Some(Reply::err(status));
+            }
         }
         let writable = self.share_writable(share_index, &fs);
         let now = self.now_filetime();
@@ -635,8 +833,18 @@ impl Conn {
                     Err(st.object_name_collision)
                 } else if dir_required && !meta.is_directory {
                     Err(st.not_a_directory)
+                } else if replaces
+                    && !nondir_required
+                    && meta.is_directory
+                    && rules.is_some_and(|r| r.refuse_directory_replace)
+                {
+                    Err(st.invalid_parameter)
                 } else if (nondir_required || replaces) && meta.is_directory {
                     Err(st.file_is_a_directory)
+                } else if let Some(status) =
+                    rules.and_then(|r| refused_on(&r, &meta, c, explicit, st.access_denied))
+                {
+                    Err(status)
                 } else if replaces && !writable {
                     Err(st.write_refused)
                 } else if c.disposition > disposition::OVERWRITE_IF {
@@ -667,6 +875,12 @@ impl Conn {
                 return Some(Reply::err(status));
             }
         };
+        if let (Some(r), Some(meta)) = (rules, &found)
+            && is_read_only_file(meta)
+        {
+            // Only MAXIMUM_ALLOWED can still hold them here.
+            granted &= !(r.read_only_denies & !explicit);
+        }
         let file_key = file_key(share_name, &path);
         let may_wait = self.may_wait;
         self.may_wait = self.may_park(req);
@@ -716,13 +930,33 @@ impl Conn {
                 Err(e) => Err(self.fs_status(&e)),
             },
         };
-        let (meta, action) = match result {
+        let (mut meta, action) = match result {
             Ok(v) => v,
             Err(status) => {
                 self.emit(event(status, None, display, dir_required));
                 return Some(Reply::err(status));
             }
         };
+        let mut echoed = 0;
+        if let Some(r) = rules
+            && action != ACTION_OPENED
+            && writable
+        {
+            let attributes = stored_attributes(&r, c.file_attributes, meta.is_directory);
+            if attributes != meta.attributes {
+                let info = BasicInfo {
+                    attributes: Some(attributes),
+                    ..BasicInfo::default()
+                };
+                // A filesystem that keeps no attributes answers with its own.
+                if fs.set_basic_open(id, &path, info, now).await.is_ok() {
+                    meta = fs.stat_open(id, &path).await.unwrap_or(meta);
+                }
+            }
+            if action == ACTION_CREATED && !meta.is_directory {
+                echoed = c.file_attributes & r.echoed_attributes;
+            }
+        }
         let grant = self.grant_caching(
             &file_key,
             meta.is_directory,
@@ -734,6 +968,17 @@ impl Conn {
             matches!(action, ACTION_OVERWRITTEN | ACTION_SUPERSEDED),
             others,
         );
+        let named = on_disk(&path, &meta.name);
+        match action {
+            ACTION_CREATED if meta.is_directory => {
+                self.report(share_name, &named, None, |r| &r.directory_created);
+            }
+            ACTION_CREATED => self.report(share_name, &named, None, |r| &r.file_created),
+            ACTION_OVERWRITTEN | ACTION_SUPERSEDED => {
+                self.report(share_name, &named, None, |r| &r.file_overwritten);
+            }
+            _ => {}
+        }
         self.emit(event(nt::SUCCESS, Some(action), display, meta.is_directory));
         self.summary.files_opened = self.summary.files_opened.saturating_add(1);
         let file_id = self.alloc_file_id();
@@ -769,12 +1014,15 @@ impl Conn {
                 contexts.push((b"QFid", d));
             }
         }
+        let mut attrs = attrs_of(&meta);
+        attrs.attributes |= echoed;
         let body = msg::create_response(
             grant.response_level,
             action,
-            &attrs_of(&meta),
+            &attrs,
             file_id,
             &contexts,
+            self.pads_empty(),
         );
         self.scope_dirty = true;
         self.opens.insert(
@@ -850,22 +1098,6 @@ impl Conn {
         };
         if self.open_for(req, id).is_none() {
             return Reply::err(st.file_closed);
-        }
-        Reply::ok(smb2::empty4_body())
-    }
-
-    pub(crate) fn lock(&mut self, req: &Request<'_>) -> Reply {
-        let st = self.persona.status;
-        let Some((id, locks)) = msg::parse_lock(req.msg) else {
-            return Reply::err(st.invalid_parameter);
-        };
-        if self.open_for(req, id).is_none() {
-            return Reply::err(st.file_closed);
-        }
-        if let Some(range) = st.invalid_lock_range
-            && let Err(status) = check_locks(&st, &locks, range)
-        {
-            return Reply::err(status);
         }
         Reply::ok(smb2::empty4_body())
     }
@@ -1090,7 +1322,7 @@ impl Conn {
             encrypted: self.encrypt_for.is_some(),
             deadline,
         });
-        let mut r = Reply::with_status(nt::PENDING, smb2::error_body(&[]));
+        let mut r = Reply::with_status(nt::PENDING, self.pending_body());
         r.async_id = Some(async_id);
         r.no_sign = true;
         r
@@ -1128,7 +1360,7 @@ impl Conn {
                         } else {
                             nt::SUCCESS
                         },
-                        msg::read_response(&data),
+                        msg::read_response(&data, self.pads_empty()),
                     ),
                     None => self.pend_pipe_read(req, v, r.length),
                 };
@@ -1147,6 +1379,9 @@ impl Conn {
         }
         if !range_is_valid(r.offset, r.length as usize) {
             return Reply::err(st.invalid_parameter);
+        }
+        if let Some(status) = self.lock_refuses(v, r.offset, r.length as usize, false) {
+            return Reply::err(status);
         }
         let data = match fs.read_open(open, &path, r.offset, r.length).await {
             Ok(d) => d,
@@ -1170,7 +1405,7 @@ impl Conn {
             o.bytes_read = o.bytes_read.saturating_add(n as u64);
         }
         self.summary.bytes_read = self.summary.bytes_read.saturating_add(n as u64);
-        Reply::ok(msg::read_response(data))
+        Reply::ok(msg::read_response(data, self.pads_empty()))
     }
 
     pub(crate) async fn write(&mut self, req: &Request<'_>) -> Reply {
@@ -1197,7 +1432,7 @@ impl Conn {
             Target::Pipe { .. } => {
                 self.pipe_write(v, &w.data).await;
                 self.feed_pending_reads(v);
-                return Reply::ok(msg::write_response(length));
+                return Reply::ok(msg::write_response(length, self.pads_empty()));
             }
             Target::File {
                 path,
@@ -1217,6 +1452,8 @@ impl Conn {
             st.invalid_parameter
         } else if !self.share_writable(share_index, &fs) {
             st.write_refused
+        } else if let Some(status) = self.lock_refuses(v, w.offset, w.data.len(), true) {
+            status
         } else {
             let now = self.now_filetime();
             match fs.write_open(open, &path, w.offset, &w.data, now).await {
@@ -1228,7 +1465,7 @@ impl Conn {
         self.emit(SmbEvent::FileWrite {
             open,
             session_id,
-            share,
+            share: share.clone(),
             path: path.to_string(),
             offset: w.offset,
             length,
@@ -1243,8 +1480,11 @@ impl Conn {
         if let Some(o) = self.opens.get_mut(&v) {
             o.bytes_written = o.bytes_written.saturating_add(u64::from(length));
         }
+        if length > 0 {
+            self.report(&share, &path, None, |r| &r.file_written);
+        }
         self.summary.bytes_written = self.summary.bytes_written.saturating_add(u64::from(length));
-        Reply::ok(msg::write_response(length))
+        Reply::ok(msg::write_response(length, self.pads_empty()))
     }
 
     pub(crate) async fn query_directory(&mut self, req: &Request<'_>) -> Reply {
@@ -1270,6 +1510,12 @@ impl Conn {
                 "*".to_owned()
             }
         };
+        let rules = p.files.search;
+        if let Some(r) = rules
+            && pattern.contains(['\\', '/'])
+        {
+            return Reply::err(r.separator_status);
+        }
         let max_transact = self
             .neg
             .as_ref()
@@ -1293,7 +1539,12 @@ impl Conn {
             return Reply::err(st.invalid_parameter);
         };
         if !meta.is_directory {
-            return Reply::err(st.invalid_parameter);
+            let status = p
+                .files
+                .query
+                .as_ref()
+                .map_or(st.invalid_parameter, |r| r.directory_query_on_file);
+            return Reply::err(status);
         }
         if granted & access::FILE_READ_DATA == 0 {
             return Reply::err(st.access_denied);
@@ -1318,8 +1569,28 @@ impl Conn {
                 entries.push(("..".to_owned(), parent));
             }
             entries.extend(listed.into_iter().map(|m| (m.name.clone(), m)));
-            let wanted = Pattern::new(&pattern);
-            entries.retain(|(n, _)| wanted.matches(n));
+            let wanted = Pattern::with_star_dot_star(
+                &pattern,
+                rules.is_none_or(|r| r.star_dot_star_matches_all),
+            );
+            if rules.is_some_and(|r| r.dot_patterns_match_nothing)
+                && matches!(pattern.as_str(), "." | "..")
+            {
+                entries.clear();
+            }
+            let dot_dot_as_dot = rules.is_some_and(|r| r.dot_dot_matches_as_dot);
+            let short = p
+                .files
+                .alternate_name
+                .as_ref()
+                .filter(|_| rules.is_some_and(|r| r.short_names_match));
+            entries.retain(|(n, _)| {
+                wanted.matches(if dot_dot_as_dot && n == ".." { "." } else { n })
+                    || short.is_some_and(|a| {
+                        let alternate = crate::shortname::alternate_name(a, n, false);
+                        alternate != *n && wanted.matches(&alternate)
+                    })
+            });
             if let Some(Open {
                 target: Target::File { enumeration, .. },
                 ..
@@ -1369,7 +1640,8 @@ impl Conn {
             en.returned_any = true;
             nt::SUCCESS
         } else if en.cursor >= en.entries.len() {
-            if en.returned_any {
+            // "No such file" is for the first answer of a search alone (MS-FSA 2.1.5.6.3).
+            if std::mem::replace(&mut en.returned_any, true) {
                 st.no_more_files
             } else {
                 st.no_such_file
@@ -1387,7 +1659,7 @@ impl Conn {
             status,
         });
         if status == nt::SUCCESS {
-            Reply::ok(msg::output_response(&buf))
+            Reply::ok(msg::output_response(&buf, self.pads_empty()))
         } else {
             Reply::err(status)
         }
@@ -1460,6 +1732,8 @@ impl Conn {
         }
         let share_cow = self.share_at(share_index).map(|c| c.into_owned());
         let share_p = share_cow.as_ref();
+        let rules = p.files.query.as_ref();
+        let delete_pending = self.opens.get(&v).is_some_and(|o| o.delete_on_close);
         let encoded: Result<(Vec<u8>, usize), u32> = match q.info_type {
             INFO_FILE => {
                 let full = path.to_string();
@@ -1471,21 +1745,40 @@ impl Conn {
                     mode: p.files.mode,
                     alignment: p.files.alignment_requirement,
                     stream_name: &p.files.default_stream_name,
-                    delete_pending: false,
+                    delete_pending,
+                    alternate_name: p.files.alternate_name.as_ref(),
+                    is_root: path.is_root(),
                 };
-                info::file_info(q.info_class, &ctx).ok_or(st.invalid_info_class)
+                let mode = if rules.is_some_and(|r| r.mode_is_attributes) {
+                    ctx.meta.attributes
+                } else {
+                    ctx.mode
+                };
+                file_answer(&st, rules, q.info_class, &FileInfoCtx { mode, ..ctx })
             }
             INFO_FILESYSTEM => match share_p.and_then(|s| s.volume.as_ref()) {
-                Some(vol) => info::fs_info(q.info_class, vol).ok_or(st.invalid_info_class),
+                Some(vol) => fs_answer(&st, rules, q.info_class, vol, &share),
                 None => Err(st.invalid_device_request),
             },
             INFO_SECURITY => {
                 let full = meta
                     .security_descriptor
                     .clone()
-                    .or_else(|| share_p.map(|s| s.security_descriptor.0.clone()))
+                    .or_else(|| {
+                        share_p
+                            .map(|s| s.descriptor_for(path.is_root(), meta.is_directory).to_vec())
+                    })
                     .unwrap_or_default();
-                match security_reply(&st, full, q.additional, granted) {
+                let protected = rules.is_some_and(|r| r.keep_dacl_protected)
+                    && q.additional & (info::secinfo::OWNER | info::secinfo::GROUP) != 0
+                    && full.get(3).is_some_and(|b| b & SD_DACL_PROTECTED != 0);
+                let answer = security_reply(&st, full, q.additional, granted).map(|mut sd| {
+                    if protected && let Some(control) = sd.get_mut(3) {
+                        *control |= SD_DACL_PROTECTED;
+                    }
+                    sd
+                });
+                match answer {
                     Err(status) => Err(status),
                     Ok(sd) if (q.output_length as usize) < sd.len() => {
                         let needed = u32::try_from(sd.len()).unwrap_or(u32::MAX);
@@ -1510,21 +1803,49 @@ impl Conn {
                     }
                 }
             }
-            _ => Err(st.not_supported),
+            other => Err(match rules {
+                Some(r) if other == INFO_QUOTA => r.quota_info_type,
+                Some(r) => r.unknown_info_type,
+                None => st.not_supported,
+            }),
         };
+        // Streams are answered whole or not at all.
+        let mut nothing_fits = false;
+        let encoded = encoded.map(|(data, fixed)| {
+            let max = q.output_length as usize;
+            if q.info_type == INFO_FILE
+                && q.info_class == info::file_class::STREAM
+                && rules.is_some()
+                && data.len() > max
+                && max >= fixed
+            {
+                let cut = info::whole_streams(&data, max);
+                nothing_fits = cut == 0;
+                (data, fixed, Some(cut))
+            } else {
+                (data, fixed, None)
+            }
+        });
         let (status, body) = match encoded {
             Err(s) => (s, None),
-            Ok((data, fixed)) => {
+            Ok((data, fixed, cut)) => {
                 let max = q.output_length as usize;
                 if max < fixed {
                     (st.info_length_mismatch, None)
                 } else if data.len() > max {
                     (
                         nt::BUFFER_OVERFLOW,
-                        Some(msg::output_response(data.get(..max).unwrap_or(&[]))),
+                        Some(msg::output_response(
+                            data.get(..cut.unwrap_or(max)).unwrap_or(&[]),
+                            // smbd ends an answer without any stream as Windows does.
+                            self.pads_empty() || nothing_fits,
+                        )),
                     )
                 } else {
-                    (nt::SUCCESS, Some(msg::output_response(&data)))
+                    (
+                        nt::SUCCESS,
+                        Some(msg::output_response(&data, self.pads_empty())),
+                    )
                 }
             }
         };
@@ -1570,18 +1891,34 @@ impl Conn {
         let writable = self.share_writable(share_index, &fs);
         let now = self.now_filetime();
         let mut target = None;
+        let rules = p.files.set_info.as_ref();
         let (operation, status) = match (s.info_type, s.info_class) {
+            (INFO_FILE, class) if rules.is_some() && short_set_buffer(class, &s.data) => (
+                "set_info",
+                rules.map_or(st.invalid_parameter, |r| r.bad_buffer_status),
+            ),
             (INFO_FILE, info::file_class::DISPOSITION | info::file_class::DISPOSITION_EX) => {
                 let delete = s.data.first().is_some_and(|b| b & 1 != 0);
                 let status = if granted & access::DELETE == 0 {
                     st.access_denied
                 } else if !writable {
                     st.write_refused
+                } else if let Some(r) = p.files.create
+                    && delete
+                    && fs
+                        .stat_open(open, &path)
+                        .await
+                        .is_ok_and(|m| is_read_only_file(&m))
+                {
+                    r.cannot_delete
                 } else if delete && is_dir && holds_entries(&fs, open, &path).await {
                     st.directory_not_empty
                 } else {
                     if let Some(o) = self.opens.get_mut(&v) {
                         o.delete_on_close = delete;
+                    }
+                    if delete && is_dir {
+                        self.report_gone(&share, &path);
                     }
                     nt::SUCCESS
                 };
@@ -1605,8 +1942,20 @@ impl Conn {
                         // A stream is renamed by `:newname`, anything else by a file name.
                         let to = if names_stream(&path) {
                             renamed_stream(&path, name).ok_or(st.invalid_parameter)
+                        } else if let Some(r) = rules
+                            && name.is_empty()
+                        {
+                            Err(r.bad_buffer_status)
+                        } else if p.files.create.is_some_and(|r| r.resolve_dot_names) {
+                            within(resolve_create_name(name, false), p.files.path_limits)
+                                .map_err(|e| name_status(e, &st))
                         } else {
-                            parse_create_name(name).map_err(|_| st.object_name_invalid)
+                            parse_create_name(name)
+                                .map_err(|_| st.object_name_invalid)
+                                .and_then(|to| {
+                                    within(Ok(to), p.files.path_limits)
+                                        .map_err(|e| name_status(e, &st))
+                                })
                         };
                         match to {
                             Err(status) => ("rename", status),
@@ -1617,6 +1966,7 @@ impl Conn {
                             Ok(_) if !writable => ("rename", st.write_refused),
                             Ok(to) => match fs.rename_open(open, &path, &to, replace, now).await {
                                 Ok(()) => {
+                                    self.report_rename(&share, &path, &to, is_dir);
                                     self.moved(v, to);
                                     ("rename", nt::SUCCESS)
                                 }
@@ -1634,9 +1984,12 @@ impl Conn {
                     Some(_) if granted & access::FILE_WRITE_DATA == 0 => st.access_denied,
                     Some(_) if !writable => st.write_refused,
                     Some(_) if s.info_class == info::file_class::ALLOCATION => nt::SUCCESS,
+                    // smbd takes an empty length on a directory, and there is nothing to do.
+                    Some(0) if is_dir && rules.is_some() => nt::SUCCESS,
                     Some(l) => match fs.set_len_open(open, &path, l, now).await {
                         Ok(()) => {
                             self.break_readers(v);
+                            self.report(&share, &path, None, |r| &r.file_truncated);
                             nt::SUCCESS
                         }
                         Err(e) => self.fs_status(&e),
@@ -1651,10 +2004,15 @@ impl Conn {
                     st.write_refused
                 } else {
                     match parse_basic_info(&s.data, is_dir) {
-                        Err(BasicError::Length) => st.info_length_mismatch,
+                        Err(BasicError::Length) => {
+                            rules.map_or(st.info_length_mismatch, |r| r.bad_buffer_status)
+                        }
                         Err(BasicError::Invalid) => st.invalid_parameter,
                         Ok(b) => match fs.set_basic_open(open, &path, b, now).await {
-                            Ok(()) => nt::SUCCESS,
+                            Ok(()) => {
+                                self.report(&share, &path, None, |r| &r.attributes_set);
+                                nt::SUCCESS
+                            }
                             Err(e) => self.fs_status(&e),
                         },
                     }
@@ -1665,9 +2023,21 @@ impl Conn {
                 ("set_info", nt::SUCCESS)
             }
             (INFO_FILE, info::file_class::FULL_EA) => ("set_info", st.write_refused),
-            (INFO_FILE, _) => ("set_info", st.invalid_info_class),
+            (INFO_FILE, class) => (
+                "set_info",
+                rules
+                    .and_then(|r| r.file_class_status.get(&class).copied())
+                    .unwrap_or(st.invalid_info_class),
+            ),
             (INFO_SECURITY, _) => ("set_security", st.access_denied),
-            _ => ("set_info", st.not_supported),
+            (INFO_FILESYSTEM, _) => (
+                "set_info",
+                rules.map_or(st.not_supported, |r| r.file_system_status),
+            ),
+            _ => (
+                "set_info",
+                rules.map_or(st.not_supported, |r| r.other_type_status),
+            ),
         };
         self.emit(SmbEvent::FileModify {
             open: Some(open),
@@ -1676,6 +2046,8 @@ impl Conn {
             path: path.to_string(),
             operation: operation.into(),
             target,
+            offset: None,
+            length: None,
             accepted: status == nt::SUCCESS,
             status,
         });
@@ -1684,65 +2056,6 @@ impl Conn {
         } else {
             Reply::err(status)
         }
-    }
-
-    pub(crate) fn change_notify(&mut self, req: &Request<'_>) -> Reply {
-        let st = self.persona.status;
-        let Some(id) = msg::parse_change_notify(req.msg) else {
-            return Reply::err(st.invalid_parameter);
-        };
-        let Some(v) = self.open_for(req, id) else {
-            return Reply::err(st.file_closed);
-        };
-        let is_dir = matches!(
-            self.opens.get(&v).map(|o| &o.target),
-            Some(Target::File { meta, .. }) if meta.is_directory
-        );
-        if !is_dir {
-            return Reply::err(st.invalid_parameter);
-        }
-        if self.notifies.len() >= self.persona.limits.max_pending_notifies as usize {
-            return Reply::err(st.insufficient_resources);
-        }
-        self.counters.async_id = self.counters.async_id.wrapping_add(1);
-        let async_id = self.counters.async_id;
-        self.notifies.push(PendingNotify {
-            message_id: req.hdr.message_id,
-            async_id,
-            session_id: req.session_id,
-            tree_id: req.tree_id,
-            volatile: v,
-            encrypted: self.encrypt_for.is_some(),
-        });
-        let mut r = Reply::with_status(nt::PENDING, smb2::error_body(&[]));
-        r.async_id = Some(async_id);
-        r.no_sign = true;
-        r
-    }
-
-    /// Queues the final asynchronous response of a pending `CHANGE_NOTIFY`.
-    pub(crate) fn complete_notify(&mut self, n: &PendingNotify, status: u32) {
-        let h = Header {
-            credit_charge: 0,
-            status,
-            command: cmd::CHANGE_NOTIFY,
-            credits: 0,
-            flags: flags::SERVER_TO_REDIR | flags::ASYNC,
-            next_command: 0,
-            message_id: n.message_id,
-            async_id: n.async_id,
-            process_id: 0,
-            tree_id: 0,
-            session_id: n.session_id,
-            signature: [0; 16],
-        };
-        let mut m = Vec::new();
-        h.encode(&mut m);
-        m.extend_from_slice(&smb2::error_body(&[]));
-        let seal = self.seal_for_open(n.session_id, n.tree_id, n.encrypted);
-        let sign = self.response_key(n.session_id, false);
-        let m = self.finish_out_of_band(m, seal, sign);
-        self.async_out.push(m);
     }
 
     /// Queues the final asynchronous response of a pending pipe `READ`: `data` with `status`
@@ -1765,7 +2078,7 @@ impl Conn {
         let mut m = Vec::new();
         h.encode(&mut m);
         if status == nt::SUCCESS || status == nt::BUFFER_OVERFLOW {
-            m.extend_from_slice(&msg::read_response(data));
+            m.extend_from_slice(&msg::read_response(data, self.pads_empty()));
         } else {
             m.extend_from_slice(&smb2::error_body(&[]));
         }
@@ -1809,7 +2122,25 @@ impl Conn {
         };
         if let Some(i) = pos {
             let n = self.notifies.remove(i);
-            self.complete_notify(&n, nt::CANCELLED);
+            self.complete_notify(&n, nt::CANCELLED, None);
+        } else if self.pending_locks.iter().any(|p| {
+            if by_async {
+                p.async_id == req.hdr.async_id
+            } else {
+                p.message_id == req.hdr.message_id
+            }
+        }) {
+            let (by_id, async_id) = (req.hdr.message_id, req.hdr.async_id);
+            self.end_locks(
+                |p| {
+                    if by_async {
+                        p.async_id == async_id
+                    } else {
+                        p.message_id == by_id
+                    }
+                },
+                nt::CANCELLED,
+            );
         } else {
             let pos = self.pending_reads.iter().position(|r| {
                 if by_async {

@@ -1,9 +1,9 @@
 # Provenance of the `samba-4.22.11` fixtures
 
-**Treat every value in `persona.yaml` and `ntlm.yaml` as UNVERIFIED.** The fixtures were written
-as a capture of the reference below, but no record of that capture (relay logs, tool output,
-server answers) is in this repository, and none was found on the machine this note was written
-on (2026-12-22). No value can be checked against evidence without capturing it again.
+**Values of `persona.yaml` and `ntlm.yaml` without a record below are UNVERIFIED.** The fixtures
+were written as a capture of the reference below without keeping the record. What has one now:
+the values that `behaviour/reference.json`, `reference-responses.json` and `admin/` cover (see
+their sections); the replay tests check the first two against the engine.
 
 ## The reference
 
@@ -40,11 +40,12 @@ the method, not proof of the values.
 
 ## What has no named observation
 
-Everything else in `persona.yaml` (`identity`, `transport`, `smb1`, `negotiate`, `session` apart
-from the nonce, `tree`, `echo_request_flags`, `shares` apart from the descriptor, `homes`,
-`files`, `rpc` apart from the lines above, `ioctl`, `credits`, `status` apart from the line above,
-and the hand-written `pipes` entries) and in `ntlm.yaml` (`identity`, `rules`, `target_name`,
-`target_info`, `layout`, `spnego`).
+Everything else in `persona.yaml` that the table of `behaviour/` below does not list either
+(`identity`, `transport`, `smb1`, `negotiate`, `session` apart from the nonce, `tree` apart from
+`bare_share_names`, `echo_request_flags`, `shares` and `homes` apart from their descriptors and
+volumes, the parts of `files` and `ioctl` the table does not name, `rpc` apart from the lines
+above, `credits`, the other `status` codes, and the hand-written `pipes` entries) and in
+`ntlm.yaml` (`identity`, `rules`, `target_name`, `target_info`, `layout`, `spnego`).
 
 `limits` (both files) are bounds of the decoy, not observations of the reference.
 
@@ -61,6 +62,43 @@ and says nothing about how the reference replies.
 Build the reference (`lab/up.sh samba-4.22.11`), run `examples/lab_candidate.rs` next to it, send
 both the probes of `corpus/smb/` and the sessions of `smbclient`, `rpcclient` and Impacket through
 a recording relay, compare the answers, and keep the logs beside this file.
+
+## The file server behaviour (`behaviour/`, captured 2026-12-22)
+
+These values have their record beside this file. `behaviour/probe.py` and `behaviour/cases.py`
+sent the requests to the reference above (built from `lab/refs/samba-4.22.11/`), as `jsmith` on
+the `finance` share unless a case says otherwise; `behaviour/reference.json` keeps every request
+and the answer's status and body. To capture again, with the reference reachable as HOST:
+
+```
+python3 behaviour/probe.py HOST 445 OUT.json [case name prefixes]   # needs impacket
+```
+
+`tests/captured_behaviour.rs` replays the file against `persona.yaml`, so a value it covers
+cannot drift from the capture without the test failing.
+
+| persona values | cases |
+|---|---|
+| `files.byte_range_locks`, `status.invalid_lock_range` | `lock_*` |
+| `files.create`, `files.trim_empty_buffers`, `status.open_by_file_id` | `create_*` |
+| `files.query`, `files.alternate_name`, per-share `volume` and security descriptors | `query_*` |
+| `files.notify` | `notify_*` |
+| `files.search`, `status.empty_search_pattern` | `search_*` |
+| `ioctl.statuses`, `ioctl.files`, `ioctl.network_interface` | `ioctl_*` |
+| `files.path_limits` | `path_limits` |
+| `files.set_info` | `setinfo_*` |
+| `tree.bare_share_names` | `misc_*` |
+
+The `homes` volume and descriptor values are those seen for `jsmith`'s own share. Volume serial
+numbers, object ids, the device number in object ids and the interface index are those of the
+machine the reference ran on.
+
+## The probe answers (`reference-responses.json`)
+
+The answers of the reference to the probes of `corpus/smb/`, from the lab capture
+`samba-4.22.11-A-immediate-20261216T113452Z-a95b` (3 repetitions), with what the reference varied
+masked; `scripts/make-replay-fixture.py` builds it from the capture and its `rsh-lab analyze`
+output. The capture itself is in `lab/out/`, which is not in the repository.
 
 ## The `svcctl` and `winreg` sections (captured 2026-12-22)
 

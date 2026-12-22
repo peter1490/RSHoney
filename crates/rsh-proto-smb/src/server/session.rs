@@ -850,22 +850,31 @@ impl Conn {
             return Reply::err(st.invalid_parameter);
         };
         let path = from_utf16le(&raw);
+        let bare = self.persona.tree.bare_share_names;
         let parsed = path
             .strip_prefix("\\\\")
             .and_then(|rest| rest.split_once('\\'))
             .filter(|(server, share)| {
                 !server.is_empty() && !share.is_empty() && !share.contains('\\')
+            })
+            .or_else(|| {
+                (bare && !path.is_empty() && !path.contains('\\')).then_some(("", path.as_str()))
             });
         let Some((server, share)) = parsed.map(|(a, b)| (a.to_owned(), b.to_owned())) else {
+            let status = if bare {
+                st.bad_network_name
+            } else {
+                st.invalid_parameter
+            };
             self.emit(SmbEvent::TreeConnect {
                 session_id: req.session_id,
                 path,
                 server: String::new(),
                 share: String::new(),
                 accepted: false,
-                status: st.invalid_parameter,
+                status,
             });
-            return Reply::err(st.invalid_parameter);
+            return Reply::err(status);
         };
         let result = self.tree_connect_inner(req, &server, &share);
         let (status, accepted) = match &result {
@@ -904,7 +913,7 @@ impl Conn {
     ) -> Result<Reply, u32> {
         let p = self.persona.clone();
         let st = p.status;
-        if !self.server_name_ok(server) {
+        if !server.is_empty() && !self.server_name_ok(server) {
             return Err(st.bad_network_name);
         }
         let Some(session) = self.sessions.get(&req.session_id) else {
@@ -1005,6 +1014,8 @@ impl Conn {
             writable: h.writable,
             volume: Some(h.volume.clone()),
             security_descriptor: h.security_descriptor.clone(),
+            directory_security_descriptor: h.directory_security_descriptor.clone(),
+            root_security_descriptor: h.root_security_descriptor.clone(),
             shi1005_flags: 0,
             share_security_descriptor: h.share_security_descriptor.clone(),
             path,

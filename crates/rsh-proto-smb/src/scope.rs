@@ -5,13 +5,19 @@
 //! files the others hold open: an open or a write on one of them breaks the oplocks and leases
 //! of the others, and an open is refused when the others do not share what it asks for, as
 //! between two clients of one server. The scope holds no filesystem state and names files by
-//! share and path, so its connections must see the same files under those names.
+//! share and path, so its connections must see the same files under those names. They share
+//! byte-range locks too (see [`crate::locks`]), and tell each other of the files they create,
+//! rename and delete (see [`crate::notify`]): connections that must not learn each other's
+//! file names belong in different scopes.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tokio::sync::{Notify, mpsc, oneshot};
+
+use crate::locks::LockTable;
+use crate::notify::ChangeHub;
 
 /// Conflicts one connection can be behind with before further ones are dropped.
 const BACKLOG: usize = 64;
@@ -186,17 +192,35 @@ struct State {
     members: HashMap<u64, Member>,
 }
 
-/// The connections that see each other's opens. One per group of connections the embedder
-/// wants to behave as clients of the same server.
+/// The connections that see each other's opens, byte-range locks and changes. One per group
+/// of connections the embedder wants to behave as clients of the same server, and who may
+/// learn each other's file names.
 #[derive(Debug, Default)]
 pub struct CachingScope {
     state: Mutex<State>,
+    locks: Arc<LockTable>,
+    changes: Arc<ChangeHub>,
 }
 
 impl CachingScope {
     /// An empty scope.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The byte-range locks the connections of the scope share.
+    pub(crate) fn locks(&self) -> Arc<LockTable> {
+        self.locks.clone()
+    }
+
+    /// Where the connections of the scope tell each other of changes (`CHANGE_NOTIFY`).
+    pub(crate) fn changes(&self) -> Arc<ChangeHub> {
+        self.changes.clone()
+    }
+
+    /// Number of files on which a byte-range lock is held or waited for.
+    pub fn locked_files(&self) -> usize {
+        self.locks.files()
     }
 
     /// Number of connections currently in the scope.

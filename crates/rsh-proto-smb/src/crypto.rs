@@ -585,4 +585,55 @@ mod tests {
         expect.update(b"abc");
         assert_eq!(h.to_vec(), expect.finalize().to_vec());
     }
+
+    #[test]
+    fn transform_round_trip_every_cipher() {
+        for id in 1u16..=4 {
+            let keys = derive_cipher_keys(0x0311, &[9u8; 16], Some(&[5u8; 64]), id)
+                .unwrap_or_else(|| panic!("cipher {id}"));
+            assert_ne!(keys.server_in, keys.server_out);
+            assert_eq!(keys.server_in.len(), if id >= 3 { 32 } else { 16 });
+            // The client encrypts with what the server decrypts with.
+            let client = CipherKeys {
+                algo: keys.algo,
+                server_in: keys.server_out.clone(),
+                server_out: keys.server_in.clone(),
+            };
+            let plain = b"\xfeSMB@\0\0\0 a request".to_vec();
+            let sealed = encrypt(&client, &[0x33; 16], 0x1234, &plain)
+                .unwrap_or_else(|| panic!("seal {id}"));
+            assert_eq!(&sealed[..4], b"\xfdSMB");
+            assert_eq!(transform_session_id(&sealed), Some(0x1234));
+            // Bytes of the nonce field past the cipher's nonce length stay zero.
+            let n = keys.algo.nonce_len();
+            assert!(sealed[20 + n..36].iter().all(|b| *b == 0));
+            assert_eq!(decrypt(&keys, &sealed), Some(plain.clone()));
+            let mut bad = sealed.clone();
+            let last = bad.len() - 1;
+            bad[last] ^= 1;
+            assert_eq!(decrypt(&keys, &bad), None, "tampered body");
+            let mut bad = sealed.clone();
+            bad[44] ^= 1;
+            assert_eq!(decrypt(&keys, &bad), None, "tampered header (AAD)");
+            let mut short = sealed.clone();
+            short.truncate(TRANSFORM_LEN - 1);
+            assert_eq!(decrypt(&keys, &short), None);
+        }
+        assert!(derive_cipher_keys(0x0210, &[9u8; 16], None, 1).is_none());
+        assert!(derive_cipher_keys(0x0311, &[9u8; 16], None, 7).is_none());
+    }
+
+    #[test]
+    fn cipher_keys_30_use_the_ccm_labels() {
+        let keys =
+            derive_cipher_keys(0x0300, &[1u8; 16], None, 1).unwrap_or_else(|| panic!("keys"));
+        assert_eq!(
+            keys.server_in,
+            kdf(&[1u8; 16], b"SMB2AESCCM\0", b"ServerIn \0").to_vec()
+        );
+        assert_eq!(
+            keys.server_out,
+            kdf(&[1u8; 16], b"SMB2AESCCM\0", b"ServerOut\0").to_vec()
+        );
+    }
 }
