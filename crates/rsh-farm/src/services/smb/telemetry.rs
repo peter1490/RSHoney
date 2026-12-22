@@ -18,7 +18,9 @@ use rsh_core::event::{
     ArtifactDetail, ArtifactOrigin, Event, File, FileArtifact, Hashes, Payload, SmbDetail,
 };
 use rsh_core::ids::ArtifactId;
-use rsh_proto_smb::{SessionPrincipal, SmbEvent, SmbFilesystem, SmbHandler, SmbSummary, Upload};
+use rsh_proto_smb::{
+    CachingScope, SessionPrincipal, SmbEvent, SmbFilesystem, SmbHandler, SmbSummary, Upload,
+};
 use rsh_recorder::BodyRole;
 use rsh_vfs::{Actor, FileHandle, VPath};
 use serde_json::{Map, Value, json};
@@ -86,6 +88,8 @@ pub struct SessionHandler {
     pub bridge: Arc<Bridge<Work>>,
     /// The session's open handles.
     pub open_files: Arc<OpenFiles>,
+    /// The connections this one shares opens, locks and changes with.
+    pub scope: Arc<CachingScope>,
 }
 
 impl SessionHandler {
@@ -99,6 +103,10 @@ impl SessionHandler {
 }
 
 impl SmbHandler for SessionHandler {
+    fn caching_scope(&self, _conn: &ConnInfo) -> Option<Arc<CachingScope>> {
+        Some(self.scope.clone())
+    }
+
     /// Called by the engine in order: the outcome of a `CREATE` keeps or releases the handle
     /// opened for it; a closed open releases its handle, closed by the telemetry task once the
     /// written file is read back.
