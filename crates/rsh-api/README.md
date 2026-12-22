@@ -55,6 +55,7 @@ built.
 | `StoreActivity`, `StoreSignals` (`overview.rs`) | `sessions`, `honeytoken_trips`, `alerts` | The overview's figures, each one `aggregate_rows` query (count, distinct, top 1000); no row is read into the API. Decoy health and fidelity answer "unknown". |
 | `LiveTail` (`live.rs`) | `EventStore::tail` | Follows the events store (session column only, bounded batch and window) and publishes each touched session to the `LiveHub` and the live pins. The server runs `LiveTail::run`. |
 | `BucketObjects`, `ObjectIndex`, `StoreObjectCatalog` (`objects.rs`) | S3 buckets (captures, artifacts, samples, profiles) and the `objects` table | The download rule (catalogued captures and samples never leave as files) holds on S3. |
+| `StoreLab` (`lab.rs`) | documents (`lab_job`, `lab_worker`, `lab_session`, `lab_score`, `lab_diff`), `misses`, the objects bucket | `FidelityLab`, `LabReplayQueue` and `LabEvidence`: the lab's job queue, worked by `rsh-lab serve`. |
 | `ReadinessProbe` | every store's `health()` | `/readyz` lists `state_store`, `events_store`, `objects_*`. |
 
 `backend.install_engines(builder)` (the binary calls it after `install`; the test suites do not)
@@ -410,8 +411,7 @@ cluster descriptor (fixtures written from memory) in the proof.
   in `rsh_novelty::Verdict` form (PostgreSQL stores only); the workers' novelty stage reads it.
   Example bytes are rebuilt from the highest-scoring report's event (bounded to 64 KiB).
 - Still on in-memory ports, answering `not_configured` or "unknown": asset inventory and
-  exposure correlation, the profile registry, the lab job queue, the miss queue, fleet
-  telemetry, delivery of personas to nodes, honeytoken intake from production, retention jobs,
+  exposure correlation, the profile registry, fleet telemetry, delivery of personas to nodes, honeytoken intake from production, retention jobs,
   and every capability listed above without a setting.
 - The console's alert rules, routes, windows and suppressions do not reach the alert engine
   (see "Nothing succeeds on a stand-in").
@@ -431,9 +431,11 @@ cluster descriptor (fixtures written from memory) in the proof.
   `urn:rshoney:…` are absent from the feed routes only; other routes, `/healthz` and the public
   `openapi.json` still say what answers.
 - Back-tests: see the detection module (the alert stage's derived view is not rebuilt).
-- Sessions: lab reference responses and replay results are read through the `LabEvidence` port,
-  whose default is in memory: nothing writes them until `rsh-lab`'s replay runner does. Custody
-  records verify seals only against the keys of `[evidence] recorder_keys_file`.
+- Lab: the store adapters hold the job queue and results (`backend/lab.rs`, module
+  `profiles::lab`); they need `rsh-lab serve` with a lab worker key. Nothing turns farm misses
+  into `Miss` records yet (`rsh-workers`).
+- Sessions: custody records verify seals only against the keys of `[evidence]
+  recorder_keys_file`.
 - Actor merge, split and pins are queued for the clustering engine (`cluster_ops`, `202` and
   `getClusterOperation`) only on a deployment with the PostgreSQL stores; the in-memory store
   backend still refuses them. The expected cluster revision is sent only when the actor row
