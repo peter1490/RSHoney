@@ -220,6 +220,17 @@ builds with a strict `StandInPolicy` unless it runs on `--dev-memory-stores` or 
 
 `getRetention` says `enforced: false` while nothing applies the settings.
 
+No adapter is provided, on purpose, for:
+
+- `backups`: the stores are backed up by the deployment with the database's and object store's
+  own tools (`deploy/README.md` runbooks); the API has no channel to them;
+- `credential_validity`: decision D7 keeps checking attempted passwords off until Legal and the
+  DPO approve;
+- `single_sign_on`: who can sign in is set in the server's configuration file and the identity
+  broker; nothing here can prove a change was applied and left an administrator able to sign in;
+- `session_control`: no channel to the farm exists for handing a running session to a twin.
+  `end_session` works without one (a session kill switch).
+
 **Retention** (`[retention] apply = true`, off by default because it deletes data; run it from one
 deployment only). `backend::retention::StoreRetention` puts the settings of `getRetention` on the
 stores: ClickHouse TTLs (events table and roll-ups), the lifecycle rules of the event, capture and

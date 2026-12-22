@@ -16,6 +16,7 @@ use common::{Harness, Resp, relaxed};
 use http::{Method, StatusCode};
 use rsh_api::audit::AuditOutcome;
 use rsh_api::backend::StoreBackend;
+use rsh_api::etag::RecordMeta;
 use rsh_api::ids::{CredentialAttemptId, MissId};
 use rsh_api::inventory::{CAPABILITIES, HANDOFFS, PortClass, PortSource, StandInPolicy};
 use rsh_api::modules::artifacts::model::{
@@ -28,10 +29,12 @@ use rsh_api::modules::fleet::model::{LocalSigner, Signer};
 use rsh_api::modules::profiles::model::{BundleRecord, Miss};
 use rsh_api::modules::profiles::ports::{MemoryProfileRegistry, ProfileRegistry};
 use rsh_api::modules::sessions::model::{MemorySessionStore, SessionStore, record_from_events};
+use rsh_api::modules::shared::Stored;
 use rsh_api::store::Repository;
 use rsh_api::{ApiBuilder, ApiConfig};
 use rsh_base::{ConnInfo, Env, TestEnv};
 use rsh_core::event::{Dataset, Event};
+use rsh_core::fleet::Decoy;
 use rsh_core::ports::SecretBox;
 use rsh_core::ports::memory::MemorySecretBox;
 use rsh_core::{SessionId, Sha256Digest, Timestamp, TransactionId};
@@ -179,6 +182,8 @@ struct Strict {
     session: String,
     sample: Sha256Digest,
     miss: String,
+    /// The decoy of the session.
+    decoy: String,
 }
 
 /// An application under the binary's development policy, with just enough records for every
@@ -194,6 +199,8 @@ async fn strict() -> Strict {
     let mut conn = ConnInfo::for_test();
     conn.peer = SocketAddr::new("198.51.100.7".parse::<IpAddr>().unwrap(), 50_000);
     conn.session_id = sid.to_string();
+    let decoy = rsh_core::DecoyId::generate(&ids).to_string();
+    conn.decoy_id = decoy.as_str().into();
     e.set_conn(&conn);
     sessions
         .insert(record_from_events(sid, vec![(TransactionId::generate(&ids), e)]).unwrap())
@@ -275,6 +282,7 @@ async fn strict() -> Strict {
         session: sid.to_string(),
         sample,
         miss: miss_id,
+        decoy,
     }
 }
 
@@ -524,6 +532,38 @@ async fn response_capabilities_answer_not_configured() {
         let r = h.post(&act(action), &ann, body).await;
         refused(h, "runSessionAction", capability, &r);
     }
+    // Handing a session to a twin follows the decoy's twin policy; with one enabled, what is
+    // missing is the channel to the farm.
+    let persona = rsh_core::PersonaId::generate(h.env.as_ref() as &dyn Env);
+    let spec: Decoy = serde_json::from_value(json!({
+        "id": s.decoy, "name": "edge", "persona": persona, "profiles": [], "addresses": [],
+        "sensor_group": "eu", "exposure": "internal", "lifecycle": "draft",
+        "twin_policy": {"enabled": true, "pool": "edge-twins", "max_concurrent": 1,
+                        "max_session_seconds": 900}
+    }))
+    .unwrap();
+    let now = Timestamp::from_unix_seconds(common::START as i64).unwrap();
+    h.app
+        .port::<dyn Repository<Stored<Decoy>>>()
+        .unwrap()
+        .insert(
+            &s.decoy,
+            Stored {
+                spec,
+                meta: RecordMeta::new(now, "user:fixture"),
+            },
+        )
+        .await
+        .unwrap();
+    let dec = h.token("dec", &["deception"]);
+    let r = h
+        .post(
+            &act("hand_over_to_twin"),
+            &dec,
+            json!({"reason": "contain"}),
+        )
+        .await;
+    refused(h, "runSessionAction", "session_control", &r);
     // Ending a session needs no control channel: a session kill switch carries it to the nodes.
     let r = h
         .post(&act("end_session"), &ann, json!({"reason": "stop it now"}))
