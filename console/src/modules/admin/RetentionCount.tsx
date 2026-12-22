@@ -1,5 +1,5 @@
 import { useNotConfigured } from '@/api';
-import type { RetentionSettings } from '@/api/schemas';
+import type { NotCovered, RetentionSettings } from '@/api/schemas';
 import { describeError, KeyValues, NotConfiguredNotice } from '@/components';
 import { formatInt } from '@/lib/format';
 import { useRetentionPreview } from './data';
@@ -13,10 +13,27 @@ export const SHORTER_PERIOD_NOTE =
   'The change itself deletes nothing. A pass under a period shorter than the last pass used ' +
   'only counts; deletion starts one interval later, and what it deletes cannot be recovered.';
 
-/** The server's own documented gap: nothing records a recording for expiry. */
-export const RECORDINGS_NOTE =
-  'Recordings do not expire yet: captures_days deletes nothing, as no component records them ' +
-  'for expiry. They are kept until someone removes them.';
+/**
+ * What the server says its periods, legal holds and erasure do not reach. An answer without the
+ * member says that they reach everything, so nothing is shown then.
+ */
+export function NotCoveredNote({ items }: { items: readonly NotCovered[] | undefined }) {
+  if (!items || items.length === 0) return null;
+  return (
+    <div>
+      <p className={styles.muted} style={{ margin: 0 }}>
+        Not covered by these settings, legal holds or erasure:
+      </p>
+      <ul aria-label="Not covered" className={styles.muted} style={{ margin: 0 }}>
+        {items.map((i) => (
+          <li key={i.what}>
+            {i.what === 'captures' ? 'Session recordings' : i.what}: {i.reason}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 /** Whether the count can be asked for, and the refusal to show when it cannot. */
 export function useRetentionCount(settings: RetentionSettings | null) {
@@ -77,8 +94,9 @@ export function RetentionCount({
       )}
       <p className={styles.muted} style={{ margin: 0 }}>
         What cases keep is left out. Per-source roll-ups and aggregates are not counted, though a
-        pass deletes them past their periods. {RECORDINGS_NOTE}
+        pass deletes them past their periods.
       </p>
+      <NotCoveredNote items={q.data?.not_covered} />
       {unset && (
         <p className={styles.muted} style={{ margin: 0 }}>
           The count keeps the {keptInternal}-day period in force for internal decoys: the server

@@ -27,7 +27,7 @@ import { formatInt } from '@/lib/format';
 import { RequestChangeDialog } from './changes';
 import { useReplaceRetention, useRetention } from './data';
 import {
-  RECORDINGS_NOTE,
+  NotCoveredNote,
   RetentionCount,
   SHORTER_PERIOD_NOTE,
   useRetentionCount,
@@ -417,9 +417,7 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
               );
             })}
           </div>
-          <p className={styles.muted} style={{ margin: 0 }}>
-            {RECORDINGS_NOTE}
-          </p>
+          <NotCoveredNote items={view.not_covered} />
           {below.length > 0 && (
             <p className={styles.warning}>
               Below the documented floor: {below.join(', ')}. Saving will ask for a second

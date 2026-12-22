@@ -149,7 +149,11 @@ describe('Retention', () => {
     expect(valueOf(counted, 'Events')).toHaveTextContent(
       formatInt(answer.body.would_delete.events),
     );
-    expect(dialog).toHaveTextContent('Recordings do not expire yet: captures_days deletes nothing');
+    expect(
+      within(await within(dialog).findByRole('list', { name: 'Not covered' })).getByRole(
+        'listitem',
+      ),
+    ).toHaveTextContent('Session recordings: no component registers session recordings yet');
     expect(dialog).toHaveTextContent('What cases keep is left out.');
     expect(dialog).toHaveTextContent('No period gets shorter.');
     expect(dialog).not.toHaveTextContent('cannot be recovered');
@@ -306,6 +310,13 @@ describe('Retention', () => {
     expect(screen.getByRole('spinbutton', { name: /fast storage/ })).toHaveAccessibleDescription(
       'Floor 90. No cold volume is set: events are not moved',
     );
+  });
+
+  it('says nothing is left out once the server says so', async () => {
+    const runtime = testRuntime({ roles: ['admin'] });
+    answerRetention(runtime, ({ not_covered: _, ...v }) => v);
+    await retentionPage(runtime);
+    expect(screen.queryByRole('list', { name: 'Not covered' })).not.toBeInTheDocument();
   });
 
   it('names the volume older events move to', async () => {
@@ -469,7 +480,9 @@ describe('Admin changes', () => {
     );
     const counted = await screen.findByLabelText('Counted for these periods');
     expect(valueOf(counted, 'Packet captures')).toHaveTextContent('0');
-    expect(screen.getByText(/Recordings do not expire yet/)).toBeInTheDocument();
+    expect(screen.getByRole('list', { name: 'Not covered' })).toHaveTextContent(
+      'Session recordings',
+    );
   });
 
   it('lists changes with the status in the URL and hostile reasons as text', async () => {

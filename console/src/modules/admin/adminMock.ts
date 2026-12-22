@@ -978,6 +978,15 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
     };
   };
   ctx.caseLegalDays = () => retention.value.settings.case_legal_days ?? 395;
+  /** The server's own words (`not_covered` in its `settings.rs`). */
+  const notCovered: S.NotCovered[] = [
+    {
+      what: 'captures',
+      reason:
+        'no component registers session recordings yet: `captures_days` deletes none, a legal ' +
+        'hold does not lock them and an erasure does not find them; they are kept',
+    },
+  ];
   const retentionView = (): S.RetentionView => ({
     settings: retention.value.settings,
     enforced:
@@ -993,6 +1002,7 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
     ...(retention.value.updated_by ? { updated_by: retention.value.updated_by } : {}),
     ...(retention.value.approval ? { approval: retention.value.approval } : {}),
     ...(lastPass ? { last_pass: lastPass } : {}),
+    not_covered: notCovered,
   });
 
   // Single sign-on ---------------------------------------------------------------------------
@@ -1752,7 +1762,11 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
       if (p.length) problem('validation_failed', 'the settings do not validate', { errors: p });
       return {
         status: 200,
-        body: { settings, would_delete: wouldDelete(settings, retention.value.settings) },
+        body: {
+          settings,
+          would_delete: wouldDelete(settings, retention.value.settings),
+          not_covered: notCovered,
+        },
       };
     },
 
