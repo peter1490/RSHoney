@@ -232,6 +232,9 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
   and mail logins, padded or not) and hexadecimal text (digits together, or bytes a blank or a
   colon apart) are decoded once and read the same way, UTF-16LE included. A finding replaces
   the whole encoded run. A run of either with nothing protected inside is left as it is.
+  An NTLM message is also read from where its marker stands inside a run, once for each of the
+  four alignments, so the work grows with the length of the text and not with the number of
+  markers in it.
 - **Wide networks.** An address with fewer than four numbers, one integer, 32 hexadecimal
   digits and octets in reverse order are also how versions, sizes, digests and other hosts are
   written. They count for a protected host and for a network of `/24` or longer (`/64` in

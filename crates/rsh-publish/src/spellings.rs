@@ -157,6 +157,11 @@ impl Reading {
 }
 
 /// The runs of base64 in `text`, and those an NTLM message starts inside one.
+///
+/// At most four for one stretch of the alphabet, so that reading them costs no more than four
+/// times the text however many markers it repeats: decoding from a marker also reads every
+/// later marker a whole number of groups of four further on, so one start for each alignment
+/// reads them all.
 fn base64_runs(text: &str) -> Vec<Range<usize>> {
     let alphabet = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/');
     let bytes = text.as_bytes();
@@ -180,11 +185,15 @@ fn base64_runs(text: &str) -> Vec<Range<usize>> {
         }
         // `/` is of the alphabet: a message after one in a path would be read out of step.
         if let Some(run) = text.get(i..end) {
-            out.extend(
-                run.match_indices(NTLM_BASE64)
-                    .filter(|(at, _)| *at > 0)
-                    .map(|(at, _)| i.saturating_add(at)..padded),
-            );
+            // The run's own start reads the markers whole groups away from it.
+            let mut read = [true, false, false, false];
+            for (at, _) in run.match_indices(NTLM_BASE64) {
+                if let Some(seen) = read.get_mut(at % 4)
+                    && !std::mem::replace(seen, true)
+                {
+                    out.push(i.saturating_add(at)..padded);
+                }
+            }
         }
         i = end;
     }
@@ -894,4 +903,91 @@ pub fn redact(text: &str, mut spans: Vec<Range<usize>>, with: &str) -> (String, 
     }
     out.push_str(text.get(at..).unwrap_or_default());
     (out, count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use proptest::prelude::*;
+
+    /// What the runs decode to, as [`encoded`] decodes them.
+    fn decodes(text: &str, run: Range<usize>) -> Option<Vec<u8>> {
+        let run = text.get(run)?.trim_end_matches('=');
+        let whole = run.len().checked_sub(usize::from(run.len() % 4 == 1))?;
+        BASE64.decode(run.get(..whole)?).ok()
+    }
+
+    /// The review's decompression bomb: one run that repeats the NTLM marker. Every marker
+    /// used to open a run of its own up to the end, so the cost was quadratic.
+    #[test]
+    fn repeated_ntlm_markers_cost_no_more_than_the_run() {
+        let text = NTLM_BASE64.repeat(400);
+        let runs = base64_runs(&text);
+        assert!(runs.len() <= 4, "{} runs", runs.len());
+        let read: usize = runs.iter().map(ExactSizeIterator::len).sum();
+        assert!(read <= 4 * text.len(), "{read} characters read");
+        let decoded: usize = Reading::all(&text).iter().map(|r| r.text().len()).sum();
+        assert!(decoded <= 8 * text.len(), "{decoded} bytes of readings");
+    }
+
+    #[test]
+    fn hexadecimal_text_costs_no_more_than_twice_its_length() {
+        for unit in [
+            "0",
+            "aa ",
+            "aa aa aaa ",
+            "ab:",
+            "ab ab ab  ",
+            "a1 b2:c3 ",
+            "0 aa:",
+            "aaa ",
+        ] {
+            let text = unit.repeat(2000);
+            let decoded: usize = hex_runs(&text).iter().map(|(_, d)| d.len()).sum();
+            assert!(decoded <= 2 * text.len(), "{unit:?}: {decoded}");
+        }
+    }
+
+    proptest! {
+        /// Fewer runs read nothing less: what decoding from any marker gives stands in what
+        /// the runs decode to.
+        #[test]
+        fn every_marker_is_still_read(
+            parts in proptest::collection::vec(
+                prop_oneof![Just(NTLM_BASE64.to_owned()), "[A-Za-z0-9+/]{0,9}"],
+                1..12,
+            )
+        ) {
+            let text = parts.concat();
+            let read: Vec<Vec<u8>> = base64_runs(&text)
+                .into_iter()
+                .filter_map(|r| decodes(&text, r))
+                .collect();
+            for (at, _) in text.match_indices(NTLM_BASE64) {
+                let Some(from_marker) = decodes(&text, at..text.len()) else {
+                    continue;
+                };
+                prop_assert!(
+                    read.iter().any(|r| r.ends_with(&from_marker)),
+                    "the marker at {at} of {text}"
+                );
+            }
+        }
+
+        /// A name behind a marker at any offset of a run is found.
+        #[test]
+        fn a_message_behind_other_markers_is_read(before in "[A-Za-z0-9+/]{0,13}") {
+            let mut message = b"NTLMSSP\0\x02\0\0\0edge-fw-01".to_vec();
+            message.extend_from_slice(b"!!");
+            let text = format!(
+                "{NTLM_BASE64}{before}{NTLM_BASE64}{before}{}",
+                STANDARD.encode(&message)
+            );
+            let found = Reading::all(&text)
+                .iter()
+                .any(|r| !needle_spans(r.text(), &["edge-fw-01"]).is_empty());
+            prop_assert!(found, "{text}");
+        }
+    }
 }
