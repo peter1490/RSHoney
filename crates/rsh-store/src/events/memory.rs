@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::oneshot;
 use parking_lot::{Mutex, RwLock};
 use rsh_base::{BoxFuture, Env};
 use rsh_core::Timestamp;
@@ -92,6 +93,8 @@ pub struct MemoryEventStore {
     delete_rule: RwLock<bool>,
     references: RwLock<Refs>,
     sent: Mutex<Sent>,
+    /// Where the next count waits, once armed.
+    hold_count: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 impl std::fmt::Debug for MemoryEventStore {
@@ -115,6 +118,7 @@ impl MemoryEventStore {
             delete_rule: RwLock::new(false),
             references: RwLock::new(Refs::default()),
             sent: Mutex::new(Sent::default()),
+            hold_count: Mutex::new(None),
         }
     }
 
@@ -148,6 +152,16 @@ impl MemoryEventStore {
     /// While `on`, [`EventStore::add_protected`] fails, as with its table gone for good.
     pub fn refuse_protected(&self, on: bool) {
         self.references.write().refusing = on;
+    }
+
+    /// Makes the next [`EventStore::count_sparing`] stop until it is told to go on: the first
+    /// end says when it has stopped, sending on the second lets it go on. For a test that acts
+    /// between what a caller reads and what it does next.
+    pub fn hold_next_count(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (stopped, seen) = oneshot::channel();
+        let (go, gone) = oneshot::channel();
+        *self.hold_count.lock() = Some((stopped, gone));
+        (seen, go)
     }
 
     /// Loses every set of references, as a truncated table would.
@@ -759,7 +773,15 @@ impl EventStore for MemoryEventStore {
         req: &'a DeleteRequest,
         spare: &'a Spare,
     ) -> BoxFuture<'a, StoreResult<u64>> {
-        Box::pin(async move { Ok(u64::try_from(self.due(req, spare)?.len()).unwrap_or(u64::MAX)) })
+        Box::pin(async move {
+            let held = self.hold_count.lock().take();
+            if let Some((stopped, go)) = held {
+                // A test that gave up lets the count go on.
+                let _ = stopped.send(());
+                let _ = go.await;
+            }
+            Ok(u64::try_from(self.due(req, spare)?.len()).unwrap_or(u64::MAX))
+        })
     }
 
     fn days_sparing<'a>(

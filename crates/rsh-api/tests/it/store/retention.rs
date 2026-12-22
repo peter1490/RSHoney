@@ -2296,6 +2296,47 @@ async fn a_delete_whose_references_are_gone_is_stopped_and_reported() {
     assert_eq!((record.events_deleted, w.events().await), (1, 1));
 }
 
+/// Leases are dated by each host's clock: a replica 90 seconds ahead takes the rules lock
+/// that was just renewed. The pass that lost it sends no delete.
+#[tokio::test]
+async fn a_pass_whose_lock_a_fast_clock_took_sends_no_delete() {
+    let w = world().await;
+    w.retention.set_limits(quick());
+    w.event(398, "expired").await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.retention.set_limits(RetentionLimits {
+        prepare: 200 * MS,
+        ..quick()
+    });
+    let (stopped, go) = w.doubles().events.hold_next_count();
+    let (pass_lease, retention) = (w.lease(), w.retention.clone());
+    let settings = w.h.app.port::<dyn Repository<RetentionRecord>>().unwrap();
+    let pass = tokio::spawn(async move { retention.pass(settings.as_ref(), &pass_lease).await });
+    stopped.await.unwrap();
+    // The pass holds the lock and has not sent its delete. The other replica's clock says
+    // that the lock ran out, though it was taken a moment ago.
+    let leases = w.h.app.port::<dyn Repository<LeaseRecord>>().unwrap();
+    let ahead = Lease::new(leases, "retention_rules", w.env.as_ref());
+    let now = Timestamp::now(w.env.as_ref() as &dyn Env);
+    let theirs = now.checked_add(Duration::from_secs(90)).unwrap();
+    assert!(
+        ahead
+            .hold(theirs, RetentionLimits::default().lease)
+            .await
+            .unwrap()
+    );
+    go.send(()).unwrap();
+    drop(pass.await.unwrap());
+    let record = w.last_pass().await;
+    assert!(
+        record.problems.iter().any(|p| p.contains("lock was lost")),
+        "{record:?}"
+    );
+    assert_eq!((record.events_deleted, w.events().await), (0, 1));
+    assert_eq!(w.pending().await, 0);
+}
+
 /// What could not be told is named: the change is stored, the store that failed is not the
 /// one of the stored files.
 #[tokio::test]

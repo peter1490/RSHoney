@@ -283,6 +283,12 @@ because it deletes data; turn it on in one deployment only.
   process suspended longer than the lease between that renewal and the send. Its delete of
   events still spares what was protected meanwhile (the references are read when it runs); a
   delete of one capture or credential row by key is not covered.
+- **Hosts must have synchronised clocks** (NTP). A lease is dated by the clock of the host that
+  takes it, so a replica whose clock is ahead by more than what is left of a lease takes it
+  while the holder still counts on it: 90 seconds ahead takes a rules lock that was just
+  renewed. Evidence is then kept by the same rule as above: a delete is sent only just after a
+  renewal, which now fails, and a delete sent before is found and stopped by whoever took the
+  lock. What is left is the same case as above, between a renewal and the send.
 - **Counting.** The first pass, and every pass under a period shorter than the last pass had
   (setting, configuration, or a class that had none), only counts: `retention_pass`, served as
   `last_pass` of `getRetention`. Deletion starts one interval later.
