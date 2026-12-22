@@ -6,6 +6,7 @@ import { withGlobalParams } from '@/app/navigation';
 import { useOperationAccess } from '@/auth';
 import {
   Badge,
+  Banner,
   Button,
   Card,
   ChangeError,
@@ -298,7 +299,8 @@ export function FarmNodePage() {
   const named = health.data?.nodes.filter((x) => x.kind === 'farm_node' && x.id === id) ?? [];
   const h = named.find((x) => !x.leaving);
   const going = named.filter((x) => x.leaving);
-  if (resource.isPending || (!node && health.isPending))
+  // A node just deleted is looked for again before anything is said of its machine.
+  if (resource.isPending || (!node && going.length === 0 && health.isFetching))
     return (
       <Page>
         <PageHeader title="Farm node" breadcrumbs={crumbs} />
@@ -320,6 +322,22 @@ export function FarmNodePage() {
             <LeavingCards key={i} node={g} />
           ))}
           <Card title="Credentials" subtitle="Bearer tokens the machine still holds">
+            <CredentialList q={`farm_node:${quoteValue(id)}`} />
+          </Card>
+        </Page>
+      );
+    // Without the health report, whether a removed machine still runs is not known.
+    if (deleted && (health.isError || !health.data))
+      return (
+        <Page>
+          <PageHeader title={id} breadcrumbs={[...crumbs, { label: id }]} />
+          <FleetNav />
+          <Banner tone="danger" label="Not known whether it still runs">
+            No farm node is registered under this name. The fleet health could not be read, so
+            whether a machine removed under it still runs is not known.
+          </Banner>
+          <ErrorState error={health.error} onRetry={() => void health.refetch()} compact />
+          <Card title="Credentials" subtitle="Bearer tokens the machine may still hold">
             <CredentialList q={`farm_node:${quoteValue(id)}`} />
           </Card>
         </Page>

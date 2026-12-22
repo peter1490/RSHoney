@@ -7,6 +7,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { isApiError } from '@/api';
+import { ApiError } from '@/api/errors';
 import type { MockFault } from '@/api/mock';
 import type { KillSwitch, NodeHealth, NodeReport } from '@/api/schemas';
 import { paths } from '@/app/paths';
@@ -235,6 +236,31 @@ describe('A node that was removed and may still run', () => {
       ifMatch: retired.body.meta.etag,
     });
     expect((await healthOf(runtime)).filter((n) => n.leaving)).toEqual([]);
+  });
+
+  it('is not called unknown to the farm while the health report cannot be read', async () => {
+    const user = userEvent.setup();
+    const runtime = deception();
+    await remove(runtime, 'farm-1');
+    const call = runtime.transport.call.bind(runtime.transport) as unknown as Untyped;
+    let down = true;
+    const altered: Untyped = async (...args) => {
+      if (down && args[0] === 'getFleetHealth')
+        throw new ApiError({ status: 503, code: 'unavailable', title: 'Unavailable' });
+      return call(...args);
+    };
+    vi.spyOn(runtime.transport, 'call').mockImplementation(
+      altered as unknown as typeof runtime.transport.call,
+    );
+    renderApp({ path: paths.farmNode('farm-1'), runtime });
+    const banner = await screen.findByRole('alert', { name: 'Not known whether it still runs' });
+    expect(banner).toHaveTextContent('whether a machine removed under it still runs is not known');
+    down = false;
+    const retries = screen.getAllByRole('button', { name: /retry/i });
+    for (const button of retries) await user.click(button);
+    expect(
+      await screen.findByRole('region', { name: /Leaving/ }, { timeout: 3000 }),
+    ).toBeInTheDocument();
   });
 
   it('is marked in the node list of a kill switch', async () => {
