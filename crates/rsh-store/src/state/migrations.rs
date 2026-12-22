@@ -67,6 +67,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "alert_session_totals",
         sql: include_str!("sql/0006_alert_session_totals.sql"),
     },
+    Migration {
+        version: 7,
+        name: "recordings",
+        sql: include_str!("sql/0007_recordings.sql"),
+    },
 ];
 
 /// The schema version this build expects: the last migration, with a checksum over all of
@@ -114,6 +119,17 @@ pub fn render_init_files() -> Vec<(String, String)> {
 pub fn pipeline_tables_ddl() -> String {
     let mut s = String::new();
     for t in super::pipeline::tables() {
+        s.push_str(&t.ddl());
+        s.push('\n');
+    }
+    s
+}
+
+/// The recording tables of migration 7 as generated from their specifications
+/// ([`super::recording::tables`]).
+pub fn recording_tables_ddl() -> String {
+    let mut s = String::new();
+    for t in super::recording::tables() {
         s.push_str(&t.ddl());
         s.push('\n');
     }
@@ -247,6 +263,28 @@ mod tests {
             .collect();
         assert_eq!(written, generated);
         assert!(!written.is_empty());
+    }
+
+    #[test]
+    fn migration_seven_matches_the_recording_tables() {
+        let sql = MIGRATIONS[6].sql;
+        for t in super::super::recording::tables() {
+            let ddl = t.ddl();
+            assert!(
+                sql.contains(&ddl),
+                "migration 0007 does not contain the DDL generated for {}:\n{ddl}\n\
+                 (a released migration must not change: add a new one)",
+                t.name
+            );
+        }
+    }
+
+    /// Drafts the DDL of migration 7: `cargo test --lib draft_recording_ddl -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore]
+    fn draft_recording_ddl() {
+        println!("{}", recording_tables_ddl());
     }
 
     /// Drafts the pipeline-table DDL: `cargo test --lib draft_pipeline_ddl -- --ignored
