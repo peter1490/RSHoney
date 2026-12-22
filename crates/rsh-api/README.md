@@ -252,14 +252,20 @@ deleting what is stored keeps working.
   hold the allow-list back.
 - Known scanners and allow-list networks and names are read by the functions the workers read
   them with (`rsh_alert::console::values`): a value is stored in its one form
-  (`192.0.2.0/24 ` as `192.0.2.0/24`, a bare address as a host network, names in lower case)
-  or refused (`422`), so an `xn--` label that does not decode, a numeric last label and an
-  IPv4-mapped network with a prefix under 96 are not taken. Each list takes at most 10,000
+  (`192.0.2.0/24 ` as `192.0.2.0/24`, a bare address as a host network, names, digests and
+  hexadecimal fingerprints in lower case) or refused (`422`), so an `xn--` label that does not
+  decode, a numeric last label, an IPv4-mapped network with a prefix under 96 and a network at
+  `::` with a prefix of 1 to 95 are not taken. Each list takes at most 10,000
   entries (`422 policy_violation`).
 - A record stored before those checks may be one the workers cannot read. They then hold back
   what it might allow (`rsh-workers` README) and allow-list entries and feeds carry `refused`,
   naming what is held back and the record. It concerns what the workers deliver: this server
   goes on serving what was published through it.
+- This server's own guards read a stored record as the workers do, whatever form it was stored
+  in. A record that cannot be read refuses what it might allow: a new feed entry
+  (`allow_listed`) and a block (`block_source`). A record that does not decode at all fails the
+  request. Entries already in a feed stay served: they are left out for the records that can be
+  read, not for one that cannot.
 
 **Written here for another component.** `inventory::HANDOFFS` lists every store the API writes
 for somebody else to read, with the file that reads it or none yet; a test fails on a store that
@@ -379,7 +385,8 @@ tokio::spawn(tail.run(Duration::from_secs(1), shutdown));   // the live feed on 
   `format=csv|jsonl`), and answer an empty activity for an unknown subject (no `not_found`).
 - **Sessions.** `open_case` stores the case in the cases module (session attached);
   `block_source` publishes to the oldest active internal blocking feed through the sharing
-  engine (`no_feed` without one); the guard reads the sharing allow-list and known scanners.
+  engine (`no_feed` without one); the guard reads the sharing allow-list (`network` entries,
+  and `domain` entries that hold an address) and the known scanners.
 
 ## Tests
 

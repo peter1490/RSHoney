@@ -22,8 +22,8 @@ use crate::macros::api_enum;
 use crate::modules::shared::{Resource, repo_of};
 
 use super::live::{LiveAlertConfig, refusal};
-use rsh_alert::console::values;
 use super::rules::parse_duration;
+use rsh_alert::console::values;
 
 /// A network: address and prefix length.
 pub type Cidr = (IpAddr, u8);
@@ -250,11 +250,7 @@ pub struct RouteDigest {
 /// Validation through `rsh-alert`'s own loader: the value goes into an engine configuration
 /// (`destinations` or `maintenance`, one entry) that `rsh_alert::Engine::with_config` must
 /// accept. Every problem the engine reports is returned, its location relative to the entry.
-fn engine_accepts(
-    ctx: &Ctx,
-    section: &str,
-    entry: serde_json::Value,
-) -> Result<(), ApiError> {
+fn engine_accepts(ctx: &Ctx, section: &str, entry: serde_json::Value) -> Result<(), ApiError> {
     let doc = serde_json::json!({ section: [entry] });
     let config: rsh_alert::EngineConfig = match serde_json::from_value(doc) {
         Ok(c) => c,
@@ -335,7 +331,12 @@ impl Resource for NotificationRoute {
     fn written_warning<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
             // What cannot be read is not warned about: the write is done either way.
-            let loaded = ctx.port::<dyn LiveAlertConfig>().ok()?.loaded().await.ok()??;
+            let loaded = ctx
+                .port::<dyn LiveAlertConfig>()
+                .ok()?
+                .loaded()
+                .await
+                .ok()??;
             if loaded.channels.is_empty() {
                 return None;
             }
@@ -477,7 +478,10 @@ impl Resource for NotificationRoute {
         if let Some(r) = &self.rate_limit
             && r.per.len() > 32
         {
-            return Err(ApiError::invalid_field("rate_limit.per", "a duration (`10m`)"));
+            return Err(ApiError::invalid_field(
+                "rate_limit.per",
+                "a duration (`10m`)",
+            ));
         }
         if let Some(d) = &self.digest
             && d.every.len() > 32
@@ -676,11 +680,21 @@ impl MaintenanceWindow {
                      until",
                 ));
             }
-            if c.at.len() > 8 || c.duration.len() > 32 || c.utc_offset.as_ref().is_some_and(|o| o.len() > 8) {
-                return Err(ApiError::invalid_field("calendar", "malformed time, duration or offset"));
+            if c.at.len() > 8
+                || c.duration.len() > 32
+                || c.utc_offset.as_ref().is_some_and(|o| o.len() > 8)
+            {
+                return Err(ApiError::invalid_field(
+                    "calendar",
+                    "malformed time, duration or offset",
+                ));
             }
-            if c.months.len() > 12 || c.days.len() > 62 || c.weekdays.len() > 7 || c.nth.len() > 10 {
-                return Err(ApiError::invalid_field("calendar", "too many selector entries"));
+            if c.months.len() > 12 || c.days.len() > 62 || c.weekdays.len() > 7 || c.nth.len() > 10
+            {
+                return Err(ApiError::invalid_field(
+                    "calendar",
+                    "too many selector entries",
+                ));
             }
             return match self.end.duration_since(self.start) {
                 Some(d) if !d.is_zero() && d <= MAX_SERIES => Ok(()),
@@ -766,7 +780,16 @@ impl KnownScanner {
     /// The networks, as the workers read them: both readings of an IPv4-mapped value stored
     /// before such a value was refused.
     pub fn parsed(&self) -> Vec<Cidr> {
-        self.networks.iter().flat_map(|n| listed_networks(n)).collect()
+        self.networks
+            .iter()
+            .flat_map(|n| listed_networks(n))
+            .collect()
+    }
+
+    /// Whether what it lists is not wholly known: a network that cannot be read, or none. It
+    /// might then list any address.
+    pub fn unreadable(&self) -> bool {
+        self.networks.is_empty() || self.networks.iter().any(|n| values::covered(n).is_none())
     }
 }
 

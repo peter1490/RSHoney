@@ -50,6 +50,7 @@ use crate::etag::{IfMatch, etag};
 use crate::ids::{AllowEntryId, DisclosureId, FeedId};
 use crate::list::{ListSpec, NoParams};
 use crate::modules::detection::live::lists_refusal;
+use crate::modules::detection::routing::KnownScanner;
 use crate::modules::shared::{check_room, repo_source};
 use crate::store::{Repository, Versioned};
 use guard::{GuardPolicy, canonical_allow_value};
@@ -453,6 +454,7 @@ pub fn publication(r: &mut Registrar) -> (Arc<dyn Repository<Feed>>, Arc<dyn Pub
     let inventory = r.port(|| {
         Arc::new(FleetOpsecInventory::new(decoys, sensors, personas)) as Arc<dyn OpsecInventory>
     });
+    let scanners = r.resource_repository::<KnownScanner>(10_000);
     let entries = r.repository::<PublishedEntry>("feed_entry", 1_000_000);
     let tombstones = r.repository::<ports::Tombstone>("feed_tombstone", ports::MAX_TOMBSTONES);
     let engine = r.port(|| {
@@ -463,6 +465,7 @@ pub fn publication(r: &mut Registrar) -> (Arc<dyn Repository<Feed>>, Arc<dyn Pub
                 GuardPolicy::default(),
                 entries,
             )
+            .with_scanners(scanners)
             .with_tombstones(tombstones),
         ) as Arc<dyn PublicationEngine>
     });
@@ -475,7 +478,10 @@ pub fn register(r: &mut Registrar) {
     taxii::register(r);
     keys::register(r);
     edit::register(r);
-    for kind in [ApprovalKind::ExternalFeedPublication, ApprovalKind::Disclosure] {
+    for kind in [
+        ApprovalKind::ExternalFeedPublication,
+        ApprovalKind::Disclosure,
+    ] {
         r.approval_executor(kind, Arc::new(SharingExecutor(kind)));
     }
     r.repository::<Disclosure>("disclosure", 10_000);
@@ -773,35 +779,36 @@ async fn list_feeds(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiErro
     };
     // The API's feeds and the pipeline's, evaluated together.
     let repo = feeds(&ctx)?;
-    let source: Arc<dyn crate::list::export::ListSource<FeedView>> = Arc::new(
-        move |q: crate::list::ListQuery| -> rsh_base::BoxFuture<
-            'static,
-            Result<crate::list::PageOut<FeedView>, ApiError>,
-        > {
-            let (repo, pipe, env) = (repo.clone(), pipe.clone(), env.clone());
-            let refused = refused.clone();
-            Box::pin(async move {
-                let now = Timestamp::now(env.as_ref());
-                let mut rows: Vec<(String, FeedView)> = repo
-                    .scan(MAX_FEEDS)
-                    .await?
-                    .into_iter()
-                    .map(|(k, v)| (k, FeedView::of(v, now, refused.clone())))
-                    .collect();
-                for f in pipe.feeds().await.map_err(port_down)? {
-                    let v = Versioned {
-                        revision: PIPELINE_REVISION,
-                        value: f,
-                    };
-                    rows.push((
-                        v.value.id.to_string(),
-                        FeedView::of(v, now, refused.clone()),
-                    ));
-                }
-                Ok(crate::modules::credentials::rows::select_rows(rows, &q))
-            })
-        },
-    );
+    let source: Arc<dyn crate::list::export::ListSource<FeedView>> =
+        Arc::new(
+            move |q: crate::list::ListQuery| -> rsh_base::BoxFuture<
+                'static,
+                Result<crate::list::PageOut<FeedView>, ApiError>,
+            > {
+                let (repo, pipe, env) = (repo.clone(), pipe.clone(), env.clone());
+                let refused = refused.clone();
+                Box::pin(async move {
+                    let now = Timestamp::now(env.as_ref());
+                    let mut rows: Vec<(String, FeedView)> = repo
+                        .scan(MAX_FEEDS)
+                        .await?
+                        .into_iter()
+                        .map(|(k, v)| (k, FeedView::of(v, now, refused.clone())))
+                        .collect();
+                    for f in pipe.feeds().await.map_err(port_down)? {
+                        let v = Versioned {
+                            revision: PIPELINE_REVISION,
+                            value: f,
+                        };
+                        rows.push((
+                            v.value.id.to_string(),
+                            FeedView::of(v, now, refused.clone()),
+                        ));
+                    }
+                    Ok(crate::modules::credentials::rows::select_rows(rows, &q))
+                })
+            },
+        );
     ctx.list(req, source).await
 }
 
@@ -1233,15 +1240,13 @@ async fn create_disclosure(
     if let Some(a) = approval_id {
         ev = ev.approval(a);
     }
-    ctx.audit_write(
-        ev.detail(json!({
-                "two_person": "requested",
-                "recipient": d.recipient,
-                "include_internals": d.include_internals,
-                "redactions": d.redactions,
-                "manifest_sha256": d.package.manifest_sha256,
-            })),
-    )
+    ctx.audit_write(ev.detail(json!({
+        "two_person": "requested",
+        "recipient": d.recipient,
+        "include_internals": d.include_internals,
+        "redactions": d.redactions,
+        "manifest_sha256": d.package.manifest_sha256,
+    })))
     .await?;
     let v = DisclosureView::of(disclosures(&ctx)?.insert(&key, d).await?, now);
     Ok(tagged(StatusCode::CREATED, &v.etag.clone(), &v))
@@ -1280,9 +1285,7 @@ async fn decide_disclosure(
                 let view = DisclosureView::of(load_disclosure(&ctx, id).await?, ctx.now());
                 return Ok(tagged(StatusCode::OK, &view.etag.clone(), &view));
             }
-            Some(rejected) => {
-                decided_of(&cur.value.approval, &rejected, TwoPersonVerdict::Reject)
-            }
+            Some(rejected) => decided_of(&cur.value.approval, &rejected, TwoPersonVerdict::Reject),
         },
         None => decide_two_person(&ctx, &cur.value.approval, &body)?,
     };

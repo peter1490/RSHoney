@@ -2,26 +2,41 @@
 //! form, or nothing stored.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use http::{Method, StatusCode};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use rsh_alert::console::values;
+use rsh_api::backend::StoreBackend;
 use rsh_api::modules::detection::live::{
     LiveAlertConfig, LoadedAlertConfig, MemoryLiveAlertConfig,
 };
 use rsh_api::modules::detection::routing::KnownScanner;
+use rsh_api::modules::sessions::actions::AllowList;
 use rsh_api::modules::shared::Stored;
-use rsh_api::modules::sharing::model::AllowEntry;
+use rsh_api::modules::sharing::model::{
+    AllowEntry, Candidate, EvidenceRef, Feed, FeedSourceClass, Indicator, IndicatorKind,
+};
+use rsh_api::modules::sharing::ports::PublicationEngine;
 use rsh_api::store::Repository;
+use rsh_base::TestEnv;
 use rsh_core::Timestamp;
-use rsh_publish::AllowMatcher;
+use rsh_core::ids::Id;
+use rsh_publish::indicator::IndicatorValue;
 use rsh_publish::net::Cidr;
-use rsh_workers::console::{Holds, Lists};
+use rsh_publish::{AllowMatcher, FeedCompiler};
+use rsh_store::actor_state::MemoryCasActorStateStore;
+use rsh_store::state::model::{Setting, kind};
+use rsh_store::state::{StateStoreExt, api_collection_range};
+use rsh_workers::console::{ConsoleFeed, ConsoleSettings, Holds, Lists};
+use rsh_workers::stages::publish::{Screen, Verdict};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
-use crate::common::{Harness, relaxed};
+use crate::common::{Harness, START, relaxed};
 
 /// Values near what the lists take: networks and names with the slips a person makes, and
 /// anything at all.
@@ -173,10 +188,24 @@ async fn the_lists_are_stored_in_their_one_form_or_refused() {
         assert_eq!(r.json["spec"]["networks"], json!([stored]), "{written:?}");
         c.check("addKnownScanner", &r);
     }
+    let upper = "E7D705A3286E19EA42F587B344EE6865";
+    for (kind, written) in [
+        ("hash", json!({"algorithm": "md5", "value": upper})),
+        ("fingerprint", json!({"method": "ja3", "value": upper})),
+    ] {
+        let mut body = written;
+        body["category"] = json!("partner");
+        body["kind"] = json!(kind);
+        let r = h.post("/api/v1/allow-list", &ann, body).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{kind}: {}", r.text());
+        assert_eq!(r.json["value"], upper.to_lowercase(), "{kind}");
+        c.check("createAllowEntry", &r);
+    }
     for (kind, written) in [
         ("domain", "xn--a.example-partner.com"),
         ("domain", "partner.0x1"),
         ("network", "::ffff:192.0.2.0/24"),
+        ("network", "::/24"),
     ] {
         let body = json!({"category": "partner", "kind": kind, "value": written});
         let r = h.post("/api/v1/allow-list", &ann, body).await;
@@ -318,4 +347,304 @@ async fn what_the_workers_hold_back_is_said_on_the_entries_and_the_feeds() {
         }
         c.check("listFeeds", &listed);
     }
+}
+
+/// The address every record of the table was written to protect, and one none of them lists.
+const PROTECTED: &str = "198.18.61.7";
+const UNLISTED: &str = "198.18.99.1";
+
+/// What the API and the workers must make of a stored record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// As the API writes it, or an older form that says the same: nothing else waits.
+    Clean,
+    /// Both readings of a mapped value are listed; it is reported.
+    TwoWays,
+    /// What it covers is not known to the workers, or to the API: every address waits.
+    Unknown,
+}
+
+/// A record as it may be stored: what was written by this API, by an earlier one, or by hand.
+struct Row {
+    collection: &'static str,
+    /// Members laid over a record the API wrote (`allow_entry`), or over its `spec`
+    /// (`known_scanner`); `null` takes a member away.
+    over: Value,
+    read: Read,
+}
+
+fn allow(kind: &str, value: Value, read: Read) -> Row {
+    Row {
+        collection: "allow_entry",
+        over: json!({"kind": kind, "value": value}),
+        read,
+    }
+}
+
+fn scanner(over: Value, read: Read) -> Row {
+    Row {
+        collection: "known_scanner",
+        over,
+        read,
+    }
+}
+
+fn table() -> Vec<Row> {
+    use Read::{Clean, TwoWays, Unknown};
+    let network = |value: &str, read| allow("network", json!(value), read);
+    let domain = |value: &str| allow("domain", json!(value), Unknown);
+    let listing = |networks: Value, read| scanner(json!({"networks": networks}), read);
+    let mut rows = vec![
+        // Allow entries of a network.
+        network("198.18.61.0/24", Clean),
+        network(" 198.18.61.0/24 ", Clean),
+        network("198.18.61.0/024", Clean),
+        network(PROTECTED, Clean),
+        network("::ffff:198.18.61.0/120", Clean),
+        network("::ffff:198.18.61.0/24", TwoWays),
+        network("::/24", Unknown),
+        network("198.18.61.0 /24", Unknown),
+        network("198.18.61.0/33", Unknown),
+        network("198.18.61.7 (partner)", Unknown),
+        network("", Unknown),
+        network(&format!("198.18.61.0/24{}", " ".repeat(3000)), Unknown),
+        // Allow entries of a name that hold an address.
+        domain(PROTECTED),
+        domain("198.18.61.7."),
+        domain("198.18.61.0/24"),
+        domain("::ffff:198.18.61.7"),
+        // Entries that do not say what they are.
+        allow("planet", json!(PROTECTED), Unknown),
+        allow("network", Value::Null, Unknown),
+        allow("network", json!(3), Unknown),
+        // Known scanners.
+        listing(json!(["198.18.61.0/24"]), Clean),
+        listing(json!([" 198.18.61.0/24"]), Clean),
+        listing(json!(["::ffff:198.18.61.0/24"]), TwoWays),
+        listing(json!(["::/24"]), Unknown),
+        listing(json!(["198.18.61.0/33"]), Unknown),
+        listing(json!(["203.0.114.0/24", "the survey range"]), Unknown),
+        listing(json!([]), Unknown),
+        listing(json!("198.18.61.0/24"), Unknown),
+        scanner(
+            json!({"networks": null, "network": ["198.18.61.0/24"]}),
+            Unknown,
+        ),
+        scanner(json!({"networks": null}), Unknown),
+        scanner(
+            json!({"name": null, "networks": ["198.18.61.0/24"]}),
+            Unknown,
+        ),
+        scanner(
+            json!({"expires_at": "never", "networks": ["198.18.61.0/24"]}),
+            Unknown,
+        ),
+    ];
+    // A category this API does not know.
+    rows.push(Row {
+        collection: "allow_entry",
+        over: json!({"category": "friend", "kind": "network", "value": "198.18.61.0/24"}),
+        read: Unknown,
+    });
+    rows
+}
+
+fn lay(base: &Value, over: &Value) -> Value {
+    let mut out = base.clone();
+    let members = out.as_object_mut().expect("object");
+    for (k, v) in over.as_object().expect("object") {
+        if v.is_null() {
+            members.remove(k);
+        } else {
+            members.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+/// The application and the publisher's feed over one state store, and what is asked of them.
+struct Guards {
+    h: Harness,
+    backend: Arc<StoreBackend>,
+    feed: Feed,
+    compiler: Arc<FeedCompiler>,
+}
+
+impl Guards {
+    fn row_id(collection: &str) -> Id<kind::Setting> {
+        let base = api_collection_range(collection).0.as_u128();
+        Id::from_uuid(Uuid::from_u128(base + 1)).expect("uuid v7")
+    }
+
+    async fn store(&self, collection: &str, value: Value) {
+        let row = Setting {
+            id: Self::row_id(collection),
+            key: format!("api/{collection}/old"),
+            value,
+        };
+        self.backend
+            .shared()
+            .state()
+            .create("system:test", &row)
+            .await
+            .expect("stored");
+    }
+
+    async fn remove(&self, collection: &str) {
+        let id = Self::row_id(collection);
+        let row = self
+            .backend
+            .shared()
+            .state()
+            .get::<Setting>(id)
+            .await
+            .expect("read");
+        let revision = row.expect("stored").meta.revision;
+        self.backend
+            .shared()
+            .state()
+            .delete::<Setting>("system:test", id, revision)
+            .await
+            .expect("deleted");
+    }
+
+    /// Whether the workers, the API's feed guard and its block refusal let `ip` through, and
+    /// whether the workers report something they could not read.
+    async fn let_through(&self, ip: &str) -> ([bool; 3], bool) {
+        let env: Arc<dyn rsh_base::Env> = self.h.env.clone();
+        let console = ConsoleFeed::new(
+            self.backend.shared().state().clone(),
+            Arc::new(MemoryCasActorStateStore::new(env.clone())),
+            env.clone(),
+            ConsoleSettings::default(),
+        );
+        console.refresh().await.expect("read");
+        let reported = console.current().0.lists_problem.is_some();
+        let screen = Screen::new(
+            Some(console),
+            BTreeMap::from([("feed".to_owned(), self.compiler.clone())]),
+            env,
+        );
+        let address: IpAddr = ip.parse().expect("address");
+        let workers =
+            screen.verdict("feed", &IndicatorValue::Address { value: address }) == Verdict::Clear;
+
+        let now = Timestamp::now(self.h.env.as_ref());
+        let ago = |secs| now.checked_sub(Duration::from_secs(secs)).expect("time");
+        let candidate = Candidate {
+            indicator: Indicator {
+                kind: IndicatorKind::Address,
+                value: ip.to_owned(),
+                algorithm: None,
+                method: None,
+            },
+            confidence: 100,
+            first_seen: ago(3600),
+            last_seen: ago(60),
+            expires: now.checked_add(Duration::from_secs(3600)),
+            source_class: FeedSourceClass::Unknown,
+            tags: Default::default(),
+            evidence: vec![EvidenceRef {
+                session_id: "ses_1".to_owned(),
+                observed_at: ago(60),
+                stage: None,
+                honey_credential: true,
+                vulns: Vec::new(),
+            }],
+        };
+        let engine = self.h.app.port::<dyn PublicationEngine>().expect("engine");
+        let guard = engine
+            .preview(&self.feed, std::slice::from_ref(&candidate), now)
+            .await
+            .is_ok_and(|r| !r.accepted.is_empty());
+
+        let listed = self.h.app.port::<dyn AllowList>().expect("allow list");
+        let block = matches!(listed.lookup(address, now).await, Ok(None));
+        ([workers, guard, block], reported)
+    }
+}
+
+/// Whatever is stored, neither the workers' verdict, the API's feed guard nor its block
+/// refusal lets through an address the record was written to protect.
+#[tokio::test]
+async fn no_stored_record_lets_what_it_protects_through() {
+    let env = Arc::new(TestEnv::new(START, 7));
+    let backend = Arc::new(StoreBackend::memory(env));
+    let h = Harness::build_on(backend.clone(), relaxed(), |b| b).await;
+    let (ann, det) = (h.token("ann", &["analyst"]), h.token("det", &["detection"]));
+
+    // A blocking feed, and one record of each list as the API writes it.
+    let feed = json!({"name": "block", "purpose": "blocking",
+                      "kinds": ["address"], "format": "plain"});
+    let made = h.post("/api/v1/feeds", &ann, feed).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+    let feeds = h.app.port::<dyn Repository<Feed>>().expect("feeds");
+    let feed = feeds.scan(1).await.expect("read").remove(0).1.value;
+    let entry = json!({"category": "partner", "kind": "network", "value": "192.0.2.0/24"});
+    let made = h.post("/api/v1/allow-list", &ann, entry).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+    let listed = json!({"name": "survey", "reason": "research", "networks": ["192.0.2.0/24"]});
+    let made = h
+        .post("/api/v1/detection/known-scanners", &det, listed)
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+    let allows = h.app.port::<dyn Repository<AllowEntry>>().expect("allow");
+    let scanners = h
+        .app
+        .port::<dyn Repository<Stored<KnownScanner>>>()
+        .expect("scanners");
+    let (key, made) = allows.scan(1).await.expect("read").remove(0);
+    let allow_base = serde_json::to_value(&made.value).expect("entry");
+    allows.delete(&key, made.revision).await.expect("removed");
+    let (key, made) = scanners.scan(1).await.expect("read").remove(0);
+    let scanner_base = serde_json::to_value(&made.value).expect("scanner");
+    scanners.delete(&key, made.revision).await.expect("removed");
+
+    let compiler = serde_json::from_value(json!({
+        "feed_id": "feed", "name": "feed", "purpose": "blocking",
+        "kinds": ["address"], "max_ttl_secs": 3600
+    }))
+    .expect("policy");
+    let guards = Guards {
+        h,
+        backend,
+        feed,
+        compiler: Arc::new(FeedCompiler::new(compiler).expect("compiler")),
+    };
+    // Without a record, all three let both addresses through: what follows says something.
+    for ip in [PROTECTED, UNLISTED] {
+        assert_eq!(guards.let_through(ip).await, ([true; 3], false), "{ip}");
+    }
+
+    let mut wrong = Vec::new();
+    for row in table() {
+        let record = match row.collection {
+            "allow_entry" => lay(&allow_base, &row.over),
+            _ => {
+                let mut record = scanner_base.clone();
+                record["spec"] = lay(&scanner_base["spec"], &row.over);
+                record
+            }
+        };
+        let what = format!("{}: {}", row.collection, row.over)
+            .chars()
+            .take(100)
+            .collect::<String>();
+        guards.store(row.collection, record).await;
+        let (through, reported) = guards.let_through(PROTECTED).await;
+        if through != [false; 3] {
+            wrong.push(format!("{what}: {PROTECTED} let through {through:?}"));
+        }
+        let (others, _) = guards.let_through(UNLISTED).await;
+        if row.read != Read::Unknown && others != [true; 3] {
+            wrong.push(format!("{what}: {UNLISTED} held back {others:?}"));
+        }
+        // A category only this API does not know is read by the workers as the operator's.
+        let read_by_the_workers = row.read == Read::Clean || row.over.get("category").is_some();
+        if reported == read_by_the_workers {
+            wrong.push(format!("{what}: reported {reported}"));
+        }
+        guards.remove(row.collection).await;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

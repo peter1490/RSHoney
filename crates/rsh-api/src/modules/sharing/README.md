@@ -40,10 +40,13 @@ kept on the state store.
   values (24 built-in private, loopback, link-local, CGNAT, multicast, documentation and
   reserved ranges; decoy and sensor addresses; internal and special-use names and their
   parents; digests of empty input) always win; then the allow-list (research scanners, CDNs,
-  shared egress, own organisation, partners, operators); kind; justification and evidence;
+  shared egress, own organisation, partners, operators; a stored entry that cannot be read
+  refuses what it might allow); kind; justification and evidence;
   source class; confidence; times; mandatory expiry (clamped to the feed's maximum); network
   breadth (/24, /48); evidence strength on blocking feeds (exploit stage at least `trigger` or a
-  honey credential); caps. The publication engine applies them itself, whoever calls it.
+  honey credential); caps. The publication engine applies them itself, whoever calls it, and
+  refuses in a blocking feed what a known scanner in force lists, or might list when its record
+  cannot be read (`source_class_excluded`).
 - **Two people**: an external feed and a disclosure are requested by a person and decided by a
   different person holding the same permission before the request expires
   (`approval_ttl`). API keys can do neither (`human_required`); `self_approval_forbidden`,

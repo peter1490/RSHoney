@@ -45,14 +45,13 @@ use crate::error::{ApiError, ErrorCode};
 use crate::ids::{FeedEntryId, LabReplayId, PinId, RuleDraftId};
 use crate::macros::api_enum;
 use crate::modules::detection::drafts::{DraftFormat, DraftSource, DraftSpec, create_draft};
-use crate::modules::detection::routing::{
-    Cidr, KnownScanner, cidr_contains, listed_networks, parse_cidr,
-};
+use crate::modules::detection::routing::{Cidr, KnownScanner, cidr_contains, parse_cidr};
 use crate::modules::fleet::model::{KillSwitch, KillSwitchScope, KillSwitchState};
 use crate::modules::fleet::state::{self, EngageKillSwitch};
 use crate::modules::live::pins::{Pin, PinNotifier, PinTargetKind, create_pin};
 use crate::modules::shared::Stored;
-use crate::modules::sharing::model::{AllowEntry, AllowKind};
+use crate::modules::sharing::guard::{Canon, allow_match, allow_unreadable};
+use crate::modules::sharing::model::AllowEntry;
 use crate::store::Repository;
 
 /// Default lifetime of a blocking entry.
@@ -434,7 +433,12 @@ impl BlockingFeed for PublicationBlockingFeed {
             };
             let report = self
                 .engine
-                .publish(&feed, std::slice::from_ref(&candidate), &entry.added_by, now)
+                .publish(
+                    &feed,
+                    std::slice::from_ref(&candidate),
+                    &entry.added_by,
+                    now,
+                )
                 .await?;
             if let Some(r) = report.rejected.first() {
                 return Ok(Err(BlockRefusal {
@@ -512,6 +516,9 @@ pub struct AllowHit {
     pub reference: String,
     /// Entry name.
     pub name: String,
+    /// The entry cannot be read: it might cover the address, so it is not blocked.
+    #[serde(default)]
+    pub unreadable: bool,
 }
 
 /// Addresses never to block: the sharing module's allow-list (its `network` entries) plus the
@@ -585,32 +592,34 @@ impl AllowList for MemoryAllowList {
                     list: "allow_list".into(),
                     reference: r.clone(),
                     name: n.clone(),
+                    unreadable: false,
                 }));
             }
+            // The entries are read as the workers read them, by the feed guard's own two
+            // questions; one that cannot be read refuses what it might cover.
+            let canon = Canon::Address(ip.to_canonical());
             if let Some(shared) = &self.shared {
-                let entries = shared
+                let entries: Vec<AllowEntry> = shared
                     .scan(MAX_GUARD_SCAN)
                     .await
-                    .map_err(|e| e.to_string())?;
-                for (_, v) in entries {
-                    let e = &v.value;
-                    if e.kind != AllowKind::Network {
-                        continue;
-                    }
-                    if listed_networks(&e.value)
-                        .into_iter()
-                        .any(|net| cidr_contains(net, ip))
-                    {
-                        return Ok(Some(AllowHit {
-                            list: "allow_list".into(),
-                            reference: e.id.to_string(),
-                            name: if e.note.is_empty() {
-                                e.category.as_str().to_owned()
-                            } else {
-                                crate::error::clip(&e.note, 200)
-                            },
-                        }));
-                    }
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|(_, v)| v.value)
+                    .collect();
+                let hit = allow_match(&canon, &entries)
+                    .map(|e| (e, false))
+                    .or_else(|| allow_unreadable(&canon, &entries).map(|e| (e, true)));
+                if let Some((e, unreadable)) = hit {
+                    return Ok(Some(AllowHit {
+                        list: "allow_list".into(),
+                        reference: e.id.to_string(),
+                        name: if e.note.is_empty() {
+                            e.category.as_str().to_owned()
+                        } else {
+                            crate::error::clip(&e.note, 200)
+                        },
+                        unreadable,
+                    }));
                 }
             }
             let scanners = self
@@ -618,6 +627,7 @@ impl AllowList for MemoryAllowList {
                 .scan(MAX_GUARD_SCAN)
                 .await
                 .map_err(|e| e.to_string())?;
+            let mut unreadable = None;
             for (key, v) in scanners {
                 let s = &v.value.spec;
                 if s.expires_at.is_some_and(|e| e <= now) {
@@ -628,10 +638,19 @@ impl AllowList for MemoryAllowList {
                         list: "known_scanner".into(),
                         reference: key,
                         name: s.name.clone(),
+                        unreadable: false,
                     }));
                 }
+                if unreadable.is_none() && s.unreadable() {
+                    unreadable = Some(AllowHit {
+                        list: "known_scanner".into(),
+                        reference: key,
+                        name: s.name.clone(),
+                        unreadable: true,
+                    });
+                }
             }
-            Ok(None)
+            Ok(unreadable)
         })
     }
 }
@@ -788,13 +807,17 @@ pub async fn guard_block(ctx: &Ctx, ip: IpAddr) -> Result<(), ApiError> {
         .await
         .map_err(port_down)?;
     if let Some(h) = hit {
+        let list = h.list.replace('_', " ");
         return Err(refused(
             "allow_listed",
-            format!(
-                "the address is on the {} ({})",
-                h.list.replace('_', " "),
-                h.reference
-            ),
+            if h.unreadable {
+                format!(
+                    "the {list} entry {} cannot be read: no address it might cover is blocked",
+                    h.reference
+                )
+            } else {
+                format!("the address is on the {list} ({})", h.reference)
+            },
         ));
     }
     Ok(())
@@ -956,10 +979,7 @@ async fn replay_in_lab(
     ))
     .await?;
     let rid = req.id;
-    queue
-        .enqueue(req)
-        .await
-        .map_err(port_down)?;
+    queue.enqueue(req).await.map_err(port_down)?;
     let mut out = SessionActionResult::new(action, id, ActionStatus::Queued);
     out.lab_replay = Some(rid);
     Ok(out)
