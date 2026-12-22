@@ -448,6 +448,22 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
         }
         None => tracing::warn!("[delivery] enabled = false: webhooks are not sent"),
     }
+    // The audit log goes to the integrations that ask for it, under the same rules.
+    let forwarder = cfg
+        .delivery
+        .audit_destinations(env.clone())
+        .map_err(|e| e.to_string())?
+        .map(|out| {
+            std::sync::Arc::new(rsh_api::backend::audit_forward::StoreAuditForwarder::new(
+                backend.audit_log().clone(),
+                out,
+                env.clone(),
+            ))
+        });
+    if let Some(f) = &forwarder {
+        builder = builder
+            .with_port::<dyn rsh_api::modules::admin::integrations::AuditForwarder>(f.clone());
+    }
     if let Some(path) = &cfg.credentials.keys_file {
         let opener = rsh_api::modules::credentials::seals::CredintelOpener::from_key_file(path)?;
         builder = builder
@@ -566,6 +582,13 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             std::future::pending(),
         ))
     });
+    let forwarding = forwarder.map(|f| {
+        tokio::spawn(f.run(
+            app.state().clone(),
+            cfg.delivery.poll(),
+            std::future::pending(),
+        ))
+    });
     // Expiry passes (stopped when the server returns; one process at a time runs them).
     let retaining =
         retention.map(|r| tokio::spawn(r.run(app.state().clone(), std::future::pending())));
@@ -600,6 +623,9 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
     reporting.abort();
     backtesting.abort();
     if let Some(t) = retaining {
+        t.abort();
+    }
+    if let Some(t) = forwarding {
         t.abort();
     }
     served

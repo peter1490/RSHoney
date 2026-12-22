@@ -17,6 +17,7 @@ pub mod actors;
 pub mod alerts;
 pub mod artifacts;
 pub mod audit;
+pub mod audit_forward;
 pub mod changes;
 pub mod credentials;
 pub mod credintel;

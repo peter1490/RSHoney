@@ -241,6 +241,24 @@ lease (`runner_lease` documents) and runs a pass; the outcome is the `retention_
   them), and the audit log (never deleted).
 - `--migrate` puts the configuration's TTLs back; the next pass restores the stored settings.
 
+**Audit forwarding** (on whenever `[delivery]` is; `backend::audit_forward`). An integration with
+`forward_audit` gets the hash-chained log: over `https://` as `application/x-ndjson` (one record a
+line, `x-audit-first-seq`, `x-audit-last-seq`; the secret `authorization` is the `Authorization`
+header, else the secret `token` as `Bearer`), or over `tls://host:port` (`siem`) as RFC 5424 with
+`seq`, `hash` and `prev_hash` as structured data and the record as the message (plain settings
+`facility`, default 13, `hostname`, `app_name`, `sd_id`). At least once: a cursor per
+integration (`audit_cursor`) moves after the destination took the records (HTTPS 2xx; syslog has
+no acknowledgement, a completed write counts), so a failure sends them again after a pause of up
+to five minutes. A new destination gets the whole log, unless its setting `start` is `now`. A
+record that does not follow the one sent before is sent and reported (log, cursor `problem`); a
+log shorter than what was sent stops that destination with a problem. A record over 60 KiB goes
+without its `detail` (`detail_omitted`). Only addresses outbound delivery may reach are used
+(`allow_networks`, `deny_networks`, `ca_file`); one process forwards at a time (lease). Creating
+or enabling a forwarding integration without an endpoint is refused. The cursor and its problem
+are not served by the API yet.
+
+Verified against local TLS receivers (HTTPS and syslog) in tests, not against a SIEM product.
+
 
 **Alert configuration** (`live_alert_config`, `modules::detection::live::LiveAlertConfig`). The
 alert engine of `rsh-workers` reads its rules, routes, windows and suppressions from files; no

@@ -698,19 +698,20 @@ impl DeliverySection {
         Duration::from_secs(self.poll_seconds.clamp(1, 3600))
     }
 
-    /// The delivery wiring, or `None` when switched off. Fails on a network, file or URL
-    /// that cannot be used.
-    pub fn delivery(
+    /// The addresses outbound requests may reach and the client settings (`ca_file`), from
+    /// this section.
+    fn reach(
         &self,
-        env: Arc<dyn Env>,
-    ) -> Result<Option<crate::outbound::DeliveryConfig>, DeployError> {
-        use rsh_publish::destination::{DestinationUrl, UrlPolicy};
-        use rsh_publish::egress::{EgressPolicy, GuardedHttps, SystemResolver};
+    ) -> Result<
+        (
+            rsh_publish::egress::EgressPolicy,
+            rsh_publish::sink::http::HttpConfig,
+        ),
+        DeployError,
+    > {
+        use rsh_publish::egress::EgressPolicy;
         use rsh_publish::net::Cidr;
         use rsh_publish::sink::http::HttpConfig;
-        if !self.enabled {
-            return Ok(None);
-        }
         let network =
             |name: &str, s: &str| Cidr::parse(s).map_err(|e| invalid(name, format!("`{s}`: {e}")));
         let mut policy = EgressPolicy::default();
@@ -738,6 +739,44 @@ impl DeliverySection {
                 .map_err(|m| invalid("delivery.ca_file", format!("{}: {m}", path.display())))?;
             http.tls.extra_root_pems.push(pem);
         }
+        Ok((policy, http))
+    }
+
+    /// Where the audit log may be forwarded to, under this section's rules, or `None` when
+    /// outbound delivery is switched off.
+    pub fn audit_destinations(
+        &self,
+        env: Arc<dyn Env>,
+    ) -> Result<Option<crate::backend::audit_forward::AuditDestinations>, DeployError> {
+        use rsh_publish::egress::{GuardedHttps, SystemResolver};
+        if !self.enabled {
+            return Ok(None);
+        }
+        let (policy, mut http) = self.reach()?;
+        // An audit batch is at most 1 MiB; the receiver may take a while to index it.
+        http.request_timeout_ms = 30_000;
+        let trust = http.tls.clone();
+        let https = GuardedHttps::new(policy.clone(), Arc::new(SystemResolver), http, env)
+            .map_err(|e| invalid("delivery", e.to_string()))?;
+        Ok(Some(crate::backend::audit_forward::AuditDestinations {
+            https: Arc::new(https),
+            policy,
+            trust,
+        }))
+    }
+
+    /// The delivery wiring, or `None` when switched off. Fails on a network, file or URL
+    /// that cannot be used.
+    pub fn delivery(
+        &self,
+        env: Arc<dyn Env>,
+    ) -> Result<Option<crate::outbound::DeliveryConfig>, DeployError> {
+        use rsh_publish::destination::{DestinationUrl, UrlPolicy};
+        use rsh_publish::egress::{GuardedHttps, SystemResolver};
+        if !self.enabled {
+            return Ok(None);
+        }
+        let (policy, http) = self.reach()?;
         let client = GuardedHttps::new(policy, Arc::new(SystemResolver), http, env)
             .map_err(|e| invalid("delivery", e.to_string()))?;
         let notifications = match (&self.notification_url, &self.notification_secret_file) {

@@ -111,6 +111,7 @@ mod store {
     mod smoke;
 
     mod adapters;
+    mod audit_forward;
     pub(crate) mod docker;
     mod evidence;
     mod reports;

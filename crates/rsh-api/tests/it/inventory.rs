@@ -585,6 +585,7 @@ const OWN: &[&str] = &[
     "api_key",
     "approval",
     "archive_job",
+    "audit_cursor",
     "backtest_run",
     "backup_record",
     "built_object",

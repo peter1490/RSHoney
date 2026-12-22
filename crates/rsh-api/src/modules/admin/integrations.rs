@@ -367,6 +367,12 @@ fn validate(spec: &IntegrationSpec) -> Result<(), ApiError> {
     if let Some(e) = &spec.endpoint {
         endpoint_ok(spec.kind, e).map_err(|m| ApiError::invalid_field("endpoint", m))?;
     }
+    if spec.enabled && spec.forward_audit && spec.endpoint.is_none() {
+        return Err(ApiError::invalid_field(
+            "endpoint",
+            "forwarding the audit log needs a destination",
+        ));
+    }
     if spec.settings.len() > MAX_SETTINGS {
         return Err(ApiError::invalid_field("settings", "at most 32 settings"));
     }
