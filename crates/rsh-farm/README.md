@@ -327,7 +327,8 @@ annotations (credentials removed), vuln CVEs and attack stage, miss reason, twin
 `rshoney.capture.request_body_sha256`. Credentials go only in `rshoney.credential` events
 (`honey_account`, `result`). TLS events carry JA3/JA4 and the stored ClientHello's hash.
 Honeytokens planted by a route produce `rshoney.honeytoken` (`emitted`, keyed value hash).
-Every session ends with a `rshoney.connection` `close` summary carrying byte counts, duration,
+An SMB path anomaly is reported once for a path, not once for each call on it. Every session
+ends with a `rshoney.connection` `close` summary carrying byte counts, duration,
 close reason (`panic`, `max_duration`, …) and `rshoney.capture.manifest_sha256`. Datagrams
 beyond the per-source budget share an aggregate session closed by one summary
 (`event.action: datagram-summary`, `rshoney.connection.aggregate` with counts of datagrams,
@@ -336,14 +337,24 @@ anomalies (`rshoney.anomaly`, protocol `farm` or the engine): `budget_refused` (
 per source and window, plus a window summary) and `events_dropped` (a service queue dropped
 events; a few events per session, never one per drop).
 
-**Redaction.** The `Emitter` redacts every event before it is published: any honey password
-of the decoy's persona accounts (enabled or not) is replaced by `[redacted]` wherever it
-occurs as a substring of a string field, whichever service built the event
-(`shared::auth::HoneyAuth::redact_json`). Services also redact at the source (statement
-text, credential identity fields), so the central pass is a second line. Counters:
-`events_redacted`, `events_redaction_failed` (an event that could not be re-read is dropped,
-not published). The persona's fact tree given to documents and placeholders has no
-`accounts[].password` and no `certificates[].reference`.
+**Redaction.** Passwords belong in `rshoney.credential` events, where they are sealed or
+redacted downstream. Services cut them from everything else at the source
+(`shared::redact`): passwords a SQL statement writes (from the statement, the targets and file
+names taken from it, the statement of a fatal answer, TDS batches and RPC parameters; the
+secrets are found by the database engines' `secrets` modules), passwords an HTTP request
+presents (headers, referrer, user agent, URL, annotations), the authentication lines an
+anomaly excerpt would repeat (SMTP, IMAP, POP3, FTP), LDAP written and changed values and the
+bytes of anomalies, RDP excerpts of the fields a password is read from, and the start of a
+persona password that a length limit would keep. The `Emitter` then redacts every event: any
+honey password of the decoy's persona accounts (enabled or not) is replaced by `[redacted]`
+wherever it occurs as a substring of a string field, whichever service built the event
+(`shared::auth::HoneyAuth::redact_json`). Counters: `events_redacted`,
+`events_redaction_failed` (an event that could not be re-read is dropped, not published). The
+persona's fact tree given to documents and placeholders has no `accounts[].password` and no
+`certificates[].reference`. Kept as evidence, and so possibly holding a password an attacker
+typed: shell command lines, stored statements, uploaded content, session recordings, fetch
+URLs with user information, LDAP search filters and CredSSP token excerpts (NTLM hash
+material).
 
 **Contract with the pipeline.** Every bus message carries `Content-Type`,
 `Rsh-Schema-Version: 1`, `Rsh-Producer-Id: <producer id>` and `Nats-Msg-Id: <event id>`
@@ -494,6 +505,10 @@ transfer at full speed; an edited stack persona reaches its running address with
 restart, the next replies carry it and an open connection survives), `core_handover` (twin first with both
 sides recorded; refusal to the engine or closed; only lease endpoints; kill switches end
 relays promptly; a twin with egress refused for a `deny_all` decoy). The service suites (`svc_*`) need `--features all-services`.
+A service function that holds events by value can need hundreds of KiB of stack, and an
+overflow aborts the node. Sessions of SMB, RDP and LDAP run on 768 KiB workers, SNMP and IKE
+on 640 KiB, and command lines that recurse as deeply as the shell allows on a production
+worker's 2 MiB. The bounds were measured on debug builds on macOS arm64 only.
 No test talks to a real S3 store: the RustFS image is not present on the build machine
 (only an untagged layer), and the task forbids pulling it.
 
@@ -503,8 +518,9 @@ Wire fidelity is the engines' and the profiles' business. The captured service p
 replayed through the farm against what their reference servers answered
 (`tests/it/svc_*_captured.rs`): Redis 8.12.2, MySQL 8.4.13, PostgreSQL 18.7, vsftpd 3.0.5,
 OpenSSH 10.0p1 and Postfix 3.10.13; what a replay leaves out is listed in its test and the
-service's README. OpenLDAP 2.6.10 and Samba 4.22.11 are only compared with their engines run in
-process: how close the engines are to those references is the engines' matter. The captured TLS personas of `profiles/tls` are served
+service's README. OpenLDAP 2.6.10 and Samba 4.22.11 are compared with their engines run in process: how close
+the engines are to those references is the engines' matter (`svc_ldap_captured` names the
+scenarios that differ from OpenLDAP). The captured TLS personas of `profiles/tls` are served
 through the farm for HTTPS (Apache 2.4.72, nginx 1.30.9, WordPress 7.2.0: suite order and
 ALPN are checked, the handshake bytes are rsh-tls's business), FTP, SMTP and LDAP. No
 appliance was compared. Assumed here: delays rounded up to whole milliseconds on HTTP/1;
@@ -527,6 +543,9 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
 - HTTP/HTTPS, SSH, Telnet, SMTP, IMAP, POP3, SNMP and IKE are attached; see `SERVICES.md`
   for the rest and what each engine needs.
 - The S3 sink is tested against rsh-store's in-memory double only, not a real S3 or RustFS.
+- SFTP `hard_link` lets a user link a file they do not own. Linux with
+  `fs.protected_hardlinks=1` refuses that. Not captured (the capture only links over an
+  existing name): assumed.
 - `AuthPolicy::known_password` (rsh-base) still hands the clear password to engines that
   derive keys from it; removing it needs a proof-verification method in rsh-base and the
   engines moving to it.
