@@ -828,6 +828,48 @@ pub struct Published {
     /// sensor, by sensor id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retired: BTreeMap<String, u64>,
+    /// Desired state: the earlier publications a node may not have had time to apply, and the
+    /// newest older one, oldest first ([`Published::due`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<(u64, Timestamp)>,
+}
+
+/// How long after a publication a node is given to apply it and report it.
+const APPLY_GRACE_SECONDS: i64 = 120;
+/// Recent publications closer than this are one in the history.
+const HISTORY_STEP_SECONDS: i64 = 5;
+
+impl Published {
+    /// The newest generation published long enough before `now` for a node to hold it: a node
+    /// with an older one is behind, however often something newer is published.
+    pub(super) fn due(&self, now: Timestamp) -> Option<u64> {
+        std::iter::once((self.generation, self.issued_at))
+            .chain(self.history.iter().copied())
+            .filter(|(_, at)| age_at(*at, now) >= APPLY_GRACE_SECONDS)
+            .map(|(generation, _)| generation)
+            .max()
+    }
+
+    /// The history of the publication that follows this one, issued at `next`.
+    pub(super) fn history_before(&self, next: Timestamp) -> Vec<(u64, Timestamp)> {
+        let step = |at: Timestamp| at.unix_seconds().div_euclid(HISTORY_STEP_SECONDS);
+        let recent = |at: Timestamp| age_at(at, next) < APPLY_GRACE_SECONDS;
+        let mut out: Vec<(u64, Timestamp)> = Vec::new();
+        let entries = self.history.iter().copied();
+        for entry in entries.chain([(self.generation, self.issued_at)]) {
+            match out.last_mut() {
+                // Of the older ones the newest is enough.
+                Some(last) if !recent(entry.1) => *last = entry,
+                Some(last) if recent(last.1) && step(last.1) == step(entry.1) => *last = entry,
+                _ => out.push(entry),
+            }
+        }
+        out
+    }
+}
+
+fn age_at(at: Timestamp, now: Timestamp) -> i64 {
+    now.unix_seconds().saturating_sub(at.unix_seconds())
 }
 
 /// A publication the nodes do not have, tried again when one of them pulls.
@@ -973,3 +1015,50 @@ pub struct FleetPorts {
 
 /// `Stored<Decoy>` as served, documented with the mirror schema.
 pub type DecoyStored = Stored<Decoy>;
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    /// However often it is published, the history stays short and `due` stays within a step of
+    /// the grace.
+    #[test]
+    fn frequent_publications_keep_a_short_history() {
+        let start = 1_700_000_000;
+        let at = |s: i64| Timestamp::from_unix_seconds(start + s).expect("a time");
+        let mut published = Published {
+            generation: 1,
+            issued_at: at(0),
+            issued_by: String::new(),
+            key_id: String::new(),
+            documents: BTreeMap::new(),
+            catalogues: BTreeMap::new(),
+            personas: BTreeMap::new(),
+            release_files: BTreeMap::new(),
+            stale_catalogues: Vec::new(),
+            signed_at: None,
+            dated_at: None,
+            left_out: Vec::new(),
+            retired: BTreeMap::new(),
+            history: Vec::new(),
+        };
+        for second in 1..=1000 {
+            let next = at(second);
+            published.history = published.history_before(next);
+            published.generation += 1;
+            published.issued_at = next;
+            assert!(published.history.len() <= 26, "{}", published.history.len());
+            // Generation g was issued at second g - 1. (The very first step is only due once
+            // it is complete.)
+            if second >= APPLY_GRACE_SECONDS + HISTORY_STEP_SECONDS {
+                let due = published.due(next).expect("something is due");
+                let age = second - (i64::try_from(due).expect("small") - 1);
+                assert!(
+                    (APPLY_GRACE_SECONDS..APPLY_GRACE_SECONDS + HISTORY_STEP_SECONDS)
+                        .contains(&age),
+                    "second {second}: due is {age} s old"
+                );
+            }
+        }
+    }
+}

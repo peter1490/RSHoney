@@ -1781,8 +1781,16 @@ async fn a_catalogue_that_cannot_be_built_does_not_keep_the_desired_state_back()
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json.get("publication_error"), None, "{}", r.text());
     assert!(desired_generation(&fx).await > before.generation);
-    // The node keeps the catalogue it had.
+    // The node keeps the catalogue it had, and fleet health says why.
     assert_eq!(catalogue(&fx).await.generation, before.generation);
+    let row = farm_health(&fx).await;
+    assert_eq!(row["status"], "lagging", "{row}");
+    assert!(
+        row["reasons"]
+            .to_string()
+            .contains("its catalogue could not be built"),
+        "{row}"
+    );
 }
 
 /// The record of what waits to be published.
@@ -2988,4 +2996,37 @@ async fn a_leaving_node_that_is_ahead_can_be_recovered_from() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = fx.h.post("/api/v1/approvals", &fx.dee, remedy).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+}
+
+/// A node is behind from the first publication it misses, however often newer ones follow.
+#[tokio::test]
+async fn a_node_that_misses_publications_is_behind_however_often_they_come() {
+    let (fx, _) = running(|b| b).await;
+    let held = desired_generation(&fx).await;
+    let says = |generation: u64| {
+        let fx = &fx;
+        async move {
+            let report = json!({"desired_generation": generation, "releases": [], "problems": [],
+                                "failed": [], "local_content": true});
+            let r = fx.h.post("/api/v1/nodes/report", &fx.node, report).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+            let row = farm_health(fx).await;
+            row["reasons"]
+                .to_string()
+                .contains("reports desired generation")
+        }
+    };
+    for publication in 0..3 {
+        if publication > 0 {
+            fx.h.env.advance(Duration::from_secs(100));
+        }
+        let r =
+            fx.h.post("/api/v1/desired-state/publish", &fx.dee, json!({}))
+                .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    }
+    // The newest is seconds old; the first one it misses is 200 s old.
+    assert!(says(held).await);
+    // What was published 100 s ago is not due yet, nor is the newest.
+    assert!(!says(held + 1).await);
 }

@@ -413,9 +413,6 @@ pub fn node_status(
 const MAX_CONTENT_REASONS: usize = 5;
 /// Nodes send an unchanged report every ten minutes: one twice that old says nothing about now.
 const CONTENT_STALE_SECONDS: u64 = 20 * 60;
-/// How long after a publication a node is given to apply it and report it.
-const APPLY_GRACE_SECONDS: i64 = 120;
-
 /// What `report` says that differs from what farm node `node` was published.
 async fn differences(
     ctx: &Ctx,
@@ -435,11 +432,10 @@ async fn differences(
         .get(&state::farm_audience(node))
         .and_then(|d| serde_json::from_str(&d.payload).ok());
     let mut out = Vec::new();
-    // A node has had time to apply what was published and to say so.
-    let since = ctx.now().unix_seconds() - published.issued_at.unix_seconds();
-    if since >= APPLY_GRACE_SECONDS {
+    // Behind: it misses a publication it has had time to apply and to report.
+    if let Some(due) = published.due(ctx.now()) {
         let mut behind = |what: &str, holds: Option<u64>, published: u64| {
-            if holds.is_none_or(|g| g < published) {
+            if holds.is_none_or(|g| g < published.min(due)) {
                 let holds = holds.map_or_else(|| "none".to_owned(), |g| g.to_string());
                 out.push(format!("reports {what} generation {holds} of {published}"));
             }
@@ -770,14 +766,22 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             None => Vec::new(),
         };
         let (mut status, mut reasons) = with_content(status, reasons, report, age, other);
-        // What the node said of its kill list, while that says something about now.
-        if let Some(why) = kills
+        // What the node said of its kill list, while that says something about now, and what
+        // the control plane itself could not give it.
+        let kill = kills
             .get(&format!("farm_node:{}", n.name))
             .filter(|k| {
                 now.unix_seconds() - k.reported_at.unix_seconds() < CONTENT_STALE_SECONDS as i64
             })
-            .and_then(|k| kill_list_reason(&k.status))
-        {
+            .and_then(|k| kill_list_reason(&k.status));
+        let unbuilt = publication
+            .as_ref()
+            .is_some_and(|p| p.stale_catalogues.contains(&n.name))
+            .then_some(
+                "its catalogue could not be built: it keeps the previous one. See the API's log; \
+                 it is tried again",
+            );
+        for why in kill.into_iter().chain(unbuilt) {
             reasons.push(why.to_owned());
             if matches!(status, NodeHealthStatus::Ok | NodeHealthStatus::Unknown) {
                 status = NodeHealthStatus::Lagging;

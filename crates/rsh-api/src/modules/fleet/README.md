@@ -69,10 +69,12 @@ publishes too.
   `lagging`, with the reason, when it lacks content, did not build a decoy, runs another
   bundle than the published (or registered) one, runs a withdrawn release (**a node keeps a
   withdrawn release until it restarts or the decoy changes**), names a decoy it was not
-  given, or its report is 20 minutes old (nodes send an unchanged one every 10). Two minutes
-  after a publication it also says when the node reports an older generation of the desired
-  state or the catalogue, and names the decoys it was given and does not report (not when it
-  is stopped, its lists are full, or it serves only labelled decoys).
+  given, or its report is 20 minutes old (nodes send an unchanged one every 10). It also
+  says when the node misses a publication of the desired state or the catalogue made two
+  minutes ago or more, however many came since (the recent ones are kept with the published
+  documents, one for every few seconds), and names the decoys it was given and does not
+  report (not when it is stopped, its lists are full, or it serves only labelled decoys). A
+  catalogue the API cannot build is said in that node's row.
 - A decoy whose `rsh.farm-node` label names no registered node is served nowhere; its health
   row says so.
 - A catalogue names releases of `canary` and `fleet` versions: an upload alone reaches no

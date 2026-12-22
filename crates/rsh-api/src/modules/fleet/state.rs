@@ -986,6 +986,9 @@ async fn publish_now(ctx: &Ctx, floor: u64, by: &str) -> Result<Published, ApiEr
         dated_at: None,
         left_out,
         retired: BTreeMap::new(),
+        history: current
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.value.history_before(dated)),
     };
     ctx.audit_write(
         AuditEvent::object("desired_state", state.generation)
@@ -1236,6 +1239,7 @@ async fn publish_kill_list(
             dated_at: None,
             left_out: Vec::new(),
             retired,
+            history: Vec::new(),
         };
         let written = match current {
             Some(c) => repo.update(KILL_KEY, c.revision, published.clone()).await,
