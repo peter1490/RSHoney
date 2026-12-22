@@ -739,6 +739,13 @@ pub struct ClaimAnswer {
     pub job: Option<ClaimedJob>,
 }
 
+/// The kinds of job waiting for a worker.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct WaitingAnswer {
+    /// Kinds with a job to take (none: nothing to claim).
+    pub kinds: Vec<LabJobKind>,
+}
+
 /// Renewing a lease.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

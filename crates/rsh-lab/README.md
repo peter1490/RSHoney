@@ -416,8 +416,8 @@ be the one of this machine (a unix socket, whatever `DOCKER_HOST` or the context
 ## The lab worker (`serve`)
 
 The console asks for lab work; the lab fetches it. `serve` connects **out** to the control plane
-(`https://`, or `http://` to this machine), takes one job at a time under a lease and reports the
-result. The control plane never connects to the lab. The key (`rshl_…`, made under
+(`https://`, or `http://` to this machine), asks whether work waits, takes one job at a time
+under a lease and reports the result. The control plane never connects to the lab. The key (`rshl_…`, made under
 `/api/v1/lab/workers`) does this and nothing else. It comes from a file or `RSH_LAB_TOKEN`,
 never from an argument.
 

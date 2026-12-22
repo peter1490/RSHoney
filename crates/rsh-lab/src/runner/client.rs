@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use super::wire::{
     ArtifactAnswer, ArtifactUpload, ClaimAnswer, ClaimRequest, ClaimedJob, CorpusPublication,
     InputRequest, JobKind, LabBytes, LeaseRequest, Report, ResultAnswer, ResultRequest,
+    WaitingAnswer,
 };
 
 /// Largest answer read from the control plane.
@@ -142,20 +143,34 @@ impl Api {
         })
     }
 
-    /// POSTs `body` and returns the answer's bytes. Waits and tries again when the control
-    /// plane asks to (429, 503).
+    fn url(&self, path: &str) -> String {
+        format!("{}/api/v1/lab/worker/{path}", self.base)
+    }
+
+    /// POSTs `body` and returns the answer's bytes.
     async fn post<B: Serialize + Sync>(&self, path: &str, body: &B) -> Result<Vec<u8>, CallError> {
         let body = serde_json::to_vec(body).map_err(|e| CallError::Answer(e.to_string()))?;
-        let url = format!("{}/api/v1/lab/worker/{path}", self.base);
+        let url = self.url(path);
+        self.send(|| {
+            self.http
+                .post(&url)
+                .header("content-type", "application/json")
+                .body(body.clone())
+        })
+        .await
+    }
+
+    /// Sends a request with the worker's key and returns the answer's bytes. Waits and tries
+    /// again when the control plane asks to (429, 503).
+    async fn send(
+        &self,
+        request: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<Vec<u8>, CallError> {
         let mut tries = 0u32;
         loop {
             tries = tries.saturating_add(1);
-            let mut answer = self
-                .http
-                .post(&url)
+            let mut answer = request()
                 .bearer_auth(&self.token.0)
-                .header("content-type", "application/json")
-                .body(body.clone())
                 .send()
                 .await
                 .map_err(|e| CallError::Transport(e.without_url().to_string()))?;
@@ -198,6 +213,15 @@ impl Api {
     ) -> Result<A, CallError> {
         let bytes = self.post(path, body).await?;
         serde_json::from_slice(&bytes).map_err(|e| CallError::Answer(e.to_string()))
+    }
+
+    /// The kinds a claim would find work for. Reading this changes nothing.
+    pub async fn waiting(&self) -> Result<Vec<String>, CallError> {
+        let url = self.url("waiting");
+        let bytes = self.send(|| self.http.get(&url)).await?;
+        let answer: WaitingAnswer =
+            serde_json::from_slice(&bytes).map_err(|e| CallError::Answer(e.to_string()))?;
+        Ok(answer.kinds)
     }
 
     /// Takes the oldest job of `kinds`, if there is one.

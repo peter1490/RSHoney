@@ -276,6 +276,15 @@ impl Worker {
     }
 
     async fn work(&self, stop: &mut watch::Receiver<bool>) -> Result<Option<Done>, CallError> {
+        // A claim is a change on the record: only claim when there is something to take.
+        let waiting = self.api.waiting().await?;
+        if !self
+            .kinds
+            .iter()
+            .any(|k| waiting.iter().any(|w| w == k.as_str()))
+        {
+            return Ok(None);
+        }
         let Some(job) = self.api.claim(&self.kinds, self.lease_seconds).await? else {
             return Ok(None);
         };

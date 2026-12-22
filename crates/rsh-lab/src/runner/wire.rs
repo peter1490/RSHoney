@@ -63,6 +63,14 @@ pub struct ClaimRequest {
     pub lease_seconds: u64,
 }
 
+/// The kinds of job waiting.
+#[derive(Debug, Deserialize)]
+pub struct WaitingAnswer {
+    /// Their names (one this worker does not know is left to others).
+    #[serde(default)]
+    pub kinds: Vec<String>,
+}
+
 /// The answer to a claim.
 #[derive(Debug, Deserialize)]
 pub struct ClaimAnswer {

@@ -35,7 +35,7 @@ use self::model::{
     CreatedLabWorker, DriftSummary, InputRequest, LabBytes, LabCorpus, LabJobKind, LabJobSpec,
     LabJobView, LabQueueJob, LabReport, LabSessionRecord, LabWorkerKey, LabWorkerView,
     LeaseAnswer, LeaseRequest, MAX_ARTIFACT_BYTES, MAX_INPUT_BYTES, MAX_RESPONSES, MeasureKind,
-    MeasurementAccepted, NewLabWorker, NewMeasurement, ResultAnswer, ResultRequest,
+    MeasurementAccepted, NewLabWorker, NewMeasurement, ResultAnswer, ResultRequest, WaitingAnswer,
 };
 use self::queue::LabQueue;
 use crate::app::{ApiJson, ApiPath, AppState, Ctx, ListReq, Registrar};
@@ -240,6 +240,17 @@ pub(super) fn register(r: &mut Registrar) {
 
     let jid = "Lab job identifier.";
     r.add(
+        Op::get("/api/v1/lab/worker/waiting", "waitingLabJobs", Access::Lab)
+            .summary("Kinds of job waiting")
+            .describe(
+                "What a claim would find work for. Reading it changes nothing: a worker asks \
+                 this on each poll and claims only when one of its kinds is there, so that \
+                 polling does not fill the audit log.",
+            )
+            .ok::<WaitingAnswer>(200, "The kinds; none: nothing to do."),
+        waiting,
+    );
+    r.add(
         Op::post("/api/v1/lab/worker/claim", "claimLabJob", Access::Lab)
             .summary("Take the next job")
             .describe(
@@ -249,8 +260,7 @@ pub(super) fn register(r: &mut Registrar) {
             .body::<ClaimRequest>()
             .body_example(json!({"kinds": ["miss_replay"], "lease_seconds": 600}))
             .ok::<ClaimAnswer>(200, "The job, or nothing.")
-            .error(ErrorCode::Conflict)
-            .no_audit(),
+            .error(ErrorCode::Conflict),
         claim,
     );
     r.add(
@@ -264,8 +274,7 @@ pub(super) fn register(r: &mut Registrar) {
         .body::<LeaseRequest>()
         .body_example(json!({"lease": "…"}))
         .ok::<LeaseAnswer>(200, "The new expiry.")
-        .error(ErrorCode::Conflict)
-        .no_audit(),
+        .error(ErrorCode::Conflict),
         heartbeat,
     );
     r.add(
@@ -536,6 +545,11 @@ async fn create_measurement(
 // ---------------------------------------------------------------------------------------------
 // The worker's routes
 
+async fn waiting(ctx: Ctx) -> Result<Json<WaitingAnswer>, ApiError> {
+    let kinds = queue(&ctx)?.waiting(ctx.now()).await?;
+    Ok(Json(WaitingAnswer { kinds }))
+}
+
 async fn claim(
     ctx: Ctx,
     axum::Extension(scope): axum::Extension<LabScope>,
@@ -547,17 +561,26 @@ async fn claim(
     let claim = queue(&ctx)?
         .claim(scope.0, &body.kinds, body.lease_seconds, ctx.now(), ctx.env())
         .await?;
+    // Every claim is on the record, one that found nothing included.
+    let given_up: Vec<String> = claim.given_up.iter().map(|j| j.id.to_string()).collect();
+    let (object, detail) = match &claim.record {
+        Some(job) => (
+            AuditEvent::object("lab_job", job.id),
+            json!({"kind": job.spec.kind().as_str(), "attempt": job.attempts,
+                   "given_up": given_up}),
+        ),
+        None => (
+            AuditEvent::object("lab_worker", scope.0),
+            json!({"given_up": given_up}),
+        ),
+    };
+    ctx.audit(object.action("lab.job.claim").detail(detail))
+        .await?;
     for gone in &claim.given_up {
         let reason = gone.detail.clone().unwrap_or_default();
         apply::failed(&ctx, gone, &reason).await?;
     }
     if let Some(job) = &claim.record {
-        ctx.audit(
-            AuditEvent::object("lab_job", job.id)
-                .action("lab.job.claim")
-                .detail(json!({"kind": job.spec.kind().as_str(), "attempt": job.attempts})),
-        )
-        .await?;
         apply::started(&ctx, job).await?;
     }
     Ok(Json(ClaimAnswer { job: claim.job }))
@@ -570,6 +593,9 @@ async fn heartbeat(
     ApiJson(body): ApiJson<LeaseRequest>,
 ) -> Result<Json<LeaseAnswer>, ApiError> {
     let q = queue(&ctx)?;
+    q.held(id, scope.0, &body.lease, ctx.now()).await?;
+    ctx.audit(AuditEvent::object("lab_job", id).action("lab.job.renew"))
+        .await?;
     let mut tries = 0;
     loop {
         match q.renew(id, scope.0, &body.lease, ctx.now()).await {

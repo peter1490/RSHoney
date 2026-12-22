@@ -32,6 +32,9 @@ fn checkout() -> PathBuf {
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
+/// One test with containers at a time: each requires that this checkout leaves none behind.
+static CONTAINERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Fx {
     h: Harness,
     server: String,
@@ -115,6 +118,19 @@ impl Fx {
 }
 
 impl Fx {
+    /// The kinds a claim of `key` would find work for.
+    async fn waiting(&self, key: &str) -> Value {
+        let r = self.h.get("/api/v1/lab/worker/waiting", key).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json["kinds"].clone()
+    }
+
+    /// Records of `action` in the audit log.
+    fn audited(&self, action: &str) -> usize {
+        let records = self.h.audit.records();
+        records.iter().filter(|r| r.action == action).count()
+    }
+
     /// A call of the worker routes with `key`.
     async fn worker(&self, key: &str, path: &str, body: Value) -> Resp {
         self.h
@@ -182,6 +198,14 @@ async fn the_worker_routes_hold_their_leases_and_bounds() {
         );
     }
 
+    let r = fx.h.get("/api/v1/lab/worker/waiting", &fx.dee).await;
+    assert_eq!(r.status, 401, "{}", r.text());
+
+    // Looking for work changes nothing and leaves no record.
+    let records = fx.h.audit.records().len();
+    assert_eq!(fx.waiting(&first).await, json!(["miss_replay"]));
+    assert_eq!(fx.h.audit.records().len(), records);
+
     // One job, one holder.
     let r = fx
         .worker(&first, "claim", json!({"lease_seconds": 60}))
@@ -190,8 +214,11 @@ async fn the_worker_routes_hold_their_leases_and_bounds() {
     let job = r.json["job"]["id"].as_str().unwrap().to_owned();
     let lease = r.json["job"]["lease"].as_str().unwrap().to_owned();
     assert_eq!(r.json["job"]["attempt"], 1);
+    assert_eq!(fx.waiting(&second).await, json!([]));
+    // A claim is on the record, also one that finds nothing.
     let r = fx.worker(&second, "claim", json!({})).await;
     assert_eq!(r.json, json!({}), "{}", r.text());
+    assert_eq!(fx.audited("lab.job.claim"), 2);
     let r = fx.worker(&first, "claim", json!({})).await;
     assert_eq!(r.code(), "conflict", "{}", r.text());
     let beat = format!("jobs/{job}/heartbeat");
@@ -199,8 +226,10 @@ async fn the_worker_routes_hold_their_leases_and_bounds() {
     assert_eq!(r.code(), "conflict", "{}", r.text());
     let r = fx.worker(&second, &beat, json!({"lease": lease})).await;
     assert_eq!(r.code(), "conflict", "{}", r.text());
+    let renewals = fx.audited("lab.job.renew");
     let r = fx.worker(&first, &beat, json!({"lease": lease})).await;
     assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(fx.audited("lab.job.renew"), renewals + 1);
 
     // Only what the job names, and only so much of it.
     let inputs = format!("jobs/{job}/inputs");
@@ -268,6 +297,7 @@ async fn the_worker_routes_hold_their_leases_and_bounds() {
 
     // A lease that lapsed is gone: another worker takes the job, the first is refused.
     fx.h.env.advance(Duration::from_secs(61));
+    assert_eq!(fx.waiting(&second).await, json!(["miss_replay"]));
     let r = fx.worker(&first, &beat, json!({"lease": lease})).await;
     assert_eq!(r.code(), "conflict", "{}", r.text());
     let r = fx.worker(&second, "claim", json!({})).await;
@@ -293,6 +323,7 @@ async fn the_worker_routes_hold_their_leases_and_bounds() {
     let r = fx.worker(&second, &result, failed(&lease_3)).await;
     assert_eq!(r.json["state"], "failed", "{}", r.text());
     assert_eq!(fx.miss(&miss).await["replays"][0]["state"], "failed");
+    assert_eq!(fx.waiting(&second).await, json!([]));
     let r = fx.worker(&second, "claim", json!({})).await;
     assert_eq!(r.json, json!({}), "{}", r.text());
 
@@ -351,6 +382,7 @@ async fn a_session_is_replayed_against_its_reference() {
         eprintln!("skipped: needs Docker with the nginx 1.30.9 and relay images");
         return;
     }
+    let _one = CONTAINERS.lock().await;
     let fx = setup().await;
     let objects = fx.h.app.port::<dyn ObjectStore>().unwrap();
     let request = b"GET /robots.txt HTTP/1.1\r\nHost: www.northwind-trading.example\r\n\
@@ -451,6 +483,7 @@ async fn a_published_profile_is_scored_and_checked_for_drift() {
         eprintln!("skipped: the httpd 2.4.72 reference is already in use");
         return;
     }
+    let _one = CONTAINERS.lock().await;
     let fx = setup().await;
     let manifest = checkout().join("profiles/apache-httpd/2.4.72/bundle/manifest.yaml");
     let digest = Sha256Digest::of(&std::fs::read(manifest).unwrap()).to_hex();
@@ -537,6 +570,7 @@ async fn a_miss_is_replayed_against_its_reference() {
         eprintln!("skipped: needs Docker with the nginx 1.30.9 and relay images");
         return;
     }
+    let _one = CONTAINERS.lock().await;
     let fx = setup().await;
     let id = fx
         .queued_miss(

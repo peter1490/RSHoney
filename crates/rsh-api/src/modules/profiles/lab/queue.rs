@@ -201,6 +201,23 @@ impl LabQueue {
         })
     }
 
+    /// The kinds a claim would find work for: queued jobs and lapsed leases (one that lapsed
+    /// on its last try is given up by that claim). Changes nothing.
+    pub async fn waiting(&self, now: Timestamp) -> Result<Vec<LabJobKind>, StoreError> {
+        let all = self.all().await?;
+        Ok(LabJobKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| {
+                all.iter().any(|(_, j)| {
+                    let free = j.value.state == LabQueueState::Queued
+                        || (j.value.state == LabQueueState::Leased && !j.value.held(now));
+                    free && j.value.spec.kind() == *kind
+                })
+            })
+            .collect())
+    }
+
     /// The job, if `worker` holds it with `token` and the lease has not lapsed.
     pub async fn held(
         &self,

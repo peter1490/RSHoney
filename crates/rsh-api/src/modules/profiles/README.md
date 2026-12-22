@@ -21,6 +21,7 @@ vuln packs of a decoy. Status: `complete`.
 | `listLabWorkers`, `createLabWorker`, `revokeLabWorker` | `/api/v1/lab/workers[/{id}]` | `admin.manage` (create: a person) | A worker key (`rshl_…`, stored hashed) opens the worker routes and nothing else. |
 | `listLabJobs` | `GET /api/v1/lab/jobs` | `data.read` | The queue: kind, state, tries, holder, provenance. |
 | `createProfileLabJob` | `POST /api/v1/profiles/{name}/lab-jobs` | `deception.manage` | Body `{version, kind: score|drift, reference?}`. 202. `conflict` while the same measurement is pending; `not_configured` without a worker key. |
+| `waitingLabJobs` | `GET /api/v1/lab/worker/waiting` | lab worker key | The kinds a claim would find work for. Changes nothing. |
 | `claimLabJob`, `renewLabJob`, `readLabJobInput`, `uploadLabJobArtifact`, `reportLabJob`, `publishLabCorpora` | `POST /api/v1/lab/worker/{claim, jobs/{id}/{heartbeat,inputs,artifacts,result}, corpora}` | lab worker key | What `rsh-lab serve` calls. |
 
 Every write is audited before it is committed (`profiles.miss.replay`, `profiles.miss.close`,
@@ -40,6 +41,8 @@ Every write is audited before it is committed (`profiles.miss.replay`, `profiles
   uploaded, bounded texts, and a **provenance** (reference, image, image digest, captures, probe
   sets) on every success.
 - At most 500 jobs wait or run; the queue keeps the last 2000.
+- Every claim and lease renewal is audited (`lab.job.claim`, `lab.job.renew`). A worker polls
+  `waiting` and claims only when it names one of its kinds, so an idle worker leaves no record.
 - What a result writes: the miss's job (answer, provenance, detail) and proposed route (always
   `approved: false`); the session's lab evidence; the scorecard and diff; the drift check, with
   an alert (rule `lab.drift`, medium) when answers changed, not raised again for the same ones.

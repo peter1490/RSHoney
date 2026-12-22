@@ -32430,6 +32430,22 @@
         "pattern": "^[A-Za-z0-9._:-]{1,64}$",
         "type": "string"
       },
+      "WaitingAnswer": {
+        "description": "The kinds of job waiting for a worker.",
+        "properties": {
+          "kinds": {
+            "description": "Kinds with a job to take (none: nothing to claim).",
+            "items": {
+              "$ref": "#/components/schemas/LabJobKind"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kinds"
+        ],
+        "type": "object"
+      },
       "WebhookEvent": {
         "description": "Events a subscription receives.\n\n* `alert.raised`: An alert was raised.\n* `alert.updated`: An alert changed state.\n* `honeytoken.tripped`: A honeytoken tripped.\n* `artifact.captured`: A new artifact was captured.\n* `fidelity.event`: A fidelity event (miss surge, drift).\n* `report.ready`: A scheduled report is ready.\n* `ping`: Test delivery.",
         "enum": [
@@ -75269,7 +75285,7 @@
                 }
               }
             },
-            "description": "Internal error: `internal`."
+            "description": "Internal error: `internal`, `audit_missing`."
           },
           "503": {
             "content": {
@@ -75303,7 +75319,7 @@
           "kind": "lab_worker",
           "permissions": []
         },
-        "x-rsh-audit": "none",
+        "x-rsh-audit": "write",
         "x-rsh-error-codes": [
           "invalid_json",
           "validation_failed",
@@ -75318,6 +75334,7 @@
           "conflict",
           "rate_limited",
           "internal",
+          "audit_missing",
           "unavailable",
           "audit_unavailable",
           "overloaded",
@@ -75915,7 +75932,7 @@
                 }
               }
             },
-            "description": "Internal error: `internal`."
+            "description": "Internal error: `internal`, `audit_missing`."
           },
           "503": {
             "content": {
@@ -75949,7 +75966,7 @@
           "kind": "lab_worker",
           "permissions": []
         },
-        "x-rsh-audit": "none",
+        "x-rsh-audit": "write",
         "x-rsh-error-codes": [
           "invalid_json",
           "validation_failed",
@@ -75966,6 +75983,7 @@
           "conflict",
           "rate_limited",
           "internal",
+          "audit_missing",
           "unavailable",
           "audit_unavailable",
           "overloaded",
@@ -76423,6 +76441,139 @@
           "rate_limited",
           "internal",
           "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/lab/worker/waiting": {
+      "get": {
+        "description": "What a claim would find work for. Reading it changes nothing: a worker asks this on each poll and claims only when one of its kinds is there, so that polling does not fill the audit log.\n\nThe key of a lab worker (`rshl_…`) only.",
+        "operationId": "waitingLabJobs",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WaitingAnswer"
+                }
+              }
+            },
+            "description": "The kinds; none: nothing to do."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "labWorker": []
+          }
+        ],
+        "summary": "Kinds of job waiting",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "lab_worker",
+          "permissions": []
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
           "unavailable",
           "audit_unavailable",
           "overloaded",
