@@ -170,7 +170,12 @@ function resultText(r: SessionActionResult): string {
     // What ends a session is a session kill switch: the command is its identifier.
     r.command && `${r.action === 'end_session' ? 'kill switch' : 'command'} ${r.command}`,
   ].filter(Boolean);
-  const status = r.status === 'done' ? 'Done' : 'Queued: it completes in the background';
+  const status =
+    r.status === 'done'
+      ? 'Done'
+      : r.action === 'replay_in_lab'
+        ? 'Queued: it waits for a lab worker'
+        : 'Queued: it completes in the background';
   return made.length ? `${status} (${made.join(', ')}).` : `${status}.`;
 }
 

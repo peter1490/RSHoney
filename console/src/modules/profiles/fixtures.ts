@@ -77,6 +77,10 @@ export interface ProfilesState {
   corpora: S.CorpusSet[];
   /** Worker keys (`listLabWorkers`): a job is only offered while one is usable. */
   labWorkers: S.LabWorkerView[];
+  /** The lab's queue, open and finished (`listLabJobs`); presence is added when served. */
+  labJobs: S.LabJobView[];
+  /** The last drift check of a version (`VersionScore.drift`). */
+  drift: Map<string, S.DriftSummary>;
 }
 
 /** Name of a profile reference (`name@version` → `name`). */
@@ -422,6 +426,159 @@ export function labPresence(state: ProfilesState, now: number): S.LabPresence {
   return { worker_last_seen: seen.at(-1) ?? null };
 }
 
+/** Probe sets a job was made with (name, version and digest). */
+function labCorpora(): S.LabCorpus[] {
+  return CORPUS_SETS.slice(0, 2).map((c) => ({
+    set: c.set,
+    version: c.version,
+    sha256: fakeSha256(`corpus:${c.set}@${c.version}`),
+  }));
+}
+
+export function labProvenance(name: string): S.LabProvenance {
+  return {
+    reference: `ref-${name}-unpatched`,
+    image: `registry.example/reference/${name}`,
+    image_digest: `sha256:${fakeSha256(`image:${name}`)}`,
+    capture_ids: [`capture-${name}-1`],
+    corpora: labCorpora(),
+  };
+}
+
+/**
+ * The lab's queue: the replays the misses list, a score the worker holds, a job that failed
+ * and a finished drift check. Every state is one the server can give.
+ */
+function buildLabJobs(
+  ctx: MockContext,
+  versions: Map<string, VersionRecord>,
+  misses: Map<string, MissRecord>,
+  worker: S.LabWorkerRef,
+): { jobs: S.LabJobView[]; drift: Map<string, S.DriftSummary> } {
+  const rng = ctx.rng('profiles-lab-jobs');
+  const jobs: S.LabJobView[] = [];
+  const view = (
+    over: Pick<S.LabJobView, 'id' | 'spec' | 'state' | 'queued_at' | 'queued_by'> &
+      Partial<S.LabJobView>,
+  ): S.LabJobView => ({
+    kind: over.spec.kind,
+    attempts: 0,
+    lab: { worker_last_seen: null },
+    ...over,
+  });
+  for (const { miss } of misses.values()) {
+    for (const j of miss.replays ?? []) {
+      const done = j.state === 'done';
+      const at = Date.parse(j.queued_at);
+      jobs.push(
+        view({
+          id: j.id,
+          spec: {
+            kind: 'miss_replay',
+            miss: miss.id,
+            profile: miss.profile,
+            protocol: miss.request.protocol,
+            reference: j.reference ?? null,
+            request_sha256: j.request_sha256,
+          },
+          state: done ? 'done' : 'queued',
+          queued_at: j.queued_at,
+          queued_by: j.queued_by,
+          ...(done
+            ? {
+                attempts: 1,
+                worker,
+                started_at: iso(Math.min(at + 60_000, ctx.now)),
+                finished_at: iso(Math.min(at + 120_000, ctx.now)),
+                provenance: labProvenance(profileName(miss.profile)),
+              }
+            : {}),
+        }),
+      );
+    }
+  }
+  const all = [...versions.values()];
+  const canary = all.find((v) => v.channel === 'canary');
+  if (canary)
+    jobs.push(
+      view({
+        id: typedId(rng, 'lrp'),
+        spec: {
+          kind: 'score',
+          profile: canary.key,
+          bundle_sha256: canary.bundleSha256,
+          corpora: labCorpora(),
+        },
+        state: 'leased',
+        attempts: 1,
+        worker,
+        queued_at: iso(ctx.now - 10 * 60_000),
+        queued_by: 'dev-deception-lead',
+        started_at: iso(ctx.now - 4 * 60_000),
+        lease_expires_at: iso(ctx.now + 6 * 60_000),
+      }),
+    );
+  const development = all.find((v) => v.channel === 'development');
+  if (development)
+    jobs.push(
+      view({
+        id: typedId(rng, 'lrp'),
+        spec: {
+          kind: 'score',
+          profile: development.key,
+          bundle_sha256: development.bundleSha256,
+          corpora: labCorpora(),
+        },
+        state: 'failed',
+        attempts: 3,
+        worker,
+        queued_at: iso(ctx.now - 2 * DAY),
+        queued_by: 'dev-deception-lead',
+        started_at: iso(ctx.now - 2 * DAY + 60_000),
+        finished_at: iso(ctx.now - DAY),
+        detail: 'the lease lapsed on the last of 3 tries',
+      }),
+    );
+  const drift = new Map<string, S.DriftSummary>();
+  const fleet = all.find((v) => v.channel === 'fleet');
+  if (fleet) {
+    const id = typedId(rng, 'lrp');
+    const provenance = labProvenance(fleet.name);
+    jobs.push(
+      view({
+        id,
+        spec: {
+          kind: 'drift',
+          profile: fleet.key,
+          bundle_sha256: fleet.bundleSha256,
+          reference: provenance.reference,
+          corpora: labCorpora(),
+        },
+        state: 'done',
+        attempts: 1,
+        worker,
+        queued_at: iso(ctx.now - 3 * DAY),
+        queued_by: 'dev-deception-lead',
+        started_at: iso(ctx.now - 3 * DAY + 60_000),
+        finished_at: iso(ctx.now - 3 * DAY + 180_000),
+        provenance,
+      }),
+    );
+    drift.set(fleet.key, {
+      profile: fleet.key,
+      checked_at: iso(ctx.now - 3 * DAY + 180_000),
+      job: id,
+      worker,
+      compared: 48,
+      changed: 0,
+      changed_probes: [],
+      not_reported: 0,
+      provenance,
+    });
+  }
+  return { jobs, drift };
+}
+
 const STATES = new WeakMap<MockContext, ProfilesState>();
 
 /** The profile studio state of one mock transport (built on first use). */
@@ -429,13 +586,19 @@ export function profilesState(ctx: MockContext): ProfilesState {
   let state = STATES.get(ctx);
   if (!state) {
     const versions = buildVersions(ctx);
+    const misses = buildMisses(ctx, versions);
+    const labWorkers = buildLabWorkers(ctx);
+    const seeded = labWorkers[0] ?? { id: 'lbw_0', name: 'lab-bench-1.example' };
+    const lab = buildLabJobs(ctx, versions, misses, { id: seeded.id, name: seeded.name });
     state = {
       versions,
       decoys: buildDecoys(ctx),
-      misses: buildMisses(ctx, versions),
+      misses,
       overrides: new Map(),
       corpora: buildCorpora(ctx.now),
-      labWorkers: buildLabWorkers(ctx),
+      labWorkers,
+      labJobs: lab.jobs,
+      drift: lab.drift,
     };
     STATES.set(ctx, state);
   }
@@ -456,45 +619,65 @@ export function versionsOf(state: ProfilesState, name: string): VersionRecord[] 
     .sort((a, b) => rank(a.channel) - rank(b.channel) || b.created - a.created);
 }
 
-/** The lab's scorecard of a version (deterministic; failing layers follow the gate reasons). */
+/**
+ * The lab's scorecard of a version (deterministic; failing layers follow the gate reasons).
+ * As the server computes it: the lab measures no timing and no fingerprints and gives no
+ * waiver, so a score fails or is incomplete and never passes.
+ */
 export function scorecardOf(v: VersionRecord, now: number): S.Scorecard | null {
   const reg = v.registry;
   if (!reg || reg.gate.status === 'not_measured') return null;
   const failed = reg.gate.status === 'failed';
   const r = createRng(`scorecard:${v.key}`);
   const fails = (layer: string) => failed && reg.gate.reasons?.some((x) => x.startsWith(layer));
-  const layer = (name: string, threshold: number, good: number, bad: number): S.LayerScore => {
-    const value = fails(name) ? bad : good;
-    return {
-      name,
-      threshold,
-      value,
-      state: value >= threshold ? 'passed' : 'failed',
-      detail: fails(name) ? `Below its threshold on ${r.int(2, 9)} probes.` : '',
-    };
-  };
+  const bytes = fails('bytes') ? 0.91 : 1;
+  const tools = 0.97;
   const layers: S.LayerScore[] = [
-    layer('bytes', 0.98, 0.99 + r.int(0, 9) / 1000, 0.91),
-    layer('tools', 0.95, 0.97, 0.9),
-    layer('timing', 0.9, 0.93 + r.int(0, 5) / 100, 0.84),
-    layer('fingerprints', 1, 1, 0.8),
-    { name: 'detectors', state: 'waived', detail: 'Waived by the gate file for this version.' },
-    layer('consistency', 1, 1, 0.9),
+    {
+      name: 'bytes',
+      threshold: 1,
+      value: bytes,
+      state: bytes >= 1 ? 'passed' : 'failed',
+      detail: bytes >= 1 ? '' : `Below its threshold on ${r.int(2, 9)} probes.`,
+    },
+    {
+      name: 'timing',
+      state: 'not-measured',
+      value: null,
+      threshold: null,
+      detail: 'the lab has no measurement of this layer',
+    },
+    {
+      name: 'fingerprints',
+      state: 'not-measured',
+      value: null,
+      threshold: null,
+      detail: 'the lab has no measurement of this layer',
+    },
+    { name: 'tools', threshold: 0.95, value: tools, state: 'passed', detail: '' },
+    { name: 'consistency', threshold: 1, value: 1, state: 'passed', detail: '' },
   ];
-  const verdict: S.LabVerdict = failed ? 'fail' : 'pass';
+  const job = typedId(r, 'lrp');
   return {
     profile: v.key,
     bundle_sha256: reg.bundleSha256,
     measured_at: reg.gate.measured_at ?? iso(now - DAY),
     score: failed ? 71 + r.int(0, 9) : 92 + r.int(0, 7),
-    verdict,
+    verdict: bytes >= 1 ? 'incomplete' : 'fail',
     layers,
-    sets: CORPUS_SETS.slice(0, 4).map((c) => ({
-      set: `${c.set}@${c.version}`,
-      probes: c.probes,
-      byte_parity: failed && c.set === 'http-errors' ? 0.86 : 0.99,
-      verdict: failed && c.set === 'http-errors' ? 'fail' : 'pass',
-    })),
+    sets: CORPUS_SETS.slice(0, 4).map((c) => {
+      const off = failed && c.set === 'http-errors';
+      return {
+        set: `${c.set}@${c.version}`,
+        probes: c.probes,
+        byte_parity: off ? 0.86 : 1,
+        verdict: off ? ('fail' as const) : ('pass' as const),
+        held_out: c.set === 'scanner-fingerprints',
+      };
+    }),
+    provenance: labProvenance(v.name),
+    job,
+    detail: null,
   };
 }
 
@@ -544,9 +727,10 @@ export function diffOf(v: VersionRecord, now: number): S.ProfileDiff | null {
     };
   });
   const passed = probes.filter((p) => p.passed).length;
+  const provenance = labProvenance(v.name);
   return {
     profile: v.key,
-    corpus: 'http-baseline@7',
+    corpus: provenance.corpora.map((c) => `${c.set}@${c.version}`).join(', '),
     measured_at: reg.gate.measured_at ?? iso(now - DAY),
     byte_parity: {
       total: probes.length,
@@ -556,8 +740,11 @@ export function diffOf(v: VersionRecord, now: number): S.ProfileDiff | null {
     },
     probes,
     omitted: 0,
-    reference: [`ref-${v.name}-unpatched`],
-    timing_passed: reg.gate.status !== 'failed',
+    reference: provenance.capture_ids,
+    // The lab measures no timing.
+    timing_passed: null,
+    provenance,
+    not_reported: 0,
   };
 }
 

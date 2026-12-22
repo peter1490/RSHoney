@@ -1,12 +1,13 @@
 import { Download } from 'lucide-react';
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { isApiError } from '@/api';
 import type * as S from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { useOperationAccess } from '@/auth';
+import { useOperationAccess, usePermission } from '@/auth';
 import {
   Button,
+  ConfirmDialog,
   EmptyState,
   ErrorState,
   MenuButton,
@@ -32,12 +33,15 @@ import { BasisBadge, MissStatusBadge } from './badges';
 import {
   allOf,
   useCorpora,
+  useDeleteCorpusSet,
   useMissExport,
   useMisses,
   useProfiles,
   useStudioFields,
   type ListArgs,
 } from './data';
+import { LabJobsView } from './LabJobsView';
+import { LabWorkersView } from './LabWorkersView';
 import { MissDetail } from './MissDetail';
 import styles from './profiles.module.css';
 import { paths, type StudioView } from '@/app/paths';
@@ -46,6 +50,8 @@ const VIEWS: { id: StudioView; label: string }[] = [
   { id: 'registry', label: 'Registry' },
   { id: 'misses', label: 'Miss queue' },
   { id: 'corpora', label: 'Corpora' },
+  { id: 'jobs', label: 'Lab jobs' },
+  { id: 'workers', label: 'Lab workers' },
 ];
 
 function isView(v: string): v is StudioView {
@@ -457,17 +463,83 @@ export const CORPUS_COLUMNS: readonly ColumnDef<S.CorpusSet>[] = [
   },
 ];
 
+/** Deletes one version of a probe set, or the set; refused while a measurement uses it. */
+function DeleteCorpus({ set, onClose }: { set: S.CorpusSet; onClose: () => void }) {
+  const remove = useDeleteCorpusSet();
+  const toast = useToast();
+  const [every, setEvery] = useState(false);
+  const what = every ? `probe set ${set.set}` : `probe set ${set.id}`;
+  return (
+    <ConfirmDialog
+      title={`Delete ${what}?`}
+      description="At most 2000 versions are kept, and a new one is not stored once they are. A lab worker publishes its sets again with its next job. Results already recorded keep the digest of what they used."
+      confirmLabel={every ? 'Delete every version' : 'Delete this version'}
+      busy={remove.isPending}
+      error={remove.error}
+      onClose={onClose}
+      onConfirm={async () => {
+        try {
+          await remove.mutateAsync({
+            path: { set: set.set },
+            query: every ? {} : { version: set.version },
+          });
+          toast.show({ title: `Deleted ${what}`, tone: 'success' });
+          onClose();
+        } catch {
+          // Shown in the dialog.
+        }
+      }}
+    >
+      <label className={styles.row}>
+        <input type="checkbox" checked={every} onChange={(e) => setEvery(e.target.checked)} />
+        Delete every version of {set.set}
+      </label>
+    </ConfirmDialog>
+  );
+}
+
 function CorporaView() {
   const [q, setQ] = useSearchParamState('cq', '', { replace: false });
   const { sort } = useTableUrlState('c', CORPUS_COLUMNS, CORPUS_SORT);
   const fields = useStudioFields('listCorpora');
   const list = useCorpora({ q, sort: formatSortParam(sort) ?? undefined });
   const errors = filterErrors(list.error);
+  const manage = usePermission('deception.manage');
+  const [deleting, setDeleting] = useState<S.CorpusSet | null>(null);
+  const columns: readonly ColumnDef<S.CorpusSet>[] = useMemo(
+    () => [
+      ...CORPUS_COLUMNS,
+      {
+        id: 'actions',
+        header: 'Actions',
+        value: () => '',
+        cell: (c) => (
+          <Button
+            size="sm"
+            variant="danger"
+            disabled={!manage.allowed}
+            title={manage.allowed ? undefined : manage.reason}
+            aria-label={`Delete probe set ${c.id}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              setDeleting(c);
+            }}
+          >
+            Delete
+          </Button>
+        ),
+        sortable: false,
+        required: true,
+        width: 110,
+      },
+    ],
+    [manage.allowed, manage.reason],
+  );
   return (
     <div className={styles.panel}>
       <p className={styles.muted}>
-        Probe corpora are published by the fidelity lab; the console reads them. Each probe set is
-        replayed against the reference and the decoy to compute byte parity and the gate.
+        Probe corpora are published by the fidelity lab; a set is listed once a worker has taken a
+        job. Each probe set is replayed against the reference and the decoy to compute byte parity.
       </p>
       <div className={styles.controls}>
         <QueryBar
@@ -487,7 +559,7 @@ function CorporaView() {
           <DataTable
             label="Probe corpora"
             rows={list.rows}
-            columns={CORPUS_COLUMNS}
+            columns={columns}
             rowKey={(c) => c.id}
             stateKey="c"
             defaultSort={CORPUS_SORT}
@@ -510,6 +582,7 @@ function CorporaView() {
           )}
         </>
       )}
+      {deleting && <DeleteCorpus set={deleting} onClose={() => setDeleting(null)} />}
     </div>
   );
 }
@@ -527,19 +600,23 @@ export function ProfileStudioPage() {
     <Page>
       <PageHeader
         title="Profile studio"
-        description="Profiles and their versions, fidelity gate and signature, the requests decoys could not answer exactly, and the lab's probe corpora."
+        description="Profiles and their versions, fidelity gate and signature, the requests decoys could not answer exactly, and the fidelity lab: its probe corpora, jobs and workers."
       />
       <Tabs
         label="Profile studio views"
         idPrefix="studio"
         tabs={VIEWS}
         value={view}
-        onChange={(v) => setParams({ view: v === 'registry' ? null : v, miss: null }, false)}
+        onChange={(v) =>
+          setParams({ view: v === 'registry' ? null : v, miss: null, job: null }, false)
+        }
       />
       <TabPanel idPrefix="studio" tabId={view}>
         {view === 'registry' && <RegistryView />}
         {view === 'misses' && <MissQueueView />}
         {view === 'corpora' && <CorporaView />}
+        {view === 'jobs' && <LabJobsView />}
+        {view === 'workers' && <LabWorkersView />}
       </TabPanel>
     </Page>
   );

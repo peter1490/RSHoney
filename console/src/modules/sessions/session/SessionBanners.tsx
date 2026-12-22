@@ -4,7 +4,9 @@ import type { ApiStreamState } from '@/api';
 import type { LiveEvent, SessionActionResult } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
+import { useTimeRange } from '@/app/time';
 import { Button, IconButton, describeError } from '@/components';
+import { labPresenceText } from '@/domain/lab';
 import { formatTimestamp } from '@/lib/format';
 import { ACTION_LABEL } from './SessionActions';
 import styles from './session.module.css';
@@ -22,13 +24,20 @@ export function ActionResultBanner({
   onClose: () => void;
 }) {
   const location = useLocation();
+  const { now } = useTimeRange();
   const link = (to: string) => withGlobalParams(to, location.search);
   const queued = result.status !== 'done';
   return (
     <div className={`${styles.banner} ${styles.bannerInfo}`} role="status">
       <span className={styles.chips}>
         <strong>{ACTION_LABEL[result.action]}:</strong>
-        <span>{queued ? 'queued, it completes in the background.' : 'done.'}</span>
+        <span>
+          {!queued
+            ? 'done.'
+            : result.action === 'replay_in_lab'
+              ? 'queued: it waits for a lab worker.'
+              : 'queued, it completes in the background.'}
+        </span>
         {result.case_id && (
           <Link to={link(paths.case(result.case_id))}>Open case {result.case_id}</Link>
         )}
@@ -38,8 +47,9 @@ export function ActionResultBanner({
         {result.pin && <Link to={link(paths.pin(result.pin))}>Watch {result.pin}</Link>}
         {result.lab_replay && (
           <span>
-            Lab replay <span className={styles.mono}>{result.lab_replay}</span>: its findings reach
-            the miss queue and the novelty queue.
+            <Link to={link(paths.labJobs(result.lab_replay))}>Lab replay {result.lab_replay}</Link>:
+            once a worker reports, its findings are on the Lab tab.{' '}
+            {labPresenceText(result.lab, now)}
           </span>
         )}
         {result.feed_entry && (

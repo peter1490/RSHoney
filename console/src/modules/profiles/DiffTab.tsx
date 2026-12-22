@@ -6,6 +6,7 @@ import { formatInt, formatPercent, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { useProfileDiff } from './data';
 import { unescapeExcerpt } from './escapes';
+import { LabSource } from './LabSource';
 import styles from './profiles.module.css';
 
 function versionOf(ref: string): string {
@@ -111,6 +112,14 @@ export function DiffTab({ name, scorecard }: { name: string; scorecard: S.Profil
             {data.timing_passed === false && ' Timing failed.'}
             {data.omitted > 0 && ` ${formatInt(data.omitted)} probes not shown.`}
           </p>
+          {(data.not_reported ?? 0) > 0 && (
+            <p className={styles.warning}>
+              The lab left {formatInt(data.not_reported ?? 0)} probes out of its report: they are
+              not listed here.
+            </p>
+          )}
+          {data.detail && <p className={styles.notice}>Lab note: {data.detail}</p>}
+          <LabSource provenance={data.provenance} worker={data.worker} job={data.job} />
           {data.probes.length === 0 ? (
             <EmptyState title="No probe in this selection" />
           ) : (

@@ -82,6 +82,13 @@ export class NotConfiguredStore {
     for (const l of this.listeners) l();
   }
 
+  /** Drops refusals that a change made from here may have lifted: the server is asked again. */
+  forget(keys: readonly string[]): void {
+    let dropped = false;
+    for (const key of keys) dropped = this.entries.delete(key) || dropped;
+    if (dropped) for (const l of this.listeners) l();
+  }
+
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -103,4 +110,10 @@ export function useNotConfigured(id: OperationId, variant?: string): NotConfigur
     [store],
   );
   return useSyncExternalStore(subscribe, read);
+}
+
+/** Forgets remembered refusals (see `NotConfiguredStore.forget`). */
+export function useForgetNotConfigured(): (keys: readonly string[]) => void {
+  const store = useContext(NotConfiguredContext);
+  return useCallback((keys) => store?.forget(keys), [store]);
 }

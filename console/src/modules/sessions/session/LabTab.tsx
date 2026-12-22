@@ -73,7 +73,8 @@ const REF_VIEW_LABEL: Record<RefView, string> = {
 };
 
 function ComparisonBadge({ value }: { value: LabComparison | null | undefined }) {
-  if (!value) return <span className={styles.txMeta}>—</span>;
+  // Absent: the decoy's answer was not kept, so nothing was compared.
+  if (!value) return <span className={styles.txMeta}>Not compared</span>;
   return <Badge tone={COMPARISON_TONE[value]}>{COMPARISON_LABEL[value]}</Badge>;
 }
 
@@ -147,8 +148,25 @@ function Replay({
             ),
           ],
           ...(r.detail ? [['Lab report', r.detail] as const] : []),
+          ...(r.worker ? [['Worker', r.worker.name] as const] : []),
+          ...(r.provenance
+            ? [
+                [
+                  'Measured against',
+                  <span>
+                    <span className={styles.mono}>{r.provenance.reference}</span>, image{' '}
+                    <span className={styles.mono}>{r.provenance.image_digest}</span>
+                  </span>,
+                ] as const,
+              ]
+            : []),
         ]}
       />
+      {txs.some((t) => !t.comparison) && (
+        <p className={styles.txMeta}>
+          “Not compared”: the decoy’s answer to that request was not kept.
+        </p>
+      )}
       {txs.length > 0 && (
         <table className={styles.table} aria-label={`Comparisons of replay ${r.id}`}>
           <thead>

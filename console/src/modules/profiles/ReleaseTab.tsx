@@ -19,6 +19,7 @@ import {
 } from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
+import { useTimeRange } from '@/app/time';
 import { ChannelBadge, GateBadge, SignatureBadge } from './badges';
 import { usePromote, useProfileVersion } from './data';
 import styles from './profiles.module.css';
@@ -138,6 +139,50 @@ function refusal(err: unknown): string {
 function overrideLink(name: string, o: S.GateOverride): string {
   const path = paths.profileOverride(name, versionOf(o.version), o.to, o.id);
   return typeof window === 'undefined' ? path : `${window.location.origin}${path}`;
+}
+
+/**
+ * The latest gate override of a version, and where it stands: who asked, who approved, what it
+ * bypassed. A request past its expiry is no longer waiting for anyone.
+ */
+function LatestOverride({ name, override }: { name: string; override: S.GateOverride }) {
+  const { now } = useTimeRange();
+  const expired = override.status === 'pending' && Date.parse(override.expires_at) <= now;
+  const bypassed = override.blockers.join('; ');
+  return (
+    <p
+      className={override.status === 'executed' ? styles.warning : styles.muted}
+      aria-label={`Latest gate override of ${override.version}`}
+    >
+      {override.status === 'executed' ? (
+        <>
+          Promoted to {override.to} with a gate override: requested by {override.requested_by} (“
+          {override.reason}”), approved by {override.approved_by ?? 'a second person'}. It bypassed:{' '}
+          {bypassed}.
+        </>
+      ) : override.status === 'failed' ? (
+        <>
+          The override requested by {override.requested_by} failed when executed: nothing was
+          promoted by it.
+        </>
+      ) : expired ? (
+        <>
+          The override requested by {override.requested_by} expired on{' '}
+          {formatTimestamp(override.expires_at)}: nothing was promoted by it.
+        </>
+      ) : (
+        <>
+          Gate override to {override.to} requested by {override.requested_by}, waiting for a second
+          person until {formatTimestamp(override.expires_at)}.{' '}
+          <Link
+            to={paths.profileOverride(name, versionOf(override.version), override.to, override.id)}
+          >
+            Review it
+          </Link>
+        </>
+      )}
+    </p>
+  );
 }
 
 /** The pending override record, as the API returned it (202). */
@@ -293,9 +338,10 @@ function PromoteDialog({
         {needsOverride && !pending && (
           <>
             <p className={styles.warning}>
-              The gate refuses this promotion. A gate override needs two people: you file the
-              request with a reason, and a second person reviews what it bypasses and executes it.
-              Nothing changes until then.
+              The gate refuses this promotion. A gate override needs two different people who both
+              hold <span className="mono">deception.manage</span>: you file the request with a
+              reason, and a second person reviews what it bypasses and executes it. Service accounts
+              cannot. Nothing changes until then.
             </p>
             <Field
               label="Why the gate must be overridden"
@@ -483,6 +529,7 @@ function VersionCard({
   const check = gateCheck(row.summary, row.score);
   const signature = row.summary?.signature ?? row.score?.signature?.status ?? null;
   const gate = row.summary?.gate ?? row.score?.gate?.status ?? null;
+  const override = row.summary?.gate_override ?? row.score?.gate_override ?? null;
   return (
     <li className={styles.version} aria-label={row.ref}>
       <span className={styles.versionTitle}>
@@ -496,6 +543,7 @@ function VersionCard({
         {row.summary?.digest_matches === false && <Badge tone="danger">Digest mismatch</Badge>}
         {row.summary && <Badge>{formatInt(row.summary.decoys)} decoys</Badge>}
       </span>
+      {override && <LatestOverride name={name} override={override} />}
       {next && (
         <Button
           size="sm"

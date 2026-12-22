@@ -9,7 +9,7 @@ page nor a reason.
 not say that every role may use it there: the API decides, and the page says why when it cannot.
 A call inside a shared hook counts for every page that uses the hook.
 
-286 operations: 266 reached from a page, 20 without one.
+304 operations: 274 reached from a page, 30 without one.
 
 ## actors
 
@@ -197,63 +197,67 @@ A call inside a shared hook counts for every page that uses the hook.
 
 ## fleet
 
-| Operation                  | Request                                       | Page                                                                                                |
-| -------------------------- | --------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `applyCampaignTemplate`    | `POST /api/v1/fleet/templates/{id}/apply`     | `/fleet/templates/:id`                                                                              |
-| `checkPersona`             | `POST /api/v1/personas/{id}/check`            | `/fleet/decoys/new`, `/fleet/personas/:id`                                                          |
-| `createCampaignTemplate`   | `POST /api/v1/fleet/templates`                | `/fleet/templates`, `/fleet/templates/:id`                                                          |
-| `createDecoy`              | `POST /api/v1/decoys`                         | `/fleet/decoys/new`                                                                                 |
-| `createFarmNode`           | `POST /api/v1/farm-nodes`                     | `/fleet/farm-nodes`, `/fleet/farm-nodes/:id`                                                        |
-| `createPersona`            | `POST /api/v1/personas`                       | `/fleet/personas`, `/fleet/personas/:id`                                                            |
-| `createSensor`             | `POST /api/v1/sensors`                        | `/fleet/sensors`, `/fleet/sensors/:id`                                                              |
-| `createTwinPool`           | `POST /api/v1/twin-pools`                     | `/fleet/twin-pools`, `/fleet/twin-pools/:id`                                                        |
-| `deleteCampaignTemplate`   | `DELETE /api/v1/fleet/templates/{id}`         | `/fleet/templates/:id`                                                                              |
-| `deleteDecoy`              | `DELETE /api/v1/decoys/{id}`                  | `/fleet/decoys/:id`                                                                                 |
-| `deleteFarmNode`           | `DELETE /api/v1/farm-nodes/{id}`              | `/fleet/farm-nodes/:id`                                                                             |
-| `deletePersona`            | `DELETE /api/v1/personas/{id}`                | `/fleet/personas/:id`                                                                               |
-| `deleteProfileVersion`     | `DELETE /api/v1/profile-versions/{id}`        | `/fleet/profile-versions/:id`                                                                       |
-| `deleteSensor`             | `DELETE /api/v1/sensors/{id}`                 | `/fleet/sensors/:id`                                                                                |
-| `deleteTwinPool`           | `DELETE /api/v1/twin-pools/{id}`              | `/fleet/twin-pools/:id`                                                                             |
-| `engageKillSwitch`         | `POST /api/v1/kill-switches`                  | `/fleet/kill-switches`                                                                              |
-| `getCampaignTemplate`      | `GET /api/v1/fleet/templates/{id}`            | `/fleet/templates/:id`                                                                              |
-| `getDecoy`                 | `GET /api/v1/decoys/{id}`                     | `/admin/approvals/:id`, `/alerting/alerts/:id`, `/fleet/decoys/:id`                                 |
-| `getFarmNode`              | `GET /api/v1/farm-nodes/{id}`                 | `/fleet/farm-nodes/:id`                                                                             |
-| `getFleetHealth`           | `GET /api/v1/fleet/health`                    | `/fleet`, `/fleet/decoys/:id`, `/fleet/farm-nodes/:id`, `/fleet/health` and 2 more                  |
-| `getInternalRanges`        | `GET /api/v1/fleet/internal-ranges`           | `/fleet/decoys/:id`, `/fleet/internal-ranges`                                                       |
-| `getKillSwitch`            | `GET /api/v1/kill-switches/{id}`              | `/admin/approvals/:id`, `/fleet/kill-switches`, `/fleet/kill-switches/:id`                          |
-| `getPersona`               | `GET /api/v1/personas/{id}`                   | `/fleet/decoys/:id`, `/fleet/personas/:id`                                                          |
-| `getProfileVersion`        | `GET /api/v1/profile-versions/{id}`           | `/fleet/decoys/:id`, `/fleet/profile-versions/:id`, `/fleet/templates/:id`, `/profiles/:name`       |
-| `getPublishedDesiredState` | `GET /api/v1/desired-state`                   | `/fleet/desired-state`                                                                              |
-| `getSensor`                | `GET /api/v1/sensors/{id}`                    | `/fleet/sensors/:id`                                                                                |
-| `getTwinPool`              | `GET /api/v1/twin-pools/{id}`                 | `/fleet/twin-pools/:id`                                                                             |
-| `issueFarmNodeCredential`  | `POST /api/v1/farm-nodes/{id}/credentials`    | `/fleet/farm-nodes/:id`                                                                             |
-| `issueSensorCredential`    | `POST /api/v1/sensors/{id}/credentials`       | `/fleet/sensors/:id`                                                                                |
-| `keepPausedOnRelease`      | `POST /api/v1/kill-switches/{id}/keep-paused` | `/fleet/kill-switches/:id`                                                                          |
-| `listCampaignTemplates`    | `GET /api/v1/fleet/templates`                 | `/fleet/templates`                                                                                  |
-| `listDecoys`               | `GET /api/v1/decoys`                          | `/alerting`, `/fleet`, `/fleet/decoys/:id`, `/fleet/decoys/new` and 10 more                         |
-| `listFarmNodes`            | `GET /api/v1/farm-nodes`                      | `/fleet/desired-state`, `/fleet/farm-nodes`                                                         |
-| `listKillSwitches`         | `GET /api/v1/kill-switches`                   | `/fleet/decoys/:id`, `/fleet/kill-switches`, `/fleet/kill-switches/:id`, `/fleet/sensors/:id`       |
-| `listNodeCredentials`      | `GET /api/v1/node-credentials`                | `/fleet/credentials`, `/fleet/farm-nodes/:id`, `/fleet/sensors/:id`                                 |
-| `listPersonas`             | `GET /api/v1/personas`                        | `/fleet/decoys/:id`, `/fleet/decoys/new`, `/fleet/personas`, `/fleet/templates/:id`                 |
-| `listProfileVersions`      | `GET /api/v1/profile-versions`                | `/fleet/decoys/new`, `/fleet/profile-versions`, `/fleet/templates`, `/fleet/templates/:id`          |
-| `listSensors`              | `GET /api/v1/sensors`                         | `/fleet/decoys/:id`, `/fleet/decoys/new`, `/fleet/desired-state`, `/fleet/kill-switches` and 4 more |
-| `listTwinPools`            | `GET /api/v1/twin-pools`                      | `/fleet/decoys/:id`, `/fleet/desired-state`, `/fleet/twin-pools`                                    |
-| `previewDesiredState`      | `GET /api/v1/desired-state/preview`           | `/fleet/desired-state`                                                                              |
-| `publishDesiredState`      | `POST /api/v1/desired-state/publish`          | `/fleet/desired-state`                                                                              |
-| `pullDesiredState`         | `GET /api/v1/nodes/desired-state`             | None: Called by farm nodes and sensors with their node credential, not by people.                   |
-| `pullKillSwitches`         | `GET /api/v1/nodes/kill-switches`             | None: Called by farm nodes and sensors with their node credential, not by people.                   |
-| `registerProfileVersion`   | `POST /api/v1/profile-versions`               | `/fleet/profile-versions`, `/fleet/profile-versions/:id`                                            |
-| `replaceCampaignTemplate`  | `PUT /api/v1/fleet/templates/{id}`            | `/fleet/templates`, `/fleet/templates/:id`                                                          |
-| `replaceDecoy`             | `PUT /api/v1/decoys/{id}`                     | `/fleet/decoys/:id`                                                                                 |
-| `replaceFarmNode`          | `PUT /api/v1/farm-nodes/{id}`                 | `/fleet/farm-nodes`, `/fleet/farm-nodes/:id`                                                        |
-| `replacePersona`           | `PUT /api/v1/personas/{id}`                   | `/fleet/personas`, `/fleet/personas/:id`                                                            |
-| `replaceProfileVersion`    | `PUT /api/v1/profile-versions/{id}`           | `/fleet/profile-versions`, `/fleet/profile-versions/:id`                                            |
-| `replaceSensor`            | `PUT /api/v1/sensors/{id}`                    | `/fleet/sensors`, `/fleet/sensors/:id`                                                              |
-| `replaceTwinPool`          | `PUT /api/v1/twin-pools/{id}`                 | `/fleet/twin-pools`, `/fleet/twin-pools/:id`                                                        |
-| `revokeNodeCredential`     | `DELETE /api/v1/node-credentials/{id}`        | `/fleet/credentials`, `/fleet/farm-nodes/:id`, `/fleet/sensors/:id`                                 |
-| `rotateDecoy`              | `POST /api/v1/decoys/{id}/rotate`             | `/fleet/decoys/:id`                                                                                 |
-| `rotateNodeCredential`     | `POST /api/v1/node-credentials/{id}/rotate`   | `/fleet/credentials`, `/fleet/farm-nodes/:id`, `/fleet/sensors/:id`                                 |
-| `setDecoyLifecycle`        | `POST /api/v1/decoys/{id}/lifecycle`          | `/fleet/decoys/:id`                                                                                 |
+| Operation                  | Request                                       | Page                                                                                                                   |
+| -------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `applyCampaignTemplate`    | `POST /api/v1/fleet/templates/{id}/apply`     | `/fleet/templates/:id`                                                                                                 |
+| `checkPersona`             | `POST /api/v1/personas/{id}/check`            | `/fleet/decoys/new`, `/fleet/personas/:id`                                                                             |
+| `createCampaignTemplate`   | `POST /api/v1/fleet/templates`                | `/fleet/templates`, `/fleet/templates/:id`                                                                             |
+| `createDecoy`              | `POST /api/v1/decoys`                         | `/fleet/decoys/new`                                                                                                    |
+| `createFarmNode`           | `POST /api/v1/farm-nodes`                     | `/fleet/farm-nodes`, `/fleet/farm-nodes/:id`                                                                           |
+| `createPersona`            | `POST /api/v1/personas`                       | `/fleet/personas`, `/fleet/personas/:id`                                                                               |
+| `createSensor`             | `POST /api/v1/sensors`                        | `/fleet/sensors`, `/fleet/sensors/:id`                                                                                 |
+| `createTwinPool`           | `POST /api/v1/twin-pools`                     | `/fleet/twin-pools`, `/fleet/twin-pools/:id`                                                                           |
+| `deleteCampaignTemplate`   | `DELETE /api/v1/fleet/templates/{id}`         | `/fleet/templates/:id`                                                                                                 |
+| `deleteDecoy`              | `DELETE /api/v1/decoys/{id}`                  | `/fleet/decoys/:id`                                                                                                    |
+| `deleteFarmNode`           | `DELETE /api/v1/farm-nodes/{id}`              | `/fleet/farm-nodes/:id`                                                                                                |
+| `deletePersona`            | `DELETE /api/v1/personas/{id}`                | `/fleet/personas/:id`                                                                                                  |
+| `deleteProfileVersion`     | `DELETE /api/v1/profile-versions/{id}`        | `/fleet/profile-versions/:id`                                                                                          |
+| `deleteSensor`             | `DELETE /api/v1/sensors/{id}`                 | `/fleet/sensors/:id`                                                                                                   |
+| `deleteTwinPool`           | `DELETE /api/v1/twin-pools/{id}`              | `/fleet/twin-pools/:id`                                                                                                |
+| `engageKillSwitch`         | `POST /api/v1/kill-switches`                  | `/fleet/kill-switches`                                                                                                 |
+| `getCampaignTemplate`      | `GET /api/v1/fleet/templates/{id}`            | `/fleet/templates/:id`                                                                                                 |
+| `getDecoy`                 | `GET /api/v1/decoys/{id}`                     | `/admin/approvals/:id`, `/alerting/alerts/:id`, `/fleet/decoys/:id`                                                    |
+| `getFarmNode`              | `GET /api/v1/farm-nodes/{id}`                 | `/fleet/farm-nodes/:id`                                                                                                |
+| `getFleetHealth`           | `GET /api/v1/fleet/health`                    | `/fleet`, `/fleet/decoys/:id`, `/fleet/farm-nodes/:id`, `/fleet/health` and 3 more                                     |
+| `getInternalRanges`        | `GET /api/v1/fleet/internal-ranges`           | `/fleet/decoys/:id`, `/fleet/internal-ranges`                                                                          |
+| `getKillSwitch`            | `GET /api/v1/kill-switches/{id}`              | `/admin/approvals/:id`, `/fleet/kill-switches`, `/fleet/kill-switches/:id`                                             |
+| `getPersona`               | `GET /api/v1/personas/{id}`                   | `/fleet/decoys/:id`, `/fleet/personas/:id`                                                                             |
+| `getProfileVersion`        | `GET /api/v1/profile-versions/{id}`           | `/fleet/decoys/:id`, `/fleet/profile-versions/:id`, `/fleet/templates/:id`, `/profiles/:name`                          |
+| `getPublishedDesiredState` | `GET /api/v1/desired-state`                   | `/fleet/desired-state`                                                                                                 |
+| `getSensor`                | `GET /api/v1/sensors/{id}`                    | `/fleet/sensors/:id`                                                                                                   |
+| `getTwinPool`              | `GET /api/v1/twin-pools/{id}`                 | `/fleet/twin-pools/:id`                                                                                                |
+| `issueFarmNodeCredential`  | `POST /api/v1/farm-nodes/{id}/credentials`    | `/fleet/farm-nodes/:id`                                                                                                |
+| `issueSensorCredential`    | `POST /api/v1/sensors/{id}/credentials`       | `/fleet/sensors/:id`                                                                                                   |
+| `keepPausedOnRelease`      | `POST /api/v1/kill-switches/{id}/keep-paused` | `/fleet/kill-switches/:id`                                                                                             |
+| `listCampaignTemplates`    | `GET /api/v1/fleet/templates`                 | `/fleet/templates`                                                                                                     |
+| `listDecoys`               | `GET /api/v1/decoys`                          | `/alerting`, `/fleet`, `/fleet/decoys/:id`, `/fleet/decoys/new` and 10 more                                            |
+| `listFarmNodes`            | `GET /api/v1/farm-nodes`                      | `/fleet/desired-state`, `/fleet/farm-nodes`                                                                            |
+| `listKillSwitches`         | `GET /api/v1/kill-switches`                   | `/fleet/decoys/:id`, `/fleet/kill-switches`, `/fleet/kill-switches/:id`, `/fleet/sensors/:id`                          |
+| `listNodeCredentials`      | `GET /api/v1/node-credentials`                | `/fleet/credentials`, `/fleet/farm-nodes/:id`, `/fleet/sensors/:id`                                                    |
+| `listPersonas`             | `GET /api/v1/personas`                        | `/fleet/decoys/:id`, `/fleet/decoys/new`, `/fleet/personas`, `/fleet/templates/:id`                                    |
+| `listProfileVersions`      | `GET /api/v1/profile-versions`                | `/fleet/decoys/new`, `/fleet/farm-nodes/:id`, `/fleet/profile-versions`, `/fleet/templates` and 1 more                 |
+| `listSensors`              | `GET /api/v1/sensors`                         | `/fleet/decoys/:id`, `/fleet/decoys/new`, `/fleet/desired-state`, `/fleet/kill-switches` and 4 more                    |
+| `listTwinPools`            | `GET /api/v1/twin-pools`                      | `/fleet/decoys/:id`, `/fleet/desired-state`, `/fleet/twin-pools`                                                       |
+| `previewDesiredState`      | `GET /api/v1/desired-state/preview`           | `/fleet/desired-state`                                                                                                 |
+| `publishDesiredState`      | `POST /api/v1/desired-state/publish`          | `/fleet/desired-state`                                                                                                 |
+| `pullDesiredState`         | `GET /api/v1/nodes/desired-state`             | None: Called by farm nodes and sensors with their node credential, not by people.                                      |
+| `pullKillSwitches`         | `GET /api/v1/nodes/kill-switches`             | None: Called by farm nodes and sensors with their node credential, not by people.                                      |
+| `pullNodeCatalogue`        | `GET /api/v1/nodes/catalogue`                 | None: Called by farm nodes with their node credential, not by people. What a node reports is on the fleet Health page. |
+| `pullNodeObject`           | `GET /api/v1/nodes/objects/{sha256}`          | None: Called by farm nodes with their node credential, not by people. What a node reports is on the fleet Health page. |
+| `registerProfileVersion`   | `POST /api/v1/profile-versions`               | `/fleet/profile-versions`, `/fleet/profile-versions/:id`                                                               |
+| `replaceCampaignTemplate`  | `PUT /api/v1/fleet/templates/{id}`            | `/fleet/templates`, `/fleet/templates/:id`                                                                             |
+| `replaceDecoy`             | `PUT /api/v1/decoys/{id}`                     | `/fleet/decoys/:id`                                                                                                    |
+| `replaceFarmNode`          | `PUT /api/v1/farm-nodes/{id}`                 | `/fleet/farm-nodes`, `/fleet/farm-nodes/:id`                                                                           |
+| `replacePersona`           | `PUT /api/v1/personas/{id}`                   | `/fleet/personas`, `/fleet/personas/:id`                                                                               |
+| `replaceProfileVersion`    | `PUT /api/v1/profile-versions/{id}`           | `/fleet/profile-versions`, `/fleet/profile-versions/:id`                                                               |
+| `replaceSensor`            | `PUT /api/v1/sensors/{id}`                    | `/fleet/sensors`, `/fleet/sensors/:id`                                                                                 |
+| `replaceTwinPool`          | `PUT /api/v1/twin-pools/{id}`                 | `/fleet/twin-pools`, `/fleet/twin-pools/:id`                                                                           |
+| `reportNodeContent`        | `POST /api/v1/nodes/report`                   | None: Called by farm nodes with their node credential, not by people. What a node reports is on the fleet Health page. |
+| `revokeNodeCredential`     | `DELETE /api/v1/node-credentials/{id}`        | `/fleet/credentials`, `/fleet/farm-nodes/:id`, `/fleet/sensors/:id`                                                    |
+| `rotateDecoy`              | `POST /api/v1/decoys/{id}/rotate`             | `/fleet/decoys/:id`                                                                                                    |
+| `rotateNodeCredential`     | `POST /api/v1/node-credentials/{id}/rotate`   | `/fleet/credentials`, `/fleet/farm-nodes/:id`, `/fleet/sensors/:id`                                                    |
+| `setDecoyLifecycle`        | `POST /api/v1/decoys/{id}/lifecycle`          | `/fleet/decoys/:id`                                                                                                    |
+| `uploadProfileBundle`      | `PUT /api/v1/profile-versions/{id}/bundle`    | `/fleet/profile-versions/:id`                                                                                          |
 
 ## honeytokens
 
@@ -288,17 +292,31 @@ A call inside a shared hook counts for every page that uses the hook.
 
 ## profiles
 
-| Operation               | Request                                      | Page                                                                                                          |
-| ----------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `closeMiss`             | `POST /api/v1/misses/{id}/close`             | `/profiles`                                                                                                   |
-| `getFidelityScorecard`  | `GET /api/v1/profiles/{name}/scorecard`      | `/admin/approvals/:id`, `/fleet/decoys/new`, `/fleet/profile-versions/:id`, `/fleet/templates/:id` and 1 more |
-| `getProfileDiff`        | `GET /api/v1/profiles/{name}/diff`           | `/profiles/:name`                                                                                             |
-| `listCorpora`           | `GET /api/v1/corpora`                        | `/profiles`                                                                                                   |
-| `listMisses`            | `GET /api/v1/misses`                         | `/profiles`                                                                                                   |
-| `listProfiles`          | `GET /api/v1/profiles`                       | `/profiles`, `/profiles/:name`                                                                                |
-| `promoteProfileVersion` | `POST /api/v1/profile-versions/{id}/promote` | `/profiles/:name`                                                                                             |
-| `replayMiss`            | `POST /api/v1/misses/{id}/replay`            | `/profiles`                                                                                                   |
-| `setDecoyVulnPacks`     | `PUT /api/v1/decoys/{id}/vuln-packs`         | `/profiles/:name`                                                                                             |
+| Operation               | Request                                       | Page                                                                                                                                             |
+| ----------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cancelLabJob`          | `DELETE /api/v1/lab/jobs/{id}`                | `/profiles`                                                                                                                                      |
+| `claimLabJob`           | `POST /api/v1/lab/worker/claim`               | None: Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages. |
+| `closeMiss`             | `POST /api/v1/misses/{id}/close`              | `/profiles`                                                                                                                                      |
+| `createLabWorker`       | `POST /api/v1/lab/workers`                    | `/profiles`                                                                                                                                      |
+| `createProfileLabJob`   | `POST /api/v1/profiles/{name}/lab-jobs`       | `/profiles`, `/profiles/:name`                                                                                                                   |
+| `deleteCorpusSet`       | `DELETE /api/v1/corpora/{set}`                | `/profiles`                                                                                                                                      |
+| `getFidelityScorecard`  | `GET /api/v1/profiles/{name}/scorecard`       | `/admin/approvals/:id`, `/fleet/decoys/new`, `/fleet/profile-versions/:id`, `/fleet/templates/:id` and 1 more                                    |
+| `getProfileDiff`        | `GET /api/v1/profiles/{name}/diff`            | `/profiles/:name`                                                                                                                                |
+| `listCorpora`           | `GET /api/v1/corpora`                         | `/profiles`                                                                                                                                      |
+| `listLabJobs`           | `GET /api/v1/lab/jobs`                        | `/profiles`                                                                                                                                      |
+| `listLabWorkers`        | `GET /api/v1/lab/workers`                     | `/profiles`                                                                                                                                      |
+| `listMisses`            | `GET /api/v1/misses`                          | `/profiles`                                                                                                                                      |
+| `listProfiles`          | `GET /api/v1/profiles`                        | `/profiles`, `/profiles/:name`                                                                                                                   |
+| `promoteProfileVersion` | `POST /api/v1/profile-versions/{id}/promote`  | `/profiles/:name`                                                                                                                                |
+| `publishLabCorpora`     | `POST /api/v1/lab/worker/corpora`             | None: Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages. |
+| `readLabJobInput`       | `POST /api/v1/lab/worker/jobs/{id}/inputs`    | None: Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages. |
+| `renewLabJob`           | `POST /api/v1/lab/worker/jobs/{id}/heartbeat` | None: Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages. |
+| `replayMiss`            | `POST /api/v1/misses/{id}/replay`             | `/profiles`                                                                                                                                      |
+| `reportLabJob`          | `POST /api/v1/lab/worker/jobs/{id}/result`    | None: Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages. |
+| `revokeLabWorker`       | `DELETE /api/v1/lab/workers/{id}`             | `/profiles`                                                                                                                                      |
+| `setDecoyVulnPacks`     | `PUT /api/v1/decoys/{id}/vuln-packs`          | `/profiles/:name`                                                                                                                                |
+| `uploadLabJobArtifact`  | `POST /api/v1/lab/worker/jobs/{id}/artifacts` | None: Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages. |
+| `waitingLabJobs`        | `GET /api/v1/lab/worker/waiting`              | None: Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages. |
 
 ## reports
 

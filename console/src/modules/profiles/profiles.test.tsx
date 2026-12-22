@@ -104,7 +104,10 @@ describe('Miss queue', () => {
     if (!open) throw new Error('no open miss');
     renderApp({ path: `/profiles?view=misses&miss=${open.id}`, runtime: rt });
     await user.click(await screen.findByRole('button', { name: 'Replay in lab' }));
-    expect(await screen.findByText(/Replay queued: job/)).toHaveTextContent(/lrp_|job/);
+    const record = await screen.findByRole('status', { name: 'Queued replay' });
+    expect(record).toHaveTextContent(/Replay queued: job lrp_/);
+    expect(record).toHaveTextContent(/Nothing is replayed yet/);
+    expect(record).toHaveTextContent(/waits until a worker takes it/);
   });
 
   it('explains a replay the API refuses (already queued by someone else)', async () => {
@@ -259,6 +262,12 @@ describe('Profile page', () => {
 
     // The requester cannot execute their own request.
     await user.click(within(dialog).getByRole('button', { name: 'Done' }));
+    const card = screen.getByRole('listitem', { name: 'cisco-asa@9.16.4+r2' });
+    await waitFor(() =>
+      expect(within(card).getByLabelText(/Latest gate override of/)).toHaveTextContent(
+        /requested by \S+.*, waiting for a second person until/,
+      ),
+    );
     await router.navigate(link);
     await user.click(await screen.findByRole('button', { name: 'Approve and promote' }));
     expect(
@@ -273,6 +282,13 @@ describe('Profile page', () => {
     expect(await screen.findByText('cisco-asa@9.16.4+r2 promoted to fleet')).toBeInTheDocument();
     const p = await profileOf(rt, 'cisco-asa');
     expect(p.fleet).toBe('9.16.4+r2');
+    // The version says it got there through an override, and what that bypassed.
+    const promoted = await screen.findByRole('listitem', { name: 'cisco-asa@9.16.4+r2' });
+    await waitFor(() =>
+      expect(within(promoted).getByLabelText(/Latest gate override of/)).toHaveTextContent(
+        /Promoted to fleet with a gate override.*Timing regression is lab noise.*It bypassed: gate: failed/,
+      ),
+    );
   });
 
   it('changes the vuln packs of a decoy with its tag', async () => {

@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { Link } from 'react-router';
 import { isApiError } from '@/api';
 import type * as S from '@/api/schemas';
+import { useTimeRange } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Button,
@@ -18,6 +19,7 @@ import {
   describeError,
   failureTitle,
 } from '@/components';
+import { labPresenceText } from '@/domain/lab';
 import { EntityLink } from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { BasisBadge, MissStatusBadge, RESOLUTION_LABEL } from './badges';
@@ -40,12 +42,14 @@ function fieldError(err: unknown, field: string): string | undefined {
 
 /** The 202 record of a replay, as the API returned it. */
 function ReplayRecord({ result }: { result: S.ReplayAccepted }) {
+  const { now } = useTimeRange();
   return (
-    <p className={styles.success} role="status">
-      Replay queued: job <span className="mono">{result.job.id}</span> ({result.job.state})
-      {result.job.reference ? ` against the ${result.job.reference} reference` : ''}. The miss is
-      now {result.miss.status === 'replaying' ? 'in the lab' : result.miss.status}; the proposed
-      route appears here when the lab has replayed it.
+    <p className={styles.notice} role="status" aria-label="Queued replay">
+      Replay queued: <Link to={paths.labJobs(result.job.id)}>job {result.job.id}</Link> (
+      {result.job.state})
+      {result.job.reference ? ` against the ${result.job.reference} reference` : ''}. Nothing is
+      replayed yet; the reference’s answer and the proposed route appear here when the lab reports.{' '}
+      {labPresenceText(result.lab, now)}
     </p>
   );
 }
@@ -321,7 +325,11 @@ export function MissDetail({ id, onClose }: { id: string; onClose: () => void })
         {miss.proposed && (
           <section aria-label="Proposed route" className={styles.notice}>
             Proposed route <span className="mono">{miss.proposed.route_id}</span> (tier{' '}
-            {miss.proposed.tier}){miss.proposed.job ? `, from replay ${miss.proposed.job}` : ''}.
+            {miss.proposed.tier}){miss.proposed.job ? `, from replay ${miss.proposed.job}` : ''}
+            {miss.proposed.worker ? ` by ${miss.proposed.worker.name}` : ''}.
+            {miss.proposed.approved
+              ? ''
+              : ' Not approved: it takes effect only in a released bundle that holds it.'}
             {miss.proposed.detail ? ` ${miss.proposed.detail}` : ''}
           </section>
         )}
@@ -334,6 +342,8 @@ export function MissDetail({ id, onClose }: { id: string; onClose: () => void })
                 <th scope="col">Reference</th>
                 <th scope="col">Queued</th>
                 <th scope="col">By</th>
+                <th scope="col">Worker</th>
+                <th scope="col">Note</th>
               </tr>
             </thead>
             <tbody>
@@ -344,6 +354,8 @@ export function MissDetail({ id, onClose }: { id: string; onClose: () => void })
                   <td>{j.reference ?? '—'}</td>
                   <td>{formatTimestamp(j.queued_at)}</td>
                   <td>{j.queued_by}</td>
+                  <td>{j.worker?.name ?? '—'}</td>
+                  <td>{j.detail ?? '—'}</td>
                 </tr>
               ))}
             </tbody>
