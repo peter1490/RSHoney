@@ -13,7 +13,7 @@ import { renderApp, testRuntime } from '@/test/utils';
 const refusedRuntime = () => testRuntime({ roles: ['detection'], faults: ['alert_config'] });
 
 describe('A refused configuration', () => {
-  it('is one banner on the rules page, and no rule looks active', async () => {
+  it('is one banner on the rules page, and a rule the engines run is said to run', async () => {
     renderApp({ path: paths.alertRules, runtime: refusedRuntime() });
     const grid = await screen.findByRole('grid', { name: 'Alert rules' });
     await waitFor(() => expect(within(grid).getAllByRole('row').length).toBeGreaterThan(3));
@@ -23,8 +23,13 @@ describe('A refused configuration', () => {
     // Both directions: what was enabled may not run, what was removed may still act.
     expect(banners[0]).toHaveTextContent('What was added or enabled since may not run');
     expect(banners[0]).toHaveTextContent('a removed suppression can still hide alerts');
-    expect(within(grid).queryByText('Enabled')).toBeNull();
-    expect(within(grid).getAllByText('Enabled (stored)').length).toBeGreaterThan(0);
+    // One thing of a rule: what the engine reports it runs is not also only stored.
+    const running = within(grid)
+      .getAllByRole('row')
+      .filter((r) => within(r).queryByText('Runs it'));
+    expect(running.length).toBeGreaterThan(0);
+    for (const row of running) expect(row).not.toHaveTextContent('(stored)');
+    expect(within(grid).getAllByText('Enabled').length).toBeGreaterThan(0);
   });
 
   it.each([

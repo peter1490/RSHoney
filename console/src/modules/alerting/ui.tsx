@@ -349,14 +349,16 @@ export function StateBadge({
   enabled: boolean;
   /** The engines refuse the configuration: it may not be in force. */
   refused?: boolean;
-  /** `false` when the engine does not run this revision (alert rules). */
+  /** Whether the engine reports that it runs this revision (alert rules only). */
   running?: boolean;
   expired?: boolean;
   /** Disabled, the record takes something away: a destination that then gets nothing. */
   silences?: boolean;
 }) {
+  // An engine that reports it runs this revision has it, whatever it refused since.
+  const doubtful = refused && running !== true;
   if (!enabled) {
-    if (refused)
+    if (doubtful)
       return (
         <Badge tone="neutral" title="The engines refuse the configuration: it may still act">
           Disabled (stored)
@@ -367,7 +369,7 @@ export function StateBadge({
   }
   if (expired) return <Badge tone="neutral">Enabled, expired</Badge>;
   if (running === false) return <Badge tone="warning">Enabled, not running</Badge>;
-  if (refused)
+  if (doubtful)
     return (
       <Badge tone="neutral" title="The engines refuse the configuration: it may not be applied">
         Enabled (stored)
