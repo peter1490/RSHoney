@@ -100,7 +100,45 @@ fn mute(id: &str, scope: MuteScope, expires_in_s: i64, env: &rsh_base::TestEnv) 
         starts_at: None,
         expires_at: Timestamp(now(env).0 + expires_in_s * 1000),
         max_severity: None,
+        silent: false,
     }
+}
+
+#[test]
+fn a_silent_mute_keeps_the_alert_and_notifies_nobody() {
+    let env = env();
+    let mut e = default_engine(env.clone());
+    let mut m = mute("quiet", MuteScope::Global, 3600, &env);
+    m.silent = true;
+    e.add_mute(m).unwrap();
+    let a = e.process(&ev(&env, exploit_from("unknown")));
+    let opened: Vec<_> = a
+        .iter()
+        .filter_map(|x| match x {
+            AlertAction::Opened { alert, routes } => Some((alert.silenced, routes.len())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened, vec![(true, 0)]);
+    assert!(suppressed(&a).is_empty());
+    assert_eq!(e.open_alerts().len(), 1);
+}
+
+#[test]
+fn an_alert_notifies_again_once_its_silent_mute_ran_out() {
+    let env = env();
+    let mut e = default_engine(env.clone());
+    let mut m = mute("quiet", MuteScope::Global, 60, &env);
+    m.silent = true;
+    e.add_mute(m).unwrap();
+    e.process(&ev(&env, exploit_from("unknown")));
+    env.advance(std::time::Duration::from_secs(3600));
+    let a = e.process(&ev(&env, exploit_from("unknown")));
+    let notified = a.iter().any(|x| {
+        matches!(x, AlertAction::Updated { alert, routes, renotified: true }
+            if !alert.silenced && !routes.is_empty())
+    });
+    assert!(notified, "{a:?}");
 }
 
 #[test]

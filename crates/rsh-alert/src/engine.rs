@@ -630,6 +630,9 @@ impl Engine {
 
     /// Routes, then applies each destination's digest schedule and rate limit.
     fn deliver(&mut self, alert: &Alert, reason: NotifyReason, now: Timestamp) -> Vec<RoutedAlert> {
+        if alert.silenced {
+            return Vec::new();
+        }
         let routes = self.router.route(alert, reason, &self.ctx(Timestamp(0)));
         if routes.is_empty() {
             return routes;
@@ -1285,7 +1288,7 @@ impl Engine {
 
     fn dispatch(&mut self, firings: Vec<Firing<'_>>, now: Timestamp) -> Vec<AlertAction> {
         let mut actions = Vec::new();
-        let mut survivors: Vec<(Firing<'_>, String, Vec<String>)> = Vec::new();
+        let mut survivors: Vec<(Firing<'_>, String, Vec<String>, bool)> = Vec::new();
         let lim = self.config.limits.clone();
         for f in firings {
             let Some(rule) = self.pack.rules.get(f.rule) else {
@@ -1301,7 +1304,10 @@ impl Engine {
                 .suppressor
                 .matches(&rule.id, rule.severity, &f.doc, &ctx, now);
             if by.is_empty() {
-                survivors.push((f, key, parts));
+                let silenced = self
+                    .suppressor
+                    .silences(&rule.id, rule.severity, &f.doc, &ctx, now);
+                survivors.push((f, key, parts, silenced));
                 continue;
             }
             let vars = RenderVars {
@@ -1334,7 +1340,7 @@ impl Engine {
             actions.push(AlertAction::Suppressed { firing });
         }
         let mut best: BTreeMap<String, crate::alert::Severity> = BTreeMap::new();
-        for (f, _, _) in &survivors {
+        for (f, _, _, _) in &survivors {
             if let Some(rule) = self.pack.rules.get(f.rule)
                 && let Some(x) = &rule.exclusive
             {
@@ -1342,7 +1348,7 @@ impl Engine {
                 *e = (*e).max(rule.severity);
             }
         }
-        for (f, key, parts) in survivors {
+        for (f, key, parts, silenced) in survivors {
             let Some(rule) = self.pack.rules.get(f.rule) else {
                 continue;
             };
@@ -1385,7 +1391,7 @@ impl Engine {
                 }
                 continue;
             }
-            let out = self.upsert(f, key.clone(), parts, activity, now);
+            let out = self.upsert(f, key.clone(), parts, activity, silenced, now);
             actions.extend(out);
             if !lower.is_empty() {
                 let by = self.open.peek(&key).map(|a| a.id.clone());
@@ -1414,6 +1420,7 @@ impl Engine {
         key: String,
         parts: Vec<String>,
         activity: Option<String>,
+        silenced: bool,
         now: Timestamp,
     ) -> Vec<AlertAction> {
         let mut out = Vec::new();
@@ -1430,6 +1437,7 @@ impl Engine {
             alert.entities.merge(&f.entities, lim.max_entities_per_kind);
             alert.rule_version = rule.version;
             alert.severity = rule.severity;
+            alert.silenced = silenced;
             alert.updated_at = now;
             alert.pending_firings = alert.pending_firings.saturating_add(1);
             let vars = RenderVars {
@@ -1497,6 +1505,7 @@ impl Engine {
             dedup_key: key.clone(),
             dedup_values: parts,
             status: AlertStatus::Open,
+            silenced,
             opened_at: now,
             updated_at: now,
             closed_at: None,

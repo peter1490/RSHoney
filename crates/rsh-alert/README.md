@@ -18,6 +18,7 @@ the returned `RoutedAlert`s to the SIEM, chat and paging connectors.
 
 ```rust
 use rsh_alert::*;
+use rsh_alert::console::{Matcher, destination_of, maintenance_of, mutes_of}; // see below
 
 // Rules: strict YAML loader with precise errors.
 let pack: RulePack = RulePack::default_pack()?;          // or RulePack::from_yaml(&text)?
@@ -134,6 +135,7 @@ mutes:                        # reason and expiry mandatory, expiry ≤ max_mute
     starts_at: 2026-12-15T08:00:00Z                    # optional
     expires_at: 2026-12-15T18:00:00Z
     max_severity: medium      # optional: only hide up to this severity
+    silent: false             # true: hides nothing, the alert is raised and notifies nobody
 maintenance:                  # per decoy / sensor / sensor group; one-off or repeating
   - id: weekly-rebuild
     reason: "Weekly decoy rebuild"
@@ -231,6 +233,25 @@ event, only the most severe rule of a group survives; the rest are counted as su
 deduplication into an open alert → routing. Suppressed firings are returned as
 `AlertAction::Suppressed`, counted per rule and per suppression, and queryable with samples
 (`suppression_reports`), so a mute never hides the fact that something was hidden.
+
+A **silent mute** (`silent: true`, "raised but not notified") is not one of those: the firing
+goes on to deduplication, the alert it opens or updates carries `silenced: true`, and it is
+routed to no destination, neither at once nor in a digest. The mark follows the latest
+firing: once the mute is over, the next firing clears it.
+
+## The console's records (`console`)
+
+rsh-api stores what analysts configure and rsh-workers gives it to the engine; both use the
+same conversion, so what the API accepts is what the engine is given.
+
+* A stored rule is already a rule of a pack.
+* `destination_of` turns a stored notification route into a destination, and
+  `maintenance_of` a stored maintenance window into a window.
+* A suppression is a filter over the console's alerts. Only what is known when a rule fires
+  can be applied: rule, severity, source address, decoy, session, actor (`MatchField`). The
+  API turns the filter into a `Matcher`, and `mutes_of(matcher, pack, entity_fields)` turns
+  that into mutes: the rule and severity terms are decided per rule of the pack, the rest
+  becomes the `when` of the mute. One rule cannot be hidden by a filter it does not match.
 
 **Routing**: a destination receives an alert action when it is enabled, the severity is at
 or above its floor, the reason (`opened`, `renotified`, `updated`, `closed`) is in
@@ -394,5 +415,3 @@ drop counters), `backtest` (two-day generated stream), `properties`
 * One-off and `repeat_every` windows are instants; only `calendar` windows know local time.
 * The time-zone database is the one compiled in: a government's late change of rules needs a
   new build.
-* The rsh-api rule validator mirrors the rule language and does not know the new keys yet
-  (`threshold.fire`, `exclusive: {group, by}`).

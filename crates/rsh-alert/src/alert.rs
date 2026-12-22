@@ -431,6 +431,10 @@ pub struct Alert {
     pub dedup_values: Vec<String>,
     /// Lifecycle state.
     pub status: AlertStatus,
+    /// The latest firing is covered by a silent mute: the alert is kept and nobody is
+    /// notified of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silenced: bool,
     /// Processing time of opening.
     pub opened_at: Timestamp,
     /// Processing time of the latest firing.
