@@ -582,12 +582,12 @@ impl Emitter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rsh_core::event::{Endpoint, OutboundAttempt, OutboundDetail, OutboundVerdict};
     use rsh_core::ports::memory::MemoryEventSink;
 
-    fn emitter() -> Emitter {
+    pub(crate) fn emitter() -> Emitter {
         Emitter::new(
             Arc::new(MemoryEventSink::new(16)),
             Arc::new(rsh_base::SystemEnv::new()),

@@ -152,6 +152,19 @@ mod tests {
     }
 
     #[test]
+    fn anomalies_cannot_take_what_is_kept_for_files_and_commands() {
+        let emitter = crate::events::tests::emitter();
+        let anomaly = emitter.event(Payload::Anomaly(AnomalyDetail::default()));
+        let file = emitter.event(Payload::File(Default::default()));
+        let command = emitter.event(Payload::Command(Default::default()));
+        let mut budget = Budget::new(8, "test");
+        assert_eq!((0..20).filter(|_| budget.take(&anomaly)).count(), 6);
+        assert!(budget.take(&file));
+        assert!(budget.take(&command));
+        assert!(!budget.take(&file), "the budget is spent");
+    }
+
+    #[test]
     fn labels_of_tagged_and_unit_values() {
         #[derive(serde::Serialize)]
         #[serde(rename_all = "snake_case")]
