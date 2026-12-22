@@ -798,6 +798,11 @@ pub struct Limits {
     /// more. At most 60 000. Not visible to the client.
     #[serde(default = "default_close_grace_ms")]
     pub close_grace_ms: u64,
+    /// How long, in milliseconds, the session backend may still run once the client has hung
+    /// up. A real terminal's hang-up ends the shell (`SIGHUP`): this leaves it the time to
+    /// finish what takes none, then the backend is dropped. At most 60 000.
+    #[serde(default = "default_hang_up_ms")]
+    pub hang_up_ms: u64,
     /// Bytes read at most from such a client, past what had been read. At most 16 MiB.
     #[serde(default = "default_close_grace_bytes")]
     pub close_grace_bytes: u64,
@@ -810,6 +815,9 @@ pub struct Limits {
 
 fn default_close_grace_ms() -> u64 {
     2000
+}
+fn default_hang_up_ms() -> u64 {
+    100
 }
 fn default_close_grace_bytes() -> u64 {
     1 << 18
@@ -928,6 +936,7 @@ impl TelnetPersona {
         )?;
         range("limits.read_buffer", l.read_buffer as u64, 512, 65_536)?;
         range("limits.close_grace_ms", l.close_grace_ms, 0, 60_000)?;
+        range("limits.hang_up_ms", l.hang_up_ms, 0, 60_000)?;
         range("limits.close_grace_bytes", l.close_grace_bytes, 0, 1 << 24)?;
         range(
             "limits.unserved_credentials_max",

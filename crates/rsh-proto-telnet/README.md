@@ -73,8 +73,13 @@ Attack tools write everything at once and close, or reset. What they sent is sti
 - Nothing is written any more. A real server's write would fail here too.
 - From the first line that is recorded but not served, an `Unanswered { reason }` event marks
   the rest.
-- A backend that was running is given what was delivered, an end of input, and the rest of the
-  grace. Its output is dropped. A backend that was not started is not started.
+- A backend that was running is told the input has ended and has `hang_up_ms` to end (never past
+  the grace), then it is dropped; its output is discarded. A backend that was not started is not
+  started. What the client had sent is read and recorded meanwhile, the lines the backend was
+  never given included. This is a terminal's hang-up: on a real system, `telnetd` closes the
+  pseudo-terminal, the kernel sends `SIGHUP`, and the shell runs nothing more (`SIGHUP` in
+  `signal(7)`; busybox `telnetd` kills the shell outright). Not captured from a reference
+  server; `hang_up_ms` leaves what takes no time to finish.
 - A login step still asks `AuthPolicy`, within the grace. No answer in time means refused.
 - Login lines past the dialogue's end are recorded too: password lines as `Credential` events
   (refused, without asking the policy), at most `unserved_credentials_max` of them. A password
@@ -109,7 +114,7 @@ are invented. Top-level sections:
 | `login` | `steps` (each has `prompt`, `field: username\|password`, `echo: chars\|asterisks\|none`, optional `mechanism`, and `before_prompt` / `after_line` items such as `will: echo`). Also `success`, `failure`, `failure_delay_ms`, `max_attempts`, `at_limit`, `restart_from`, `username_from_environ`, `empty_username: reprompt\|accept`, `echo_requires_will_echo`, and `open_principal` (used when `steps` is empty). Optional: `environ_user_on_retry`, `environ_user_late` (a `USER` arriving while the first prompt waits fills it), `reprompt_after_discard` (default true). |
 | `session` | `input_mode: line\|raw`, `echo`, `motd`, `exit_text`; optional `echo_requires_will_echo` (absent: the login rule) |
 | `commands` | `ayt` text; `interrupt_at_login: ignore\|restart\|disconnect`; optional `break_at_login` (absent: as `interrupt_at_login`); `erase_commands` (EC and EL) |
-| `limits` | `line_max`, `over_long: {action: truncate\|discard\|disconnect, text}`, `subneg_max`, `negotiations_per_option`, `negotiations_total` (every control sequence received), `max_input_bytes`, `session_secs`, `write_timeout_secs`, `backend_queue`, `backend_chunk`, `max_keystroke_gaps`, `max_line_events`, `max_anomaly_events`, `held_input_max`, `read_buffer` (default 4096), `close_grace_ms` (default 2000), `close_grace_bytes` (default 262144), `unserved_credentials_max` (default 64) |
+| `limits` | `line_max`, `over_long: {action: truncate\|discard\|disconnect, text}`, `subneg_max`, `negotiations_per_option`, `negotiations_total` (every control sequence received), `max_input_bytes`, `session_secs`, `write_timeout_secs`, `backend_queue`, `backend_chunk`, `max_keystroke_gaps`, `max_line_events`, `max_anomaly_events`, `held_input_max`, `read_buffer` (default 4096), `close_grace_ms` (default 2000), `close_grace_bytes` (default 262144), `hang_up_ms` (default 100), `unserved_credentials_max` (default 64) |
 | `timeouts` | `login_secs` + `login_text`, `idle_secs` + `idle_text`, `session_idle_secs` + `session_idle_text` |
 
 `LINEMODE` `FORWARDMASK` (RFC 1184 §2.3) is persona data too: an `on_remote_enabled` item of

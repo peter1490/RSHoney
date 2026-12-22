@@ -1919,30 +1919,46 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        // The client is gone. What the backend was given it may finish, unseen; it is given
-        // nothing more.
+        // The client is gone: the terminal is hung up. The backend is given nothing more and
+        // a moment to end, in which what the client had sent is still read.
         let Some((end, until)) = self.gone.as_ref().map(|g| (g.end.clone(), g.until)) else {
             return Err(EndReason::ClientClosed);
         };
         let _ = in_tx.try_send(BackendInput::Eof);
         drop(in_tx);
+        let now = Instant::now();
+        let ends = now
+            .checked_add(Duration::from_millis(p.limits.hang_up_ms))
+            .map_or(until, |t| t.min(until));
         let mut output = 0u64;
-        let done = async {
+        let exit = {
+            let done = async {
+                loop {
+                    tokio::select! {
+                        exit = &mut fut => break exit,
+                        chunk = out_rx.recv(), if out_open => match chunk {
+                            Some(chunk) => output = output.saturating_add(chunk.len() as u64),
+                            None => out_open = false,
+                        },
+                    }
+                }
+            };
+            tokio::pin!(done);
+            let mut reading = true;
             loop {
                 tokio::select! {
-                    exit = &mut fut => break exit,
-                    chunk = out_rx.recv(), if out_open => match chunk {
-                        Some(chunk) => output = output.saturating_add(chunk.len() as u64),
-                        None => out_open = false,
-                    },
+                    biased;
+                    () = h.shutdown_signal() => break None,
+                    exit = &mut done => break Some(exit),
+                    () = sleep_until(ends) => break None,
+                    more = self.read_rest(), if reading => {
+                        reading = more;
+                        self.record_held(&end);
+                    }
                 }
             }
         };
-        let exit = tokio::select! {
-            biased;
-            () = h.shutdown_signal() => None,
-            exit = tokio::time::timeout_at(until, done) => exit.ok(),
-        };
+        drop(fut);
         self.c.backend_out = self.c.backend_out.saturating_add(output);
         if let Some(exit) = exit {
             let reason = match exit {

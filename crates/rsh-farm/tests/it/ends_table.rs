@@ -125,7 +125,14 @@ fn marks(ending: Ending, session: usize) -> Vec<String> {
 }
 
 /// Runs the three endings of one service, each on a farm of its own, and checks the table.
-async fn run<F, Fut, S, SFut>(service: &str, port: u16, commands: usize, start: F, session: S)
+/// Returns the events of the three endings.
+async fn run<F, Fut, S, SFut>(
+    service: &str,
+    port: u16,
+    commands: usize,
+    start: F,
+    session: S,
+) -> Vec<serde_json::Value>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Farm>,
@@ -133,6 +140,7 @@ where
     SFut: Future<Output = ()> + Send + 'static,
 {
     let mut table = Vec::new();
+    let mut all = Vec::new();
     let mut complete = true;
     for ending in ENDINGS {
         let mut farm = start().await;
@@ -191,10 +199,12 @@ where
             format!("{ending:?}"),
             SESSIONS * commands,
         ));
+        all.extend(events);
     }
     let table = table.join("\n");
     println!("{table}");
     assert!(complete, "evidence lost or doubled:\n{table}");
+    all
 }
 
 #[cfg(feature = "svc-shell")]
@@ -225,6 +235,53 @@ async fn telnet_keeps_what_a_client_sent_before_it_left() {
         },
     )
     .await;
+}
+
+/// The same behind a command that is still running when the client hangs up: the lines the
+/// command line never ran are in `command` events all the same, as not executed.
+#[cfg(feature = "svc-shell")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn telnet_keeps_what_stood_behind_a_slow_command() {
+    use crate::svc_shell_support::{PASSWORD, TELNET_PORT, USER, shell_catalog, shell_decoy};
+
+    let start = || {
+        Farm::start(FarmOpts {
+            configure: Some(Box::new(|c, _| shell_catalog(c))),
+            decoys_from: Some(Box::new(|f| vec![shell_decoy(f)])),
+            ..FarmOpts::default()
+        })
+    };
+    let events = run(
+        "telnet",
+        TELNET_PORT,
+        COMMANDS,
+        start,
+        |addr, how, marks| async move {
+            let mut s = connect(addr).await;
+            read_until(&mut s, "ogin: ").await;
+            s.write_all(format!("{USER}\r\n").as_bytes())
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            read_until(&mut s, "assword: ").await;
+            s.write_all(format!("{PASSWORD}\r\n").as_bytes())
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            read_until(&mut s, "# ").await;
+            let mut all = "sleep 3\r\n".to_owned();
+            for mark in &marks {
+                all.push_str(&format!("echo {mark}\r\n"));
+            }
+            leave(s, all.as_bytes(), how).await;
+        },
+    )
+    .await;
+    // The command in front was still running: none of those behind it was run.
+    for e in events.iter().map(serde_json::Value::to_string) {
+        assert!(
+            !e.contains("echo mk") || e.contains("\"executed\":false"),
+            "{e}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

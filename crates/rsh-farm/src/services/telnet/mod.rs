@@ -9,15 +9,19 @@
 //! What a client had sent when it stopped taking anything, and what stands behind the end of
 //! the dialogue, is recorded and not served (the engine says so with its `unanswered` event):
 //! login lines and passwords as `line` and `credential` events, session lines as `command`
-//! events, each with `answered: false`; a command also says `executed: false`.
+//! events, each with `answered: false`; a command also says `executed: false`. So do the lines
+//! the command line was given and had not run when the session ended (the ones typed behind a
+//! command still running when the client hung up, say).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use parking_lot::Mutex;
 use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, TlsUpgrader, Transport};
-use rsh_clishell::event::TermSize;
+use rsh_clishell::event::{ShellEvent, TermSize};
 use rsh_core::event::{
     CommandDetail, CommandExecution, CredentialAttempt, LineCommand, LineDetail, Payload, Process,
 };
@@ -27,7 +31,7 @@ use rsh_proto_telnet::{
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::ssh::descriptor::{CaptureSpec, KIND_TELNET_PERSONA};
@@ -44,6 +48,8 @@ use crate::shared::tls::{ServiceTls, StartTls};
 pub const KIND: &str = "telnet";
 /// Buffer between the engine's channels and the command line's byte streams.
 const PIPE_BYTES: usize = 64 * 1024;
+/// Telemetry notes on their way to the pump.
+const FORWARDED: usize = 16;
 /// Longest text copied into an event field.
 const MAX_FIELD: usize = 4096;
 /// Most words of an unserved command listed as its arguments.
@@ -170,7 +176,11 @@ impl TelnetInstance {
             ctx.actor.as_deref(),
         ));
         let shutdown = CancellationToken::new();
+        let typed = Arc::new(Mutex::new(Typed::default()));
+        let (to_pump, forwarded) = mpsc::channel(FORWARDED);
+        let forward = forward(rx, to_pump, typed.clone(), ctx.emitter.clone());
         let handler = Arc::new(Handler {
+            typed,
             auth: self.auth.clone(),
             backend: Backend {
                 rt: rt.clone(),
@@ -223,7 +233,11 @@ impl TelnetInstance {
             rt.telemetry().close().await;
             end
         };
-        let (end, ()) = tokio::join!(Box::pin(driver), Box::pin(pump.run(rx, telemetry)));
+        let (end, (), ()) = tokio::join!(
+            Box::pin(driver),
+            forward,
+            Box::pin(pump.run(forwarded, telemetry))
+        );
         SessionEnd::reason(end)
     }
 }
@@ -260,7 +274,101 @@ impl ServiceInstance for TelnetInstance {
     }
 }
 
+/// The session lines the command line was given and has not run, oldest first.
+#[derive(Default)]
+struct Typed {
+    lines: VecDeque<Vec<u8>>,
+}
+
+impl Typed {
+    /// The command line ran `text`: that line, and those before it (read by a command, or
+    /// erased), are no longer waiting.
+    fn ran(&mut self, text: &str) {
+        for ran in text.split('\n').map(str::trim).filter(|l| !l.is_empty()) {
+            let found = self
+                .lines
+                .iter()
+                .position(|l| String::from_utf8_lossy(l).trim() == ran);
+            if let Some(i) = found {
+                self.lines.drain(..=i);
+            }
+        }
+    }
+}
+
+/// Passes the session's telemetry to the pump, noting what the command line runs. At the end,
+/// what it was given and never ran is reported as not executed.
+async fn forward(
+    mut rx: mpsc::Receiver<Note>,
+    to_pump: mpsc::Sender<Note>,
+    typed: Arc<Mutex<Typed>>,
+    emitter: Arc<Emitter>,
+) {
+    let seen = |note: &Note| {
+        if let Note::Shell { record, .. } = note
+            && let ShellEvent::CommandLine { raw, .. } = &record.event
+        {
+            typed.lock().ran(&raw.text);
+        }
+    };
+    while let Some(note) = rx.recv().await {
+        if !matches!(note, Note::Close) {
+            seen(&note);
+            if to_pump.send(note).await.is_err() {
+                return;
+            }
+            continue;
+        }
+        while let Ok(late) = rx.try_recv() {
+            seen(&late);
+            if !matches!(late, Note::Close) && to_pump.send(late).await.is_err() {
+                return;
+            }
+        }
+        let left = std::mem::take(&mut typed.lock().lines);
+        for event in left.iter().filter_map(|l| not_run(&emitter, l)) {
+            if to_pump.send(Note::Event(Box::new(event))).await.is_err() {
+                return;
+            }
+        }
+        let _ = to_pump.send(Note::Close).await;
+        return;
+    }
+}
+
+/// The `command` event of a session line that was not run. `None` for an empty one, which
+/// asks for nothing.
+fn not_run(emitter: &Emitter, line: &[u8]) -> Option<rsh_core::event::Event> {
+    let text = String::from_utf8_lossy(line);
+    let words: Vec<String> = text
+        .split_whitespace()
+        .take(MAX_WORDS)
+        .map(|w| cut_bytes(w, MAX_FIELD))
+        .collect();
+    words.first()?;
+    let mut detail = CommandDetail {
+        interface: Some("shell".into()),
+        ..CommandDetail::default()
+    };
+    detail.extra.insert("channel".into(), json!(0));
+    detail.extra.insert("answered".into(), json!(false));
+    detail.extra.insert("executed".into(), json!(false));
+    let process = Process {
+        command_line: Some(cut_bytes(&text, MAX_FIELD)),
+        name: words.first().cloned(),
+        args: Some(words),
+        ..Process::default()
+    };
+    Some(
+        emitter.transaction_event(Payload::Command(CommandExecution {
+            process,
+            detail: Some(detail),
+        })),
+    )
+}
+
 struct Handler {
+    typed: Arc<Mutex<Typed>>,
     auth: Arc<HoneyAuth>,
     backend: Backend,
     telemetry: Telemetry,
@@ -283,6 +391,17 @@ impl TelnetHandler for Handler {
         {
             self.telemetry.send(Note::Event(Box::new(event)));
             return;
+        }
+        // A session line is about to be given to the command line.
+        if let TelnetEventKind::Line {
+            stage: Stage::Session,
+            edited,
+            redacted: false,
+            ..
+        } = &event.kind
+            && !String::from_utf8_lossy(edited).trim().is_empty()
+        {
+            self.typed.lock().lines.push_back(edited.clone());
         }
         // Credentials, login-dialogue lines and anomalies become events; session lines are
         // reported by the command line, negotiation by the summary's fingerprint.
@@ -371,36 +490,7 @@ impl Handler {
                 stage: Stage::Session,
                 edited,
                 ..
-            } => {
-                let text = String::from_utf8_lossy(edited);
-                let words: Vec<String> = text
-                    .split_whitespace()
-                    .take(MAX_WORDS)
-                    .map(|w| cut_bytes(w, MAX_FIELD))
-                    .collect();
-                // An empty line asks for nothing.
-                words.first()?;
-                let mut detail = CommandDetail {
-                    interface: Some("shell".into()),
-                    ..CommandDetail::default()
-                };
-                detail.extra.insert("channel".into(), json!(0));
-                detail.extra.insert("answered".into(), json!(false));
-                detail.extra.insert("executed".into(), json!(false));
-                let process = Process {
-                    command_line: Some(cut_bytes(&text, MAX_FIELD)),
-                    name: words.first().cloned(),
-                    args: Some(words),
-                    ..Process::default()
-                };
-                Some(
-                    self.emitter
-                        .transaction_event(Payload::Command(CommandExecution {
-                            process,
-                            detail: Some(detail),
-                        })),
-                )
-            }
+            } => not_run(&self.emitter, edited),
             _ => None,
         }
     }
