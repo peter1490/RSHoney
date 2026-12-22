@@ -50,6 +50,15 @@ fn refused(why: impl Into<String>) -> LabError {
     ))
 }
 
+/// A container that did not come up or could not be looked at: the run failed, which may
+/// pass. A refusal of the definition is not this.
+fn failed_run(why: impl Into<String>) -> LabError {
+    LabError::Docker(format!(
+        "refusing to send attacker requests: {}",
+        why.into()
+    ))
+}
+
 /// A two-way byte stream.
 pub trait RigStream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> RigStream for T {}
@@ -654,7 +663,7 @@ impl Running {
         for ((role, id), identity_of) in ROLES.iter().zip(ids).zip(&mut out) {
             let c = docker
                 .container(id)
-                .map_err(|e| refused(format!("the {} container is gone: {e}", role.name())))?;
+                .map_err(|e| failed_run(format!("the {} container is gone: {e}", role.name())))?;
             confined(*role, &c, plan, &ids[0])?;
             *identity_of = identity(&c);
         }
@@ -771,7 +780,7 @@ impl Route {
             format!("{} && {}", has(plan.server), has(plan.client)),
         ];
         wait(Duration::from_secs(30), || docker.exec(&netns, &addressed))
-            .map_err(|e| refused(format!("the namespace did not get its addresses: {e}")))?;
+            .map_err(|e| failed_run(format!("the namespace did not get its addresses: {e}")))?;
 
         let memory = plan.memory.to_string();
         let mut args = common(&names[1], &checkout, &memory, "1024");
@@ -817,7 +826,7 @@ impl Route {
             // A reference that stopped will not become healthy.
             let c = docker.container(&ids[1])?;
             if c.pointer("/State/Running").and_then(Value::as_bool) != Some(true) {
-                return Err(LabError::Invalid("the reference stopped".into()));
+                return Err(LabError::Docker("the reference stopped".into()));
             }
             match &plan.healthcheck {
                 Some(argv) => docker.exec(&ids[1], argv),
@@ -833,7 +842,7 @@ impl Route {
                 }
             }
         })
-        .map_err(|e| refused(format!("the reference did not become healthy: {e}")))?;
+        .map_err(|e| failed_run(format!("the reference did not become healthy: {e}")))?;
 
         let identities = Running::look(docker.as_ref(), &plan, &ids)?;
         Ok(Self {
@@ -922,7 +931,7 @@ fn wait(
             return Ok(());
         }
         if Instant::now() >= until {
-            return Err(LabError::Invalid(format!(
+            return Err(LabError::Docker(format!(
                 "not ready after {} s",
                 limit.as_secs()
             )));
@@ -965,7 +974,7 @@ impl DockerCli {
             .args(args)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| LabError::Invalid(format!("docker: {e}")))
+            .map_err(|e| LabError::Docker(format!("docker: {e}")))
     }
 
     fn stdout(&self, args: &[String]) -> Result<Vec<u8>, LabError> {
@@ -980,15 +989,13 @@ impl DockerCli {
         let args: Vec<String> = words(args).collect();
         match serde_json::from_slice::<Value>(&self.stdout(&args)?) {
             Ok(Value::Array(mut a)) if a.len() == 1 => Ok(a.remove(0)),
-            _ => Err(LabError::Invalid(
-                "docker: unexpected inspect output".into(),
-            )),
+            _ => Err(LabError::Docker("docker: unexpected inspect output".into())),
         }
     }
 }
 
 fn failed(args: &[String], stderr: &[u8]) -> LabError {
-    LabError::Invalid(format!(
+    LabError::Docker(format!(
         "docker {}: {}",
         args.first().map_or("", String::as_str),
         String::from_utf8_lossy(stderr).trim()
@@ -1001,7 +1008,7 @@ fn run_docker(args: &[&str]) -> Result<Vec<u8>, LabError> {
         .args(&args)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| LabError::Invalid(format!("docker: {e}")))?;
+        .map_err(|e| LabError::Docker(format!("docker: {e}")))?;
     if !out.status.success() {
         return Err(failed(&args, &out.stderr));
     }
@@ -1145,7 +1152,7 @@ impl Docker for DockerCli {
         ])
         .collect();
         serde_json::from_slice(&self.stdout(&args)?)
-            .map_err(|e| LabError::Invalid(format!("docker compose config: {e}")))
+            .map_err(|e| LabError::Docker(format!("docker compose config: {e}")))
     }
 
     fn image(&self, image: &str) -> Result<Value, LabError> {
@@ -1158,7 +1165,7 @@ impl Docker for DockerCli {
         let out = self.stdout(&all)?;
         let id = String::from_utf8_lossy(&out).trim().to_owned();
         if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(LabError::Invalid("docker run: no container id".into()));
+            return Err(LabError::Docker("docker run: no container id".into()));
         }
         Ok(id)
     }
@@ -1197,7 +1204,7 @@ impl Docker for DockerCli {
             // A signal to this process's group must not take the cleaner with it.
             .process_group(0)
             .spawn()
-            .map_err(|e| LabError::Invalid(format!("cleanup shell: {e}")))?;
+            .map_err(|e| LabError::Docker(format!("cleanup shell: {e}")))?;
         Ok(Box::new(ShellReaper {
             child,
             host: self.host.clone(),
@@ -1233,5 +1240,22 @@ impl Docker for DockerCli {
             });
             Ok((pipe, local))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_docker_fails_at_is_not_a_refusal() {
+        // No daemon listens there; without a `docker` command the error is of the same kind.
+        let cli = DockerCli {
+            host: "unix:///nonexistent/rsh-lab-test.sock".into(),
+        };
+        let failed = |e: LabError| assert!(matches!(e, LabError::Docker(_)), "{e:?}");
+        failed(cli.image("busybox").unwrap_err());
+        failed(cli.run(&["busybox".to_owned()]).unwrap_err());
+        failed(cli.containers(&[]).unwrap_err());
     }
 }

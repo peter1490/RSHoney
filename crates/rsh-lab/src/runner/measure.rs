@@ -202,7 +202,10 @@ async fn captured(
     let opts = analyze_options(reference)?;
     let root = measure.dir.join("captures");
     std::fs::create_dir_all(&root).map_err(busy)?;
-    let stack = measure.lab.up(reference).await?;
+    let stack = measure
+        .lab
+        .up(reference, rsh_base::unix_seconds(measure.env.as_ref()))
+        .await?;
     let mut sources = Vec::new();
     let mut held_out = Vec::new();
     let mut out = Vec::new();

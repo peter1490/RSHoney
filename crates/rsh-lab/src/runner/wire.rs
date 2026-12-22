@@ -515,9 +515,13 @@ pub enum Report {
     },
 }
 
-/// The lab's probe sets.
+/// The lab's probe sets, published under a job the worker holds.
 #[derive(Debug, Serialize)]
 pub struct CorpusPublication {
+    /// The job.
+    pub job: String,
+    /// Its lease.
+    pub lease: String,
     /// At most 200 sets.
     pub sets: Vec<PublishedCorpus>,
 }

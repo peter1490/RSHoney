@@ -16,6 +16,7 @@ pub mod wire;
 
 mod candidate;
 mod measure;
+mod stacks;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -51,6 +52,9 @@ const MAX_TEXT: usize = 480;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Most probe sets published.
 const MAX_SETS: usize = 200;
+/// Times a result is sent while the control plane does not answer or cannot take it. It
+/// takes the same result again until it has kept it.
+const REPORT_TRIES: u32 = 5;
 
 /// Why a job was not done.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +169,8 @@ pub struct Worker {
     measure_reps: Option<u32>,
     keep_jobs: usize,
     docker: Option<Arc<dyn Docker>>,
+    /// Digest of the probe sets last published.
+    published: std::sync::Mutex<Option<String>>,
 }
 
 fn cut(s: &str) -> String {
@@ -208,6 +214,7 @@ impl Worker {
             measure_reps: options.measure_reps,
             keep_jobs: options.keep_jobs.max(1),
             docker: options.docker,
+            published: std::sync::Mutex::new(None),
         })
     }
 
@@ -220,27 +227,44 @@ impl Worker {
         }
     }
 
-    /// Tells the control plane which probe sets this lab has.
-    pub async fn publish_corpora(&self) -> Result<usize, CallError> {
+    /// Tells the control plane which probe sets this lab has, when they changed. It only
+    /// takes this from a worker that holds a job.
+    async fn publish_corpora(&self, job: &ClaimedJob) {
         let sets = corpora(self.lab.root());
-        let n = sets.len();
-        self.api.corpora(&CorpusPublication { sets }).await?;
-        Ok(n)
+        let digest = serde_json::to_vec(&sets)
+            .ok()
+            .map(|b| crate::util::sha256_hex(&b));
+        if let Ok(last) = self.published.lock()
+            && *last == digest
+        {
+            return;
+        }
+        let publication = CorpusPublication {
+            job: job.id.clone(),
+            lease: job.lease.clone(),
+            sets,
+        };
+        match self.api.corpora(&publication).await {
+            Ok(()) => {
+                tracing::info!(sets = publication.sets.len(), "published the probe sets");
+                if let Ok(mut last) = self.published.lock() {
+                    *last = digest;
+                }
+            }
+            Err(e) => tracing::warn!("probe sets not published: {e}"),
+        }
     }
 
     /// Takes one job and does it. `None` when there is none.
     pub async fn run_once(&self) -> Result<Option<Done>, CallError> {
+        self.lab.clear_stale_stacks().await;
         let (_keep, mut never) = watch::channel(false);
         self.work(&mut never).await
     }
 
     /// Takes jobs until `stop` turns true. A job being done then is given back.
     pub async fn serve(&self, mut stop: watch::Receiver<bool>) -> Result<(), CallError> {
-        match self.publish_corpora().await {
-            Ok(n) => tracing::info!(sets = n, "published the probe sets"),
-            Err(e) if e.status() == Some(401) => return Err(e),
-            Err(e) => tracing::warn!("probe sets not published: {e}"),
-        }
+        self.lab.clear_stale_stacks().await;
         let mut backoff = self.poll;
         while !*stop.borrow() {
             let wait = match self.work(&mut stop).await {
@@ -298,21 +322,39 @@ impl Worker {
             Duration::from_secs(self.lease_seconds / 3),
             lost_tx,
         ));
+        self.publish_corpora(&job).await;
         let dir = self.lab.work().join("jobs").join(&job.id);
         let outcome = self
             .bounded(self.execute(&job, &dir), lost_signal(lost), stop)
             .await;
+        prune(&self.lab.work().join("jobs"), self.keep_jobs);
+        // The lease is renewed until the control plane has the result: keeping it may take
+        // longer than what is left of it.
+        let delivered = match outcome {
+            Some(outcome) => Some(self.conclude(&job, outcome, stop).await),
+            None => None,
+        };
         heartbeat.abort();
         let _ = heartbeat.await;
-        prune(&self.lab.work().join("jobs"), self.keep_jobs);
-        let Some(outcome) = outcome else {
-            return Ok(Some(Done {
-                job: job.id,
-                kind,
-                state: "lost".into(),
-                failure: Some("the lease was lost".into()),
-            }));
+        let (state, failure) = match delivered {
+            Some(delivered) => delivered?,
+            None => ("lost".into(), Some("the lease was lost".into())),
         };
+        Ok(Some(Done {
+            job: job.id,
+            kind,
+            state,
+            failure,
+        }))
+    }
+
+    /// Reports how the job went: the state it is left in, and why it failed.
+    async fn conclude(
+        &self,
+        job: &ClaimedJob,
+        outcome: Result<Report, JobError>,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<(String, Option<String>), CallError> {
         let (report, mut failure) = match outcome {
             Ok(report) => (report, None),
             Err(e) => {
@@ -326,7 +368,7 @@ impl Worker {
                 )
             }
         };
-        let state = match self.report(&job, &report).await {
+        let state = match self.deliver(job, &report, stop).await {
             Ok(state) => state,
             // The control plane does not take this result: say so, rather than let the lease
             // lapse and the same result be made again.
@@ -337,16 +379,34 @@ impl Worker {
                     reason,
                     retryable: e.status().is_some_and(|s| s >= 500),
                 };
-                self.api.result(&job.id, &job.lease, &failed).await?
+                self.deliver(job, &failed, stop).await?
             }
             Err(e) => return Err(e),
         };
-        Ok(Some(Done {
-            job: job.id,
-            kind,
-            state,
-            failure,
-        }))
+        Ok((state, failure))
+    }
+
+    /// Sends a report, again while the control plane does not answer or cannot keep it.
+    async fn deliver(
+        &self,
+        job: &ClaimedJob,
+        report: &Report,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<String, CallError> {
+        let mut wait = Duration::from_secs(1);
+        for _ in 1..REPORT_TRIES {
+            match self.report(job, report).await {
+                Err(e) if passing(&e) => tracing::warn!(job = %job.id, "result: {e}"),
+                done => return done,
+            }
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                // Stopping: one last try, at once.
+                () = stopped(stop) => break,
+            }
+            wait = wait.saturating_mul(2).min(MAX_BACKOFF);
+        }
+        self.report(job, report).await
     }
 
     /// `job` done within its time, unless the lease is lost (`None`) or the worker stops.
@@ -749,6 +809,11 @@ impl Worker {
             ),
         }))
     }
+}
+
+/// The same request may be answered later.
+fn passing(e: &CallError) -> bool {
+    matches!(e, CallError::Transport(_)) || e.status().is_some_and(|s| s >= 500)
 }
 
 /// Renews the lease every `every`, and says so when it is gone.

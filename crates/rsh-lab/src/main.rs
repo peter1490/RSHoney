@@ -970,6 +970,12 @@ async fn serve(a: ServeArgs) -> Result<u8> {
             .split_once('=')
             .filter(|(n, r)| !n.is_empty() && !r.is_empty())
             .with_context(|| format!("--label {label:?}: expected <name>=<reference>"))?;
+        // A reference named by a job is used as it is: only these two words are mapped.
+        let word = name.rsplit_once(':').map_or(name, |(_, word)| word);
+        anyhow::ensure!(
+            matches!(word, "patched" | "unpatched"),
+            "--label {label:?}: the name is `patched` or `unpatched`, or `<profile>:` then one"
+        );
         options.labels.insert(name.to_owned(), reference.to_owned());
     }
     options.lease_seconds = a.lease_seconds;

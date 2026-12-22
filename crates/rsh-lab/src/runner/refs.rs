@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::JobError;
+use super::stacks::{Claim, Marker};
 use crate::compiler::learn::SourcesFile;
 use crate::target::{TargetDef, load_target};
 use crate::util::{escape_bytes, sha256_hex};
@@ -21,9 +22,9 @@ const MAX_DOCUMENT_BYTES: u64 = 8 << 20;
 /// Longest `prepare.sh` (certificates, pinned downloads).
 const PREPARE: Duration = Duration::from_secs(900);
 /// Longest `lab/up.sh`.
-const UP: Duration = Duration::from_secs(900);
+pub(super) const UP: Duration = Duration::from_secs(900);
 /// Longest `lab/down.sh`.
-const DOWN: Duration = Duration::from_secs(300);
+pub(super) const DOWN: Duration = Duration::from_secs(300);
 
 /// A published profile version of this checkout.
 #[derive(Debug)]
@@ -80,6 +81,8 @@ pub struct Lab {
     root: PathBuf,
     /// `patched`, `unpatched` or `<profile>:patched` → reference name.
     labels: BTreeMap<String, String>,
+    /// The command that asks Docker about stacks: program and leading arguments.
+    pub(super) docker: Vec<String>,
 }
 
 /// A name of a reference or a profile directory: no separator, no leading dot or dash.
@@ -141,7 +144,11 @@ impl Lab {
                 )));
             }
         }
-        Ok(Self { root, labels })
+        Ok(Self {
+            root,
+            labels,
+            docker: vec!["docker".to_owned()],
+        })
     }
 
     /// The checkout.
@@ -215,8 +222,8 @@ impl Lab {
             .map_err(|e| refused(format!("{}: {e}", published.profile)))
     }
 
-    /// The name of the reference a job means: the one asked for, through the `--label`
-    /// mapping, or the one the profile was made from.
+    /// The name of the reference a job means: the one asked for, where `patched` and
+    /// `unpatched` go through the `--label` mapping, or the one the profile was made from.
     pub fn reference_name(
         &self,
         published: Option<&Published>,
@@ -231,18 +238,22 @@ impl Lab {
                 })
                 .ok_or_else(|| refused("neither the job nor the profile names a reference"));
         };
-        let profile = published.and_then(|p| p.profile.split_once('@'));
-        let mapped = profile
-            .and_then(|(name, _)| self.labels.get(&format!("{name}:{asked}")))
-            .or_else(|| self.labels.get(asked));
-        match mapped {
-            Some(name) => Ok(name.clone()),
-            None if matches!(asked, "patched" | "unpatched") => Err(refused(format!(
-                "no reference is mapped to `{asked}`: start the worker with \
-                 --label {asked}=<reference>"
-            ))),
-            None => Ok(asked.to_owned()),
+        // A reference named by the job is that one: the control plane checks the result
+        // against it.
+        if !matches!(asked, "patched" | "unpatched") {
+            return Ok(asked.to_owned());
         }
+        let profile = published.and_then(|p| p.profile.split_once('@'));
+        profile
+            .and_then(|(name, _)| self.labels.get(&format!("{name}:{asked}")))
+            .or_else(|| self.labels.get(asked))
+            .cloned()
+            .ok_or_else(|| {
+                refused(format!(
+                    "no reference is mapped to `{asked}`: start the worker with \
+                     --label {asked}=<reference>"
+                ))
+            })
     }
 
     /// The reference called `name`, with the variant the profile's captures used.
@@ -297,27 +308,27 @@ impl Lab {
 
     /// Brings the reference's stack up with `lab/up.sh`, which refuses a stack another
     /// checkout started. The result takes it down again if it was not running before.
-    pub async fn up(&self, r: &Reference) -> Result<Stack, JobError> {
-        let project = format!("rshlab-{}", r.name.replace('.', "-")).to_ascii_lowercase();
-        let filter = format!("label=com.docker.compose.project={project}");
-        let listed = tokio::time::timeout(
-            Duration::from_secs(60),
-            tokio::process::Command::new("docker")
-                .args(["ps", "-aq", "--filter", &filter])
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-        let running = match listed {
-            Ok(Ok(o)) if o.status.success() => !o.stdout.trim_ascii().is_empty(),
-            _ => return Err(JobError::busy("Docker does not answer")),
-        };
-        let stack = Stack {
+    /// A stack started here is marked until it is down, see [`Lab::clear_stale_stacks`].
+    pub async fn up(&self, r: &Reference, now: u64) -> Result<Stack, JobError> {
+        let mut claim = self.claim_stack(&r.name).await?;
+        self.take_down_left(&r.name, &mut claim).await?;
+        let mut stack = Stack {
             root: self.root.clone(),
             name: r.name.clone(),
-            started: !running,
+            claim: None,
         };
+        let mut marker = Marker {
+            since: now,
+            containers: Vec::new(),
+        };
+        if self.stack_containers(&r.name).await?.is_empty() {
+            claim
+                .write(&marker)
+                .map_err(|e| JobError::busy(format!("{}: {e}", r.name)))?;
+            stack.claim = Some(claim);
+        } else {
+            claim.remove();
+        }
         script_run(
             &self.root,
             &self.root.join("lab/up.sh"),
@@ -326,12 +337,18 @@ impl Lab {
         )
         .await
         .map_err(|e| JobError::busy(format!("{}: lab/up.sh: {e}", r.name)))?;
+        if let Some(claim) = &mut stack.claim {
+            marker.containers = self.stack_containers(&r.name).await?;
+            claim
+                .write(&marker)
+                .map_err(|e| JobError::busy(format!("{}: {e}", r.name)))?;
+        }
         Ok(stack)
     }
 }
 
 /// Runs a script of the lab with `bash`; the error is the end of what it printed.
-async fn script_run(
+pub(super) async fn script_run(
     root: &Path,
     script: &Path,
     args: &[&str],
@@ -366,19 +383,29 @@ async fn script_run(
 pub struct Stack {
     root: PathBuf,
     name: String,
-    /// This worker started it, and takes it down.
-    started: bool,
+    /// Held when this worker started the stack, and takes it down.
+    claim: Option<Claim>,
 }
 
 impl Stack {
     /// Takes the stack down if this worker started it.
     pub async fn down(mut self) {
-        if !std::mem::take(&mut self.started) {
+        let script = self.root.join("lab/down.sh");
+        if self.claim.is_none() {
             return;
         }
-        let script = self.root.join("lab/down.sh");
-        if let Err(e) = script_run(&self.root, &script, &[&self.name], DOWN).await {
-            tracing::warn!(reference = %self.name, "lab/down.sh: {e}");
+        // The claim stays on `self` while the script runs: a job given up then still takes
+        // the stack down when this is dropped.
+        let done = script_run(&self.root, &script, &[&self.name], DOWN).await;
+        let claim = self.claim.take();
+        match done {
+            Ok(()) => {
+                if let Some(claim) = claim {
+                    claim.remove();
+                }
+            }
+            // The marker stays: the next job of this reference tries again first.
+            Err(e) => tracing::warn!(reference = %self.name, "lab/down.sh: {e}"),
         }
     }
 }
@@ -386,9 +413,9 @@ impl Stack {
 impl Drop for Stack {
     /// The job was abandoned: take down what it started, waiting for it.
     fn drop(&mut self) {
-        if !self.started {
+        let Some(claim) = self.claim.take() else {
             return;
-        }
+        };
         let status = std::process::Command::new("bash")
             .arg(self.root.join("lab/down.sh"))
             .arg(&self.name)
@@ -397,7 +424,9 @@ impl Drop for Stack {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
-        if !matches!(status, Ok(s) if s.success()) {
+        if matches!(status, Ok(s) if s.success()) {
+            claim.remove();
+        } else {
             tracing::warn!(reference = %self.name, "the reference stack was not removed");
         }
     }
@@ -434,6 +463,7 @@ mod tests {
         )
         .unwrap();
         let labels = [
+            ("nginx-9.9.7", "nginx-9.9.9"),
             ("patched", "nginx-9.9.9"),
             ("nginx:unpatched", "nginx-9.9.8"),
         ]
@@ -459,6 +489,11 @@ mod tests {
         assert_eq!(
             lab.reference_name(Some(&p), Some("unpatched")).unwrap(),
             "nginx-9.9.8"
+        );
+        // A reference the job names is used under that name, whatever `--label` says.
+        assert_eq!(
+            lab.reference_name(Some(&p), Some("nginx-9.9.7")).unwrap(),
+            "nginx-9.9.7"
         );
         assert!(lab.reference_name(None, Some("unpatched")).is_err());
         assert!(lab.reference_name(None, None).is_err());
@@ -488,5 +523,133 @@ mod tests {
     fn another_directory_is_not_a_checkout() {
         let dir = tempfile::tempdir().unwrap();
         assert!(Lab::open(dir.path(), BTreeMap::new()).is_err());
+    }
+
+    /// A checkout whose lab scripts and Docker are stand-ins that keep the list of running
+    /// containers in `fake/ids`.
+    fn stacked() -> (tempfile::TempDir, Lab) {
+        let (dir, mut lab) = checkout();
+        let fake = dir.path().join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(
+            dir.path().join("lab/up.sh"),
+            "printf 'c1\\nc2\\n' > fake/ids\necho \"$1\" >> fake/ups\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("lab/down.sh"),
+            "echo \"$1\" >> fake/downs\n: > fake/ids\n",
+        )
+        .unwrap();
+        std::fs::write(
+            fake.join("docker.sh"),
+            "d=\"$(dirname \"$0\")\"\ncase \"$1\" in\n  ps) cat \"$d/ids\" 2>/dev/null || true ;;\n  \
+             inspect) cat \"$d/created\" ;;\nesac\n",
+        )
+        .unwrap();
+        lab.docker = vec![
+            "bash".to_owned(),
+            fake.join("docker.sh").to_string_lossy().into_owned(),
+        ];
+        (dir, lab)
+    }
+
+    fn said(dir: &tempfile::TempDir, what: &str) -> Vec<String> {
+        std::fs::read_to_string(dir.path().join("fake").join(what))
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn marked(dir: &tempfile::TempDir) -> bool {
+        dir.path()
+            .join("lab/out/runner/stacks/nginx-9.9.9.json")
+            .exists()
+    }
+
+    /// What a killed process leaves: the marker, held by nobody, and the stack running.
+    fn killed(mut stack: Stack) {
+        stack.claim = None;
+    }
+
+    const STARTED: &str = "2026-12-22T10:00:00.5Z";
+
+    fn started() -> u64 {
+        let t =
+            time::OffsetDateTime::parse(STARTED, &time::format_description::well_known::Rfc3339)
+                .unwrap();
+        u64::try_from(t.unix_timestamp()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_stack_a_killed_worker_left_is_taken_down_and_no_other() {
+        let (dir, lab) = stacked();
+        let r = lab.reference("nginx-9.9.9", None).unwrap();
+        let stack = lab.up(&r, started()).await.unwrap();
+        assert!(marked(&dir));
+        // A living worker holds it: nothing is done, and nobody else uses it.
+        lab.clear_stale_stacks().await;
+        assert!(said(&dir, "downs").is_empty());
+        let busy = lab.up(&r, started()).await.unwrap_err();
+        assert!(busy.retryable, "{}", busy.reason);
+        killed(stack);
+        lab.clear_stale_stacks().await;
+        assert_eq!(said(&dir, "downs"), ["nginx-9.9.9"]);
+        assert!(!marked(&dir));
+        lab.clear_stale_stacks().await;
+        assert_eq!(said(&dir, "downs").len(), 1);
+
+        // What is running now is not what was started: somebody else's.
+        killed(lab.up(&r, started()).await.unwrap());
+        std::fs::write(dir.path().join("fake/ids"), "c1\nz9\n").unwrap();
+        lab.clear_stale_stacks().await;
+        assert_eq!(said(&dir, "downs").len(), 1);
+        assert_eq!(said(&dir, "ids"), ["c1", "z9"]);
+        assert!(!marked(&dir));
+    }
+
+    #[tokio::test]
+    async fn the_next_job_does_not_use_what_was_left_and_a_running_stack_stays() {
+        let (dir, lab) = stacked();
+        let r = lab.reference("nginx-9.9.9", None).unwrap();
+        killed(lab.up(&r, started()).await.unwrap());
+        let stack = lab.up(&r, started()).await.unwrap();
+        assert_eq!(said(&dir, "downs").len(), 1);
+        assert_eq!(said(&dir, "ups").len(), 2);
+        stack.down().await;
+        assert_eq!(said(&dir, "downs").len(), 2);
+        assert!(!marked(&dir));
+
+        // A job given up takes down what it started.
+        drop(lab.up(&r, started()).await.unwrap());
+        assert_eq!(said(&dir, "downs").len(), 3);
+        assert!(!marked(&dir));
+
+        // One that was running before is nobody's to take down.
+        std::fs::write(dir.path().join("fake/ids"), "p1\n").unwrap();
+        let stack = lab.up(&r, started()).await.unwrap();
+        assert!(!marked(&dir));
+        stack.down().await;
+        assert_eq!(said(&dir, "downs").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_worker_killed_while_starting_takes_down_what_that_start_made() {
+        let (dir, lab) = stacked();
+        let marker = dir.path().join("lab/out/runner/stacks/nginx-9.9.9.json");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        let starting = format!("{{\"since\":{},\"containers\":[]}}", started());
+        std::fs::write(dir.path().join("fake/ids"), "c1\n").unwrap();
+        // Made an hour later: not by that start.
+        std::fs::write(&marker, &starting).unwrap();
+        std::fs::write(dir.path().join("fake/created"), "2026-12-22T11:00:00Z\n").unwrap();
+        lab.clear_stale_stacks().await;
+        assert!(said(&dir, "downs").is_empty());
+        assert!(!marked(&dir));
+        std::fs::write(&marker, &starting).unwrap();
+        std::fs::write(dir.path().join("fake/created"), "2026-12-22T10:01:30.25Z\n").unwrap();
+        lab.clear_stale_stacks().await;
+        assert_eq!(said(&dir, "downs"), ["nginx-9.9.9"]);
     }
 }
