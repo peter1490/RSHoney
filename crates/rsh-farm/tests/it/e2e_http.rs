@@ -456,11 +456,10 @@ async fn the_honey_password_never_reaches_an_event_or_a_log_line() {
     assert_secrets_absent(&farm, &logs, &["correct-horse"]);
 }
 
-/// What a request presents as a password is in its credential event only: the request's own
-/// event shows neither the authorization header's value, nor a URL's password, nor the same
-/// password copied into the query or a header.
-#[tokio::test]
-async fn a_presented_password_is_in_its_credential_event_only() {
+/// A password is cut where it was read (the authorization, a URL's user part, the field the
+/// profile names). The same text anywhere else is what the client sent as something else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_presented_password_is_cut_where_it_was_read() {
     let mut farm = Farm::start(FarmOpts::default()).await;
     let addr = farm.http_addr();
     let body = "username=eve&password=Atk-Form-1";
@@ -472,28 +471,62 @@ async fn a_presented_password_is_in_its_credential_event_only() {
     // "eve:Atk-Basic-2"
     let basic = "ZXZlOkF0ay1CYXNpYy0y";
     let request = format!(
-        "GET http://eve:Atk-Url-3@{HOST}/admin HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Basic {basic}\r\nConnection: close\r\n\r\n"
+        "GET http://eve:Atk%40Url-3@{HOST}/admin HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Basic {basic}\r\nConnection: close\r\n\r\n"
     );
     let _ = http_once(addr, request.as_bytes()).await;
-    let events = farm.wait_summaries(2).await;
+    // A password that is also the command being sent: "root:id".
+    let request = format!(
+        "GET /sh.php?user=id&cmd=id HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Basic cm9vdDppZA==\r\nConnection: close\r\n\r\n"
+    );
+    let _ = http_once(addr, request.as_bytes()).await;
+    // "CORP\\bob:Atk-Dom-4": the profile splits the domain off, the engine does not.
+    let request = format!(
+        "GET /admin HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Basic Q09SUFxib2I6QXRrLURvbS00\r\nConnection: close\r\n\r\n"
+    );
+    let _ = http_once(addr, request.as_bytes()).await;
+    let events = farm.wait_summaries(4).await;
     farm.stop().await;
     assert_events_valid(&events);
     let shown = of_dataset(&events, "rshoney.http");
-    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert_eq!(shown.len(), 4, "{shown:?}");
+    let of_path = |path: &str| {
+        shown
+            .iter()
+            .map(|e| e.to_string())
+            .find(|e| e.contains(path))
+            .unwrap_or_else(|| panic!("no event for {path}: {shown:?}"))
+    };
+    let form = of_path("/api/login");
+    for kept in [
+        "again=Atk-Form-1",
+        "last=Atk-Form-1",
+        "kept=Atk-Form-1",
+        "theme=dark",
+    ] {
+        assert!(form.contains(kept), "{kept}: {form}");
+    }
     for e in &shown {
         let e = e.to_string();
-        for secret in ["Atk-Form-1", basic, "Atk-Url-3"] {
+        for secret in [
+            basic,
+            "Atk%40Url-3",
+            "cm9vdDppZA==",
+            "Q09SUFxib2I6QXRrLURvbS00",
+        ] {
             assert!(!e.contains(secret), "{secret}: {e}");
         }
     }
-    assert!(
-        shown[0].to_string().contains("theme=dark"),
-        "the rest of the cookie is kept: {}",
-        shown[0]
-    );
-    assert!(
-        of_dataset(&events, "rshoney.credential")
-            .iter()
-            .any(|c| c.to_string().contains("Atk-Form-1"))
-    );
+    let command = of_path("/sh.php");
+    assert!(command.contains("user=id&cmd=id"), "{command}");
+    let credentials: Vec<String> = of_dataset(&events, "rshoney.credential")
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
+    for password in ["Atk-Form-1", "Atk-Basic-2", "Atk@Url-3", "Atk-Dom-4"] {
+        assert_eq!(
+            credentials.iter().filter(|c| c.contains(password)).count(),
+            1,
+            "{password}: {credentials:?}"
+        );
+    }
 }

@@ -57,7 +57,7 @@ use crate::events::{Basis, annotate_response};
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::services::SessionCtx;
 use crate::shared::honeytokens::TokenRef;
-use crate::shared::redact::{Presented, url_passwords};
+use crate::shared::redact::{Presented, percent_decode, url_passwords};
 
 /// Largest NTLM/Negotiate token accepted from a header.
 const MAX_AUTH_TOKEN: usize = 64 * 1024;
@@ -351,9 +351,6 @@ fn set_auth_header(plan: &mut ResponsePlan, scheme: &str, value: &str) -> bool {
     false
 }
 
-/// Whether two captures are the same proof: same user and secret, or for a challenge–response
-/// the same scheme and response (the profile's Digest extractor and the engine's write the
-/// challenge inputs in different orders).
 /// Most URL passwords of one request reported as credentials; past it they stay in the event.
 const MAX_URL_CREDENTIALS: usize = 16;
 
@@ -379,7 +376,8 @@ fn basic_fields(view: &HttpRequestView) -> impl Iterator<Item = CapturedCredenti
         })
 }
 
-/// The passwords of the URLs in the request's target and fields.
+/// The passwords of the URLs in the request's target and fields, percent-decoded: what the
+/// server they are meant for would receive.
 fn url_credentials(view: &HttpRequestView) -> impl Iterator<Item = CapturedCredential> + '_ {
     std::iter::once(&view.target)
         .chain(view.headers.iter().map(|(_, value)| value))
@@ -388,22 +386,40 @@ fn url_credentials(view: &HttpRequestView) -> impl Iterator<Item = CapturedCrede
             url_passwords(&text)
                 .into_iter()
                 .filter_map(|(at, user)| {
+                    let secret = match String::from_utf8(percent_decode(text.get(at)?, false)) {
+                        Ok(password) => CapturedSecret::Plaintext { password },
+                        Err(e) => CapturedSecret::PlaintextBytes {
+                            password: e.into_bytes(),
+                        },
+                    };
                     Some(CapturedCredential {
                         mechanism: "url_userinfo".into(),
-                        username: user,
+                        username: user.map(|u| {
+                            String::from_utf8_lossy(&percent_decode(&u, false)).into_owned()
+                        }),
                         domain: None,
                         workstation: None,
-                        secret: CapturedSecret::Plaintext {
-                            password: text.get(at)?.to_owned(),
-                        },
+                        secret,
                     })
                 })
                 .collect::<Vec<_>>()
         })
 }
 
+/// Whether two captures are the same proof: same account and secret, or for a
+/// challenge–response the same scheme and response (the profile's Digest extractor and the
+/// engine's write the challenge inputs in different orders).
 fn same_credential(a: &CapturedCredential, b: &CapturedCredential) -> bool {
-    if a.username != b.username {
+    // An account with its domain split off (`split_domain`) and the same one written whole.
+    let written_whole = |split: &CapturedCredential, whole: &CapturedCredential| match (
+        &split.domain,
+        &split.username,
+        &whole.username,
+    ) {
+        (Some(d), Some(u), Some(w)) => *w == format!("{d}\\{u}") || *w == format!("{u}@{d}"),
+        _ => false,
+    };
+    if a.username != b.username && !written_whole(a, b) && !written_whole(b, a) {
         return false;
     }
     match (&a.secret, &b.secret) {
@@ -890,7 +906,10 @@ impl HttpSession {
             let event = self.ctx.emitter.event(Payload::Credential(credential));
             self.ctx.emitter.emit(event).await;
         }
-        Presented::of(all.iter().map(|(c, _)| c).chain(&urls))
+        Presented::of(
+            all.iter().map(|(c, _)| c).chain(&urls),
+            &self.inst.password_fields,
+        )
     }
 
     fn session_facts(&self, st: &State) -> SessionFacts {
@@ -1355,14 +1374,14 @@ impl HttpSession {
         body_ref: Option<&str>,
     ) -> Event {
         let view = ex.view;
-        // What the request presented as a password goes in its credential event only: cut it
-        // from every other field, before the length limit.
-        let text = |b: &[u8]| match presented.text(&String::from_utf8_lossy(b)) {
+        // What the request presented as a password goes in its credential event: it is cut
+        // where it was read, before the length limit.
+        let text = |b: &[u8]| match presented.url(&String::from_utf8_lossy(b)) {
             Some(cut) => crate::shared::text::cap(&cut, MAX_EVENT_VALUE),
             None => capped(b),
         };
         let target = lossy(&view.target);
-        let target = presented.text(&target).unwrap_or(target);
+        let target = presented.target(&target).unwrap_or(target);
         let (path, query) = match target.split_once('?') {
             Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
             None => (target.clone(), None),
@@ -1485,8 +1504,7 @@ impl HttpSession {
             let mut copy = a.clone();
             // Secrets travel in credential events only.
             copy.credentials.clear();
-            if let Ok(mut v) = serde_json::to_value(&copy) {
-                presented.cut_values(&mut v);
+            if let Ok(v) = serde_json::to_value(&copy) {
                 event.response_mut().extra.insert("annotations".into(), v);
             }
             if let Some(v) = &a.vuln {

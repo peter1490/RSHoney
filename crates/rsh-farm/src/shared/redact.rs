@@ -789,17 +789,33 @@ fn arguments(t: &[Token]) -> Vec<(Option<&str>, Option<&Token>)> {
 // Passwords a request presented
 // ---------------------------------------------------------------------------------------------
 
-/// The passwords the credential events of one request report. A copy of one in another field
-/// of the request is cut: a whole value, the value of a `name=value` pair, the credential of
-/// an authorization header, the password of a URL. Parts of longer words are left alone, so
-/// that a password such as `admin` does not erase the path `/admin`.
+/// A field of a request a profile reads a password from, besides the authorization and the
+/// user information of a URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PasswordField {
+    /// A header, whole.
+    Header(String),
+    /// A parameter of the request target's query.
+    Query(String),
+    /// A cookie.
+    Cookie(String),
+}
+
+/// The passwords the credential events of one request report, cut where the request says
+/// them: the credential of an authorization header, the password of a URL, and the fields the
+/// profile reads a password from. A copy anywhere else stays: it is what the client sent, and
+/// may be the payload (`id` as a password next to `?cmd=id`).
 pub struct Presented {
     passwords: Vec<Vec<u8>>,
+    fields: Vec<PasswordField>,
 }
 
 impl Presented {
-    /// The passwords and tokens among `credentials`.
-    pub fn of<'a>(credentials: impl IntoIterator<Item = &'a CapturedCredential>) -> Self {
+    /// The passwords and tokens among `credentials`, read from `fields` among others.
+    pub fn of<'a>(
+        credentials: impl IntoIterator<Item = &'a CapturedCredential>,
+        fields: &[PasswordField],
+    ) -> Self {
         let passwords = credentials
             .into_iter()
             .filter_map(|c| match &c.secret {
@@ -810,32 +826,55 @@ impl Presented {
             })
             .filter(|p| !p.is_empty())
             .collect();
-        Self { passwords }
+        Self {
+            passwords,
+            fields: fields.to_vec(),
+        }
     }
 
     fn holds(&self, password: &[u8]) -> bool {
         self.passwords.iter().any(|p| p == password)
     }
 
+    /// Whether `v` is a password, as it is or percent-encoded.
     fn is_password(&self, v: &str) -> bool {
-        self.passwords.iter().any(|p| {
-            v.as_bytes() == p.as_slice()
-                || percent_decode(v, false) == *p
-                || percent_decode(v, true) == *p
-        })
+        let forms = [
+            v.as_bytes().to_vec(),
+            percent_decode(v, false),
+            percent_decode(v, true),
+        ];
+        forms.iter().any(|f| self.holds(f))
     }
 
     /// The value of the header `name` without the reported password it carries; `None` when
     /// it carries none. A value that is not what it claims to be (`Basic` without base64)
     /// is kept: it is evidence.
     pub fn header(&self, name: &str, value: &str) -> Option<String> {
-        let name = name.trim().to_ascii_lowercase();
-        if (name == "authorization" || name == "proxy-authorization")
+        let name = name.trim();
+        if (name.eq_ignore_ascii_case("authorization")
+            || name.eq_ignore_ascii_case("proxy-authorization"))
             && let Some(cut) = self.authorization(value)
         {
             return Some(cut);
         }
-        self.text(value)
+        let read_whole = self
+            .fields
+            .iter()
+            .any(|f| matches!(f, PasswordField::Header(h) if h.eq_ignore_ascii_case(name)));
+        if read_whole && self.is_password(value.trim()) {
+            return Some(REDACTED.to_owned());
+        }
+        let cookies = name.eq_ignore_ascii_case("cookie").then(|| {
+            self.pairs(value, ';', |key| {
+                self.fields
+                    .iter()
+                    .any(|f| matches!(f, PasswordField::Cookie(c) if c == key))
+            })
+        });
+        match cookies.flatten() {
+            Some(cut) => Some(self.url(&cut).unwrap_or(cut)),
+            None => self.url(value),
+        }
     }
 
     fn authorization(&self, value: &str) -> Option<String> {
@@ -857,37 +896,18 @@ impl Presented {
         carries.then(|| format!("{}{REDACTED}", value.get(..start).unwrap_or_default()))
     }
 
-    /// [`Presented::text`] on every string of `v`.
-    pub(crate) fn cut_values(&self, v: &mut Value) {
-        match v {
-            Value::String(s) => {
-                if let Some(cut) = self.text(s) {
-                    *s = cut;
-                }
-            }
-            Value::Array(a) => a.iter_mut().for_each(|x| self.cut_values(x)),
-            Value::Object(o) => o.values_mut().for_each(|x| self.cut_values(x)),
-            _ => {}
-        }
-    }
-
-    /// `text` (a header value, a URL, a query string) without the passwords; `None` when it
-    /// holds none.
-    pub fn text(&self, text: &str) -> Option<String> {
-        if self.is_password(text) {
-            return Some(REDACTED.to_owned());
-        }
+    /// `text` with the values cut whose key `read` takes, in a list of `key=value` pairs.
+    fn pairs(&self, text: &str, separator: char, read: impl Fn(&str) -> bool) -> Option<String> {
         let mut out = String::with_capacity(text.len());
         let mut hit = false;
-        let separator = |c: char| matches!(c, '&' | ';' | '?' | '#' | ',' | ' ' | '\t');
         for piece in text.split_inclusive(separator) {
-            let (body, end) = match piece.char_indices().next_back() {
-                Some((i, c)) if separator(c) => piece.split_at(i),
-                _ => (piece, ""),
+            let (body, end) = match piece.strip_suffix(separator) {
+                Some(body) => (body, piece.get(body.len()..).unwrap_or_default()),
+                None => (piece, ""),
             };
             match body.split_once('=') {
                 Some((key, value))
-                    if !value.is_empty() && self.is_password(value.trim_matches('"')) =>
+                    if read(key.trim()) && self.is_password(value.trim().trim_matches('"')) =>
                 {
                     hit = true;
                     out.push_str(key);
@@ -898,14 +918,41 @@ impl Presented {
             }
             out.push_str(end);
         }
-        // The passwords of URLs, from the last so that the places before stay right.
-        for (at, _) in url_passwords(&out).into_iter().rev() {
+        hit.then_some(out)
+    }
+
+    /// `text` (a URL, or a text that holds some) without the passwords of their user
+    /// information; `None` when nothing is cut.
+    pub fn url(&self, text: &str) -> Option<String> {
+        let mut out = text.to_owned();
+        let mut hit = false;
+        // From the last, so that the places before stay right.
+        for (at, _) in url_passwords(text).into_iter().rev() {
             if out.get(at.clone()).is_some_and(|p| self.is_password(p)) {
                 out.replace_range(at, REDACTED);
                 hit = true;
             }
         }
         hit.then_some(out)
+    }
+
+    /// The request target without the passwords of its user information and of the query
+    /// parameters the profile reads one from; `None` when nothing is cut.
+    pub fn target(&self, target: &str) -> Option<String> {
+        let query = target.split_once('?').and_then(|(path, rest)| {
+            let (query, fragment) = rest.split_at(rest.find('#').unwrap_or(rest.len()));
+            let cut = self.pairs(query, '&', |key| {
+                let key = percent_decode(key, true);
+                self.fields
+                    .iter()
+                    .any(|f| matches!(f, PasswordField::Query(q) if q.as_bytes() == key))
+            })?;
+            Some(format!("{path}?{cut}{fragment}"))
+        });
+        match query {
+            Some(cut) => Some(self.url(&cut).unwrap_or(cut)),
+            None => self.url(target),
+        }
     }
 }
 
@@ -946,7 +993,7 @@ pub fn url_passwords(text: &str) -> Vec<(Range<usize>, Option<String>)> {
 }
 
 /// `%XX` decoded (and `+` as a space in a form).
-fn percent_decode(s: &str, plus: bool) -> Vec<u8> {
+pub(crate) fn percent_decode(s: &str, plus: bool) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1344,16 +1391,34 @@ mod tests {
     }
 
     #[test]
-    fn presented_passwords_leave_other_text_alone() {
-        let p = Presented::of([&plain("admin"), &plain("p@ss word"), &plain("hunter2")]);
-        assert_eq!(p.text("/admin/admin.php"), None);
+    fn presented_passwords_are_cut_where_they_were_read() {
+        let fields = [
+            PasswordField::Header("X-Api-Key".into()),
+            PasswordField::Query("pass".into()),
+            PasswordField::Cookie("pw".into()),
+        ];
+        let passwords = [plain("id"), plain("p@ss word"), plain("hunter2")];
+        let p = Presented::of(&passwords, &fields);
+        // The same words elsewhere are what the client sent.
+        assert_eq!(p.target("/sh.php?user=id&cmd=id"), None);
+        assert_eq!(p.header("User-Agent", "id"), None);
+        assert_eq!(p.header("X-Note", "hunter2"), None);
+        assert_eq!(p.header("Cookie", "sid=hunter2; theme=id"), None);
+        assert_eq!(p.url("http://h/?pass=hunter2"), None);
+        // The fields a password is read from.
         assert_eq!(
-            p.text("/admin?user=admin&pass=p%40ss+word&x=1").as_deref(),
-            Some("/admin?user=[redacted]&pass=[redacted]&x=1")
+            p.target("/admin?user=id&pa%73s=p%40ss+word&x=id#f")
+                .as_deref(),
+            Some("/admin?user=id&pa%73s=[redacted]&x=id#f")
         );
         assert_eq!(
-            p.header("Cookie", "sid=1; pw=p%40ss%20word").as_deref(),
-            Some("sid=1; pw=[redacted]")
+            p.header("Cookie", "sid=1; pw=p%40ss%20word; a=id")
+                .as_deref(),
+            Some("sid=1; pw=[redacted]; a=id")
+        );
+        assert_eq!(
+            p.header("x-api-key", "hunter2").as_deref(),
+            Some("[redacted]")
         );
         // `u:p@ss word`.
         assert_eq!(
@@ -1374,12 +1439,17 @@ mod tests {
         ] {
             assert_eq!(p.header("authorization", kept), None, "{kept}");
         }
+        // The user information of URLs, wherever a URL stands, in either writing.
         assert_eq!(
-            p.text("http://bob:hunter2@h/x").as_deref(),
+            p.target("http://bob:p%40ss%20word@h/x?cmd=id").as_deref(),
+            Some("http://bob:[redacted]@h/x?cmd=id")
+        );
+        assert_eq!(
+            p.header("Referer", "http://bob:hunter2@h/x").as_deref(),
             Some("http://bob:[redacted]@h/x")
         );
-        assert_eq!(p.text("http://bob:other@h/x"), None);
-        assert_eq!(p.header("Host", "admin.example"), None);
+        assert_eq!(p.url("http://bob:other@h/x"), None);
+        assert_eq!(p.header("Host", "id.example"), None);
     }
 
     #[test]
@@ -1510,8 +1580,10 @@ mod tests {
             let _ = trim_cut(&data, n);
             let text = String::from_utf8_lossy(&data);
             let _ = (cut_chars(&text, n), cut_bytes(&text, n), cut_hex(&data, n), url_passwords(&text));
-            let p = Presented::of([&plain("pw")]);
-            let _ = (p.text(&text), p.header("authorization", &text));
+            let fields = [PasswordField::Query("pw".into()), PasswordField::Cookie("pw".into())];
+            let p = Presented::of([&plain("pw")], &fields);
+            let _ = (p.url(&text), p.target(&text), p.header("cookie", &text));
+            let _ = p.header("authorization", &text);
             let w = Written::in_transact_sql(&data, n);
             let _ = (w.statement(&text, &reported), w.value(&text, &reported));
         }

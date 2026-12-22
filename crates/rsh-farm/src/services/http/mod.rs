@@ -32,6 +32,7 @@ use std::sync::Arc;
 use rsh_base::{BoxFuture, BoxedIo, TlsUpgrader, Transport};
 use rsh_http::ConnPolicy;
 use rsh_http2::H2Persona;
+use rsh_profile::spec::FieldSourceSpec;
 use rsh_profile::{Bundle, DecoyConfig, Runtime, RuntimeDeps, StateTtls};
 use rsh_recorder::{BodyMeta, BodyRole};
 use rsh_tls::{PersonaUpgrader, ServerIdentity, TlsPersona};
@@ -41,6 +42,7 @@ use crate::config::HttpSection;
 use crate::metrics::Metrics;
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
+use crate::shared::redact::PasswordField;
 use crate::shared::tls::{Captured, HandshakeCapture, tls_payload};
 use crate::twin::{DecoyTwin, TwinManager};
 
@@ -96,6 +98,8 @@ pub struct HttpInstance {
     pub(crate) http: HttpSection,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) honeytokens: Arc<crate::shared::honeytokens::NodeHoneytokens>,
+    /// Where the profile reads a password, besides the authorization.
+    pub(crate) password_fields: Vec<PasswordField>,
     /// Profile mechanisms that take the session's NTLM/Negotiate verdict.
     pub(crate) verdicts: verdict::VerdictMechanisms,
     /// Warnings found while building (reported by `--check`).
@@ -219,6 +223,17 @@ impl HttpInstance {
                 rsh_profile::MAX_EXTERNAL_VERDICTS
             ));
         }
+        let password_fields = bundle
+            .spec()
+            .credentials
+            .iter()
+            .filter_map(|c| match c.password.as_ref()? {
+                FieldSourceSpec::Header(name) => Some(PasswordField::Header(name.clone())),
+                FieldSourceSpec::Query(name) => Some(PasswordField::Query(name.clone())),
+                FieldSourceSpec::Cookie(name) => Some(PasswordField::Cookie(name.clone())),
+                _ => None,
+            })
+            .collect();
         for c in &bundle.spec().credentials {
             if let Some(rsh_profile::spec::AuthSchemeSpec::External(e)) = &c.scheme {
                 let m = e.mechanism.as_deref().unwrap_or(&c.mechanism);
@@ -299,6 +314,7 @@ impl HttpInstance {
             ntlm,
             runtime_exchange,
             auth,
+            password_fields,
             verdicts,
             twin: ctx.twin.clone(),
             twins: shared.twins.clone(),
