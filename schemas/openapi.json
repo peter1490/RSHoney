@@ -20219,14 +20219,14 @@
                 "type": "null"
               }
             ],
-            "description": "Integration holding the endpoint and its secrets (administration module)."
+            "description": "Not used: the workers deliver through the destination of their own configuration that\nis called `name`, with its endpoint and secrets. A route that sets it is refused."
           },
           "min_severity": {
             "$ref": "#/components/schemas/Severity",
             "description": "Lowest severity sent."
           },
           "name": {
-            "description": "Destination name in the alert engine (`siem`, `chat-soc`): 1–64 of `a-z 0-9 _ -`.",
+            "description": "Destination name in the alert engine (`siem`, `chat-soc`): 1–64 of `a-z 0-9 _ -`. The\nworkers need a destination of this name for alerts, of a kind `channel` can use.",
             "type": "string"
           },
           "notify_on": {
@@ -60235,7 +60235,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Requires `detection.write` (detection, admin).",
+        "description": "Alerts are delivered by the workers, through the destination of their configuration that has the route's name; from then on that destination gets what the route asks for. An enabled route is refused while no running worker has such a destination.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "createNotificationRoute",
         "requestBody": {
           "content": {
@@ -60832,7 +60832,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "Requires `detection.write` (detection, admin).",
+        "description": "Alerts are delivered by the workers, through the destination of their configuration that has the route's name; from then on that destination gets what the route asks for. An enabled route is refused while no running worker has such a destination.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "replaceNotificationRoute",
         "parameters": [
           {

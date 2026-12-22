@@ -120,6 +120,11 @@ pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static
     fn check_applicable(_ctx: &Ctx) -> Result<(), ApiError> {
         Ok(())
     }
+    /// Refuses a creation or replacement that the running components could not act on as
+    /// written. Called after [`Resource::validate`].
+    fn check_reachable<'a>(&'a self, _ctx: &'a Ctx) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async { Ok(()) })
+    }
     /// For a resource that another component has to load before it has any effect: whether
     /// that component runs each of these stored revisions (served as `enforced`). `None` for
     /// every other resource.
@@ -261,6 +266,7 @@ pub async fn create_resource<R: Resource>(
     spec.prepare_new(&ctx);
     spec.check_new(&ctx)?;
     spec.validate(&ctx)?;
+    spec.check_reachable(&ctx).await?;
     let key = spec.key();
     let repo = repo_of::<R>(&ctx)?;
     if repo.get(&key).await?.is_some() {
@@ -294,6 +300,7 @@ pub async fn replace_resource<R: Resource>(
     }
     spec.check_change(&current.value.spec, &ctx)?;
     spec.validate(&ctx)?;
+    spec.check_reachable(&ctx).await?;
     let mut next = Stored {
         spec,
         meta: current.value.meta.clone(),

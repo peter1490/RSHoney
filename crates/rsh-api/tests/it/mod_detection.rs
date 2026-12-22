@@ -7,6 +7,7 @@ use super::common;
 #[path = "../fixtures/mod-ops/support.rs"]
 mod support;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use std::net::SocketAddr;
@@ -552,7 +553,17 @@ async fn alert_rules_are_validated_versioned_and_backtested() {
 
 #[tokio::test]
 async fn routes_windows_and_scanners() {
-    let (w, _) = world().await;
+    // The engine delivers alerts to a chat and a mail-like intake destination.
+    let live = Arc::new(MemoryLiveAlertConfig::default());
+    live.report(Some(LoadedAlertConfig {
+        loaded_at: Timestamp::from_unix_seconds(common::START as i64).unwrap(),
+        rules: BTreeMap::new(),
+        channels: [("soc-chat", "chat"), ("siem", "intake")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .into(),
+    }));
+    let port = live.clone();
+    let w = World::new(move |b| b.with_port::<dyn LiveAlertConfig>(port)).await;
     let c = w.h.contract();
     let det = w.h.token("dee", &["detection"]);
     let dec = w.h.token("dec", &["deception"]);
@@ -577,6 +588,44 @@ async fn routes_windows_and_scanners() {
         .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
     c.check("createNotificationRoute", &r);
+    // A route nothing could deliver is refused: no such destination, one of another kind,
+    // e-mail, an integration of its own, a name already routed.
+    for (body, field) in [
+        (json!({"name": "pager", "channel": "paging"}), "name"),
+        (json!({"name": "siem", "channel": "chat"}), "channel"),
+        (json!({"name": "siem", "channel": "email"}), "channel"),
+        (
+            json!({"name": "siem", "channel": "siem",
+                   "integration": "int_01890a5d-ac96-774b-bcce-b302099a8057"}),
+            "integration",
+        ),
+        (json!({"name": "soc-chat", "channel": "chat"}), "name"),
+    ] {
+        let mut body = body;
+        body["min_severity"] = json!("low");
+        let r = w.h.post("/api/v1/detection/routes", &det, body).await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+        assert!(r.text().contains(field), "{field}: {}", r.text());
+        c.check("createNotificationRoute", &r);
+    }
+    // A SIEM route goes through an intake; a disabled one sends nothing and may wait for its
+    // destination, but cannot be enabled before it exists.
+    let body = json!({"name": "siem", "channel": "siem", "min_severity": "low"});
+    let r = w.h.post("/api/v1/detection/routes", &det, body).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let mut later = json!({"name": "later", "channel": "paging", "min_severity": "low",
+                           "enabled": false});
+    let r =
+        w.h.post("/api/v1/detection/routes", &det, later.clone())
+            .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let id = r.json["spec"]["id"].as_str().unwrap().to_owned();
+    later["id"] = json!(id);
+    later["enabled"] = json!(true);
+    let path = format!("/api/v1/detection/routes/{id}");
+    let r = put(&w, &path, &det, &r.etag(), later).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    c.check("replaceNotificationRoute", &r);
 
     // Maintenance windows: bounded length.
     let mw = json!({"reason": "patching", "decoys": [support::decoy()],
@@ -1123,6 +1172,7 @@ async fn a_rule_is_enforced_only_while_the_engine_runs_that_revision() {
         live.report(Some(LoadedAlertConfig {
             loaded_at,
             rules: [("live.login".to_owned(), revision)].into(),
+            channels: BTreeMap::new(),
         }));
     };
     loads(written, stored.revision);

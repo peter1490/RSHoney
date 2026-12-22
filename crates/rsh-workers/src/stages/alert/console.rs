@@ -1,7 +1,7 @@
 //! The console's configuration in one lane's engine: applied between two items, the last
 //! good set kept when a new one is refused, and reported.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -69,6 +69,7 @@ struct Applied {
     generation: u64,
     loaded_at_ms: i64,
     rules: BTreeMap<String, u64>,
+    routes: BTreeSet<String>,
 }
 
 /// One lane's view of the console.
@@ -93,6 +94,14 @@ impl Console {
             reported_at_ms: None,
             changed: true,
         }
+    }
+
+    /// The destinations the applied configuration has a console route for.
+    pub(super) fn routes(&self) -> BTreeSet<String> {
+        self.applied
+            .as_ref()
+            .map(|a| a.routes.clone())
+            .unwrap_or_default()
     }
 
     pub(super) fn lists(&self) -> std::sync::Arc<Lists> {
@@ -122,11 +131,11 @@ impl Console {
         let outcome = built.and_then(|b| {
             engine
                 .reload(&b.document)
-                .map(|report| (report, b.rules))
+                .map(|report| (report, b.rules, b.routes))
                 .map_err(|e| crate::console::refusal_of(&e))
         });
         match outcome {
-            Ok((report, rules)) => {
+            Ok((report, rules, routes)) => {
                 for r in &report.rejected {
                     tracing::warn!(
                         location = %r.location,
@@ -143,6 +152,7 @@ impl Console {
                     generation: snapshot.generation,
                     loaded_at_ms: confirmed,
                     rules,
+                    routes,
                 });
                 self.refused = None;
                 report.actions

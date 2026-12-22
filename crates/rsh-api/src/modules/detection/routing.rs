@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use rsh_base::BoxFuture;
 use rsh_core::Timestamp;
 use rsh_core::vocab::Severity;
 use schemars::JsonSchema;
@@ -14,9 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::app::Ctx;
 use crate::error::ApiError;
 use crate::ids::{IntegrationId, KnownScannerId, MaintenanceWindowId, NotificationRouteId};
-use crate::list::FieldSet;
+use crate::list::{FieldSet, ListQuery};
 use crate::macros::api_enum;
-use crate::modules::shared::Resource;
+use crate::modules::shared::{Resource, repo_of};
 
 use super::live::LiveAlertConfig;
 use super::rules::parse_duration;
@@ -147,11 +148,13 @@ pub struct NotificationRoute {
     /// Identifier (assigned when absent).
     #[serde(default)]
     pub id: Option<NotificationRouteId>,
-    /// Destination name in the alert engine (`siem`, `chat-soc`): 1–64 of `a-z 0-9 _ -`.
+    /// Destination name in the alert engine (`siem`, `chat-soc`): 1–64 of `a-z 0-9 _ -`. The
+    /// workers need a destination of this name for alerts, of a kind `channel` can use.
     pub name: String,
     /// Kind of destination.
     pub channel: RouteChannel,
-    /// Integration holding the endpoint and its secrets (administration module).
+    /// Not used: the workers deliver through the destination of their own configuration that
+    /// is called `name`, with its endpoint and secrets. A route that sets it is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration: Option<IntegrationId>,
     /// Lowest severity sent.
@@ -275,9 +278,78 @@ impl NotificationRoute {
     }
 }
 
+impl RouteChannel {
+    /// Whether a workers' destination of sink kind `sink` carries this channel.
+    fn delivers_through(self, sink: &str) -> bool {
+        match self {
+            RouteChannel::Siem => matches!(sink, "intake" | "syslog"),
+            RouteChannel::Syslog => sink == "syslog",
+            RouteChannel::Chat => sink == "chat",
+            RouteChannel::Email => false,
+            RouteChannel::Paging => sink == "paging",
+            RouteChannel::Webhook => sink == "webhook",
+        }
+    }
+}
+
+/// Most routes looked through for one of the same name.
+const MAX_ROUTES: usize = 1000;
+
 impl Resource for NotificationRoute {
     const KIND: &'static str = "notification_route";
     const MAY_BE_NOT_CONFIGURED: bool = true;
+    const WRITE_NOTE: &'static str = "Alerts are delivered by the workers, through the destination \
+         of their configuration that has the route's name; from then on that destination gets \
+         what the route asks for. An enabled route is refused while no running worker has such \
+         a destination.";
+    /// The route can be delivered: a destination of its name and kind exists in every running
+    /// worker (a disabled route sends nothing and is not checked), and no other route has the
+    /// name.
+    fn check_reachable<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async move {
+            if self.integration.is_some() {
+                return Err(ApiError::invalid_field(
+                    "integration",
+                    "not used: the workers deliver through their own destination of this name",
+                ));
+            }
+            if self.channel == RouteChannel::Email {
+                return Err(ApiError::invalid_field(
+                    "channel",
+                    "no component sends alerts by e-mail",
+                ));
+            }
+            let routes = repo_of::<Self>(ctx)?
+                .list(&ListQuery::all(Self::fields(), MAX_ROUTES))
+                .await?;
+            let key = self.key();
+            if routes
+                .items
+                .iter()
+                .any(|(id, r)| *id != key && r.value.spec.name == self.name)
+            {
+                return Err(ApiError::invalid_field(
+                    "name",
+                    "another route has this name",
+                ));
+            }
+            if !self.enabled {
+                return Ok(());
+            }
+            let loaded = ctx.port::<dyn LiveAlertConfig>()?.loaded().await?;
+            match loaded.as_ref().and_then(|l| l.channels.get(&self.name)) {
+                None => Err(ApiError::invalid_field(
+                    "name",
+                    "no running worker delivers alerts to a destination of this name",
+                )),
+                Some(sink) if !self.channel.delivers_through(sink) => Err(ApiError::invalid_field(
+                    "channel",
+                    format!("the workers' destination of this name is of kind `{sink}`"),
+                )),
+                Some(_) => Ok(()),
+            }
+        })
+    }
     fn check_applicable(ctx: &Ctx) -> Result<(), ApiError> {
         ctx.port::<dyn LiveAlertConfig>().map(drop)
     }

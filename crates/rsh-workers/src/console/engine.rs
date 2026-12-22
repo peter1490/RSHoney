@@ -7,7 +7,7 @@
 //! windows, and the suppression lists stay the file's. Removing a console record brings the
 //! file's back.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rsh_alert::console::{destination_of, maintenance_of, mutes_of};
 use rsh_alert::{
@@ -23,6 +23,8 @@ pub struct Built {
     pub document: ConfigDocument,
     /// Console rule id → revision, for the console rules the document carries.
     pub rules: BTreeMap<String, u64>,
+    /// The destinations the console has a route for.
+    pub routes: BTreeSet<String>,
 }
 
 /// Longest refusal message, characters.
@@ -161,5 +163,6 @@ pub fn build(
             maintenance,
         },
         rules: loaded,
+        routes: snapshot.routes.iter().map(|r| r.name.clone()).collect(),
     })
 }

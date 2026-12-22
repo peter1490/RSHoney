@@ -186,6 +186,7 @@ struct Inner {
     current: RwLock<Current>,
     refreshing: tokio::sync::Mutex<()>,
     reporting: AtomicBool,
+    channels: std::sync::OnceLock<BTreeMap<String, String>>,
 }
 
 /// The console's records, shared by the stages through [`crate::stage::Services`].
@@ -240,6 +241,7 @@ impl ConsoleFeed {
             }),
             refreshing: tokio::sync::Mutex::new(()),
             reporting: AtomicBool::new(false),
+            channels: std::sync::OnceLock::new(),
         }))
     }
 
@@ -429,6 +431,12 @@ impl ConsoleFeed {
         Ok((out, fingerprint))
     }
 
+    /// The destinations of this instance that alerts are delivered to (name → kind of sink),
+    /// for the reports. Set by the publish stage; the first caller wins.
+    pub fn set_channels(&self, channels: BTreeMap<String, String>) {
+        let _ = self.0.channels.set(channels);
+    }
+
     /// Reports are written from now on (the binary's running pipeline; not a replay or a
     /// check, which raise nothing).
     pub fn start_reporting(&self) {
@@ -460,6 +468,7 @@ impl ConsoleFeed {
             instance: self.report_key(lane),
             loaded_at_ms,
             rules: rules.clone(),
+            channels: self.0.channels.get().cloned().unwrap_or_default(),
             refused: refused.map(str::to_owned),
         };
         let body = serde_json::to_vec(&report).map_err(|e| e.to_string())?;

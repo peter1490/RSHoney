@@ -71,26 +71,34 @@ fn unread(e: PortError) -> ApiError {
 
 /// What all of `reports` run; `None` without any report.
 fn common(reports: &[Option<RunReport>]) -> Option<LoadedAlertConfig> {
-    let nothing = LoadedAlertConfig {
+    let nothing = |channels| LoadedAlertConfig {
         loaded_at: Timestamp::UNIX_EPOCH,
         rules: BTreeMap::new(),
+        channels,
     };
     let mut reports = reports.iter();
     let Some(first) = reports.next()? else {
-        return Some(nothing);
+        return Some(nothing(BTreeMap::new()));
     };
     let mut rules = first.rules.clone();
+    // Where alerts can be delivered does not depend on what the engines loaded.
+    let mut channels = first.channels.clone();
     let mut oldest = first.loaded_at_ms;
     for report in reports {
         let Some(report) = report else {
-            return Some(nothing);
+            return Some(nothing(BTreeMap::new()));
         };
         rules.retain(|id, revision| report.rules.get(id) == Some(revision));
+        channels.retain(|name, kind| report.channels.get(name) == Some(kind));
         oldest = oldest.min(report.loaded_at_ms);
     }
     match Timestamp::from_unix_millis(oldest) {
-        Some(loaded_at) if oldest > 0 => Some(LoadedAlertConfig { loaded_at, rules }),
-        _ => Some(nothing),
+        Some(loaded_at) if oldest > 0 => Some(LoadedAlertConfig {
+            loaded_at,
+            rules,
+            channels,
+        }),
+        _ => Some(nothing(channels)),
     }
 }
 
@@ -110,6 +118,7 @@ mod tests {
             instance: "i".to_owned(),
             loaded_at_ms,
             rules: rules.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect(),
+            channels: BTreeMap::new(),
             refused: None,
         })
     }
@@ -140,5 +149,34 @@ mod tests {
         }
         let out = common(&[None, report(5_000, &[("a", 1)])]).expect("some");
         assert!(out.rules.is_empty());
+    }
+
+    #[test]
+    fn only_destinations_every_instance_has_can_be_routed_to() {
+        let with = |loaded: i64, channels: &[(&str, &str)]| {
+            report(loaded, &[]).map(|mut r| {
+                r.channels = channels
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect();
+                r
+            })
+        };
+        let out = common(&[
+            with(
+                5_000,
+                &[("soc", "chat"), ("siem", "intake"), ("x", "syslog")],
+            ),
+            // Loaded nothing, and still says where it delivers.
+            with(0, &[("soc", "chat"), ("siem", "syslog")]),
+        ])
+        .expect("some");
+        assert_eq!(out.channels.keys().collect::<Vec<_>>(), ["soc"]);
+        assert!(
+            common(&[with(5_000, &[("soc", "chat")]), None])
+                .expect("some")
+                .channels
+                .is_empty()
+        );
     }
 }

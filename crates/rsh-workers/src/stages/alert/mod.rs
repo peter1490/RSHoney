@@ -33,7 +33,7 @@ mod console;
 pub mod persist;
 mod view;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,7 +41,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rsh_alert::{
     Alert, AlertAction, CachedStateStore, Digest, DigestReason, Engine, EngineConfig,
-    EngineSnapshot, MemoryStateStore, RulePack, StateStore, StateWrite,
+    EngineSnapshot, MemoryStateStore, RoutedAlert, RulePack, StateStore, StateWrite,
 };
 use rsh_core::Severity;
 use serde::{Deserialize, Serialize};
@@ -53,7 +53,8 @@ use crate::idempotency::sha256;
 use crate::item::{ItemKind, WorkItem, caps as capability};
 use crate::partition::{Partition, PartitionHints};
 use crate::records::{
-    AlertAction as RecordAction, AlertRecord, AlertState, Derived, DerivedRecord, SessionPhase,
+    AlertAction as RecordAction, AlertRecord, AlertRouting, AlertState, Derived, DerivedRecord,
+    SessionPhase,
 };
 use crate::stage::{
     FailurePolicy, LaneInfo, PassThrough, Stage, StageContext, StageError, StageRegistration,
@@ -598,6 +599,23 @@ fn public_id(alert: &Alert) -> String {
     }
 }
 
+/// What the console's routes say of a notification the engine addressed to `routes`:
+/// `managed` are the destinations that have a console route.
+fn routing_of(managed: &BTreeSet<String>, routes: &[RoutedAlert]) -> Option<AlertRouting> {
+    if managed.is_empty() {
+        return None;
+    }
+    let (to, skip) = managed
+        .iter()
+        .cloned()
+        .partition(|m| routes.iter().any(|r| &r.destination == m));
+    Some(AlertRouting {
+        to,
+        skip,
+        only: false,
+    })
+}
+
 /// The record of an engine action on `alert`.
 fn record_of(alert: &Alert, action: &str, t: &TextLimits) -> AlertRecord {
     let e = &alert.entities;
@@ -675,6 +693,7 @@ fn record_of(alert: &Alert, action: &str, t: &TextLimits) -> AlertRecord {
         sources: listed(e.source.iter(), t.max_listed),
         summary: Some(clean(&alert.summary, t.max_reason_chars)),
         muted: alert.silenced,
+        routing: None,
     }
 }
 
@@ -687,7 +706,6 @@ fn digest_reason(r: DigestReason) -> &'static str {
 
 /// The record of a released digest.
 fn digest_record(d: &Digest, rule: &str, t: &TextLimits) -> AlertRecord {
-    use std::collections::BTreeSet;
     let mut sessions: BTreeSet<&String> = BTreeSet::new();
     let mut actors: BTreeSet<&String> = BTreeSet::new();
     let mut sources: BTreeSet<&String> = BTreeSet::new();
@@ -758,6 +776,7 @@ fn digest_record(d: &Digest, rule: &str, t: &TextLimits) -> AlertRecord {
             t.max_reason_chars,
         )),
         muted: false,
+        routing: None,
     }
 }
 
@@ -861,14 +880,33 @@ impl AlertStage {
         let mut new = Vec::new();
         let mut suppressed = 0u64;
         let mut digests = 0u64;
+        let managed = self
+            .console
+            .as_ref()
+            .map(console::Console::routes)
+            .unwrap_or_default();
         for a in actions {
             if let AlertAction::Digest { digest } = &a {
                 digests = digests.saturating_add(1);
                 let dg = &self.cfg().digests;
-                if !dg.emit {
+                let routed = managed.contains(&digest.destination);
+                // A console route's digest is how its held notifications reach it.
+                if !dg.emit && !routed {
                     continue;
                 }
-                let rec = digest_record(digest, &dg.rule, &text);
+                let mut rec = digest_record(digest, &dg.rule, &text);
+                // The digest is its own destination's and no other's.
+                rec.routing = (!managed.is_empty()).then(|| {
+                    let (to, skip) = managed
+                        .iter()
+                        .cloned()
+                        .partition(|m| *m == digest.destination);
+                    AlertRouting {
+                        to,
+                        skip,
+                        only: routed,
+                    }
+                });
                 let key = format!(
                     "alert:digest:{}:{}",
                     crate::idempotency::sanitize_key_part(&digest.destination),
@@ -882,25 +920,44 @@ impl AlertStage {
                 ));
                 continue;
             }
-            let (alert, action, number) = match &a {
-                AlertAction::Opened { alert, .. } if emit.opened => (alert, "opened", None),
+            let (alert, routes, action, number, emitted) = match &a {
+                AlertAction::Opened { alert, routes } => {
+                    (alert, routes, "opened", None, emit.opened)
+                }
                 AlertAction::Updated {
                     alert,
                     renotified: true,
-                    ..
-                } if emit.renotified => (alert, "renotified", Some(u64::from(alert.notifications))),
+                    routes,
+                } => (
+                    alert,
+                    routes,
+                    "renotified",
+                    Some(u64::from(alert.notifications)),
+                    emit.renotified,
+                ),
                 AlertAction::Updated {
                     alert,
                     renotified: false,
-                    ..
-                } if emit.updated => (alert, "updated", Some(alert.count)),
-                AlertAction::Closed { alert, .. } if emit.closed => (alert, "closed", None),
+                    routes,
+                } => (alert, routes, "updated", Some(alert.count), emit.updated),
+                AlertAction::Closed { alert, routes } => {
+                    (alert, routes, "closed", None, emit.closed)
+                }
                 AlertAction::Suppressed { .. } => {
                     suppressed = suppressed.saturating_add(1);
                     continue;
                 }
                 _ => continue,
             };
+            let mut routing = routing_of(&managed, routes);
+            // What a console route asks for is raised whatever `emit` leaves out, for the
+            // destinations of those routes alone.
+            if !emitted {
+                match routing.as_mut() {
+                    Some(r) if !r.to.is_empty() => r.only = true,
+                    _ => continue,
+                }
+            }
             if action == "opened" {
                 cx.count("alerts_opened", 1);
             }
@@ -909,7 +966,8 @@ impl AlertStage {
                 Some(n) => format!("alert:{id}:{action}:{n}"),
                 None => format!("alert:{id}:{action}"),
             };
-            let rec = record_of(alert, action, &text);
+            let mut rec = record_of(alert, action, &text);
+            rec.routing = routing;
             let severity = rec.severity;
             new.push((
                 alert.rule_id.clone(),
@@ -989,6 +1047,7 @@ impl AlertStage {
                 sources: Vec::new(),
                 summary: None,
                 muted: false,
+                routing: None,
             };
             out.push(Pending {
                 seq: u64::MAX,

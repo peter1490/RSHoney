@@ -90,6 +90,10 @@ pub struct RunReport {
     pub loaded_at_ms: i64,
     /// Rule id → the revision of the stored rule the engine runs.
     pub rules: std::collections::BTreeMap<String, u64>,
+    /// Destination name → kind of sink (`webhook`, `intake`, `syslog`, `chat`, `paging`) of
+    /// every destination of the instance that alerts are delivered to.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub channels: std::collections::BTreeMap<String, String>,
     /// Why the latest configuration was refused, if it was (the engine keeps the last good
     /// one).
     #[serde(default, skip_serializing_if = "Option::is_none")]

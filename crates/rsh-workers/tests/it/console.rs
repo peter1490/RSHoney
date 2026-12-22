@@ -1,11 +1,14 @@
-//! The console's lists in the stages: an allow-listed address never reaches a blocking feed,
-//! whenever the entry was written; a known scanner is labelled. The records are written here as
+//! The console's lists and routes in the stages: an allow-listed address never reaches a
+//! blocking feed, whenever the entry was written; a known scanner is labelled; a destination
+//! with a notification route gets what the route asks for. The records are written here as
 //! rsh-api writes them (rsh-api's own suite checks that what it writes is what is read).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rsh_alert::console::{REPORT_NAMESPACE, RunReport};
 use rsh_base::{Env, TestEnv};
+use rsh_core::ports::ActorStateStore;
 use rsh_core::{Dataset, Event};
 use rsh_store::actor_state::MemoryCasActorStateStore;
 use rsh_store::state::model::{Setting, kind};
@@ -17,6 +20,7 @@ use rsh_workers::stage::Services;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::stage_alert_support as sa;
 use crate::stage_publish_support as sp;
 use crate::support;
 
@@ -24,6 +28,7 @@ const FARM: &str = "farm-1";
 
 struct Console {
     state: Arc<MemoryStateStore>,
+    docs: Arc<MemoryCasActorStateStore>,
     feed: ConsoleFeed,
 }
 
@@ -31,8 +36,13 @@ fn console(env: &Arc<TestEnv>) -> Console {
     let clock: Arc<dyn Env> = env.clone();
     let state = Arc::new(MemoryStateStore::new(clock.clone()));
     let docs = Arc::new(MemoryCasActorStateStore::new(clock.clone()));
-    let feed = ConsoleFeed::new(state.clone(), docs, clock, ConsoleSettings::default());
-    Console { state, feed }
+    let feed = ConsoleFeed::new(
+        state.clone(),
+        docs.clone(),
+        clock,
+        ConsoleSettings::default(),
+    );
+    Console { state, docs, feed }
 }
 
 impl Console {
@@ -255,5 +265,170 @@ async fn a_known_scanner_of_the_console_is_labelled() {
         event["rshoney"]["pipeline"]["source"]["known_scanner"], "acme research",
         "{event:#}"
     );
+    h.finish().await.expect("stopped");
+}
+
+/// A pipeline with the alert stage on the illustrative rules and two destinations of alerts.
+async fn routed(
+    env: &Arc<TestEnv>,
+    console: &Console,
+    hook: &sp::Receiver,
+    all: &sp::Receiver,
+) -> Harness {
+    console.feed.refresh().await.expect("read");
+    Harness::builder()
+        .env(env.clone())
+        .registry(sa::registry())
+        .services(console.services())
+        .stage_config("alert", sa::config(json!({})))
+        .stage_config(
+            "publish",
+            sp::config(
+                vec![
+                    sp::webhook("soc-hook", &hook.url(), &["alerts"], "red"),
+                    sp::webhook("all", &all.url(), &["alerts"], "red"),
+                ],
+                json!({}),
+            ),
+        )
+        .start()
+        .await
+        .expect("pipeline")
+}
+
+/// How many of the received items are about `rule`.
+fn about(rx: &sp::Receiver, rule: &str) -> usize {
+    rx.items()
+        .iter()
+        .filter(|i| i.to_string().contains(rule))
+        .count()
+}
+
+async fn report(console: &Console) -> RunReport {
+    let key = format!("{}-0", console.feed.instance());
+    let docs: &dyn ActorStateStore = console.docs.as_ref();
+    let body = docs
+        .get(REPORT_NAMESPACE, &key)
+        .await
+        .expect("read")
+        .expect("reported");
+    serde_json::from_slice(&body).expect("report")
+}
+
+const INTERNAL: &str = "crit.internal-decoy";
+const TOKEN: &str = "crit.honeytoken-production";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_route_decides_what_its_destination_gets() {
+    let env = support::test_env(523);
+    let console = console(&env);
+    console
+        .write(
+            "notification_route",
+            1,
+            json!({"spec": {"name": "soc-hook", "channel": "webhook", "min_severity": "low",
+                            "notify_on": ["opened", "renotified", "updated"],
+                            "rules": [INTERNAL]}}),
+        )
+        .await;
+    console.feed.start_reporting();
+    let (hook, all) = (sp::Receiver::start().await, sp::Receiver::start().await);
+    let mut h = routed(&env, &console, &hook, &all).await;
+    let (sid, decoy) = (support::session_id(&env), support::decoy_id(&env));
+    let touch = |secs: i64, n: u64| {
+        sa::internal(sa::event(
+            Dataset::Http,
+            &sid,
+            "192.0.2.10",
+            &decoy,
+            secs,
+            n,
+        ))
+    };
+    // Opened; a token used in production (not the route's rule); one more firing; and one
+    // after the re-notification interval.
+    h.send_event(&touch(1, 1), FARM).await.expect("sent");
+    let (sid2, decoy2) = (support::session_id(&env), support::decoy_id(&env));
+    let token = sa::event(Dataset::Honeytoken, &sid2, "192.0.2.11", &decoy2, 2, 2);
+    h.send_event(&token, FARM).await.expect("sent");
+    for (secs, n) in [(3, 3), (1000, 4)] {
+        h.settle().await.expect("settled");
+        h.send_event(&touch(secs, n), FARM).await.expect("sent");
+    }
+    h.settle().await.expect("settled");
+    until(&h, &env, || hook.ids().len() >= 3 && all.ids().len() >= 2).await;
+    let mut rounds = 0;
+    until(&h, &env, || {
+        rounds += 1;
+        rounds > 10
+    })
+    .await;
+    assert_eq!(
+        (
+            about(&hook, INTERNAL),
+            about(&hook, TOKEN),
+            hook.ids().len()
+        ),
+        (3, 0, 3),
+        "{:#?}",
+        decisions(&h)
+    );
+    assert_eq!(
+        (about(&all, INTERNAL), about(&all, TOKEN), all.ids().len()),
+        (1, 1, 2),
+        "{:#?}",
+        decisions(&h)
+    );
+    assert!(
+        decisions(&h).iter().any(|(_, r)| r == "not_routed"),
+        "{:?}",
+        decisions(&h)
+    );
+    // The engine says where alerts can be delivered.
+    assert_eq!(
+        report(&console).await.channels,
+        std::collections::BTreeMap::from([
+            ("all".to_owned(), "webhook".to_owned()),
+            ("soc-hook".to_owned(), "webhook".to_owned()),
+        ])
+    );
+    h.finish().await.expect("stopped");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_route_digest_reaches_its_destination_alone() {
+    let env = support::test_env(524);
+    let console = console(&env);
+    console
+        .write(
+            "notification_route",
+            1,
+            json!({"spec": {"name": "soc-hook", "channel": "webhook", "min_severity": "low",
+                            "digest": {"every": "1m"}}}),
+        )
+        .await;
+    let (hook, all) = (sp::Receiver::start().await, sp::Receiver::start().await);
+    let mut h = routed(&env, &console, &hook, &all).await;
+    let (sid, decoy) = (support::session_id(&env), support::decoy_id(&env));
+    let other = support::session_id(&env);
+    let first = sa::internal(sa::event(Dataset::Http, &sid, "192.0.2.10", &decoy, 1, 1));
+    h.send_event(&first, FARM).await.expect("sent");
+    h.settle().await.expect("settled");
+    until(&h, &env, || !all.ids().is_empty()).await;
+    assert!(hook.ids().is_empty(), "held for the digest");
+    // Event time passes the digest's period.
+    let later = sa::internal(sa::event(
+        Dataset::Http,
+        &other,
+        "192.0.2.12",
+        &decoy,
+        200,
+        2,
+    ));
+    h.send_event(&later, FARM).await.expect("sent");
+    h.settle().await.expect("settled");
+    until(&h, &env, || !hook.ids().is_empty()).await;
+    assert!(about(&hook, "Digest for soc-hook") >= 1, "{}", hook.text());
+    assert_eq!(about(&all, "Digest for soc-hook"), 0, "{}", all.text());
     h.finish().await.expect("stopped");
 }

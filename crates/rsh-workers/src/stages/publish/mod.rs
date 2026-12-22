@@ -265,6 +265,17 @@ pub fn registration() -> StageRegistration {
             });
         }
         let live = !dests.is_empty() && !setup.check_only;
+        // The engine's reports say where alerts can be delivered, so that the console
+        // refuses a route to anywhere else.
+        if live && let Some(console) = setup.services.get::<ConsoleFeed>() {
+            console.set_channels(
+                dests
+                    .iter()
+                    .filter(|d| d.cfg.items.contains(&ItemClass::Alerts))
+                    .filter_map(|d| Some((d.name.clone(), d.cfg.sink.channel()?.to_owned())))
+                    .collect(),
+            );
+        }
         let (file_log, file_dead) = match (&cfg.delivery.state_dir, live) {
             (Some(dir), true) => {
                 let d = &cfg.delivery;
@@ -402,7 +413,15 @@ fn reason_counter(reason: &str) -> String {
 /// What one item asks the stage to decide.
 enum Ask {
     Indicator(Parked, usize),
-    Alert(Box<AlertRecord>, usize),
+    /// The record, its position and its key.
+    Alert(Box<AlertRecord>, usize, String),
+}
+
+/// Where an alert record came from: its own key, the item's, and when to date what is made.
+struct Origin {
+    record: String,
+    item: String,
+    now_ms: i64,
 }
 
 /// A decision before it becomes a record.
@@ -746,15 +765,14 @@ impl Publish {
     fn alert(
         &mut self,
         a: &AlertRecord,
-        origin: &str,
-        now_ms: i64,
+        from: &Origin,
         event: Option<&rsh_core::Event>,
         out: &mut Vec<Decision>,
         cx: &StageContext<'_>,
     ) {
         let shared = self.shared.clone();
+        let (origin, now_ms) = (from.item.as_str(), from.now_ms);
         let cfg = &shared.cfg;
-        let subject = format!("alert:{}", a.dedup_key);
         let tlp = if a.sessions.is_empty() {
             cfg.policy.tlp.unknown
         } else {
@@ -773,6 +791,22 @@ impl Publish {
                 continue;
             }
             let name = dest.name.as_str();
+            let listed = |l: &[String]| l.iter().any(|d| d == name);
+            let routed = a.routing.as_ref().is_some_and(|r| listed(&r.to));
+            // A destination with a console route gets each notification the engine addresses
+            // to it once; another gets an alert once.
+            let subject = if routed {
+                from.record.clone()
+            } else {
+                format!("alert:{}", a.dedup_key)
+            };
+            if let Some(r) = &a.routing
+                && (listed(&r.skip) || (r.only && !routed))
+            {
+                cx.count("refused_not_routed", 1);
+                out.extend(self.refusal(origin, Some(name), &subject, "alert", "not_routed"));
+                continue;
+            }
             if a.muted {
                 cx.count("refused_muted", 1);
                 out.extend(self.refusal(origin, Some(name), &subject, "alert", "muted"));
@@ -1020,7 +1054,9 @@ impl Stage for Publish {
             }
             match &d.record {
                 DerivedRecord::Indicator(r) => asks.push(Ask::Indicator(parked(r), i)),
-                DerivedRecord::Alert(a) => asks.push(Ask::Alert(Box::new(a.clone()), i)),
+                DerivedRecord::Alert(a) => {
+                    asks.push(Ask::Alert(Box::new(a.clone()), i, d.key.clone()));
+                }
                 DerivedRecord::Session(s)
                     if s.phase == SessionPhase::Closed && cfg.policy.session_addresses =>
                 {
@@ -1065,14 +1101,14 @@ impl Stage for Publish {
                 Ask::Indicator(p, i) => {
                     self.indicator(p, &format!("{key}#{i}"), now_ms, &mut out, cx)
                 }
-                Ask::Alert(a, i) => self.alert(
-                    &a,
-                    &format!("{key}#{i}"),
-                    now_ms,
-                    event.as_ref(),
-                    &mut out,
-                    cx,
-                ),
+                Ask::Alert(a, i, record) => {
+                    let origin = Origin {
+                        record,
+                        item: format!("{key}#{i}"),
+                        now_ms,
+                    };
+                    self.alert(&a, &origin, event.as_ref(), &mut out, cx);
+                }
             }
         }
         let mut seen = BTreeSet::new();

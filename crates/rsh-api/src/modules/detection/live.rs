@@ -23,6 +23,10 @@ pub struct LoadedAlertConfig {
     /// Rule id → the revision of the stored rule that the engine runs (the revision in the
     /// rule's entity tag). A rule the engine refused, or has dropped, is not listed.
     pub rules: BTreeMap<String, u64>,
+    /// Destination name → kind of sink (`webhook`, `intake`, `syslog`, `chat`, `paging`) of
+    /// every destination the engine's alerts can be delivered to. With several instances,
+    /// only those all of them have, of the same kind.
+    pub channels: BTreeMap<String, String>,
 }
 
 impl LoadedAlertConfig {

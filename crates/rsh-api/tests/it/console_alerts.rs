@@ -102,6 +102,24 @@ impl World {
             .env(self.h.env.clone())
             .services(services)
             .stage_config("alert", json!({}))
+            // One destination for alerts. Nothing listens there: delivery is the workers'
+            // suite's subject, here only that the destination exists.
+            .stage_config(
+                "publish",
+                json!({
+                    "destinations": [{
+                        "sink": {"webhook": {
+                            "name": "soc-hook",
+                            "url": "http://127.0.0.1:9/alerts",
+                            "url_policy": {"allowed_schemes": ["http"]},
+                            "http": {"connect_timeout_ms": 100, "request_timeout_ms": 100}
+                        }},
+                        "items": ["alerts"],
+                        "max_tlp": "red"
+                    }],
+                    "delivery": {"drain_grace_ms": 100}
+                }),
+            )
             .start()
             .await
             .expect("pipeline");
@@ -245,6 +263,7 @@ async fn scenario(state: Arc<dyn StateStore>, docs: Arc<dyn CasActorStateStore>)
 
     suppression_and_window(&world, &mut a, &decoy).await;
     routes_and_lists(&world, &mut a, &decoy).await;
+    routes(&world, &mut a, &decoy).await;
     refused_rule(&world, &mut a, &decoy).await;
     two_instances(&world, a).await;
 }
@@ -308,7 +327,48 @@ async fn suppression_and_window(world: &World, a: &mut Instance, decoy: &str) {
     assert!(a.alerts_on(world, "45.33.32.6", decoy).await);
 }
 
-/// A route is taken (the engine accepts it); scanners and allow entries reach the workers.
+/// A route to a destination the running engines have is taken and applied to their alerts;
+/// one to anywhere else is refused.
+async fn routes(world: &World, a: &mut Instance, decoy: &str) {
+    let path = "/api/v1/detection/routes";
+    for (name, channel) in [("nowhere", "webhook"), ("soc-hook", "chat")] {
+        let r = world
+            .h
+            .post(
+                path,
+                &world.det(),
+                json!({"name": name, "channel": channel, "min_severity": "low"}),
+            )
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{name}: {}",
+            r.text()
+        );
+    }
+    world
+        .post(
+            path,
+            json!({"name": "soc-hook", "channel": "webhook", "min_severity": "low"}),
+        )
+        .await;
+    a.reload().await;
+    assert!(a.alerts_on(world, "45.33.32.8", decoy).await);
+    let routed = a
+        .pipeline
+        .published()
+        .into_iter()
+        .find_map(|(_, r)| match r {
+            DerivedRecord::Alert(x) if x.title.ends_with("45.33.32.8") => x.routing,
+            _ => None,
+        })
+        .expect("routing on the record");
+    assert_eq!(routed.to, ["soc-hook"]);
+    assert!(routed.skip.is_empty());
+}
+
+/// Scanners and allow entries reach the workers.
 async fn routes_and_lists(world: &World, a: &mut Instance, decoy: &str) {
     world
         .post(
