@@ -16,7 +16,7 @@ address and name is a documentation placeholder (RFC 5737, RFC 3849,
 | [`k8s/`](k8s/README.md) | Kustomize base and `dev`/`prod` overlays for Z3 (API, console, SSO, workers, intake, data-store connection points), vendored schemas | this directory |
 | [`policy/`](policy/README.md) | conftest (Rego) project rules over Kubernetes, OpenTofu, Ansible and generated firewall rules, with unit tests | this directory |
 | [`runbooks/`](runbooks/) | Bootstrap, sensors, keys, kill switches, backup/restore, DR, upgrades, pre-exposure checklist, and one per incident of docs/07 §7 | this directory |
-| [`compose/`](compose/README.md) | The whole platform on one host; `--profile monitoring` adds a Prometheus with the alert rules | this directory |
+| [`compose/`](compose/README.md) | The whole platform on one host, with signed profiles; `check.py` proves a running stack through the API; `--profile monitoring` adds a Prometheus with the alert rules | this directory |
 | [`k8s/base/monitoring/`](k8s/base/monitoring/rsh-alerts.rules.yaml) | Alert rules on containment, evidence, sensors, pipeline and platform health | this directory |
 | [`tests/`](tests/) | Checks that run the real programs: configurations, systemd units, fetch proxy, alert rules, runbooks | this directory |
 | [`tools/`](tools/) | Tool images: `nettest.Dockerfile` (30 MB, nft checks and the twin test), `ansible-tools.Dockerfile` (~1 GB, ansible-lint and role tests) with hash-locked Python requirements | this directory |
@@ -181,9 +181,6 @@ switch end to end; alert delivery.
 - **No alert** for a kill switch that was not acknowledged, a sensor that went
   dark, or a signing key or sensor certificate nearing expiry: nothing exports
   them. Certificate expiry needs a blackbox exporter.
-- `RshFarmKillListStale` watches the farm's failed desired-state pulls. The
-  kill-switch changes export the kill list's age
-  (`rsh_farm_kill_list_age_seconds`): use that once they are merged.
 - No role installs rsh-api or rsh-workers on hosts (they run in compose or k8s).
 - Twin hosts run no agent yet, so no twin is placed on them; the gateway image
   (`crates/rsh-twin/gateway/build.sh`) is built by hand on a host that runs
@@ -204,11 +201,9 @@ switch end to end; alert delivery.
 
 ## Requests to other owners
 
-- **rsh-farm**: gauges are exported as `rsh_farm_rsh_farm_*` (prefixed twice);
-  open the `bus_kv` state bucket lazily, so that a farm restart during a bus
+- **rsh-farm**: open the `bus_kv` state bucket lazily, so that a farm restart during a bus
   outage still starts its decoys (docs/01: decoys keep running); a drain
-  command with its own deadline (node state `draining` cuts sessions at once);
-  metrics for kill switches applied.
+  command with its own deadline (node state `draining` cuts sessions at once).
 - **rsh-api**: a metrics listener or permission that is not `admin.manage`;
   check the token's `amr`/`acr` for MFA besides the identity provider's policy.
 - **rsh-edge / rsh-api**: export the sensor's dark state and kill list age.
