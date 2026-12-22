@@ -627,6 +627,14 @@ pub struct Limits {
     pub max_features: usize,
     /// Characters of request text kept in events.
     pub max_event_text: usize,
+    /// Bytes of the answer to one RPC request. Once past it, its further calls are recorded
+    /// but not answered: a short request of many calls multiplies what is held.
+    #[serde(default = "default_max_answer_bytes")]
+    pub max_answer_bytes: usize,
+}
+
+fn default_max_answer_bytes() -> usize {
+    16 << 20
 }
 
 /// Timeouts in seconds (0: none, except where noted).

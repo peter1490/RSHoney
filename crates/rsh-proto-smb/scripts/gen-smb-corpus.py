@@ -10,8 +10,7 @@ fictional: nothing identifies the machine that runs the probes. The lab should a
 under lab/corpus/smb (it lives in the crate because lab/ belongs to another owner).
 
 Format v1 has no response-derived values, so no probe can reuse the server's SessionId: a
-two-leg NTLM logon, a tree connect and anything after it are out of reach of fixed bytes. Those
-flows are covered by the replay transcripts of tests/captured_samba.rs instead.
+two-leg NTLM logon, a tree connect and anything after it are out of reach of fixed bytes.
 """
 import os
 import struct
@@ -588,8 +587,7 @@ def readme(files):
         "10.0.20348 rev 15, NetBIOS calling name `RSHLAB-CLIENT`, no workstation or user names.",
         "",
         "Not reachable with format v1 (no response-derived values): the second SESSION_SETUP leg with the",
-        "server's SessionId, so no completed logon, tree connect, pipe or file operation. Those are",
-        "covered by the replay transcripts of `tests/captured_samba.rs`.",
+        "server's SessionId, so no completed logon, tree connect, pipe or file operation.",
         "",
     ]
     total = sum(len(p) for _, _, p, _ in files)

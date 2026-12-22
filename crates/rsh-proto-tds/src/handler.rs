@@ -18,6 +18,12 @@ pub trait TdsHandler: Send + Sync + 'static {
     fn on_event(&self, conn: &ConnInfo, event: &TdsEvent);
     /// TLS upgrader. `None`: modes that need TLS end the connection after pre-login.
     fn tls_upgrader(&self) -> Option<&dyn TlsUpgrader>;
+    /// TLS upgrader for strict (TLS-first) connections, whose TLS differs from the in-protocol
+    /// kind: TDS 8.0 strict mode asks for TLS 1.3, TLS inside pre-login stops at 1.2. The
+    /// default is [`TdsHandler::tls_upgrader`].
+    fn strict_tls_upgrader(&self) -> Option<&dyn TlsUpgrader> {
+        self.tls_upgrader()
+    }
     /// Verdict on credentials.
     fn auth_policy(&self) -> &dyn AuthPolicy;
     /// NTLM / SPNEGO exchanges. `None`: integrated authentication is unavailable.
@@ -196,6 +202,7 @@ impl TdsObserver for EventLog {
 pub struct TdsServices {
     observer: Arc<dyn TdsObserver>,
     tls: Option<Arc<dyn TlsUpgrader>>,
+    strict_tls: Option<Arc<dyn TlsUpgrader>>,
     auth: Arc<dyn AuthPolicy>,
     tokens: Option<Arc<dyn TokenExchangeFactory>>,
     responder: Arc<dyn BatchResponder>,
@@ -212,6 +219,7 @@ impl TdsServices {
         Self {
             observer: Arc::new(NullObserver),
             tls: None,
+            strict_tls: None,
             auth: Arc::new(RejectAll),
             tokens: None,
             responder: Arc::new(NoResponder),
@@ -237,6 +245,12 @@ impl TdsServices {
     /// Sets the TLS upgrader.
     pub fn with_tls(mut self, t: Arc<dyn TlsUpgrader>) -> Self {
         self.tls = Some(t);
+        self
+    }
+
+    /// Sets a TLS upgrader of its own for strict (TLS-first) connections.
+    pub fn with_strict_tls(mut self, t: Arc<dyn TlsUpgrader>) -> Self {
+        self.strict_tls = Some(t);
         self
     }
 
@@ -277,6 +291,9 @@ impl TdsHandler for TdsServices {
     }
     fn tls_upgrader(&self) -> Option<&dyn TlsUpgrader> {
         self.tls.as_deref()
+    }
+    fn strict_tls_upgrader(&self) -> Option<&dyn TlsUpgrader> {
+        self.strict_tls.as_deref().or(self.tls.as_deref())
     }
     fn auth_policy(&self) -> &dyn AuthPolicy {
         self.auth.as_ref()

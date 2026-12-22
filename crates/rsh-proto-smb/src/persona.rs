@@ -242,6 +242,11 @@ pub struct Smb1Legacy {
     /// (the earlier behaviour).
     #[serde(default)]
     pub files: Option<Smb1FilesPersona>,
+    /// Execute the follow-on commands of `AndX` chains (MS-CIFS 3.3.5.2.4) and answer them in
+    /// one message, at most `limits.max_compound` commands. Off: only the first command of a
+    /// chain is served (the earlier behaviour).
+    #[serde(default)]
+    pub andx_chains: bool,
 }
 
 /// SMB1 file and named-pipe commands (MS-CIFS 2.2.4 and 2.2.6). Access, dispositions,
@@ -258,8 +263,9 @@ pub struct Smb1FilesPersona {
     pub bad_fid_status: u32,
     /// Status for an information level that is not served.
     pub invalid_level_status: u32,
-    /// Status of `TRANSACTION` and `TRANSACTION2` subcommands that are not served, and of a
-    /// transaction whose parameters or data continue in secondary requests.
+    /// Status of `TRANSACTION`, `TRANSACTION2` and `NT_TRANSACT` subcommands that are not
+    /// served, and of a transaction split over secondary requests while
+    /// `max_transaction_bytes` is 0.
     pub unsupported_transaction_status: u32,
     /// `ResourceType` of a named-pipe open in the `NT_CREATE_ANDX` response.
     pub pipe_resource_type: u16,
@@ -286,6 +292,24 @@ pub struct Smb1FilesPersona {
     /// `volume`).
     #[serde(default)]
     pub allocation_file_system_id: u32,
+    /// Most parameter and data bytes collected from the secondary requests of split
+    /// transactions, over all of them together (MS-CIFS 3.3.5.2.5); at most `max_mpx_count`
+    /// (and 64) are pending at once. A transaction over either bound gets
+    /// `status.insufficient_resources`. 0: split transactions are refused with
+    /// `unsupported_transaction_status` (the earlier behaviour).
+    #[serde(default)]
+    pub max_transaction_bytes: u32,
+    /// Serve `NT_TRANSACT` (MS-CIFS 2.2.4.62): `QUERY_SECURITY_DESC` from the file's or the
+    /// share's descriptor, `SET_SECURITY_DESC` refused and recorded as in SMB2, `IOCTL` with
+    /// the statuses of `ioctl`. Off: answered like any other unserved command (the earlier
+    /// behaviour).
+    #[serde(default)]
+    pub nt_transact: bool,
+    /// Serve `LOCKING_ANDX` (MS-CIFS 2.2.4.32) on open files. As with SMB2 `LOCK`, every
+    /// lock is granted and none is kept. Off: answered like any other unserved command (the
+    /// earlier behaviour).
+    #[serde(default)]
+    pub locking: bool,
 }
 
 /// Status of one SMB1 command code.
@@ -741,6 +765,13 @@ pub struct OplockPersona {
     /// Send oplock and lease break notifications to the opens that must give up caching.
     /// Otherwise the existing grants stay and the new open gets no caching that conflicts.
     pub send_breaks: bool,
+    /// With it set, an SMB2 `CREATE` that causes a break which must be acknowledged is
+    /// answered `STATUS_PENDING` and completes when the acknowledgement (or a `CLOSE`) comes,
+    /// and a break not acknowledged within this many milliseconds takes the caching away
+    /// (MS-SMB2 3.3.2.1, 3.3.6.1, 3.3.6.5). 0: nothing waits. Only a `CREATE` that is alone
+    /// in its frame or last of a compound waits.
+    #[serde(default)]
+    pub ack_timeout_ms: u32,
 }
 
 /// Durable handle policy (MS-SMB2 3.3.5.9.6 to 3.3.5.9.12). A durable request is granted only
@@ -1097,6 +1128,31 @@ pub struct DirectoryAccount {
     pub bad_password_count: u16,
     #[serde(default)]
     pub logon_count: u16,
+    /// Members of a group: RIDs of the same domain, as `SamrGetMembersInGroup` lists them. A
+    /// user's primary group is reported by `SamrGetGroupsForUser` whether listed or not.
+    #[serde(default)]
+    pub members: Vec<u32>,
+    /// Members of an alias: any SIDs.
+    #[serde(default)]
+    pub member_sids: Vec<Sid>,
+}
+
+/// Group and alias membership.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipPersona {
+    /// `Attributes` reported for every group membership (`SE_GROUP_*`).
+    pub group_attributes: u32,
+}
+
+/// How a call this engine never serves is refused.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RpcRefusal {
+    /// The call's outputs empty, with this `NTSTATUS`.
+    Status { status: u32 },
+    /// An RPC fault with this status.
+    Fault { status: u32 },
 }
 
 /// Another SID that LSA lookups translate (well-known SIDs such as `S-1-1-0`).
@@ -1162,6 +1218,8 @@ pub struct DirectoryStatus {
     pub no_such_domain: u32,
     pub no_such_user: u32,
     pub more_entries: u32,
+    pub no_such_group: u32,
+    pub no_such_alias: u32,
 }
 
 impl Default for DirectoryStatus {
@@ -1177,6 +1235,8 @@ impl Default for DirectoryStatus {
             no_such_domain: 0xC000_00DF,
             no_such_user: 0xC000_0064,
             more_entries: 0x0000_0105,
+            no_such_group: 0xC000_0066,
+            no_such_alias: 0xC000_0151,
         }
     }
 }
@@ -1242,6 +1302,21 @@ pub struct DirectoryPersona {
     pub bad_handle_fault: Option<u32>,
     #[serde(default)]
     pub status: DirectoryStatus,
+    /// `SamrOpenGroup`, `SamrOpenAlias`, `SamrGetMembersInGroup`, `SamrGetMembersInAlias`,
+    /// `SamrGetGroupsForUser` and `SamrGetAliasMembership`. Absent: unimplemented.
+    #[serde(default)]
+    pub membership: Option<MembershipPersona>,
+    /// `LsarGetUserName`: the account domain user of an authenticated session, the `S-1-5-7`
+    /// entry of `well_known` for a null session, the account with RID 501 for a guest.
+    #[serde(default)]
+    pub get_user_name: bool,
+    /// `LsarLookupNames3`: `LsarLookupNames2` answering with whole SIDs.
+    #[serde(default)]
+    pub lookup_names3: bool,
+    /// `LsarLookupSids3` and `LsarLookupNames4`, which MS-LSAT serves only on a netlogon
+    /// secure channel this engine does not offer: how they are refused. Absent: unimplemented.
+    #[serde(default)]
+    pub netlogon_lookups: Option<RpcRefusal>,
 }
 
 fn default_max_lookup() -> u32 {
@@ -1430,6 +1505,22 @@ pub struct StatusTable {
     /// Final status of a pending pipe `READ` whose open is closed (default `pipe_empty`).
     #[serde(default)]
     pub pending_read_closed: Option<u32>,
+    /// An open that another open of the file does not share with, or an open, delete or
+    /// rename that needs what another open does not share. Share modes are enforced only
+    /// when this is set.
+    #[serde(default)]
+    pub sharing_violation: Option<u32>,
+    /// A `LOCK` range that runs past the end of the 64-bit offsets. With it set, the
+    /// parameters of a `LOCK` are checked at all (MS-SMB2 3.3.5.14: no element, or flags
+    /// that are not allowed, answer `invalid_parameter`); ranges are never locked.
+    #[serde(default)]
+    pub invalid_lock_range: Option<u32>,
+    /// `QUERY_DIRECTORY` with an empty search pattern (default: it matches everything).
+    #[serde(default)]
+    pub empty_search_pattern: Option<u32>,
+    /// `CREATE` with `FILE_OPEN_BY_FILE_ID` (default: the option is ignored).
+    #[serde(default)]
+    pub open_by_file_id: Option<u32>,
 }
 
 /// Bounds on memory and time per connection.
@@ -1444,7 +1535,7 @@ pub struct SmbLimits {
     pub max_connection_secs: u64,
     /// Connection closed after this many SMB requests.
     pub max_requests: u64,
-    /// Largest number of messages in a compound frame.
+    /// Largest number of messages in a compound frame, at most [`MAX_COMPOUND`].
     pub max_compound: u32,
     pub max_sessions: u32,
     pub max_trees: u32,
@@ -1462,16 +1553,36 @@ pub struct SmbLimits {
     /// Largest number of pipe reads kept pending (see `rpc.empty_read_wait_ms`).
     #[serde(default = "default_max_pending_reads")]
     pub max_pending_reads: u32,
+    /// Longest a reply is held, in milliseconds, until the other connections of its caching
+    /// scope have written the oplock and lease breaks the request caused. A connection that
+    /// does not take one up in this time is not waited for again until it takes one up.
+    #[serde(default = "default_break_delivery_ms")]
+    pub break_delivery_ms: u32,
+    /// Largest number of `CREATE`s of a connection waiting for a break to be acknowledged
+    /// (see `files.oplocks.ack_timeout_ms`); further ones do not wait.
+    #[serde(default = "default_max_waiting_creates")]
+    pub max_waiting_creates: u32,
+}
+
+fn default_break_delivery_ms() -> u32 {
+    500
 }
 
 fn default_max_pending_reads() -> u32 {
     64
 }
 
+fn default_max_waiting_creates() -> u32 {
+    32
+}
+
 /// A persona that cannot be served.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("invalid SMB persona: {0}")]
 pub struct PersonaError(pub String);
+
+/// Largest `limits.max_compound` a persona may set.
+pub const MAX_COMPOUND: u32 = 512;
 
 /// Dialects this engine implements.
 pub const SUPPORTED_DIALECTS: [u16; 5] = [0x0202, 0x0210, 0x0300, 0x0302, 0x0311];
@@ -1620,6 +1731,10 @@ impl SmbPersona {
         let l = &self.limits;
         if l.max_frame_bytes < 1024 || l.max_compound == 0 || l.max_auth_legs == 0 {
             return err("limits too small".into());
+        }
+        // The response frame keeps room for this many error responses.
+        if l.max_compound > MAX_COMPOUND {
+            return err(format!("limits.max_compound above {MAX_COMPOUND}"));
         }
         if self.credits.max_grant == 0 || self.credits.max_outstanding == 0 {
             return err("credit grant of zero".into());

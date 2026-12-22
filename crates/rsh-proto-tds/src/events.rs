@@ -168,6 +168,8 @@ pub enum AnomalyKind {
     LegacyLogin,
     /// A declared response could not be rendered.
     RenderFailure,
+    /// A limit of the persona cut something short.
+    LimitReached,
 }
 
 /// Summary of an RPC parameter.

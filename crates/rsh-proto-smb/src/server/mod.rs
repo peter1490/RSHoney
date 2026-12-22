@@ -14,19 +14,21 @@ use std::time::Duration;
 
 use rsh_base::{ConnInfo, Env, Io, TokenExchange};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 use crate::crypto::{self, SigningKey};
 use crate::events::{
     AnomalyKind, EndReason, SessionKind, SessionPrincipal, SmbEvent, SmbHandler, SmbSummary,
 };
-use crate::fs::{FileMeta, FsError, SmbFilesystem, SmbPath};
+use crate::fs::{FileMeta, FsError, OpenId, SmbFilesystem, SmbPath};
 use crate::persona::{
     CreditScheme, DialectPersona, EncryptionNonce, KeepaliveFirst, OversizedFrame, PersonaError,
     ShareKind, SmbPersona,
 };
 use crate::rpc::RpcPipe;
-use crate::smb2::{self, FileId, HEADER_LEN, Header, cmd, flags};
+use crate::scope::{Delivery, Done, Membership, Notice};
+use crate::smb2::{self, FileId, HEADER_LEN, Header, cmd, compress, flags};
 
 /// Protocol-mandated status codes (not persona choices).
 pub(crate) mod nt {
@@ -69,6 +71,9 @@ pub async fn serve_connection(
         drain_oversized: persona.transport.oversized_frame == OversizedFrame::Drain,
         check_protocol_first: persona.transport.check_protocol_first,
     };
+    // Declared first, so that it goes last: a connection leaves its scope before the others
+    // waiting for it look again.
+    let mut conflicts;
     let mut c = Conn::new(persona, handler, env, conn);
     let lifetime = Duration::from_secs(limits.max_connection_secs);
     let idle = Duration::from_secs(limits.idle_timeout_secs);
@@ -82,6 +87,12 @@ pub async fn serve_connection(
     let life_end = after(start, lifetime);
     let mut idle_end = after(start, idle);
     let mut reader = FrameReader::new(framing);
+    conflicts = c.join_scope();
+    let wake = c.scope.as_ref().map(Membership::wake);
+    // Set when the client stopped taking data.
+    let mut stalled = false;
+    // An error other than the client going away, reported once the connection is wound up.
+    let mut failed = None;
     let end = loop {
         let now = Instant::now();
         if now >= idle_end && idle_end <= life_end {
@@ -90,34 +101,72 @@ pub async fn serve_connection(
         if now >= life_end {
             break EndReason::LifetimeExceeded;
         }
-        let mut wake = idle_end.min(life_end);
+        let mut until = idle_end.min(life_end);
         if let Some(t) = c.next_deadline() {
-            wake = wake.min(t);
+            until = until.min(t);
         }
         // `FrameReader::next` keeps partial frames across a timeout, so a timer firing in the
         // middle of a frame loses nothing.
-        let outcome = match tokio::time::timeout_at(wake, reader.next(&mut io)).await {
-            Err(_) => c.expire(Instant::now()),
-            Ok(Err(e)) if is_disconnect(&e) => break EndReason::ClientClosed,
-            Ok(Err(e)) => return Err(e.into()),
-            Ok(Ok(frame)) => {
-                idle_end = after(Instant::now(), idle);
-                c.handle_frame(frame).await
+        let mut outcome = tokio::select! {
+            Some((conflict, done)) = next_conflict(&mut conflicts) => {
+                c.apply_conflict(conflict, done)
             }
-        };
-        let mut write_failed = false;
-        for (kind, payload) in &outcome.frames {
-            if let Err(e) = write_frame(&mut io, *kind, payload).await {
-                if is_disconnect(&e) {
-                    write_failed = true;
-                    break;
+            // Another connection has given up what a waiting `CREATE` wants.
+            () = woken(wake.as_deref()) => FrameOutcome::default(),
+            read = tokio::time::timeout_at(until, reader.next(&mut io)) => match read {
+                // What is due is done below, whatever ended the wait.
+                Err(_) => FrameOutcome::default(),
+                Ok(Err(e)) if is_disconnect(&e) => break EndReason::ClientClosed,
+                Ok(Err(e)) => {
+                    failed = Some(e);
+                    break EndReason::ClientClosed;
                 }
-                return Err(e.into());
+                Ok(Ok(frame)) => {
+                    idle_end = after(Instant::now(), idle);
+                    c.handle_frame(frame).await
+                }
+            },
+        };
+        // On every turn, not only when the timer ends the wait: the timer never does while the
+        // client always has a frame ready.
+        let now = Instant::now();
+        if c.next_deadline().is_some_and(|t| t <= now) {
+            outcome.frames.extend(c.expire(now).frames);
+        }
+        // Before the responses leave: a client acting on them must find the opens known.
+        c.sync_scope();
+        c.resume_parked(Instant::now()).await;
+        c.sync_scope();
+        outcome
+            .frames
+            .extend(c.async_out.drain(..).map(|m| (0u8, m)));
+        let others = std::mem::take(&mut c.delivering);
+        // A client that takes nothing for as long as it may be idle is as good as gone.
+        let by = after(Instant::now(), idle).min(life_end);
+        let sent = tokio::time::timeout_at(by, async {
+            Ok::<bool, io::Error>(
+                (others.is_empty()
+                    || await_delivery(&mut c, &mut conflicts, &mut io, others).await?)
+                    && write_frames(&mut io, &outcome.frames).await?,
+            )
+        });
+        match sent.await {
+            Err(_) => {
+                stalled = true;
+                break if by == life_end {
+                    EndReason::LifetimeExceeded
+                } else {
+                    EndReason::IdleTimeout
+                };
+            }
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => break EndReason::ClientClosed,
+            Ok(Err(e)) => {
+                failed = Some(e);
+                break EndReason::ClientClosed;
             }
         }
-        if write_failed {
-            break EndReason::ClientClosed;
-        }
+        c.release_waiters();
         if let Some(reason) = outcome.close {
             break reason;
         }
@@ -125,11 +174,26 @@ pub async fn serve_connection(
             break EndReason::RequestLimit;
         }
     };
-    let _ = io.flush().await;
+    // Flushing and shutting down wait for the client too; one that stopped reading gets no
+    // second wait.
+    let closing = if stalled {
+        Instant::now()
+    } else {
+        after(Instant::now(), idle)
+    };
+    let _ = tokio::time::timeout_at(closing, io.flush()).await;
+    // The `CREATE`s that still wait are over; nobody is left to answer.
+    c.abandon_creates(|_| true, nt::CANCELLED);
+    // A connection that ends closes its opens: what was to be deleted on close is deleted.
+    c.close_delete_on_close().await;
     if c.persona.transport.drain_before_close && matches!(end, EndReason::ServerClosed { .. }) {
         drain_pending(&mut io).await;
     }
-    let _ = io.shutdown().await;
+    let _ = tokio::time::timeout_at(closing, io.shutdown()).await;
+    c.scope = None;
+    if let Some(e) = failed {
+        return Err(e.into());
+    }
     c.summary.end = end;
     Ok(c.summary)
 }
@@ -154,6 +218,11 @@ fn is_disconnect(e: &io::Error) -> bool {
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::NotConnected
+            // The kernel gave up on a peer that no longer answers.
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
     )
 }
 
@@ -306,6 +375,19 @@ async fn write_frame(io: &mut (impl Io + ?Sized), kind: u8, payload: &[u8]) -> i
     io.flush().await
 }
 
+/// The most response bytes one frame carries: the transport's length field has 24 bits, less
+/// room for a transform header and for the error responses of the commands refused beyond it
+/// (at most `MAX_COMPOUND` of them, under 100 bytes each).
+const MAX_RESPONSE_BYTES: usize = 0x00FF_FFFF - 0x1_0000;
+
+/// Commands whose response a short request makes long.
+fn answers_in_bulk(command: u16) -> bool {
+    matches!(
+        command,
+        cmd::READ | cmd::IOCTL | cmd::QUERY_DIRECTORY | cmd::QUERY_INFO
+    )
+}
+
 /// What to send after a frame, and whether to close.
 #[derive(Default)]
 pub(crate) struct FrameOutcome {
@@ -338,6 +420,17 @@ pub(crate) struct Negotiated {
     /// Cipher sessions encrypt with: from `SMB2_ENCRYPTION_CAPABILITIES` (3.1.1), or AES-128-CCM
     /// when 3.0 or 3.0.2 was negotiated with `SMB2_GLOBAL_CAP_ENCRYPTION`.
     pub(crate) cipher: Option<u16>,
+    /// What `SMB2_COMPRESSION_CAPABILITIES` agreed on; `None` when compressed messages are not
+    /// accepted.
+    pub(crate) compression: Option<Compression>,
+}
+
+/// Compression agreed for a 3.1.1 connection.
+#[derive(Clone, Debug)]
+pub(crate) struct Compression {
+    /// Algorithms both sides named and this engine can decompress.
+    pub(crate) algorithms: Vec<u16>,
+    pub(crate) chained: bool,
 }
 
 pub(crate) struct Tree {
@@ -407,8 +500,12 @@ pub(crate) struct Enumeration {
     pub(crate) returned_any: bool,
 }
 
+// Almost every open is a file, and their number is bounded: not worth an indirection.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Target {
     File {
+        /// The filesystem's open, closed when the engine's open goes.
+        handle: FsOpen,
         path: SmbPath,
         meta: FileMeta,
         fs: Arc<dyn SmbFilesystem>,
@@ -427,6 +524,8 @@ pub(crate) struct Open {
     pub(crate) share_name: String,
     pub(crate) share_index: usize,
     pub(crate) granted: u32,
+    /// `ShareAccess`.
+    pub(crate) share: u32,
     pub(crate) target: Target,
     pub(crate) bytes_read: u64,
     pub(crate) bytes_written: u64,
@@ -435,6 +534,9 @@ pub(crate) struct Open {
     pub(crate) oplock: u8,
     /// Level an oplock break notification asked for, until acknowledged.
     pub(crate) oplock_breaking_to: Option<u8>,
+    /// The file changed while that break was open: what is left of the caching breaks once it
+    /// is acknowledged.
+    pub(crate) read_break_due: bool,
     /// Key of the lease this open belongs to.
     pub(crate) lease_key: Option<[u8; 16]>,
 }
@@ -443,14 +545,19 @@ impl Open {
     /// Identity of the file for oplock and lease conflicts: share and path, case-insensitive.
     pub(crate) fn file_key(&self) -> Option<String> {
         match &self.target {
-            Target::File { path, .. } => Some(format!(
-                "{}{}",
-                self.share_name.to_uppercase(),
-                path.to_string().to_uppercase()
-            )),
+            Target::File { path, .. } => Some(file_key(&self.share_name, path)),
             Target::Pipe { .. } => None,
         }
     }
+}
+
+/// Identity of a file for conflicts between opens: share and path, case-insensitive.
+pub(crate) fn file_key(share: &str, path: &SmbPath) -> String {
+    format!(
+        "{}{}",
+        share.to_uppercase(),
+        path.to_string().to_uppercase()
+    )
 }
 
 /// A lease (MS-SMB2 3.3.1.4), shared by the opens that carry its key.
@@ -461,6 +568,8 @@ pub(crate) struct Lease {
     pub(crate) state: u32,
     /// State a break notification asked for, until acknowledged.
     pub(crate) breaking_to: Option<u32>,
+    /// As [`Open::read_break_due`].
+    pub(crate) read_break_due: bool,
     /// Version 2 lease epoch.
     pub(crate) epoch: u16,
     pub(crate) version2: bool,
@@ -501,6 +610,19 @@ pub(crate) struct Counters {
     pub(crate) volatile: u64,
     pub(crate) assoc: u64,
     pub(crate) async_id: u64,
+    pub(crate) open: u64,
+}
+
+/// The filesystem's side of an open: [`SmbFilesystem::close`] runs when it is dropped.
+pub(crate) struct FsOpen {
+    pub(crate) fs: Arc<dyn SmbFilesystem>,
+    pub(crate) id: OpenId,
+}
+
+impl Drop for FsOpen {
+    fn drop(&mut self) {
+        self.fs.close(self.id);
+    }
 }
 
 /// One request of a (possibly compound) frame, with chain-resolved identifiers.
@@ -624,6 +746,24 @@ pub(crate) struct Conn {
     pub(crate) sessions: HashMap<u64, Session>,
     pub(crate) opens: HashMap<u64, Open>,
     pub(crate) notifies: Vec<PendingNotify>,
+    /// Place among the connections whose caching conflicts with this one's. Declared before
+    /// `waiters`, so that it is left before they are answered.
+    pub(crate) scope: Option<Membership>,
+    /// Other connections waiting to hear that their conflict is dealt with, each with the
+    /// file whose breaks it waits for (`None`: only for the breaks to be written).
+    pub(crate) waiters: Vec<(Option<String>, Done)>,
+    /// `CREATE`s waiting for a break to be acknowledged.
+    pub(crate) parked: Vec<oplock::ParkedCreate>,
+    /// Breaks awaiting an acknowledgement, with when they take effect without it.
+    pub(crate) break_deadlines: Vec<(oplock::Broken, Instant)>,
+    /// The request being handled may be answered later.
+    pub(crate) may_wait: bool,
+    /// The waiting `CREATE` being run again: its `AsyncId`, deadline and number of runs.
+    pub(crate) resuming: Option<(u64, Instant, u8)>,
+    /// The opens changed since the scope was last told.
+    pub(crate) scope_dirty: bool,
+    /// Other connections writing breaks that this connection's request caused.
+    pub(crate) delivering: Vec<Delivery>,
     pub(crate) counters: Counters,
     pub(crate) outstanding: u32,
     /// Messages to send before the current frame's responses (asynchronous completions).
@@ -647,7 +787,83 @@ pub(crate) struct Conn {
     pub(crate) pending_reads: Vec<PendingRead>,
 }
 
+/// Writes `frames`; `false` when the peer is gone.
+async fn write_frames(
+    io: &mut (impl Io + ?Sized),
+    frames: &[(u8, Vec<u8>)],
+) -> Result<bool, io::Error> {
+    for (kind, payload) in frames {
+        if let Err(e) = write_frame(io, *kind, payload).await {
+            if is_disconnect(&e) {
+                return Ok(false);
+            }
+            return Err(e);
+        }
+    }
+    Ok(true)
+}
+
+/// Holds a reply until the other connections of the scope have written the breaks its request
+/// caused, at most `limits.break_delivery_ms`. Conflicts arriving meanwhile are served, so
+/// that two connections breaking each other do not wait for one another. `false` when the
+/// peer is gone.
+async fn await_delivery(
+    c: &mut Conn,
+    conflicts: &mut Option<mpsc::Receiver<Notice>>,
+    io: &mut (impl Io + ?Sized),
+    others: Vec<Delivery>,
+) -> Result<bool, io::Error> {
+    let limit = Duration::from_millis(c.persona.limits.break_delivery_ms.into());
+    let mut others = others;
+    let timeout = tokio::time::sleep(limit);
+    tokio::pin!(timeout);
+    let mut waited = 0;
+    while let Some(other) = others.get_mut(waited) {
+        tokio::select! {
+            () = &mut timeout => {
+                // Not waited for again until they take a conflict up.
+                if let Some(scope) = &c.scope {
+                    scope.give_up_on(others.get_mut(waited..).unwrap_or_default());
+                }
+                break;
+            }
+            () = other.done() => waited += 1,
+            Some((conflict, done)) = next_conflict(conflicts) => {
+                let outcome = c.apply_conflict(conflict, done);
+                if !write_frames(io, &outcome.frames).await? {
+                    return Ok(false);
+                }
+                c.release_waiters();
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Completes when a connection this one waits for has something new; never without a scope.
+async fn woken(wake: Option<&Notify>) {
+    match wake {
+        Some(n) => n.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next conflict of the scope; never ready for a connection without one.
+async fn next_conflict(rx: &mut Option<mpsc::Receiver<Notice>>) -> Option<Notice> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 impl Conn {
+    /// Joins the caching scope the handler names for this connection, if any.
+    fn join_scope(&mut self) -> Option<mpsc::Receiver<Notice>> {
+        let (membership, rx) = self.handler.caching_scope(&self.conn)?.join();
+        self.scope = Some(membership);
+        Some(rx)
+    }
+
     fn new(
         persona: Arc<SmbPersona>,
         handler: Arc<dyn SmbHandler>,
@@ -668,6 +884,14 @@ impl Conn {
             sessions: HashMap::new(),
             opens: HashMap::new(),
             notifies: Vec::new(),
+            scope: None,
+            waiters: Vec::new(),
+            parked: Vec::new(),
+            break_deadlines: Vec::new(),
+            may_wait: false,
+            resuming: None,
+            scope_dirty: false,
+            delivering: Vec::new(),
             counters: Counters::default(),
             outstanding: 1,
             async_out: Vec::new(),
@@ -977,15 +1201,10 @@ impl Conn {
             smb2::PROTO_SMB2 => self.handle_smb2(p).await,
             smb2::PROTO_SMB1 => self.handle_smb1(p).await,
             smb2::PROTO_TRANSFORM => self.handle_transform(p).await,
-            smb2::PROTO_COMPRESSED => {
-                self.anomaly(
-                    AnomalyKind::CompressedMessage,
-                    None,
-                    "compression header",
-                    p,
-                );
-                FrameOutcome::close("compressed message not supported")
-            }
+            smb2::PROTO_COMPRESSED => match self.decompress(p) {
+                Some(plain) => self.handle_smb2(&plain).await,
+                None => FrameOutcome::close("compressed message refused"),
+            },
             _ => {
                 self.anomaly(AnomalyKind::UnknownProtocol, None, "unknown protocol id", p);
                 FrameOutcome::close("unknown protocol")
@@ -1013,7 +1232,7 @@ impl Conn {
             );
             return FrameOutcome::close("encrypted message without keys");
         };
-        let Some(plain) = crypto::decrypt(&state.keys, p) else {
+        let Some(mut plain) = crypto::decrypt(&state.keys, p) else {
             self.anomaly(
                 AnomalyKind::EncryptedMessage,
                 None,
@@ -1022,6 +1241,13 @@ impl Conn {
             );
             return FrameOutcome::close("decryption failed");
         };
+        // A sender that both compresses and encrypts does the compression first.
+        if plain.get(..4) == Some(&smb2::PROTO_COMPRESSED[..]) {
+            match self.decompress(&plain) {
+                Some(m) => plain = m,
+                None => return FrameOutcome::close("compressed message refused"),
+            }
+        }
         if plain.get(..4) != Some(&smb2::PROTO_SMB2[..]) {
             self.anomaly(
                 AnomalyKind::EncryptedMessage,
@@ -1048,6 +1274,40 @@ impl Conn {
         out
     }
 
+    /// The SMB2 message inside a compressed one (MS-SMB2 3.3.5.2.1.2), or `None` after
+    /// recording why it is refused.
+    fn decompress(&mut self, p: &[u8]) -> Option<Vec<u8>> {
+        let result = match self.neg.as_ref().and_then(|n| {
+            let c = n.compression.as_ref()?;
+            Some((&n.entry, c))
+        }) {
+            None => Err("compression not negotiated".to_string()),
+            Some((e, c)) => {
+                // MS-SMB2 3.3.5.2.1.2, and never more than a frame may hold.
+                let largest = e
+                    .max_transact_size
+                    .max(e.max_read_size)
+                    .max(e.max_write_size);
+                let max = largest
+                    .saturating_add(256 + 16)
+                    .min(self.persona.limits.max_frame_bytes);
+                let max = usize::try_from(max).unwrap_or(usize::MAX);
+                match compress::decompress(p, &c.algorithms, c.chained, max) {
+                    Ok(m) if m.get(..4) == Some(&smb2::PROTO_SMB2[..]) => Ok(m),
+                    Ok(_) => Err("compressed data is not an SMB2 message".to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        };
+        match result {
+            Ok(m) => Some(m),
+            Err(why) => {
+                self.anomaly(AnomalyKind::CompressedMessage, None, why, p);
+                None
+            }
+        }
+    }
+
     async fn handle_smb2(&mut self, payload: &[u8]) -> FrameOutcome {
         let max_compound = self.persona.limits.max_compound;
         let mut built: Vec<Built> = Vec::new();
@@ -1057,7 +1317,12 @@ impl Conn {
         let mut chain_session = 0u64;
         let mut chain_tree = 0u32;
         let mut chain_file: Option<FileId> = None;
-        let mut chain_status = nt::SUCCESS;
+        // What the related requests that follow are answered when the chain has lost its
+        // context (MS-SMB2 3.3.5.2.7.2).
+        let mut chain_broken: Option<u32> = None;
+        // Response bytes so far, and whether a response has already not fitted.
+        let mut total = 0usize;
+        let mut full = false;
         loop {
             if index >= max_compound {
                 self.anomaly(
@@ -1098,7 +1363,8 @@ impl Conn {
             };
             let msg = rest.get(..len).unwrap_or(rest);
             self.summary.requests = self.summary.requests.saturating_add(1);
-            let related = index > 0 && hdr.flags & flags::RELATED != 0;
+            let hdr_related = hdr.flags & flags::RELATED != 0;
+            let related = index > 0 && hdr_related;
             if self.persona.credits.enforce_sequence_window
                 && hdr.command != cmd::CANCEL
                 && !self.consume_sequence(&hdr)
@@ -1143,8 +1409,16 @@ impl Conn {
             };
             let undercharged =
                 self.persona.credits.enforce_sequence_window && self.undercharged(&req.hdr, msg);
-            let reply = if related && is_error(chain_status) {
-                let mut r = Reply::err(chain_status);
+            if !related {
+                chain_broken = None;
+                // A chain cannot start with a related request.
+                if index == 0 && hdr_related {
+                    chain_broken = Some(self.persona.status.invalid_parameter);
+                }
+            }
+            let broken = chain_broken.filter(|_| related || hdr_related);
+            let reply = if let Some(status) = broken {
+                let mut r = Reply::err(status);
                 r.sign = self.response_key(req.session_id, req.signed());
                 r
             } else if undercharged {
@@ -1158,9 +1432,19 @@ impl Conn {
                 let mut r = Reply::err(self.persona.status.invalid_parameter);
                 r.sign = self.response_key(req.session_id, req.signed());
                 r
+            } else if full && answers_in_bulk(req.hdr.command) {
+                // Not run: the data would only be made to be thrown away.
+                let mut r = Reply::err(self.persona.status.insufficient_resources);
+                r.sign = self.response_key(req.session_id, req.signed());
+                r
             } else {
-                self.dispatch(&req).await
+                // Only the last request of a frame can be answered later.
+                self.may_wait = req.hdr.next_command == 0;
+                let reply = self.dispatch(&req).await;
+                self.may_wait = false;
+                reply
             };
+            let reply = self.fit(&req, reply, &mut total, &mut full);
             chain_session = reply.session_id.unwrap_or(req.session_id);
             chain_tree = reply.tree_id.unwrap_or(req.tree_id);
             if reply.file_id.is_some() {
@@ -1168,7 +1452,7 @@ impl Conn {
             } else if !related {
                 chain_file = None;
             }
-            chain_status = reply.status;
+            chain_broken = self.broken_chain(req.hdr.command, reply.status, chain_broken);
             let next = req.hdr.next_command;
             if reply.close.is_some() {
                 close = reply.close.clone();
@@ -1195,13 +1479,38 @@ impl Conn {
         out
     }
 
+    /// The status related requests get after `command` answered `status`, given what they
+    /// would have got before it. A failure to establish the session, tree or file that the
+    /// chain continues with is passed on; a request refused for want of a session or tree
+    /// leaves nothing to relate to; any other failure leaves the chain usable.
+    fn broken_chain(&self, command: u16, status: u32, before: Option<u32>) -> Option<u32> {
+        let st = self.persona.status;
+        if before.is_some() {
+            return before;
+        }
+        if !is_error(status) {
+            return None;
+        }
+        match command {
+            cmd::CREATE | cmd::SESSION_SETUP | cmd::TREE_CONNECT => Some(status),
+            _ if status == st.user_session_deleted || status == st.network_name_deleted => {
+                Some(st.invalid_parameter)
+            }
+            _ => None,
+        }
+    }
+
     /// The earliest time a pending operation must be completed.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        self.pending_reads.iter().map(|r| r.deadline).min()
+        let reads = self.pending_reads.iter().map(|r| r.deadline);
+        let creates = self.parked.iter().map(|p| p.deadline);
+        let breaks = self.break_deadlines.iter().map(|(_, at)| *at);
+        reads.chain(creates).chain(breaks).min()
     }
 
     /// Completes the pending operations whose time is up.
     pub(crate) fn expire(&mut self, now: Instant) -> FrameOutcome {
+        self.expire_breaks(now);
         let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_reads)
             .into_iter()
             .partition(|r| r.deadline <= now);
@@ -1214,6 +1523,38 @@ impl Conn {
             frames: self.async_out.drain(..).map(|m| (0u8, m)).collect(),
             close: None,
         }
+    }
+
+    /// Refuses a response that no longer fits the frame with the `total` bytes before it. An
+    /// interim response stands for work that goes on, so it is never refused.
+    fn fit(
+        &mut self,
+        req: &Request<'_>,
+        reply: Reply,
+        total: &mut usize,
+        full: &mut bool,
+    ) -> Reply {
+        let size = HEADER_LEN
+            .saturating_add(reply.body.len())
+            .saturating_add(8);
+        let sum = total.saturating_add(size);
+        if sum <= MAX_RESPONSE_BYTES || is_error(reply.status) || reply.async_id.is_some() {
+            *total = sum;
+            return reply;
+        }
+        *full = true;
+        self.anomaly(
+            AnomalyKind::LimitReached,
+            Some(req.hdr.command),
+            "response longer than a frame",
+            &[],
+        );
+        let mut refused = Reply::err(self.persona.status.insufficient_resources);
+        refused.sign = reply.sign;
+        refused.no_sign = reply.no_sign;
+        refused.no_encrypt = reply.no_encrypt;
+        refused.close = reply.close;
+        refused
     }
 
     fn build(&mut self, req: &Request<'_>, related: bool, reply: Reply) -> Built {
@@ -1425,7 +1766,7 @@ impl Conn {
         }
         let sign = self.response_key(req.session_id, req.signed());
         let mut reply = match command {
-            cmd::LOGOFF => self.logoff(req),
+            cmd::LOGOFF => self.logoff(req).await,
             cmd::TREE_CONNECT => self.tree_connect(req),
             cmd::OPLOCK_BREAK => self.break_ack(req),
             cmd::TREE_DISCONNECT

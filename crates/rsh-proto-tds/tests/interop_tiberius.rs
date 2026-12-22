@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use common::*;
 use rsh_proto_tds::{EndReason, TdsEventKind, TdsSummary, TlsOutcome, serve_connection};
-use tiberius::{AuthMethod, Client, Config, EncryptionLevel};
+use tiberius::{AuthMethod, Client, Config, EncryptionLevel, IntoRow};
 use tokio::io::DuplexStream;
 use tokio::task::JoinHandle;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
@@ -334,4 +334,113 @@ async fn tls_required_but_no_upgrader() {
     let summary = h.await.unwrap().unwrap();
     assert!(matches!(summary.end_reason, EndReason::TlsFailed { .. }));
     assert!(matches!(&tls_outcomes(&log)[..], [TlsOutcome::Unavailable]));
+}
+
+#[tokio::test]
+async fn bulk_insert_is_decoded_and_counted() {
+    let tls = Arc::new(RustlsUpgrader::with_versions(&[], true));
+    let (s, observer) = bulk_services();
+    let s = s.with_tls(tls.clone());
+    let (client_io, server_io) = tokio::io::duplex(1 << 20);
+    let persona = Arc::new(mars_bulk_persona("alpha"));
+    let h = tokio::spawn(serve_connection(
+        server_io,
+        rsh_base::ConnInfo::for_test(),
+        persona,
+        Arc::new(s),
+        env(),
+    ));
+    let mut config = Config::new();
+    config.host("localhost");
+    config.port(1433);
+    config.authentication(AuthMethod::sql_server("sa", "alpha-pass"));
+    config.encryption(EncryptionLevel::Required);
+    config.trust_cert_ca_bundle(tls.cert_der.clone());
+    let mut client = Client::connect(config, client_io.compat_write())
+        .await
+        .expect("login");
+
+    // Enough rows to take several packets.
+    let total = 2_000u64;
+    let mut req = client.bulk_insert("t").await.expect("bulk start");
+    for i in 0..total {
+        let row = (format!("row {i}"), i as i32).into_row();
+        req.send(row).await.expect("row");
+    }
+    let done = req.finalize().await.expect("bulk end");
+    assert_eq!(done.total(), total);
+    drop(client);
+    h.await.unwrap().unwrap();
+
+    let loads = observer.loads.lock().unwrap();
+    assert_eq!(loads.len(), 1);
+    let load = &loads[0];
+    assert_eq!(load.error, None);
+    assert!(load.done);
+    assert_eq!(load.row_count, total);
+    assert!(
+        load.truncated,
+        "rows beyond the kept limit are only counted"
+    );
+    assert_eq!(load.columns.len(), 2);
+    assert_eq!(
+        load.rows[1],
+        vec![Some("row 1".to_owned()), Some("1".to_owned())]
+    );
+}
+
+/// Entra ID access tokens (the security-token library of `FEDAUTH`), as tiberius sends them.
+#[tokio::test]
+async fn access_token_login_is_captured() {
+    for (token, accepted) in [("good-token", true), ("stolen-token", false)] {
+        let tls = Arc::new(RustlsUpgrader::with_versions(&[], true));
+        let (s, log) = services();
+        let s = s.with_tls(tls.clone());
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let h = tokio::spawn(serve_connection(
+            server_io,
+            rsh_base::ConnInfo::for_test(),
+            // tiberius debug-asserts that the server's THREADID option is empty.
+            Arc::new(persona_replacing(
+                "beta",
+                "value: { random: { len: 4 } }, when: client_sent",
+                "value: { hex: \"\" }, when: client_sent",
+            )),
+            Arc::new(s),
+            env(),
+        ));
+        let mut config = Config::new();
+        config.host("localhost");
+        config.port(1433);
+        config.authentication(AuthMethod::aad_token(token));
+        config.encryption(EncryptionLevel::Required);
+        config.trust_cert_ca_bundle(tls.cert_der.clone());
+        let client = Client::connect(config, client_io.compat_write()).await;
+        match client {
+            Ok(mut c) => {
+                assert!(accepted, "{token} was accepted");
+                c.simple_query("select @@version")
+                    .await
+                    .expect("query")
+                    .into_results()
+                    .await
+                    .expect("rows");
+                drop(c);
+            }
+            Err(e) => {
+                assert!(!accepted, "{token}: {e}");
+                assert!(e.to_string().contains("token rejected"), "{e}");
+            }
+        }
+        let summary = h.await.unwrap().unwrap();
+        assert_eq!(summary.principal.is_some(), accepted);
+        assert!(log.events().iter().any(|e| matches!(
+            &e.kind,
+            TdsEventKind::Credential { credential, .. }
+                if credential.secret == rsh_base::CapturedSecret::Hash {
+                    scheme: "fedauth-security-token".into(),
+                    value: token.into(),
+                }
+        )));
+    }
 }

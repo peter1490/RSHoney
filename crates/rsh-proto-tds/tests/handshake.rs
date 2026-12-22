@@ -449,11 +449,11 @@ async fn unknown_database_version_and_packet_size_rules() {
     let (mut c, _h) = spawn(alpha(), s);
     let _ = c.prelogin(encrypt::NOT_SUP).await;
     let b = Login7Builder {
-        tds_version: 0x7100_0001,
+        tds_version: 0x7000_0000,
         ..login_as("sa", "alpha-pass", "")
     };
     let r = c.login(&b).await;
-    assert!(matches!(&r.tokens(0x7100_0001)[0], Token::Error(m) if m.number == 60111));
+    assert!(matches!(&r.tokens(0x7000_0000)[0], Token::Error(m) if m.number == 60111));
 
     // Alpha clamps the packet size; beta refuses it.
     let (s, _) = services();

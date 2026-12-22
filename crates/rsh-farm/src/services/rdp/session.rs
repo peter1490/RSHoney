@@ -638,6 +638,25 @@ impl Telemetry {
             d
         };
         let d = match event {
+            RdpExtensionEvent::AutoReconnectCookieIssued { logon_id } => {
+                let mut d = stage("auto_reconnect", "cookie_issued");
+                d.extra.insert("logon_id".into(), json!(logon_id));
+                d
+            }
+            RdpExtensionEvent::AutoReconnectChecked {
+                logon_id,
+                outcome,
+                principal,
+            } => {
+                let mut d = stage("auto_reconnect", "checked");
+                d.extra.insert("logon_id".into(), json!(logon_id));
+                d.extra.insert("outcome".into(), json!(outcome));
+                d.extra.insert(
+                    "principal".into(),
+                    json!(principal.as_deref().map(capped_str)),
+                );
+                d
+            }
             RdpExtensionEvent::StandardSecuritySelected {
                 client_methods,
                 client_ext_methods,

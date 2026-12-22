@@ -37,9 +37,9 @@ negotiate:
     - { dialect: 0x02FF, capabilities: 0x00000007, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
     - { dialect: 0x0202, capabilities: 0x00000001, max_transact_size: 65536, max_read_size: 65536, max_write_size: 65536 }
     - { dialect: 0x0210, capabilities: 0x00000007, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
-    - { dialect: 0x0300, capabilities: 0x0000002F, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
-    - { dialect: 0x0302, capabilities: 0x0000002F, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
-    - { dialect: 0x0311, capabilities: 0x0000002F, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+    - { dialect: 0x0300, capabilities: 0x00000007, echo_client_capabilities: 0x00000028, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+    - { dialect: 0x0302, capabilities: 0x00000007, echo_client_capabilities: 0x00000028, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+    - { dialect: 0x0311, capabilities: 0x00000007, echo_client_capabilities: 0x00000028, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
   selection: highest_common
   security_mode: 0x0001
   # SPNEGO negTokenInit2: NEGOEX, NTLMSSP, hint "not_defined_in_RFC4178@please_ignore".
@@ -229,6 +229,10 @@ status:
   lock_not_granted: 0xC0000055
   invalid_oplock_protocol: 0xC00000E3
   unexpected_io_error: 0xC00000E9
+  sharing_violation: 0xC0000043
+  invalid_lock_range: 0xC00001A1
+  empty_search_pattern: 0xC000000D
+  open_by_file_id: 0xC00000BB
 
 limits:
   max_frame_bytes: 8392704

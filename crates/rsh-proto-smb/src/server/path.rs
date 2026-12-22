@@ -11,7 +11,7 @@ pub(crate) enum NameError {
     NameInvalid,
     /// `.` or `..` component.
     SyntaxBad,
-    /// Named alternate data stream (not served).
+    /// Named alternate data stream (not served), or a stream type that is not data.
     StreamNotFound,
 }
 
@@ -20,8 +20,71 @@ const MAX_COMPONENT: usize = 255;
 /// Largest number of components.
 const MAX_DEPTH: usize = 128;
 
-/// Parses a `CREATE` name relative to the share root.
+/// Whether `path` names an alternate data stream (its last component is `file:stream`; a
+/// colon appears in no other parsed name).
+pub(crate) fn names_stream(path: &SmbPath) -> bool {
+    path.name().contains(':')
+}
+
+/// The file whose stream `path` names; `path` itself when it names none.
+pub(crate) fn without_stream(path: &SmbPath) -> SmbPath {
+    match path.name().split_once(':') {
+        Some((file, _)) => path.parent().join(file),
+        None => path.clone(),
+    }
+}
+
+/// Whether `name` spells out the unnamed data stream (`…::$DATA`).
+pub(crate) fn names_unnamed_stream(name: &str) -> bool {
+    let last = name.rsplit('\\').next().unwrap_or(name);
+    let tail = last.len().checked_sub(7).and_then(|at| last.get(at..));
+    tail.is_some_and(|t| t.eq_ignore_ascii_case("::$DATA"))
+}
+
+/// The stream `name`, a rename target that starts with a colon, gives the file of `path`.
+pub(crate) fn renamed_stream(path: &SmbPath, name: &str) -> Option<SmbPath> {
+    let stream = parse_stream(name.strip_prefix(':').map(|_| name)?).ok()??;
+    let file = without_stream(path);
+    Some(file.parent().join(&format!("{}:{stream}", file.name())))
+}
+
+/// The stream part of a last component, from its first colon on: `Ok(None)` for the unnamed
+/// data stream, `Ok(Some(name))` for a named one.
+fn parse_stream(spec: &str) -> Result<Option<&str>, NameError> {
+    let spec = spec.strip_prefix(':').unwrap_or(spec);
+    let (name, kind) = match spec.split_once(':') {
+        Some((name, kind)) => (name, Some(kind)),
+        None => (spec, None),
+    };
+    if kind.is_some_and(|k| k.contains(':')) {
+        return Err(NameError::NameInvalid);
+    }
+    if kind.is_some_and(|k| !k.eq_ignore_ascii_case("$DATA")) {
+        return Err(NameError::StreamNotFound);
+    }
+    if name.is_empty() {
+        // `file::$DATA` is the unnamed stream; `file:` names nothing.
+        return match kind {
+            Some(_) => Ok(None),
+            None => Err(NameError::NameInvalid),
+        };
+    }
+    // A stream name may hold what a file name may not (MS-FSCC 2.1.5.3).
+    if name.encode_utf16().count() > MAX_COMPONENT || name.contains(['\0', '\\', '/']) {
+        return Err(NameError::NameInvalid);
+    }
+    Ok(Some(name))
+}
+
+/// Parses a `CREATE` name relative to the share root, for a filesystem without alternate data
+/// streams.
 pub(crate) fn parse_create_name(name: &str) -> Result<SmbPath, NameError> {
+    parse_create_name_with(name, false)
+}
+
+/// Parses a `CREATE` name relative to the share root; with `streams`, the last component may
+/// name a data stream, which stays part of it as `file:stream`.
+pub(crate) fn parse_create_name_with(name: &str, streams: bool) -> Result<SmbPath, NameError> {
     if name.is_empty() {
         return Ok(SmbPath::root());
     }
@@ -36,13 +99,20 @@ pub(crate) fn parse_create_name(name: &str) -> Result<SmbPath, NameError> {
     let mut out = Vec::with_capacity(parts.len());
     for (i, part) in parts.iter().enumerate() {
         let mut part = *part;
+        let mut stream = None;
         if i == last
             && let Some(idx) = part.find(':')
         {
-            let (base, stream) = part.split_at(idx);
-            let stream = stream.to_ascii_uppercase();
-            if stream == "::$DATA" || stream == ":$DATA" {
+            let (base, spec) = part.split_at(idx);
+            let upper = spec.to_ascii_uppercase();
+            if upper == "::$DATA" || upper == ":$DATA" {
                 part = base;
+            } else if streams {
+                stream = parse_stream(spec)?;
+                part = base;
+                if stream.is_some() && base.is_empty() {
+                    return Err(NameError::NameInvalid);
+                }
             } else {
                 return Err(NameError::StreamNotFound);
             }
@@ -64,55 +134,164 @@ pub(crate) fn parse_create_name(name: &str) -> Result<SmbPath, NameError> {
         {
             return Err(NameError::NameInvalid);
         }
-        out.push(part.to_owned());
+        match stream {
+            Some(s) => out.push(format!("{part}:{s}")),
+            None => out.push(part.to_owned()),
+        }
     }
     Ok(SmbPath::from_components(out))
 }
 
-/// Case-insensitive Windows wildcard match (`*`, `?`, and the DOS forms `<`, `>`, `"` treated
-/// as `*`, `?` and `.`). Runs in O(len(pattern) × len(name)).
-pub(crate) fn wildcard_match(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern
-        .chars()
-        .flat_map(char::to_uppercase)
-        .map(|c| match c {
-            '<' => '*',
-            '>' => '?',
-            '"' => '.',
-            c => c,
-        })
-        .collect();
-    let n: Vec<char> = name.chars().flat_map(char::to_uppercase).collect();
-    if p.len() == 1 && p.first() == Some(&'*') {
-        return true;
-    }
-    if p == ['*', '.', '*'] {
-        return true;
-    }
-    // dp[j] = pattern[..i] matches name[..j]
-    let mut dp = vec![false; n.len() + 1];
-    dp[0] = true;
-    for pc in &p {
-        let mut next = vec![false; n.len() + 1];
-        if *pc == '*' {
-            let mut seen = false;
-            for j in 0..=n.len() {
-                seen |= dp[j];
-                next[j] = seen;
-            }
-        } else {
-            for j in 1..=n.len() {
-                next[j] = dp[j - 1] && (*pc == '?' || *pc == n[j - 1]);
-            }
+/// Most characters of a pattern that may match nothing (`<`, `>`, `"`): no name is longer, so
+/// a client that means something by them sends fewer.
+const MAX_SOFT: usize = MAX_COMPONENT;
+
+/// A search pattern (MS-FSA 2.1.4.4), prepared once for a whole directory: `*` and `?`, and
+/// the forms Windows clients send for `dir *.` or `dir a??`: `<` (anything up to and with the
+/// last period), `>` (one character, or none before a period or at the end) and `"` (a period,
+/// or nothing at the end). Checked against Samba 4.23.14.
+pub(crate) struct Pattern {
+    /// Upper case, runs of `*` collapsed.
+    chars: Vec<char>,
+    /// Characters a name must have at least; `None` when no name matches.
+    shortest: Option<usize>,
+}
+
+impl Pattern {
+    pub(crate) fn new(pattern: &str) -> Self {
+        let mut chars: Vec<char> = pattern.chars().flat_map(char::to_uppercase).collect();
+        if chars == ['*', '.', '*'] {
+            chars.truncate(1);
         }
-        dp = next;
+        chars.dedup_by(|a, b| *a == '*' && *b == '*');
+        let soft = chars
+            .iter()
+            .filter(|c| matches!(c, '<' | '>' | '"'))
+            .count();
+        let stars = chars.iter().filter(|c| **c == '*').count();
+        let shortest = (soft <= MAX_SOFT).then(|| chars.len() - soft - stars);
+        Pattern { chars, shortest }
     }
-    dp[n.len()]
+
+    /// Case-insensitive match. A pattern longer than the name costs nothing, any other one
+    /// O(len(name)²), whatever the client sent.
+    pub(crate) fn matches(&self, name: &str) -> bool {
+        if self.chars == ['*'] {
+            return true;
+        }
+        let n: Vec<char> = name.chars().flat_map(char::to_uppercase).collect();
+        if self.shortest.is_none_or(|shortest| shortest > n.len()) {
+            return false;
+        }
+        let end = n.len();
+        let after_last_dot = n.iter().rposition(|c| *c == '.').map_or(0, |i| i + 1);
+        // at[j] = the pattern so far matches name[..j]
+        let mut at = vec![false; end + 1];
+        at[0] = true;
+        for pc in &self.chars {
+            let mut next = vec![false; end + 1];
+            match pc {
+                '*' | '<' => {
+                    let mut seen = false;
+                    for j in 0..=end {
+                        // `<` that starts before the last period stops behind it.
+                        if *pc == '<' && j > 0 && j == after_last_dot + 1 {
+                            seen = at[after_last_dot];
+                        }
+                        seen |= at[j];
+                        next[j] = seen;
+                    }
+                }
+                '>' | '"' => {
+                    for j in 0..=end {
+                        let dot = n.get(j) == Some(&'.');
+                        if at[j] && (j == end || (dot && *pc == '>')) {
+                            next[j] = true;
+                            // A period that ends the name is taken with it.
+                            next[end] |= j + 1 == end;
+                        } else if at[j] && dot == (*pc == '"') {
+                            next[j + 1] = true;
+                        }
+                    }
+                }
+                _ => {
+                    for j in 1..=end {
+                        next[j] = at[j - 1] && (*pc == '?' || *pc == n[j - 1]);
+                    }
+                }
+            }
+            at = next;
+        }
+        at[end]
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    fn matches(pattern: &str, name: &str) -> bool {
+        Pattern::new(pattern).matches(name)
+    }
+
+    #[test]
+    fn a_long_pattern_costs_no_more_than_the_name() {
+        let p = Pattern::new(&"*".repeat(30_000));
+        assert_eq!(p.chars, ['*']);
+        assert!(p.matches("a"));
+        let p = Pattern::new(&"*a".repeat(15_000));
+        assert_eq!(p.shortest, Some(15_000));
+        assert!(!p.matches("aaa"));
+        assert!(matches("**a**?*", "xay") && !matches("**a**?*", "xa"));
+    }
+
+    #[test]
+    fn stream_names() {
+        let ok = |n: &str| parse_create_name_with(n, true).map(|p| p.to_string());
+        assert_eq!(ok("a\\f:s"), Ok("\\a\\f:s".to_owned()));
+        assert_eq!(ok("f:s:$data"), Ok("\\f:s".to_owned()));
+        assert_eq!(ok("f::$DATA"), Ok("\\f".to_owned()));
+        for bad in [
+            "f:",
+            "f:s:$INDEX_ALLOCATION",
+            "f:a:$DATA:x",
+            ":s",
+            "a:b\\c",
+            "f:a/b",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
+        let p = parse_create_name_with("d\\f:s", true).unwrap_or_default();
+        assert!(names_stream(&p));
+        assert!(names_unnamed_stream("d::$data") && !names_unnamed_stream("d:s:$DATA"));
+        let to = |n| renamed_stream(&p, n).map(|p| p.to_string());
+        assert_eq!(to(":t:$DATA"), Some("\\d\\f:t".to_owned()));
+        assert_eq!(to("::$DATA"), None);
+        assert_eq!(to("g"), None);
+        assert_eq!(without_stream(&p).to_string(), "\\d\\f");
+    }
+
+    proptest! {
+        /// Whatever the name, a parsed path holds no separator, no dot component, and a colon
+        /// only in a last component that names a stream.
+        #[test]
+        fn parsed_names_are_contained(name in "[a.:\\\\/$DATA*?]{0,40}|.{0,300}", streams: bool) {
+            if let Ok(path) = parse_create_name_with(&name, streams) {
+                let parts = path.components();
+                for (i, part) in parts.iter().enumerate() {
+                    prop_assert!(!part.is_empty() && part != "." && part != "..");
+                    prop_assert!(!part.contains(['\\', '/']));
+                    let last = i + 1 == parts.len();
+                    prop_assert!(!part.contains(':') || (streams && last));
+                    if let Some((file, stream)) = part.split_once(':') {
+                        prop_assert!(!file.is_empty() && !stream.is_empty());
+                        prop_assert!(!stream.contains(':') && file != "." && file != "..");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn create_names() {
@@ -139,17 +318,50 @@ mod tests {
 
     #[test]
     fn wildcards() {
-        assert!(wildcard_match("*", "anything"));
-        assert!(wildcard_match("*.*", "noext"));
-        assert!(wildcard_match("*.TXT", "notes.txt"));
-        assert!(!wildcard_match("*.txt", "notes.doc"));
-        assert!(wildcard_match("n?tes.*", "Notes.docx"));
-        assert!(wildcard_match("budget", "BUDGET"));
-        assert!(!wildcard_match("budget", "budget2"));
-        assert!(wildcard_match("<.xlsx", "q3.xlsx"));
-        assert!(!wildcard_match("", "x"));
+        assert!(matches("*", "anything"));
+        assert!(matches("*.*", "noext"));
+        assert!(matches("*.TXT", "notes.txt"));
+        assert!(!matches("*.txt", "notes.doc"));
+        assert!(matches("n?tes.*", "Notes.docx"));
+        assert!(matches("budget", "BUDGET"));
+        assert!(!matches("budget", "budget2"));
+        assert!(matches("<.xlsx", "q3.xlsx"));
+        // What Samba 4.23.14 lists for these patterns (its 8.3 names left aside).
+        let names = [
+            "a",
+            "ab",
+            "abc.txt",
+            "a.b.c",
+            "noext",
+            "UPPER.TXT",
+            "x.tx",
+            "b[1].txt",
+        ];
+        for (pattern, listed) in [
+            ("<", "a ab noext"),
+            ("<.txt", "abc.txt UPPER.TXT b[1].txt"),
+            (">", "a"),
+            (">>", "a ab"),
+            (">>>", "a ab"),
+            ("\"", ""),
+            ("a\"b*", "a.b.c"),
+            ("a<c", "a.b.c"),
+            ("*\"txt", "abc.txt UPPER.TXT b[1].txt"),
+            ("x>>>", ""),
+            ("*.", ""),
+            ("???", ""),
+        ] {
+            assert_eq!(
+                matches(pattern, "."),
+                [">", ">>", ">>>", "<", "\"", "*."].contains(&pattern)
+            );
+            let found: Vec<_> = names.into_iter().filter(|n| matches(pattern, n)).collect();
+            assert_eq!(found.join(" "), listed, "{pattern}");
+        }
+        assert!(!matches(&">".repeat(MAX_SOFT + 1), "a"));
+        assert!(!matches("", "x"));
         // Pathological pattern stays polynomial.
         let p = "*a".repeat(100);
-        assert!(!wildcard_match(&p, &"a".repeat(99)));
+        assert!(!matches(&p, &"a".repeat(99)));
     }
 }

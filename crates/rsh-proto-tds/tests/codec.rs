@@ -247,6 +247,37 @@ proptest! {
     }
 
     #[test]
+    fn table_named_columns_round_trip(parts in prop::collection::vec("[a-z]{1,12}", 0..5), version in prop::sample::select(vec![V74, 0x7100_0001, 0x7000_0000])) {
+        let col = ColumnDef { user_type: 0, flags: 9, type_info: TypeInfo::LongLen { ty: code::NTEXT, len: 64, collation: Some([9, 4, 0xD0, 0, 0x34]) }, table_name: Some(parts.clone()), name: "c".into() };
+        let mut w = TokenWriter::new(version);
+        w.col_metadata(std::slice::from_ref(&col)).unwrap();
+        let d = decode_stream(&w.into_bytes(), version, 4);
+        prop_assert_eq!(d.error, None);
+        // Before 7.2 there is one string only.
+        let expected = if version >= 0x7200_0000 || parts.is_empty() { parts } else { vec![parts.join(".")] };
+        match &d.tokens[..] {
+            [Token::ColMetadata { columns: Some(cols) }] => prop_assert_eq!(cols[0].table_name.as_ref(), Some(&expected)),
+            other => prop_assert!(false, "{other:?}"),
+        }
+    }
+
+    #[test]
+    fn table_name_bytes_are_bounded_by_the_input(tail in prop::collection::vec(any::<u8>(), 0..64), version in prop::sample::select(vec![V74, 0x7100_0001])) {
+        // One image column whose table name and column name are arbitrary.
+        let mut raw = vec![0x81, 1, 0];
+        raw.extend_from_slice(if version == V74 { &[0; 4] } else { &[0; 2] });
+        raw.extend_from_slice(&[9, 0, 0x22, 16, 0, 0, 0]);
+        raw.extend_from_slice(&tail);
+        let d = decode_stream(&raw, version, 8);
+        for t in &d.tokens {
+            if let Token::ColMetadata { columns: Some(cols) } = t {
+                let chars: usize = cols.iter().filter_map(|c| c.table_name.as_ref()).flatten().map(|p| p.len()).sum();
+                prop_assert!(chars <= raw.len() * 2);
+            }
+        }
+    }
+
+    #[test]
     fn batch_round_trip(s in text()) {
         let b = parse_sql_batch(&encode_sql_batch(Some(&[]), &s), true, 4).unwrap();
         prop_assert_eq!(b.text, s);

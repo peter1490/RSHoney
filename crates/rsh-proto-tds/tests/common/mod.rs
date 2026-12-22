@@ -16,8 +16,8 @@ use rsh_proto_tds::codec::prelogin;
 use rsh_proto_tds::codec::request::encode_sql_batch;
 use rsh_proto_tds::codec::token::{Token, decode_stream};
 use rsh_proto_tds::{
-    ClassifierRules, EventLog, RecordedResponder, TdsError, TdsEvent, TdsEventKind, TdsPersona,
-    TdsServices, TdsSummary, serve_connection,
+    BulkLoad, ClassifierRules, EventLog, RecordedResponder, TdsError, TdsEvent, TdsEventKind,
+    TdsObserver, TdsPersona, TdsServices, TdsSummary, serve_connection,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
@@ -35,6 +35,112 @@ fn fixture_text(name: &str) -> String {
         "fixture {path} must carry the UNVERIFIED header"
     );
     text
+}
+
+/// The persona fixture with one piece of its text replaced.
+pub fn persona_replacing(name: &str, from: &str, to: &str) -> TdsPersona {
+    let text = fixture_text(name);
+    assert!(text.contains(from), "the fixture holds {from:?}");
+    TdsPersona::from_yaml(&text.replace(from, to)).expect("fixture persona loads")
+}
+
+/// The persona fixture with MARS offered and granted and an answer to bulk-load data.
+pub fn mars_bulk_persona(name: &str) -> TdsPersona {
+    let off = "{ token: 4, value: { hex: \"00\" }";
+    let text = fixture_text(name);
+    assert!(text.contains(off), "the fixture answers MARS off");
+    let mut text = text.replace(off, "{ token: 4, value: { hex: \"01\" }");
+    text.push_str(MARS_BULK);
+    TdsPersona::from_yaml(&text).expect("fixture persona loads")
+}
+
+const MARS_BULK: &str = r#"
+mars:
+  window: 4
+  answer_fin: true
+bulk_load:
+  response:
+    - raw:
+        hex: "fd 1000 f000 0000000000000000"
+        substitutions:
+          - { offset: 5, encoding: u64_le, value: "{rows}" }
+"#;
+
+/// The illustrative exchanges plus the statements a bulk load starts with.
+pub fn exchanges_with_bulk() -> Arc<RecordedResponder> {
+    let mut text = fixture_text("exchanges") + BULK_EXCHANGES;
+    // An answer of many packets, for the SMP window.
+    text.push_str(
+        "  - name: big\n    match: { batch: { exact: \"SELECT BIG\" } }\n    response:\n      \
+         - col_metadata:\n          columns:\n            \
+         - { name: \"v\", flags: 1, sql_type: { nvarchar: { len: 512, collation: \"0904d00034\" } } }\n",
+    );
+    for i in 0..300 {
+        text.push_str(&format!("      - row: [ \"{i:0>200}\" ]\n"));
+    }
+    text.push_str("      - done: { status: 16, curcmd: 193, rowcount: 300 }\n");
+    text.push_str(LONG_EXCHANGE);
+    Arc::new(RecordedResponder::from_yaml(&text).expect("descriptor loads"))
+}
+
+/// `text`, `ntext` and `image` columns, with and without a base table.
+const LONG_EXCHANGE: &str = r#"
+  - name: long
+    match: { batch: { exact: "SELECT LONG" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "id", flags: 8, sql_type: int4 }
+            - { name: "note", flags: 9, sql_type: { text: { len: 2147483647, collation: "0904d00034" } }, table_name: ["{database}", "dbo", "notes"] }
+            - { name: "wide", flags: 9, sql_type: { ntext: { len: 2147483646, collation: "0904d00034" } }, table_name: [notes] }
+            - { name: "blob", flags: 9, sql_type: { image: { len: 2147483647 } } }
+      - row: [ 1, "first note", "second note", "bytes" ]
+      - row: [ 2, ~, ~, ~ ]
+      - done: { status: 16, curcmd: 193, rowcount: 2 }
+"#;
+
+const BULK_EXCHANGES: &str = r#"
+  - name: bulk-metadata
+    match: { batch: { pattern: "^SELECT TOP 0 " } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "c", flags: 9, sql_type: { nvarchar: { len: 40, collation: "0904d00034" } } }
+            - { name: "n", flags: 9, sql_type: { intn: { len: 4 } } }
+      - done: { status: 16, curcmd: 193, rowcount: 0 }
+  - name: insert-bulk
+    match: { batch: { pattern: "^INSERT BULK " } }
+    response:
+      - done: { status: 0, curcmd: 240, rowcount: 0 }
+"#;
+
+/// Keeps the decoded bulk loads beside the event log.
+pub struct BulkObserver {
+    pub log: Arc<EventLog>,
+    pub loads: Mutex<Vec<BulkLoad>>,
+}
+
+impl TdsObserver for BulkObserver {
+    fn on_event(&self, conn: &ConnInfo, event: &TdsEvent) {
+        self.log.on_event(conn, event);
+    }
+
+    fn on_bulk_load(&self, _conn: &ConnInfo, load: &BulkLoad) {
+        self.loads.lock().expect("lock").push(load.clone());
+    }
+}
+
+/// Services whose observer also keeps bulk loads.
+pub fn bulk_services() -> (TdsServices, Arc<BulkObserver>) {
+    let observer = Arc::new(BulkObserver {
+        log: Arc::new(EventLog::new(10_000)),
+        loads: Mutex::new(Vec::new()),
+    });
+    let s = TdsServices::new(rules())
+        .with_observer(observer.clone())
+        .with_auth_policy(Arc::new(TestAuth))
+        .with_responder(exchanges_with_bulk());
+    (s, observer)
 }
 
 /// Loads `tests/fixtures/illustrative-<name>.yaml` as a persona.

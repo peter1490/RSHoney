@@ -9,19 +9,26 @@
 //! pipes, RPC services and events are those of SMB2; only what SMB1 alone has comes from
 //! `smb1.fallback.legacy.files`.
 
+mod paths;
+mod trans;
+
+use trans::Kind as TransKind;
+pub(in crate::server) use trans::Pending;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{FLAGS2_UNICODE, error_reply, smb1_header};
 use crate::events::{AnomalyKind, SessionPrincipal, SmbEvent};
-use crate::fs::{FileMeta, SmbFilesystem, SmbPath};
+use crate::fs::{FileMeta, SmbFilesystem, SmbPath, StreamInfo};
 use crate::persona::{ShareKind, Smb1FilesPersona, Smb1Legacy};
-use crate::server::file::access;
-use crate::server::path::{NameError, parse_create_name, wildcard_match};
+use crate::server::file::{access, range_is_valid, stream_list};
+use crate::server::path::{NameError, Pattern, parse_create_name};
 use crate::server::{Conn, Request, Session, Target, nt};
 use crate::smb2::info::{self, FileInfoCtx, file_class, fs_class};
 use crate::smb2::{Header, cmd, msg};
 use crate::wire::{Put, Reader, le_u16, le_u32, sub, utf16le};
+use trans::TransReq;
 
 const SMB1_CLOSE: u8 = 0x04;
 const SMB1_TRANSACTION: u8 = 0x25;
@@ -31,12 +38,13 @@ const SMB1_TRANSACTION2: u8 = 0x32;
 const SMB1_FIND_CLOSE2: u8 = 0x34;
 const SMB1_NT_CREATE_ANDX: u8 = 0xA2;
 
-const TRANS_TRANSACT_NMPIPE: u16 = 0x0026;
 const TRANS2_FIND_FIRST2: u16 = 0x0001;
 const TRANS2_FIND_NEXT2: u16 = 0x0002;
 const TRANS2_QUERY_FS_INFORMATION: u16 = 0x0003;
 const TRANS2_QUERY_PATH_INFORMATION: u16 = 0x0005;
 const TRANS2_QUERY_FILE_INFORMATION: u16 = 0x0007;
+const TRANS2_SET_PATH_INFORMATION: u16 = 0x0006;
+const TRANS2_SET_FILE_INFORMATION: u16 = 0x0008;
 
 /// `TRANS2_FIND_FIRST2` / `FIND_NEXT2` flags.
 const FIND_CLOSE_AFTER_REQUEST: u16 = 0x0001;
@@ -74,22 +82,13 @@ struct TreeRef {
     fs: Option<Arc<dyn SmbFilesystem>>,
 }
 
-/// One `TRANSACTION` / `TRANSACTION2` request carried whole in its primary message.
-struct TransReq<'a> {
-    max_data: u16,
-    setup: Vec<u16>,
-    params: &'a [u8],
-    data: &'a [u8],
-    /// Parameters and data are all in this message (no secondary requests follow).
-    complete: bool,
-}
-
 /// Common context of one `TRANSACTION2` subcommand.
 struct T2<'a> {
     p: &'a [u8],
     f: &'a Smb1FilesPersona,
     t: &'a TreeRef,
     params: &'a [u8],
+    data: &'a [u8],
     /// Largest data block of the response.
     budget: usize,
     unicode: bool,
@@ -209,40 +208,6 @@ fn relative(name: &str) -> &str {
     name.trim_start_matches(['\\', '/'])
 }
 
-fn parse_trans(p: &[u8]) -> Option<TransReq<'_>> {
-    let mut r = Reader::new(p);
-    r.skip(32)?;
-    let wc = usize::from(r.u8()?);
-    let total_param = usize::from(r.u16()?);
-    let total_data = usize::from(r.u16()?);
-    let _max_param = r.u16()?;
-    let max_data = r.u16()?;
-    let _max_setup = r.u8()?;
-    r.skip(1 + 2 + 4 + 2)?;
-    let pc = usize::from(r.u16()?);
-    let po = usize::from(r.u16()?);
-    let dc = usize::from(r.u16()?);
-    let dof = usize::from(r.u16()?);
-    let sc = r.u8()?;
-    r.skip(1)?;
-    if wc != 14 + usize::from(sc) {
-        return None;
-    }
-    let mut setup = Vec::with_capacity(usize::from(sc));
-    for _ in 0..sc {
-        setup.push(r.u16()?);
-    }
-    let params = if pc == 0 { &[][..] } else { sub(p, po, pc)? };
-    let data = if dc == 0 { &[][..] } else { sub(p, dof, dc)? };
-    Some(TransReq {
-        max_data,
-        setup,
-        params,
-        data,
-        complete: total_param == pc && total_data == dc,
-    })
-}
-
 /// Packs directory entries from `start`: the data block, the entries packed and the offset of
 /// the last entry's file name (`LastNameOffset`).
 fn pack_entries(
@@ -277,6 +242,15 @@ fn pack_entries(
         n += 1;
     }
     (buf, n, last.map_or(0, |ls| ls.saturating_add(fixed)))
+}
+
+/// A response as frames: none for an empty one (a request that gets no response yet).
+fn frames_of(reply: Vec<u8>) -> super::FrameOutcome {
+    if reply.is_empty() {
+        super::FrameOutcome::default()
+    } else {
+        super::single(reply)
+    }
 }
 
 /// A `TRANSACTION` / `TRANSACTION2` response with no setup words.
@@ -338,15 +312,20 @@ fn fit(encoded: (Vec<u8>, usize), budget: usize, too_small: u32) -> Result<(u32,
 }
 
 impl Conn {
-    /// Serves an SMB1 file or pipe command; `None` for any other command.
+    /// Serves the file or pipe command whose `WordCount` is at `at`; `None` for any other
+    /// command.
     pub(super) async fn legacy_file_command(
         &mut self,
         p: &[u8],
+        at: usize,
         command: u8,
         l: &Smb1Legacy,
         f: &Smb1FilesPersona,
     ) -> Option<super::FrameOutcome> {
-        if !matches!(
+        // A secondary request only ever is a message of its own.
+        let secondary =
+            TransKind::of_secondary(command).filter(|_| at == 32 && f.max_transaction_bytes > 0);
+        let served = matches!(
             command,
             SMB1_CLOSE
                 | SMB1_TRANSACTION
@@ -355,23 +334,39 @@ impl Conn {
                 | SMB1_TRANSACTION2
                 | SMB1_FIND_CLOSE2
                 | SMB1_NT_CREATE_ANDX
-        ) {
+                | paths::SMB1_CREATE_DIRECTORY
+                | paths::SMB1_DELETE_DIRECTORY
+                | paths::SMB1_FLUSH
+                | paths::SMB1_DELETE
+                | paths::SMB1_RENAME
+                | paths::SMB1_QUERY_INFORMATION
+                | paths::SMB1_CHECK_DIRECTORY
+        ) || (command == trans::SMB1_NT_TRANSACT && f.nt_transact)
+            || (command == trans::SMB1_LOCKING_ANDX && f.locking)
+            || secondary.is_some();
+        if !served {
             return None;
+        }
+        // Its tree is looked at when the transaction is whole.
+        if let Some(kind) = secondary {
+            let reply = self.legacy_secondary(kind, p, l, f).await;
+            return Some(frames_of(reply));
         }
         let t = match self.legacy_tree_ref(p, l) {
             Ok(t) => t,
             Err(status) => return Some(super::single(error_reply(p, command, status, l))),
         };
-        let reply = match command {
-            SMB1_NT_CREATE_ANDX => self.legacy_nt_create(p, l, f, &t).await,
-            SMB1_READ_ANDX => self.legacy_read(p, l, f, &t).await,
-            SMB1_WRITE_ANDX => self.legacy_write(p, l, f, &t).await,
-            SMB1_CLOSE => self.legacy_close(p, l, f, &t).await,
-            SMB1_TRANSACTION => self.legacy_trans(p, l, f, &t),
-            SMB1_TRANSACTION2 => self.legacy_trans2(p, l, f, &t).await,
-            _ => self.legacy_find_close(p, l, f, &t),
+        let reply = match (TransKind::of_primary(command), command) {
+            (Some(kind), _) => self.legacy_primary(kind, p, at, l, f, &t).await,
+            (None, SMB1_NT_CREATE_ANDX) => self.legacy_nt_create(p, at, l, f, &t).await,
+            (None, SMB1_READ_ANDX) => self.legacy_read(p, at, l, f, &t).await,
+            (None, SMB1_WRITE_ANDX) => self.legacy_write(p, at, l, f, &t).await,
+            (None, SMB1_CLOSE) => self.legacy_close(p, at, l, f, &t).await,
+            (None, SMB1_FIND_CLOSE2) => self.legacy_find_close(p, at, l, f, &t),
+            (None, trans::SMB1_LOCKING_ANDX) => self.legacy_locking(p, at, l, f, &t),
+            (None, _) => self.legacy_path_command(p, at, command, l, f, &t).await,
         };
-        Some(super::single(reply))
+        Some(frames_of(reply))
     }
 
     /// Makes the SMB1 session known to the shared open and pipe code (its principal decides
@@ -403,8 +398,14 @@ impl Conn {
             return;
         };
         match tid {
-            Some(t) => s.searches.retain(|x| x.tid != t),
-            None => s.searches.clear(),
+            Some(t) => {
+                s.searches.retain(|x| x.tid != t);
+                s.pending.retain(|x| x.tid() != t);
+            }
+            None => {
+                s.searches.clear();
+                s.pending.clear();
+            }
         }
         let fids = std::mem::take(&mut s.fids);
         let (gone, kept): (Vec<_>, Vec<_>) = fids.into_iter().partition(|(_, v)| {
@@ -517,10 +518,11 @@ impl Conn {
         }
     }
 
-    /// `NT_CREATE_ANDX` (MS-CIFS 2.2.4.64). A chained command is not executed.
+    /// `NT_CREATE_ANDX` (MS-CIFS 2.2.4.64).
     async fn legacy_nt_create(
         &mut self,
         p: &[u8],
+        at: usize,
         l: &Smb1Legacy,
         f: &Smb1FilesPersona,
         t: &TreeRef,
@@ -530,7 +532,7 @@ impl Conn {
         let unicode = le_u16(p, 10).unwrap_or(0) & FLAGS2_UNICODE != 0;
         let mut r = Reader::new(p);
         let parsed = (|| {
-            r.skip(32)?;
+            r.skip(at)?;
             if r.u8()? != 24 {
                 return None;
             }
@@ -578,7 +580,7 @@ impl Conn {
             );
             return err(st.invalid_parameter);
         };
-        if andx != 0xFF {
+        if andx != 0xFF && !l.andx_chains {
             self.anomaly(
                 AnomalyKind::UnexpectedSmb1,
                 None,
@@ -708,6 +710,7 @@ impl Conn {
     async fn legacy_read(
         &mut self,
         p: &[u8],
+        at: usize,
         l: &Smb1Legacy,
         f: &Smb1FilesPersona,
         t: &TreeRef,
@@ -716,7 +719,7 @@ impl Conn {
         let err = |status: u32| error_reply(p, SMB1_READ_ANDX, status, l);
         let mut r = Reader::new(p);
         let parsed = (|| {
-            r.skip(32)?;
+            r.skip(at)?;
             let wc = r.u8()?;
             if wc != 10 && wc != 12 {
                 return None;
@@ -741,7 +744,7 @@ impl Conn {
         let Some(o) = self.opens.get(&v) else {
             return err(f.bad_fid_status);
         };
-        if o.granted & access::FILE_READ_DATA == 0 {
+        if o.granted & (access::FILE_READ_DATA | access::FILE_EXECUTE) == 0 {
             return err(st.access_denied);
         }
         let (status, data, available) = match &o.target {
@@ -763,19 +766,30 @@ impl Conn {
                     None => (nt::SUCCESS, Vec::new(), 0),
                 },
             },
-            Target::File { path, fs, meta, .. } => {
+            Target::File {
+                path,
+                fs,
+                meta,
+                handle,
+                ..
+            } => {
                 if meta.is_directory {
                     return err(st.invalid_device_request);
+                }
+                let open = handle.id;
+                if !range_is_valid(offset, want) {
+                    return err(st.invalid_parameter);
                 }
                 let (path, fs) = (path.clone(), fs.clone());
                 let (session_id, share) = (o.session_id, o.share_name.clone());
                 let length = u32::try_from(want).unwrap_or(u32::MAX);
-                let d = match fs.read(&path, offset, length).await {
+                let d = match fs.read_open(open, &path, offset, length).await {
                     Ok(d) => d.get(..d.len().min(want)).unwrap_or(&[]).to_vec(),
                     Err(e) => return err(self.fs_status(&e)),
                 };
                 let n = d.len() as u64;
                 self.emit(SmbEvent::FileRead {
+                    open,
                     session_id,
                     share,
                     path: path.to_string(),
@@ -822,6 +836,7 @@ impl Conn {
     async fn legacy_write(
         &mut self,
         p: &[u8],
+        at: usize,
         l: &Smb1Legacy,
         f: &Smb1FilesPersona,
         t: &TreeRef,
@@ -830,7 +845,7 @@ impl Conn {
         let err = |status: u32| error_reply(p, SMB1_WRITE_ANDX, status, l);
         let mut r = Reader::new(p);
         let parsed = (|| {
-            r.skip(32)?;
+            r.skip(at)?;
             let wc = r.u8()?;
             if wc != 12 && wc != 14 {
                 return None;
@@ -861,25 +876,35 @@ impl Conn {
                 self.pipe_write(v, data);
                 0
             }
-            Target::File { path, fs, meta, .. } => {
-                let (path, fs, is_dir) = (path.clone(), fs.clone(), meta.is_directory);
+            Target::File {
+                path,
+                fs,
+                meta,
+                handle,
+                ..
+            } => {
+                let (path, fs, is_dir, open) =
+                    (path.clone(), fs.clone(), meta.is_directory, handle.id);
                 let (session_id, share, share_index, granted) =
                     (o.session_id, o.share_name.clone(), o.share_index, o.granted);
                 let status = if is_dir {
                     st.invalid_device_request
                 } else if granted & (access::FILE_WRITE_DATA | access::FILE_APPEND_DATA) == 0 {
                     st.access_denied
+                } else if !range_is_valid(offset, data.len()) {
+                    st.invalid_parameter
                 } else if !self.share_writable(share_index, &fs) {
                     st.write_refused
                 } else {
                     let now = self.now_filetime();
-                    match fs.write(&path, offset, data, now).await {
+                    match fs.write_open(open, &path, offset, data, now).await {
                         Ok(_) => nt::SUCCESS,
                         Err(e) => self.fs_status(&e),
                     }
                 };
                 let bounded = self.bounded(data);
                 self.emit(SmbEvent::FileWrite {
+                    open,
                     session_id,
                     share,
                     path: path.to_string(),
@@ -919,12 +944,13 @@ impl Conn {
     async fn legacy_close(
         &mut self,
         p: &[u8],
+        at: usize,
         l: &Smb1Legacy,
         f: &Smb1FilesPersona,
         t: &TreeRef,
     ) -> Vec<u8> {
         let st = self.persona.status;
-        let fid = (le_u16(p, 33)).filter(|_| p.get(32) == Some(&3));
+        let fid = le_u16(p, at.saturating_add(1)).filter(|_| p.get(at) == Some(&3));
         let Some(fid) = fid else {
             self.anomaly(AnomalyKind::MalformedRequest, None, "SMB1 CLOSE", p);
             return error_reply(p, SMB1_CLOSE, st.invalid_parameter, l);
@@ -943,12 +969,13 @@ impl Conn {
     fn legacy_find_close(
         &mut self,
         p: &[u8],
+        at: usize,
         l: &Smb1Legacy,
         f: &Smb1FilesPersona,
         t: &TreeRef,
     ) -> Vec<u8> {
         let st = self.persona.status;
-        let sid = (le_u16(p, 33)).filter(|_| p.get(32) == Some(&1));
+        let sid = le_u16(p, at.saturating_add(1)).filter(|_| p.get(at) == Some(&1));
         let Some(sid) = sid else {
             self.anomaly(AnomalyKind::MalformedRequest, None, "SMB1 FIND_CLOSE2", p);
             return error_reply(p, SMB1_FIND_CLOSE2, st.invalid_parameter, l);
@@ -966,75 +993,21 @@ impl Conn {
         error_reply(p, SMB1_FIND_CLOSE2, status, l)
     }
 
-    /// `TRANSACTION` with `TRANS_TRANSACT_NMPIPE` (MS-CIFS 2.2.5.6, 3.3.5.57.7): the data is
-    /// written to the pipe and the reply read back, up to `MaxDataCount`.
-    fn legacy_trans(
-        &mut self,
-        p: &[u8],
-        l: &Smb1Legacy,
-        f: &Smb1FilesPersona,
-        t: &TreeRef,
-    ) -> Vec<u8> {
-        let st = self.persona.status;
-        let err = |status: u32| error_reply(p, SMB1_TRANSACTION, status, l);
-        let Some(tr) = parse_trans(p) else {
-            self.anomaly(AnomalyKind::MalformedRequest, None, "SMB1 TRANSACTION", p);
-            return err(st.invalid_parameter);
-        };
-        let sub = tr.setup.first().copied().unwrap_or(0);
-        if !tr.complete || sub != TRANS_TRANSACT_NMPIPE || tr.setup.len() != 2 {
-            self.anomaly(
-                AnomalyKind::UnexpectedSmb1,
-                None,
-                format!(
-                    "TRANSACTION subcommand {sub:#06x} not served (complete: {})",
-                    tr.complete
-                ),
-                p,
-            );
-            return err(f.unsupported_transaction_status);
-        }
-        let fid = tr.setup.get(1).copied().unwrap_or(0);
-        let Some(v) = self.legacy_fid(fid, t) else {
-            return err(f.bad_fid_status);
-        };
-        if !matches!(
-            self.opens.get(&v).map(|o| &o.target),
-            Some(Target::Pipe { .. })
-        ) {
-            return err(st.invalid_parameter);
-        }
-        self.pipe_write(v, tr.data);
-        let budget = (l.max_buffer_size as usize)
-            .saturating_sub(RESPONSE_OVERHEAD)
-            .min(usize::from(tr.max_data));
-        let (status, data) = match self.pipe_read(v, budget) {
-            Some((d, true)) => (nt::BUFFER_OVERFLOW, d),
-            Some((d, false)) => (nt::SUCCESS, d),
-            None => (nt::SUCCESS, Vec::new()),
-        };
-        trans_response(p, SMB1_TRANSACTION, status, l, f, &[], &data)
-    }
-
     /// `TRANSACTION2` subcommands.
     async fn legacy_trans2(
         &mut self,
         p: &[u8],
+        tr: &TransReq<'_>,
         l: &Smb1Legacy,
         f: &Smb1FilesPersona,
         t: &TreeRef,
     ) -> Vec<u8> {
-        let st = self.persona.status;
-        let Some(tr) = parse_trans(p) else {
-            self.anomaly(AnomalyKind::MalformedRequest, None, "SMB1 TRANSACTION2", p);
-            return error_reply(p, SMB1_TRANSACTION2, st.invalid_parameter, l);
-        };
         let sub = tr.setup.first().copied().unwrap_or(0);
-        if !tr.complete || tr.setup.len() != 1 {
+        if tr.setup.len() != 1 {
             self.anomaly(
                 AnomalyKind::UnexpectedSmb1,
                 None,
-                format!("TRANSACTION2 {sub:#06x} split or with extra setup words"),
+                format!("TRANSACTION2 {sub:#06x} with extra setup words"),
                 p,
             );
             return error_reply(p, SMB1_TRANSACTION2, f.unsupported_transaction_status, l);
@@ -1044,9 +1017,10 @@ impl Conn {
             f,
             t,
             params: tr.params,
+            data: tr.data,
             budget: (l.max_buffer_size as usize)
                 .saturating_sub(RESPONSE_OVERHEAD)
-                .min(usize::from(tr.max_data)),
+                .min(tr.max_data),
             unicode: le_u16(p, 10).unwrap_or(0) & FLAGS2_UNICODE != 0,
             passthru: l.capabilities & CAP_INFOLEVEL_PASSTHRU != 0,
         };
@@ -1056,6 +1030,8 @@ impl Conn {
             TRANS2_QUERY_FS_INFORMATION => self.t2_query_fs(&c),
             TRANS2_QUERY_PATH_INFORMATION => self.t2_query_path(&c).await,
             TRANS2_QUERY_FILE_INFORMATION => self.t2_query_file(&c).await,
+            TRANS2_SET_PATH_INFORMATION => self.t2_set_path(&c).await,
+            TRANS2_SET_FILE_INFORMATION => self.t2_set_file(&c).await,
             other => {
                 self.anomaly(
                     AnomalyKind::UnexpectedSmb1,
@@ -1156,7 +1132,8 @@ impl Conn {
             entries.push(("..".to_owned(), parent));
         }
         entries.extend(listed.into_iter().map(|m| (m.name.clone(), m)));
-        entries.retain(|(n, _)| wildcard_match(&pattern, n));
+        let wanted = Pattern::new(&pattern);
+        entries.retain(|(n, _)| wanted.matches(n));
         let max_entries = usize::from(count.min(c.f.max_search_entries));
         let (data, n, last_name) = pack_entries(
             class,
@@ -1358,6 +1335,7 @@ impl Conn {
         meta: &FileMeta,
         path: &SmbPath,
         granted: u32,
+        streams: &[StreamInfo],
     ) -> Result<(u32, Vec<u8>, Vec<u8>), u32> {
         let p = self.persona.clone();
         let st = p.status;
@@ -1369,6 +1347,7 @@ impl Conn {
             mode: p.files.mode,
             alignment: p.files.alignment_requirement,
             stream_name: &p.files.default_stream_name,
+            streams,
             delete_pending: false,
         };
         let name_info = || {
@@ -1449,7 +1428,13 @@ impl Conn {
             }
         };
         let meta = fs.stat(&path).await.map_err(|e| self.fs_status(&e))?;
-        self.t2_file_info(c, level, &meta, &path, c.t.maximal)
+        let mut streams = Vec::new();
+        if level.class() == file_class::STREAM && fs.has_streams() {
+            let limit = self.persona.limits.max_directory_entries as usize;
+            let listed = stream_list(&fs, &path, limit).await;
+            streams = listed.map_err(|e| self.fs_status(&e))?.1;
+        }
+        self.t2_file_info(c, level, &meta, &path, c.t.maximal, &streams)
     }
 
     /// `TRANS2_QUERY_FILE_INFORMATION` (MS-CIFS 2.2.6.8) on an open `FID`.
@@ -1471,10 +1456,18 @@ impl Conn {
             return Err(c.f.bad_fid_status);
         };
         let granted = o.granted;
+        let mut filesystem = None;
         let (path, meta) = match &o.target {
-            Target::File { path, meta, fs, .. } => {
+            Target::File {
+                path,
+                meta,
+                fs,
+                handle,
+                ..
+            } => {
                 let (path, meta, fs) = (path.clone(), meta.clone(), fs.clone());
-                let fresh = fs.stat(&path).await.unwrap_or(meta);
+                let fresh = fs.stat_open(handle.id, &path).await.unwrap_or(meta);
+                filesystem = Some(fs);
                 (path, fresh)
             }
             Target::Pipe { name, .. } => {
@@ -1499,6 +1492,16 @@ impl Conn {
                 )
             }
         };
-        self.t2_file_info(c, level, &meta, &path, granted)
+        let mut unnamed = None;
+        let mut streams = Vec::new();
+        if level.class() == file_class::STREAM
+            && let Some(fs) = filesystem.filter(|f| f.has_streams())
+        {
+            let limit = self.persona.limits.max_directory_entries as usize;
+            let listed = stream_list(&fs, &path, limit).await;
+            (unnamed, streams) = listed.map_err(|e| self.fs_status(&e))?;
+        }
+        let meta = unnamed.unwrap_or(meta);
+        self.t2_file_info(c, level, &meta, &path, granted, &streams)
     }
 }

@@ -65,6 +65,8 @@ pub(crate) struct RpcCaller<'a> {
     pub(crate) share_uses: Vec<(String, u32)>,
     /// Kind of the session the pipe was opened on.
     pub(crate) kind: crate::events::SessionKind,
+    /// User name that session authenticated with.
+    pub(crate) user: Option<String>,
 }
 
 impl RpcCaller<'_> {
@@ -1264,6 +1266,7 @@ pub(crate) mod tests {
             home: None,
             share_uses: Vec::new(),
             kind: crate::events::SessionKind::Authenticated,
+            user: None,
         };
         let mut pipe = RpcPipe::new(index);
         let notes = pipe.write(&pipe_p, &bind_pdu(&pipe_p.interfaces[0], 1), &mut caller);
@@ -1341,6 +1344,7 @@ pub(crate) mod tests {
             home: None,
             share_uses: Vec::new(),
             kind: crate::events::SessionKind::Authenticated,
+            user: None,
         };
         let mut pipe = RpcPipe::new(0);
         let notes = pipe.write(

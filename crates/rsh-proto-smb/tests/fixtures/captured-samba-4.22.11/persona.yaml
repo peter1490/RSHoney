@@ -1,7 +1,8 @@
 # SMB persona of the lab reference `samba-4.22.11`: Samba 4.22.11 smbd as packaged by Debian 13
 # (2:4.22.11+dfsg-0+deb13u1), standalone file server NWT-FS01 of the fictional Northwind Trading.
 #
-# Every value below was observed on the reference; PROVENANCE.md (same directory) says where.
+# Meant to be the values of the reference, but no capture record is kept: treat them as
+# UNVERIFIED. PROVENANCE.md (same directory) says what is known about each part.
 # Values that are not observable on this product (SMB1 is disabled) are marked "not observable".
 
 identity:

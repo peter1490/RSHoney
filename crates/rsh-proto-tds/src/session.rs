@@ -99,6 +99,8 @@ pub(crate) struct Session {
     rpcs: u32,
     misses: u32,
     messages: u64,
+    /// The pre-login answer offered MARS.
+    mars_offered: bool,
     /// SMP state once the client multiplexes (MARS).
     mars: Option<Mars>,
     /// SMP session of the message being answered.
@@ -460,6 +462,7 @@ impl Session {
             rpcs: 0,
             misses: 0,
             messages: 0,
+            mars_offered: false,
             mars: None,
             mars_sid: None,
             wire,
@@ -568,7 +571,7 @@ impl Session {
     }
 
     async fn read_message(&mut self, phase: Phase) -> Flow<Message> {
-        if self.logged_in && self.persona.mars.is_some() {
+        if self.logged_in && self.mars_offered && self.persona.mars.is_some() {
             if self.mars.is_none() {
                 let (deadline, what) = self.deadline(phase);
                 let sd = self.shutdown_fn();
@@ -913,7 +916,7 @@ impl Session {
     async fn strict_upgrade(&mut self) -> Flow<()> {
         let leftover = self.wire.take_buffered();
         let io: rsh_base::BoxedIo = Box::new(PrefixedIo::new(leftover, self.shared.clone()));
-        let summary = self.do_upgrade(io).await?;
+        let summary = self.do_upgrade(io, true).await?;
         self.emit(TdsEventKind::Tls(TlsOutcome::Upgraded {
             tls: summary,
             stage: "strict".into(),
@@ -921,9 +924,14 @@ impl Session {
         Ok(())
     }
 
-    async fn do_upgrade(&mut self, io: rsh_base::BoxedIo) -> Flow<TlsSummary> {
+    async fn do_upgrade(&mut self, io: rsh_base::BoxedIo, strict: bool) -> Flow<TlsSummary> {
         let handler = self.handler.clone();
-        let Some(up) = handler.tls_upgrader() else {
+        let upgrader = if strict {
+            handler.strict_tls_upgrader()
+        } else {
+            handler.tls_upgrader()
+        };
+        let Some(up) = upgrader else {
             self.emit(TdsEventKind::Tls(TlsOutcome::Unavailable));
             return Err(EndReason::TlsFailed {
                 error: "no TLS upgrader".into(),
@@ -967,7 +975,7 @@ impl Session {
             self.persona.limits.max_packet_len,
             t.accept_raw_records,
         );
-        let summary = self.do_upgrade(Box::new(adapter)).await?;
+        let summary = self.do_upgrade(Box::new(adapter), false).await?;
         ctl.finish_handshake();
         self.in_band_tls = true;
         self.emit(TdsEventKind::Tls(TlsOutcome::Upgraded {
@@ -1028,6 +1036,9 @@ impl Session {
             };
             options.push((item.token, value));
         }
+        self.mars_offered = options
+            .iter()
+            .any(|(token, value)| *token == prelogin::option::MARS && value.first() == Some(&1));
         let payload = prelogin::encode(&options).map_err(|e| EndReason::Internal {
             error: e.to_string(),
         })?;
@@ -1840,6 +1851,7 @@ impl Session {
             None
         };
         let mut misses: Vec<MissRequest> = Vec::new();
+        let mut full = false;
         for call in &req.calls {
             let proc = call.proc.display_name();
             let statement = statement_of(call);
@@ -1893,7 +1905,15 @@ impl Session {
                     .collect(),
                 complete: call.complete,
             });
-            if relayed_first.is_some() {
+            if relayed_first.is_some() || full {
+                continue;
+            }
+            if out.len() >= self.persona.limits.max_answer_bytes {
+                full = true;
+                self.anomaly(
+                    AnomalyKind::LimitReached,
+                    "RPC answer over the limit: further calls are not answered",
+                );
                 continue;
             }
             let ans = self

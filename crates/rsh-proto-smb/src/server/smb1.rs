@@ -1,7 +1,9 @@
 //! NetBIOS session requests and SMB1: the multi-protocol negotiate upgrade to SMB2, refusal, or
 //! a legacy `NT LM 0.12` negotiate and session setup that exposes the native OS strings.
 
+mod chain;
 mod files;
+mod sign;
 
 use std::sync::Arc;
 
@@ -24,6 +26,10 @@ const SMB1_LOGOFF_ANDX: u8 = 0x74;
 const SMB1_ECHO: u8 = 0x2B;
 const SMB1_TREE_DISCONNECT: u8 = 0x71;
 const SMB1_TREE_CONNECT_ANDX: u8 = 0x75;
+const SMB1_NT_CANCEL: u8 = 0xA4;
+/// `NEGOTIATE_SECURITY_SIGNATURES_ENABLED` and `..._REQUIRED` of `SecurityMode`.
+const SIGNATURES_ENABLED: u8 = 0x04;
+const SIGNATURES_REQUIRED: u8 = 0x08;
 /// `TREE_CONNECT_ANDX_EXTENDED_RESPONSE`.
 const TREE_EXTENDED_RESPONSE: u16 = 0x0008;
 /// `SMB_FLAGS2_UNICODE`.
@@ -50,6 +56,12 @@ pub(crate) struct LegacyState {
     searches: Vec<files::Search>,
     /// `SID`s handed out so far.
     sid_count: u64,
+    /// Message signing, once a session activated it.
+    signing: Option<sign::Signing>,
+    /// Transactions waiting for secondary requests.
+    pending: Vec<files::Pending>,
+    /// Sequence number of the answers to the message being served, when it is signed.
+    replying: Option<u32>,
 }
 
 /// A tree connected by `TREE_CONNECT_ANDX`.
@@ -165,7 +177,7 @@ impl Conn {
             return FrameOutcome::close("SMB1 after SMB2");
         }
         if self.smb1_legacy.is_some() {
-            return self.legacy_command(p, command).await;
+            return self.legacy_message(p, command).await;
         }
         if command != SMB1_NEGOTIATE || p.len() < 35 {
             self.anomaly(
@@ -260,6 +272,7 @@ impl Conn {
                 client_security_mode: 0,
                 client_capabilities: 0,
                 signing_algo: None,
+                compression: None,
                 cipher: None,
             });
         }
@@ -316,6 +329,9 @@ impl Conn {
             fid_count: 0,
             searches: Vec::new(),
             sid_count: 0,
+            signing: None,
+            pending: Vec::new(),
+            replying: None,
         });
         FrameOutcome {
             frames: vec![(0, m)],
@@ -323,21 +339,89 @@ impl Conn {
         }
     }
 
-    async fn legacy_command(&mut self, p: &[u8], command: u8) -> FrameOutcome {
+    /// One message of a legacy session: its signature checked and its responses signed when
+    /// signing is active.
+    async fn legacy_message(&mut self, p: &[u8], command: u8) -> FrameOutcome {
+        let responses = command != SMB1_NT_CANCEL;
+        // MS-CIFS 3.3.5.2.3: `NT_CANCEL` takes one sequence number, every other request two,
+        // secondaries included; what answers a secondary is numbered with its primary.
+        let transaction = self.legacy_pending_number(p, command);
+        let checked = self
+            .smb1_legacy
+            .as_mut()
+            .and_then(|s| s.signing.as_mut())
+            .map(|s| s.check(p, responses))
+            .map(|checked| match transaction {
+                Some(number) => checked.map(|_| number).map_err(|_| number),
+                None => checked,
+            });
+        let number = match checked {
+            None => None,
+            Some(Ok(n)) => Some(n),
+            Some(Err(n)) => {
+                self.anomaly(
+                    AnomalyKind::BadSignature,
+                    None,
+                    "SMB1 signature mismatch",
+                    p,
+                );
+                let status = self.persona.status.access_denied;
+                let Some(l) = self.smb1_legacy.as_ref().map(|s| s.persona.clone()) else {
+                    return FrameOutcome::close("no SMB1 state");
+                };
+                let mut out = single(error_reply(p, command, status, &l));
+                self.legacy_sign(&mut out, n);
+                return out;
+            }
+        };
+        let Some(s) = self.smb1_legacy.as_mut() else {
+            return FrameOutcome::close("no SMB1 state");
+        };
+        s.replying = number;
+        let l = s.persona.clone();
+        let chained = l.andx_chains && chain::has_follow_on(p, command);
+        let mut out = if chained {
+            self.legacy_chain(p, command, &l).await
+        } else {
+            self.legacy_command(p, 32, command).await
+        };
+        if let Some(n) = number {
+            self.legacy_sign(&mut out, n);
+        } else if chained {
+            // A chain that set up the signing session is answered as the message that
+            // starts it, number 1.
+            self.legacy_sign(&mut out, 1);
+        }
+        out
+    }
+
+    fn legacy_sign(&self, out: &mut FrameOutcome, number: u32) {
+        if let Some(s) = self.smb1_legacy.as_ref().and_then(|s| s.signing.as_ref()) {
+            for (_, m) in &mut out.frames {
+                s.sign(m, number);
+            }
+        }
+    }
+
+    /// Serves the command whose `WordCount` is at `at` (32 unless it follows another in an
+    /// `AndX` chain).
+    async fn legacy_command(&mut self, p: &[u8], at: usize, command: u8) -> FrameOutcome {
         let Some(state) = self.smb1_legacy.as_ref() else {
             return FrameOutcome::close("no SMB1 state");
         };
         let l = state.persona.clone();
         if l.tree.is_some()
             && let Some(f) = l.files.clone()
-            && let Some(out) = self.legacy_file_command(p, command, &l, &f).await
+            && let Some(out) = self.legacy_file_command(p, at, command, &l, &f).await
         {
             return out;
         }
         match command {
-            SMB1_SESSION_SETUP_ANDX => self.legacy_session_setup(p, &l),
+            // MS-CIFS 3.3.5.52: a cancel is never answered. Nothing here waits to be canceled.
+            SMB1_NT_CANCEL => FrameOutcome::default(),
+            SMB1_SESSION_SETUP_ANDX => self.legacy_session_setup(p, at, &l),
             SMB1_ECHO if l.echo_max_count > 0 => self.legacy_echo(p, &l),
-            SMB1_TREE_CONNECT_ANDX if l.tree.is_some() => self.legacy_tree_connect(p, &l),
+            SMB1_TREE_CONNECT_ANDX if l.tree.is_some() => self.legacy_tree_connect(p, at, &l),
             SMB1_TREE_DISCONNECT if l.tree.is_some() => self.legacy_tree_disconnect(p, &l),
             SMB1_LOGOFF_ANDX => {
                 self.legacy_close_all(None);
@@ -434,9 +518,8 @@ impl Conn {
             .ok_or(t.bad_uid_status)
     }
 
-    /// `TREE_CONNECT_ANDX` against the persona's shares, with the SMB2 access rules. A chained
-    /// command is not executed.
-    fn legacy_tree_connect(&mut self, p: &[u8], l: &Smb1Legacy) -> FrameOutcome {
+    /// `TREE_CONNECT_ANDX` against the persona's shares, with the SMB2 access rules.
+    fn legacy_tree_connect(&mut self, p: &[u8], at: usize, l: &Smb1Legacy) -> FrameOutcome {
         let Some(t) = l.tree.clone() else {
             return single(error_reply(
                 p,
@@ -449,7 +532,7 @@ impl Conn {
         let req_unicode = le_u16(p, 10).unwrap_or(0) & FLAGS2_UNICODE != 0;
         let mut r = Reader::new(p);
         let parsed = (|| {
-            r.skip(32)?;
+            r.skip(at)?;
             if r.u8()? != 4 {
                 return None;
             }
@@ -636,7 +719,7 @@ impl Conn {
         single(error_reply(p, SMB1_TREE_DISCONNECT, 0, l))
     }
 
-    fn legacy_session_setup(&mut self, p: &[u8], l: &Smb1Legacy) -> FrameOutcome {
+    fn legacy_session_setup(&mut self, p: &[u8], at: usize, l: &Smb1Legacy) -> FrameOutcome {
         let st = self.persona.status;
         let error = |status: u32| {
             let mut m = smb1_header(p, SMB1_SESSION_SETUP_ANDX, status, l.flags, l.flags2, 0);
@@ -649,7 +732,7 @@ impl Conn {
         };
         let mut r = Reader::new(p);
         let parsed = (|| {
-            r.skip(32)?;
+            r.skip(at)?;
             let wc = r.u8()?;
             if wc != 12 {
                 return None;
@@ -719,7 +802,7 @@ impl Conn {
                 output,
                 credential,
                 decision,
-                ..
+                session_key,
             } => {
                 state.exchange = None;
                 let anonymous = credential.username.as_deref().is_none_or(str::is_empty);
@@ -769,6 +852,21 @@ impl Conn {
                         AuthDecision::Reject => None,
                     },
                 });
+                // Signing starts with the first authenticated session when the server
+                // requires it, or offers it and the client asks (MS-CIFS 3.3.5.43). Guest and
+                // anonymous sessions never start it.
+                let asks = le_u16(p, 10).unwrap_or(0) & sign::FLAGS2_SECURITY_SIGNATURE != 0;
+                let required = l.security_mode & SIGNATURES_REQUIRED != 0;
+                let offered = l.security_mode & SIGNATURES_ENABLED != 0;
+                let start = (outcome == AuthOutcome::Authenticated
+                    && (required || (offered && asks))
+                    && self
+                        .smb1_legacy
+                        .as_ref()
+                        .is_some_and(|s| s.signing.is_none()))
+                .then_some(session_key)
+                .flatten()
+                .map(|k| sign::Signing::new(&k));
                 self.emit(SmbEvent::Authentication {
                     session_id: u64::from(l.uid),
                     dialect: 0,
@@ -776,13 +874,23 @@ impl Conn {
                     credential,
                     decision,
                     outcome,
-                    signing: false,
+                    signing: start.is_some(),
                 });
                 match outcome {
                     AuthOutcome::Rejected => error(st.logon_failure),
                     AuthOutcome::Authenticated => {
                         let t = output.unwrap_or_default();
-                        self.legacy_session_reply(p, l, 0, 0, &t)
+                        let mut reply = self.legacy_session_reply(p, l, 0, 0, &t);
+                        // The response that starts signing is number 1.
+                        if let Some(signing) = start {
+                            for (_, m) in &mut reply.frames {
+                                signing.sign(m, 1);
+                            }
+                            if let Some(s) = self.smb1_legacy.as_mut() {
+                                s.signing = Some(signing);
+                            }
+                        }
+                        reply
                     }
                     AuthOutcome::Guest => {
                         self.legacy_session_reply(p, l, 0, l.guest_action, &accept_token)

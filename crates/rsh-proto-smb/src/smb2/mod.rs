@@ -1,5 +1,6 @@
 //! SMB2/3 wire format: header, request parsers and response builders (MS-SMB2 section 2).
 
+pub(crate) mod compress;
 pub(crate) mod info;
 pub(crate) mod msg;
 

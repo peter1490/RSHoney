@@ -7,7 +7,8 @@ use std::sync::Arc;
 use rsh_base::{AuthDecision, CapturedCredential, ConnInfo, TokenExchangeFactory};
 use serde::{Deserialize, Serialize};
 
-use crate::fs::SmbFilesystem;
+use crate::fs::{OpenId, SmbFilesystem};
+use crate::scope::CachingScope;
 
 /// How a session was established.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -55,7 +56,9 @@ pub enum AnomalyKind {
     /// SMB2 transform (encrypted) message that could not be accepted: no session or cipher
     /// for its session id, failed authentication, or a decrypted header naming another session.
     EncryptedMessage,
-    /// SMB2 compressed message: not supported.
+    /// SMB2 compressed message that could not be accepted: compression not negotiated, an
+    /// algorithm not negotiated or not supported, or data that does not decompress to an SMB2
+    /// message of the declared size.
     CompressedMessage,
     /// SMB1 after SMB2 was negotiated, or an SMB1 command this engine does not serve.
     UnexpectedSmb1,
@@ -168,6 +171,8 @@ pub enum SmbEvent {
     },
     /// `CREATE` on a disk share.
     FileOpen {
+        /// The open, as [`SmbFilesystem`](crate::SmbFilesystem) knows it.
+        open: OpenId,
         session_id: u64,
         share: String,
         path: String,
@@ -180,6 +185,8 @@ pub enum SmbEvent {
         status: u32,
     },
     FileRead {
+        /// The open, as [`SmbFilesystem`](crate::SmbFilesystem) knows it.
+        open: OpenId,
         session_id: u64,
         share: String,
         path: String,
@@ -190,6 +197,8 @@ pub enum SmbEvent {
     /// Write attempt (file or pipe excluded). `data` holds the first bytes the client sent,
     /// up to `limits.max_event_bytes`; `length` is the full length.
     FileWrite {
+        /// The open, as [`SmbFilesystem`](crate::SmbFilesystem) knows it.
+        open: OpenId,
         session_id: u64,
         share: String,
         path: String,
@@ -207,6 +216,8 @@ pub enum SmbEvent {
     },
     /// Delete, rename, truncation or attribute change.
     FileModify {
+        /// The open it was done through; `None` for a command that names a path.
+        open: Option<OpenId>,
         session_id: u64,
         share: String,
         path: String,
@@ -217,6 +228,8 @@ pub enum SmbEvent {
         status: u32,
     },
     FileClose {
+        /// The open, as [`SmbFilesystem`](crate::SmbFilesystem) knows it.
+        open: OpenId,
         session_id: u64,
         share: String,
         path: String,
@@ -355,6 +368,12 @@ pub trait SmbHandler: Send + Sync + 'static {
     fn account_exists(&self, _username: &str, _domain: Option<&str>) -> Option<bool> {
         None
     }
+
+    /// The connections whose opens conflict with this one's for oplocks and leases. Asked
+    /// once, when the connection starts; the default keeps them private to the connection.
+    fn caching_scope(&self, _conn: &ConnInfo) -> Option<Arc<CachingScope>> {
+        None
+    }
 }
 
 /// Event sink of a [`BasicHandler`].
@@ -367,6 +386,7 @@ pub struct BasicHandler {
     shares: HashMap<String, Arc<dyn SmbFilesystem>>,
     sink: EventSink,
     accounts: Option<Vec<String>>,
+    scope: Option<Arc<CachingScope>>,
 }
 
 impl fmt::Debug for BasicHandler {
@@ -385,6 +405,7 @@ impl BasicHandler {
             shares: HashMap::new(),
             sink: Arc::new(|_, _| {}),
             accounts: None,
+            scope: None,
         }
     }
 
@@ -397,6 +418,12 @@ impl BasicHandler {
     /// Sends events to `sink`.
     pub fn with_sink(mut self, sink: EventSink) -> Self {
         self.sink = sink;
+        self
+    }
+
+    /// Lets the oplocks and leases of all connections conflict within `scope`.
+    pub fn with_caching_scope(mut self, scope: Arc<CachingScope>) -> Self {
+        self.scope = Some(scope);
         self
     }
 
@@ -426,6 +453,10 @@ impl SmbHandler for BasicHandler {
         _session: &SessionPrincipal,
     ) -> Option<Arc<dyn SmbFilesystem>> {
         self.shares.get(&share.to_uppercase()).cloned()
+    }
+
+    fn caching_scope(&self, _conn: &ConnInfo) -> Option<Arc<CachingScope>> {
+        self.scope.clone()
     }
 
     fn account_exists(&self, username: &str, _domain: Option<&str>) -> Option<bool> {

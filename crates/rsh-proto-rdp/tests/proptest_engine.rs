@@ -6,15 +6,70 @@ mod common;
 use std::time::Duration;
 
 use common::*;
+use num_bigint::BigUint;
 use proptest::prelude::*;
 use rsh_proto_rdp::codec::credssp::TsRequest;
+use rsh_proto_rdp::stdsec::parse_proprietary_certificate;
 use rsh_proto_rdp::{
-    NtlmSealOptions, NtlmSessionSecurity, RdpEvent, RdpPersona, Role, SessionSecurity,
-    client_binding,
+    NtlmSealOptions, NtlmSessionSecurity, RdpEvent, RdpExtensionEvent, RdpPersona, Role,
+    SessionSecurity, client_binding,
 };
+use tokio::io::AsyncWriteExt;
 
 const NLA: &str = "illustrative-windows-server-nla";
 const TLS: &str = "illustrative-windows-server-tls";
+const STANDARD: &str = "illustrative-windows-server-standard";
+/// `ENCRYPTION_METHOD_128BIT` at level 2 and `ENCRYPTION_METHOD_FIPS` at level 4.
+const METHODS: [(u32, u32); 2] = [(0x02, 2), (0x10, 4)];
+
+/// The standard-security persona with one method, everything up to the Security Exchange, and
+/// the client's Security Exchange PDU: a client random encrypted to the persona's key.
+fn standard((method, level): (u32, u32)) -> (RdpPersona, Vec<u8>, Vec<u8>) {
+    let mut p = persona(STANDARD);
+    let ss = p.standard_security.as_mut().unwrap();
+    ss.method_preference = vec![method];
+    ss.encryption_level = level;
+    let cert = parse_proprietary_certificate(&ss.server_certificate).unwrap();
+    let modulus = BigUint::from_bytes_be(&cert.modulus_be);
+    let mut encrypted = BigUint::from_bytes_le(&[0x11; 32])
+        .modpow(&BigUint::from(cert.public_exponent), &modulus)
+        .to_bytes_le();
+    encrypted.resize(cert.modulus_be.len() + 8, 0);
+    let mut pdu = vec![0x01, 0, 0, 0]; // SEC_EXCHANGE_PKT
+    pdu.extend_from_slice(&(encrypted.len() as u32).to_le_bytes());
+    pdu.extend_from_slice(&encrypted);
+    let before = [
+        connection_request(Some("alice"), None),
+        connect_initial(0),
+        erect_domain(),
+        attach_user(),
+    ]
+    .concat();
+    (p, before, pdu)
+}
+
+/// A client PDU that claims to be protected.
+fn protected() -> impl Strategy<Value = Vec<u8>> {
+    (
+        prop_oneof![Just(0x0048u16), Just(0x0848), Just(0x0008), any::<u16>()],
+        // A well-formed FIPS header in front of arbitrary blocks, or arbitrary bytes.
+        prop_oneof![
+            (any::<u8>(), 0usize..6, bytes(16)).prop_map(|(pad, blocks, mac)| {
+                let mut b = vec![0x10, 0, 1, pad % 10];
+                b.extend(mac.into_iter().chain(std::iter::repeat(0)).take(8));
+                b.extend(std::iter::repeat_n(0x5A, blocks * 8));
+                b
+            }),
+            bytes(300),
+        ],
+    )
+        .prop_map(|(flags, body)| {
+            let mut pdu = flags.to_le_bytes().to_vec();
+            pdu.extend_from_slice(&[0, 0]);
+            pdu.extend(body);
+            pdu
+        })
+}
 
 /// Sends `prefix` then `fuzz`, optionally closes, and waits for the engine.
 fn drive(persona: RdpPersona, prefix: Vec<u8>, fuzz: Vec<u8>, close: bool) {
@@ -31,18 +86,17 @@ fn drive(persona: RdpPersona, prefix: Vec<u8>, fuzz: Vec<u8>, close: bool) {
         let began = tokio::time::Instant::now();
         c.send(&prefix).await;
         c.send(&fuzz).await;
-        let keep = if close {
-            drop(c);
-            None
-        } else {
-            Some(c)
-        };
+        // Half-close: the engine reads the end of the stream and can still send its replies,
+        // so that it gets as far as the fuzzed bytes.
+        if close {
+            c.io.shutdown().await.unwrap();
+        }
         let summary = server
             .await
             .expect("engine panicked")
             .expect("engine error");
         assert!(began.elapsed() <= limit, "took {:?}", began.elapsed());
-        drop(keep);
+        drop(c);
         let events = rec.events();
         assert!(events.len() <= 64, "{} events", events.len());
         assert_eq!(
@@ -190,6 +244,21 @@ proptest! {
     }
 
     #[test]
+    fn mutated_security_exchange(m in 0usize..2, e in edits(), cut in any::<Option<usize>>(), close in any::<bool>()) {
+        let (p, before, exchange) = standard(METHODS[m]);
+        let exchange = mutate(&exchange, &e, cut);
+        drive(p, before, send_data_request(1007, 1003, &exchange), close);
+    }
+
+    #[test]
+    fn protected_pdus(m in 0usize..2, pdus in prop::collection::vec(protected(), 1..4), close in any::<bool>()) {
+        let (p, before, exchange) = standard(METHODS[m]);
+        let prefix = [before, send_data_request(1007, 1003, &exchange)].concat();
+        let fuzz: Vec<u8> = pdus.iter().flat_map(|pdu| send_data_request(1007, 1003, pdu)).collect();
+        drive(p, prefix, fuzz, close);
+    }
+
+    #[test]
     fn after_the_ending(fuzz in bytes(512)) {
         let full = [
             tls_through_attach(),
@@ -197,5 +266,42 @@ proptest! {
         ]
         .concat();
         drive(persona(TLS), full, fuzz, false);
+    }
+}
+
+/// The fuzz above reaches the protected-PDU parsers: the Security Exchange is accepted and a
+/// wrong MAC is what ends the connection.
+#[tokio::test(start_paused = true)]
+async fn standard_security_fuzz_reaches_the_mac_check() {
+    for m in METHODS {
+        let (p, before, exchange) = standard(m);
+        let rec = Recorder::new();
+        let (mut c, server) = start(p, rec.clone());
+        let mut pdu = vec![0x48, 0, 0, 0, 0x10, 0, 1, 0];
+        pdu.extend_from_slice(&[0; 8 + 64]);
+        let all = [
+            before,
+            send_data_request(1007, 1003, &exchange),
+            send_data_request(1007, 1003, &pdu),
+        ]
+        .concat();
+        c.send(&all).await;
+        c.io.shutdown().await.unwrap();
+        server.await.unwrap().unwrap();
+        let extensions = rec.extensions();
+        assert!(
+            extensions
+                .iter()
+                .any(|e| matches!(e, RdpExtensionEvent::SecurityExchange { .. })),
+            "{m:?}: {:?}",
+            rec.events()
+        );
+        assert!(
+            extensions
+                .iter()
+                .any(|e| matches!(e, RdpExtensionEvent::MacMismatch { .. })),
+            "{m:?}: {:?}",
+            rec.events()
+        );
     }
 }

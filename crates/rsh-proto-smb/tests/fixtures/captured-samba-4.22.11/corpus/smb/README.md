@@ -13,8 +13,7 @@ Fixed client values: ClientGuid `RSHLAB_SMBCLIENT`, pre-auth salt 0x20..0x3F, NT
 10.0.20348 rev 15, NetBIOS calling name `RSHLAB-CLIENT`, no workstation or user names.
 
 Not reachable with format v1 (no response-derived values): the second SESSION_SETUP leg with the
-server's SessionId, so no completed logon, tree connect, pipe or file operation. Those are
-covered by the replay transcripts of `tests/captured_samba.rs`.
+server's SessionId, so no completed logon, tree connect, pipe or file operation.
 
 115 probes in 6 files.
 

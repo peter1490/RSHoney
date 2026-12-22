@@ -1,6 +1,7 @@
 # NTLMSSP / SPNEGO persona (rsh-proto-ntlm schema) of the lab reference `samba-4.22.11`:
-# Samba 4.22.11 smbd (Debian 13), standalone server NWT-FS01. Every value was observed in the
-# reference's CHALLENGE messages and SPNEGO answers; PROVENANCE.md (same directory) says where.
+# Samba 4.22.11 smbd (Debian 13), standalone server NWT-FS01. Meant to be the values of the
+# reference's CHALLENGE messages and SPNEGO answers, but no capture record is kept: treat them as
+# UNVERIFIED. PROVENANCE.md (same directory) says what is known.
 
 identity:
   nb_computer_name: NWT-FS01

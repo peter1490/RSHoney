@@ -16,6 +16,7 @@ use crate::codec::rdp::{ClientInfo, SecurityExchange};
 use crate::codec::rdstls::RdstlsRequestSummary;
 use crate::codec::x224::ConnectionRequest;
 use crate::persona::{SecurityProtocol, ViolationKind};
+use crate::reconnect::{ReconnectOutcome, ReconnectStore};
 use crate::sealing::{NtlmSealOptions, NtlmSessionSecurity, Role, SessionSecurity};
 
 /// Connection phase.
@@ -173,6 +174,15 @@ pub enum RdpEvent {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum RdpExtensionEvent {
+    /// A fresh auto-reconnect cookie was handed to the client.
+    AutoReconnectCookieIssued { logon_id: u32 },
+    /// The client presented an auto-reconnect cookie (Client Info or RDSTLS).
+    AutoReconnectChecked {
+        logon_id: Option<u32>,
+        outcome: ReconnectOutcome,
+        /// Whose session a valid cookie gives back.
+        principal: Option<String>,
+    },
     /// Standard RDP security chosen in the MCS Connect Response.
     StandardSecuritySelected {
         /// The client's `encryptionMethods` and `extEncryptionMethods`.
@@ -231,6 +241,12 @@ pub trait RdpHandler: Send + Sync + 'static {
 
     /// NTLM / SPNEGO exchanges. Required if the persona may select CredSSP.
     fn token_exchange(&self) -> Option<Arc<dyn TokenExchangeFactory>> {
+        None
+    }
+
+    /// Auto-reconnect cookies kept between connections. Without a store (the default) none is
+    /// issued and none accepted.
+    fn reconnect_store(&self) -> Option<Arc<dyn ReconnectStore>> {
         None
     }
 

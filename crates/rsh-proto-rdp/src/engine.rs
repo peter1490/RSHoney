@@ -15,17 +15,20 @@ use crate::codec::rdstls;
 use crate::codec::reader::utf16le_lossy;
 use crate::events::RdpExtensionEvent;
 use crate::persona::{
-    ActivationPersona, ClientActivationPdu, IdSource, LicenseEncryption, MAX_RSA_MODULUS_LEN,
-    ServerActivationPdu,
+    ActivationPersona, ClientActivationPdu, ENCRYPTION_METHOD_FIPS, IdSource, LicenseEncryption,
+    MAX_RSA_MODULUS_LEN, ServerActivationPdu,
 };
-use crate::stdsec::{self, KeyStrength, RANDOM_LEN, RsaKey, StandardSecurity};
+use crate::reconnect;
+use crate::stdsec::{
+    self, FipsError, FipsSecurity, KeyStrength, RANDOM_LEN, RsaKey, StandardSecurity,
+};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::debug;
 
 use crate::codec::gcc;
 use crate::codec::mcs::{self, DomainPdu};
-use crate::codec::rdp::{self, ClientInfo};
+use crate::codec::rdp::{self, AutoReconnectCookie, ClientInfo};
 use crate::codec::reader::utf16le_strict;
 use crate::codec::x224::{self, ConnectionRequestError, NegotiationResponse};
 use crate::codec::{EncodeError, tpkt};
@@ -103,6 +106,7 @@ pub async fn serve_connection(
         negotiation_requested: false,
         std_choice: None,
         stdsec: None,
+        client_random: None,
         client_license_encrypt: false,
     };
     let total = Duration::from_millis(persona.timeouts.session_total_ms);
@@ -155,7 +159,9 @@ pub(crate) struct Session {
     /// Standard RDP security chosen in the Connect Response.
     pub(crate) std_choice: Option<StdChoice>,
     /// Keys after the Security Exchange.
-    pub(crate) stdsec: Option<StandardSecurity>,
+    pub(crate) stdsec: Option<StdKeys>,
+    /// The client random of the Security Exchange.
+    pub(crate) client_random: Option<[u8; RANDOM_LEN]>,
     /// The client set `SEC_LICENSE_ENCRYPT_CS`.
     pub(crate) client_license_encrypt: bool,
 }
@@ -174,6 +180,41 @@ enum Frame {
     Slow(Vec<u8>),
     /// A fast-path PDU: header byte and the bytes after the length.
     Fast { header: u8, body: Vec<u8> },
+}
+
+/// Session keys of standard RDP security.
+pub(crate) enum StdKeys {
+    Rc4(Box<StandardSecurity>),
+    Fips(Box<FipsSecurity>),
+}
+
+impl StdKeys {
+    /// `plain` behind its security header, encrypted. `salted` selects the salted MAC of the
+    /// non-FIPS methods.
+    fn seal(&mut self, mut flags: u16, flags_hi: u16, plain: &[u8], salted: bool) -> Vec<u8> {
+        flags |= rdp::sec::ENCRYPT;
+        let mut out = Vec::with_capacity(plain.len().saturating_add(24));
+        match self {
+            Self::Rc4(keys) => {
+                if salted {
+                    flags |= rdp::sec::SECURE_CHECKSUM;
+                }
+                let (mac, cipher) = keys.encrypt(plain, salted);
+                rdp::put_security_header(&mut out, flags, flags_hi);
+                out.extend_from_slice(&mac);
+                out.extend_from_slice(&cipher);
+            }
+            Self::Fips(keys) => {
+                let (mac, padlen, cipher) = keys.encrypt(plain);
+                rdp::put_security_header(&mut out, flags, flags_hi);
+                out.extend_from_slice(&rdp::FIPS_HEADER_LEN.to_le_bytes());
+                out.extend_from_slice(&[rdp::FIPS_VERSION, padlen]);
+                out.extend_from_slice(&mac);
+                out.extend_from_slice(&cipher);
+            }
+        }
+        out
+    }
 }
 
 /// `FASTPATH_INPUT_SECURE_CHECKSUM` (in the two high bits of the header).
@@ -292,16 +333,7 @@ impl Session {
                 None => plain.to_vec(),
             };
         }
-        let mut flags = rdp::sec::ENCRYPT;
-        if ssp.secure_checksum {
-            flags |= rdp::sec::SECURE_CHECKSUM;
-        }
-        let (mac, cipher) = keys.encrypt(plain, ssp.secure_checksum);
-        let mut out = Vec::with_capacity(cipher.len().saturating_add(12));
-        rdp::put_security_header(&mut out, flags, 0);
-        out.extend_from_slice(&mac);
-        out.extend_from_slice(&cipher);
-        out
+        keys.seal(0, 0, plain, ssp.secure_checksum)
     }
 
     /// Sends a server PDU on the I/O channel with the security header standard RDP security
@@ -342,22 +374,53 @@ impl Session {
         whole: &[u8],
     ) -> Flow<Vec<u8>> {
         let bad = ViolationKind::BadEncryptedPdu;
-        let enc = match rdp::parse_encrypted_body(header, body) {
-            Ok(v) => v,
-            Err(e) => return Err(self.violation(bad, e.to_string(), whole).await),
+        let fips = match self.stdsec {
+            Some(StdKeys::Rc4(_)) => false,
+            Some(StdKeys::Fips(_)) => true,
+            None => {
+                return Err(self
+                    .violation(bad, "encrypted PDU before the Security Exchange", whole)
+                    .await);
+            }
         };
-        let salted = header.flags & rdp::sec::SECURE_CHECKSUM != 0;
-        let Some(keys) = self.stdsec.as_mut() else {
-            return Err(self
-                .violation(bad, "encrypted PDU before the Security Exchange", whole)
-                .await);
+        let plain = if fips {
+            let pdu = match rdp::parse_fips_body(body) {
+                Ok(v) => v,
+                Err(e) => return Err(self.violation(bad, e.to_string(), whole).await),
+            };
+            if pdu.length != rdp::FIPS_HEADER_LEN || pdu.version != rdp::FIPS_VERSION {
+                self.anomaly(
+                    "fips_header",
+                    format!("length {} version {}", pdu.length, pdu.version),
+                    whole,
+                );
+            }
+            let Some(StdKeys::Fips(keys)) = self.stdsec.as_mut() else {
+                return Err(Stop(DisconnectReason::Refused));
+            };
+            keys.decrypt(&pdu.mac, pdu.cipher, pdu.padlen)
+                .map_err(|e| (e, pdu.cipher.len()))
+        } else {
+            let enc = match rdp::parse_encrypted_body(header, body) {
+                Ok(v) => v,
+                Err(e) => return Err(self.violation(bad, e.to_string(), whole).await),
+            };
+            let salted = header.flags & rdp::sec::SECURE_CHECKSUM != 0;
+            let Some(StdKeys::Rc4(keys)) = self.stdsec.as_mut() else {
+                return Err(Stop(DisconnectReason::Refused));
+            };
+            keys.decrypt(&enc.mac, enc.cipher, salted)
+                .map_err(|stdsec::MacMismatch| (FipsError::Mac, enc.cipher.len()))
         };
-        match keys.decrypt(&enc.mac, enc.cipher, salted) {
+        match plain {
             Ok(plain) => Ok(plain),
-            Err(stdsec::MacMismatch) => {
+            Err((FipsError::Length, _)) => Err(self
+                .violation(bad, "FIPS cipher text is not whole blocks", whole)
+                .await),
+            Err((FipsError::Mac, length)) => {
                 self.emit_ext(RdpExtensionEvent::MacMismatch {
                     flags: header.flags,
-                    length: enc.cipher.len(),
+                    length,
                 });
                 Err(self.violation(bad, "MAC does not verify", whole).await)
             }
@@ -449,11 +512,29 @@ impl Session {
         self.summary.disconnect = reason.clone();
         self.emit(RdpEvent::Disconnect {
             stage: self.stage,
-            reason,
+            reason: reason.clone(),
         });
         if let Some(mut io) = self.io.take() {
+            // Dropping a socket that holds unread input resets the connection, and the reset
+            // destroys what the client has not read yet: the persona's last PDUs. When the
+            // engine chose to end the session after answering, it therefore reads (and
+            // discards) until the client closes, within `shutdown_ms`.
+            let linger = matches!(
+                reason,
+                DisconnectReason::SessionEnded
+                    | DisconnectReason::AuthenticationFailed
+                    | DisconnectReason::AuthorizationDenied
+                    | DisconnectReason::NegotiationFailed { .. }
+            );
             let t = Duration::from_millis(self.persona.timeouts.shutdown_ms);
-            let _ = tokio::time::timeout(t, io.shutdown()).await;
+            let _ = tokio::time::timeout(t, async {
+                if io.shutdown().await.is_err() || !linger {
+                    return;
+                }
+                let mut sink = [0u8; 1024];
+                while matches!(io.read(&mut sink).await, Ok(n) if n > 0) {}
+            })
+            .await;
         }
     }
 
@@ -920,14 +1001,22 @@ impl Session {
                 Ok(r) => r,
                 Err(e) => return Err(self.violation(bad, e, data).await),
             };
-        let Some(strength) = KeyStrength::from_method(choice.method) else {
-            return Err(Stop(DisconnectReason::Refused));
-        };
-        self.stdsec = Some(StandardSecurity::new(
-            &client_random,
-            &choice.server_random,
-            strength,
-        ));
+        self.stdsec = Some(if choice.method == ENCRYPTION_METHOD_FIPS {
+            StdKeys::Fips(Box::new(FipsSecurity::new(
+                &client_random,
+                &choice.server_random,
+            )))
+        } else {
+            let Some(strength) = KeyStrength::from_method(choice.method) else {
+                return Err(Stop(DisconnectReason::Refused));
+            };
+            StdKeys::Rc4(Box::new(StandardSecurity::new(
+                &client_random,
+                &choice.server_random,
+                strength,
+            )))
+        });
+        self.client_random = Some(client_random);
         self.emit_ext(RdpExtensionEvent::SecurityExchange {
             flags: header.flags,
             exchange,
@@ -1082,6 +1171,10 @@ impl Session {
             self.anomaly("client_info", o.clone(), &[]);
         }
         let credential = self.client_info_credential(&info);
+        let cookie = info
+            .extended
+            .as_ref()
+            .and_then(|e| e.auto_reconnect_cookie.clone());
         self.emit(RdpEvent::ClientInfo {
             info: Box::new(info),
         });
@@ -1105,7 +1198,38 @@ impl Session {
             credential,
             decision,
         });
-        Ok(accepted)
+        // A valid auto-reconnect cookie gives the session back whatever the password.
+        let owner = cookie.and_then(|c| self.reconnect(&c));
+        let connected = match owner {
+            Some(owner) if !accepted => {
+                self.summary.authenticated_principal = Some(owner);
+                true
+            }
+            _ => accepted,
+        };
+        // Whoever connects to a session ends its cookie ([MS-RDPBCGR] 1.3.1.5): from here on
+        // only one issued afterwards is accepted.
+        if connected
+            && let Some(principal) = &self.summary.authenticated_principal
+            && let Some(store) = self.handler.reconnect_store()
+        {
+            store.flush(principal);
+        }
+        Ok(connected)
+    }
+
+    /// Checks and reports a presented auto-reconnect cookie; the principal of a valid one.
+    fn reconnect(&mut self, cookie: &AutoReconnectCookie) -> Option<String> {
+        // Zeros under enhanced security, where the client sends no random (5.5).
+        let random = self.client_random.unwrap_or_default();
+        let store = self.handler.reconnect_store();
+        let (outcome, principal) = reconnect::check(store.as_deref(), cookie, &random);
+        self.emit_ext(RdpExtensionEvent::AutoReconnectChecked {
+            logon_id: cookie.logon_id,
+            outcome,
+            principal: principal.clone(),
+        });
+        principal
     }
 
     fn client_info_credential(&self, info: &ClientInfo) -> CapturedCredential {
@@ -1152,19 +1276,12 @@ impl Session {
                 _ => None,
             };
             let pdu = match (encrypt, self.stdsec.as_mut()) {
-                (Some(salted), Some(keys)) => {
-                    let body = rdp::encode_license_error_body(alert);
-                    let mut flags = alert.security_flags | rdp::sec::ENCRYPT;
-                    if salted {
-                        flags |= rdp::sec::SECURE_CHECKSUM;
-                    }
-                    let (mac, cipher) = keys.encrypt(&body, salted);
-                    let mut out = Vec::with_capacity(cipher.len().saturating_add(12));
-                    rdp::put_security_header(&mut out, flags, alert.security_flags_hi);
-                    out.extend_from_slice(&mac);
-                    out.extend_from_slice(&cipher);
-                    out
-                }
+                (Some(salted), Some(keys)) => keys.seal(
+                    alert.security_flags,
+                    alert.security_flags_hi,
+                    &rdp::encode_license_error_body(alert),
+                    salted,
+                ),
                 _ => rdp::encode_license_error(alert),
             };
             self.send_on_io_channel(&pdu).await?;
@@ -1230,8 +1347,9 @@ impl Session {
                 });
                 principal
             }
-            // The server keeps no auto-reconnect cookies: the verifier cannot match.
-            rdstls::RdstlsAuthRequest::AutoReconnect { .. } => None,
+            rdstls::RdstlsAuthRequest::AutoReconnect { cookie, .. } => {
+                self.reconnect(&AutoReconnectCookie::parse(cookie))
+            }
         };
         let result_code = if principal.is_some() {
             r.accepted_result
@@ -1602,12 +1720,29 @@ impl Session {
                     ),
                 ),
                 ServerActivationPdu::Raw { pdu_type2, payload } => (*pdu_type2, payload.clone()),
+                ServerActivationPdu::AutoReconnectCookie { first_logon_id } => {
+                    let Some(payload) = self.issue_cookie(*first_logon_id) else {
+                        continue;
+                    };
+                    (activation::PDUTYPE2_SAVE_SESSION_INFO, payload)
+                }
             };
             let pdu = rdp::encode_share_data(&persona.mcs.share, pdu_type2, &payload)
                 .ok_or_else(|| encode_failure(EncodeError("share data pdu")))?;
             self.send_protected(&pdu).await?;
         }
         Ok(())
+    }
+
+    /// A new auto-reconnect cookie for an accepted session, when the handler keeps them.
+    fn issue_cookie(&mut self, first_logon_id: u32) -> Option<Vec<u8>> {
+        let principal = self.summary.authenticated_principal.clone()?;
+        let store = self.handler.reconnect_store()?;
+        let mut random = [0u8; reconnect::COOKIE_LEN];
+        self.env.fill_random(&mut random);
+        let logon_id = store.issue(&principal, self.conn.peer.ip(), random, first_logon_id);
+        self.emit_ext(RdpExtensionEvent::AutoReconnectCookieIssued { logon_id });
+        Some(reconnect::save_session_info(logon_id, &random))
     }
 
     async fn ending(&mut self, accepted: bool) -> Flow<()> {

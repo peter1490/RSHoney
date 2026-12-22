@@ -11,7 +11,12 @@ use rsh_base::{
 };
 use rsh_proto_rdp::codec::ber::LengthForm;
 use rsh_proto_rdp::codec::credssp::{self, TsRequest, TsRequestEncoding};
-use rsh_proto_rdp::{RdpError, RdpEvent, RdpHandler, RdpPersona, RdpSummary, serve_connection};
+use rsh_proto_rdp::persona::{
+    RdstlsPersona, RequestMatch, SecurityProtocol, SelectionOutcome, SelectionRule,
+};
+use rsh_proto_rdp::{
+    RdpError, RdpEvent, RdpExtensionEvent, RdpHandler, RdpPersona, RdpSummary, serve_connection,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 
@@ -67,6 +72,92 @@ impl TlsUpgrader for PlainUpgrader {
             ))
         })
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real TLS through rustls.
+
+pub struct RustlsUpgrader {
+    acceptor: tokio_rustls::TlsAcceptor,
+}
+
+impl TlsUpgrader for RustlsUpgrader {
+    fn upgrade<'a>(
+        &'a self,
+        io: BoxedIo,
+        _conn: &'a ConnInfo,
+    ) -> BoxFuture<'a, Result<(BoxedIo, TlsSummary), UpgradeError>> {
+        Box::pin(async move {
+            let tls = self
+                .acceptor
+                .accept(io)
+                .await
+                .map_err(|e| UpgradeError(e.to_string()))?;
+            let (_, c) = tls.get_ref();
+            let summary = TlsSummary {
+                version: c
+                    .protocol_version()
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_owned(),
+                cipher_suite: c
+                    .negotiated_cipher_suite()
+                    .and_then(|s| s.suite().as_str())
+                    .unwrap_or("?")
+                    .to_owned(),
+                sni: c.server_name().map(str::to_owned),
+                alpn: None,
+            };
+            Ok((Box::new(tls) as BoxedIo, summary))
+        })
+    }
+}
+
+/// A self-signed certificate; returns the upgrader and the certificate's `SubjectPublicKey`.
+// The ring provider is deprecated in rustls 0.23.48 only for lacking post-quantum key exchange,
+// which this test-only stand-in does not need (and which pure-Rust builds cannot have yet).
+#[allow(deprecated)]
+pub fn rustls_upgrader() -> (RustlsUpgrader, Vec<u8>) {
+    let ck = rcgen::generate_simple_self_signed(vec!["rdsh01.corp.example".to_owned()]).unwrap();
+    let public_key = ck.signing_key.public_key_raw().to_vec();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![ck.cert.der().clone()], key)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    (RustlsUpgrader { acceptor }, public_key)
+}
+
+/// The TLS persona, also offering RDSTLS (which it selects when the client asks for it).
+pub fn rdstls_persona() -> RdpPersona {
+    let mut p = persona("illustrative-windows-server-tls");
+    p.negotiation.rules.insert(
+        0,
+        SelectionRule {
+            when: RequestMatch {
+                all_of: vec![SecurityProtocol::Rdstls],
+                ..RequestMatch::default()
+            },
+            then: SelectionOutcome::Select {
+                protocol: SecurityProtocol::Rdstls,
+                flags: None,
+            },
+        },
+    );
+    p.rdstls = Some(RdstlsPersona {
+        version: 1,
+        supported_versions: 1,
+        accepted_result: 0,
+        // RDSTLS_RESULT_LOGON_FAILURE
+        rejected_result: 0x0000_052e,
+        close_after_rejection: true,
+    });
+    p
 }
 
 /// A token exchange double. Leg 1 expects `NTLMSSP\0\x01…` and answers a fixed challenge;
@@ -167,6 +258,7 @@ impl AuthPolicy for AcceptOne {
 /// Records events and provides the doubles.
 pub struct Recorder {
     pub events: Mutex<Vec<RdpEvent>>,
+    pub extensions: Mutex<Vec<RdpExtensionEvent>>,
     pub public_key: Option<Vec<u8>>,
 }
 
@@ -174,8 +266,13 @@ impl Recorder {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             events: Mutex::new(Vec::new()),
+            extensions: Mutex::new(Vec::new()),
             public_key: Some(test_public_key()),
         })
+    }
+
+    pub fn extensions(&self) -> Vec<RdpExtensionEvent> {
+        self.extensions.lock().unwrap().clone()
     }
 
     pub fn events(&self) -> Vec<RdpEvent> {
@@ -206,6 +303,9 @@ impl Recorder {
 impl RdpHandler for Recorder {
     fn on_event(&self, _conn: &ConnInfo, event: RdpEvent) {
         self.events.lock().unwrap().push(event);
+    }
+    fn on_extension_event(&self, _conn: &ConnInfo, event: RdpExtensionEvent) {
+        self.extensions.lock().unwrap().push(event);
     }
     fn tls_upgrader(&self) -> Option<Arc<dyn TlsUpgrader>> {
         Some(Arc::new(PlainUpgrader))

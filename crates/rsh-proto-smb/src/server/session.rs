@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret, Mechanism, TokenStep};
 
-use super::{Conn, Negotiated, Reply, Request, Session, SessionCipher, Tree, nt};
+use super::{Compression, Conn, Negotiated, Reply, Request, Session, SessionCipher, Tree, nt};
 use crate::crypto;
 use crate::events::{
     AnomalyKind, AuthOutcome, ClientContext, NegotiateInfo, SessionKind, SessionPrincipal,
@@ -15,14 +15,23 @@ use crate::persona::{
     ContextRule, DialectPersona, DialectSelection, NoCommon, ShareKind, SharePersona,
     StartTimeSource,
 };
-use crate::smb2::{self, msg};
+use crate::smb2::{self, compress, msg};
 use crate::wire::{Put, Reader, filetime_from_unix, from_utf16le};
 
 /// A negotiate context: (type, data).
 type NegContext = (u16, Vec<u8>);
 
-/// Response contexts with the chosen signing algorithm and cipher.
-type NegContexts = (Vec<NegContext>, Option<u16>, Option<u16>);
+/// Response contexts of a 3.1.1 negotiation and what they settle.
+#[derive(Default)]
+struct NegContexts {
+    contexts: Vec<NegContext>,
+    signing: Option<u16>,
+    cipher: Option<u16>,
+    compression: Option<Compression>,
+}
+
+/// `SMB2_COMPRESSION_CAPABILITIES_FLAG_CHAINED`.
+const COMPRESSION_CHAINED: u32 = 0x0000_0001;
 
 /// Negotiate context types.
 const CTX_PREAUTH: u16 = 0x0001;
@@ -145,6 +154,7 @@ impl Conn {
         let mut out = Vec::new();
         let mut signing = None;
         let mut cipher = None;
+        let mut compression = None;
         let offered = |t: u16| {
             client
                 .iter()
@@ -212,6 +222,23 @@ impl Conn {
                                 .filter(|a| theirs.contains(a))
                                 .collect()
                         };
+                        // Chaining is announced only to a client that offered it
+                        // (MS-SMB2 3.3.5.4).
+                        let theirs_flags = Reader::new(data.get(4..).unwrap_or_default())
+                            .u32()
+                            .unwrap_or(0);
+                        let flags = *flags & (theirs_flags | !COMPRESSION_CHAINED);
+                        let usable: Vec<u16> = common
+                            .iter()
+                            .copied()
+                            .filter(|a| compress::algorithm::supported(*a))
+                            .collect();
+                        if !usable.is_empty() {
+                            compression = Some(Compression {
+                                algorithms: usable,
+                                chained: flags & COMPRESSION_CHAINED != 0,
+                            });
+                        }
                         let list = if common.is_empty() {
                             match on_no_common {
                                 NoCommon::Omit => continue,
@@ -223,7 +250,7 @@ impl Conn {
                         let mut d = Vec::new();
                         d.put_u16(u16::try_from(list.len()).unwrap_or(0));
                         d.put_u16(0);
-                        d.put_u32(*flags);
+                        d.put_u32(flags);
                         for a in list {
                             d.put_u16(a);
                         }
@@ -258,7 +285,12 @@ impl Conn {
                 }
             }
         }
-        Ok((out, signing, cipher))
+        Ok(NegContexts {
+            contexts: out,
+            signing,
+            cipher,
+            compression,
+        })
     }
 
     pub(crate) fn negotiate(&mut self, req: &Request<'_>) -> Reply {
@@ -321,7 +353,12 @@ impl Conn {
         let encryption_context =
             dialect == 0x0311 && n.contexts.iter().any(|(t, _)| *t == CTX_ENCRYPTION);
         let entry = self.effective_entry(&entry, n.capabilities, encryption_context);
-        let (contexts, signing_algo, cipher) = if dialect == 0x0311 {
+        let NegContexts {
+            contexts,
+            signing: signing_algo,
+            cipher,
+            compression,
+        } = if dialect == 0x0311 {
             match self.negotiate_contexts(&n.contexts) {
                 Ok(c) => c,
                 Err(status) => return Reply::err(status),
@@ -331,9 +368,12 @@ impl Conn {
             && n.capabilities & smb2::CAP_ENCRYPTION != 0
         {
             // 3.0 and 3.0.2: AES-128-CCM when both sides advertise encryption.
-            (Vec::new(), None, Some(1))
+            NegContexts {
+                cipher: Some(1),
+                ..NegContexts::default()
+            }
         } else {
-            (Vec::new(), None, None)
+            NegContexts::default()
         };
         if dialect == 0x0311 {
             self.preauth = [0u8; 64];
@@ -349,6 +389,7 @@ impl Conn {
             client_capabilities: n.capabilities,
             signing_algo,
             cipher,
+            compression,
         });
         self.summary.dialect = Some(dialect);
         let mut r = Reply::ok(body);
@@ -457,9 +498,15 @@ impl Conn {
             // Re-authentication of an established session: start a fresh exchange.
             session.legs = 0;
         }
+        // A client signs the legs of a re-authentication with the session's key and expects
+        // signed answers (MS-SMB2 3.3.4.1.1).
+        let signed_reauth = session
+            .signing_key
+            .clone()
+            .filter(|_| session.valid && req.signed());
         session.legs = session.legs.saturating_add(1);
         if session.legs > max_legs {
-            self.sessions.remove(&sid);
+            self.end_session(sid).await;
             self.anomaly(
                 AnomalyKind::LimitReached,
                 Some(smb2::cmd::SESSION_SETUP),
@@ -495,11 +542,12 @@ impl Conn {
                 );
                 r.session_id = Some(sid);
                 r.preauth_session = (neg.dialect == 0x0311).then_some(sid);
-                r.no_sign = true;
+                r.no_sign = signed_reauth.is_none();
+                r.sign = signed_reauth;
                 r
             }
             TokenStep::Failed { output: _, reason } => {
-                self.sessions.remove(&sid);
+                self.end_session(sid).await;
                 self.emit(SmbEvent::AuthenticationFailed {
                     session_id: sid,
                     mechanism: mechanism.to_owned(),
@@ -527,21 +575,30 @@ impl Conn {
                 credential,
                 decision,
                 session_key,
-            } => self.complete_auth(
-                sid,
-                &neg,
-                ss.security_mode,
-                mechanism,
-                output,
-                credential,
-                decision,
-                session_key,
-            ),
+            } => {
+                let mut r = self
+                    .complete_auth(
+                        sid,
+                        &neg,
+                        ss.security_mode,
+                        mechanism,
+                        output,
+                        credential,
+                        decision,
+                        session_key,
+                    )
+                    .await;
+                if let Some(k) = signed_reauth {
+                    r.sign = Some(k);
+                    r.no_sign = false;
+                }
+                r
+            }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn complete_auth(
+    async fn complete_auth(
         &mut self,
         sid: u64,
         neg: &Negotiated,
@@ -578,7 +635,7 @@ impl Conn {
         let mut signing = false;
         let mut reply = match outcome {
             AuthOutcome::Rejected => {
-                self.sessions.remove(&sid);
+                self.end_session(sid).await;
                 let mut r = Reply::err(st.logon_failure);
                 r.no_sign = true;
                 r
@@ -595,13 +652,16 @@ impl Conn {
                     (SessionKind::Guest, smb2::SESSION_FLAG_IS_GUEST)
                 };
                 if let Some(s) = self.sessions.get_mut(&sid) {
+                    // A session keeps the keys of its first authentication (MS-SMB2 3.3.5.5.3).
+                    if !s.valid {
+                        s.signing_key = None;
+                        s.signing_required = false;
+                        s.cipher = None;
+                        s.encrypt_data = false;
+                    }
                     s.valid = true;
                     s.kind = kind;
                     s.exchange = None;
-                    s.signing_key = None;
-                    s.signing_required = false;
-                    s.cipher = None;
-                    s.encrypt_data = false;
                     s.principal = SessionPrincipal {
                         kind,
                         principal: None,
@@ -620,7 +680,7 @@ impl Conn {
                 let previous = self
                     .sessions
                     .get(&sid)
-                    .filter(|s| s.valid && s.kind == SessionKind::Authenticated)
+                    .filter(|s| s.valid)
                     .and_then(|s| s.signing_key.clone().map(|k| (k, s.cipher.clone())));
                 let (key, cipher) = match previous {
                     Some((k, c)) => (Some(k), c),
@@ -719,26 +779,33 @@ impl Conn {
         self.random_u64() | 1
     }
 
-    pub(crate) fn logoff(&mut self, req: &Request<'_>) -> Reply {
+    /// Ends a session with everything that hangs on it: the creates that wait (answered while its
+    /// keys are still there), its opens, delete-on-close included, and its pending requests.
+    async fn end_session(&mut self, sid: u64) -> Option<Session> {
+        self.abandon_creates(|p| p.session_id == sid, nt::CANCELLED);
+        let ids: Vec<u64> = self
+            .opens
+            .iter()
+            .filter(|(_, o)| o.session_id == sid)
+            .map(|(k, _)| *k)
+            .collect();
+        for id in ids {
+            self.close_open(id).await;
+        }
+        self.notifies.retain(|n| n.session_id != sid);
+        self.pending_reads.retain(|n| n.session_id != sid);
+        self.sessions.remove(&sid)
+    }
+
+    pub(crate) async fn logoff(&mut self, req: &Request<'_>) -> Reply {
         let mut r = Reply::ok(smb2::empty4_body());
         r.sign = self.response_key(req.session_id, req.signed());
-        if let Some(s) = self.sessions.remove(&req.session_id) {
-            if let Some(c) = s.cipher {
+        if self.sessions.contains_key(&req.session_id) {
+            let ended = self.end_session(req.session_id).await;
+            if let Some(c) = ended.and_then(|s| s.cipher) {
                 // Lets `assemble` encrypt this very response.
                 self.retired_cipher = Some((req.session_id, c));
             }
-            let ids: Vec<u64> = self
-                .opens
-                .iter()
-                .filter(|(_, o)| o.session_id == req.session_id)
-                .map(|(k, _)| *k)
-                .collect();
-            for id in ids {
-                self.drop_open(id);
-            }
-            self.notifies.retain(|n| n.session_id != req.session_id);
-            self.pending_reads
-                .retain(|n| n.session_id != req.session_id);
             self.emit(SmbEvent::Logoff {
                 session_id: req.session_id,
             });
@@ -971,6 +1038,10 @@ impl Conn {
     }
 
     pub(crate) async fn tree_disconnect(&mut self, req: &Request<'_>) -> Reply {
+        self.abandon_creates(
+            |p| p.session_id == req.session_id && p.tree_id == req.tree_id,
+            nt::CANCELLED,
+        );
         let ids: Vec<u64> = self
             .opens
             .iter()

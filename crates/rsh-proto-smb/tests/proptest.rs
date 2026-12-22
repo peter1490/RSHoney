@@ -7,11 +7,15 @@ mod common;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use common::smb1::{self, Smb1};
 use common::*;
 use parking_lot::Mutex;
 use proptest::prelude::*;
 use rsh_base::{ConnInfo, TestEnv};
-use rsh_proto_smb::{BasicHandler, EndReason, SmbEvent, SmbFilesystem, serve_connection};
+use rsh_proto_smb::persona::{ContextRule, NoCommon};
+use rsh_proto_smb::{
+    BasicHandler, EndReason, SmbEvent, SmbFilesystem, SmbPersona, serve_connection,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Bytes any one event may carry (persona `limits.max_event_bytes`) plus generous room for the
@@ -27,9 +31,12 @@ fn runtime() -> tokio::runtime::Runtime {
 
 /// Feeds `input` to a fresh engine, closes the client's write side and checks the outcome.
 fn feed(input: &[u8]) {
+    feed_with(persona(), input);
+}
+
+fn feed_with(persona: SmbPersona, input: &[u8]) {
     let rt = runtime();
     rt.block_on(async {
-        let persona = persona();
         let max_event = persona.limits.max_event_bytes as usize;
         let events: Events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
@@ -159,6 +166,99 @@ async fn signed_script() -> Vec<u8> {
     std::mem::take(&mut c.sent)
 }
 
+/// Records the bytes of a valid SMB1 session that walks the file commands.
+async fn smb1_script() -> Vec<u8> {
+    let mut r = start_with(overlay_persona());
+    let c = &mut r.client;
+    let mut s = Smb1::new();
+    s.negotiate(c).await;
+    s.login(c, false).await;
+    s.tree_connect(c, "Public").await;
+    s.path(c, smb1::CREATE_DIRECTORY, &["\\d"]).await;
+    let fid = s
+        .create(c, "\\d\\a.bin", 0x001F_01FF, 3, 0x40)
+        .await
+        .unwrap_or_else(|e| panic!("create: {e:#x}"));
+    // WRITE_ANDX of seven bytes, then READ_ANDX.
+    let mut w = vec![0xFF, 0, 0, 0];
+    w.extend_from_slice(&fid.to_le_bytes());
+    // Offset, timeout, write mode, remaining and the high part of the length.
+    w.extend_from_slice(&[0; 14]);
+    for v in [7u16, 32 + 1 + 28 + 2] {
+        w.extend_from_slice(&v.to_le_bytes());
+    }
+    w.extend_from_slice(&[0; 4]);
+    s.call(c, 0x2F, &w, b"payload").await;
+    let mut w = vec![0xFF, 0, 0, 0];
+    w.extend_from_slice(&fid.to_le_bytes());
+    w.extend_from_slice(&[0; 4]);
+    w.extend_from_slice(&64u16.to_le_bytes());
+    w.extend_from_slice(&[0; 12]);
+    s.call(c, 0x2E, &w, &[]).await;
+    // TRANS2_FIND_FIRST2.
+    let mut params = Vec::new();
+    for v in [0x16u16, 16, 6, 0x0104, 0, 0] {
+        params.extend_from_slice(&v.to_le_bytes());
+    }
+    params.extend_from_slice(&utf16("\\d\\*\0"));
+    let (w, b) = Smb1::trans2(1, &params, &[]);
+    s.call(c, smb1::TRANSACTION2, &w, &b).await;
+    // SET_FILE_INFORMATION and SET_PATH_INFORMATION, end of file.
+    let mut params = fid.to_le_bytes().to_vec();
+    params.extend_from_slice(&[0x04, 0x01, 0, 0]);
+    let (w, b) = Smb1::trans2(8, &params, &3u64.to_le_bytes());
+    s.call(c, smb1::TRANSACTION2, &w, &b).await;
+    let mut params = vec![0x04, 0x01, 0, 0, 0, 0];
+    params.extend_from_slice(&utf16("\\d\\a.bin\0"));
+    let (w, b) = Smb1::trans2(6, &params, &1u64.to_le_bytes());
+    s.call(c, smb1::TRANSACTION2, &w, &b).await;
+    s.call(c, smb1::FLUSH, &fid.to_le_bytes(), &[]).await;
+    // LOCKING_ANDX of one range.
+    let mut w = vec![0xFF, 0, 0, 0];
+    w.extend_from_slice(&fid.to_le_bytes());
+    w.extend_from_slice(&[0; 8]);
+    w.extend_from_slice(&1u16.to_le_bytes());
+    s.call(c, smb1::LOCKING, &w, &[1, 0, 0, 0, 0, 0, 4, 0, 0, 0])
+        .await;
+    // NT_TRANSACT: the security descriptor.
+    let mut params = fid.to_le_bytes().to_vec();
+    params.extend_from_slice(&[0, 0, 7, 0, 0, 0]);
+    let (w, b) = Smb1::nt_transact(6, &[], &params, &[], 4096);
+    s.call(c, smb1::NT_TRANSACT, &w, &b).await;
+    s.close(c, fid).await;
+    // A chain: open, read and close.
+    let chain = [
+        {
+            let (w, b) = Smb1::create_parts("\\d\\a.bin", 0x0012_0089, 1, 0);
+            (smb1::NT_CREATE, w, b)
+        },
+        (smb1::READ, Smb1::read_words(0xFFFF, 0, 64), Vec::new()),
+        (smb1::CLOSE, Smb1::close_words(0xFFFF), Vec::new()),
+    ];
+    s.send_chain(c, &chain).await;
+    // A transaction split over a secondary request.
+    let mut params = vec![0x01, 0x01, 0, 0, 0, 0];
+    params.extend_from_slice(&utf16("\\d\\a.bin\0"));
+    let (w, b) = Smb1::trans2_first(5, (params.len(), 0), &params[..8], &[]);
+    s.call(c, smb1::TRANSACTION2, &w, &b).await;
+    let (w, b) = Smb1::trans2_more((params.len(), 0), (8, &params[8..]), (0, &[]));
+    let m = s.follow_up(smb1::TRANSACTION2_SECONDARY, &w, &b);
+    c.send_frame(&m).await;
+    c.recv_frame().await.unwrap_or_else(|| panic!("closed"));
+    s.path(c, smb1::RENAME, &["\\d\\a.bin", "\\d\\b.bin"]).await;
+    s.call(
+        c,
+        smb1::QUERY_INFORMATION,
+        &[],
+        &Smb1::names(0, &["\\d\\b.bin"]),
+    )
+    .await;
+    s.path(c, smb1::CHECK_DIRECTORY, &["\\d"]).await;
+    s.path(c, smb1::DELETE, &["\\d\\*"]).await;
+    s.path(c, smb1::DELETE_DIRECTORY, &["\\d"]).await;
+    std::mem::take(&mut c.sent)
+}
+
 /// Splits a recorded stream into transport frames (header included).
 fn frames(stream: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
@@ -173,14 +273,15 @@ fn frames(stream: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-fn scripts() -> &'static [Vec<Vec<u8>>; 2] {
-    static SCRIPTS: OnceLock<[Vec<Vec<u8>>; 2]> = OnceLock::new();
+fn scripts() -> &'static [Vec<Vec<u8>>; 3] {
+    static SCRIPTS: OnceLock<[Vec<Vec<u8>>; 3]> = OnceLock::new();
     SCRIPTS.get_or_init(|| {
         let rt = runtime();
         rt.block_on(async {
             [
                 frames(&anonymous_script().await),
                 frames(&signed_script().await),
+                frames(&smb1_script().await),
             ]
         })
     })
@@ -327,6 +428,95 @@ proptest! {
     }
 
     #[test]
+    fn mutated_smb1_session_never_panics(
+        muts in proptest::collection::vec(mutation(), 1..6)
+    ) {
+        feed_with(overlay_persona(), &apply(scripts()[2].clone(), &muts));
+    }
+
+    /// Compressed frames on a connection that negotiated every algorithm, chaining included.
+    #[test]
+    fn compressed_noise_never_panics(
+        messages in proptest::collection::vec(
+            (0u32..20_000, 0u16..6, 0u16..2, 0u32..40,
+             proptest::collection::vec(any::<u8>(), 0..300)),
+            1..5,
+        ),
+    ) {
+        let mut persona = persona();
+        persona.negotiate.contexts.push(ContextRule::Compression {
+            algorithms: vec![1, 2, 3, 4],
+            flags: 1,
+            client_order: false,
+            on_no_common: NoCommon::Zero,
+        });
+        let mut contexts = Client::std_contexts();
+        contexts.push((3, vec![4, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0]));
+        let body = Client::negotiate_body(&[0x0311], [0x11; 16], &contexts);
+        let mut client = Client::new(tokio::io::duplex(64).0);
+        let negotiate = client.message(cmd::NEGOTIATE, &body, false);
+        let mut payloads = vec![negotiate];
+        for (original, algorithm, flags, third, tail) in messages {
+            let mut m = vec![0xFC, b'S', b'M', b'B'];
+            m.extend(original.to_le_bytes());
+            m.extend(algorithm.to_le_bytes());
+            m.extend(flags.to_le_bytes());
+            m.extend(third.to_le_bytes());
+            m.extend(tail);
+            payloads.push(m);
+        }
+        let mut input = Vec::new();
+        for p in payloads {
+            input.extend((p.len() as u32).to_be_bytes());
+            input.extend(p);
+        }
+        feed_with(persona, &input);
+    }
+
+    /// Arbitrary SMB1 commands, chains and transaction pieces on a logged-on tree.
+    #[test]
+    fn arbitrary_smb1_commands_never_panic(
+        messages in proptest::collection::vec(
+            (
+                prop_oneof![
+                    Just(0x24u8), Just(0x25), Just(0x26), Just(0x2E), Just(0x2F), Just(0x32),
+                    Just(0x33), Just(0x73), Just(0x74), Just(0x75), Just(0xA0), Just(0xA1),
+                    Just(0xA2), any::<u8>(),
+                ],
+                prop_oneof![
+                    Just(2u8), Just(4), Just(7), Just(8), Just(9), Just(10), Just(12), Just(14),
+                    Just(18), Just(19), Just(24), any::<u8>(),
+                ],
+                proptest::collection::vec(
+                    prop_oneof![
+                        Just(0u8), Just(1), Just(32), Just(64), Just(0xFF), Just(0x2E),
+                        Just(0xA2), any::<u8>(),
+                    ],
+                    0..160,
+                ),
+                // Which earlier message's `MID` it carries.
+                0u16..3,
+            ),
+            1..10,
+        ),
+    ) {
+        let script = &scripts()[2];
+        // Negotiate, both session setup legs and the tree connect.
+        let mut input: Vec<u8> = script.iter().take(4).flatten().copied().collect();
+        let header = &script[4][4..36];
+        for (command, words, rest, mid) in messages {
+            let mut m = header.to_vec();
+            m[4] = command;
+            m[30..32].copy_from_slice(&mid.to_le_bytes());
+            m.push(words);
+            m.extend(rest);
+            input.extend((m.len() as u32).to_be_bytes());
+            input.extend(m);
+        }
+        feed_with(overlay_persona(), &input);
+    }
+
+    #[test]
     fn netbios_and_smb1_noise_never_panics(
         kind in prop_oneof![Just(0x81u8), Just(0x85), Just(0x00), any::<u8>()],
         body in proptest::collection::vec(any::<u8>(), 0..300),
@@ -347,10 +537,14 @@ proptest! {
 #[test]
 fn recorded_scripts_replay_cleanly() {
     // The unmutated scripts are valid sessions: replaying them yields no anomaly.
-    for script in scripts() {
+    for (i, script) in scripts().iter().enumerate() {
         let rt = runtime();
         rt.block_on(async {
-            let mut r = start();
+            let mut r = if i == 2 {
+                start_with(overlay_persona())
+            } else {
+                start()
+            };
             r.client.send_raw(&script.concat()).await;
             let _ = r.client.io.shutdown().await;
             let mut out = Vec::new();

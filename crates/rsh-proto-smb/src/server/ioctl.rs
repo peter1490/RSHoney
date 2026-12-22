@@ -8,6 +8,15 @@ use crate::wire::{Put, Reader};
 
 const FSCTL_VALIDATE_NEGOTIATE_INFO: u32 = 0x0014_0204;
 const FSCTL_PIPE_TRANSCEIVE: u32 = 0x0011_C017;
+/// The control codes that name no file and carry an all-ones `FileId` (MS-SMB2 3.3.5.15):
+/// DFS referrals (two forms), pipe wait, validate negotiate and network interface query.
+const HANDLELESS: [u32; 5] = [
+    0x0006_0194,
+    0x0006_01B0,
+    0x0011_0018,
+    FSCTL_VALIDATE_NEGOTIATE_INFO,
+    0x0014_01FC,
+];
 /// `SMB2_0_IOCTL_IS_FSCTL`.
 const IOCTL_IS_FSCTL: u32 = 0x0000_0001;
 
@@ -33,14 +42,19 @@ impl Conn {
                 }
                 FSCTL_PIPE_TRANSCEIVE => self.transceive(req, file_id, &io.input, io.max_output),
                 code => {
-                    let status = self
-                        .persona
-                        .ioctl
-                        .statuses
-                        .iter()
-                        .find(|s| s.ctl_code == code)
-                        .map(|s| s.status)
-                        .unwrap_or(self.persona.ioctl.default_status);
+                    // A code that acts on a file fails on its handle before anything else.
+                    let status =
+                        if !HANDLELESS.contains(&code) && self.open_for(req, file_id).is_none() {
+                            st.file_closed
+                        } else {
+                            self.persona
+                                .ioctl
+                                .statuses
+                                .iter()
+                                .find(|s| s.ctl_code == code)
+                                .map(|s| s.status)
+                                .unwrap_or(self.persona.ioctl.default_status)
+                        };
                     (Reply::err(status), None)
                 }
             }

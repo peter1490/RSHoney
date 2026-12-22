@@ -26,7 +26,7 @@ prelogin:
     - { token: 1, value: encryption }
     - { token: 2, value: { hex: "00" } }                # instance: empty
     - { token: 3, value: { hex: "" } }                  # thread id: empty
-    - { token: 4, value: { hex: "00" } }                # MARS off
+    - { token: 4, value: { hex: "00" }, when: client_sent }                # MARS off
   max_options: 32
   on_malformed: { close: true }
   on_repeat: { close: true }
@@ -59,6 +59,8 @@ login:
     - { min_client: 0x730B0003, answer: 0x730B0003 }
     - { min_client: 0x730A0003, answer: 0x730A0003 }
     - { min_client: 0x72090002, answer: 0x72090002 }
+    # TDS 7.1, with the login version impacket's client sends.
+    - { min_client: 0x71000000, answer: 0x71000001 }
   login_ack: { interface: 1, prog_name: "Alpha Illustrative Server", prog_version: "09090909" }
   success:
     - env_change: { type: 1, new: "{database}", old: "" }

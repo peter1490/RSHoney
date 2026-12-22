@@ -605,7 +605,8 @@ pub struct ColumnDef {
     pub flags: u16,
     /// Type.
     pub type_info: TypeInfo,
-    /// Table name parts (`text`, `ntext`, `image`).
+    /// Table name parts (`text`, `ntext`, `image`). Before 7.2 the wire carries one string:
+    /// parts are joined with `.` when written and read back as a single part.
     pub table_name: Option<Vec<String>>,
     /// Column name.
     pub name: String,
@@ -622,7 +623,11 @@ pub(crate) fn parse_column(
     };
     let flags = c.u16_le()?;
     let type_info = parse_type_info(c)?;
-    let table_name = if type_info.has_table_name() {
+    // MS-TDS: `NumParts 1*PartName` from 7.2 on, one `US_VARCHAR` before. The version that
+    // widens the user type is the one that changed this.
+    let table_name = if !type_info.has_table_name() {
+        None
+    } else if wide_user_type {
         let parts = c.u8()?;
         let mut v = Vec::new();
         for _ in 0..parts {
@@ -630,7 +635,12 @@ pub(crate) fn parse_column(
         }
         Some(v)
     } else {
-        None
+        let name = us_varchar(c)?;
+        Some(if name.is_empty() {
+            Vec::new()
+        } else {
+            vec![name]
+        })
     };
     let name = b_varchar(c)?;
     Ok(ColumnDef {
@@ -657,10 +667,16 @@ pub(crate) fn encode_column(
     out.extend_from_slice(&col.flags.to_le_bytes());
     encode_type_info(&col.type_info, out)?;
     if col.type_info.has_table_name() {
-        let parts = col.table_name.clone().unwrap_or_default();
-        out.push(u8::try_from(parts.len()).map_err(|_| CodecError::Limit("table parts".into()))?);
-        for p in &parts {
-            put_us_varchar(out, p)?;
+        let parts = col.table_name.as_deref().unwrap_or_default();
+        if wide_user_type {
+            let n =
+                u8::try_from(parts.len()).map_err(|_| CodecError::Limit("table parts".into()))?;
+            out.push(n);
+            for p in parts {
+                put_us_varchar(out, p)?;
+            }
+        } else {
+            put_us_varchar(out, &parts.join("."))?;
         }
     }
     put_b_varchar(out, &col.name)
