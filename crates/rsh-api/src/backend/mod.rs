@@ -23,6 +23,7 @@ pub mod credentials;
 pub mod credintel;
 pub mod derived;
 pub mod docs;
+pub mod estate;
 pub mod exploits;
 pub mod feeds;
 pub(crate) mod findings;

@@ -464,6 +464,16 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
         builder = builder
             .with_port::<dyn rsh_api::modules::admin::integrations::AuditForwarder>(f.clone());
     }
+    // Exposure correlation reads the operator's export of the organisation's assets.
+    let inventory = cfg
+        .inventory
+        .build(env.clone())
+        .map_err(|e| e.to_string())?
+        .map(Arc::new);
+    if let Some(i) = &inventory {
+        builder = builder
+            .with_port::<dyn rsh_api::modules::exploits::exposure::ExposureCorrelator>(i.clone());
+    }
     if let Some(path) = &cfg.credentials.keys_file {
         let opener = rsh_api::modules::credentials::seals::CredintelOpener::from_key_file(path)?;
         builder = builder
@@ -589,6 +599,19 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             std::future::pending(),
         ))
     });
+    // The asset inventory: imported now and every interval, by each process for itself.
+    let importing = inventory.map(|i| {
+        let refresher = Arc::new(rsh_api::backend::estate::InventoryRefresher::new(
+            i,
+            backend.actor_state(),
+            env.clone(),
+        ));
+        tokio::spawn(refresher.run(
+            app.state().clone(),
+            cfg.inventory.interval(),
+            std::future::pending(),
+        ))
+    });
     // Expiry passes (stopped when the server returns; one process at a time runs them).
     let retaining =
         retention.map(|r| tokio::spawn(r.run(app.state().clone(), std::future::pending())));
@@ -626,6 +649,9 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
         t.abort();
     }
     if let Some(t) = forwarding {
+        t.abort();
+    }
+    if let Some(t) = importing {
         t.abort();
     }
     served

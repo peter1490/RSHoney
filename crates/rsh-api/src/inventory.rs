@@ -170,6 +170,11 @@ pub const HANDOFFS: &[Handoff] = &[
         "where honeytokens are planted, for the pipeline",
     ),
     unread("generated_world", "world content for the nodes"),
+    unread(
+        "estate_exposure",
+        "whether we run what a vulnerability affects and how many assets are exposed, for \
+         the alert stage's `rshoney.estate` fields",
+    ),
     unread("table:ApiKey", "API keys, typed"),
     unread("table:Approval", "approvals, typed"),
     unread("table:NamedGrant", "grants, typed"),

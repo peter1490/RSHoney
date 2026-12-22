@@ -259,6 +259,41 @@ are not served by the API yet.
 
 Verified against local TLS receivers (HTTPS and syslog) in tests, not against a SIEM product.
 
+**Exposure correlation** (`[inventory]`; `connectors::inventory`, `backend::estate`). The server
+imports an export of the organisation's assets from a file (`path`) or an HTTPS endpoint (`url`,
+`token_file`, `ca_file`; no redirect, no proxy, `max_bytes`), now and every `interval_secs`
+(3600). An EASM, asset database or scanner export is mapped to this document by the operator:
+
+```json
+{"generated_at": "2026-05-01T06:00:00Z",
+ "assets": [{"id": "a1", "source": "attack_surface|inventory|scanner", "hostname": "…",
+             "addresses": ["10.0.0.5"], "owner": "…", "business_unit": "…",
+             "internet_facing": true, "last_seen": "…", "decoy": false,
+             "software": [{"name": "…", "vendor": "…", "version": "…"}]}],
+ "findings": [{"asset_id": "a1", "vuln": "CVE-…"}]}
+```
+
+`mapping_file` (required) says which names of the export are which products of the profile
+catalogue: `products: [{name, vendor?, product, as_vendor?}]`, compared without case. No product
+name is guessed: unmapped software never matches (the log counts it). Unknown members, control
+characters, oversized values, a finding on an unlisted asset and a future `generated_at` refuse
+the whole export. Leave `findings` out when there is no scanner.
+
+- Ageing: an asset whose `last_seen` is older than `max_age_days` (14) is dropped; an export
+  older than that no longer counts. A failed or refused import keeps the previous one until then.
+  With nothing current the exposure report lists no asset and **no source as available**.
+- A source is available when the export has entries from it (`scanner`: also when `findings`
+  is present). Assets tagged `decoy` are never reported.
+- Severity input (PostgreSQL stores only): after each import, the actor-state namespace
+  `estate_exposure` holds per vulnerability `{product_run, exposed_assets,
+  internet_facing_assets, as_of}`, expiring with the export. `exposed_assets` counts affected
+  and scanner-confirmed assets, not unknown versions. A vulnerability whose products are neither
+  present nor all mapped has no document (unknown, not absent). The alert stage does not read it
+  yet.
+
+Verified with invented exports, from a file and a local TLS server; not against a real EASM,
+asset database or scanner, whose export the operator has to map.
+
 
 **Alert configuration** (`live_alert_config`, `modules::detection::live::LiveAlertConfig`). The
 alert engine of `rsh-workers` reads its rules, routes, windows and suppressions from files; no
@@ -450,8 +485,10 @@ cluster descriptor (fixtures written from memory) in the proof.
 - Novelty: verdicts are written for the engine to the `novelty_verdicts` actor-state namespace
   in `rsh_novelty::Verdict` form (PostgreSQL stores only); the workers' novelty stage reads it.
   Example bytes are rebuilt from the highest-scoring report's event (bounded to 64 KiB).
+- Exposure correlation: versions are compared as dotted numbers and letters, so a vendor's
+  own build notation may sort wrongly. The alert stage does not read `estate_exposure` yet.
 - Still on in-memory ports, answering `not_configured` or "unknown": asset inventory and
-  exposure correlation, the profile registry, the lab job queue, the miss queue, fleet
+  exposure correlation without `[inventory]`, the profile registry, the lab job queue, the miss queue, fleet
   telemetry, delivery of personas to nodes, honeytoken intake from production, and every
   capability listed above without a setting.
 - Retention: the S3 lifecycle and ClickHouse TTL read-back are tested in `rsh-store` against

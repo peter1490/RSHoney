@@ -372,6 +372,146 @@ pub struct DeployConfig {
     pub taxii: TaxiiSection,
     /// Whether this server applies the retention settings to the stores.
     pub retention: RetentionSection,
+    /// The asset inventory behind exposure correlation (absent: not configured).
+    pub inventory: InventorySection,
+}
+
+/// `[inventory]`: the export of the organisation's assets exposure correlation reads (see
+/// `rsh_api::connectors::inventory` for the schema). `path` or `url`, and `mapping_file`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InventorySection {
+    /// The export file.
+    pub path: Option<PathBuf>,
+    /// The HTTPS address answering the export.
+    pub url: Option<String>,
+    /// File holding the bearer token sent to `url`.
+    pub token_file: Option<PathBuf>,
+    /// PEM file of additional trust anchors for `url`.
+    pub ca_file: Option<PathBuf>,
+    /// The product mapping (YAML). Required: no product name is guessed.
+    pub mapping_file: Option<PathBuf>,
+    /// Time between imports, seconds (60 to 86 400).
+    pub interval_secs: u64,
+    /// Days after which an export, or an asset its source last saw, no longer counts
+    /// (1 to 90).
+    pub max_age_days: u32,
+    /// Largest export read, bytes.
+    pub max_bytes: usize,
+}
+
+impl Default for InventorySection {
+    fn default() -> Self {
+        Self {
+            path: None,
+            url: None,
+            token_file: None,
+            ca_file: None,
+            mapping_file: None,
+            interval_secs: 3600,
+            max_age_days: 14,
+            max_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+impl InventorySection {
+    /// Whether anything is configured.
+    fn configured(&self) -> bool {
+        self.path.is_some() || self.url.is_some()
+    }
+
+    fn check(&self) -> Result<(), DeployError> {
+        if !self.configured() {
+            let stray = self.mapping_file.is_some() || self.token_file.is_some();
+            return if stray {
+                Err(invalid("inventory", "set `path` or `url`"))
+            } else {
+                Ok(())
+            };
+        }
+        if self.path.is_some() && self.url.is_some() {
+            return Err(invalid("inventory", "`path` or `url`, not both"));
+        }
+        if self.mapping_file.is_none() {
+            return Err(invalid(
+                "inventory.mapping_file",
+                "required: no product name is guessed",
+            ));
+        }
+        if self.path.is_some() && (self.token_file.is_some() || self.ca_file.is_some()) {
+            return Err(invalid(
+                "inventory",
+                "`token_file` and `ca_file` go with `url`",
+            ));
+        }
+        if let Some(url) = &self.url {
+            crate::auth::fetch::check_url(url)
+                .map_err(|_| invalid("inventory.url", "an https URL (http to loopback only)"))?;
+        }
+        if !(60..=86_400).contains(&self.interval_secs) {
+            return Err(invalid("inventory.interval_secs", "between 60 and 86400"));
+        }
+        if !(1..=90).contains(&self.max_age_days) {
+            return Err(invalid("inventory.max_age_days", "1 to 90"));
+        }
+        if !(1024..=256 * 1024 * 1024).contains(&self.max_bytes) {
+            return Err(invalid("inventory.max_bytes", "1 KiB to 256 MiB"));
+        }
+        Ok(())
+    }
+
+    /// Time between imports.
+    pub fn interval(&self) -> Duration {
+        Duration::from_secs(self.interval_secs.clamp(60, 86_400))
+    }
+
+    /// The inventory this section describes, or `None` when it configures nothing.
+    pub fn build(
+        &self,
+        env: Arc<dyn Env>,
+    ) -> Result<Option<crate::connectors::inventory::AssetInventory>, DeployError> {
+        use crate::connectors::http::ConnectorHttp;
+        use crate::connectors::inventory::{AssetInventory, InventorySource, ProductMapping};
+        self.check()?;
+        let Some(mapping_file) = self.mapping_file.as_ref().filter(|_| self.configured()) else {
+            return Ok(None);
+        };
+        let read = |name: &str, path: &Path| {
+            read_bounded(path).map_err(|m| invalid(name, format!("{}: {m}", path.display())))
+        };
+        let mapping = ProductMapping::parse(&read("inventory.mapping_file", mapping_file)?)
+            .map_err(|m| invalid("inventory.mapping_file", m))?;
+        let source = match (&self.path, &self.url) {
+            (Some(path), _) => InventorySource::File(path.clone()),
+            (None, Some(url)) => {
+                let ca = self
+                    .ca_file
+                    .as_deref()
+                    .map(|p| read("inventory.ca_file", p))
+                    .transpose()?;
+                let authorization = self
+                    .token_file
+                    .as_deref()
+                    .map(|p| secret_file("inventory.token_file", p))
+                    .transpose()?
+                    .map(|t| zeroize::Zeroizing::new(format!("Bearer {}", t.expose())));
+                InventorySource::Https {
+                    url: url.clone(),
+                    client: ConnectorHttp::new(ca, authorization, Duration::from_secs(60))
+                        .map_err(|m| invalid("inventory", m))?,
+                }
+            }
+            (None, None) => return Ok(None),
+        };
+        Ok(Some(AssetInventory::new(
+            source,
+            mapping,
+            Duration::from_secs(u64::from(self.max_age_days).saturating_mul(86_400)),
+            self.max_bytes,
+            env,
+        )))
+    }
 }
 
 /// `[retention]`: this server puts the retention settings on the stores (ClickHouse TTL, S3
@@ -1088,6 +1228,7 @@ impl DeployConfig {
             return Err(invalid("api.report_standing_days", "1 to 400"));
         }
         self.retention.check()?;
+        self.inventory.check()?;
         if let Some(o) = &self.oidc {
             if o.issuer.trim().is_empty() {
                 return Err(invalid("oidc.issuer", "missing"));

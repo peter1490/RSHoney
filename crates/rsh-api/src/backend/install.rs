@@ -99,6 +99,11 @@ impl StoreBackend {
         self
     }
 
+    /// The keyed documents shared with the workers, when the stores have them.
+    pub fn actor_state(&self) -> Option<Arc<dyn rsh_core::ports::ActorStateStore>> {
+        self.actor_state.clone()
+    }
+
     /// A backend on `rsh-store`'s in-memory doubles (tests and explicit development runs only).
     pub fn memory(env: Arc<dyn Env>) -> Self {
         let query_limits = QueryLimits::default();

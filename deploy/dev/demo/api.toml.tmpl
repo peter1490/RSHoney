@@ -38,6 +38,14 @@ recorder_keys_file = "${RUN}/api/recorder-keys.yaml"
 apply = false
 interval_secs = 3600
 
+# Exposure correlation: an export of the organisation's assets and the operator's product
+# mapping (schema in crates/rsh-api/README.md). Not set: the capability answers not_configured.
+# [inventory]
+# path = "${RUN}/api/inventory.json"
+# mapping_file = "${RUN}/api/inventory-mapping.yaml"
+# interval_secs = 3600
+# max_age_days = 14
+
 [dev]
 development = true
 api_key_file = "${RUN}/api-key"
