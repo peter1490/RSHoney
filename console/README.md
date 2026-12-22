@@ -51,6 +51,8 @@ useApiStream(id, args | null, { onEvent | onBatch, batching?, onLagged? })
                                                   // queue, batched delivery; { status, skipped, restart }
 useSecretMutation(id)                             // { reveal, result, clear }: memory only
 useNotConfigured(id, variant?)                    // what the server said it lacks, or null
+outcomeUnknown(error); errorSentence(error)       // a change that may have been made; see below
+ANSWER_TIMEOUT_MS; useOverdue(pending, ms)        // 35 s; "there is still no answer"
 useDownload(); useDownloadHref(); useExport()     // API download operations and exports only
 etagOf(row); isAccepted(result); rangeParams(range); invalidateModules(qc, modules)
 transport.call(id, { path, query, body, ifMatch, signal }) → { status, body, etag }
@@ -70,6 +72,8 @@ useTimeRange(); useToast(); useSearchParamState(); useSetSearchParams(); useTabl
 <HuntButton spec={() => HuntSpec} />  <ApiHuntButton subject={{ kind, id }} />  // KQL/Lucene to copy
 <FidelityGate profile />  <ActionLink to disabled title />
 useOperation(onStale).run(fn, success | (result) => success)  // e.g. "queued" for a 202
+<ChangeError error label />; describeError(error); failureTitle(error, failed, unknown?)
+<Button loading keepFocus />                      // busy, inert, and keeps the focus
 
 // Links (src/app/paths.ts)
 paths.*; entityPath(kind, id); consolePathOf(apiHref)
@@ -127,6 +131,20 @@ disabled, with the server's own words. No success is shown, and a list that cann
 so instead of showing no rows. In development and tests, `createMockTransportFrom({ unconfigured })`
 takes capabilities away (`src/api/mock/capabilities.ts`).
 
+## When the answer to a change is lost
+
+A change that gets no answer, a success that cannot be read or a server error may have been made.
+It is reported as "Outcome unknown", never as "failed" or "refused" (`outcomeUnknown` in
+`src/api/errors.ts`; `ChangeError`, `describeError` and `failureTitle` apply it). A refusal (4xx)
+and `not_configured` changed nothing and read as before. A change is any operation that is not a
+GET, except the POSTs that only read: `checkPersona`, `revealCredentialSecret` and
+`revealHoneytokenValue` (a list kept by hand). The console never sends a change again by itself,
+and its network message asks to retry a read only.
+
+The console assumes the API's default request timeout, 30 s (`RSH_API_REQUEST_TIMEOUT_SECS`). It
+does not read the setting. Set it higher and the console gives up first: a release still being
+executed is reported as stopped after 30 s, and a read is dropped after 35 s.
+
 ## Verified and not verified
 
 Verified by tests in this directory:
@@ -158,8 +176,13 @@ Verified by tests in this directory:
 - A kill switch is shown in force only when every listed node confirms it in a current
   reading; node words the console does not know are shown as they are and counted as not
   applied. After a release is executed, the approval page shows what the switch says.
-- An answer that does not say whether a kill switch was engaged, a release executed or a
-  session ended is reported as an unknown outcome, not as a failure.
+- An answer that does not say whether a change was made is reported as an unknown outcome, not
+  as a failure. Tested on the shared components, and on engaging a kill switch, executing a
+  release, the session actions, revoking a key, sending a delivery again, acknowledging several
+  alerts and deleting several pins. Other pages use the shared components and have no test of
+  their own for it.
+- A page reopened on an old reading says "Reading again…" and raises no alarm until the read
+  fails or ages. A tab looked at again reads the switches at once.
 - Overview figures agree with the session searches their tiles link to.
 - No dead ends across modules (`src/app/links.test.tsx`): every identifier a mock answer names
   resolves in the module that owns it, every link a crawled page shows leads to a record its
@@ -215,6 +238,8 @@ captured from a reference system`). Documentation address ranges only, `.example
   only by identifier (`getClusterOperation`): the actor page follows those made in the view (in
   the URL, `requests`), not those made elsewhere; the actors mock answers them at once (200).
 - Only reads are timed out. A change that never answers leaves its control busy until the
-  browser gives up.
-- Session actions other than "End session" say "failed" when their answer is lost.
+  browser gives up. Engaging a kill switch and the two-person decisions say after 35 s that no
+  answer came; session actions and other forms stay busy without saying it.
+- After a lost answer, only the kill switch, approval, alert and pin views read again by
+  themselves. Elsewhere, reload the page to see what was done.
 - No end-to-end browser tests.
