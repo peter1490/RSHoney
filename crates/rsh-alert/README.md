@@ -237,7 +237,15 @@ deduplication into an open alert → routing. Suppressed firings are returned as
 A **silent mute** (`silent: true`, "raised but not notified") is not one of those: the firing
 goes on to deduplication, the alert it opens or updates carries `silenced: true`, and it is
 routed to no destination, neither at once nor in a digest. The mark follows the latest
-firing: once the mute is over, the next firing clears it.
+firing: once the mute is over, the next firing clears it. A muted firing counts for nothing
+in the notification schedule (`notifications`, `last_notified_at`), so that the mute hides
+only what it matches:
+
+* an alert opened under it has `notifications: 0`, and the first firing no mute covers
+  notifies it at once, routed as `opened` (the action is a re-notification);
+* a firing still waiting for its re-notification is sent when due, although a muted one
+  came after it;
+* whoever was told an alert opened is told it closed.
 
 ## The console's records (`console`)
 

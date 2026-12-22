@@ -780,6 +780,7 @@ impl Engine {
         alert.superseded_by = superseded_by;
         self.closed_index.insert(key.to_owned(), alert.id.clone());
         self.stats.closed += 1;
+        closing(&mut alert);
         let routes = self.deliver(&alert, NotifyReason::Closed, now);
         Some(AlertAction::Closed { alert, routes })
     }
@@ -1224,7 +1225,8 @@ impl Engine {
                 }
                 continue;
             }
-            if alert.pending_firings == 0 {
+            // A silent mute covering the latest firing hides that one, not those before it.
+            if alert.pending_firings == 0 || (alert.silenced && !alert.notify_pending) {
                 continue;
             }
             let intervals = rule
@@ -1241,6 +1243,8 @@ impl Engine {
             alert.notifications = alert.notifications.saturating_add(1);
             alert.last_notified_at = now;
             alert.pending_firings = 0;
+            alert.notify_pending = false;
+            alert.silenced = false;
             let alert = alert.clone();
             self.stats.renotified += 1;
             let routes = self.deliver(&alert, NotifyReason::Renotified, now);
@@ -1440,6 +1444,7 @@ impl Engine {
             alert.silenced = silenced;
             alert.updated_at = now;
             alert.pending_firings = alert.pending_firings.saturating_add(1);
+            alert.notify_pending |= !silenced;
             let vars = RenderVars {
                 rule,
                 vars: &f.vars,
@@ -1448,19 +1453,31 @@ impl Engine {
             };
             alert.summary = rule.summary.render(&f.doc, &vars, lim.max_summary_bytes);
             let intervals = rule.renotify.as_deref().unwrap_or(&self.config.renotify);
-            let due = renotify_due(intervals, alert.notifications)
-                .is_some_and(|d| now.since(alert.last_notified_at) >= d);
+            // A silenced firing notifies nobody and counts for nothing in the schedule. The
+            // first one no mute covers is the alert's first notification when there was
+            // none, whatever the schedule says.
+            let first = alert.notifications == 0;
+            let due = !silenced
+                && (first
+                    || renotify_due(intervals, alert.notifications)
+                        .is_some_and(|d| now.since(alert.last_notified_at) >= d));
             if due {
                 alert.notifications = alert.notifications.saturating_add(1);
                 alert.last_notified_at = now;
                 alert.pending_firings = 0;
+                alert.notify_pending = false;
             }
             let alert = alert.clone();
             self.open.set_rank(&key, alert.severity as u8);
             self.stats.updated += 1;
             if due {
                 self.stats.renotified += 1;
-                let routes = self.deliver(&alert, NotifyReason::Renotified, now);
+                let reason = if first {
+                    NotifyReason::Opened
+                } else {
+                    NotifyReason::Renotified
+                };
+                let routes = self.deliver(&alert, reason, now);
                 out.push(AlertAction::Updated {
                     alert,
                     renotified: true,
@@ -1510,9 +1527,10 @@ impl Engine {
             updated_at: now,
             closed_at: None,
             close_reason: None,
-            notifications: 1,
+            notifications: u32::from(!silenced),
             last_notified_at: now,
             pending_firings: 0,
+            notify_pending: false,
             previous_alert: self.closed_index.peek(&key).cloned(),
             exclusive_group: activity.as_ref().and(rule.exclusive.clone()),
             activity,
@@ -1546,6 +1564,7 @@ impl Engine {
             self.closed_index.insert(old_key, old.id.clone());
             self.stats.closed += 1;
             self.stats.open_alerts_evicted += 1;
+            closing(&mut old);
             let routes = self.deliver(&old, NotifyReason::Closed, now);
             out.push(AlertAction::Closed { alert: old, routes });
         }
@@ -1758,6 +1777,14 @@ pub(crate) fn process_with_clock(
 /// Engine tick helper for back-testing.
 pub(crate) fn tick_with_clock(engine: &mut Engine, now: Timestamp) -> Vec<AlertAction> {
     engine.tick_at(now)
+}
+
+/// Who was told an alert opened is told it closed: a silent mute covers firings, and the
+/// latest one being covered hides nothing else.
+fn closing(alert: &mut Alert) {
+    if alert.notifications > 0 {
+        alert.silenced = false;
+    }
 }
 
 #[cfg(test)]

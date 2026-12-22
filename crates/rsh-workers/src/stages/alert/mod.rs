@@ -933,7 +933,9 @@ impl AlertStage {
                     routes,
                     "renotified",
                     Some(u64::from(alert.notifications)),
-                    emit.renotified,
+                    // The first notification of an alert opened under a silent mute stands
+                    // for its opening.
+                    emit.renotified || (alert.notifications == 1 && emit.opened),
                 ),
                 AlertAction::Updated {
                     alert,

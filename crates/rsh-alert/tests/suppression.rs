@@ -4,7 +4,8 @@ mod common;
 
 use common::*;
 use rsh_alert::{
-    AlertAction, EngineConfig, MaintenanceSpec, Millis, MuteScope, MuteSpec, Severity, Timestamp,
+    AlertAction, EngineConfig, MaintenanceSpec, Millis, MuteScope, MuteSpec, NotifyReason,
+    Severity, Timestamp,
 };
 use rsh_base::Env;
 use serde_json::{Value, json};
@@ -139,6 +140,149 @@ fn an_alert_notifies_again_once_its_silent_mute_ran_out() {
             if !alert.silenced && !routes.is_empty())
     });
     assert!(notified, "{a:?}");
+}
+
+/// A rule that deduplicates by decoy, so that one alert holds the firings of many sources.
+fn by_decoy(renotify: &str) -> String {
+    format!(
+        r#"
+  - id: t.hit
+    version: 1
+    severity: high
+    title: "hit on {{{{rshoney.decoy.id}}}}"
+    when: {{ field: kind, eq: hit }}
+    dedup: {{ by: [rshoney.decoy.id] }}
+    renotify: {renotify}
+    auto_close: 2h
+"#
+    )
+}
+
+fn hit(src: &str) -> Value {
+    json!({"kind": "hit", "source": {"ip": src}, "rshoney": {"decoy": {"id": "dcy_1"}}})
+}
+
+/// A silent mute of the source `src`, or of everything.
+fn quiet(src: Option<&str>, secs: i64, env: &rsh_base::TestEnv) -> MuteSpec {
+    let mut m = mute("quiet", MuteScope::Global, secs, env);
+    m.silent = true;
+    m.when = src.map(|s| json!({"field": "source.ip", "eq": s}));
+    m
+}
+
+/// The destinations and reasons an action was routed to.
+fn told(actions: &[AlertAction]) -> Vec<NotifyReason> {
+    let mut r: Vec<NotifyReason> = actions
+        .iter()
+        .flat_map(|a| a.routes().iter().map(|r| r.reason))
+        .collect();
+    r.sort_unstable();
+    r.dedup();
+    r
+}
+
+const MUTED: &str = "192.0.2.1";
+const OTHER: &str = "192.0.2.2";
+
+#[test]
+fn a_silent_mute_of_one_source_hides_no_other() {
+    let env = env();
+    let mut e = engine(pack(&by_decoy("[15m, 1h]")), env.clone());
+    e.add_mute(quiet(Some(MUTED), 86_400, &env)).unwrap();
+    assert!(told(&e.process(&ev(&env, hit(MUTED)))).is_empty());
+    assert_eq!(e.open_alerts()[0].notifications, 0, "nobody was told");
+    advance(&env, 60);
+    // The first firing the mute does not cover is the alert's first notification.
+    let a = e.process(&ev(&env, hit(OTHER)));
+    assert_eq!(told(&a), vec![NotifyReason::Opened], "{a:?}");
+    match &a[0] {
+        AlertAction::Updated {
+            alert, renotified, ..
+        } => {
+            assert!(*renotified && !alert.silenced);
+            assert_eq!(alert.notifications, 1);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn a_long_silent_mute_delays_nothing_after_it() {
+    let env = env();
+    let mut e = engine(pack(&by_decoy("[15m, 1h, 6h, 24h]")), env.clone());
+    e.add_mute(quiet(None, 6 * 3600, &env)).unwrap();
+    for _ in 0..36 {
+        assert!(told(&e.process(&ev(&env, hit(MUTED)))).is_empty());
+        assert!(told(&e.tick(env.now())).is_empty());
+        advance(&env, 600);
+    }
+    let a = e.process(&ev(&env, hit(MUTED)));
+    assert_eq!(told(&a), vec![NotifyReason::Opened], "{a:?}");
+    // The schedule starts from that notification.
+    advance(&env, 600);
+    assert!(told(&e.process(&ev(&env, hit(MUTED)))).is_empty());
+    advance(&env, 300);
+    assert_eq!(told(&e.tick(env.now())), vec![NotifyReason::Renotified]);
+}
+
+#[test]
+fn an_alert_that_never_renotifies_is_still_told_of_after_its_mute() {
+    let env = env();
+    let mut e = engine(pack(&by_decoy("[]")), env.clone());
+    e.add_mute(quiet(None, 60, &env)).unwrap();
+    assert!(told(&e.process(&ev(&env, hit(MUTED)))).is_empty());
+    advance(&env, 120);
+    assert!(told(&e.tick(env.now())).is_empty());
+    let a = e.process(&ev(&env, hit(MUTED)));
+    assert_eq!(told(&a), vec![NotifyReason::Opened], "{a:?}");
+    advance(&env, 3600);
+    assert!(
+        told(&e.process(&ev(&env, hit(MUTED)))).is_empty(),
+        "never again"
+    );
+}
+
+#[test]
+fn a_muted_firing_hides_neither_what_is_pending_nor_the_closing() {
+    let env = env();
+    let mut e = engine(pack(&by_decoy("[15m, 1h]")), env.clone());
+    e.add_mute(quiet(Some(MUTED), 86_400, &env)).unwrap();
+    assert_eq!(
+        told(&e.process(&ev(&env, hit(OTHER)))),
+        vec![NotifyReason::Opened]
+    );
+    advance(&env, 60);
+    assert!(
+        told(&e.process(&ev(&env, hit(OTHER)))).is_empty(),
+        "not due"
+    );
+    advance(&env, 60);
+    assert!(told(&e.process(&ev(&env, hit(MUTED)))).is_empty());
+    // The other source's firing still waits, whatever the latest one was.
+    advance(&env, 900);
+    let a = e.tick(env.now());
+    assert_eq!(told(&a), vec![NotifyReason::Renotified], "{a:?}");
+    assert!(!a[0].alert().unwrap().silenced);
+    // Only muted firings since: nothing more to say, but who was told it opened is told it
+    // closed.
+    advance(&env, 60);
+    assert!(told(&e.process(&ev(&env, hit(MUTED)))).is_empty());
+    advance(&env, 3600);
+    assert!(told(&e.tick(env.now())).is_empty());
+    advance(&env, 3 * 3600);
+    assert_eq!(told(&e.tick(env.now())), vec![NotifyReason::Closed]);
+}
+
+#[test]
+fn an_alert_nobody_was_told_of_closes_quietly() {
+    let env = env();
+    let mut e = engine(pack(&by_decoy("[15m]")), env.clone());
+    e.add_mute(quiet(None, 86_400, &env)).unwrap();
+    e.process(&ev(&env, hit(MUTED)));
+    advance(&env, 3 * 3600);
+    let a = e.tick(env.now());
+    assert_eq!(kinds(&a), vec!["closed"]);
+    assert!(told(&a).is_empty());
 }
 
 #[test]

@@ -445,12 +445,17 @@ pub struct Alert {
     /// Why it closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_reason: Option<CloseReason>,
-    /// Notifications sent so far (opening counts as the first).
+    /// Notifications sent so far (opening counts as the first; 0 while every firing was
+    /// silently muted).
     pub notifications: u32,
-    /// Processing time of the latest notification.
+    /// Processing time of the latest notification (of the opening when there was none).
     pub last_notified_at: Timestamp,
     /// Firings merged since the latest notification.
     pub pending_firings: u64,
+    /// One of them is covered by no silent mute: it is still owed a re-notification,
+    /// whatever covered the latest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_pending: bool,
     /// The previous alert with the same key, when this one re-opened a closed problem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_alert: Option<String>,
