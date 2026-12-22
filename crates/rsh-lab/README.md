@@ -430,8 +430,8 @@ If it is lost, or the machine is not trusted any more:
 2. find what it reported: every job and result names the key (`worker: {id, name}` on the job
    list, scorecard, diff, drift check, miss replay, proposed route and session replay), and the
    audit log has `labworker:{id}` on each claim and result;
-3. ask again for those measurements and replays. Probe set versions it published stay until
-   somebody deletes them.
+3. ask again for those measurements and replays, and delete the probe set versions it
+   published (`deleteCorpusSet`, `DELETE /api/v1/corpora/{set}?version=`).
 
 | Job | What is done | What is reported |
 |---|---|---|
@@ -469,7 +469,8 @@ If it is lost, or the machine is not trusted any more:
   a report; the last 200 job directories under `lab/out/runner/jobs`.
 - SIGINT or SIGTERM gives the current job back.
 - With a job in hand, it tells the control plane which probe sets `lab/corpus` holds, when
-  they changed.
+  they changed. It warns when some were not stored (no room, or a version already published
+  with other content), and sends them again with its next job while there was no room.
 
 ## Verified against a real system vs not
 

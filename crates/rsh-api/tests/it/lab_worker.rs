@@ -1809,23 +1809,35 @@ async fn probe_sets_are_published_under_a_job_and_kept() {
     assert!(listed().await.is_empty());
 
     let r = fx.worker(&key, "corpora", set(&job, &lease, 1, 40)).await;
-    assert_eq!(r.json, json!({"sets": 1, "kept": []}), "{}", r.text());
+    assert_eq!(
+        r.json,
+        json!({"sets": 1, "kept": [], "not_stored": []}),
+        "{}",
+        r.text()
+    );
     let r = fx.worker(&key, "corpora", set(&job, &lease, 1, 40)).await;
-    assert_eq!(r.json, json!({"sets": 0, "kept": []}), "{}", r.text());
+    assert_eq!(
+        r.json,
+        json!({"sets": 0, "kept": [], "not_stored": []}),
+        "{}",
+        r.text()
+    );
     let r = fx.worker(&key, "corpora", set(&job, &lease, 1, 2)).await;
     assert_eq!(
         r.json,
-        json!({"sets": 0, "kept": ["http-core@1"]}),
+        json!({"sets": 0, "kept": ["http-core@1"], "not_stored": []}),
         "{}",
         r.text()
     );
     assert_eq!(listed().await[0]["probes"], 40);
+    let left_out = || async { fx.jobs(&fx.dee).await[0]["sets_not_stored"].clone() };
+    assert_eq!(left_out().await, json!(["http-core@1"]));
     let r = fx
         .worker(&key, "corpora", set(&job, &lease, u32::MAX, 2))
         .await;
     assert_eq!(r.code(), "validation_failed", "{}", r.text());
     assert_eq!(listed().await.len(), 1);
-    // None is ever removed, so only so many are kept.
+    // Only so many are kept: what has no room is said, on the answer and on the job.
     let many = |call: usize| {
         let sets: Vec<_> = (0..200)
             .map(|i| json!({"set": format!("s{call}-{i}"), "version": 1, "probes": 1}))
@@ -1837,9 +1849,55 @@ async fn probe_sets_are_published_under_a_job_and_kept() {
         assert_eq!(r.json["sets"], 200, "{}", r.text());
     }
     let r = fx.worker(&key, "corpora", many(9)).await;
-    assert_eq!(r.code(), "validation_failed", "{}", r.text());
+    assert_eq!(r.json["sets"], 199, "{}", r.text());
+    assert_eq!(r.json["not_stored"], json!(["s9-199@1"]), "{}", r.text());
+    assert_eq!(left_out().await, json!(["s9-199@1"]));
     let r = fx.worker(&key, "corpora", many(0)).await;
     assert_eq!(r.json["sets"], 0, "{}", r.text());
+    assert!(left_out().await.is_null(), "the latest publication");
+
+    // Deleting a set makes room. Who administers profiles may, and only for a set there is.
+    let delete = |token: String, path: &'static str| {
+        let fx = &fx;
+        async move {
+            let path = format!("/api/v1/corpora/{path}");
+            fx.h.call(Method::DELETE, &path, Some(&token), None).await
+        }
+    };
+    let vic = fx.h.token("vic", &["viewer"]);
+    let r = delete(vic, "s0-0").await;
+    assert_eq!(r.status, 403, "{}", r.text());
+    for unknown in ["nothing", "s0-0?version=2"] {
+        let r = delete(fx.dee.clone(), unknown).await;
+        assert_eq!(r.status, 404, "{unknown}: {}", r.text());
+    }
+    let r = delete(fx.dee.clone(), "s0-0?version=1").await;
+    assert_eq!(r.status, 204, "{}", r.text());
+    assert_eq!(fx.audited("profiles.corpus.delete"), 1);
+    let r = fx.worker(&key, "corpora", many(9)).await;
+    assert_eq!(r.json["sets"], 1, "{}", r.text());
+    assert_eq!(r.json["not_stored"], json!([]), "{}", r.text());
+
+    // A set a measurement is to use stays until it is over.
+    let done = json!({"kind": "failed", "reason": "enough", "retryable": false});
+    assert_eq!(fx.report(&key, &job, &lease, done).await.status, 200);
+    fx.register_version().await;
+    let r = fx.measure("score", None).await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    let used = r.json["job"]["spec"]["corpora"][0]["set"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = format!("/api/v1/corpora/{used}");
+    let r = fx.h.call(Method::DELETE, &path, Some(&fx.dee), None).await;
+    assert_eq!(r.code(), "in_use", "{}", r.text());
+    fx.h.env.advance(Duration::from_secs(1));
+    let queued = fx.jobs(&fx.dee).await;
+    let open = queued.iter().find(|j| j["state"] == "queued").unwrap();
+    let job = open["id"].as_str().unwrap();
+    assert_eq!(fx.cancel(&fx.dee, job).await.status, 204);
+    let r = fx.h.call(Method::DELETE, &path, Some(&fx.dee), None).await;
+    assert_eq!(r.status, 204, "{}", r.text());
 }
 
 /// Somebody still holds a revoked key: that is on the record, once an hour.

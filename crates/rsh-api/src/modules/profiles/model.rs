@@ -356,6 +356,15 @@ pub struct ProfileDiff {
     pub omitted: u64,
 }
 
+/// Query of `deleteCorpusSet`.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CorpusDeleteQuery {
+    /// Only this version (default: every version of the set).
+    #[serde(default)]
+    pub version: Option<u32>,
+}
+
 /// Query of `getFidelityScorecard`.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

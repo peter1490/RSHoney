@@ -43,7 +43,7 @@ use self::model::{
     MeasurementAccepted, NewLabWorker, NewMeasurement, ResultAnswer, ResultRequest, WaitingAnswer,
 };
 use self::queue::{LabDoneJob, LabQueue, LabSlot, Swept};
-use crate::app::{ApiJson, ApiPath, AppState, Ctx, ListReq, Registrar};
+use crate::app::{ApiJson, ApiPath, ApiQuery, AppState, Ctx, ListReq, Registrar};
 use crate::audit::{AuditActor, AuditEntry, AuditEvent, AuditObject, AuditOutcome};
 use crate::auth::secret::{
     LAB_TOKEN_PREFIX, digest_eq, format_token, hash_secret, new_secret, split_token,
@@ -57,7 +57,7 @@ use crate::inventory::FIDELITY_LAB;
 use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
 use crate::modules::credentials::rows::select_rows;
 use crate::modules::fleet::model::ProfileVersion;
-use crate::modules::profiles::model::{CorpusSet, DiffReport, Miss, Scorecard};
+use crate::modules::profiles::model::{CorpusDeleteQuery, CorpusSet, DiffReport, Miss, Scorecard};
 use crate::modules::profiles::ports::ProfileRegistry;
 use crate::modules::shared::{Stored, repo_source};
 use crate::store::{Repository, StoreError, Versioned};
@@ -488,6 +488,21 @@ pub(super) fn register(r: &mut Registrar) {
             .no_content("The job is over; what waits for it says it was cancelled.")
             .errors(&[ErrorCode::Conflict]),
         cancel_job,
+    );
+    r.add(
+        Op::delete("/api/v1/corpora/{set}", "deleteCorpusSet", MANAGE)
+            .summary("Delete a probe set")
+            .describe(
+                "Removes a probe set the lab published, or one `version` of it: at most 2000 \
+                 versions are kept, and a new one is not stored once they are. Refused while a \
+                 queued or running measurement uses it. A lab worker publishes its sets again \
+                 with its next job.",
+            )
+            .path_param::<String>("set", "Set name.")
+            .query::<CorpusDeleteQuery>()
+            .no_content("The set is gone.")
+            .errors(&[ErrorCode::NotFound, ErrorCode::InUse, ErrorCode::Conflict]),
+        delete_corpus,
     );
     r.add(
         Op::post(
@@ -1183,17 +1198,6 @@ async fn publish_corpora(
         *n = (*n).max(v.value.version);
         known.insert((v.value.set, v.value.version));
     }
-    let added = body
-        .sets
-        .iter()
-        .filter(|s| !known.contains(&(s.set.clone(), s.version)))
-        .count();
-    if added > 0 && known.len().saturating_add(added) > MAX_CORPUS_VERSIONS {
-        return Err(ApiError::invalid_field(
-            "sets",
-            format!("at most {MAX_CORPUS_VERSIONS} probe set versions are kept"),
-        ));
-    }
     for (i, s) in body.sets.iter().enumerate() {
         let from = newest.get(&s.set).copied().unwrap_or_default();
         if s.version > from.saturating_add(MAX_VERSION_STEP) {
@@ -1212,8 +1216,18 @@ async fn publish_corpora(
     .await?;
     let mut written = 0u64;
     let mut kept = Vec::new();
+    let mut not_stored = Vec::new();
+    // New versions are taken while there is room.
+    let mut room = MAX_CORPUS_VERSIONS.saturating_sub(known.len());
     for s in body.sets {
         let id = format!("{}@{}", s.set, s.version);
+        if !known.contains(&(s.set.clone(), s.version)) {
+            let Some(left) = room.checked_sub(1) else {
+                not_stored.push(id);
+                continue;
+            };
+            room = left;
+        }
         let record = CorpusSet {
             id: id.clone(),
             set: s.set,
@@ -1243,8 +1257,59 @@ async fn publish_corpora(
             Err(e) => return Err(e.into()),
         }
     }
+    let left_out: Vec<String> = not_stored.iter().chain(&kept).cloned().collect();
+    queue(&ctx)?
+        .note_sets(body.job, scope.0, &body.lease, &left_out, ctx.now())
+        .await?;
     Ok(Json(CorporaPublished {
         sets: written,
         kept,
+        not_stored,
     }))
+}
+
+/// Removes a probe set, or one version of it: what makes room when the store is full.
+async fn delete_corpus(
+    ctx: Ctx,
+    ApiPath(set): ApiPath<String>,
+    ApiQuery(q): ApiQuery<CorpusDeleteQuery>,
+) -> Result<Response, ApiError> {
+    let repo = repo::<CorpusSet>(&ctx)?;
+    let wanted = |name: &str, version: u32| name == set && q.version.is_none_or(|v| v == version);
+    let found: Vec<(String, u64)> = repo
+        .scan(10_000)
+        .await?
+        .into_iter()
+        .filter(|(_, v)| wanted(&v.value.set, v.value.version))
+        .map(|(key, v)| (key, v.revision))
+        .collect();
+    if found.is_empty() {
+        return Err(ApiError::not_found("probe set"));
+    }
+    let in_use = queue(&ctx)?.open().await?.into_iter().any(|(_, j)| {
+        matches!(&j.value.spec,
+            LabJobSpec::Score { corpora, .. } | LabJobSpec::Drift { corpora, .. }
+                if corpora.iter().any(|c| wanted(&c.set, c.version)))
+    });
+    if in_use {
+        return Err(ApiError::new(ErrorCode::InUse)
+            .detail("a queued or running measurement uses it: wait for it, or cancel it"));
+    }
+    let versions: Vec<&str> = found.iter().take(MAX_CORPORA).map(|(k, _)| k.as_str()).collect();
+    ctx.audit(
+        AuditEvent::object("corpus_set", &set)
+            .action("profiles.corpus.delete")
+            .detail(json!({"versions": found.len(), "first": versions})),
+    )
+    .await?;
+    for (key, revision) in &found {
+        match repo.delete(key, *revision).await {
+            Ok(()) | Err(StoreError::NotFound) => {}
+            Err(StoreError::Conflict { .. }) => {
+                return Err(ApiError::new(ErrorCode::Conflict).detail("the set changed; retry"));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }

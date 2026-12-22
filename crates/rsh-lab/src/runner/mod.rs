@@ -245,9 +245,22 @@ impl Worker {
             sets,
         };
         match self.api.corpora(&publication).await {
-            Ok(()) => {
+            Ok(done) => {
                 tracing::info!(sets = publication.sets.len(), "published the probe sets");
-                if let Ok(mut last) = self.published.lock() {
+                if !done.kept.is_empty() {
+                    tracing::warn!(
+                        sets = done.kept.join(", "),
+                        "published before with other content, which was kept: give them a new \
+                         version"
+                    );
+                }
+                if !done.not_stored.is_empty() {
+                    // Sent again with the next job: room may have been made.
+                    tracing::warn!(
+                        sets = done.not_stored.join(", "),
+                        "not stored: the control plane keeps no more probe set versions"
+                    );
+                } else if let Ok(mut last) = self.published.lock() {
                     *last = digest;
                 }
             }

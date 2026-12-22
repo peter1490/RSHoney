@@ -9,9 +9,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::wire::{
-    ArtifactAnswer, ArtifactUpload, ClaimAnswer, ClaimRequest, ClaimedJob, CorpusPublication,
-    InputRequest, JobKind, LabBytes, LeaseRequest, Report, ResultAnswer, ResultRequest,
-    WaitingAnswer,
+    ArtifactAnswer, ArtifactUpload, ClaimAnswer, ClaimRequest, ClaimedJob, CorporaPublished,
+    CorpusPublication, InputRequest, JobKind, LabBytes, LeaseRequest, Report, ResultAnswer,
+    ResultRequest, WaitingAnswer,
 };
 
 /// Largest answer read from the control plane.
@@ -314,8 +314,8 @@ impl Api {
     }
 
     /// Publishes the lab's probe sets.
-    pub async fn corpora(&self, sets: &CorpusPublication) -> Result<(), CallError> {
-        self.post("corpora", sets).await.map(|_| ())
+    pub async fn corpora(&self, sets: &CorpusPublication) -> Result<CorporaPublished, CallError> {
+        self.call("corpora", sets).await
     }
 }
 

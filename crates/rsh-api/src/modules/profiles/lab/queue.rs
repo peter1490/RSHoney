@@ -339,6 +339,7 @@ impl LabQueue {
             not_before: None,
             provenance: None,
             artifacts: Vec::new(),
+            sets_not_stored: Vec::new(),
             held_back,
             reported_at: None,
         };
@@ -565,6 +566,32 @@ impl LabQueue {
             }
         }
         Err(lost("the job kept changing; report again"))
+    }
+
+    /// Records on the job `worker` holds which of the probe sets it just published were not
+    /// stored.
+    pub async fn note_sets(
+        &self,
+        id: LabReplayId,
+        worker: LabWorkerId,
+        token: &str,
+        not_stored: &[String],
+        now: Timestamp,
+    ) -> Result<(), ApiError> {
+        for _ in 0..RETRIES {
+            let job = self.held(id, worker, token, now).await?;
+            if job.value.sets_not_stored == not_stored {
+                return Ok(());
+            }
+            let mut next = job.value;
+            next.sets_not_stored = not_stored.to_vec();
+            match self.jobs.update(&id.to_string(), job.revision, next).await {
+                Ok(_) => return Ok(()),
+                Err(StoreError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(lost("the job kept changing; publish again"))
     }
 
     /// Renews a lease, not past its deadline.

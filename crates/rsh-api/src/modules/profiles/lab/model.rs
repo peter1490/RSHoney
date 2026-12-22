@@ -279,6 +279,9 @@ pub struct LabQueueJob {
     /// Answers uploaded for this job: a result may only name these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<Sha256Digest>,
+    /// Probe sets published under this job that were not stored (see [`LabJobView`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sets_not_stored: Vec<String>,
     /// Queued, and not offered to a worker yet: the request that asked for it has still to
     /// write it where it is shown (a miss replay).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -340,6 +343,11 @@ pub struct LabJobView {
     /// What the result was measured against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<LabProvenance>,
+    /// `set@version` the worker last published under this job that were not stored: there was
+    /// no room (delete some), or the version already holds other content (the set needs a new
+    /// one).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sets_not_stored: Vec<String>,
     /// Whether a lab worker has been seen.
     pub lab: LabPresence,
 }
@@ -371,6 +379,7 @@ impl LabJobView {
             lab: LabPresence::default(),
             detail: job.detail,
             provenance: job.provenance,
+            sets_not_stored: job.sets_not_stored,
         }
     }
 }
@@ -898,6 +907,8 @@ pub struct CorporaPublished {
     pub sets: u64,
     /// `set@version` already published with other content, which was kept.
     pub kept: Vec<String>,
+    /// `set@version` left out for lack of room.
+    pub not_stored: Vec<String>,
 }
 
 /// The lab's probe sets, published by a worker that holds a job.

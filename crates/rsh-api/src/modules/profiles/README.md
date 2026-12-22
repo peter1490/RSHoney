@@ -21,6 +21,7 @@ vuln packs of a decoy. Status: `complete`.
 | `listLabWorkers`, `createLabWorker`, `revokeLabWorker` | `/api/v1/lab/workers[/{id}]` | `admin.manage` (create: a person) | A worker key (`rshl_…`, stored hashed) opens the worker routes and nothing else. |
 | `listLabJobs` | `GET /api/v1/lab/jobs` | `data.read` | Open and finished jobs: kind, state, tries, holder, `not_before`, provenance, and `lab.worker_last_seen` (null: never). |
 | `cancelLabJob` | `DELETE /api/v1/lab/jobs/{id}` | who may ask for that kind | A job still waiting or held fails as cancelled. A session replay: `deception.manage` or `cases.write`. 204. `conflict` once the worker has reported (the report decides how the job ends), and while a miss replay is still being queued. |
+| `deleteCorpusSet` | `DELETE /api/v1/corpora/{set}[?version=]` | `deception.manage` | Removes a published probe set, or one version. 204. `in_use` while a queued or running score or drift check names it. |
 | `createProfileLabJob` | `POST /api/v1/profiles/{name}/lab-jobs` | `deception.manage` | Body `{version, kind: score|drift, reference?}`. `reference` is required for `drift` and refused for `score`. 202 with the job and `lab`. `conflict` while the same measurement is pending; `not_configured` without a worker key. |
 | `waitingLabJobs` | `GET /api/v1/lab/worker/waiting` | lab worker key | The kinds a claim would find work for. Changes nothing. |
 | `claimLabJob`, `renewLabJob`, `readLabJobInput`, `uploadLabJobArtifact`, `reportLabJob`, `publishLabCorpora` | `POST /api/v1/lab/worker/{claim, jobs/{id}/{heartbeat,inputs,artifacts,result}, corpora}` | lab worker key | What `rsh-lab serve` calls. |
@@ -96,7 +97,11 @@ stays open until every record its end changes is written.
 
 - Published by a worker that holds a job, after its claim. A published version is never
   written again (the answer lists it in `kept`); a new one is at most 1000 above the newest;
-  at most 2000 versions are kept. The console lists no set until a worker has taken a job.
+  at most 2000 versions are kept, and what has no room is listed in `not_stored`. The job says
+  both (`sets_not_stored`), and the worker sends its sets again with its next job until all
+  have room. The console lists no set until a worker has taken a job.
+- `deleteCorpusSet` makes room (audited). A deleted version can be published again, with other
+  content: results name the digest of each set they were measured with.
 
 **Audit**
 
@@ -119,15 +124,16 @@ With it, someone can:
   approved), false lab evidence on a session, a score up to `incomplete` with any byte counts,
   a clean drift check that hides a change, or a false drift alert;
 - fail those jobs or use up their tries;
-- while holding a job, add probe set versions (bounded as above). They cannot be removed: a
-  thief can fill the 2000, and new real versions are then refused.
+- while holding a job, add probe set versions (bounded as above): a thief can fill the 2000,
+  and new real versions are then not stored until the false ones are deleted.
 
 So a lab result is only as trustworthy as the lab machine. If a key is lost: revoke it
 (`revokeLabWorker`, `DELETE /api/v1/lab/workers/{id}`), make a new one, and ask again for what
 it reported. To find that: every job and result carries `worker: {id, name}` (scorecard, diff,
 drift check, miss replay, proposed route, session replay) and the job that made it, and the
 audit log names the key as `labworker:{id}` on each claim and result. A later result replaces
-a scorecard, diff or drift check, so an older one shows only in the audit log.
+a scorecard, diff or drift check, so an older one shows only in the audit log. Delete the
+probe set versions the key added (`lab.corpora.publish` in the audit log gives the times).
 
 ## Safety rules (tests in `tests/mod_profiles.rs`)
 

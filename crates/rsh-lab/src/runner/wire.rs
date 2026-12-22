@@ -419,6 +419,17 @@ pub struct SetScore {
     pub held_out: bool,
 }
 
+/// What a publication of probe sets did.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct CorporaPublished {
+    /// `set@version` already held with other content.
+    #[serde(default)]
+    pub kept: Vec<String>,
+    /// `set@version` left out for lack of room.
+    #[serde(default)]
+    pub not_stored: Vec<String>,
+}
+
 /// Byte parity over every probe.
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct ByteParity {
