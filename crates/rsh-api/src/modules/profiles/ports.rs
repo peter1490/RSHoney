@@ -68,6 +68,11 @@ pub trait FidelityLab: Send + Sync + 'static {
     /// Queues a replay of a miss against the reference (the lab has no egress and reverts the
     /// reference afterwards).
     fn enqueue_replay(&self, job: LabJob) -> BoxFuture<'_, Result<LabJob, ApiError>>;
+    /// Whether a queued job would be taken by anything. `false` refuses the request before
+    /// anything is written.
+    fn available(&self) -> BoxFuture<'_, Result<bool, ApiError>> {
+        Box::pin(async { Ok(true) })
+    }
 }
 
 /// In-memory [`FidelityLab`]: measurements are inserted by tests or a development loader;

@@ -13,6 +13,7 @@
 //! - `setDecoyVulnPacks` goes through the fleet's checked, audited and signed publication path
 //!   ([`crate::modules::fleet::exposure::commit`]).
 
+pub mod lab;
 pub mod model;
 pub mod ports;
 
@@ -36,6 +37,7 @@ use crate::contract::{ModuleInfo, ModuleStatus, Op};
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
 use crate::etag::{IfMatch, etag};
 use crate::ids::{ApprovalId, LabReplayId, MissId};
+use crate::inventory::FIDELITY_LAB;
 use crate::list::eval::select;
 use crate::list::export::ListSource;
 use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
@@ -43,8 +45,10 @@ use crate::modules::fleet::exposure::{self, DecoyChange};
 use crate::modules::fleet::model::{ProfileVersion, ReleaseChannel};
 use crate::modules::shared::{Resource, Stored, View, load, repo_of, repo_source};
 use crate::store::{Repository, StoreError, Versioned};
+use lab::model::DriftSummary;
 use model::{
-    BundleRecord, CloseMiss, CorpusSet, DiffQuery, GateOverride, GateStatus, LabJob, LabJobState,
+    BundleRecord, CloseMiss, CorpusSet, DiffQuery, GateOverride, GateState, GateStatus, LabJob,
+    LabJobState,
     Miss, MissClosure, MissResolution, MissStats, MissStatus, MissView, OverrideInput,
     OverrideStatus, ProfileDiff, ProfileScorecard, ProfileSummary, PromoteVersion,
     PromotionOutcome, PromotionStatus, ReplayAccepted, ReplayMiss, ScorecardQuery, SetVulnPacks,
@@ -78,6 +82,7 @@ pub fn register(r: &mut Registrar) {
     r.repository::<Miss>("miss", 100_000);
     r.repository::<GateOverride>("gate_override", 10_000);
     r.approval_executor(ApprovalKind::ProfileGateOverride, Arc::new(GateOverrideExecutor));
+    lab::register(r);
 
     r.add(
         Op::get("/api/v1/profiles", "listProfiles", READ)
@@ -397,6 +402,39 @@ fn miss_view(id: &str, v: Versioned<Miss>) -> MissView {
     }
 }
 
+/// The gate of a bundle the registry does not know: nothing measured.
+fn unknown_gate() -> GateState {
+    GateState {
+        status: GateStatus::NotMeasured,
+        reasons: vec!["the profile registry does not know this bundle".to_owned()],
+        measured_at: None,
+    }
+}
+
+/// The latest gate override of each version, by `name@version`.
+async fn latest_overrides(ctx: &Ctx) -> Result<HashMap<String, GateOverride>, ApiError> {
+    let mut out: HashMap<String, GateOverride> = HashMap::new();
+    for (_, o) in overrides(ctx)?.scan(SCAN).await? {
+        let o = o.value;
+        let key = o.version.to_string();
+        if out
+            .get(&key)
+            .is_none_or(|p| (p.requested_at, p.id) < (o.requested_at, o.id))
+        {
+            out.insert(key, o);
+        }
+    }
+    Ok(out)
+}
+
+/// The fidelity gate the registry records for `profile`.
+async fn gate_of(ctx: &Ctx, profile: &ProfileRef) -> Result<GateStatus, ApiError> {
+    Ok(registry(ctx)?
+        .get(profile)
+        .await?
+        .map_or(GateStatus::NotMeasured, |b| b.gate.status))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Profiles, scorecards, diffs, corpora
 
@@ -417,6 +455,7 @@ async fn list_profiles(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiE
             *c = c.saturating_add(1);
         }
     }
+    let overrides = latest_overrides(&ctx).await?;
     let mut open: HashMap<String, u64> = HashMap::new();
     for (_, m) in misses(&ctx)?.scan(SCAN).await? {
         if m.value.status != MissStatus::Closed {
@@ -454,6 +493,7 @@ async fn list_profiles(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiE
                 .zip(bundle)
                 .map(|(r, b)| r.bundle_sha256 == b.bundle_sha256),
             decoys: bound.get(&key).copied().unwrap_or(0),
+            gate_override: overrides.get(&key).cloned(),
             profile: p,
         });
     }
@@ -484,14 +524,19 @@ async fn scorecard(
         return Err(ApiError::not_found("profile version"));
     }
     let lab = ctx.port::<dyn FidelityLab>()?;
+    let drifts = ctx.port::<dyn Repository<DriftSummary>>()?;
+    let mut overrides = latest_overrides(&ctx).await?;
     let mut versions = Vec::with_capacity(refs.len());
     for p in refs {
-        let bundle = k.bundles.get(&p.to_string());
+        let key = p.to_string();
+        let bundle = k.bundles.get(&key);
         versions.push(VersionScore {
             channel: k.channel(&p),
-            gate: bundle.map(|b| b.gate.clone()),
+            gate: bundle.map_or_else(unknown_gate, |b| b.gate.clone()),
             signature: bundle.map(|b| b.signature.clone()),
             scorecard: lab.scorecard(&p).await?,
+            drift: drifts.get(&key).await?.map(|v| v.value),
+            gate_override: overrides.remove(&key),
             profile: p,
         });
     }
@@ -627,6 +672,9 @@ async fn replay_miss(
         state: LabJobState::Queued,
         queued_at: ctx.now(),
         queued_by: ctx.principal().id.clone(),
+        response: None,
+        provenance: None,
+        detail: None,
     };
     let mut next = m.clone();
     next.status = MissStatus::Replaying;
@@ -634,6 +682,9 @@ async fn replay_miss(
     let excess = next.replays.len().saturating_sub(MAX_REPLAYS);
     next.replays.drain(..excess);
     let lab = ctx.port::<dyn FidelityLab>()?;
+    if !lab.available().await? {
+        return Err(ApiError::not_configured(FIDELITY_LAB));
+    }
     ctx.audit(
         AuditEvent::object("miss", &key)
             .before(m)
@@ -948,6 +999,7 @@ async fn promote_record(
         event = event.approval(o.id);
     }
     ctx.audit(event).await?;
+    let gate = gate_of(ctx, &cur.value.spec.profile).await?;
     let repo = repo_of::<ProfileVersion>(ctx)?;
     let v = match repo.update(key, cur.revision, next).await {
         Ok(v) => v,
@@ -978,6 +1030,7 @@ async fn promote_record(
             .map(|o| o.blockers.clone())
             .unwrap_or_default(),
         gate_override: executed,
+        gate,
         version,
     };
     Ok(out)
@@ -1078,6 +1131,7 @@ async fn request_override(
         version: View::of(ProfileVersion::KIND, key, cur),
         blockers,
         gate_override: Some(ov),
+        gate: gate_of(ctx, version).await?,
     };
     Ok(tagged(
         StatusCode::ACCEPTED,
@@ -1167,6 +1221,7 @@ async fn execute_override(
             to,
             blockers: ov.blockers.clone(),
             gate_override: done,
+            gate: gate_of(ctx, &ov.version).await?,
             version: View::of(ProfileVersion::KIND, key, &v),
         };
         return Ok(tagged(StatusCode::OK, &out.version.meta.etag.clone(), &out));

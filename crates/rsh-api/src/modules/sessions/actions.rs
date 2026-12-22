@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::SessionAction;
-use super::model::{SessionRecord, SessionStore};
+use super::model::{SessionRecord, SessionStore, TransactionRecord};
 use crate::app::{ApiJson, ApiPath, Ctx};
 use crate::audit::AuditEvent;
 use crate::authz::Permission;
@@ -48,6 +48,8 @@ use crate::modules::detection::drafts::{DraftFormat, DraftSource, DraftSpec, cre
 use crate::modules::detection::routing::{Cidr, KnownScanner, cidr_contains, parse_cidr};
 use crate::modules::fleet::model::{KillSwitch, KillSwitchScope, KillSwitchState};
 use crate::modules::fleet::state::{self, EngageKillSwitch};
+use crate::inventory::LAB_REPLAY;
+use crate::modules::profiles::lab::model::{LabRequest, MAX_JOB_REQUESTS};
 use crate::modules::live::pins::{Pin, PinNotifier, PinTargetKind, create_pin};
 use crate::modules::shared::Stored;
 use crate::modules::sharing::model::{AllowEntry, AllowKind};
@@ -172,6 +174,9 @@ pub struct LabReplayRequest {
     /// Why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The requests recorded for those transactions, for the lab to read by digest.
+    #[serde(default)]
+    pub requests: Vec<LabRequest>,
 }
 
 /// Queue of lab replays (production: `rsh-lab`, which replays against the reference system
@@ -188,6 +193,10 @@ pub trait LabReplayQueue: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<Vec<LabReplayRequest>, String>> {
         let _ = (session, max);
         Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Whether a queued replay would be taken by anything. `false` refuses the request.
+    fn available(&self) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
     }
 }
 
@@ -933,6 +942,7 @@ async fn replay_in_lab(
             format!("{t} is not a transaction of this session"),
         ));
     }
+    let requests = lab_requests(&rec, &transactions);
     let req = LabReplayRequest {
         id: LabReplayId::generate(ctx.env()),
         session: id,
@@ -942,8 +952,12 @@ async fn replay_in_lab(
         requested_by: ctx.principal().id.clone(),
         requested_at: ctx.now(),
         reason,
+        requests,
     };
     let queue = ctx.port::<dyn LabReplayQueue>()?;
+    if !queue.available().await.map_err(port_down)? {
+        return Err(ApiError::not_configured(LAB_REPLAY));
+    }
     ctx.audit(audit_for(
         action,
         id,
@@ -958,6 +972,37 @@ async fn replay_in_lab(
     let mut out = SessionActionResult::new(action, id, ActionStatus::Queued);
     out.lab_replay = Some(rid);
     Ok(out)
+}
+
+/// What the lab is given of the chosen transactions (empty: all): at most
+/// [`MAX_JOB_REQUESTS`], those whose request was kept first.
+fn lab_requests(rec: &SessionRecord, chosen: &[TransactionId]) -> Vec<LabRequest> {
+    let wanted: BTreeSet<TransactionId> = chosen.iter().copied().collect();
+    let mut all: Vec<&TransactionRecord> = rec
+        .transactions
+        .iter()
+        .filter(|t| wanted.is_empty() || wanted.contains(&t.id))
+        .collect();
+    if all.len() > MAX_JOB_REQUESTS {
+        all.sort_by_key(|t| t.request_sha256.is_none());
+        all.truncate(MAX_JOB_REQUESTS);
+        all.sort_by_key(|t| (t.at, t.id));
+    }
+    all.into_iter()
+        .map(|t| {
+            let plain = rec.summary.protocol.clone().unwrap_or_default();
+            LabRequest {
+                transaction: t.id,
+                protocol: if plain == "http" && t.event.tls.is_some() {
+                    "https".to_owned()
+                } else {
+                    plain
+                },
+                request_sha256: t.request_sha256,
+                decoy_response_sha256: t.response_sha256,
+            }
+        })
+        .collect()
 }
 
 async fn draft_rule(

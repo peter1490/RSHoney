@@ -26,6 +26,7 @@ pub mod exploits;
 pub mod feeds;
 pub(crate) mod findings;
 pub mod install;
+pub mod lab;
 pub mod live;
 pub mod maintenance;
 pub mod novelty;

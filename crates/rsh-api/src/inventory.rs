@@ -160,11 +160,6 @@ pub const HANDOFFS: &[Handoff] = &[
     unread("table:DesiredStateDoc", "published states, typed"),
     unread("table:IntegrationRow", "integrations, typed"),
     unread("integration_record", "settings of the tools to connect to"),
-    unread("corpus_set", "traffic for the fidelity lab"),
-    unread(
-        "gate_override",
-        "fidelity gate overrides for the release pipeline",
-    ),
     unread(
         "placement",
         "where honeytokens are planted, for the pipeline",
