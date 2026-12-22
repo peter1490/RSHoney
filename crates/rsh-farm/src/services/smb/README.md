@@ -43,7 +43,8 @@ shares:                                 # one entry per reachable disk share of 
                                         # (limits.max_open_handles bounds open files)
     providers: {}                       # content providers the manifest names (templates)
     alternate_streams: false            # default false: keep the manifest's rules;
-                                        # true: NTFS named streams in this share's world
+                                        # true: clients may create, write, read and list
+                                        # NTFS named streams (`name:stream`)
     listing: name                       # name (default): sorted, ignoring case; creation:
                                         # manifest order, then the order entries were created
 homes:                                  # optional, one ShareSpec as above: the home shares of a
@@ -115,7 +116,7 @@ chunk and path lengths from `config.limits` and the manifest's rules.
 
 Written content is stored in the recording (`BodyRole::Upload`) and never executed or
 interpreted. Attacker paths reach only the virtual filesystem: the engine refuses `.`/`..`,
-leading separators, streams other than `::$DATA`, forbidden characters, long components and
+leading separators, streams other than `::$DATA` (unless the share keeps streams), forbidden characters, long components and
 deep paths; the VFS applies the manifest's reserved names, trailing dot and space stripping,
 length and depth limits. A UNC path naming another server is answered from the local shares.
 The service names no socket, file or process API (tested).
@@ -161,13 +162,6 @@ are plausible, not observed. No Windows, Samba or impacket client was run agains
   the engine offers (status answers from the persona).
 * Status names in events are hex codes, not `STATUS_*` names.
 * macOS `smbutil` share listing and anonymous logon fail in the engine (see above).
-* Alternate data streams: `alternate_streams: true` turns on rsh-vfs named streams in the
-  share's world (the manifest's own `rules.alternate_streams` is kept when the field is
-  false), but `rsh-proto-smb` still refuses named streams in `CREATE` names
-  (`STATUS_OBJECT_NAME_NOT_FOUND` from its persona) and answers `FileStreamInformation` from
-  its persona's `default_stream_name`; its `SmbFilesystem` trait has no stream hook, so
-  `Vfs::list_streams` is not reached. Needs an engine hook (open by stream name, stream
-  listing) in `rsh-proto-smb`.
 * Handles are matched to engine opens by share and path (the engine's filesystem trait has
   no open identifier): two opens of one file share the newest handle for reads and writes;
   a rename moves every handle of the renamed path; the handles of a `CREATE` are kept only

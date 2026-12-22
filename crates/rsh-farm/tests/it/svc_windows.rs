@@ -596,6 +596,78 @@ async fn written_files_stay_in_the_overlay_and_are_stored_not_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_stream_is_written_listed_and_captured() {
+    const QUERY_INFO: u16 = 16;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let descriptor = dir.path().join("smb-streams.yaml");
+    let text = std::fs::read_to_string(fixtures().join("illustrative-smb-service.yaml"))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .replace(
+            "manifest: illustrative-share-public\n",
+            "manifest: illustrative-share-public\n    alternate_streams: true\n",
+        );
+    std::fs::write(&descriptor, text).unwrap_or_else(|e| panic!("{e}"));
+    let mut farm = windows_farm_with(smb_surfaces(), "illustrative-smb-service.yaml", move |c| {
+        c.catalog
+            .descriptors
+            .entry("smb".into())
+            .or_default()
+            .insert("illustrative-gateway".into(), descriptor);
+    })
+    .await;
+    let mut c = SmbClient::tcp(farm.addr(DECOY_IP, SMB)).await;
+    c.negotiate_21().await;
+    let (user, domain, pass) = SVC_BACKUP;
+    assert_eq!(c.login(user, domain, pass).await.status(), status::SUCCESS);
+    assert_eq!(c.tree_connect("Public").await.status(), status::SUCCESS);
+    let payload = b"MZ illustrative stream";
+    let r = c
+        .create(
+            "notes.txt:payload.exe",
+            RW_ACCESS,
+            FILE_CREATE,
+            NON_DIRECTORY_FILE,
+        )
+        .await;
+    assert_eq!(r.status(), status::SUCCESS);
+    let fid = r.file_id();
+    assert_eq!(c.write(fid, 0, payload).await.status(), status::SUCCESS);
+    c.close(fid).await;
+    // The file the stream hangs from exists, empty, and lists it.
+    let base = c
+        .create("notes.txt", READ_ACCESS, FILE_OPEN, NON_DIRECTORY_FILE)
+        .await;
+    assert_eq!(base.status(), status::SUCCESS);
+    let fid = base.file_id();
+    let mut query = Vec::new();
+    query.extend_from_slice(&41u16.to_le_bytes());
+    query.extend_from_slice(&[1, 22]); // file information, FileStreamInformation
+    query.extend_from_slice(&4096u32.to_le_bytes());
+    query.extend_from_slice(&[0; 16]);
+    query.extend_from_slice(&fid);
+    let streams = c.call(QUERY_INFO, &query).await;
+    assert_eq!(streams.status(), status::SUCCESS);
+    let listed = streams.output();
+    let name = utf16(":payload.exe:$DATA");
+    assert!(
+        listed.windows(name.len()).any(|w| w == name),
+        "stream not listed: {listed:?}"
+    );
+    c.close(fid).await;
+    drop(c);
+    let v = farm.wait_summaries(1).await;
+    let files = of_dataset(&v, "rshoney.file");
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(str_at(files[0], "/file/name"), "notes.txt:payload.exe");
+    assert_eq!(
+        str_at(files[0], "/file/hash/sha256"),
+        hex::encode(Sha256::digest(payload))
+    );
+    assert_events_valid(&v);
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hostile_paths_stay_inside_the_share() {
     let mut farm = smb_farm().await;
     let mut c = SmbClient::tcp(farm.addr(DECOY_IP, SMB)).await;

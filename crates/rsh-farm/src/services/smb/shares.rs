@@ -21,7 +21,7 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use rsh_base::{BoxFuture, Env};
-use rsh_proto_smb::{BasicInfo, FileMeta, FsError, OpenIntent, SmbFilesystem, SmbPath};
+use rsh_proto_smb::{BasicInfo, FileMeta, FsError, OpenIntent, SmbFilesystem, SmbPath, StreamInfo};
 use rsh_vfs::{
     Actor, BaseTree, CreateOptions, FileHandle, FileType, Manifest, OpenOptions, RenameOptions,
     Stat, TemplateProvider, VPath, Vfs, VfsError, VfsEvent, VfsEventKind, VfsObserver, attr,
@@ -618,6 +618,35 @@ impl SmbFilesystem for ShareFs {
         Box::pin(async move { self.stat_meta(path).await.map(|(m, _)| m) })
     }
 
+    fn has_streams(&self) -> bool {
+        self.world.vfs.rules().alternate_streams
+    }
+
+    fn streams<'a>(&'a self, path: &'a SmbPath) -> BoxFuture<'a, Result<Vec<StreamInfo>, FsError>> {
+        Box::pin(async move {
+            let p = share_path(path);
+            let vfs = &self.world.vfs;
+            let block = vfs
+                .stat(&self.actor, &vfs_root(), &p, true)
+                .await
+                .map_err(|e| self.world.err(e))?
+                .block_size
+                .max(1);
+            let streams = vfs
+                .list_streams(&self.actor, &vfs_root(), &p)
+                .await
+                .map_err(|e| self.world.err(e))?;
+            Ok(streams
+                .into_iter()
+                .map(|s| StreamInfo {
+                    allocation_size: s.size.checked_next_multiple_of(block).unwrap_or(s.size),
+                    name: s.name,
+                    size: s.size,
+                })
+                .collect())
+        })
+    }
+
     fn open<'a>(
         &'a self,
         path: &'a SmbPath,
@@ -994,6 +1023,10 @@ mod tests {
     }
 
     fn world_listing(listing: ListingOrder) -> Arc<ShareWorld> {
+        world_with(|s| s.listing = listing)
+    }
+
+    fn world_with(edit: impl FnOnce(&mut ShareSpec)) -> Arc<ShareWorld> {
         let d: SmbDescriptor = parse_descriptor(&fixture("illustrative-smb-service.yaml"))
             .unwrap_or_else(|e| panic!("{e}"));
         let (name, spec) = d
@@ -1002,10 +1035,8 @@ mod tests {
             .find(|(n, _)| n.eq_ignore_ascii_case("public"))
             .unwrap_or_else(|| panic!("no Public share"));
         let manifest = fixture("illustrative-share-public.yaml");
-        let spec = ShareSpec {
-            listing,
-            ..spec.clone()
-        };
+        let mut spec = spec.clone();
+        edit(&mut spec);
         Arc::new(
             ShareWorld::build(
                 name,
@@ -1052,6 +1083,32 @@ mod tests {
             assert_eq!(sorted.first().map(String::as_str), Some("!new"));
             assert_eq!(created.last().map(String::as_str), Some("!new"));
             assert_eq!(sorted.len(), created.len());
+        });
+    }
+
+    #[test]
+    fn named_streams_are_listed_and_written_apart_from_the_file() {
+        let w = world_with(|s| s.alternate_streams = true);
+        let off = world();
+        rt().block_on(async {
+            assert!(!fs(&off, "a").has_streams());
+            let a = fs(&w, "a");
+            assert!(a.has_streams());
+            let file = SmbPath::parse("notes.txt");
+            let stream = SmbPath::parse("notes.txt:payload");
+            assert!(a.create(&file, false, 0).await.is_ok());
+            assert_eq!(a.streams(&file).await.unwrap_or_default(), Vec::new());
+            assert!(a.create(&stream, false, 0).await.is_ok());
+            assert_eq!(a.write(&stream, 0, b"MZ", 0).await.ok(), Some(2));
+            let listed = a.streams(&file).await.unwrap_or_default();
+            assert_eq!(listed.len(), 1);
+            assert_eq!((listed[0].name.as_str(), listed[0].size), ("payload", 2));
+            assert!(listed[0].allocation_size >= 2);
+            let read = a.read(&stream, 0, 16).await.unwrap_or_default();
+            assert_eq!(&read[..], b"MZ");
+            assert_eq!(a.stat(&file).await.map(|m| m.size).ok(), Some(0));
+            // Another actor sees neither the file nor its stream.
+            assert!(fs(&w, "b").streams(&file).await.is_err());
         });
     }
 
