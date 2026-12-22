@@ -38,6 +38,8 @@ pub const MAX_WORLD_BYTES: u64 = 64 << 20;
 pub const MAX_WORLD_ID_BYTES: usize = 128;
 /// Most entries of one list in a [`NodeReport`].
 pub const MAX_REPORT_ENTRIES: usize = 4096;
+/// Most [`NodeReport::desired_state_problems`].
+pub const MAX_DOCUMENT_PROBLEMS: usize = 8;
 
 /// The decoy label that pins a decoy to one farm node.
 pub const FARM_NODE_LABEL: &str = "rsh.farm-node";
@@ -332,6 +334,27 @@ closed_enum! {
     }
 }
 
+closed_enum! {
+    /// Why a node does not take, or could not keep, the desired state it was given.
+    pub enum DocumentFailure {
+        /// It names another node: `node.name` is not the name of this node in the control
+        /// plane.
+        WrongNode => "wrong_node",
+        /// It names no node, and an earlier one did.
+        Unnamed => "unnamed",
+        /// Its signature does not verify under a key the node pins.
+        BadSignature => "bad_signature",
+        /// Not a signed desired state this node can read (a newer control plane).
+        Unreadable => "unreadable",
+        /// Older than the one the node applied.
+        Outdated => "outdated",
+        /// Over the node's size limit.
+        TooLarge => "too_large",
+        /// Applied, but not written to disk: a restart would not know it.
+        NotStored => "not_stored",
+    }
+}
+
 /// One release the node runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReleaseInUse {
@@ -365,10 +388,11 @@ pub struct DecoyFailure {
     pub code: DecoyFailureCode,
 }
 
-/// What a node says it runs.
+/// What a node says it runs. It says it applies only what a restart would still know.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct NodeReport {
-    /// Generation of the desired state applied.
+    /// Generation of the desired state applied and kept: a node with a state directory names
+    /// the newest one written there, not one it could not write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_generation: Option<u64>,
     /// Generation of the catalogue held.
@@ -386,6 +410,12 @@ pub struct NodeReport {
     /// The node serves only decoys labelled for it: an unlabelled one is not missing here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub labelled_only: bool,
+    /// The node takes no personas or releases from the control plane: it holds no catalogue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_content: bool,
+    /// Why the node does not apply, or could not keep, the desired state it was given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub desired_state_problems: Vec<DocumentFailure>,
 }
 
 impl NodeReport {
@@ -394,6 +424,7 @@ impl NodeReport {
         let too_long = self.releases.len() > MAX_REPORT_ENTRIES
             || self.problems.len() > MAX_REPORT_ENTRIES
             || self.failed.len() > MAX_REPORT_ENTRIES
+            || self.desired_state_problems.len() > MAX_DOCUMENT_PROBLEMS
             || self
                 .releases
                 .iter()

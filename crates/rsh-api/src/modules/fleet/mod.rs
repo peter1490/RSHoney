@@ -1714,7 +1714,14 @@ async fn pull_kill(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
         && let Some(said) = text("rsh-kill-status")
     {
         // A word of a newer node is kept as `unknown`: the report, and its generation, count.
-        let status = ["applied", "stale", "refused", "unreachable", "missing"]
+        let status = [
+            "applied",
+            "stale",
+            "refused",
+            "unreachable",
+            "missing",
+            "unsaved",
+        ]
             .into_iter()
             .find(|s| *s == said)
             .unwrap_or("unknown");

@@ -10367,6 +10367,40 @@
         },
         "type": "object"
       },
+      "DocumentFailure": {
+        "description": "Why a node does not take, or could not keep, the desired state it was given.",
+        "oneOf": [
+          {
+            "const": "wrong_node",
+            "description": "It names another node: `node.name` is not the name of this node in the control plane."
+          },
+          {
+            "const": "unnamed",
+            "description": "It names no node, and an earlier one did."
+          },
+          {
+            "const": "bad_signature",
+            "description": "Its signature does not verify under a key the node pins."
+          },
+          {
+            "const": "unreadable",
+            "description": "Not a signed desired state this node can read (a newer control plane)."
+          },
+          {
+            "const": "outdated",
+            "description": "Older than the one the node applied."
+          },
+          {
+            "const": "too_large",
+            "description": "Over the node's size limit."
+          },
+          {
+            "const": "not_stored",
+            "description": "Applied, but not written to disk: a restart would not know it."
+          }
+        ],
+        "type": "string"
+      },
       "DraftCondition": {
         "additionalProperties": false,
         "description": "One condition. Every condition must hold.",
@@ -20349,7 +20383,7 @@
         ]
       },
       "NodeReport": {
-        "description": "What a node says it runs.",
+        "description": "What a node says it runs. It says it applies only what a restart would still know.",
         "properties": {
           "catalogue_generation": {
             "description": "Generation of the catalogue held.",
@@ -20361,13 +20395,20 @@
             ]
           },
           "desired_generation": {
-            "description": "Generation of the desired state applied.",
+            "description": "Generation of the desired state applied and kept: a node with a state directory names\nthe newest one written there, not one it could not write.",
             "format": "uint64",
             "minimum": 0,
             "type": [
               "integer",
               "null"
             ]
+          },
+          "desired_state_problems": {
+            "description": "Why the node does not apply, or could not keep, the desired state it was given.",
+            "items": {
+              "$ref": "#/components/schemas/DocumentFailure"
+            },
+            "type": "array"
           },
           "failed": {
             "default": [],
@@ -20379,6 +20420,10 @@
           },
           "labelled_only": {
             "description": "The node serves only decoys labelled for it: an unlabelled one is not missing here.",
+            "type": "boolean"
+          },
+          "local_content": {
+            "description": "The node takes no personas or releases from the control plane: it holds no catalogue.",
             "type": "boolean"
           },
           "problems": {

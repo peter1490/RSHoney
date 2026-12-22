@@ -28,7 +28,7 @@ use rsh_bus::{
     StreamSpec, Telemetry, Topology,
 };
 use rsh_core::Timestamp;
-use rsh_core::fleet::catalogue::NodeReport;
+use rsh_core::fleet::catalogue::{DocumentFailure, NodeReport};
 use rsh_core::fleet::{DesiredState, FleetIssue};
 use rsh_core::ports::EventSink;
 use rsh_profile::{MemoryStateStore, StateStore};
@@ -44,13 +44,15 @@ use tokio_util::task::TaskTracker;
 
 use crate::budget::{Budgets, Refusal as BudgetRefusal};
 use crate::catalog::Catalog;
-use crate::catalog::delivery::{CatalogueSource, Delivery, HttpsCatalogueSource, Wanted};
+use crate::catalog::delivery::{CatalogueSource, Delivery, HttpsCatalogueSource, Reporter, Wanted};
 use crate::config::{
     Assignment, BusKind, FrontendKind, NodeConfig, OverBudget, RecorderSink, StateKind,
 };
 use crate::datagram::{InFlight, InFlightRefusal};
 use crate::decoy::BuiltDecoy;
-use crate::desired::{DesiredStateManager, PollOutcome, StateSource, Verified, trusted_keys};
+use crate::desired::{
+    DesiredStanding, DesiredStateManager, PollOutcome, StateSource, Verified, trusted_keys,
+};
 use crate::error::FarmError;
 use crate::events::BusEventSink;
 use crate::frontend::socket::SocketFrontend;
@@ -113,6 +115,11 @@ pub(crate) fn node_catalogue(
         )
         .for_node(&config.node.name),
     ))
+}
+
+/// A document was received and not taken: something to tell the control plane.
+fn refused(e: &FarmError) -> bool {
+    matches!(e, FarmError::Signature(_) | FarmError::DesiredState(_))
 }
 
 /// Name of the in-memory event stream.
@@ -267,6 +274,10 @@ struct Inner {
     node_cap: Mutex<Option<usize>>,
     desired_last_pull: Arc<AtomicU64>,
     desired: tokio::sync::Mutex<DesiredStateManager>,
+    /// What of the desired state a restart would know.
+    standing: Arc<DesiredStanding>,
+    /// Where the node's report goes, when there is a control plane.
+    reporter: Option<Arc<Reporter>>,
     safety: Arc<Safety>,
     kill_list: Option<KillListManager>,
     /// One application of the kill list at a time, so that an older one never lands last.
@@ -676,6 +687,21 @@ impl Node {
         )?);
         let delivery = node_catalogue(&config, options.catalogue_source.clone(), &catalog, &env)?
             .map(Arc::new);
+        // A node that takes no content still says what it applies and what it refuses.
+        let reporter = match &delivery {
+            Some(d) => Some(d.reporter()),
+            None => {
+                let source: Option<Arc<dyn CatalogueSource>> =
+                    match options.catalogue_source.clone() {
+                        Some(source) => Some(source),
+                        None if config.desired_state.url.is_some() => {
+                            Some(Arc::new(HttpsCatalogueSource::new(&config.desired_state)?))
+                        }
+                        None => None,
+                    };
+                source.map(|source| Arc::new(Reporter::new(source, env.clone())))
+            }
+        };
         let mut registry = Registry::builtin();
         for s in options.services {
             registry = registry.with(s);
@@ -794,6 +820,8 @@ impl Node {
             tunnel,
             node_cap: Mutex::new(None),
             desired_last_pull: desired.last_pull(),
+            standing: desired.standing(),
+            reporter,
             desired: tokio::sync::Mutex::new(desired),
             safety,
             kill_list,
@@ -952,7 +980,8 @@ impl Inner {
         match k.report().status {
             KillStatus::Refused => Metrics::inc(&self.metrics.kill_list_refused),
             KillStatus::Unreachable => Metrics::inc(&self.metrics.kill_list_unreachable),
-            KillStatus::Missing | KillStatus::Applied | KillStatus::Stale => {}
+            KillStatus::Missing | KillStatus::Applied | KillStatus::Stale | KillStatus::Unsaved => {
+            }
         }
         changed
     }
@@ -993,22 +1022,30 @@ impl Inner {
         }
     }
 
-    /// Tells the control plane what this node runs and what it could not get.
+    /// Tells the control plane what this node runs, what it could not get, and why it does
+    /// not apply what it was given.
     async fn report_content(&self) {
-        let Some(delivery) = &self.delivery else {
+        let Some(reporter) = &self.reporter else {
             return;
         };
-        let status = delivery.status().await;
+        let status = match &self.delivery {
+            Some(delivery) => Some(delivery.status().await),
+            None => None,
+        };
+        let local_content = status.is_none();
+        let status = status.unwrap_or_default();
         let report = NodeReport {
-            desired_generation: self.state.lock().as_ref().map(|s| s.generation),
+            desired_generation: self.standing.confirmed(),
             catalogue_generation: status.generation,
             releases: self.reconciler.releases_in_use(),
             problems: status.problems,
             failed: self.reconciler.build_failures(),
             labelled_only: self.config.node.assignment == Assignment::Labelled,
+            local_content,
+            desired_state_problems: self.standing.problems(),
         };
         tokio::select! {
-            () = delivery.report(report) => {}
+            () = reporter.send(report) => {}
             () = self.stop_accepting.cancelled() => {}
         }
     }
@@ -1069,7 +1106,12 @@ impl Inner {
         if self.stop_accepting.is_cancelled() {
             return None;
         }
-        let state = self.state.lock().clone()?;
+        let Some(state) = self.state.lock().clone() else {
+            // Nothing applied: what was refused is still said.
+            drop(applying);
+            Box::pin(self.report_content()).await;
+            return None;
+        };
         let delivered = Box::pin(self.deliver(&state)).await;
         let stale = self.reconciler.stale().await;
         if (!delivered && stale.is_empty()) || self.stop_accepting.is_cancelled() {
@@ -1089,6 +1131,8 @@ impl Inner {
 
     /// Fetches the desired state; `Some` when there is a new one to apply.
     async fn fetch(&self) -> Result<Option<Box<Verified>>, FarmError> {
+        // What could not be written before is written now, whatever the source answers.
+        self.standing.store();
         let outcome = { self.desired.lock().await.poll().await };
         match outcome {
             Ok(PollOutcome::New(v)) => Ok(Some(v)),
@@ -1108,9 +1152,15 @@ impl Inner {
     }
 
     async fn poll(&self) -> Result<Option<ReconcileReport>, FarmError> {
-        match self.fetch().await? {
-            Some(v) => Ok(Some(self.apply(&v, Content::Fetch).await)),
-            None => Ok(self.reload().await),
+        match self.fetch().await {
+            Ok(Some(v)) => Ok(Some(self.apply(&v, Content::Fetch).await)),
+            Ok(None) => Ok(self.reload().await),
+            Err(e) => {
+                if refused(&e) {
+                    Box::pin(self.report_content()).await;
+                }
+                Err(e)
+            }
         }
     }
 
@@ -1137,6 +1187,10 @@ impl Inner {
                 Ok(_) => tx.send_modify(|_| {}),
                 Err(e) => {
                     tracing::warn!(error = %e, "desired state poll failed; keeping the current state");
+                    // The applier reports it: nothing here waits for a build.
+                    if refused(&e) {
+                        tx.send_modify(|_| {});
+                    }
                 }
             }
         }
@@ -1682,7 +1736,7 @@ impl Inner {
                 (
                     "kill_list_generation",
                     "Applied kill-list generation",
-                    f(k.report().generation),
+                    f(k.applied_generation()),
                 ),
                 (
                     "kill_list_age_seconds",
@@ -1726,6 +1780,13 @@ impl OpsSource for Inner {
         }
         if let Some(p) = self.safety.problem() {
             return Err(format!("kill switches not fully read: {p}"));
+        }
+        if self
+            .standing
+            .problems()
+            .contains(&DocumentFailure::NotStored)
+        {
+            return Err("the desired state is applied but not stored".into());
         }
         if let Some(p) = list {
             return Err(format!("kill list: {p}"));

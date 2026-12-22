@@ -1367,6 +1367,249 @@ async fn a_deleted_farm_node_still_obeys_a_switch_and_leaves() {
     node.shutdown().await;
 }
 
+/// The configuration of a real node `farm-1` that pulls from `fx` over HTTPS, with its files
+/// under `dir`. The desired state is pulled only when the test says.
+async fn scenario_config(fx: &Fx, dir: &std::path::Path) -> NodeConfig {
+    let (port, ca_pem) = over_https(&fx.h).await;
+    std::fs::write(dir.join("ca.pem"), ca_pem).expect("ca");
+    std::fs::write(dir.join("node-token"), &fx.node).expect("token");
+    let mut config = NodeConfig::minimal("farm-1");
+    config.node.state_dir = Some(dir.join("state"));
+    config.desired_state.url = Some(format!(
+        "https://127.0.0.1:{port}/api/v1/nodes/desired-state"
+    ));
+    config.desired_state.ca_file = Some(dir.join("ca.pem"));
+    config.desired_state.token_file = Some(dir.join("node-token"));
+    config.desired_state.poll_interval_ms = 3_600_000;
+    let (id, key) = fx.signing.clone();
+    config.desired_state.trusted_keys.insert(id, key);
+    config.catalog.require_bundle_signature = false;
+    config.safety.kill_list = Some(rsh_farm::config::KillListSection {
+        poll_interval_ms: Some(100),
+        ..Default::default()
+    });
+    let decoy_ip: IpAddr = ADDRESS.parse().expect("address");
+    config
+        .frontend
+        .bind_map
+        .insert(decoy_ip, IpAddr::from([127, 0, 0, 1]));
+    config.frontend.ephemeral_ports = true;
+    config.limits.drain_deadline_ms = 2_000;
+    config
+}
+
+async fn scenario_node(config: &NodeConfig) -> rsh_farm::node::NodeHandle {
+    let env: Arc<dyn Env> = Arc::new(ScenarioEnv(SystemEnv::new()));
+    let mut options = NodeOptions::new(env);
+    options.ops = false;
+    Node::start(config.clone(), options)
+        .await
+        .expect("node start")
+}
+
+/// Whether the node's decoy answers a page now.
+async fn serves(node: &rsh_farm::node::NodeHandle) -> bool {
+    let decoy_ip: IpAddr = ADDRESS.parse().expect("address");
+    let endpoint = Endpoint::tcp(SocketAddr::new(decoy_ip, 8080));
+    match node.bound(&endpoint) {
+        Some(addr) => answers(addr).await,
+        None => false,
+    }
+}
+
+/// Whether the credential of `farm-1` is revoked.
+async fn farm_1_revoked(fx: &Fx) -> bool {
+    let r = fx.h.get("/api/v1/node-credentials", &fx.dee).await;
+    r.json["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .any(|c| c["node"]["name"] == "farm-1" && c.get("revoked_at").is_some())
+}
+
+/// A directory that refuses new files until dropped or [`Locked::unlock`]ed.
+#[cfg(unix)]
+struct Locked(PathBuf);
+
+#[cfg(unix)]
+impl Locked {
+    /// `None` when permissions do not bind this user (root).
+    fn lock(dir: PathBuf) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).expect("lock");
+        let locked = Self(dir);
+        std::fs::write(locked.0.join("probe"), b"x")
+            .is_err()
+            .then_some(locked)
+    }
+
+    fn unlock(&self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700)).expect("unlock");
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Locked {
+    fn drop(&mut self) {
+        self.unlock();
+    }
+}
+
+/// A node that could not store the stop does not say it stopped: it keeps its token, is told
+/// again after a restart, and leaves once the stop is on its disk.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_farm_node_says_it_stopped_only_once_that_survives_a_restart() {
+    let fx = setup().await;
+    assert_eq!(upload(&fx, &fx.files).await.status, StatusCode::OK);
+    deploy(&fx).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = scenario_config(&fx, dir.path()).await;
+    let node = scenario_node(&config).await;
+    assert!(serves(&node).await, "{:?}", node.report());
+    let served = desired_generation(&fx).await;
+
+    let Some(state) = Locked::lock(dir.path().join("state")) else {
+        eprintln!("skipped: permissions do not bind this user");
+        node.shutdown().await;
+        return;
+    };
+    let r = set_farm_node(&fx, Method::DELETE, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    engage_global(&fx).await;
+    let report = node.poll_now().await.expect("poll").expect("applied");
+    assert!(report.node_stopped, "{report:?}");
+    assert!(!serves(&node).await);
+    // It says what it applies and what it could not keep, and goes on saying it.
+    for _ in 0..3 {
+        let _ = node.poll_now().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(!farm_1_revoked(&fx).await, "the stop is not on its disk");
+    let rows = farm_rows(&fx).await;
+    let row = rows.iter().find(|n| n["leaving"] == true).expect("leaving");
+    let report = &row["content"]["report"];
+    assert_eq!(report["desired_generation"], served, "{row}");
+    assert_eq!(
+        report["desired_state_problems"],
+        json!(["not_stored"]),
+        "{row}"
+    );
+    let reasons = row["reasons"].to_string();
+    assert!(reasons.contains("(not_stored)"), "{reasons}");
+    assert!(
+        reasons.contains("could not store its kill list"),
+        "{reasons}"
+    );
+
+    // Restarted with the disk as it is: it holds what it held, so it is told to stop again.
+    node.shutdown().await;
+    let node = scenario_node(&config).await;
+    let stopped = async {
+        while serves(&node).await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), stopped)
+        .await
+        .expect("a node with a token is told to stop again");
+    let _ = node.poll_now().await;
+    assert!(!farm_1_revoked(&fx).await);
+
+    // The disk takes writes again: stored, said, revoked.
+    state.unlock();
+    let left = async {
+        while !farm_1_revoked(&fx).await {
+            let _ = node.poll_now().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), left)
+        .await
+        .expect("a stop that is stored revokes the credential");
+    node.shutdown().await;
+
+    // And the stop is what a restart finds.
+    let node = scenario_node(&config).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!serves(&node).await, "{:?}", node.report());
+    node.shutdown().await;
+}
+
+/// A node that takes nothing it is given says so, and the console says why and what to do:
+/// a wrong `node.name` (with and without delivery) or a key that does not sign.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_refuses_its_documents_is_seen_refusing() {
+    let fx = setup().await;
+    assert_eq!(upload(&fx, &fx.files).await.status, StatusCode::OK);
+    deploy(&fx).await;
+    let other_key = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&[5; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+
+    for (code, remedy, delivery) in [
+        ("wrong_node", "node.name", true),
+        ("wrong_node", "node.name", false),
+        ("bad_signature", "desired_state.trusted_keys", true),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = scenario_config(&fx, dir.path()).await;
+        config.catalog.delivery.enabled = delivery;
+        if code == "wrong_node" {
+            config.node.name = "farm-one".into();
+        } else {
+            for key in config.desired_state.trusted_keys.values_mut() {
+                key.clone_from(&other_key);
+            }
+        }
+        let node = scenario_node(&config).await;
+        assert!(!serves(&node).await);
+
+        let rows = farm_rows(&fx).await;
+        let row = &rows[0];
+        assert_eq!(row["status"], "lagging", "{code}: {row}");
+        let report = &row["content"]["report"];
+        assert_eq!(report["desired_state_problems"], json!([code]), "{row}");
+        assert_eq!(report.get("desired_generation"), None, "{row}");
+        let reasons = row["reasons"].to_string();
+        assert!(reasons.contains(&format!("({code})")), "{reasons}");
+        assert!(reasons.contains(remedy), "{reasons}");
+        // A list it cannot verify is said too.
+        if code == "bad_signature" {
+            let said = async {
+                while !farm_rows(&fx).await[0]["reasons"]
+                    .to_string()
+                    .contains("refuses the kill list")
+                {
+                    let _ = node.poll_now().await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), said)
+                .await
+                .expect("the refused kill list is shown");
+        }
+        node.shutdown().await;
+    }
+
+    // Deleted, it stays listed, with why it has not stopped.
+    let r = set_farm_node(&fx, Method::DELETE, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = scenario_config(&fx, dir.path()).await;
+    config.node.name = "farm-one".into();
+    let node = scenario_node(&config).await;
+    let rows = farm_rows(&fx).await;
+    let row = rows.iter().find(|n| n["leaving"] == true).expect("leaving");
+    let reasons = row["reasons"].to_string();
+    assert!(reasons.contains("(wrong_node)"), "{reasons}");
+    assert!(!farm_1_revoked(&fx).await);
+    node.shutdown().await;
+}
+
 /// A world written and generated through the API, used by a persona through a content root,
 /// is in the node catalogue, and its bytes are the ones the digest names.
 /// Asks for the content of the world at `path` and waits for its frozen digest, another one

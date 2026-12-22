@@ -434,7 +434,10 @@ decoys are defined and reviewed, so a stale file on a node must not replace its 
 silently.
 
 A `NodeReport` holds codes and hashes only, never free text, so no content can leak into it.
-`labelled_only` says the node serves only the decoys labelled for it.
+`labelled_only` says the node serves only the decoys labelled for it, `local_content` that it
+takes no personas or releases from the control plane. `desired_generation` is the generation a
+restart would still know, and `desired_state_problems` (`DocumentFailure`) why the node does
+not apply, or could not keep, what it was given.
 
 ## Verified against a real system, and not
 

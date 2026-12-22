@@ -15,8 +15,8 @@ use rsh_base::{BoxFuture, Env, SystemEnv};
 use rsh_core::digest::Sha256Digest;
 use rsh_core::fleet::Decoy;
 use rsh_core::fleet::catalogue::{
-    CatalogueItemKind, ContentFailure, ContentSource, DecoyFailureCode, NodeCatalogue, NodeReport,
-    ObjectRef, PersonaEntry, ReleaseEntry, WorldEntry,
+    CatalogueItemKind, ContentFailure, ContentSource, DecoyFailureCode, DocumentFailure,
+    NodeCatalogue, NodeReport, ObjectRef, PersonaEntry, ReleaseEntry, WorldEntry,
 };
 use rsh_core::fleet::signing::{SigningKey, TrustedKeys, generate_signing_key};
 use rsh_core::ids::PersonaId;
@@ -1342,5 +1342,71 @@ async fn a_node_takes_only_the_documents_that_are_for_it() {
         Some(ContentFailure::Invalid)
     );
     assert_eq!(running(), Some(v1.digest()));
+    node.shutdown().await;
+}
+
+/// What a node refuses, and what it applies but cannot store, reach its report from its own
+/// poll loop; the write is tried again at every poll, and until it succeeds the node names the
+/// generation a restart would find.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_poll_loop_says_what_it_refuses_and_stores_what_it_could_not() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let test = Test::new();
+    test.publish(1, vec![], &[], &[]);
+    let mut config = test.config();
+    config.desired_state.poll_interval_ms = 100;
+    let node = test.start(config).await;
+
+    let said = |generation: u64, problems: Vec<DocumentFailure>| {
+        let cp = test.cp.clone();
+        async move {
+            let heard = async {
+                loop {
+                    let last = cp.0.lock().reports.last().cloned();
+                    if last.as_ref().is_some_and(|r| {
+                        r.desired_generation == Some(generation)
+                            && r.desired_state_problems == problems
+                    }) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), heard)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "not said: {generation} {problems:?}, last {:?}",
+                        cp.0.lock().reports.last()
+                    )
+                });
+        }
+    };
+    said(1, vec![]).await;
+
+    // Signed by a key the node does not pin.
+    let other = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    let state = test.fleet.state(2, vec![]);
+    let doc = state.sign(&other, &test.fleet.key_id).expect("sign");
+    test.cp.0.lock().desired = serde_json::to_vec(&doc).expect("json");
+    said(1, vec![DocumentFailure::BadSignature]).await;
+
+    let state_dir = test.dir.path().join("state");
+    let locked = std::fs::Permissions::from_mode(0o500);
+    std::fs::set_permissions(&state_dir, locked).expect("lock");
+    if std::fs::write(state_dir.join("probe"), b"x").is_ok() {
+        eprintln!("skipped: permissions do not bind this user");
+        node.shutdown().await;
+        return;
+    }
+    test.publish(3, vec![], &[], &[]);
+    said(1, vec![DocumentFailure::NotStored]).await;
+    assert_eq!(node.generation(), Some(3));
+
+    let open = std::fs::Permissions::from_mode(0o700);
+    std::fs::set_permissions(&state_dir, open).expect("unlock");
+    said(3, vec![]).await;
     node.shutdown().await;
 }

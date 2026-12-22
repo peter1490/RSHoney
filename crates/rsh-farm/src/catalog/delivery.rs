@@ -411,13 +411,54 @@ pub struct Delivery {
     keys: TrustedKeys,
     dir: PathBuf,
     storage: Arc<dyn Storage>,
-    env: Arc<dyn Env>,
     limits: DeliveryConfig,
     read_only: bool,
     /// The node the catalogue must be for, once [`Delivery::for_node`] named it.
     audience: Option<Audience>,
     held: tokio::sync::Mutex<Held>,
-    reported: Mutex<Option<(NodeReport, Duration)>>,
+    reporter: Arc<Reporter>,
+}
+
+/// Sends the node's reports: those that changed, and now and then one that did not.
+pub struct Reporter {
+    source: Arc<dyn CatalogueSource>,
+    env: Arc<dyn Env>,
+    sent: Mutex<Option<(NodeReport, Duration)>>,
+}
+
+impl std::fmt::Debug for Reporter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reporter")
+            .field("source", &self.source.describe())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Reporter {
+    /// A reporter to `source`.
+    pub fn new(source: Arc<dyn CatalogueSource>, env: Arc<dyn Env>) -> Self {
+        Self {
+            source,
+            env,
+            sent: Mutex::new(None),
+        }
+    }
+
+    /// Sends `report` when it differs from the last one sent, or that one is old.
+    pub async fn send(&self, report: NodeReport) {
+        let now = self.env.monotonic();
+        let due =
+            self.sent.lock().as_ref().is_none_or(|(last, at)| {
+                *last != report || now.saturating_sub(*at) >= REPORT_EVERY
+            });
+        if !due {
+            return;
+        }
+        match self.source.report(&report).await {
+            Ok(()) => *self.sent.lock() = Some((report, now)),
+            Err(e) => tracing::debug!(error = %e, "node report not sent"),
+        }
+    }
 }
 
 impl std::fmt::Debug for Delivery {
@@ -497,18 +538,18 @@ impl Delivery {
         env: Arc<dyn Env>,
     ) -> Self {
         let limits = catalog.config().delivery;
+        let reporter = Arc::new(Reporter::new(source.clone(), env.clone()));
         Self {
             source,
             catalog,
             keys,
             dir: state_dir.join("delivery"),
             storage: Arc::new(DiskStorage),
-            env,
             limits,
             read_only: false,
             audience: None,
             held: tokio::sync::Mutex::new(Held::default()),
-            reported: Mutex::new(None),
+            reporter,
         }
     }
 
@@ -873,7 +914,7 @@ impl Delivery {
                 }
             })?;
         if let Some(audience) = &self.audience
-            && let Err(why) = audience.admit(catalogue.audience.as_deref())
+            && let Err((_, why)) = audience.admit(catalogue.audience.as_deref())
         {
             tracing::error!(error = %why, "node catalogue refused");
             return Err(ContentFailure::Invalid);
@@ -1235,18 +1276,12 @@ impl Delivery {
 
     /// Sends `report` when it differs from the last one sent, or that one is old.
     pub async fn report(&self, report: NodeReport) {
-        let now = self.env.monotonic();
-        let due =
-            self.reported.lock().as_ref().is_none_or(|(last, at)| {
-                *last != report || now.saturating_sub(*at) >= REPORT_EVERY
-            });
-        if !due {
-            return;
-        }
-        match self.source.report(&report).await {
-            Ok(()) => *self.reported.lock() = Some((report, now)),
-            Err(e) => tracing::debug!(error = %e, "node report not sent"),
-        }
+        self.reporter.send(report).await;
+    }
+
+    /// What sends the reports.
+    pub(crate) fn reporter(&self) -> Arc<Reporter> {
+        self.reporter.clone()
     }
 }
 

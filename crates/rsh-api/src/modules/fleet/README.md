@@ -43,7 +43,15 @@ publishes too.
 - Both name the node they are for (`audience`), and the desired state lists no other farm
   node. A node refuses another node's document, and a document without a name once it has
   seen one with it. **Upgrade farm nodes before the control plane**: a node built before
-  `audience` existed refuses the new documents and keeps what it holds.
+  `audience` existed refuses the new documents and keeps what it holds. A node whose
+  `node.name` is not its name here refuses them too (`wrong_node`).
+- A node's report says what it applies only when a restart would still know it, and why it
+  does not take what it was given (`desired_state_problems`: `wrong_node`, `unnamed`,
+  `bad_signature`, `unreadable`, `outdated`, `too_large`, `not_stored`). Fleet health shows
+  each with what to do, also on a `leaving` row; a kill list it refuses or could not store
+  (`refused`, `unsaved`) too. **After this upgrade**, look at fleet health: a node shown
+  refusing was not obeying pauses, withdrawals or stops. A node built before these codes
+  says nothing when it refuses, and shows as `unknown` or behind.
 - Replacing a persona that a deployed decoy uses publishes; use is checked again after the
   write. `replacePersona` answers `publication`, and `publication_error` when the nodes do not
   have the change. The publication record keeps the persona documents and release file lists

@@ -8,7 +8,7 @@ use axum::Json;
 use parking_lot::RwLock;
 use rsh_base::BoxFuture;
 use rsh_core::fleet::catalogue::{
-    FARM_NODE_LABEL, MAX_REPORT_ENTRIES, NodeCatalogue, NodeReport,
+    DocumentFailure, FARM_NODE_LABEL, MAX_REPORT_ENTRIES, NodeCatalogue, NodeReport,
 };
 use rsh_core::fleet::{Decoy, DesiredState, FarmNode, LifecycleState, NodeState, Sensor};
 use rsh_core::vocab::ExposureClass;
@@ -17,7 +17,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::delivery::{self, NodeContent};
-use super::model::{DEVELOPMENT_RELEASES_LABEL, ProfileVersion, Published, ReleaseChannel};
+use super::model::{
+    DEVELOPMENT_RELEASES_LABEL, NodeKillReport, ProfileVersion, Published, ReleaseChannel,
+};
 use super::{exposure, leaving, state};
 use crate::app::Ctx;
 use crate::error::ApiError;
@@ -442,7 +444,8 @@ async fn differences(
             }
         };
         behind("desired", report.desired_generation, published.generation);
-        if let Some(c) = &catalogue {
+        // A node that takes no content holds no catalogue.
+        if let Some(c) = catalogue.as_ref().filter(|_| !report.local_content) {
             behind("catalogue", report.catalogue_generation, c.generation);
         }
     }
@@ -544,8 +547,58 @@ async fn differences(
     Ok(out)
 }
 
-/// A node that says it lacks content or could not build a decoy, that reports something else
-/// than it was published, or whose report is old, is behind.
+/// Why a node says it does not apply, or did not keep, the desired state, and what to do.
+pub(super) fn desired_state_reason(why: DocumentFailure) -> &'static str {
+    match why {
+        DocumentFailure::WrongNode => {
+            "refuses the desired state (wrong_node): it names another node. Set node.name in \
+             the node's configuration to this node's name and restart it"
+        }
+        DocumentFailure::Unnamed => {
+            "refuses the desired state (unnamed): it names no node and an earlier one did. \
+             Check that desired_state.url is this control plane, at this version or later"
+        }
+        DocumentFailure::BadSignature => {
+            "refuses the desired state (bad_signature): no key under \
+             desired_state.trusted_keys verifies it. Add the control plane's signing key and \
+             restart the node"
+        }
+        DocumentFailure::Unreadable => {
+            "refuses the desired state (unreadable): it cannot read it. Upgrade the node to the \
+             control plane's version"
+        }
+        DocumentFailure::Outdated => {
+            "refuses the desired state (outdated): it is older than the one it applied. After a \
+             restore of the control plane, publish past what the nodes have"
+        }
+        DocumentFailure::TooLarge => {
+            "refuses the desired state (too_large): raise desired_state.max_document_bytes"
+        }
+        DocumentFailure::NotStored => {
+            "could not store the desired state (not_stored): a restart would not know it. Check \
+             the disk and the permissions of node.state_dir"
+        }
+    }
+}
+
+/// What a node's kill-list report says is wrong, and what to do.
+pub(super) fn kill_list_reason(status: &str) -> Option<&'static str> {
+    match status {
+        "refused" => Some(
+            "refuses the kill list: check desired_state.trusted_keys, the clocks, and the \
+             node's log",
+        ),
+        "unsaved" => Some(
+            "could not store its kill list: a restart would not know it. Check the disk and \
+             the permissions of node.state_dir",
+        ),
+        _ => None,
+    }
+}
+
+/// A node that says it lacks content, could not build a decoy or does not take what it is
+/// given, that reports something else than it was published, or whose report is old, is
+/// behind.
 fn with_content(
     status: NodeHealthStatus,
     mut reasons: Vec<String>,
@@ -557,6 +610,9 @@ fn with_content(
         return (status, reasons);
     };
     let before = reasons.len();
+    for why in &report.desired_state_problems {
+        reasons.push(desired_state_reason(*why).to_owned());
+    }
     for p in report.problems.iter().take(MAX_CONTENT_REASONS) {
         reasons.push(format!(
             "{} {}: {}",
@@ -688,6 +744,13 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
         });
     }
     let mut reported = delivery::reports(&ctx).await?;
+    let kills: BTreeMap<String, NodeKillReport> = ctx
+        .port::<dyn Repository<NodeKillReport>>()?
+        .scan(SCAN)
+        .await?
+        .into_iter()
+        .map(|(_, v)| (v.value.node.clone(), v.value))
+        .collect();
     for (_, v) in repo_of::<FarmNode>(&ctx)?.scan(SCAN).await? {
         let n = v.value.spec;
         if n.state == NodeState::Retired {
@@ -705,7 +768,20 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             Some(report) => differences(&ctx, publication.as_ref(), &n.name, report).await?,
             None => Vec::new(),
         };
-        let (status, mut reasons) = with_content(status, reasons, report, age, other);
+        let (mut status, mut reasons) = with_content(status, reasons, report, age, other);
+        // What the node said of its kill list, while that says something about now.
+        if let Some(why) = kills
+            .get(&format!("farm_node:{}", n.name))
+            .filter(|k| {
+                now.unix_seconds() - k.reported_at.unix_seconds() < CONTENT_STALE_SECONDS as i64
+            })
+            .and_then(|k| kill_list_reason(&k.status))
+        {
+            reasons.push(why.to_owned());
+            if matches!(status, NodeHealthStatus::Ok | NodeHealthStatus::Unknown) {
+                status = NodeHealthStatus::Lagging;
+            }
+        }
         // An operator's choice that lifts a protection stays in view.
         if let Some(why) = n.labels.get(DEVELOPMENT_RELEASES_LABEL) {
             reasons.push(format!(

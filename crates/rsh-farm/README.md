@@ -226,6 +226,18 @@ that names it, and refused from then on, also after a restart. This holds for a
 `desired_state.file` used beside the URL too. A removed node is told to go `down`: it drains,
 and its kill switches still reach it until it has said so.
 
+**What a node says it applies.** Only what a restart would still know. The applied desired
+state is written to `state_dir` (synced, then renamed); while that fails the node reports the
+generation that is on disk, names the failure (`not_stored`) in its report and in `/readyz`,
+and writes again at every poll. The kill list likewise: its generation is that of the list on
+disk, and its status `unsaved` instead of `applied`. A node without `state_dir` keeps nothing:
+it reports what it applied and serves nothing after a restart until it is given a document.
+
+**A node that refuses is seen refusing.** A refused desired state goes in the next report with
+a code (`wrong_node`, `unnamed`, `bad_signature`, `unreadable`, `outdated`, `too_large`), and
+fleet health says what to do. A node with a control plane and no catalogue delivery reports
+too (`local_content`). A refused kill list is the status `refused` of its next pull.
+
 **Tunnel frontend (`frontend.kind: tunnel`).** Thin sensors (rsh-edge) capture the packets
 sent to decoy addresses on their segment and forward them through WireGuard to the node,
 which answers as the decoy from a userspace TCP/IP stack (rsh-netstack) and feeds the same
@@ -449,7 +461,7 @@ starts from the current time in microseconds. Two nodes must not share a produce
   synced) and applied at start before anything is served. A stored file that is there and
   cannot be used (empty, damaged, signed with a key that is no longer trusted) stops
   everything until a current list is accepted. A list that cannot be stored is applied,
-  stored again at every poll and reported until it is. After a restore of the control plane
+  stored again at every poll and reported as `unsaved` until it is. After a restore of the control plane
   from a backup the older list only adds switches, until the control plane publishes past the
   node's generation (`deploy/runbooks/kill-switches.md`).
 - The local files fail closed: a file or directory that cannot be read keeps the last known
@@ -563,8 +575,8 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
 ## Known gaps
 
 - Delivery: a delivered world is checked and held (`Catalog::world(id)`), but no service takes
-  content from it yet. A world generated again is published at a node's next pull. A node without `node.state_dir` neither
-  pulls the node catalogue nor reports. The HTTPS routes are exercised end to end by
+  content from it yet. A world generated again is published at a node's next pull. A node without `node.state_dir` does not
+  pull the node catalogue. The HTTPS routes are exercised end to end by
   `rsh-api`'s tests, not against a deployed control plane.
 - Kill switches: the list names sensors and groups, not addresses; a node resolves them with
   the sensors and decoys of the last desired state it verified (and `frontend.tunnel`'s static

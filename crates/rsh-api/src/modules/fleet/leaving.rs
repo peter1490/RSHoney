@@ -19,7 +19,7 @@ use serde_json::json;
 
 use super::delivery::NodeContent;
 use super::model::{FarmLeaving, NodeKillReport};
-use super::state;
+use super::{health, state};
 use crate::app::Ctx;
 use crate::audit::AuditEvent;
 use crate::auth::node::{NodeCredentialRecord, NodeRef};
@@ -467,16 +467,19 @@ pub(super) async fn waiting_for(ctx: &Ctx, l: &FarmLeaving) -> Result<Vec<String
             }
         }
     }
+    for why in report.iter().flat_map(|c| &c.report.desired_state_problems) {
+        out.push(health::desired_state_reason(*why).to_owned());
+    }
     let releases = l.content.as_ref().map_or(0, |c| c.report.releases.len());
     if releases > 0 {
         out.push(format!("last reported {releases} releases in use"));
     }
-    if !l
-        .kill
-        .as_ref()
-        .is_some_and(|k| k.reported_at >= l.since && k.status == "applied")
-    {
+    let kill = l.kill.as_ref().filter(|k| k.reported_at >= l.since);
+    if !kill.is_some_and(|k| k.status == "applied") {
         out.push("has not reported its kill list as applied".to_owned());
+    }
+    if let Some(why) = kill.and_then(|k| health::kill_list_reason(&k.status)) {
+        out.push(why.to_owned());
     }
     let now = ctx.now();
     let repo = credentials(ctx)?;
