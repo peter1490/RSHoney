@@ -225,6 +225,7 @@ impl Session {
             redacted: false,
             line_ending: ending,
             replies: codes,
+            served: true,
         });
         self.commands = self.commands.saturating_add(1);
         if let Flow::Close(reason) = flow {
@@ -700,6 +701,7 @@ impl Session {
                             redacted: false,
                             line_ending: ending,
                             replies: codes,
+                            served: true,
                         });
                         self.commands = self.commands.saturating_add(1);
                         flow

@@ -430,6 +430,12 @@ impl Session {
     }
 
     async fn serve(&mut self) -> EndReason {
+        let reason = self.converse().await;
+        self.unserved_input(&reason).await;
+        reason
+    }
+
+    async fn converse(&mut self) -> EndReason {
         let p = Arc::clone(&self.persona);
         if p.greeting.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(p.greeting.delay_ms)).await;
@@ -456,12 +462,7 @@ impl Session {
         let p = Arc::clone(&self.persona);
         self.ctl.set_deadline(self.read_deadline());
         let timeout = Duration::from_secs(p.timeouts.idle_secs);
-        let limit = LineLimit {
-            max: p.limits.line_max,
-            with_terminator: p.limits.line_max_includes_terminator,
-            immediate: p.limits.over_long_line_immediate
-                && matches!(p.limits.over_long_line, OverLongLine::Disconnect { .. }),
-        };
+        let limit = self.line_limit();
         match self.ctl.read_line(limit, timeout, p.wire.line_ending).await {
             Ok(line) => self.handle_line(line).await,
             Err(StreamError::Timeout) => {
@@ -478,13 +479,7 @@ impl Session {
                 }
             }
             Err(StreamError::Eof { partial }) => {
-                if !partial.is_empty() {
-                    self.anomaly(
-                        AnomalyKind::UnterminatedLine,
-                        "connection closed in the middle of a line",
-                        Some(&partial),
-                    );
-                }
+                self.partial_line(&partial, true);
                 Flow::Close(EndReason::ClientClosed)
             }
             Err(StreamError::Shutdown) => {
@@ -505,37 +500,13 @@ impl Session {
         self.commands = self.commands.saturating_add(1);
         self.replies_this_cmd.clear();
         self.path_anomaly_sent = false;
-        if line.ending == LineEndingSeen::Lf {
-            self.anomaly(
-                AnomalyKind::BareLfLineEnding,
-                "command line ended by LF without CR",
-                Some(&line.content),
-            );
-        }
-        if line.content.contains(&0) {
-            self.anomaly(
-                AnomalyKind::NulByte,
-                "NUL byte in command line",
-                Some(&line.content),
-            );
-        }
-        if line.content.contains(&b'\r') {
-            self.anomaly(
-                AnomalyKind::BareCr,
-                "CR inside a command line",
-                Some(&line.content),
-            );
-        }
+        self.line_anomalies(&line);
         let mut redacted = false;
         let mut verb_for_event = String::new();
         let credentials = self.credentials;
         let flow = 'cmd: {
             if line.too_long {
-                self.anomaly(
-                    AnomalyKind::OverLongLine,
-                    &format!("{} bytes, limit {}", line.length, p.limits.line_max),
-                    Some(&line.content),
-                );
+                self.over_long_anomaly(&line);
                 match &p.limits.over_long_line {
                     OverLongLine::Reply { reply } => {
                         break 'cmd self.reply(reply, &Extra::default()).await;
@@ -549,11 +520,7 @@ impl Session {
                 }
             }
             let telnet = command::strip_telnet(&line.content, p.wire.telnet);
-            if let Some(first) = telnet.sequences.first() {
-                let detail = format!("{} Telnet sequence(s)", telnet.sequences.len());
-                let first = first.clone();
-                self.anomaly(AnomalyKind::TelnetSequence, &detail, Some(&first));
-            }
+            self.telnet_anomaly(&telnet.sequences);
             if !telnet.reply.is_empty() {
                 self.ctl.queue(&telnet.reply);
             }
@@ -565,11 +532,7 @@ impl Session {
                 };
             }
             let Some(verb) = parsed.verb.clone() else {
-                self.anomaly(
-                    AnomalyKind::BinaryVerb,
-                    "verb is not printable ASCII",
-                    Some(&parsed.verb_raw),
-                );
+                self.binary_verb_anomaly(&parsed.verb_raw);
                 if self.logged_in() {
                     break 'cmd self
                         .reply(&p.replies.unknown_command, &Extra::default())
@@ -584,15 +547,7 @@ impl Session {
             };
             let verb = p.aliases.get(&verb).cloned().unwrap_or(verb);
             verb_for_event.clone_from(&verb);
-            if let Some(a) = &parsed.arg
-                && a.len() > p.limits.argument_anomaly_len
-            {
-                self.anomaly(
-                    AnomalyKind::OversizedArgument,
-                    &format!("{verb}: {} bytes", a.len()),
-                    Some(a),
-                );
-            }
+            self.argument_anomaly(&verb, parsed.arg.as_deref());
             if verb == "PASS" {
                 redacted = true;
             }
@@ -628,7 +583,7 @@ impl Session {
                 let password = r.split_off(at);
                 // Refused without a check (no USER, already logged in, TLS required).
                 if self.credentials == credentials && !password.is_empty() {
-                    self.refused_password(password);
+                    self.refused_password(password, true);
                 }
             }
             r
@@ -642,6 +597,7 @@ impl Session {
             redacted,
             line_ending: line.ending,
             replies,
+            served: true,
         });
         for ev in std::mem::take(&mut self.deferred) {
             self.emit(ev);
@@ -650,9 +606,212 @@ impl Session {
             && p.wire.pipelining.extra_input == ExtraInput::Discard
             && self.ctl.buffered() > 0
         {
-            self.ctl.discard_buffer();
+            self.record_discarded();
         }
         flow
+    }
+
+    fn line_limit(&self) -> LineLimit {
+        let l = &self.persona.limits;
+        LineLimit {
+            max: l.line_max,
+            with_terminator: l.line_max_includes_terminator,
+            immediate: l.over_long_line_immediate
+                && matches!(l.over_long_line, OverLongLine::Disconnect { .. }),
+        }
+    }
+
+    /// What is odd in the bytes of a line, whatever its command.
+    fn line_anomalies(&mut self, line: &Line) {
+        if line.ending == LineEndingSeen::Lf {
+            self.anomaly(
+                AnomalyKind::BareLfLineEnding,
+                "command line ended by LF without CR",
+                Some(&line.content),
+            );
+        }
+        if line.content.contains(&0) {
+            self.anomaly(
+                AnomalyKind::NulByte,
+                "NUL byte in command line",
+                Some(&line.content),
+            );
+        }
+        if line.content.contains(&b'\r') {
+            self.anomaly(
+                AnomalyKind::BareCr,
+                "CR inside a command line",
+                Some(&line.content),
+            );
+        }
+    }
+
+    fn over_long_anomaly(&mut self, line: &Line) {
+        self.anomaly(
+            AnomalyKind::OverLongLine,
+            &format!(
+                "{} bytes, limit {}",
+                line.length, self.persona.limits.line_max
+            ),
+            Some(&line.content),
+        );
+    }
+
+    fn telnet_anomaly(&mut self, sequences: &[Vec<u8>]) {
+        if let Some(first) = sequences.first() {
+            let detail = format!("{} Telnet sequence(s)", sequences.len());
+            self.anomaly(AnomalyKind::TelnetSequence, &detail, Some(first));
+        }
+    }
+
+    fn binary_verb_anomaly(&mut self, verb_raw: &[u8]) {
+        self.anomaly(
+            AnomalyKind::BinaryVerb,
+            "verb is not printable ASCII",
+            Some(verb_raw),
+        );
+    }
+
+    fn argument_anomaly(&mut self, verb: &str, arg: Option<&[u8]>) {
+        if let Some(a) = arg
+            && a.len() > self.persona.limits.argument_anomaly_len
+        {
+            self.anomaly(
+                AnomalyKind::OversizedArgument,
+                &format!("{verb}: {} bytes", a.len()),
+                Some(a),
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Input that is recorded and not served
+    // -----------------------------------------------------------------------------------------
+
+    /// The session is over. What the client had sent and the server will not serve is still
+    /// recorded: the lines already received, and, when the client is gone, those that arrive
+    /// within `limits.close_grace_ms` and `close_grace_bytes`. Nothing is answered or run.
+    async fn unserved_input(&mut self, reason: &EndReason) {
+        let p = Arc::clone(&self.persona);
+        self.ctl.discard_output();
+        // A client is gone when the session ends for that. Otherwise the server ended it, and
+        // reading on would change how the connection closes.
+        let gone = matches!(
+            reason,
+            EndReason::ClientClosed | EndReason::WriteTimeout | EndReason::Io { .. }
+        );
+        let grace = Duration::from_millis(p.limits.close_grace_ms);
+        if gone && !grace.is_zero() {
+            self.ctl
+                .read_on(Instant::now() + grace, p.limits.close_grace_bytes);
+        } else {
+            self.ctl.stop_reading();
+        }
+        let limit = self.line_limit();
+        loop {
+            match self.ctl.read_line(limit, grace, p.wire.line_ending).await {
+                Ok(line) => self.record_line(&line),
+                Err(StreamError::Eof { partial }) => {
+                    self.partial_line(&partial, false);
+                    break;
+                }
+                Err(_) => {
+                    let partial = self.ctl.take_partial();
+                    self.partial_line(&partial, false);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Records the input behind a command that the persona's server drops unread.
+    fn record_discarded(&mut self) {
+        let p = Arc::clone(&self.persona);
+        let limit = self.line_limit();
+        while let Some(line) = self.ctl.buffered_line(limit, p.wire.line_ending) {
+            self.record_line(&line);
+        }
+        let partial = self.ctl.take_partial();
+        self.partial_line(&partial, false);
+    }
+
+    /// One line received and not served.
+    fn record_line(&mut self, line: &Line) {
+        let p = Arc::clone(&self.persona);
+        let mut content = line.content.clone();
+        if p.wire.strip_trailing_crs && !line.too_long {
+            while content.last() == Some(&b'\r') {
+                content.pop();
+            }
+        }
+        let line = Line {
+            content,
+            ..line.clone()
+        };
+        self.commands = self.commands.saturating_add(1);
+        self.line_anomalies(&line);
+        if line.too_long {
+            self.over_long_anomaly(&line);
+        }
+        let telnet = command::strip_telnet(&line.content, p.wire.telnet);
+        self.telnet_anomaly(&telnet.sequences);
+        let parsed = command::split(&telnet.cleaned, &p.wire);
+        let verb = match parsed.verb {
+            Some(v) => p.aliases.get(&v).cloned().unwrap_or(v),
+            None => {
+                if !parsed.verb_raw.is_empty() {
+                    self.binary_verb_anomaly(&parsed.verb_raw);
+                }
+                String::new()
+            }
+        };
+        self.argument_anomaly(&verb, parsed.arg.as_deref());
+        if verb == "USER" {
+            // The name the password behind it goes with.
+            self.user_raw.clone_from(&parsed.arg);
+        }
+        let mut raw = line.content.clone();
+        let misread = (verb != "PASS").then(|| misread_pass(&raw)).flatten();
+        let redacted = verb == "PASS" || misread.is_some();
+        if redacted {
+            let at = misread.or_else(|| raw.iter().position(|&b| b == b' ').map(|sp| sp + 1));
+            if let Some(at) = at {
+                let password = raw.split_off(at);
+                if !password.is_empty() {
+                    self.refused_password(password, false);
+                }
+            }
+        }
+        self.emit(FtpEventKind::Command {
+            verb,
+            raw,
+            redacted,
+            line_ending: line.ending,
+            replies: Vec::new(),
+            served: false,
+        });
+    }
+
+    /// A line the client did not finish. A password begun in it is reported as one, and cut
+    /// from what the anomaly quotes.
+    fn partial_line(&mut self, partial: &[u8], served: bool) {
+        if partial.is_empty() {
+            return;
+        }
+        let cleaned = command::strip_telnet(partial, self.persona.wire.telnet).cleaned;
+        let password_at = misread_pass(&cleaned);
+        let quoted = match password_at {
+            Some(at) => cleaned.get(..at).unwrap_or_default(),
+            None => partial,
+        };
+        self.anomaly(
+            AnomalyKind::UnterminatedLine,
+            "connection closed in the middle of a line",
+            Some(quoted),
+        );
+        if let Some(password) = password_at.and_then(|at| cleaned.get(at..)) {
+            self.refused_password(password.to_vec(), served);
+        }
     }
 
     /// Sends a pre-login refusal, or `pre_login.too_many` once `max_rejections` were sent.
@@ -1050,7 +1209,7 @@ impl Session {
 
     /// Records a password that was refused without asking the policy: the command event hides
     /// it, so this is the only event that has it.
-    fn refused_password(&mut self, password: Vec<u8>) {
+    fn refused_password(&mut self, password: Vec<u8>, served: bool) {
         let user = self.user_raw.clone();
         self.credentials = self.credentials.saturating_add(1);
         self.emit(FtpEventKind::Credential {
@@ -1070,6 +1229,7 @@ impl Session {
             },
             username_raw: user.unwrap_or_default(),
             decision: AuthDecision::Reject,
+            served,
         });
     }
 
@@ -1135,6 +1295,7 @@ impl Session {
             credential,
             username_raw: user.clone(),
             decision: decision.clone(),
+            served: true,
         });
         match decision {
             AuthDecision::Reject => {
@@ -2226,7 +2387,10 @@ impl Session {
                 None,
             );
             match t.pipelined_after_auth {
-                AfterAuthInput::Discard => (self.ctl.discard_buffer() as u64, 0),
+                AfterAuthInput::Discard => {
+                    self.record_discarded();
+                    (pipelined as u64, 0)
+                }
                 AfterAuthInput::Process => (0, pipelined as u64),
             }
         } else {

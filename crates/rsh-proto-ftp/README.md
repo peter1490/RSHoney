@@ -105,6 +105,25 @@ Anomaly kinds:
 `FtpSummary` holds counters, the user name, the principal, TLS, active targets, byte counts and
 the duration.
 
+## A client that leaves
+
+A client may write every command at once and close, or reset. The engine then finds out when a
+reply cannot be written or the input ends. What had been sent is still recorded:
+
+- the lines already received, and those that arrive within `limits.close_grace_ms` (default
+  2000) and `limits.close_grace_bytes` (default 256 KiB);
+- each as a `Command` with `served: false` and no replies: nothing was answered or run, no data
+  connection was opened and no file was changed;
+- a password among them as a `Credential` with `served: false`. The policy is not asked and
+  `decision` is `Reject`;
+- the unfinished line at the end as an `unterminated line` anomaly. A password begun in it is a
+  credential and is cut from the excerpt.
+
+The same records are made, with no further read, of what was already received when the server
+ends the session itself (`QUIT`, a policy close, a login limit), and of what a persona drops
+unread (`extra_input: discard`, plain bytes behind `AUTH` with `discard`). Reading on in those
+cases would change how the connection closes.
+
 ## Persona reference (`FtpPersona`, YAML/JSON, `deny_unknown_fields`)
 
 `validate()` runs before any byte is sent. It checks:
@@ -130,7 +149,7 @@ Two shared shapes:
 | top level | `gated_commands` (verb → fixed reply, checked after the login gate: e.g. writes refused by configuration); `unix_permissions` (enforce the seed's mode bits with the principal's `UnixIdentity`: search on every directory of a path, read to open a file, copy it or list a directory, ownership for `SITE CHMOD`); `unix_writes` (with it: write bits and sticky directories are checked for writes, deletes and renames; new nodes belong to the session, with the umask applied; the directory's time moves) |
 | `wire` | case-insensitive verbs; `crlf_only` or `lf_accepted`; reply line ending; Telnet `literal` / `strip` / `strip_and_refuse`; extra-space and trailing-space handling; `strip_trailing_crs`; pipelining (`process` or `discard` queued input; flush `each_reply` or `when_input_drained`) |
 | `greeting` | banner reply and delay |
-| `limits` | line length (`line_max_includes_terminator`) and over-long action (`reply`, `truncate`, `disconnect`; `over_long_line_immediate`: act at the limit without waiting for the end of the line); oversized-argument threshold; failed logins; session input and time; write timeout; upload cap; listing entries; data chunk; path length |
+| `limits` | line length (`line_max_includes_terminator`) and over-long action (`reply`, `truncate`, `disconnect`; `over_long_line_immediate`: act at the limit without waiting for the end of the line); oversized-argument threshold; failed logins; session input and time; write timeout; upload cap; listing entries; data chunk; path length; `close_grace_ms` and `close_grace_bytes` (what is still read from a client that left; not seen by it) |
 | `timeouts` | idle; login (from connect); data connect; data stall (`data_stall_periodic`: checked every period, fires after a period without progress); TLS handshake; `close_release_us` (gap between the FIN of a close and the release of the socket, hence the RST that unread input causes) |
 | `replies` | unknown command, not implemented, syntax error, missing argument, empty line, permission denied; idle, login, session and shutdown texts |
 | `pre_login` | verbs allowed before login (`plain_only`: not under TLS); reply to others; unknown-verb reply; `max_rejections` / `too_many` |
@@ -297,6 +316,10 @@ For the illustrative personas (product behaviour not taken from a reference):
 
 ## Known gaps
 
+- Input a client sent but the network had not delivered when the connection was reset is lost:
+  the operating system drops it.
+- A client that leaves while the server waits for its data connection is noticed only when that
+  wait ends (`timeouts.data_connect_secs`); its later lines are recorded then.
 - A close after an HTTP verb sends no reset. vsftpd reads its control connection one line at
   a time, so the blank line that follows `GET` is unread at the close and a reset follows the
   FIN (`PROVENANCE.md`, T-close). The engine reads in chunks (up to 4096 bytes) and its

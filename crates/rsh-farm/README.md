@@ -334,7 +334,8 @@ those of its authorization and URL fields, and those in the fields where the pro
 login (`credentials` of the bundle, whatever their `when` says). At most 256 such requests a
 connection; how many more there were is said in an anomaly. A Telnet client that leaves is
 handled alike: what was recorded but not served says `answered: false`, and commands say they
-were not executed. An SMB path anomaly is reported once for a path, not once for each call on it. Every session
+were not executed. So do SQL Server batches and FTP commands; an FTP login among them has no
+decision. An SMB path anomaly is reported once for a path, not once for each call on it. Every session
 ends with a `rshoney.connection` `close` summary carrying byte counts, duration,
 close reason (`panic`, `max_duration`, …) and `rshoney.capture.manifest_sha256`. Datagrams
 beyond the per-source budget share an aggregate session closed by one summary
