@@ -808,3 +808,41 @@ async fn input_held_is_accounted_to_the_caller() {
         }
     }
 }
+
+/// `/dev/stdin`, `/dev/fd/0` and `/proc/self/fd/0` are the input, as on the reference.
+#[tokio::test]
+async fn standard_input_is_read_by_its_names() {
+    for (command, sent, want) in [
+        ("cat /dev/stdin", "abc\n", "abc\n"),
+        ("cat /dev/fd/0 /proc/self/fd/0", "abc\n", "abc\n"),
+        (
+            "md5sum /dev/stdin",
+            "abc\n",
+            "0bee89b07a248e27c83fc3d5951213c1  /dev/stdin\n",
+        ),
+        (
+            "sh /dev/stdin a b",
+            "echo \"$0 $1 $2\"\n",
+            "/dev/stdin a b\n",
+        ),
+        (". /dev/stdin; echo $X", "X=9\n", "9\n"),
+        ("read x < /dev/stdin; echo $x", "line\nrest\n", "line\n"),
+        ("cat < /dev/stdin", "abc\n", "abc\n"),
+        ("echo x > /dev/stdin; echo $?", "abc\n", "0\n"),
+        ("echo 'echo piped' | sh /dev/stdin", "", "piped\n"),
+        ("cat /dev/stdin > /tmp/x; cat /tmp/x", "abc\n", "abc\n"),
+        (
+            "dd if=/dev/stdin of=/tmp/y 2>/dev/null; cat /tmp/y",
+            "abc\n",
+            "abc\n",
+        ),
+    ] {
+        let r = run(command, &[sent.as_bytes()]).await;
+        assert_eq!(r.out(), want, "{command}");
+    }
+    let r = run("wc -c /dev/stdin", &[b"abc\n"]).await;
+    assert_eq!(
+        r.out().split_whitespace().collect::<Vec<_>>(),
+        ["4", "/dev/stdin"]
+    );
+}

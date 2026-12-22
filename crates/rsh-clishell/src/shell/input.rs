@@ -42,6 +42,12 @@ pub(super) struct Stdin {
     eof: bool,
 }
 
+/// Whether `path` names the standard input of the process opening it (the reference's links
+/// `/dev/stdin` and `/dev/fd` lead to `/proc/self/fd`).
+pub(super) fn is_stdin_path(path: &str) -> bool {
+    matches!(path, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
+}
+
 /// What a tool that only measures its input keeps of a stream.
 #[derive(Clone, Debug)]
 pub(super) enum Measured {
@@ -65,9 +71,10 @@ pub(super) fn measures_stream(imp: &str, args: &[String]) -> bool {
         }
         _ => false,
     };
+    let input = |a: &str| a == "-" || is_stdin_path(a);
     matches!(imp, "wc" | "md5sum" | "sha1sum" | "sha256sum")
-        && args.iter().filter(|a| *a == "-").count() <= 1
-        && args.iter().all(|a| a == "-" || known(a))
+        && args.iter().filter(|a| input(a)).count() <= 1
+        && args.iter().all(|a| input(a) || known(a))
 }
 
 /// How much of its input a command reads.
@@ -388,6 +395,7 @@ impl ShellEngine {
         name: &str,
         argv: Vec<String>,
         args: Vec<String>,
+        arg0: String,
         out: &mut Response,
         io: &mut dyn Interaction,
     ) -> Outcome {
@@ -398,7 +406,7 @@ impl ShellEngine {
         let through = self.stdout_through;
         let by_line = self.stdin.kind == StdinKind::Terminal
             || self.d.option(name, "script_input").and_then(|v| v.as_str()) == Some("line");
-        let saved = self.enter_child_shell(args, Some(name.to_owned()));
+        let saved = self.enter_child_shell(args, Some(arg0));
         let mut sub = Response::default();
         if !through {
             self.capture += 1;

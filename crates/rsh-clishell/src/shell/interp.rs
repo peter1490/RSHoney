@@ -15,6 +15,7 @@ use super::engine::{Dest, Flow, Job, Outcome, Routing, ShellEngine};
 use super::expand::list_cost;
 use super::fs::FileKind;
 use super::input::Want;
+use super::input::is_stdin_path;
 use super::octets;
 use super::stack;
 use super::syntax::{
@@ -2211,7 +2212,8 @@ pub(super) fn is_language_builtin(imp: &str) -> bool {
     )
 }
 
-/// Whether a stdin-reading built-in invoked with `args` has no file operand (or `-`).
+/// Whether a stdin-reading built-in invoked with `args` has no file operand, or one that is
+/// its standard input.
 pub(super) fn reads_stdin(imp: &str, args: &[String]) -> bool {
     let with_value = match imp {
         "head" | "tail" => "nc",
@@ -2222,7 +2224,13 @@ pub(super) fn reads_stdin(imp: &str, args: &[String]) -> bool {
         "uniq" => "fsw",
         "base64" => "w",
         "tr" | "tee" | "xargs" => return true,
-        "dd" => return !args.iter().any(|a| a.starts_with("if=")),
+        "dd" => {
+            return args
+                .iter()
+                .all(|a| a.strip_prefix("if=").is_none_or(is_stdin_path));
+        }
+        // `. /dev/stdin`
+        "source" => return args.first().is_some_and(|a| is_stdin_path(a)),
         "cat" | "wc" | "sh" | "md5sum" | "sha1sum" | "sha256sum" => "",
         "od" => "AtNj",
         "hexdump" => "ns",
@@ -2271,5 +2279,5 @@ pub(super) fn reads_stdin(imp: &str, args: &[String]) -> bool {
         _ => 0,
     };
     let files = operands.get(skip..).unwrap_or_default();
-    files.is_empty() || files.iter().any(|f| f == "-")
+    files.is_empty() || files.iter().any(|f| f == "-" || is_stdin_path(f))
 }

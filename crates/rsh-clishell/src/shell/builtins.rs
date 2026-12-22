@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use super::engine::{Outcome, ShellEngine, ShellOpts};
 use super::fs::{Appended, FileKind, FileMeta, FsError, VPath};
+use super::input::is_stdin_path;
 use super::input::{Measured, StdinKind, measures_stream, want_of};
 use super::interp::reads_stdin;
 use super::octets;
@@ -256,15 +257,26 @@ impl ShellEngine {
             self.ctx.meter.overrun();
             return Outcome::status(self.status);
         }
-        if super::interp::is_language_builtin(imp)
+        // What opens `/dev/stdin` reads this input (a shell takes it as `-s` does).
+        if imp != "sh"
+            && args
+                .iter()
+                .any(|a| is_stdin_path(a.strip_prefix("if=").unwrap_or(a)))
+        {
+            self.stdin_file = stdin.take();
+        }
+        let o = if super::interp::is_language_builtin(imp)
             && let Some(o) = self
                 .language_builtin(imp, name, &args, stdin.take(), out, io)
                 .await
         {
-            return o;
-        }
-        self.utility(imp, name, argv, args, stdin, tty, out, io)
-            .await
+            o
+        } else {
+            self.utility(imp, name, argv, args, stdin, tty, out, io)
+                .await
+        };
+        self.stdin_file = None;
+        o
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1381,7 +1393,10 @@ impl ShellEngine {
             "m": opts.has('m'),
         });
         let counts: Vec<(Option<String>, text::WcCounts)> = match self.measured.take() {
-            Some(Measured::Counts(c)) => vec![(None, c)],
+            Some(Measured::Counts(c)) => {
+                let named = opts.operands.first().filter(|f| *f != "-");
+                vec![(named.cloned(), c)]
+            }
             _ => self
                 .inputs(name, &opts.operands, &stdin, &mut o)
                 .iter()
@@ -3586,7 +3601,14 @@ impl ShellEngine {
             self.child_opts = opts;
             return self.interpret(&src, pos, Some(arg0), out, io, false).await;
         }
-        if let Some(file) = args.get(i).filter(|_| !from_stdin) {
+        // `sh /dev/stdin a b` is `sh -s -- a b` with the path as `$0`.
+        let as_file = args
+            .get(i)
+            .filter(|f| !from_stdin && is_stdin_path(f))
+            .cloned();
+        if as_file.is_some() {
+            i += 1;
+        } else if let Some(file) = args.get(i).filter(|_| !from_stdin) {
             let file = file.clone();
             self.child_opts = opts;
             // `sh <(…)`
@@ -3618,7 +3640,8 @@ impl ShellEngine {
             }
             let pos = pos.to_vec();
             let argv = argv.iter().map(|a| value_of(a)).collect();
-            return self.stdin_script(name, argv, pos, out, io).await;
+            let arg0 = as_file.unwrap_or_else(|| name.to_owned());
+            return self.stdin_script(name, argv, pos, arg0, out, io).await;
         }
         match stdin {
             Some(src) => {
@@ -3636,8 +3659,8 @@ impl ShellEngine {
                     pos = pos.get(1..).unwrap_or_default();
                 }
                 let pos = pos.to_vec();
-                self.interpret(&src, pos, Some(name.to_owned()), out, io, false)
-                    .await
+                let arg0 = as_file.unwrap_or_else(|| name.to_owned());
+                self.interpret(&src, pos, Some(arg0), out, io, false).await
             }
             // An interactive child shell: the session simply continues.
             None => Outcome::default(),

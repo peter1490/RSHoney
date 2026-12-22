@@ -15,6 +15,7 @@ use super::expand::ENTRY_COST;
 use super::fds::{Fd, FdChanges, Fds};
 use super::fs::{Appended, Creator, FileKind, FileMeta, FsError, PathError, ShellFs, VPath};
 use super::input::Measured;
+use super::input::is_stdin_path;
 use super::input::{Stdin, StdinKind};
 use super::octets;
 use super::scope::{ProcSub, Scope};
@@ -288,6 +289,8 @@ pub struct ShellEngine {
     writer: String,
     /// What `wc` or a checksum took from the client's stream as it arrived.
     pub(super) measured: Option<Measured>,
+    /// The standard input of the command running, for what opens it by name.
+    pub(super) stdin_file: Option<Vec<u8>>,
     /// The caller's account of the input held.
     pub(super) allowance: Option<Box<dyn InputAllowance>>,
     /// The pipeline element being started is the last one.
@@ -426,6 +429,7 @@ impl ShellEngine {
             gathered: false,
             writer: String::new(),
             measured: None,
+            stdin_file: None,
             allowance: None,
             last_element: true,
             pending: Vec::new(),
@@ -803,6 +807,12 @@ impl ShellEngine {
 
     /// Reads a file as the session user, reporting the read.
     pub(super) fn read_file(&mut self, s: &str) -> Result<Vec<u8>, FsError> {
+        // A pipe: what one opening read, the next does not find.
+        if is_stdin_path(s)
+            && let Some(data) = &mut self.stdin_file
+        {
+            return Ok(std::mem::take(data));
+        }
         if let Some(p) = self.proc_sub(s) {
             return Ok(std::mem::take(&mut p.data));
         }
@@ -1764,6 +1774,8 @@ impl ShellEngine {
             let dest_for = |s: &str, files: &mut Vec<(String, bool)>, append: bool| -> Dest {
                 match s {
                     "/dev/null" => Dest::Null,
+                    // What is written back into the input is not seen again here.
+                    s if is_stdin_path(s) => Dest::Null,
                     "/dev/stdout" => Dest::Stdout,
                     "/dev/stderr" => Dest::Stderr,
                     _ => {
@@ -1773,6 +1785,8 @@ impl ShellEngine {
                 }
             };
             match (rd.op, target) {
+                // `< /dev/stdin` leaves the input where it is.
+                (RedirOp::In, Some(t)) if rd.fd == 0 && is_stdin_path(&t) => {}
                 (RedirOp::In, Some(t)) => match self.read_file(&t) {
                     Ok(data) if rd.fd > 2 => {
                         r.fds.push((rd.fd, Some(Fd::Input(Arc::new(data), 0))));

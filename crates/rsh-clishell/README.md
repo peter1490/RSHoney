@@ -315,6 +315,7 @@ At the end of input, and at `^D` typed at a continuation prompt, the command is 
 - A command that reads nothing (`true`, `sh -c 'echo c'`) leaves the input untouched.
 - What a command takes is charged to the line's and the session's memory budget, and `cat` to the client stops reading once `max_output_bytes` is spent. An input without end ends the command.
 - A command holds at most `max_file_bytes` of input. From a longer one, `cat`, `tee`, `head` and `dd` fail where they write; anything else that would count, search or change a part of it ends as killed. `wc` and the checksum tools measure the bytes as they arrive and hold none, so their results are of everything or, past the memory budget, not given.
+- `/dev/stdin`, `/dev/fd/0` and `/proc/self/fd/0` are the input, to read (`cat`, `md5sum`, `dd if=`, `sh`, `.`, `<`); what is redirected to them is dropped. On the reference `cp /dev/stdin f` makes `f` with mode 0600, the pipe's; here it gets a new file's mode. Whether the names are listed is the filesystem manifest's to say.
 - A caller that accounts for input across sessions passes an `InputAllowance` to `allow_input`: it is asked before input is held (a file in the making, a script, typed lines), and released when the command line ends. Refused, the line ends as killed. Tools that only measure, and `cat` to the client, ask for nothing.
 - With a pseudo-terminal, lines go through the line discipline (echo, `^C`, `^D`). The end of the client's bytes is a hang-up: the command reading keeps what it got and nothing after it runs.
 
