@@ -301,6 +301,8 @@ because it deletes data; turn it on in one deployment only.
   by one (at most 2 minutes). Until that succeeds no pass runs; `retention does not start` is
   logged, `getRetention` says `enforced: false`, and it is tried again every minute or interval.
   A delete rule found later (set by hand) makes `enforced` false and the next pass removes it.
+  **Stop every process of an older version before `--migrate`**: one still running puts its
+  delete rule back after the migration has removed it.
 - **With `apply = false`** nothing is deleted by age. Start-up does the removal above and stops
   any delete left under way. Settings cannot be changed (`not_configured`). Legal holds work:
   they are recorded and enforced.
@@ -311,6 +313,7 @@ because it deletes data; turn it on in one deployment only.
   `linkAlertToCase` and `addCaseItem` says how many the case keeps and whether that is all of
   them. It is all of them when the alert is grouped by source address, decoy or both (they are
   read from the events); otherwise only the listed ones are kept: attach the others as items.
+  A row from before the cut was recorded, with 32 sessions or more, is taken for cut.
 - **An alert of a kept case stays with it.** `linkAlertToCase` answers 409 when the alert's case
   is on legal hold, or closed and inside its legal period, and the request names another one. An
   alert of an open case that is not held can be moved (that is how a wrong link is corrected);
