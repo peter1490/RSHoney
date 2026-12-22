@@ -41,7 +41,12 @@ use super::sqlcommon::{
 use crate::events::Basis;
 use crate::services::SessionCtx;
 use crate::shared::access;
+use crate::shared::redact::{SQL_TOKENS, Written, mark_left_in};
 use crate::shared::text::bounded_json;
+
+fn read_written(text: &[u8]) -> Written {
+    Written::in_statement(&Dialect::MYSQL, text, SQL_TOKENS)
+}
 
 /// `system` of the database events and service of the credential events (the engine's
 /// [`rsh_proto_mysql::SERVICE`]: persona accounts list it).
@@ -377,8 +382,15 @@ impl Translator {
             MyEventKind::Command { command, raw } => {
                 let mut d = db(&command_name(&command));
                 let text = self.guard.text(&lossy(&raw));
-                d.statement = Some(cap(&text, 1024));
+                let statement = cap(&text, 1024);
                 self.mark_unanswered(&mut d.extra);
+                mark_left_in(
+                    &mut d.extra,
+                    &statement,
+                    read_written,
+                    self.ctx.emitter.reported(),
+                );
+                d.statement = Some(statement);
                 self.emit_db(d).await;
             }
             MyEventKind::ChangeUser {
@@ -459,6 +471,7 @@ impl Translator {
                         extra.insert("answered".into(), json!(false));
                     }
                 }
+                mark_left_in(&mut extra, &raw, read_written, self.ctx.emitter.reported());
                 let ev = command_event(
                     &self.ctx,
                     self.sequence,

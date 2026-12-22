@@ -465,9 +465,9 @@ async fn a_batch_says_how_many_passwords_it_left_without_a_credential() {
             .map(|i| format!("CREATE LOGIN u{i} WITH PASSWORD = 'Many-{i:02}-x';\n"))
             .collect()
     };
-    // Sixteen, one of them written twice; then twenty.
+    // Sixteen, one of them written twice; then 260, four more than are reported.
     let _ = c.batch(&(logins(0, 16) + &logins(3, 4))).await;
-    let _ = c.batch(&logins(100, 120)).await;
+    let _ = c.batch(&logins(1000, 1260)).await;
     drop(c);
 
     let _ = farm.wait_summaries(1).await;
@@ -479,7 +479,7 @@ async fn a_batch_says_how_many_passwords_it_left_without_a_credential() {
         .into_iter()
         .filter(|e| str_at(e, "/rshoney/credential/mechanism") == Some("tds_statement"))
         .count();
-    assert_eq!(reported, 32);
+    assert_eq!(reported, 16 + 256);
     let [first, second] = db_commands(&events, "SQLBatch")[..] else {
         panic!("two batches");
     };
@@ -493,10 +493,9 @@ async fn a_batch_says_how_many_passwords_it_left_without_a_credential() {
         Some(&serde_json::json!(4)),
         "{second}"
     );
-    // The four without a credential were not cut: the statement still holds them.
+    assert_eq!(str_at(second, "/rshoney/db/access"), Some("credential"));
     let text = str_at(second, "/rshoney/db/statement").unwrap_or_default();
-    assert!(text.contains("'Many-119-x'"), "{text}");
-    assert!(!text.contains("'Many-100-x'"), "{text}");
+    assert!(!text.contains("'Many-1000-x'"), "{text}");
     farm.stop().await;
 }
 

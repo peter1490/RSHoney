@@ -38,6 +38,7 @@ use super::sqlcommon::{
 };
 use crate::events::Basis;
 use crate::services::SessionCtx;
+use crate::shared::redact::{SQL_TOKENS, Written, mark_left_in};
 use crate::shared::text::bounded_json;
 
 /// `system` of the database events and service of the credential events (the engine's
@@ -418,6 +419,15 @@ impl Translator {
                         extra.insert("answered".into(), json!(false));
                     }
                 }
+                mark_left_in(
+                    &mut extra,
+                    &raw,
+                    |text| {
+                        let dialect = &rsh_proto_mysql::sqltok::Dialect::POSTGRES;
+                        Written::in_statement(dialect, text, SQL_TOKENS)
+                    },
+                    self.ctx.emitter.reported(),
+                );
                 let ev = command_event(
                     &self.ctx,
                     self.sequence,

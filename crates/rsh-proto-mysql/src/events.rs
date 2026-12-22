@@ -64,6 +64,12 @@ pub enum EndReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "anomaly", rename_all = "snake_case")]
 pub enum AnomalyKind {
+    /// A statement writes more passwords than are reported as credentials from one
+    /// statement: these have no credential event.
+    PasswordsNotReported {
+        /// How many.
+        count: u32,
+    },
     /// A message failed to decode.
     Malformed {
         /// `handshake`, `auth`, `command`, `execute`, `compression`.

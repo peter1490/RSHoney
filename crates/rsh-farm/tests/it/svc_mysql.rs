@@ -582,6 +582,41 @@ async fn an_attackers_password_is_in_its_credential_event_only() {
     farm.stop().await;
 }
 
+/// One statement can write more passwords than a request reports: the events that keep the
+/// others say how many, and that reading them takes the right to read credentials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn passwords_past_what_a_statement_reports_are_counted_and_marked() {
+    let mut farm = my_farm(Variant::A).await;
+    let addr = farm.addr(DECOY_IP, MY);
+    let (mut c, l) = MyConn::open(addr, true, APPUSER.0, APPUSER.1, Some("app")).await;
+    assert!(l.ok, "{l:?}");
+    let users: Vec<String> = (0..258)
+        .map(|i| format!("u{i} IDENTIFIED BY 'Many-pw-{i:03}'"))
+        .collect();
+    let _ = c.query(&format!("CREATE USER {}", users.join(", "))).await;
+    c.quit().await;
+    drop(c);
+    let v = farm.wait_summaries(1).await;
+    let reported = of_dataset(&v, "rshoney.credential")
+        .iter()
+        .filter(|e| str_at(e, "/rshoney/credential/mechanism") == "mysql_statement")
+        .count();
+    assert_eq!(reported, 256);
+    // The statement's event is cut long before the last passwords: the two that have no
+    // credential event are counted in one of their own.
+    let counted: Vec<&Value> = of_dataset(&v, "rshoney.anomaly")
+        .into_iter()
+        .filter(|e| e.to_string().contains("passwords_not_reported"))
+        .collect();
+    assert_eq!(counted.len(), 1, "{v:?}");
+    assert!(
+        counted[0].to_string().contains("\\\"count\\\":2"),
+        "{}",
+        counted[0]
+    );
+    farm.stop().await;
+}
+
 /// A length limit keeps no start of a honey password: neither the engine's (1024 bytes in this
 /// persona) nor the farm's (1024 characters).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

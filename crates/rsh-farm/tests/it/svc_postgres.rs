@@ -975,6 +975,50 @@ async fn an_attackers_password_is_in_its_credential_event_only() {
     farm.stop().await;
 }
 
+/// One statement can write more passwords than a request reports: the events that keep the
+/// others say how many, and that reading them takes the right to read credentials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn passwords_past_what_a_statement_reports_are_counted_and_marked() {
+    let mut farm = pg_farm(Variant::A).await;
+    let mut c = PgConn::tcp(farm.addr(DECOY_IP, PG)).await;
+    assert!(c.login(LEGACY.0, LEGACY.1, "appdb").await.ok);
+    // Short enough for all of them to be in the statement as events show it, in several
+    // connection strings (one is read for 64 passwords).
+    let passwords: Vec<String> = (0..258).map(|i| format!("password=q{i:03}")).collect();
+    let calls: Vec<String> = passwords
+        .chunks(50)
+        .map(|c| format!("dblink_connect('{}')", c.join(" ")))
+        .collect();
+    let _ = c.query(&format!("SELECT {}", calls.join(","))).await;
+    c.terminate().await;
+    drop(c);
+    let v = farm.wait_summaries(1).await;
+    let reported = of_dataset(&v, "rshoney.credential")
+        .iter()
+        .filter(|e| str_at(e, "/rshoney/credential/mechanism") == "postgres_statement")
+        .count();
+    assert_eq!(reported, 256, "{v:?}");
+    let counted = of_dataset(&v, "rshoney.anomaly")
+        .iter()
+        .filter(|e| e.to_string().contains("passwords_not_reported"))
+        .count();
+    assert_eq!(counted, 1, "{v:?}");
+    // The two left are in the statement's event, which says so.
+    let commands: Vec<&Value> = of_dataset(&v, "rshoney.command")
+        .into_iter()
+        .filter(|e| e.to_string().contains("q257"))
+        .collect();
+    assert_eq!(commands.len(), 1, "{v:?}");
+    let text = commands[0].to_string();
+    assert!(
+        text.contains("\"passwords_not_reported\":2"),
+        "{}",
+        &text[text.len().saturating_sub(900)..]
+    );
+    assert!(text.contains("\"access\":\"credential\""), "{text:.900}");
+    farm.stop().await;
+}
+
 /// A length limit keeps no start of a honey password: neither the engine's (256 bytes in this
 /// persona) nor the farm's (1024 characters).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -200,6 +200,80 @@ impl Reported {
     }
 }
 
+/// Marks an event that still holds a password no credential event of the session reports
+/// (one past what a request reports, or dropped by a full queue): how many there are
+/// (`passwords_not_reported`; `passwords_uncounted` when there were more than are counted),
+/// and that reading it takes the right to read credentials (`access`). Every text of `extra`
+/// is looked at, and `statement` when the event carries one elsewhere; `read` reads a text
+/// of the event's dialect.
+#[cfg_attr(
+    not(any(feature = "svc-postgres", feature = "svc-mysql", feature = "svc-tds")),
+    allow(dead_code)
+)]
+pub(crate) fn mark_left_in(
+    extra: &mut serde_json::Map<String, Value>,
+    statement: &str,
+    read: impl Fn(&[u8]) -> Written,
+    reported: &Reported,
+) {
+    fn texts<'v>(value: &'v Value, out: &mut Vec<&'v str>) {
+        match value {
+            Value::String(s) => out.push(s),
+            Value::Array(a) => a.iter().for_each(|v| texts(v, out)),
+            Value::Object(o) => o.values().for_each(|v| texts(v, out)),
+            _ => {}
+        }
+    }
+    let mut all = vec![statement];
+    extra.values().for_each(|v| texts(v, &mut all));
+    let mut left: HashSet<Vec<u8>> = HashSet::new();
+    let mut more = false;
+    for text in all {
+        let written = read(text.as_bytes());
+        more |= written.holds_more();
+        // The text may also be a connection string (a target).
+        let strings = secrets::connection_passwords(text.as_bytes());
+        for s in written.secrets().iter().chain(&strings.secrets) {
+            if s.is_written()
+                && !s.value.is_empty()
+                // Not what is left of a password cut before, nor the start of a
+                // reported one where the text stops.
+                && !is_cut_mark(&s.value)
+                && !reported.reports(&s.value)
+                && !(s.span.end >= text.len() && reported.begins(&s.value))
+            {
+                left.insert(s.value.clone());
+            }
+        }
+    }
+    if !left.is_empty() {
+        extra.insert("passwords_not_reported".into(), left.len().into());
+    }
+    if more {
+        extra.insert("passwords_uncounted".into(), true.into());
+    }
+    if more || !left.is_empty() {
+        extra.insert("access".into(), "credential".into());
+    }
+}
+
+/// Whether a value read where a password stands is the mark that replaced one: whole, cut
+/// short by a length limit, or with the SQL that closes the string it stood in.
+#[cfg_attr(
+    not(any(feature = "svc-postgres", feature = "svc-mysql", feature = "svc-tds")),
+    allow(dead_code)
+)]
+fn is_cut_mark(value: &[u8]) -> bool {
+    [secrets::REDACTED.as_bytes(), REDACTED.as_bytes()]
+        .into_iter()
+        .any(|mark| {
+            mark.starts_with(value)
+                || value.strip_prefix(mark).is_some_and(|rest| {
+                    matches!(rest.first(), Some(b'\'' | b'"' | b')' | b',' | b';'))
+                })
+        })
+}
+
 impl Reports for Reported {
     fn reports(&self, password: &[u8]) -> bool {
         self.0.lock().iter().any(|e| e.secret.as_ref() == password)

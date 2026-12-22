@@ -412,12 +412,13 @@ anomalies (`rshoney.anomaly`, protocol `farm` or the engine): `budget_refused` (
 per source and window, plus a window summary) and `events_dropped` (a service queue dropped
 events; a few events per session, never one per drop).
 
-**A request with many passwords.** A SQL Server batch or call gets a credential event for
-each of its first 16 passwords (distinct, with their account). Past those, its `rshoney.db`
-event says how many were left (`passwords_not_reported`); nothing cuts them, so they stay in
-the statement. `passwords_uncounted: true` says that there were more than were even counted
-(a request keeps 256 and looks up 64 variables). The MySQL and PostgreSQL engines report at
-most 32 passwords of a statement and say nothing about the rest.
+**A request with many passwords.** A statement, batch or call gets a credential event for each
+of its first 256 passwords (SQL Server: distinct, with their account). Past those, its events
+say how many were left (`passwords_not_reported`) and carry `access: credential`; nothing cuts
+them, so they stay in the statement. The MySQL and PostgreSQL engines also count them in a
+`passwords_not_reported` anomaly. `passwords_uncounted: true` says that there were more than
+were even counted (SQL Server: a request looks up 64 variables; one connection string is read
+for at most 64 passwords).
 
 **Redaction.** Passwords belong in `rshoney.credential` events, where they are sealed or
 redacted downstream. One rule (`shared::redact`): **only bytes that a credential event of the

@@ -42,7 +42,7 @@ use crate::{PgSummary, SERVICE};
 
 const D: Dialect = Dialect::POSTGRES;
 /// Most passwords reported from one query. Only what is reported is cut out of its events.
-const MAX_STATEMENT_SECRETS: usize = 32;
+const MAX_STATEMENT_SECRETS: usize = 256;
 
 /// A statement as events show it.
 struct Shown {
@@ -2114,13 +2114,17 @@ impl Session {
     /// Reports the passwords written in a query's text.
     fn report_secrets(&mut self, text: &[u8]) {
         let found = self.secrets_in(text);
-        for s in found
-            .secrets
-            .iter()
-            .filter(|s| s.is_written())
-            .take(MAX_STATEMENT_SECRETS)
-        {
+        let written = found.secrets.iter().filter(|s| s.is_written());
+        for s in written.clone().take(MAX_STATEMENT_SECRETS) {
             self.report_secret(s, &s.value);
+        }
+        self.not_reported(written.count().saturating_sub(MAX_STATEMENT_SECRETS));
+    }
+
+    fn not_reported(&mut self, count: usize) {
+        if count > 0 {
+            let count = u32::try_from(count).unwrap_or(u32::MAX);
+            self.anomaly(AnomalyKind::PasswordsNotReported { count });
         }
     }
 

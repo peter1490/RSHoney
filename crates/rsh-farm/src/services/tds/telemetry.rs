@@ -38,7 +38,7 @@ use crate::events::{Basis, annotate_response};
 use crate::services::SessionCtx;
 use crate::shared::access;
 use crate::shared::redact::{
-    Reported, SQL_TOKENS, Written, cut_bytes, declared, password_argument, trim_cut,
+    Reported, SQL_TOKENS, Written, cut_bytes, declared, mark_left_in, password_argument, trim_cut,
 };
 use rsh_proto_mysql::secrets::Reports as _;
 
@@ -55,7 +55,7 @@ const MAX_CANDIDATES: usize = 512;
 /// Most outbound targets reported for one request.
 const MAX_TARGETS: usize = 16;
 /// Most passwords of one request reported as credentials.
-const MAX_WRITTEN_CREDENTIALS: usize = 16;
+const MAX_WRITTEN_CREDENTIALS: usize = 256;
 /// Longest account name kept in such a credential.
 const MAX_WRITTEN_BYTES: usize = 1024;
 /// Longest written password kept in such a credential. A longer one is reported cut, and so
@@ -689,6 +689,12 @@ impl Bridge {
             }
         }
         d.extra.insert("request".into(), v);
+        mark_left_in(
+            &mut d.extra,
+            "",
+            |text| Written::in_transact_sql(text, SQL_TOKENS),
+            self.ctx.emitter.reported(),
+        );
         if let Some((code, message)) = &self.miss_error {
             d.error_code = Some(code.clone());
             d.error_message = Some(capped(message));
@@ -1078,6 +1084,10 @@ fn mark_left_out(d: &mut DatabaseDetail, left_out: usize, written: &Written) {
     // There were more than were even counted.
     if written.holds_more() {
         d.extra.insert("passwords_uncounted".into(), json!(true));
+    }
+    // It holds what no credential event does.
+    if left_out > 0 || written.holds_more() {
+        d.extra.insert("access".into(), json!("credential"));
     }
 }
 
