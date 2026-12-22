@@ -1,9 +1,10 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router';
-import { ApiError, fieldProblemsOf, isApiError } from '@/api';
+import { ApiError, fieldProblemsOf, isApiError, useNotConfigured } from '@/api';
 import type { RetentionSettings, RetentionView } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import {
+  Badge,
   Button,
   Card,
   ConfirmDialog,
@@ -12,7 +13,6 @@ import {
   Field,
   FieldErrors,
   KeyValues,
-  NotConfigured,
   NotConfiguredNotice,
   Page,
   PageHeader,
@@ -23,8 +23,15 @@ import {
   failureTitle,
 } from '@/components';
 import { useNowTicking } from '@/app/time';
+import { formatInt } from '@/lib/format';
 import { RequestChangeDialog } from './changes';
 import { useReplaceRetention, useRetention } from './data';
+import {
+  RECORDINGS_NOTE,
+  RetentionCount,
+  SHORTER_PERIOD_NOTE,
+  useRetentionCount,
+} from './RetentionCount';
 import { AdminNav, styles } from './ui';
 import { paths } from '@/app/paths';
 import { Gate } from '@/components/access';
@@ -35,29 +42,58 @@ type NumKey =
   | 'credentials_days'
   | 'captures_days'
   | 'source_rollup_days'
+  | 'case_legal_days'
   | 'audit_min_days'
   | 'staging_days'
   | 'downsample_lag_hours';
 type OptKey = 'aggregates_days' | 'internal_events_days';
 
-const FIELDS: readonly { key: NumKey | OptKey; label: string; unit: string; optional?: boolean }[] =
-  [
-    { key: 'events_hot_days', label: 'Events, fast storage', unit: 'days' },
-    { key: 'events_total_days', label: 'Events, in all', unit: 'days' },
-    {
-      key: 'internal_events_days',
-      label: 'Events from internal decoys',
-      unit: 'days',
-      optional: true,
-    },
-    { key: 'credentials_days', label: 'Captured credentials', unit: 'days' },
-    { key: 'captures_days', label: 'Packet captures and payloads', unit: 'days' },
-    { key: 'source_rollup_days', label: 'Per-source roll-ups', unit: 'days' },
-    { key: 'aggregates_days', label: 'Aggregates', unit: 'days', optional: true },
-    { key: 'audit_min_days', label: 'Audit log (at least 395)', unit: 'days' },
-    { key: 'staging_days', label: 'Staging', unit: 'days' },
-    { key: 'downsample_lag_hours', label: 'Down-sampling lag', unit: 'hours' },
-  ];
+interface FieldDef {
+  key: NumKey | OptKey;
+  label: string;
+  unit: string;
+  optional?: boolean;
+  /** A shorter period makes a later pass delete more. */
+  deletes?: boolean;
+  note?: string;
+}
+
+const FIELDS: readonly FieldDef[] = [
+  {
+    key: 'events_hot_days',
+    label: 'Events, fast storage',
+    unit: 'days',
+    note: 'Older events move to cold storage',
+  },
+  { key: 'events_total_days', label: 'Events, in all', unit: 'days', deletes: true },
+  {
+    key: 'internal_events_days',
+    label: 'Events from internal decoys',
+    unit: 'days',
+    optional: true,
+    deletes: true,
+  },
+  { key: 'credentials_days', label: 'Captured credentials', unit: 'days', deletes: true },
+  {
+    key: 'captures_days',
+    label: 'Packet captures and payloads',
+    unit: 'days',
+    deletes: true,
+    note: 'Deletes nothing yet: recordings do not expire',
+  },
+  { key: 'source_rollup_days', label: 'Per-source roll-ups', unit: 'days', deletes: true },
+  { key: 'aggregates_days', label: 'Aggregates', unit: 'days', optional: true, deletes: true },
+  {
+    key: 'case_legal_days',
+    label: 'Cases, legal period after closing',
+    unit: 'days',
+    deletes: true,
+    note: 'Written on a case when it is closed',
+  },
+  { key: 'audit_min_days', label: 'Audit log (at least 395)', unit: 'days' },
+  { key: 'staging_days', label: 'Staging', unit: 'days' },
+  { key: 'downsample_lag_hours', label: 'Down-sampling lag', unit: 'hours' },
+];
 
 type Draft = Record<NumKey | OptKey, string>;
 
@@ -70,15 +106,32 @@ function toDraft(s: RetentionSettings): Draft {
   return d;
 }
 
-/** Fields whose new value is shorter than the current one: data older than it is deleted. */
+/**
+ * Periods that get shorter and so make a later pass delete more (the server's own list: an
+ * optional period that appears counts, fast storage only moves data).
+ */
 export function shortened(cur: RetentionSettings, next: RetentionSettings): string[] {
   return FIELDS.filter((f) => {
+    if (!f.deletes) return false;
     const a = cur[f.key];
     const b = next[f.key];
-    if (f.key === 'downsample_lag_hours' || f.key === 'staging_days') return false;
-    if (a === null || a === undefined) return b !== null && b !== undefined;
-    return b !== null && b !== undefined && b < a;
+    if (b === null || b === undefined) return false;
+    return a === null || a === undefined || b < a;
   }).map((f) => f.label);
+}
+
+/** What an answer shows of why its settings are not carried out. */
+export function enforcementReasons(view: RetentionView, refused: boolean): string[] {
+  if (refused) return ['The server says it cannot apply retention settings to the stores.'];
+  const pass = view.last_pass;
+  if (!pass) return ['No expiry pass is recorded.'];
+  const reasons: string[] = [];
+  if (view.updated_at && Date.parse(pass.finished_at) < Date.parse(view.updated_at))
+    reasons.push('The last pass finished before the last change: none has run with it yet.');
+  if (pass.counted_only) reasons.push('The last pass only counted: it deleted nothing.');
+  else if (pass.counts.more) reasons.push('The last pass left some for a later one.');
+  if (pass.problems.length > 0) reasons.push('The last pass reported problems.');
+  return reasons.length > 0 ? reasons : ['Nothing in this answer says why.'];
 }
 
 /** Retention and privacy settings (docs/06 §8): read, change with If-Match and a confirmation. */
@@ -87,7 +140,7 @@ export function RetentionPage() {
     <Page>
       <PageHeader
         title="Retention"
-        description="How long each kind of data is kept. Lowering a period below its documented floor takes a second administrator; the audit log is always kept at least 13 months."
+        description="How long each kind of data is kept. A period below its documented floor takes a second administrator; the audit log is always kept at least 13 months."
         breadcrumbs={[{ label: 'Administration', to: paths.admin }, { label: 'Retention' }]}
       />
       <AdminNav />
@@ -107,8 +160,107 @@ function RetentionBody() {
         <SkeletonText lines={10} lineHeight={16} />
       </div>
     );
-  // Keyed by revision: a new revision (after a save or a reload) starts a fresh draft.
-  return <RetentionForm key={q.data.etag} view={q.data} refetch={() => void q.refetch()} />;
+  return (
+    <div className={styles.stack}>
+      <Enforcement view={q.data} />
+      <LastPass view={q.data} />
+      {/* Keyed by revision: a new revision (after a save or a reload) starts a fresh draft. */}
+      <RetentionForm key={q.data.etag} view={q.data} refetch={() => void q.refetch()} />
+    </div>
+  );
+}
+
+/** Whether the stores are made to follow the settings, as far as the answer tells. */
+function Enforcement({ view }: { view: RetentionView }) {
+  const refused = useNotConfigured('replaceRetention') !== null;
+  return (
+    <Card title="Applied to the stores">
+      <div className={styles.stack}>
+        <div>
+          <Badge tone={view.enforced ? 'success' : 'warning'}>
+            {view.enforced ? 'Enforced' : 'Not enforced'}
+          </Badge>
+        </div>
+        {view.enforced ? (
+          <p style={{ margin: 0 }}>
+            The server reports these settings as carried out: the last expiry pass deleted under
+            them, recently, with nothing left over and no problem.
+          </p>
+        ) : (
+          <>
+            <p style={{ margin: 0 }}>
+              The server does not report these settings as carried out: do not count on anything
+              being deleted as they say.
+            </p>
+            <ul aria-label="What this answer shows" style={{ margin: 0 }}>
+              {enforcementReasons(view, refused).map((r) => (
+                <li key={r}>{r}</li>
+              ))}
+            </ul>
+            <p className={styles.muted} style={{ margin: 0 }}>
+              The server writes its reasons to its log; this answer does not carry them.
+            </p>
+          </>
+        )}
+        <NotConfiguredNotice
+          operation="replaceRetention"
+          consequence="The periods below are what is recorded here; they cannot be changed."
+        />
+      </div>
+    </Card>
+  );
+}
+
+/** `last_pass`: what the last expiry pass deleted, or only counted. */
+function LastPass({ view }: { view: RetentionView }) {
+  const now = useNowTicking();
+  const pass = view.last_pass;
+  if (!pass)
+    return (
+      <Card title="Last expiry pass">
+        <p style={{ margin: 0 }}>No expiry pass is recorded.</p>
+      </Card>
+    );
+  const said = pass.counted_only ? 'it would delete' : 'deleted';
+  return (
+    <Card title="Last expiry pass">
+      <div className={styles.stack}>
+        <KeyValues
+          label="Last expiry pass"
+          items={[
+            ['Finished', <When key="f" at={pass.finished_at} now={now} />],
+            ['Result', pass.counted_only ? 'Only counted: nothing was deleted' : 'Deleted'],
+            [`Events ${said}`, formatInt(pass.counts.events)],
+            [`Attempted-credential records ${said}`, formatInt(pass.counts.credential_records)],
+            [`Packet captures ${said}`, formatInt(pass.counts.captures)],
+            [
+              'Stopped by a per-run limit',
+              pass.counts.more ? 'Yes: there is more than this pass took' : 'No',
+            ],
+            ['What cases keep', pass.held ? 'Left out' : 'No case refers to anything'],
+            [
+              'Problems',
+              pass.problems.length === 0 ? (
+                'None reported'
+              ) : (
+                <ul key="p" style={{ margin: 0 }}>
+                  {pass.problems.map((p, i) => (
+                    <li key={`${i}:${p}`}>{p}</li>
+                  ))}
+                </ul>
+              ),
+            ],
+          ]}
+        />
+        {pass.counted_only && (
+          <p style={{ margin: 0 }}>Deletion starts one interval after a count.</p>
+        )}
+        {view.updated_at && Date.parse(pass.finished_at) < Date.parse(view.updated_at) && (
+          <p style={{ margin: 0 }}>This pass ran before the last change of the settings.</p>
+        )}
+      </div>
+    </Card>
+  );
 }
 
 function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => void }) {
@@ -117,10 +269,6 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
   const toast = useToast();
   const replace = useReplaceRetention();
   const access = useOperationAccess('replaceRetention');
-  // A server that cannot apply retention says so on the view, before anything is tried.
-  const canChange = view.enforced
-    ? access
-    : { allowed: false, reason: 'This server does not apply retention to the stores' };
   const [draft, setDraft] = useState<Draft>(() => toDraft(view.settings));
   const [confirm, setConfirm] = useState<RetentionSettings | null>(null);
   const [refused, setRefused] = useState<{ error: ApiError; settings: RetentionSettings } | null>(
@@ -138,7 +286,7 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
         continue;
       }
       const n = Number(raw);
-      if (!Number.isInteger(n) || n < 0) bad.push(f.label);
+      if (raw === '' || !Number.isInteger(n) || n < 0) bad.push(f.label);
       else (next as Record<string, unknown>)[f.key] = n;
     }
     return { next, bad };
@@ -150,7 +298,6 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
     const v = parsed.next[f.key];
     return floor !== undefined && typeof v === 'number' && v < floor;
   }).map((f) => f.label);
-  const short = shortened(view.settings, parsed.next);
 
   const save = async (settings: RetentionSettings) => {
     setConfirm(null);
@@ -183,14 +330,6 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
 
   return (
     <div className={styles.stack}>
-      {!view.enforced && (
-        <NotConfigured
-          detail="This server does not apply these settings to the stores"
-          capability="retention"
-          consequence="The stores keep what their own configuration says. The periods below are only what is recorded here, and they cannot be changed."
-        />
-      )}
-      <NotConfiguredNotice operation="replaceRetention" />
       <Card title="Last change">
         <KeyValues
           items={[
@@ -237,6 +376,9 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
             if (parsed.bad.length === 0) setConfirm(parsed.next);
           }}
         >
+          <p className={styles.muted} style={{ margin: 0 }}>
+            {SHORTER_PERIOD_NOTE} Events, credentials and files that a case keeps stay.
+          </p>
           <div className={styles.formGrid}>
             {FIELDS.map((f) => {
               const floor = floors[f.key];
@@ -248,6 +390,7 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
                     [
                       floor !== undefined ? `Floor ${floor}` : null,
                       f.optional ? 'Empty: not set' : null,
+                      f.note ?? null,
                     ]
                       .filter(Boolean)
                       .join('. ') || undefined
@@ -257,13 +400,16 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
                     type="number"
                     min={0}
                     value={draft[f.key]}
-                    disabled={!canChange.allowed}
+                    disabled={!access.allowed}
                     onChange={(e) => setDraft((d) => ({ ...d, [f.key]: e.target.value }))}
                   />
                 </Field>
               );
             })}
           </div>
+          <p className={styles.muted} style={{ margin: 0 }}>
+            {RECORDINGS_NOTE}
+          </p>
           {below.length > 0 && (
             <p className={styles.warning}>
               Below the documented floor: {below.join(', ')}. Saving will ask for a second
@@ -275,8 +421,8 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
             <Button
               type="submit"
               variant="primary"
-              disabled={!canChange.allowed || parsed.bad.length > 0 || replace.isPending}
-              title={canChange.allowed ? undefined : canChange.reason}
+              disabled={!access.allowed || parsed.bad.length > 0 || replace.isPending}
+              title={access.allowed ? undefined : access.reason}
               loading={replace.isPending}
             >
               Save retention
@@ -288,15 +434,9 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
         </form>
       </Card>
       {confirm && (
-        <ConfirmDialog
-          title={short.length > 0 ? 'Shorten retention?' : 'Save retention?'}
-          description={
-            short.length > 0
-              ? `Data older than the new periods is deleted and cannot be recovered: ${short.join(', ')}.`
-              : 'The new periods apply from the next retention run.'
-          }
-          confirmLabel={short.length > 0 ? 'Shorten and delete' : 'Save'}
-          tone={short.length > 0 ? 'danger' : 'primary'}
+        <ConfirmSave
+          current={view.settings}
+          next={confirm}
           onClose={() => setConfirm(null)}
           onConfirm={() => void save(confirm)}
         />
@@ -310,5 +450,43 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
         />
       )}
     </div>
+  );
+}
+
+/** The confirmation of a change: what it does, and what the server counts for it. */
+function ConfirmSave({
+  current,
+  next,
+  onClose,
+  onConfirm,
+}: {
+  current: RetentionSettings;
+  next: RetentionSettings;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  const count = useRetentionCount(next);
+  const short = shortened(current, next);
+  const legal =
+    next.case_legal_days === current.case_legal_days
+      ? ''
+      : ' The legal period is written on a case when it is closed: this changes it for cases closed from now on, and for closed cases without a date.';
+  return (
+    <ConfirmDialog
+      title={short.length > 0 ? 'Shorten retention?' : 'Save retention?'}
+      description={
+        (short.length > 0
+          ? `Getting shorter: ${short.join(', ')}. ${SHORTER_PERIOD_NOTE}`
+          : 'No period gets shorter. The new periods apply from the next expiry pass.') + legal
+      }
+      confirmLabel={short.length > 0 ? 'Shorten retention' : 'Save'}
+      tone={short.length > 0 ? 'danger' : 'primary'}
+      // Not before the count is on screen, or known to be unavailable.
+      busy={count.counting}
+      onClose={onClose}
+      onConfirm={onConfirm}
+    >
+      <RetentionCount count={count} settings={next} inForce={current} />
+    </ConfirmDialog>
   );
 }

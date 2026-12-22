@@ -263,6 +263,26 @@ export function useRetention(enabled = true) {
   return useApiQuery('getRetention', undefined, { enabled });
 }
 
+/** What a pass under `settings` would delete now; `null` asks nothing. Never from a cache. */
+export function useRetentionPreview(settings: RetentionSettings | null) {
+  return useApiQuery(
+    'previewRetention',
+    settings
+      ? {
+          query: {
+            events_total_days: settings.events_total_days,
+            // Absent keeps the one in force: the server cannot count "not set".
+            internal_events_days: settings.internal_events_days ?? undefined,
+            credentials_days: settings.credentials_days,
+            captures_days: settings.captures_days,
+            case_legal_days: settings.case_legal_days,
+          },
+        }
+      : null,
+    { staleTime: 0, gcTime: 0 },
+  );
+}
+
 export function useReplaceRetention() {
   const m = useApiMutation('replaceRetention');
   return {

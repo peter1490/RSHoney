@@ -13,6 +13,8 @@ import {
   useSsoSettings,
 } from './data';
 import { TwoPersonPanel } from './TwoPersonPanel';
+import { RetentionCount, SHORTER_PERIOD_NOTE, useRetentionCount } from './RetentionCount';
+import { shortened } from './RetentionPage';
 import { AdminNav, ApprovalStatusBadge, Mono, SettingsDiff, styles } from './ui';
 import { useNotConfigured } from '@/api';
 import { paths } from '@/app/paths';
@@ -93,6 +95,31 @@ function ReleaseDiff({
         fails. Afterwards the case keeps its evidence only as its state says: while it is open, and
         once closed until its legal period ends.
       </p>
+    </div>
+  );
+}
+
+/**
+ * What the requested periods would delete, for whoever decides or executes them: the server's
+ * count, and that a shorter period is counted before anything is deleted.
+ */
+function RequestedRetention({
+  requested,
+  inForce,
+}: {
+  requested: S.RetentionSettings;
+  inForce: S.RetentionSettings | undefined;
+}) {
+  const count = useRetentionCount(requested);
+  const short = inForce ? shortened(inForce, requested) : [];
+  return (
+    <div className={styles.stack}>
+      {short.length > 0 && (
+        <p className={styles.warning} style={{ margin: 0 }}>
+          Getting shorter: {short.join(', ')}. {SHORTER_PERIOD_NOTE}
+        </p>
+      )}
+      <RetentionCount count={count} settings={requested} inForce={inForce} />
     </div>
   );
 }
@@ -226,11 +253,19 @@ function ChangeBody({ id }: { id: string }) {
             ]}
           />
         ) : (
-          <SettingsDiff
-            label="Current and requested settings"
-            current={current.value}
-            requested={c.change.settings}
-          />
+          <div className={styles.stack}>
+            <SettingsDiff
+              label="Current and requested settings"
+              current={current.value}
+              requested={c.change.settings}
+            />
+            {open && c.change.kind === 'retention' && (
+              <RequestedRetention
+                requested={c.change.settings}
+                inForce={current.value as S.RetentionSettings | undefined}
+              />
+            )}
+          </div>
         )}
       </Card>
       <Card title="Request">

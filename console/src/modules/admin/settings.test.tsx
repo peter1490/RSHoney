@@ -1,7 +1,12 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { ApiError } from '@/api';
 import { HOSTILE } from '@/api/mock';
+import type { RetentionView } from '@/api/schemas';
+import { formatInt } from '@/lib/format';
+import { DEFAULT_RETENTION } from './adminMock';
+import { shortened } from './RetentionPage';
 import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
 import { paths } from '@/app/paths';
 
@@ -31,6 +36,34 @@ async function integrationNamed(runtime: TestRuntime, name: string) {
   return i;
 }
 
+/** The retention page's own answer, altered: what the mock cannot reach by itself. */
+function answerRetention(runtime: TestRuntime, change: (v: RetentionView) => RetentionView) {
+  const call = runtime.transport.call.bind(runtime.transport);
+  vi.spyOn(runtime.transport, 'call').mockImplementation((async (
+    ...args: Parameters<typeof call>
+  ) => {
+    const result = (await call(...args)) as { body: unknown };
+    return args[0] === 'getRetention'
+      ? { ...result, body: change(result.body as RetentionView) }
+      : result;
+  }) as typeof call);
+}
+
+/** The value beside a label in a list of the page. */
+const valueOf = (list: HTMLElement, label: string) =>
+  within(list).getByText(label, { selector: 'dt' }).nextElementSibling;
+
+const retentionPage = async (runtime = testRuntime({ roles: ['admin'] })) => {
+  renderApp({ path: paths.retention, runtime });
+  await screen.findByRole('spinbutton', { name: /^Staging/ });
+  return runtime;
+};
+
+const save = async () => {
+  await userEvent.setup().click(screen.getByRole('button', { name: 'Save retention' }));
+  return screen.getByRole('dialog');
+};
+
 describe('Retention', () => {
   it('saves a longer period with If-Match after a confirmation', async () => {
     const user = userEvent.setup();
@@ -39,6 +72,7 @@ describe('Retention', () => {
     await setNumber(/Packet captures and payloads/, '60');
     await user.click(screen.getByRole('button', { name: 'Save retention' }));
     const dialog = screen.getByRole('dialog', { name: 'Save retention?' });
+    await within(dialog).findByText('A pass under these periods would delete now:');
     await user.click(within(dialog).getByRole('button', { name: 'Save' }));
     expect(await within(notifications()).findByText('Retention saved')).toBeInTheDocument();
     await waitFor(() =>
@@ -56,8 +90,11 @@ describe('Retention', () => {
     expect(screen.getByText(/Below the documented floor/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Save retention' }));
     const dialog = screen.getByRole('dialog', { name: 'Shorten retention?' });
-    expect(within(dialog).getByText(/deleted and cannot be recovered/)).toBeInTheDocument();
-    await user.click(within(dialog).getByRole('button', { name: 'Shorten and delete' }));
+    expect(within(dialog).getByText(/Saving deletes nothing by itself/)).toHaveTextContent(
+      'deletion starts one interval later, and what it deletes cannot be recovered',
+    );
+    await within(dialog).findByText('A pass under these periods would delete now:');
+    await user.click(within(dialog).getByRole('button', { name: 'Shorten retention' }));
 
     await user.click(
       await screen.findByRole('button', { name: 'Request from a second administrator' }),
@@ -83,11 +120,9 @@ describe('Retention', () => {
     });
     await setNumber(/Packet captures and payloads/, '60');
     await user.click(screen.getByRole('button', { name: 'Save retention' }));
-    await user.click(
-      within(screen.getByRole('dialog', { name: 'Save retention?' })).getByRole('button', {
-        name: 'Save',
-      }),
-    );
+    const dialog = screen.getByRole('dialog', { name: 'Save retention?' });
+    await within(dialog).findByText('A pass under these periods would delete now:');
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
     expect(
       await within(notifications()).findByText('Retention changed meanwhile'),
     ).toBeInTheDocument();
@@ -95,9 +130,244 @@ describe('Retention', () => {
       expect(screen.getByRole('spinbutton', { name: /^Staging/ })).toHaveValue(2),
     );
   });
+
+  it('counts the new periods before they are saved, and nothing for recordings', async () => {
+    const runtime = testRuntime({ roles: ['admin'] });
+    const call = vi.spyOn(runtime.transport, 'call');
+    await retentionPage(runtime);
+    await setNumber(/^Events, in all/, '400');
+    const dialog = await save();
+    const counted = await within(dialog).findByLabelText('Counted for these periods');
+    const sent = call.mock.calls.find(([id]) => id === 'previewRetention')?.[1];
+    expect((sent as { query: object }).query).toEqual({
+      events_total_days: 400,
+      credentials_days: 90,
+      captures_days: 30,
+      case_legal_days: 395,
+    });
+    const answer = await runtime.transport.call('previewRetention', sent as never);
+    expect(valueOf(counted, 'Events')).toHaveTextContent(
+      formatInt(answer.body.would_delete.events),
+    );
+    expect(dialog).toHaveTextContent('Recordings do not expire yet: captures_days deletes nothing');
+    expect(dialog).toHaveTextContent('What cases keep is left out.');
+    expect(dialog).toHaveTextContent('No period gets shorter.');
+    expect(dialog).not.toHaveTextContent('cannot be recovered');
+    expect(call.mock.calls.some(([id]) => id === 'replaceRetention')).toBe(false);
+  });
+
+  it('cannot be confirmed before the count is in', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime({ roles: ['admin'] });
+    const call = runtime.transport.call.bind(runtime.transport);
+    const spy = vi
+      .spyOn(runtime.transport, 'call')
+      .mockImplementation(((...args: Parameters<typeof call>) =>
+        args[0] === 'previewRetention'
+          ? new Promise(() => undefined)
+          : call(...args)) as typeof call);
+    await retentionPage(runtime);
+    await setNumber(/^Staging/, '2');
+    const dialog = await save();
+    expect(within(dialog).getByRole('status')).toHaveTextContent('Counting');
+    await user.click(within(dialog).getByRole('button', { name: /Save/ }));
+    expect(spy.mock.calls.some(([id]) => id === 'replaceRetention')).toBe(false);
+  });
+
+  it('says that the count is not known when the stores could not be counted', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime({ roles: ['admin'] });
+    const call = runtime.transport.call.bind(runtime.transport);
+    vi.spyOn(runtime.transport, 'call').mockImplementation(((...args: Parameters<typeof call>) =>
+      args[0] === 'previewRetention'
+        ? Promise.reject(
+            new ApiError({
+              status: 503,
+              code: 'unavailable',
+              title: 'Unavailable',
+              detail: 'the stores could not be counted',
+              operationId: 'previewRetention',
+            }),
+          )
+        : call(...args)) as typeof call);
+    await retentionPage(runtime);
+    await setNumber(/^Staging/, '2');
+    const dialog = await save();
+    const unknown = await within(dialog).findByRole('alert');
+    expect(unknown).toHaveTextContent('is not known');
+    expect(unknown).toHaveTextContent('the stores could not be counted');
+    expect(within(dialog).queryByLabelText('Counted for these periods')).toBeNull();
+    // The change itself does not depend on the count.
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    expect(await within(notifications()).findByText('Retention saved')).toBeInTheDocument();
+  });
+
+  it('shows what the last pass did, and that the server reports the settings carried out', async () => {
+    await retentionPage();
+    expect(screen.getByText('Enforced')).toHaveAttribute('data-tone', 'success');
+    const pass = screen.getByLabelText('Last expiry pass', { selector: 'dl' });
+    expect(valueOf(pass, 'Result')).toHaveTextContent('Deleted');
+    expect(valueOf(pass, 'Events deleted')).toHaveTextContent('1,843');
+    expect(valueOf(pass, 'Attempted-credential records deleted')).toHaveTextContent('212');
+    expect(valueOf(pass, 'Stopped by a per-run limit')).toHaveTextContent('No');
+    expect(valueOf(pass, 'What cases keep')).toHaveTextContent('Left out');
+    expect(valueOf(pass, 'Problems')).toHaveTextContent('None reported');
+    expect(screen.queryByRole('list', { name: 'What this answer shows' })).toBeNull();
+  });
+
+  it('after a shorter period, shows a count and no deletion', async () => {
+    const user = userEvent.setup();
+    await retentionPage();
+    await setNumber(/^Events from internal decoys/, '395');
+    const dialog = await save();
+    expect(dialog).toHaveAccessibleName('Shorten retention?');
+    expect(dialog).toHaveTextContent('Getting shorter: Events from internal decoys.');
+    await within(dialog).findByLabelText('Counted for these periods');
+    await user.click(within(dialog).getByRole('button', { name: 'Shorten retention' }));
+    expect(await screen.findByText('Not enforced')).toHaveAttribute('data-tone', 'warning');
+    expect(screen.getByRole('list', { name: 'What this answer shows' })).toHaveTextContent(
+      'The last pass only counted: it deleted nothing.',
+    );
+    const pass = screen.getByLabelText('Last expiry pass', { selector: 'dl' });
+    expect(valueOf(pass, 'Result')).toHaveTextContent('Only counted: nothing was deleted');
+    expect(valueOf(pass, 'Events it would delete')).toBeInTheDocument();
+    expect(screen.getByText('Deletion starts one interval after a count.')).toBeInTheDocument();
+  });
+
+  it('says why as far as the answer tells: problems, a limit, an old pass', async () => {
+    const runtime = testRuntime({ roles: ['admin'] });
+    answerRetention(runtime, (v) => ({
+      ...v,
+      enforced: false,
+      updated_at: '2026-12-14T11:59:00Z',
+      last_pass: {
+        finished_at: '2026-12-14T11:00:00Z',
+        counted_only: false,
+        counts: { events: 5, credential_records: 0, captures: 0, more: true },
+        held: false,
+        problems: ['events: the delete did not finish'],
+      },
+    }));
+    await retentionPage(runtime);
+    const why = screen.getByRole('list', { name: 'What this answer shows' });
+    expect(
+      within(why)
+        .getAllByRole('listitem')
+        .map((li) => li.textContent),
+    ).toEqual([
+      'The last pass finished before the last change: none has run with it yet.',
+      'The last pass left some for a later one.',
+      'The last pass reported problems.',
+    ]);
+    const pass = screen.getByLabelText('Last expiry pass', { selector: 'dl' });
+    expect(valueOf(pass, 'Problems')).toHaveTextContent('events: the delete did not finish');
+    expect(valueOf(pass, 'What cases keep')).toHaveTextContent('No case refers to anything');
+    expect(valueOf(pass, 'Stopped by a per-run limit')).toHaveTextContent('Yes');
+    expect(screen.getByText('This pass ran before the last change of the settings.')).toBeVisible();
+  });
+
+  it('claims no reason it was not given', async () => {
+    const runtime = testRuntime({ roles: ['admin'] });
+    answerRetention(runtime, (v) => ({ ...v, enforced: false }));
+    await retentionPage(runtime);
+    expect(screen.getByRole('list', { name: 'What this answer shows' })).toHaveTextContent(
+      /^Nothing in this answer says why\.$/,
+    );
+    expect(screen.getByText(/writes its reasons to its log/)).toBeInTheDocument();
+  });
+
+  it('on a server that applies no retention, says so and offers no change', async () => {
+    const runtime = testRuntime({ roles: ['admin'], unconfigured: ['retention'] });
+    await retentionPage(runtime);
+    expect(screen.getByText('Not enforced')).toBeInTheDocument();
+    expect(screen.getByRole('list', { name: 'What this answer shows' })).toHaveTextContent(
+      'cannot apply retention settings',
+    );
+    expect(screen.getByText(/nothing was changed/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save retention' })).toBeDisabled();
+    expect(screen.getByRole('spinbutton', { name: /^Staging/ })).toBeDisabled();
+    expect(screen.getByText('No expiry pass is recorded.')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Last expiry pass', { selector: 'dl' })).toBeNull();
+  });
+
+  it('keeps the form usable where the settings are merely not carried out yet', async () => {
+    const runtime = testRuntime({ roles: ['admin'] });
+    answerRetention(runtime, (v) => ({ ...v, enforced: false }));
+    await retentionPage(runtime);
+    expect(screen.getByRole('spinbutton', { name: /^Staging/ })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Save retention' })).toBeEnabled();
+  });
+
+  it('gives the legal period of cases, its floor, and what it applies to', async () => {
+    const user = userEvent.setup();
+    await retentionPage();
+    const legal = screen.getByRole('spinbutton', { name: /legal period after closing/ });
+    expect(legal).toHaveValue(395);
+    expect(legal).toHaveAccessibleDescription('Floor 395. Written on a case when it is closed');
+    await setNumber(/legal period after closing/, '500');
+    let dialog = await save();
+    expect(dialog).toHaveTextContent('for cases closed from now on');
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await setNumber(/legal period after closing/, '395');
+    await setNumber(/^Staging/, '2');
+    dialog = await save();
+    expect(dialog).not.toHaveTextContent('closed from now on');
+  });
+
+  it('says that the count keeps the internal period when it is unset', async () => {
+    const runtime = testRuntime({ roles: ['admin'] });
+    answerRetention(runtime, (v) => ({
+      ...v,
+      settings: { ...v.settings, internal_events_days: 395 },
+    }));
+    await retentionPage(runtime);
+    await userEvent.setup().clear(screen.getByRole('spinbutton', { name: /internal decoys/ }));
+    const dialog = await save();
+    expect(dialog).toHaveTextContent('The count keeps the 395-day period');
+  });
+});
+
+describe('Which periods get shorter', () => {
+  const base = DEFAULT_RETENTION;
+
+  it('counts a period that deletes more, an optional one that appears included', () => {
+    expect(shortened(base, { ...base, captures_days: 29, internal_events_days: 395 })).toEqual([
+      'Events from internal decoys',
+      'Packet captures and payloads',
+    ]);
+  });
+
+  it('leaves out what only moves data, the audit minimum and a period that goes away', () => {
+    expect(
+      shortened(base, {
+        ...base,
+        events_hot_days: 30,
+        downsample_lag_hours: 1,
+        staging_days: 1,
+        audit_min_days: 395,
+        aggregates_days: null,
+      }),
+    ).toEqual([]);
+  });
 });
 
 describe('Admin changes', () => {
+  it('shows who decides a shorter period what it would delete, and that the count comes first', async () => {
+    const runtime = testRuntime({ roles: ['admin'] });
+    const c = await changeWhere(
+      runtime,
+      (x) => x.change.kind === 'retention' && x.status === 'pending',
+    );
+    renderApp({ path: paths.adminChange(c.id), runtime });
+    expect(await screen.findByText(/^Getting shorter:/)).toHaveTextContent(
+      'Packet captures and payloads. Saving deletes nothing by itself. A pass under a period ' +
+        'shorter than the last pass used only counts; deletion starts one interval later',
+    );
+    const counted = await screen.findByLabelText('Counted for these periods');
+    expect(valueOf(counted, 'Packet captures')).toHaveTextContent('0');
+    expect(screen.getByText(/Recordings do not expire yet/)).toBeInTheDocument();
+  });
+
   it('lists changes with the status in the URL and hostile reasons as text', async () => {
     const user = userEvent.setup();
     const { router } = renderApp({ path: paths.adminChanges, roles: ['admin'] });
