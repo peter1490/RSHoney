@@ -283,7 +283,8 @@ export function HealthPage() {
         <>
           {h.truncated && (
             <p className={styles.notice} role="status">
-              The report lists the worst 1,000 decoys and nodes; the counts cover everything.
+              The report lists the worst 1,000 decoys and nodes. The counts cover everything, except
+              “Nodes leaving”: it counts those listed, and there may be more.
             </p>
           )}
           <div className={styles.tiles}>

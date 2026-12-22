@@ -204,6 +204,25 @@ describe('A node that was removed and may still run', () => {
     expect(screen.getByText('Nodes leaving').parentElement).toHaveTextContent('Nodes leaving1');
   });
 
+  it('does not call the count of leaving nodes complete on a truncated report', async () => {
+    const runtime = deception();
+    await remove(runtime, 'farm-1');
+    const call = runtime.transport.call.bind(runtime.transport) as unknown as Untyped;
+    const altered: Untyped = async (...args) => {
+      const res = await call(...args);
+      return args[0] === 'getFleetHealth'
+        ? { ...res, body: { ...(res.body as object), truncated: true } }
+        : res;
+    };
+    vi.spyOn(runtime.transport, 'call').mockImplementation(
+      altered as unknown as typeof runtime.transport.call,
+    );
+    renderApp({ path: paths.fleetHealth, runtime });
+    expect(await screen.findByText(/The report lists the worst 1,000/)).toHaveTextContent(
+      'except “Nodes leaving”: it counts those listed, and there may be more.',
+    );
+  });
+
   it('is not said to have stopped when it is deleted', async () => {
     const user = userEvent.setup();
     renderApp({ path: paths.farmNode('farm-1'), runtime: deception() });
