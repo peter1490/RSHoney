@@ -158,6 +158,8 @@ export const paths = {
   newAlertRule: '/alerting/rules?new=1',
   /** Notification routes, webhooks, suppressions, known scanners, maintenance windows. */
   alertRouting: (tab?: RoutingTab) => `/alerting/routing${tabQuery(tab)}`,
+  /** The outbound queue (webhooks and notifications) and its dead letters. */
+  deliveries: '/alerting/deliveries',
   /** Detection-content drafts. */
   ruleDrafts: '/alerting/drafts',
   ruleDraft: (id: string) => `/alerting/drafts/${enc(id)}`,

@@ -27,6 +27,7 @@ import type * as S from '@/api/schemas';
 import { parseQuery } from '@/lib/query';
 import {
   ALERT_CATALOG,
+  DELIVERY_CATALOG,
   DRAFT_CATALOG,
   ROUTE_CATALOG,
   RULE_CATALOG,
@@ -484,6 +485,65 @@ export default defineMock((ctx) => {
     'user:admin',
     now - 8 * DAY,
   );
+
+  // The outbound queue: what waits, and dead letters (the server's words for what went wrong).
+  const deliveries = new Map<string, S.DeliveryView>();
+  const queue = (d: Omit<S.DeliveryView, 'id'>) => {
+    const id = typedId(rng, 'dlv');
+    deliveries.set(id, { id, ...d });
+    return id;
+  };
+  const [soar] = [...webhooks.values()].map((w) => w.view.id);
+  queue({
+    destination: soar ?? 'notifications',
+    event: 'alert.raised',
+    created_at: iso(now - 6 * HOUR),
+    attempts: 8,
+    next_at: iso(now - 2 * HOUR),
+    dead: 'retries_exhausted',
+    last_attempt_at: iso(now - 2 * HOUR),
+    last_status: 503,
+    last_error: 'the receiver answered 503',
+  });
+  queue({
+    destination: soar ?? 'notifications',
+    event: 'honeytoken.tripped',
+    created_at: iso(now - DAY),
+    attempts: 1,
+    next_at: iso(now - DAY),
+    dead: 'permanent',
+    last_attempt_at: iso(now - DAY),
+    last_status: 404,
+    last_error: `refused: ${HOSTILE.attribute}`,
+  });
+  queue({
+    destination: 'notifications',
+    event: 'report.ready',
+    created_at: iso(now - 20 * MIN),
+    attempts: 2,
+    next_at: iso(now + 5 * MIN),
+    last_attempt_at: iso(now - 5 * MIN),
+    last_error: 'connection refused',
+  });
+  const deadLetter = (id: string): S.DeliveryView => {
+    const d = deliveries.get(id);
+    if (!d) problem('not_found', 'no such delivery');
+    if (!d.dead) problem('conflict', 'the delivery is still queued: it is not a dead letter');
+    return d;
+  };
+  const deliverySpec: ListSpec<S.DeliveryView> = {
+    catalog: DELIVERY_CATALOG,
+    fields: {
+      id: (d) => d.id,
+      destination: (d) => d.destination,
+      event: (d) => d.event,
+      dead: (d) => d.dead ?? null,
+      attempts: (d) => d.attempts,
+      created_at: (d) => d.created_at,
+    },
+    freeText: (d) => [d.destination],
+    id: (d) => d.id,
+  };
 
   const drafts = new Map<string, DraftRecord>();
   const jobs = new Map<string, JobRecord>();
@@ -944,6 +1004,7 @@ export default defineMock((ctx) => {
       listAlertRules: RULE_CATALOG,
       listNotificationRoutes: ROUTE_CATALOG,
       listWebhooks: WEBHOOK_CATALOG,
+      listDeliveries: DELIVERY_CATALOG,
       listSuppressions: SUPPRESSION_CATALOG,
       listKnownScanners: SCANNER_CATALOG,
       listMaintenanceWindows: WINDOW_CATALOG,
@@ -1141,9 +1202,29 @@ export default defineMock((ctx) => {
         );
         return { status: 200, body: { ...view, secret }, etag: view.etag };
       },
+      // Deliveries
+      listDeliveries: (req) => listPage(req, [...deliveries.values()], deliverySpec),
+      retryDelivery: (req) => {
+        const d = deadLetter(req.path.id);
+        const { dead: _given, ...rest } = d;
+        const again = { ...rest, attempts: 0, next_at: iso(now) };
+        deliveries.set(again.id, again);
+        return { status: 202, body: again };
+      },
+      discardDelivery: (req) => {
+        deliveries.delete(deadLetter(req.path.id).id);
+        return { status: 204, body: undefined };
+      },
+
       testWebhook: (req) => {
         const w = webhookOf(req.path.id);
-        const delivery = typedId(rng, 'dlv');
+        const delivery = queue({
+          destination: w.view.id,
+          event: 'ping',
+          created_at: iso(now),
+          attempts: 0,
+          next_at: iso(now),
+        });
         const ts = Math.floor(now / 1000);
         const body = JSON.stringify({ event: 'ping', webhook: w.view.id, sent_at: iso(now) });
         return {

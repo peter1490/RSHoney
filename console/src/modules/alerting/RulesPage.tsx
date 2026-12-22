@@ -7,6 +7,7 @@ import { withGlobalParams } from '@/app/navigation';
 import { useTimeRange } from '@/app/time';
 import {
   Badge,
+  Banner,
   Button,
   Card,
   Checkbox,
@@ -149,6 +150,14 @@ function ruleColumns(): ColumnDef<AlertRuleView>[] {
       sortable: false,
     },
     {
+      id: 'enforced',
+      header: 'Engine',
+      value: (r) => (r.enforced ? 'runs it' : 'not enforced'),
+      cell: (r) => <EnforcedBadge enforced={r.enforced} />,
+      width: 130,
+      sortable: false,
+    },
+    {
       id: 'tag',
       header: 'Tags',
       value: (r) => r.spec.tags ?? [],
@@ -173,6 +182,15 @@ function ruleColumns(): ColumnDef<AlertRuleView>[] {
       defaultHidden: true,
     },
   ];
+}
+
+/** Whether the alert engine has reported that it runs this revision. */
+function EnforcedBadge({ enforced }: { enforced: boolean }) {
+  return enforced ? (
+    <Badge tone="success">Runs it</Badge>
+  ) : (
+    <Badge tone="warning">Not enforced</Badge>
+  );
 }
 
 function RuleLink({ id }: { id: string }) {
@@ -544,6 +562,7 @@ export function RulePage() {
             ) : (
               <Badge tone="success">Enabled</Badge>
             )}
+            <EnforcedBadge enforced={view.enforced} />
           </span>
         }
         actions={
@@ -568,6 +587,15 @@ export function RulePage() {
       />
       <AlertingNav />
       <div className={styles.stack}>
+        {!view.enforced && (
+          <Banner tone="warning" label="Not enforced">
+            <span>
+              <strong>This rule is not enforced.</strong> The alert engine has not reported that it
+              runs revision {formatInt(view.meta.revision)}: the rule is stored and can be
+              back-tested, and raises nothing.
+            </span>
+          </Banner>
+        )}
         <div className={styles.grid}>
           <Card title="Rule">
             <dl className={styles.facts}>
