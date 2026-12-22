@@ -9,6 +9,7 @@
 //! reference byte for byte, after the runner's normalisation (client address, passive ports)
 //! and one more mask: the address a `227` reply announces is the decoy's, a deployment fact.
 //! Timings are not compared.
+//! One exception is documented on [`GATEWAY_HIDES_RESET`].
 //!
 //! Left out: scenarios that wait out the reference's delays and timeouts (failed logins,
 //! idle reads, `slow`), and `active-mode` (the farm never connects out).
@@ -84,6 +85,13 @@ const REPLAYED: &[&str] = &[
     "login-repeat",
     "list-dot-filter",
 ];
+
+/// Scenarios where the server closes with the rest of an over-long line unread. vsftpd then
+/// sends FIN and, about 0.3 ms later, a reset (`PROVENANCE.md`, T-close), and so does the farm.
+/// The transcripts were recorded through a gateway that turns that reset into a plain close,
+/// and whether a client reads the end of the stream or the reset first is a race: an end of
+/// stream there may be an error here.
+const GATEWAY_HIDES_RESET: [&str; 2] = ["line-limit-crlf", "line-limit-lf"];
 
 /// `rsh-proto-ftp/tests/fixtures/captured-vsftpd-3.0.5`, read in place.
 fn captured() -> PathBuf {
@@ -193,6 +201,13 @@ async fn the_farm_answers_the_vsftpd_reference_conversations_byte_for_byte() {
         }
         mask_pasv_address(&mut rn);
         mask_pasv_address(&mut cn);
+        if GATEWAY_HIDES_RESET.contains(id) {
+            for (theirs, ours) in rn.events.iter().zip(&mut cn.events) {
+                if theirs.end == "eof" && ours.end == "error" {
+                    "eof".clone_into(&mut ours.end);
+                }
+            }
+        }
         for d in scenario::compare(&rn, &cn) {
             failures.push(format!("{id}: {d}"));
         }
