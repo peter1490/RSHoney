@@ -176,7 +176,7 @@ async fn a_large_object_is_copied_in_ranges_that_cover_it_exactly() {
     let d = double(Arc::new(|_| None)).await;
     let size = 5 * GIB + 3;
     store(d.port)
-        .copy_multipart("staging/a b", "objects/x", size, true)
+        .copy_multipart("staging/a b", "objects/x", size)
         .await
         .unwrap();
     let seen = d.seen.lock().clone();
@@ -191,11 +191,8 @@ async fn a_large_object_is_copied_in_ranges_that_cover_it_exactly() {
         seen.iter()
             .all(|r| r.path == format!("/{bucket}/objects/x"))
     );
-    // The new object gets the retention tag asked for.
-    assert_eq!(
-        seen[0].header("x-amz-tagging"),
-        Some("rsh-retention=expire")
-    );
+    // Nothing marks the new object to expire.
+    assert_eq!(seen[0].header("x-amz-tagging"), None);
     let mut next = 0u64;
     for (i, part) in seen[1..7].iter().enumerate() {
         assert_eq!(part.q("partNumber"), Some((i + 1).to_string().as_str()));
@@ -242,7 +239,7 @@ async fn a_failed_part_or_completion_aborts_the_upload() {
         }))
         .await;
         let e = store(d.port)
-            .copy_multipart("a", "b", 2 * GIB + 1, false)
+            .copy_multipart("a", "b", 2 * GIB + 1)
             .await
             .unwrap_err();
         let expected = match (status, code) {
@@ -264,11 +261,8 @@ async fn a_failed_part_or_completion_aborts_the_upload() {
 async fn sizes_that_cannot_be_copied_are_refused() {
     let d = double(Arc::new(|_| None)).await;
     let s = store(d.port);
-    assert!(s.copy_multipart("a", "b", 0, false).await.is_err());
-    let e = s
-        .copy_multipart("a", "b", u64::MAX, false)
-        .await
-        .unwrap_err();
+    assert!(s.copy_multipart("a", "b", 0).await.is_err());
+    let e = s.copy_multipart("a", "b", u64::MAX).await.unwrap_err();
     assert!(matches!(e, StoreError::LimitExceeded { .. }), "{e:?}");
     assert!(kinds(&d).is_empty());
 }
@@ -310,7 +304,7 @@ async fn a_multipart_copy_on_a_real_server_keeps_the_bytes() {
     let stored = s.put(data.clone()).await.unwrap();
     let from = s.key(&stored.sha256);
     let to = "copies/whole";
-    s.copy_in_parts(&from, to, data.len() as u64, MIN_PART, false)
+    s.copy_in_parts(&from, to, data.len() as u64, MIN_PART)
         .await
         .unwrap();
     assert_eq!(
@@ -332,7 +326,7 @@ async fn a_multipart_copy_on_a_real_server_keeps_the_bytes() {
 
     // A source that is not there leaves nothing behind.
     let e = s
-        .copy_in_parts("copies/none", "copies/other", MIN_PART * 2, MIN_PART, false)
+        .copy_in_parts("copies/none", "copies/other", MIN_PART * 2, MIN_PART)
         .await;
     assert!(e.is_err());
     assert_eq!(s.head_key("copies/other").await.unwrap(), None);

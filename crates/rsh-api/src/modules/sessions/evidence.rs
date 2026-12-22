@@ -927,7 +927,9 @@ async fn lab(ctx: Ctx, ApiPath(id): ApiPath<SessionId>) -> Result<Response, ApiE
             Err(e) => tracing::warn!(error = %e, "lab replay queue unavailable"),
         }
     }
-    let stored = port.references(id, MAX_REFERENCES.saturating_add(1)).await?;
+    let stored = port
+        .references(id, MAX_REFERENCES.saturating_add(1))
+        .await?;
     let mut references_truncated = stored.len() > MAX_REFERENCES;
     let mut budget = MAX_LAB_PAGE_BYTES;
     let mut references = Vec::new();

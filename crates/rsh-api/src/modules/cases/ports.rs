@@ -5,6 +5,7 @@
 //! | [`CaseDirectory`](super::CaseDirectory) | [`RepoCaseDirectory`](super::RepoCaseDirectory) (over the case repository) | same, or the case-tool adapter |
 //! | [`CaseToolSync`] | [`MemoryCaseTool`] | an adapter of the organisation's case tool (integration crate) |
 //! | [`EvidencePackager`] | [`MemoryEvidencePackager`] (JSON documents, SHA-256 manifest, custody) | [`super::archive::StoreEvidencePackager`] (`rsh-publish`'s tar archive in the object store), injected by the binary |
+//! | [`ArtifactNames`] | none: artifacts are named by their SHA-256 only | [`crate::backend::artifact_names::EventArtifactNames`] (the events store) |
 
 use std::collections::BTreeMap;
 
@@ -21,6 +22,15 @@ use crate::macros::api_enum;
 use crate::modules::sharing::model::PackageManifest;
 use crate::modules::sharing::opsec::{OpsecFilter, OpsecSnapshot};
 use crate::modules::sharing::ports::manifest_of;
+
+/// What a farm event means by an `art_` identifier.
+pub trait ArtifactNames: Send + Sync + 'static {
+    /// The digest of the file a stored event names `id`, `None` when none does.
+    fn digest_of(
+        &self,
+        id: rsh_core::ids::ArtifactId,
+    ) -> BoxFuture<'_, Result<Option<Sha256Digest>, String>>;
+}
 
 /// The state of a case in the external case tool.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -52,6 +62,19 @@ pub trait CaseToolSync: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<RemoteCase, String>>;
     /// The remote case, if it exists.
     fn pull<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<RemoteCase>, String>>;
+    /// Whether the tool takes comments.
+    fn comments(&self) -> bool {
+        false
+    }
+    /// Adds the text of one item to the remote case. `Ok(false)`: the tool takes none.
+    fn comment<'a>(
+        &'a self,
+        key: &'a str,
+        item: &'a CaseItem,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        let _ = (key, item);
+        Box::pin(async { Ok(false) })
+    }
 }
 
 /// Most cases kept by [`MemoryCaseTool`].
@@ -62,6 +85,7 @@ pub const MAX_REMOTE: usize = 100_000;
 #[derive(Default)]
 pub struct MemoryCaseTool {
     cases: RwLock<BTreeMap<String, (Case, RemoteCase)>>,
+    comments: RwLock<Vec<(String, String)>>,
 }
 
 impl MemoryCaseTool {
@@ -87,6 +111,16 @@ impl MemoryCaseTool {
     /// The last snapshot pushed under `key`.
     pub fn pushed(&self, key: &str) -> Option<Case> {
         self.cases.read().get(key).map(|(c, _)| c.clone())
+    }
+
+    /// The comments added to `key`, in order.
+    pub fn comment_texts(&self, key: &str) -> Vec<String> {
+        self.comments
+            .read()
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, t)| t.clone())
+            .collect()
     }
 }
 
@@ -125,6 +159,25 @@ impl CaseToolSync for MemoryCaseTool {
 
     fn pull<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<RemoteCase>, String>> {
         Box::pin(async move { Ok(self.cases.read().get(key).map(|(_, r)| r.clone())) })
+    }
+
+    fn comments(&self) -> bool {
+        true
+    }
+
+    fn comment<'a>(
+        &'a self,
+        key: &'a str,
+        item: &'a CaseItem,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let mut comments = self.comments.write();
+            if comments.len() >= MAX_REMOTE {
+                return Err("the case tool is full".to_owned());
+            }
+            comments.push((key.to_owned(), item.text.clone().unwrap_or_default()));
+            Ok(true)
+        })
     }
 }
 

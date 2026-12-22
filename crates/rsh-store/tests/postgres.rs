@@ -227,8 +227,17 @@ async fn upgrade_adds_indexes(c: &Container) -> R<()> {
     let report = migrate(&config(c.host_port, "upgrade_check"))
         .await
         .map_err(err("upgrade"))?;
-    if report.applied != [5] || report.version != migrations::expected_version() {
+    if report.applied != [5, 6] || report.version != migrations::expected_version() {
         return Err(format!("upgrade applied {report:?}"));
+    }
+    let columns = psql(
+        c,
+        "upgrade_check",
+        "SELECT column_name FROM information_schema.columns \
+         WHERE table_name = 'alert_details' AND column_name LIKE 'sessions\\_%'",
+    )?;
+    if !(columns.contains("sessions_total") && columns.contains("sessions_cut")) {
+        return Err(format!("columns not added: {columns}"));
     }
     let found = psql(
         c,

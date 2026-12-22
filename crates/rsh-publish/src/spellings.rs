@@ -7,18 +7,39 @@
 //! replaces those bytes of the original with [`redact`]. A text with nothing to replace
 //! comes back byte for byte.
 //!
+//! What a text carries encoded is read too: base64 (the NTLM messages and Basic credentials of
+//! HTTP headers and mail logins hold names that way) and hexadecimal text. A finding there
+//! replaces the whole encoded run.
+//!
 //! The unusual forms of an address ([`address_spans`]) count only when they are a protected
 //! address: a number is not redacted for looking like one. Some of them ([`Form::Loose`]) are
 //! also how versions, sizes and hashes are written, so a wide protected network does not count
 //! for those.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 
+use base64::Engine as _;
+use base64::engine::DecodePaddingMode;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+
 /// Most times escaping is undone: what is escaped more deeply than this is not read.
 pub const MAX_DECODE_PASSES: usize = 3;
+
+/// Shortest run read as base64, and as hexadecimal text (in digits).
+const MIN_BASE64: usize = 8;
+const MIN_HEX: usize = 6;
+/// What an NTLM message (`NTLMSSP\0`) starts with in base64, wherever it stands.
+const NTLM_BASE64: &str = "TlRMTVNTUAA";
+/// Base64 as headers and logins write it: with its padding or without.
+const BASE64: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
 
 /// Longest word looked at as one number.
 const MAX_NUMBER: usize = 128;
@@ -44,11 +65,24 @@ impl Reading {
     /// characters and the ideographic full stops; characters of no width; and the NUL after
     /// each character of UTF-16LE text. An escaped character that is not printable ASCII reads
     /// as a blank: it ends whatever stands before it.
+    ///
+    /// Then, when any of these holds base64 or hexadecimal text, what it decodes to, read the
+    /// same way. Decoded text is not decoded again.
     pub fn all(original: &str) -> Vec<Reading> {
-        let mut out = vec![Reading {
+        let mut out = Reading {
             text: original.to_owned(),
             from: None,
-        }];
+        }
+        .escapes_undone();
+        if let Some(decoded) = encoded(&out) {
+            out.extend(decoded.escapes_undone());
+        }
+        out
+    }
+
+    /// This reading and each further level of undone escaping.
+    fn escapes_undone(self) -> Vec<Reading> {
+        let mut out = vec![self];
         for _ in 0..MAX_DECODE_PASSES {
             let Some(next) = out.last().and_then(Reading::decode) else {
                 break;
@@ -120,6 +154,165 @@ impl Reading {
             from: Some(from),
         })
     }
+}
+
+/// The runs of base64 in `text`, and those an NTLM message starts inside one.
+///
+/// At most four for one stretch of the alphabet, so that reading them costs no more than four
+/// times the text however many markers it repeats: decoding from a marker also reads every
+/// later marker a whole number of groups of four further on, so one start for each alignment
+/// reads them all.
+fn base64_runs(text: &str) -> Vec<Range<usize>> {
+    let alphabet = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/');
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let len = bytes
+            .get(i..)
+            .map_or(0, |rest| rest.iter().take_while(|b| alphabet(b)).count());
+        if len == 0 {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let end = i.saturating_add(len);
+        // Its padding is replaced with it.
+        let padded = end.saturating_add(bytes.get(end..).map_or(0, |rest| {
+            rest.iter().take(2).take_while(|b| **b == b'=').count()
+        }));
+        if len >= MIN_BASE64 {
+            out.push(i..padded);
+        }
+        // `/` is of the alphabet: a message after one in a path would be read out of step.
+        if let Some(run) = text.get(i..end) {
+            // The run's own start reads the markers whole groups away from it.
+            let mut read = [true, false, false, false];
+            for (at, _) in run.match_indices(NTLM_BASE64) {
+                if let Some(seen) = read.get_mut(at % 4)
+                    && !std::mem::replace(seen, true)
+                {
+                    out.push(i.saturating_add(at)..padded);
+                }
+            }
+        }
+        i = end;
+    }
+    out
+}
+
+/// The runs of hexadecimal text in `text`: digits together, or bytes a blank or a colon apart.
+fn hex_runs(text: &str) -> Vec<(Range<usize>, Vec<u8>)> {
+    let bytes = text.as_bytes();
+    let digit = |i: usize| bytes.get(i).and_then(|b| char::from(*b).to_digit(16));
+    let pair = |i: usize| {
+        let high = digit(i)?;
+        let low = digit(i.checked_add(1)?)?;
+        u8::try_from(high.checked_mul(16)?.checked_add(low)?).ok()
+    };
+    let mut out = Vec::new();
+    // Digits together, read from the first and from the second: a letter before may be one.
+    for first in [0usize, 1] {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if digit(i).is_none() {
+                i = i.saturating_add(1);
+                continue;
+            }
+            let start = i.saturating_add(first);
+            let mut at = start;
+            let mut decoded = Vec::new();
+            while let Some(b) = pair(at) {
+                decoded.push(b);
+                at = at.saturating_add(2);
+            }
+            if decoded.len().saturating_mul(2) >= MIN_HEX {
+                out.push((start..at, decoded));
+            }
+            while digit(i).is_some() {
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    // `65 64 67 65`, `65:64:67:65`.
+    for separator in *b" :" {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let mut at = i;
+            let mut decoded = Vec::new();
+            while let Some(b) = pair(at) {
+                decoded.push(b);
+                at = at.saturating_add(2);
+                if bytes.get(at) != Some(&separator) || pair(at.saturating_add(1)).is_none() {
+                    break;
+                }
+                at = at.saturating_add(1);
+            }
+            if decoded.len() >= MIN_HEX / 2 {
+                out.push((i..at, decoded));
+                i = at;
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    out
+}
+
+/// Decoded bytes as text, one byte for one: what cannot be read is a blank. NULs stay, for
+/// UTF-16LE. Read stretch by stretch, so that bytes that are no text before or after a name
+/// with accents do not take its accents with them.
+fn readable(decoded: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(decoded.len());
+    for chunk in decoded.utf8_chunks() {
+        out.extend(chunk.valid().bytes().map(|b| match b {
+            0 | 0x20..=0x7e | 0x80.. => b,
+            _ => b' ',
+        }));
+        out.extend(std::iter::repeat_n(b' ', chunk.invalid().len()));
+    }
+    out
+}
+
+/// What the readings hold encoded, decoded and one run a line; `None` when nothing is.
+fn encoded(readings: &[Reading]) -> Option<Reading> {
+    let mut text = Vec::new();
+    let mut from: Vec<(usize, usize)> = Vec::new();
+    let mut seen = HashSet::new();
+    for reading in readings {
+        let base64 = base64_runs(&reading.text).into_iter().filter_map(|range| {
+            let run = reading.text.get(range.clone())?.trim_end_matches('=');
+            // One character over a whole number of bytes says nothing.
+            let whole = run.len().checked_sub(usize::from(run.len() % 4 == 1))?;
+            let decoded = BASE64.decode(run.get(..whole)?).ok()?;
+            Some((range, decoded))
+        });
+        for (range, decoded) in base64.chain(hex_runs(&reading.text)) {
+            let Some(origin) = reading.origin(range) else {
+                continue;
+            };
+            let decoded = readable(&decoded);
+            // Nothing to find in what is all blanks, and each place is decoded once.
+            if decoded.iter().all(|b| matches!(b, b' ' | 0))
+                || !seen.insert((origin.start, origin.end, decoded.clone()))
+            {
+                continue;
+            }
+            from.extend(std::iter::repeat_n(
+                (origin.start, origin.end),
+                decoded.len(),
+            ));
+            text.extend(decoded);
+            text.push(b'\n');
+            from.push((origin.end, origin.end));
+        }
+    }
+    if text.is_empty() {
+        return None;
+    }
+    String::from_utf8(text).ok().map(|text| Reading {
+        text,
+        from: Some(from),
+    })
 }
 
 const DOT: &[u8] = b".";
@@ -711,4 +904,127 @@ pub fn redact(text: &str, mut spans: Vec<Range<usize>>, with: &str) -> (String, 
     }
     out.push_str(text.get(at..).unwrap_or_default());
     (out, count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use proptest::prelude::*;
+
+    /// What the runs decode to, as [`encoded`] decodes them.
+    fn decodes(text: &str, run: Range<usize>) -> Option<Vec<u8>> {
+        let run = text.get(run)?.trim_end_matches('=');
+        let whole = run.len().checked_sub(usize::from(run.len() % 4 == 1))?;
+        BASE64.decode(run.get(..whole)?).ok()
+    }
+
+    /// The review's decompression bomb: one run that repeats the NTLM marker. Every marker
+    /// used to open a run of its own up to the end, so the cost was quadratic.
+    #[test]
+    fn repeated_ntlm_markers_cost_no_more_than_the_run() {
+        let text = NTLM_BASE64.repeat(400);
+        let runs = base64_runs(&text);
+        assert!(runs.len() <= 4, "{} runs", runs.len());
+        let read: usize = runs.iter().map(ExactSizeIterator::len).sum();
+        assert!(read <= 4 * text.len(), "{read} characters read");
+        let decoded: usize = Reading::all(&text).iter().map(|r| r.text().len()).sum();
+        assert!(decoded <= 8 * text.len(), "{decoded} bytes of readings");
+    }
+
+    #[test]
+    fn hexadecimal_text_costs_no_more_than_twice_its_length() {
+        for unit in [
+            "0",
+            "aa ",
+            "aa aa aaa ",
+            "ab:",
+            "ab ab ab  ",
+            "a1 b2:c3 ",
+            "0 aa:",
+            "aaa ",
+        ] {
+            let text = unit.repeat(2000);
+            let decoded: usize = hex_runs(&text).iter().map(|(_, d)| d.len()).sum();
+            assert!(decoded <= 2 * text.len(), "{unit:?}: {decoded}");
+        }
+    }
+
+    /// A run often starts with characters that are not part of the message: what they decode
+    /// to is no text, and the name after it still is.
+    #[test]
+    fn a_name_with_accents_is_read_in_a_run_that_is_not_text_as_a_whole() {
+        let name = "rené-lefèvre";
+        // `////` decodes to bytes no text holds, `wMDA` to a lead byte with nothing after.
+        let around = ["", "AAAA", "////", "wMDA", "dXNlcg8k", "4oKs////"];
+        // Where the name falls in the three bytes of a group.
+        for lead in 0..3 {
+            let mut message = format!("{}{name} ok", "x".repeat(lead)).into_bytes();
+            while !message.len().is_multiple_of(3) {
+                message.push(b' ');
+            }
+            let message = STANDARD.encode(&message);
+            for before in around {
+                for after in around {
+                    let text = format!("{before}{message}{after}");
+                    let found = Reading::all(&text)
+                        .iter()
+                        .any(|r| !needle_spans(r.text(), &[name]).is_empty());
+                    assert!(found, "{text}");
+                }
+            }
+        }
+    }
+
+    proptest! {
+        /// One byte read for each decoded, and the result is text.
+        #[test]
+        fn decoded_bytes_read_as_text_of_the_same_length(
+            bytes in proptest::collection::vec(any::<u8>(), 0..200)
+        ) {
+            let read = readable(&bytes);
+            prop_assert_eq!(read.len(), bytes.len());
+            prop_assert!(std::str::from_utf8(&read).is_ok());
+        }
+
+        /// Fewer runs read nothing less: what decoding from any marker gives stands in what
+        /// the runs decode to.
+        #[test]
+        fn every_marker_is_still_read(
+            parts in proptest::collection::vec(
+                prop_oneof![Just(NTLM_BASE64.to_owned()), "[A-Za-z0-9+/]{0,9}"],
+                1..12,
+            )
+        ) {
+            let text = parts.concat();
+            let read: Vec<Vec<u8>> = base64_runs(&text)
+                .into_iter()
+                .filter_map(|r| decodes(&text, r))
+                .collect();
+            for (at, _) in text.match_indices(NTLM_BASE64) {
+                let Some(from_marker) = decodes(&text, at..text.len()) else {
+                    continue;
+                };
+                prop_assert!(
+                    read.iter().any(|r| r.ends_with(&from_marker)),
+                    "the marker at {at} of {text}"
+                );
+            }
+        }
+
+        /// A name behind a marker at any offset of a run is found.
+        #[test]
+        fn a_message_behind_other_markers_is_read(before in "[A-Za-z0-9+/]{0,13}") {
+            let mut message = b"NTLMSSP\0\x02\0\0\0edge-fw-01".to_vec();
+            message.extend_from_slice(b"!!");
+            let text = format!(
+                "{NTLM_BASE64}{before}{NTLM_BASE64}{before}{}",
+                STANDARD.encode(&message)
+            );
+            let found = Reading::all(&text)
+                .iter()
+                .any(|r| !needle_spans(r.text(), &["edge-fw-01"]).is_empty());
+            prop_assert!(found, "{text}");
+        }
+    }
 }

@@ -35,6 +35,12 @@ entity lists (`sources`, `decoys`, `vulnerabilities`, `tokens`, `users`, `artifa
 `previous_alert`, `evidence` (event ids or digests). `sessions` and `actors` carry the alert's
 entities; `dedup_key` is rsh-alert's (`<rule>/<hash>`).
 
+`sessions` holds at most `text.max_listed` of them. `sessions_total` says how many the alert has,
+at least, and `sessions_cut` that the list does not hold every one (also when the engine's own
+bounded sets overflowed). The alert rows keep both, so that the API can say the list is cut and
+look the others up (rsh-store `Jobs::alert_sessions`, by the grouping the `dedup_key` stands
+for; `stage_alert` checks that both compute the same digest).
+
 ## Partition: `Single`
 
 The default model needs a global view: first-seen values (`high.new-tool` style), sequences keyed

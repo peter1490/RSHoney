@@ -126,6 +126,10 @@ pub struct AlertSpec {
     pub occurrences: i64,
     /// Sessions (bounded).
     pub sessions: Vec<String>,
+    /// How many sessions the alert is known to have.
+    pub sessions_total: i64,
+    /// `sessions` does not hold every one.
+    pub sessions_cut: bool,
     /// Source addresses (bounded).
     pub sources: Vec<String>,
     /// Actors, cluster identifiers (bounded).
@@ -507,6 +511,13 @@ fn alert(a: &crate::records::AlertRecord) -> Option<AlertSpec> {
             .filter_map(|s| ident(s))
             .take(MAX_LISTED)
             .collect(),
+        sessions_total: i64::try_from(
+            a.sessions_total
+                .unwrap_or(0)
+                .max(u64::try_from(a.sessions.len()).unwrap_or(u64::MAX)),
+        )
+        .unwrap_or(i64::MAX),
+        sessions_cut: a.sessions_cut || a.sessions.len() > MAX_LISTED,
         sources: a
             .sources
             .iter()

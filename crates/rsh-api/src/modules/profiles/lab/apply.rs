@@ -122,7 +122,10 @@ fn check_provenance(job: &LabQueueJob, p: &LabProvenance) -> Result<(), ApiError
         ));
     }
     if p.capture_ids.is_empty() || p.capture_ids.len() > MAX_RESPONSES {
-        return Err(bad(field, "1 to 200 captures: a result names what it rests on"));
+        return Err(bad(
+            field,
+            "1 to 200 captures: a result names what it rests on",
+        ));
     }
     if p.corpora.len() > MAX_RESPONSES {
         return Err(bad(field, "at most 200 probe sets"));
@@ -162,10 +165,7 @@ fn check_replay(job: &LabQueueJob, r: &ReplayReport) -> Result<(), ApiError> {
         if x.response_sha256
             .is_some_and(|d| !job.artifacts.contains(&d))
         {
-            return Err(bad(
-                "report.responses",
-                "an answer this job did not upload",
-            ));
+            return Err(bad("report.responses", "an answer this job did not upload"));
         }
         if x.differences.len() > MAX_DIFFERENCES {
             return Err(bad("report.responses", "at most 20 differences"));
@@ -223,7 +223,10 @@ fn check_measure(job: &LabQueueJob, m: &MeasureReport) -> Result<(), ApiError> {
     if u64::try_from(listed(true)).map_or(true, |n| n > parity.passed)
         || u64::try_from(listed(false)).map_or(true, |n| n > parity.failed)
     {
-        return Err(bad("report.probes", "more probes than the byte counts hold"));
+        return Err(bad(
+            "report.probes",
+            "more probes than the byte counts hold",
+        ));
     }
     let mut names = BTreeSet::new();
     for l in &m.layers {
@@ -274,7 +277,10 @@ fn check_sets(sets: &[SetScore], parity: &ByteParity) -> Result<(), ApiError> {
     for set in sets {
         short("report.sets", &set.set)?;
         let identical = identical(set).ok_or_else(|| {
-            bad("report.sets", "a ratio from 0 to 1 of a whole number of probes")
+            bad(
+                "report.sets",
+                "a ratio from 0 to 1 of a whole number of probes",
+            )
         })?;
         if set.verdict == LabVerdict::Pass && (set.probes == 0 || identical != set.probes) {
             return Err(bad(
@@ -400,8 +406,7 @@ async fn session_record(
             references: Vec::new(),
         });
         // What is written is not replaced by a failure said later, or said again.
-        if result.status != LabReplayStatus::Completed && r.replays.iter().any(|x| x.id == job.id)
-        {
+        if result.status != LabReplayStatus::Completed && r.replays.iter().any(|x| x.id == job.id) {
             return None;
         }
         r.replays.retain(|x| x.id != job.id);
@@ -449,11 +454,7 @@ pub(super) async fn started(to: &Targets, job: &LabQueueJob) -> Result<(), ApiEr
 }
 
 /// The job failed for good: said wherever its requester looks. A result already written stays.
-pub(super) async fn failed(
-    to: &Targets,
-    job: &LabQueueJob,
-    reason: &str,
-) -> Result<(), ApiError> {
+pub(super) async fn failed(to: &Targets, job: &LabQueueJob, reason: &str) -> Result<(), ApiError> {
     miss_job(to, job, |j, _| {
         if j.state != LabJobState::Done {
             j.state = LabJobState::Failed;
@@ -667,7 +668,10 @@ fn layers(m: &MeasureReport) -> Vec<LayerScore> {
             continue;
         }
         out.push(if l.state == LayerState::Waived {
-            not_measured(&l.name, "the control plane takes no waiver from the lab".to_owned())
+            not_measured(
+                &l.name,
+                "the control plane takes no waiver from the lab".to_owned(),
+            )
         } else {
             l.clone()
         });
@@ -797,6 +801,8 @@ async fn drift_done(ctx: &Ctx, job: &LabQueueJob, m: &MeasureReport) -> Result<(
             rule: Some(DRIFT_RULE.to_owned()),
             raised_at: now,
             sessions: Vec::new(),
+            sessions_total: None,
+            sessions_cut: None,
             decoy_id: None,
             source_ip: None,
             actor_id: None,

@@ -15,17 +15,22 @@
 mod admin;
 mod auth;
 mod binary;
+mod capabilities;
+mod case_tool;
 mod common;
 mod console_alerts;
 mod console_lists;
 mod contract;
+mod cti;
 mod delivery;
 mod detection;
 mod dev_key;
+mod estate;
 mod feeds;
 mod fleet;
 mod fleet_kill;
 mod inventory;
+mod json_server;
 mod limits;
 mod matrix;
 mod mod_actors;
@@ -118,6 +123,10 @@ mod store {
     mod smoke;
 
     mod adapters;
+    mod audit_forward;
     pub(crate) mod docker;
     mod evidence;
+    mod fleet_health;
+    mod reports;
+    mod retention;
 }

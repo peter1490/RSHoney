@@ -14,12 +14,14 @@ use rsh_store::state::memory::MemoryStateStore;
 
 use super::actors::StoreClusterPort;
 use super::alerts::AlertRepository;
+use super::artifact_names::EventArtifactNames;
 use super::artifacts::StoreArtifactCatalog;
 use super::audit::StateAuditLog;
 use super::credentials::EventCredentialStore;
 use super::credintel::{FindingsDirectoryIndex, StoreHoneyCredentials, StorePatternStore};
 use super::exploits::StoreExploitStats;
 use super::feeds::StorePipelineFeeds;
+use super::fleet_telemetry::StoreFleetTelemetry;
 use super::novelty::StoreNoveltyQueue;
 use super::objects::{BUILT_OBJECTS, BucketObjects, Buckets, BuiltObject, ObjectIndex};
 use super::overview::{StoreActivity, StoreSignals};
@@ -32,6 +34,7 @@ use crate::audit::AuditLog;
 use crate::modules::actors::store::ClusterPort;
 use crate::modules::admin::pipeline::PipelineMaintenance;
 use crate::modules::artifacts::model::ArtifactCatalog;
+use crate::modules::cases::ports::ArtifactNames;
 use crate::modules::credentials::CredentialStore;
 use crate::modules::credentials::directory::DirectoryIndex;
 use crate::modules::credentials::honey::HoneyCredentialStore;
@@ -42,6 +45,7 @@ use crate::modules::detection::live::LiveAlertConfig;
 use crate::modules::exploits::novelty::NoveltyQueue;
 use crate::modules::exploits::stats::ExploitStats;
 use crate::modules::fleet::delivery::BundleObjects;
+use crate::modules::fleet::health::FleetTelemetry;
 use crate::modules::honeytokens::model::TripStore;
 use crate::modules::overview::ports::{ActivityStats, PlatformSignals};
 use crate::modules::profiles::lab::model::{LabQueueJob, LabSessionRecord, LabWorkerKey};
@@ -106,6 +110,11 @@ impl StoreBackend {
             );
         }
         self
+    }
+
+    /// The keyed documents shared with the workers, when the stores have them.
+    pub fn actor_state(&self) -> Option<Arc<dyn rsh_core::ports::ActorStateStore>> {
+        self.actor_state.clone()
     }
 
     /// A backend on `rsh-store`'s in-memory doubles (tests and explicit development runs only).
@@ -250,6 +259,40 @@ impl StoreBackend {
         ))
     }
 
+    /// Retention over these stores: the port that applies the console's settings and the
+    /// runner of the expiry jobs (see [`super::retention`]). `baseline` is the store
+    /// configuration's policy, in force until settings are stored.
+    pub fn retention(
+        &self,
+        baseline: rsh_store::RetentionPolicy,
+        every: std::time::Duration,
+        rebuild_days: u32,
+    ) -> Arc<super::retention::StoreRetention> {
+        Arc::new(super::retention::StoreRetention::new(
+            self.events.clone(),
+            self.shared.state.clone(),
+            self.buckets.clone(),
+            baseline,
+            Arc::new(super::docs::DocRepository::new(
+                self.shared.clone(),
+                super::retention::PASSES,
+                4,
+            )),
+            Arc::new(
+                super::docs::DocRepository::new(self.shared.clone(), "case", 100_000)
+                    .with_projection(Arc::new(super::projected::CaseProjection)),
+            ),
+            Arc::new(super::docs::DocRepository::new(
+                self.shared.clone(),
+                super::lease::LEASES,
+                64,
+            )),
+            self.env.clone(),
+            every,
+            rebuild_days,
+        ))
+    }
+
     /// Health of every store.
     pub async fn health(&self) -> Vec<HealthReport> {
         let mut out = vec![self.shared.state.health().await, self.events.health().await];
@@ -350,6 +393,7 @@ impl StoreBackend {
             .with_port::<dyn ClusterPort>(actors)
             .with_port::<dyn CredentialStore>(credentials)
             .with_port::<dyn ArtifactCatalog>(artifacts)
+            .with_port::<dyn ArtifactNames>(Arc::new(EventArtifactNames::new(self.events.clone())))
             .with_port::<dyn TripStore>(trips)
             .with_port::<dyn PatternStore>(patterns)
             .with_port::<dyn DirectoryIndex>(directory)
@@ -367,6 +411,15 @@ impl StoreBackend {
             .with_port::<dyn ActivityStats>(Arc::new(StoreActivity::new(self.shared.state.clone())))
             .with_port::<dyn PlatformSignals>(Arc::new(StoreSignals::new(
                 self.shared.state.clone(),
+            )))
+            .with_port::<dyn FleetTelemetry>(Arc::new(StoreFleetTelemetry::new(
+                self.events.clone(),
+                Arc::new(super::docs::DocRepository::new(
+                    self.shared.clone(),
+                    "kill_node_report",
+                    scan,
+                )),
+                self.env.clone(),
             )))
             .with_port::<dyn PipelineMaintenance>(Arc::new(
                 super::maintenance::StorePipelineMaintenance::new(
@@ -470,6 +523,11 @@ impl StoreBackend {
                 Arc::new(super::docs::DocRepository::new(
                     self.shared.clone(),
                     "report_job",
+                    self.limits.max_collection_scan,
+                )),
+                Arc::new(super::docs::DocRepository::new(
+                    self.shared.clone(),
+                    crate::modules::reports::access::RESTRICTED,
                     self.limits.max_collection_scan,
                 )),
                 self.env.clone(),

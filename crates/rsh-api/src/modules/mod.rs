@@ -49,4 +49,5 @@ registry!(
     reports,
     admin,
     assist,
+    capabilities,
 );

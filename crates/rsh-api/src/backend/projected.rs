@@ -3,7 +3,7 @@
 //!
 //! | API record | Table | Notes |
 //! |---|---|---|
-//! | `Case` | `cases`, `case_items` | items follow the record (added and removed); token-trip items have no store kind and are not projected; an artifact item is an `object` item by artifact id; an unset severity is `informational`; `legal_hold` and `retain_until` are kept as other components set them |
+//! | `Case` | `cases`, `case_items` | items follow the record (added and removed); a token-trip item is the `session` item of the trip, else the `event` item that recorded it, else not projected; an artifact item is an `object` item by digest; an unset severity is `informational`; `legal_hold` and `retain_until` follow the record |
 //! | `Stored<SavedSearch>` | `saved_searches` | owner = creator; `query` = `{operation_id, q, sort}` |
 //! | `Stored<Suppression>` | `suppression_rules` | `matcher` = `{filter, compiled}`, `compiled` being the [`Matcher`](rsh_alert::console::Matcher) the workers apply |
 //! | `IntegrationRecord` | `integrations` | `config` = endpoint, audit forwarding, plain settings and the names of the secrets (never the sealed values) |
@@ -31,6 +31,7 @@ use rsh_store::state::model::{
     Decoy as DecoyRow, DecoyStatus, DesiredStateDoc, DesiredStatus, Integration as IntegrationRow,
     Persona as PersonaRow, ProfileStatus, ProfileVersion as ProfileRow, RuleKind,
     SavedSearch as SearchRow, Sensor as SensorRow, SensorStatus, SuppressionRule,
+    TokenTrip as TripRow,
 };
 use rsh_store::state::value::{Doc, SqlValue};
 use rsh_store::state::{Cond, Entity, ListQuery as StateQuery, Op, StoredRow, TableSpec};
@@ -222,6 +223,29 @@ fn item_kind(k: CaseItemKind) -> Option<RowItemKind> {
     }
 }
 
+/// What a token trip attached to a case is evidence of: its session, else the event that
+/// recorded it. `None` when the trip names neither.
+async fn trip_evidence(p: &Projector<'_>, trip: &str) -> R<Option<(RowItemKind, String)>> {
+    let Some(uuid) = uuid_of::<crate::ids::kind::TokenTrip>(trip) else {
+        return Ok(None);
+    };
+    let Some(row) = current(p, TripRow::TABLE, uuid).await? else {
+        return Ok(None);
+    };
+    // A row that does not read names nothing to keep.
+    let Ok(row) = TripRow::from_row(id_of(uuid)?, row.values) else {
+        return Ok(None);
+    };
+    let session = row
+        .detail
+        .pointer("/observed/session_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    Ok(session
+        .map(|s| (RowItemKind::Session, s))
+        .or_else(|| row.event_key.map(|k| (RowItemKind::Event, k))))
+}
+
 /// The `case_items` rows of `case`, at most `max`.
 async fn case_items(p: &Projector<'_>, case: Uuid, max: usize) -> R<BTreeMap<Uuid, StoredRow>> {
     let page_size = p.state.limits().max_list_rows.clamp(1, 1000);
@@ -259,9 +283,6 @@ impl Projection<Case> for CaseProjection {
             };
             let id = id_of(uuid)?;
             let existing = current(p, CaseRow::TABLE, uuid).await?;
-            let kept = existing
-                .as_ref()
-                .and_then(|r| CaseRow::from_row(id, r.values.clone()).ok());
             let mut ops = Vec::new();
             let assignee = match v.assignee.as_deref() {
                 Some(a) => user_of(p, a, &mut ops).await?,
@@ -274,9 +295,9 @@ impl Projection<Case> for CaseProjection {
                 severity: v.severity.unwrap_or(Severity::Informational),
                 summary: v.description.as_deref().map(|d| clean_text(d, 4096)),
                 assignee,
-                legal_hold: kept.as_ref().is_some_and(|k| k.legal_hold),
+                legal_hold: v.legal_hold.is_some(),
                 closed_at: v.closed_at,
-                retain_until: kept.and_then(|k| k.retain_until),
+                retain_until: v.retain_until,
             };
             ops.extend(write(CaseRow::TABLE, existing.as_ref(), uuid, row.to_row()));
             let have = case_items(
@@ -287,19 +308,23 @@ impl Projection<Case> for CaseProjection {
             .await?;
             let mut wanted = BTreeSet::new();
             for item in &v.items {
-                let Some(kind) = item_kind(item.kind) else {
-                    continue;
-                };
                 let item_uuid = item.id.uuid();
                 wanted.insert(item_uuid);
                 if have.contains_key(&item_uuid) {
                     continue;
                 }
-                let item_ref = item
+                let named = item
                     .ref_id
                     .clone()
                     .or_else(|| item.note_id.map(|n| n.to_string()))
                     .unwrap_or_default();
+                let (kind, item_ref) = match item_kind(item.kind) {
+                    Some(kind) => (kind, named),
+                    None => match trip_evidence(p, &named).await? {
+                        Some(evidence) => evidence,
+                        None => continue,
+                    },
+                };
                 let added_by = user_of(p, &item.added_by, &mut ops).await?;
                 let row = ItemRow {
                     id: id_of(item_uuid)?,

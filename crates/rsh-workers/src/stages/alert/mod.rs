@@ -672,12 +672,17 @@ fn record_of(alert: &Alert, action: &str, t: &TextLimits) -> AlertRecord {
         reasons.push(format!("evidence: {}", refs.join(", ")));
     }
     reasons.truncate(t.max_reasons);
+    let sessions = listed(e.session.iter(), t.max_listed);
+    // The engine keeps a bounded set too, and says when any set of the alert overflowed.
+    let sessions_cut = sessions.len() < e.session.len() || (e.truncated && e.session.len() > 1);
     AlertRecord {
+        sessions_total: u64::try_from(e.session.len()).ok(),
+        sessions_cut,
         rule: clean(&alert.rule_id, 128),
         severity: severity_of(alert.severity),
         title: clean(&alert.title, t.max_title_chars),
         dedup_key: clean(&alert.dedup_key, 256),
-        sessions: listed(e.session.iter(), t.max_listed),
+        sessions,
         actors: listed(e.actor.iter(), t.max_listed),
         reasons: reasons
             .iter()
@@ -743,7 +748,12 @@ fn digest_record(d: &Digest, rule: &str, t: &TextLimits) -> AlertRecord {
         ));
     }
     reasons.truncate(t.max_reasons);
+    let total = sessions.len();
+    let cut =
+        total > t.max_listed || d.omitted > 0 || d.items.iter().any(|i| i.alert.entities.truncated);
     AlertRecord {
+        sessions_total: u64::try_from(total).ok(),
+        sessions_cut: cut,
         rule: clean(rule, 128),
         severity,
         title: clean(
@@ -1074,6 +1084,8 @@ impl AlertStage {
                 ),
                 dedup_key: format!("{}/{rule_c}/{window}", rc.notice_rule),
                 sessions: Vec::new(),
+                sessions_total: None,
+                sessions_cut: false,
                 actors: Vec::new(),
                 reasons: vec![
                     format!("rule: {rule_c}"),

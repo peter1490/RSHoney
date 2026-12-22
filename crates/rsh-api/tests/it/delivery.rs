@@ -63,14 +63,14 @@ const NOTIFY_SECRET: &[u8] = b"notify-SECRET-0123456789";
 // the receiver
 
 #[derive(Clone)]
-struct Got {
-    path: String,
+pub(crate) struct Got {
+    pub(crate) path: String,
     headers: BTreeMap<String, String>,
-    body: Vec<u8>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Got {
-    fn header(&self, name: &str) -> &str {
+    pub(crate) fn header(&self, name: &str) -> &str {
         self.headers.get(name).map_or("", String::as_str)
     }
     fn json(&self) -> Value {
@@ -85,13 +85,13 @@ impl Got {
 }
 
 #[derive(Clone, Default)]
-struct Receiver {
+pub(crate) struct Receiver {
     seen: Arc<Mutex<Vec<Got>>>,
-    answers: Arc<Mutex<VecDeque<u16>>>,
+    pub(crate) answers: Arc<Mutex<VecDeque<u16>>>,
 }
 
 impl Receiver {
-    fn take(&self) -> Vec<Got> {
+    pub(crate) fn take(&self) -> Vec<Got> {
         std::mem::take(&mut self.seen.lock())
     }
 }
@@ -139,9 +139,9 @@ impl axum::serve::Listener for TlsListener {
 
 #[derive(Clone)]
 pub(crate) struct Net {
-    receiver: Receiver,
-    addr: SocketAddr,
-    pem: String,
+    pub(crate) receiver: Receiver,
+    pub(crate) addr: SocketAddr,
+    pub(crate) pem: String,
 }
 
 pub(crate) async fn network() -> Net {
@@ -193,7 +193,7 @@ impl Resolver for Names {
 }
 
 impl Net {
-    fn url(&self, host: &str, path: &str) -> String {
+    pub(crate) fn url(&self, host: &str, path: &str) -> String {
         format!("https://{host}:{}{path}", self.addr.port())
     }
 

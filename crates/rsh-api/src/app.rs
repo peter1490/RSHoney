@@ -763,6 +763,9 @@ pub struct RequestCtx {
     /// Client address.
     pub source: Option<IpAddr>,
     audited: AtomicBool,
+    /// The decision audit records name instead of the route's, on a route that lets any of
+    /// several permissions in and then checks one of them ([`Ctx::record_under`]).
+    checked: OnceLock<Decision>,
 }
 
 /// What handlers receive: state plus the request context.
@@ -809,6 +812,7 @@ impl Ctx {
                 op,
                 source: None,
                 audited: AtomicBool::new(false),
+                checked: OnceLock::new(),
             }),
         })
     }
@@ -880,8 +884,18 @@ impl Ctx {
             )
     }
 
+    /// Names `decision` in the audit records of this request, when the route's own decision
+    /// only says which of several permissions the caller happened to hold first. The first
+    /// call wins.
+    pub(crate) fn record_under(&self, decision: &Decision) {
+        if matches!(self.req.op.access, Access::AnyOf(_)) {
+            let _ = self.req.checked.set(decision.clone());
+        }
+    }
+
     fn entry(&self, ev: AuditEvent, outcome: AuditOutcome) -> AuditEntry {
         let op = &self.req.op;
+        let decision = self.req.checked.get().unwrap_or(&self.req.decision);
         AuditEntry {
             id: AuditRecordId::generate(self.env()),
             at: self.now(),
@@ -890,9 +904,9 @@ impl Ctx {
             source: self.req.source.map(|s| s.to_string()),
             action: ev.action.unwrap_or_else(|| op.id.to_owned()),
             route: format!("{} {}", op.method, op.path),
-            permission: self.req.decision.permission(),
-            mode: self.req.decision.mode(),
-            grant: self.req.decision.grant().map(|g| g.id),
+            permission: decision.permission(),
+            mode: decision.mode(),
+            grant: decision.grant().map(|g| g.id),
             approval: ev.approval,
             object: ev.object,
             outcome,
@@ -1012,8 +1026,11 @@ impl Ctx {
         status: Option<StatusCode>,
     ) {
         let mut entry = self.entry(AuditEvent::new(), outcome);
-        if permission.is_some() {
+        if permission.is_some() && permission != entry.permission {
+            // The mode and the grant belong to the decision's own permission.
             entry.permission = permission;
+            entry.mode = None;
+            entry.grant = None;
         }
         entry.status = Some(status.unwrap_or_else(|| err.status()).as_u16());
         entry.error = Some(err.code.as_str().to_owned());
@@ -1323,6 +1340,7 @@ async fn operation_inner(
         op: spec.clone(),
         source,
         audited: AtomicBool::new(false),
+        checked: OnceLock::new(),
     });
     let ctx = Ctx {
         state: state.clone(),

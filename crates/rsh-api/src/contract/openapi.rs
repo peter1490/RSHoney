@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use super::{
     AuditPolicy, ModuleInfo, OperationSpec, ParamIn, SchemaFn, inline_schema_of, schema_of,
 };
+use crate::authz::approvals::ApprovalKind;
 use crate::authz::{Access, MATRIX};
 use crate::error::{ErrorCode, Problem};
 use crate::list::ListParams;
@@ -394,6 +395,11 @@ pub fn document(
             })
         })
         .collect();
+    // The permission each kind of two-person request needs, as the handlers check it.
+    let approval_permissions: Map<String, Value> = ApprovalKind::ALL
+        .iter()
+        .map(|k| (k.as_str().to_owned(), json!(k.permission().as_str())))
+        .collect();
     let matrix: Vec<Value> = MATRIX
         .iter()
         .map(|(p, roles)| {
@@ -461,6 +467,7 @@ pub fn document(
             },
         },
         "x-rsh-role-matrix": matrix,
+        "x-rsh-approval-permissions": approval_permissions,
     }))
 }
 

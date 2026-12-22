@@ -48,8 +48,7 @@ use crate::store::{Repository, StoreError, Versioned};
 use lab::model::{DriftSummary, LabPresence};
 use model::{
     BundleRecord, CloseMiss, CorpusSet, DiffQuery, GateOverride, GateState, GateStatus, LabJob,
-    LabJobState,
-    Miss, MissClosure, MissResolution, MissStats, MissStatus, MissView, OverrideInput,
+    LabJobState, Miss, MissClosure, MissResolution, MissStats, MissStatus, MissView, OverrideInput,
     OverrideStatus, ProfileDiff, ProfileScorecard, ProfileSummary, PromoteVersion,
     PromotionOutcome, PromotionStatus, ReplayAccepted, ReplayMiss, ScorecardQuery, SetVulnPacks,
     SignatureStatus, VersionScore, VersionSummary,
@@ -81,7 +80,10 @@ pub fn register(r: &mut Registrar) {
     r.repository::<CorpusSet>("corpus_set", 10_000);
     r.repository::<Miss>("miss", 100_000);
     r.repository::<GateOverride>("gate_override", 10_000);
-    r.approval_executor(ApprovalKind::ProfileGateOverride, Arc::new(GateOverrideExecutor));
+    r.approval_executor(
+        ApprovalKind::ProfileGateOverride,
+        Arc::new(GateOverrideExecutor),
+    );
     lab::register(r);
 
     r.add(
@@ -127,7 +129,7 @@ pub fn register(r: &mut Registrar) {
             .path_param::<String>("name", "Profile name.")
             .query::<DiffQuery>()
             .ok::<ProfileDiff>(200, "The diff.")
-        .error(crate::error::ErrorCode::NotConfigured),
+            .error(crate::error::ErrorCode::NotConfigured),
         diff,
     );
     r.add(
@@ -163,7 +165,7 @@ pub fn register(r: &mut Registrar) {
             .body_example(json!({"reference": "unpatched"}))
             .ok::<ReplayAccepted>(202, "The queued job and the miss.")
             .errors(&[ErrorCode::Conflict, ErrorCode::PolicyViolation])
-        .error(crate::error::ErrorCode::NotConfigured),
+            .error(crate::error::ErrorCode::NotConfigured),
         replay_miss,
     );
     r.add(
@@ -1313,7 +1315,9 @@ impl ApprovalExecutor for GateOverrideExecutor {
             let key = request.object_id.as_str();
             let cur = load::<ProfileVersion>(ctx, key).await?;
             if cur.revision != request.object_revision {
-                return Err(stale("the version changed after the request; request a new override"));
+                return Err(stale(
+                    "the version changed after the request; request a new override",
+                ));
             }
             let repo = overrides(ctx)?;
             let Some(req) = repo.get(&id.to_string()).await? else {

@@ -504,7 +504,12 @@ async fn revoke_if_left(ctx: &Ctx, key: &str) -> Result<(), ApiError> {
     if !said_stopped(l) {
         return Ok(());
     }
-    revoke(ctx, &l.credentials, "the removed farm node reported that it stopped").await?;
+    revoke(
+        ctx,
+        &l.credentials,
+        "the removed farm node reported that it stopped",
+    )
+    .await?;
     // Stopped and revoked, the record no longer stands ([`may_run`]): dropping it only tidies.
     match repo.delete(key, current.revision).await {
         Ok(()) | Err(StoreError::Conflict { .. } | StoreError::NotFound) => Ok(()),

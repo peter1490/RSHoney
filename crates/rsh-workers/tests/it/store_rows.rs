@@ -159,6 +159,51 @@ async fn session_rows_follow_versions_and_take_alert_severity_in_any_order() {
     );
 }
 
+/// A row written before the cut was recorded: nothing says whether its list was cut, and an
+/// update must not say that it was not.
+#[tokio::test]
+async fn an_old_long_list_stays_of_unknown_completeness() {
+    let env = env(33);
+    let (b, sinks) = direct(&env);
+    let listed: Vec<String> = (0..32).map(|i| format!("ses_{i}")).collect();
+    let listed: Vec<&str> = listed.iter().map(String::as_str).collect();
+    for (count, id) in [(1, "alr_LONG"), (1, "alr_SHORT")] {
+        let sessions = if id == "alr_LONG" {
+            &listed[..]
+        } else {
+            &listed[..31]
+        };
+        let record = alert(id, sessions, Severity::High, count, 0);
+        sinks
+            .derived
+            .write(&[Derived::published(id, DerivedRecord::Alert(record))])
+            .await
+            .unwrap();
+    }
+    for row in details(&b).await {
+        let mut old = row.record.clone();
+        old.sessions_cut = None;
+        old.sessions_total = None;
+        b.state
+            .update("test", &old, row.meta.revision)
+            .await
+            .unwrap();
+    }
+    for id in ["alr_LONG", "alr_SHORT"] {
+        let record = alert(id, &["ses_0"], Severity::High, 2, 60);
+        let key = format!("{id}/2");
+        sinks
+            .derived
+            .write(&[Derived::published(&key, DerivedRecord::Alert(record))])
+            .await
+            .unwrap();
+    }
+    for row in details(&b).await {
+        let expected = (row.record.sessions.len() < 32).then_some(false);
+        assert_eq!(row.record.sessions_cut, expected, "{:?}", row.record);
+    }
+}
+
 #[tokio::test]
 async fn alert_details_keep_analyst_triage_and_pipeline_updates() {
     let env = env(32);

@@ -36,8 +36,8 @@ use serde::{Deserialize, Serialize};
 
 use super::model::{
     CLAIM_SECONDS, ClaimedJob, DEFAULT_LEASE_SECONDS, LabJobKind, LabJobSpec, LabLease,
-    LabQueueJob, LabQueueState, LabWorkerRef, MAX_ATTEMPTS, MAX_JOBS_KEPT, MAX_LEASE_SECONDS, MAX_PENDING_JOBS,
-    MAX_RUN_SECONDS, MAX_WAIT_SECONDS, MIN_LEASE_SECONDS, REQUEST_GRACE_SECONDS,
+    LabQueueJob, LabQueueState, LabWorkerRef, MAX_ATTEMPTS, MAX_JOBS_KEPT, MAX_LEASE_SECONDS,
+    MAX_PENDING_JOBS, MAX_RUN_SECONDS, MAX_WAIT_SECONDS, MIN_LEASE_SECONDS, REQUEST_GRACE_SECONDS,
     RETRY_WAIT_SECONDS,
 };
 use crate::auth::secret::{digest_eq, hash_secret, new_secret};
@@ -838,7 +838,11 @@ mod tests {
         let now = Timestamp::now(&env);
         let w = LabWorkerId::generate(&env);
         for bad in [0, MIN_LEASE_SECONDS - 1, MAX_LEASE_SECONDS + 1, u64::MAX] {
-            let e = q.claim(w, "lab", &[], Some(bad), now, &env).await.err().unwrap();
+            let e = q
+                .claim(w, "lab", &[], Some(bad), now, &env)
+                .await
+                .err()
+                .unwrap();
             assert_eq!(e.code, ErrorCode::ValidationFailed, "{bad}");
         }
         let none = q
@@ -847,11 +851,18 @@ mod tests {
             .unwrap();
         assert!(none.job.is_none());
         assert!(
-            q.claim(w, "lab", &[LabJobKind::Score], Some(MIN_LEASE_SECONDS), now, &env)
-                .await
-                .unwrap()
-                .job
-                .is_some()
+            q.claim(
+                w,
+                "lab",
+                &[LabJobKind::Score],
+                Some(MIN_LEASE_SECONDS),
+                now,
+                &env
+            )
+            .await
+            .unwrap()
+            .job
+            .is_some()
         );
     }
 
@@ -899,7 +910,14 @@ mod tests {
         let id = put(&q, &env, 1).await;
         let w = LabWorkerId::generate(&env);
         let c = q
-            .claim(w, "lab", &[], Some(MAX_LEASE_SECONDS), Timestamp::now(&env), &env)
+            .claim(
+                w,
+                "lab",
+                &[],
+                Some(MAX_LEASE_SECONDS),
+                Timestamp::now(&env),
+                &env,
+            )
             .await
             .unwrap()
             .job
@@ -1004,7 +1022,10 @@ mod tests {
         // Finished: out of the open jobs, and still there to read.
         assert!(q.open().await.unwrap().is_empty());
         assert_eq!(q.all().await.unwrap().len(), 1);
-        assert_eq!(q.get(id).await.unwrap().unwrap().state, LabQueueState::Failed);
+        assert_eq!(
+            q.get(id).await.unwrap().unwrap().state,
+            LabQueueState::Failed
+        );
         assert_eq!(done.detail.as_deref(), Some("no such reference"));
     }
 
@@ -1155,6 +1176,9 @@ mod tests {
         assert_eq!(old.failed.len(), 1);
         assert_eq!(old.failed[0].id, id);
         assert!(q.open().await.unwrap().is_empty());
-        assert_eq!(q.get(id).await.unwrap().unwrap().state, LabQueueState::Failed);
+        assert_eq!(
+            q.get(id).await.unwrap().unwrap().state,
+            LabQueueState::Failed
+        );
     }
 }

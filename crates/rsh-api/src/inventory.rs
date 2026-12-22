@@ -17,7 +17,7 @@ use crate::modules::actors::store::ClusterPort;
 use crate::modules::admin::backups::BackupRunner;
 use crate::modules::admin::integrations::AuditForwarder;
 use crate::modules::admin::pipeline::PipelineMaintenance;
-use crate::modules::admin::settings::{RetentionApplier, SsoApplier};
+use crate::modules::admin::settings::{RetentionApplier, RetentionGuard, SsoApplier};
 use crate::modules::artifacts::model::{
     ArchiveBuilder, ArtifactCatalog, CtiSink, SampleVault, ShareSettings,
 };
@@ -210,6 +210,11 @@ pub const HANDOFFS: &[Handoff] = &[
     unread("table:DesiredStateDoc", "published states, typed"),
     unread("table:IntegrationRow", "integrations, typed"),
     unread("integration_record", "settings of the tools to connect to"),
+    unread(
+        "estate_exposure",
+        "whether we run what a vulnerability affects and how many assets are exposed, for \
+         the alert stage's `rshoney.estate` fields",
+    ),
     unread("table:ApiKey", "API keys, typed"),
     unread("table:Approval", "approvals, typed"),
     unread("table:NamedGrant", "grants, typed"),
@@ -263,6 +268,9 @@ capabilities! {
         "no fidelity lab is configured on this server; nothing was queued or scored";
     RETENTION = "retention":
         "this server cannot apply retention settings to the stores; nothing was changed";
+    EVIDENCE_HOLDS = "evidence_holds":
+        "this server has no store in which evidence could be held or counted; nothing was \
+         changed";
     SINGLE_SIGN_ON = "single_sign_on":
         "single sign-on is set in the server's own configuration file and cannot be changed \
          here; nothing was changed";
@@ -296,6 +304,157 @@ capabilities! {
         "no notification channel is configured on this server; the recipients of a report would \
          not be told";
 }
+
+/// An operation that answers `not_configured` without a capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// Operation id.
+    pub operation: &'static str,
+    /// Only the requests whose first member (a field or parameter) is the second are refused;
+    /// `non_empty` stands for a list with something in it.
+    pub variant: Option<(&'static str, &'static str)>,
+}
+
+const fn all(operation: &'static str) -> Refusal {
+    Refusal {
+        operation,
+        variant: None,
+    }
+}
+
+const fn only(operation: &'static str, field: &'static str, value: &'static str) -> Refusal {
+    Refusal {
+        operation,
+        variant: Some((field, value)),
+    }
+}
+
+/// Which operations answer `not_configured` without each capability (`listCapabilities`; the
+/// contract declares the code on each, and the tests ask for every entry).
+pub const REFUSALS: &[(Capability, &[Refusal])] = &[
+    (BACKUPS, &[all("startBackup")]),
+    (CASE_SYNC, &[all("syncCase")]),
+    (
+        SESSION_CONTROL,
+        &[only("runSessionAction", "action", "hand_over_to_twin")],
+    ),
+    (
+        LAB_REPLAY,
+        &[only("runSessionAction", "action", "replay_in_lab")],
+    ),
+    (
+        FIDELITY_LAB,
+        &[
+            all("getFidelityScorecard"),
+            all("getProfileDiff"),
+            all("replayMiss"),
+            // Also refused, like a replay, while no lab worker is registered.
+            all("createProfileLabJob"),
+        ],
+    ),
+    (
+        RETENTION,
+        &[
+            all("replaceRetention"),
+            only("requestAdminChange", "change.kind", "retention"),
+            only("executeAdminChange", "change.kind", "retention"),
+            only("createApproval", "kind", "admin.retention_below_floor"),
+            only("executeApproval", "kind", "admin.retention_below_floor"),
+        ],
+    ),
+    (
+        EVIDENCE_HOLDS,
+        &[
+            all("holdCase"),
+            all("previewRetention"),
+            only("requestAdminChange", "change.kind", "legal_hold_release"),
+            only("executeAdminChange", "change.kind", "legal_hold_release"),
+            only("createApproval", "kind", "admin.legal_hold_release"),
+            only("executeApproval", "kind", "admin.legal_hold_release"),
+        ],
+    ),
+    (
+        SINGLE_SIGN_ON,
+        &[
+            only("requestAdminChange", "change.kind", "sso_settings"),
+            only("executeAdminChange", "change.kind", "sso_settings"),
+            only("createApproval", "kind", "admin.sso_change"),
+            only("executeApproval", "kind", "admin.sso_change"),
+        ],
+    ),
+    (
+        AUDIT_FORWARDING,
+        &[
+            only("createIntegration", "forward_audit", "true"),
+            only("replaceIntegration", "forward_audit", "true"),
+            all("resetAuditForwarding"),
+        ],
+    ),
+    (
+        LIVE_ALERT_CONFIG,
+        &[
+            all("createNotificationRoute"),
+            all("replaceNotificationRoute"),
+            all("createMaintenanceWindow"),
+            all("replaceMaintenanceWindow"),
+            all("createSuppression"),
+            all("replaceSuppression"),
+        ],
+    ),
+    (
+        WEBHOOKS,
+        &[
+            all("createWebhook"),
+            all("replaceWebhook"),
+            all("testWebhook"),
+            all("retryDelivery"),
+        ],
+    ),
+    (
+        NOTIFICATIONS,
+        &[
+            only("runSessionAction", "action", "watch"),
+            all("pinForNotification"),
+            all("replacePin"),
+        ],
+    ),
+    // Engaging a switch is never refused for it: the switch records that nobody was told.
+    (KILL_SWITCH_NOTIFICATION, &[]),
+    (RULE_EXPORT, &[all("exportRuleDraft")]),
+    (
+        HONEYTOKEN_MINTING,
+        &[all("listTokenDescriptors"), all("createHoneytoken")],
+    ),
+    (WORLD_CONTENT, &[all("generateWorldContent")]),
+    (EXPOSURE_CORRELATION, &[all("getExposure")]),
+    (
+        CTI_SHARING,
+        &[
+            all("shareArtifact"),
+            only("createApproval", "kind", "artifact.sharing"),
+            only("executeApproval", "kind", "artifact.sharing"),
+        ],
+    ),
+    (
+        CREDENTIAL_VALIDITY,
+        &[
+            all("checkCredentialValidity"),
+            all("approveValidityCheck"),
+            only("executeApproval", "kind", "credentials.validity_check"),
+        ],
+    ),
+    (
+        REPORT_SCHEDULES,
+        &[all("createReportSchedule"), all("replaceReportSchedule")],
+    ),
+    (
+        REPORT_DELIVERY,
+        &[
+            only("createReportSchedule", "recipients", "non_empty"),
+            only("replaceReportSchedule", "recipients", "non_empty"),
+        ],
+    ),
+];
 
 /// What the default of a port is worth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,6 +575,7 @@ pub fn classify(id: TypeId) -> Option<PortClass> {
         Missing(LAB_REPLAY) => [dyn LabReplayQueue],
         Missing(FIDELITY_LAB) => [dyn FidelityLab],
         Missing(RETENTION) => [dyn RetentionApplier],
+        Missing(EVIDENCE_HOLDS) => [dyn RetentionGuard],
         Missing(SINGLE_SIGN_ON) => [dyn SsoApplier],
         Missing(AUDIT_FORWARDING) => [dyn AuditForwarder],
         Missing(LIVE_ALERT_CONFIG) => [dyn LiveAlertConfig],
