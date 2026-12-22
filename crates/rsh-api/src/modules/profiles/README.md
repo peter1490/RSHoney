@@ -19,8 +19,9 @@ vuln packs of a decoy. Status: `complete`.
 | `setDecoyVulnPacks` | `PUT /api/v1/decoys/{id}/vuln-packs` | `deception.manage` | `If-Match` with the decoy's tag. Body `{profiles: [{profile, vuln_packs}], reason?}`; packs must exist in the registry's bundle. Returns `DecoyChange` (decoy + publication). |
 
 | `listLabWorkers`, `createLabWorker`, `revokeLabWorker` | `/api/v1/lab/workers[/{id}]` | `admin.manage` (create: a person) | A worker key (`rshl_…`, stored hashed) opens the worker routes and nothing else. |
-| `listLabJobs` | `GET /api/v1/lab/jobs` | `data.read` | The queue: kind, state, tries, holder, provenance. |
-| `createProfileLabJob` | `POST /api/v1/profiles/{name}/lab-jobs` | `deception.manage` | Body `{version, kind: score|drift, reference?}`. 202. `conflict` while the same measurement is pending; `not_configured` without a worker key. |
+| `listLabJobs` | `GET /api/v1/lab/jobs` | `data.read` | Open and finished jobs: kind, state, tries, holder, `not_before`, provenance, and `lab.worker_last_seen` (null: never). |
+| `cancelLabJob` | `DELETE /api/v1/lab/jobs/{id}` | who may ask for that kind | A job still waiting or held fails as cancelled. A session replay: `deception.manage` or `cases.write`. 204. |
+| `createProfileLabJob` | `POST /api/v1/profiles/{name}/lab-jobs` | `deception.manage` | Body `{version, kind: score|drift, reference?}`. `reference` is required for `drift` and refused for `score`. 202 with the job and `lab`. `conflict` while the same measurement is pending; `not_configured` without a worker key. |
 | `waitingLabJobs` | `GET /api/v1/lab/worker/waiting` | lab worker key | The kinds a claim would find work for. Changes nothing. |
 | `claimLabJob`, `renewLabJob`, `readLabJobInput`, `uploadLabJobArtifact`, `reportLabJob`, `publishLabCorpora` | `POST /api/v1/lab/worker/{claim, jobs/{id}/{heartbeat,inputs,artifacts,result}, corpora}` | lab worker key | What `rsh-lab serve` calls. |
 
@@ -33,22 +34,75 @@ Every write is audited before it is committed (`profiles.miss.replay`, `profiles
 
 `rsh-lab serve` asks for work; this service never connects to the lab (docs/02).
 
+**Lease and retries**
+
 - A job is held under a **lease** (30–1800 s, 600 by default) and renewed by heartbeat, for at
-  most 4 h. A lapsed lease gives the job to the next claim; after 3 tries it has failed. A
-  worker holds one job at a time.
-- A worker reads only the objects its job names (≤ 64 KiB each), uploads answers of at most
-  64 KiB, and reports one result, checked against the job: its transactions, only answers it
-  uploaded, bounded texts, and a **provenance** (reference, image, image digest, captures, probe
-  sets) on every success.
-- At most 500 jobs wait or run; the queue keeps the last 2000.
-- Every claim and lease renewal is audited (`lab.job.claim`, `lab.job.renew`). A worker polls
-  `waiting` and claims only when it names one of its kinds, so an idle worker leaves no record.
-- What a result writes: the miss's job (answer, provenance, detail) and proposed route (always
-  `approved: false`); the session's lab evidence; the scorecard and diff; the drift check, with
-  an alert (rule `lab.drift`, medium) when answers changed, not raised again for the same ones.
-- The verdict of a score is computed here: a missing or unmeasured `bytes`, `timing` or
-  `fingerprints` layer makes it `incomplete`, whatever the worker says. The lab measures no
-  timing, so a lab score is never a `pass` today.
+  most 4 h. A worker holds one job at a time, also when it asks twice at once.
+- A failed try waits 5 min, then 30 min (`not_before`). After 3 tries the job has failed.
+- A lapsed lease gives the job to the next claim. A job nobody finished within 7 days of being
+  queued has failed. A sweep in the server (every 30 s) does both while no worker calls, and
+  writes it on the miss or the session.
+- A lapsed job is shown as waiting. It can be cancelled.
+- The 202 of a replay or a measurement and the job list say when a worker was last seen, so a
+  dead worker shows. Who may ask for a replay may read this.
+
+**What a worker sends**
+
+- It reads only the objects its job names (≤ 64 KiB each). It uploads at most one answer per
+  request of the job, ≤ 64 KiB each; a score or drift job uploads none. The count is checked
+  before anything is stored.
+- One report per job. The result is written first, then the job is finished: a request cut
+  by a timeout or a crash leaves the job held, and the same report is taken again.
+- The report is checked against the job: its transactions, only answers it uploaded, bounded
+  texts, and on every success a **provenance** (the job's reference when it names one, image,
+  a `sha256:` image digest, captures, probe sets). A score of 0–100, ratios that match their
+  counts, counts that add up; a drift check of no probe is refused.
+- What the report noted (`detail`, probes left out) is kept and shown with the result.
+
+**What a result writes**
+
+- The miss's job (answer, provenance, detail) and proposed route (always `approved: false`);
+  the session's lab evidence; the scorecard and diff; the drift check, with an alert (rule
+  `lab.drift`, medium) when answers changed, one per job. A finished miss or session record is
+  never turned back into a failure.
+- The verdict of a score is computed here. The bytes layer comes from the byte counts; the
+  worker can only lower it. `timing` and `fingerprints` are not measured by the lab, whatever
+  it says, and a waiver from the lab is not taken. So a lab score is `fail` or `incomplete`,
+  never `pass`. The lab does not move a version through its channels: the promotion gate reads
+  the registry only.
+
+**Probe sets**
+
+- Published by a worker that holds a job, after its claim. A published version is never
+  written again (the answer lists it in `kept`); a new one is at most 1000 above the newest;
+  at most 2000 versions are kept. The console lists no set until a worker has taken a job.
+
+**Audit**
+
+- Every claim and lease renewal (`lab.job.claim`, `lab.job.renew`), result, cancel, expiry and
+  requeue. A worker polls `waiting` and claims only when it names one of its kinds, so an idle
+  worker leaves no record. Use of a revoked key is recorded once an hour per key
+  (`lab.worker.revoked_use`).
+- At most 500 jobs wait or run; 2000 finished ones are kept, without their request lists.
+
+## A stolen worker key
+
+It opens the worker routes and nothing else: no console route, no other data, no way to
+create a job, to approve or to promote.
+
+With it, someone can:
+
+- take the jobs that people asked for, one at a time, and read what those jobs name: the
+  requests to replay (attacker bytes) and the decoy's answers to them;
+- report false results for those jobs: a wrong reference answer or proposed route (never
+  approved), false lab evidence on a session, a score up to `incomplete` with any byte counts,
+  a clean drift check that hides a change, or a false drift alert;
+- fail those jobs or use up their tries;
+- while holding a job, add probe set versions (bounded as above).
+
+So a lab result is only as trustworthy as the lab machine. If a key is lost: revoke it
+(`revokeLabWorker`), make a new one, and ask again for what it did (the audit log names the
+jobs by the key's id). Probe set versions it added stay.
 
 ## Safety rules (tests in `tests/mod_profiles.rs`)
 
@@ -73,7 +127,7 @@ Every write is audited before it is committed (`profiles.miss.replay`, `profiles
 |---|---|---|
 | `dyn ProfileRegistry` (get, list `BundleRecord`) | `MemoryProfileRegistry` (empty) | `rsh-profile` loader/registry: bundle digest, `SignatureStatus`, `GateStatus`, packs |
 | `dyn FidelityLab` (scorecard, diff, enqueue replay) | `MemoryLab` (replays stay queued) | `backend/lab.rs`: the job queue and results in the state store, worked by `rsh-lab serve` |
-| `dyn Repository<CorpusSet>` | `MemoryRepository` | written by `rsh-lab serve` at start (`lab/corpus/<set>`) |
+| `dyn Repository<CorpusSet>` | `MemoryRepository` | written by `rsh-lab serve` under a job it holds (`lab/corpus/<set>`) |
 | `dyn Repository<Miss>` | `MemoryRepository` | `rsh-workers` miss aggregation from farm `degraded`/`no_route` events |
 | `dyn Repository<GateOverride>` | `MemoryRepository` | the API's own store (Postgres) |
 
@@ -81,14 +135,20 @@ Every write is audited before it is committed (`profiles.miss.replay`, `profiles
 
 - Record shapes mirror `rsh-profile` (`Bundle`, `SignatureStatus`, `GateStatus`) and `rsh-lab`
   (`score@1` layers, `diff@1` findings) from their READMEs; nothing is captured from a real lab.
-- The lab routes are tested with the real `rsh-lab` worker (`tests/it/lab_worker.rs`); with
-  Docker, a miss and a session replayed against nginx 1.30.9. The score and drift run is opt-in
-  (`RSH_LAB_E2E_MEASURE=1`, minutes long).
+- The lab routes are tested by posting to them and with the real `rsh-lab` worker
+  (`tests/it/lab_worker.rs`); with Docker, a miss and a session replayed against nginx 1.30.9.
+  The score and drift run against httpd 2.4.72 is opt-in (`RSH_LAB_E2E_MEASURE=1`, minutes
+  long).
+- The waits (5 and 30 min), the 7-day expiry and the hourly revoked-use record are choices,
+  not measured needs.
 - A version unknown to the registry is overridable (gate and signature unknown), not final.
 - Vuln-pack changes do not change the exposure class, so they need no two-person request.
 
 ## Gaps
 
+- A drift check needs the request to name the reference: the control plane does not know
+  which one a bundle was made from.
+- Probe set versions cannot be removed.
 - The override flow is still module-local; `ApprovalKind::ProfileGateOverride` exists in the
   framework and the flow should move onto it so overrides show in `/approvals`.
 - Nothing creates `Miss` records from the farm's miss events yet (`rsh-workers`), and the farm

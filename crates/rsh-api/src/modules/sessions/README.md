@@ -83,7 +83,9 @@ manual block (honey-credential evidence is not visible in session summaries).
   its own connection, without the session before it. The farm keeps request and response
   bodies, not whole messages: a request without its request line is listed with that reason, and
   a comparison with a body-only decoy answer compares bodies. `replay_in_lab` answers
-  `not_configured` while no lab worker has a usable key.
+  `not_configured` while no lab worker has a usable key. Its 202 carries
+  `lab.worker_last_seen` (null: never). A replay waiting for a worker is shown on the session,
+  also after a lapsed lease; it can be cancelled (`cancelLabJob`) and is given up after 7 days.
 - Screen (RDP) replay is not modelled.
 - The default `ObjectCatalog` scans the session store; production needs the object kind stored
   with the object. The magic-byte sniff only covers unknown objects and is a backstop, not a

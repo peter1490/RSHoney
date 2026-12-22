@@ -438,14 +438,24 @@ never from an argument.
 - Attacker bytes go only through `isolation::Route` (see above). A score or drift check sends the
   corpus only, to the reference started by `lab/up.sh`; a stack of another checkout is left alone
   and the job is tried again later. The worker takes down only what it started.
+- Each stack the worker starts has a marker, `lab/out/runner/stacks/<reference>.json`, locked
+  while the worker lives. A worker killed (SIGKILL, power) leaves the marker: at the next start,
+  and before the next use of that reference, the stack it names is taken down. Containers it did
+  not start are left. Killed while `lab/up.sh` ran, it takes what was created in that run
+  (the 15 minutes `up.sh` may take, 2 minutes of clock difference either side).
 - A job names a profile version and a reference. Both must be plain names of directories of
-  `--root`. `patched` and `unpatched` mean what `--label` says, and nothing without it.
+  `--root`. `patched` and `unpatched` mean what `--label` says, and nothing without it; any
+  other name is used as it is.
 - A request that does not begin with a request line is refused: only its body was kept.
-- Bounds: the lease is renewed every third of its length, and a lost lease reports nothing;
+- A Docker failure, a busy reference or a stopped worker is worth another try (the control
+  plane waits before giving it out again); a refusal is not.
+- Bounds: the lease is renewed every third of its length until the result is taken, and a lost
+  lease reports nothing. A result is sent again, 5 times at most, after a 5xx or no answer;
   `--job-timeout-seconds`; requests and uploaded answers 64 KiB; reports 900 KiB; 500 probes in
   a report; the last 200 job directories under `lab/out/runner/jobs`.
 - SIGINT or SIGTERM gives the current job back.
-- At start it tells the control plane which probe sets `lab/corpus` holds.
+- With a job in hand, it tells the control plane which probe sets `lab/corpus` holds, when
+  they changed.
 
 ## Verified against a real system vs not
 
@@ -458,6 +468,9 @@ never from an argument.
   eye on three of them) and `range-multi` (multipart boundary). This Apache picks both when it
   starts (seen on three instances) and the bundle holds them as constants. Not run: the worker
   against a deployed control plane, over TLS.
+- Stack cleanup is tested with stand-in lab scripts and a stand-in `docker` command
+  (`runner/refs.rs`), and Docker failures and report retries with a stand-in Docker and control
+  plane (`tests/runner_worker.rs`). Not tried: killing a real worker during a real run.
 - Verified: capture/analysis/diff/tool parity against `nginx:alpine` 1.31.11 in Docker
   (`tests/docker_nginx.rs`): every field classified, a second container passes the diff, curl
   output identical after normalisation. TCP/TLS/STARTTLS/UDP rig behaviour against local
