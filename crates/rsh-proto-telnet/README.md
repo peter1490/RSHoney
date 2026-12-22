@@ -232,6 +232,8 @@ reference system confirmed.
 
 ## Known gaps
 
+- **Bounds.** `unserved_credentials_max` and the held lines have no crate test of their own. A client that stays but
+  never reads may see the connection close up to `close_grace_ms` later.
 - **Synch.** TCP urgent data is not visible through `Io`. `IAC DM` is recorded, but the data
   before it is not discarded.
 - **LINEMODE.** The engine keeps editing lines itself whatever mode or forward mask the client

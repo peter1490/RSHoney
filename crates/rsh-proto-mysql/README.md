@@ -354,6 +354,10 @@ fatal statement error ends the session.
 
 ## Known gaps
 
+A client that left: only the byte budget and a zero time budget are tested, not the passing
+of the deadline during a drain. A client that stays but never reads may see the connection
+close up to `close_grace_ms` later.
+
 `MARIADB_CLIENT_PROGRESS` (no progress reports are sent). The X Protocol (port 33060) is not
 spoken at all, and socket, PAM, LDAP and Kerberos plugins are not offered. `ed25519`
 signatures are verified with `ed25519-dalek`, which rejects a non-canonical `S` that

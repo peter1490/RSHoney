@@ -316,6 +316,8 @@ For the illustrative personas (product behaviour not taken from a reference):
 
 ## Known gaps
 
+- A client that stays but never reads may see the connection close up to 2 s later, and the
+  deadline of a departed client's lines has no test. Not compared with a capture.
 - Input a client sent but the network had not delivered when the connection was reset is lost:
   the operating system drops it.
 - A client that leaves while the server waits for its data connection is noticed only when that

@@ -662,6 +662,22 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
 
 ## Known gaps
 
+- HTTP/2: the trailers of a rebuilt request are dropped, yet its event says
+  `request_truncated: false` (only `request_form: rebuilt` says it is not the client's bytes).
+  An upload reset midway is not recorded: `rsh-http2` does not hand it over.
+- The `access=credential` mark is missing from uploads and mail that hold a persona password
+  and from data forwarded over SSH. The mark is a label: names a client chooses are escaped
+  (`access%3Dcredential`) on FTP, SMB, PostgreSQL and MySQL uploads, not in the SSH labels.
+- A connection string is read for at most 64 passwords; later ones get neither a credential
+  event nor the mark.
+- SMB: a manifest's `rules.max_depth` above 512 is refused at build, because `rsh-vfs` frees
+  a tree recursively. The captured server accepts 2 049.
+- Commands a client sent before it left are recorded behind a slow command for Telnet only;
+  no other service has that case tested.
+- Several of these paths are not covered against mutations: the `cut` flag, `stored_requests`,
+  the anomaly of dropped requests, the manifest marks of SQL Server bulk loads and logins,
+  PostgreSQL and the MySQL handshake, `answered: false` outside TDS and Telnet, and the
+  shared SMB scope.
 - Kill switches: the list names sensors and groups, not addresses; a node resolves them with
   the sensors and decoys of the last desired state it verified (and `frontend.tunnel`'s static
   sensors), so a sensor or group it has never heard of stops nothing until it does. A switch

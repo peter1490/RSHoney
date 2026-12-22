@@ -188,6 +188,8 @@ captures. The non-HTTP signatures are protocol record layouts, not product behav
 
 ## Known gaps
 
+* A client that stays but never reads may see the connection close up to 2 s later, and the
+  byte budget of a departed client's requests has no test. Not compared with a capture.
 * Input not yet delivered when a reset arrives is lost: the client never sends it. A request
   behind an `after: close`, `reset` or `hang` plan of a client that stayed is not read as a
   request (the recording has its bytes if they were read).

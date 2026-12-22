@@ -278,6 +278,9 @@ result is sent at Parse.
 
 ## Known gaps
 
+- A client that left: only the byte budget and a zero time budget are tested, not the passing
+  of the deadline during a drain, nor what is recorded behind a session the server ends. A
+  client that stays but never reads may see the connection close up to `close_grace_ms` later.
 - Input that the network had not delivered when a connection was reset is lost.
 - Statements past `limits.max_statements` in one query are only counted.
 - A `Query` of several statements is answered statement by statement. PostgreSQL parses the

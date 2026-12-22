@@ -176,6 +176,9 @@ docker build -t rsh-proto-rdp-rdstls:1 tests/docker/rdstls
 
 ## Known gaps
 
+- A client that left: the byte budget and a zero time budget are tested, not the passing of
+  the deadline during a drain, and no property test covers that path. A client that stays but
+  never reads may see the connection close up to `close_grace_ms` later.
 - RDSAAD is not implemented.
 - Auto-reconnect cookies are not refreshed during a session and do not expire ([MS-RDPBCGR] 1.3.1.5 has them replaced hourly); how long a store keeps them is its own affair. Fast-path server output is never sent, so FIPS fast-path output is not implemented.
 - The RDSTLS redirection password blob is recorded, not decrypted.

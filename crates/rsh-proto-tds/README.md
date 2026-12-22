@@ -254,6 +254,8 @@ headers, facts, answer source), `miss`, `attention`, `transaction_manager`, `una
 
 ## Known gaps
 
+- A client that stays but never reads may see the connection close up to 2 s later (the
+  grace runs before the close). Not compared with a capture.
 - A client that leaves: input not delivered when a reset arrives is lost, and a partial RPC or
   login is only said in an anomaly (the recording has its bytes). No real server was compared:
   the grace bounds the honeypot and changes nothing a client sees.

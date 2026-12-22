@@ -108,3 +108,22 @@ async fn a_persona_without_close_grace_reads_nothing_more() {
     );
     assert!(matches!(summary.disconnect, DisconnectReason::Io { .. }));
 }
+
+#[tokio::test]
+async fn the_byte_budget_bounds_what_is_read_from_a_client_that_left() {
+    let mut p = persona(TLS);
+    p.limits.close_grace_bytes = 16;
+    let (events, _) = leave(p, &login(HONEY_PASSWORD)).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, RdpEvent::Unanswered { .. })),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, RdpEvent::ClientInfo { .. })),
+        "{events:?}"
+    );
+}
