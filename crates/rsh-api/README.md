@@ -237,6 +237,10 @@ deleting what is stored keeps working.
   `email` (no sink sends mail), when it sets `integration` (the workers use their own
   destination configuration), or when another route has the name. A disabled route is not
   checked against the destinations. An enabled route cannot be written while no worker runs.
+- A disabled route is not an absent one: its destination gets **nothing** until the route is
+  enabled or deleted. When a create or replace leaves every alert destination of the running
+  workers with a disabled route, the answer (accepted) carries `warning`, for the console to
+  show. It is not stored or served again, and nothing is said while no worker reports.
 - A suppression or mute takes only the filters known when a rule fires: `rule`, `severity`,
   `source.ip`, `decoy`, `session`, `actor`. Another field or free text is refused.
 - Stored suppressions and windows are accepted whether or not an instance is running: they are

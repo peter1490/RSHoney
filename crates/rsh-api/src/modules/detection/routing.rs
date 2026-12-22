@@ -2,6 +2,7 @@
 //! `rsh-alert`'s engine configuration), maintenance windows (its `maintenance`), and the
 //! known-scanner list (its `known_scanner` suppression list, and an allow-list for blocking).
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::Ctx;
 use crate::error::ApiError;
+use crate::etag::ViewMeta;
 use crate::ids::{IntegrationId, KnownScannerId, MaintenanceWindowId, NotificationRouteId};
 use crate::list::{FieldSet, ListQuery};
 use crate::macros::api_enum;
@@ -168,7 +170,8 @@ pub struct NotificationRoute {
     /// Never these rules.
     #[serde(default)]
     pub exclude_rules: Vec<String>,
-    /// Enabled (default true).
+    /// Enabled (default true). A disabled route is not the same as none: its destination gets
+    /// nothing at all while it is stored disabled.
     #[serde(default = "yes")]
     pub enabled: bool,
     /// At most so many notifications per window (`rate_limit` of an `rsh-alert` destination);
@@ -179,6 +182,21 @@ pub struct NotificationRoute {
     /// `rsh-alert` destination).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<RouteDigest>,
+}
+
+/// A notification route as served.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NotificationRouteView {
+    /// Identifier.
+    pub id: String,
+    /// Specification.
+    pub spec: NotificationRoute,
+    /// Revision, entity tag, creation and change.
+    pub meta: ViewMeta,
+    /// Only in the answer to a create or replace, when it was accepted but worth telling its
+    /// author about (no alert destination left enabled). To be shown to them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 api_enum! {
@@ -301,7 +319,38 @@ impl Resource for NotificationRoute {
     const WRITE_NOTE: &'static str = "Alerts are delivered by the workers, through the destination \
          of their configuration that has the route's name; from then on that destination gets \
          what the route asks for. An enabled route is refused while no running worker has such \
-         a destination.";
+         a destination. A disabled route silences its destination, which gets nothing until \
+         the route is enabled or deleted; when that leaves no alert destination enabled, the \
+         answer says so in `warning`.";
+    fn written_warning<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            // What cannot be read is not warned about: the write is done either way.
+            let loaded = ctx.port::<dyn LiveAlertConfig>().ok()?.loaded().await.ok()??;
+            if loaded.channels.is_empty() {
+                return None;
+            }
+            let routes = repo_of::<Self>(ctx)
+                .ok()?
+                .list(&ListQuery::all(Self::fields(), MAX_ROUTES))
+                .await
+                .ok()?;
+            let silenced: BTreeSet<&str> = routes
+                .items
+                .iter()
+                .filter(|(_, r)| !r.value.spec.enabled)
+                .map(|(_, r)| r.value.spec.name.as_str())
+                .collect();
+            loaded
+                .channels
+                .keys()
+                .all(|name| silenced.contains(name.as_str()))
+                .then(|| {
+                    "no destination receives alerts: every alert destination of the running \
+                     workers has a disabled route. Enable or delete one."
+                        .to_owned()
+                })
+        })
+    }
     /// The route can be delivered: a destination of its name and kind exists in every running
     /// worker (a disabled route sends nothing and is not checked), and no other route has the
     /// name.

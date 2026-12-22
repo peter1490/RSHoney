@@ -20187,7 +20187,7 @@
           },
           "enabled": {
             "default": true,
-            "description": "Enabled (default true).",
+            "description": "Enabled (default true). A disabled route is not the same as none: its destination gets\nnothing at all while it is stored disabled.",
             "type": "boolean"
           },
           "exclude_rules": {
@@ -20273,7 +20273,7 @@
         "type": "string"
       },
       "NotificationRouteView": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "description": "A notification route as served.",
         "properties": {
           "id": {
             "description": "Identifier.",
@@ -20286,6 +20286,13 @@
           "spec": {
             "$ref": "#/components/schemas/NotificationRoute",
             "description": "Specification."
+          },
+          "warning": {
+            "description": "Only in the answer to a create or replace, when it was accepted but worth telling its\nauthor about (no alert destination left enabled). To be shown to them.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -60235,7 +60242,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Alerts are delivered by the workers, through the destination of their configuration that has the route's name; from then on that destination gets what the route asks for. An enabled route is refused while no running worker has such a destination.\n\nRequires `detection.write` (detection, admin).",
+        "description": "Alerts are delivered by the workers, through the destination of their configuration that has the route's name; from then on that destination gets what the route asks for. An enabled route is refused while no running worker has such a destination. A disabled route silences its destination, which gets nothing until the route is enabled or deleted; when that leaves no alert destination enabled, the answer says so in `warning`.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "createNotificationRoute",
         "requestBody": {
           "content": {
@@ -60832,7 +60839,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "Alerts are delivered by the workers, through the destination of their configuration that has the route's name; from then on that destination gets what the route asks for. An enabled route is refused while no running worker has such a destination.\n\nRequires `detection.write` (detection, admin).",
+        "description": "Alerts are delivered by the workers, through the destination of their configuration that has the route's name; from then on that destination gets what the route asks for. An enabled route is refused while no running worker has such a destination. A disabled route silences its destination, which gets nothing until the route is enabled or deleted; when that leaves no alert destination enabled, the answer says so in `warning`.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "replaceNotificationRoute",
         "parameters": [
           {

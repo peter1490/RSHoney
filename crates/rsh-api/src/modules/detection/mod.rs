@@ -356,7 +356,11 @@ fn register_content(r: &mut Registrar) {
         .ok::<jobs::JobView>(202, "The back-test job."),
         rules::backtest,
     );
-    crud::<routing::NotificationRoute, routing::NotificationRoute>(
+    crud_served::<
+        routing::NotificationRoute,
+        routing::NotificationRoute,
+        routing::NotificationRouteView,
+    >(
         r,
         "/api/v1/detection/routes",
         "/api/v1/detection/routes/{id}",

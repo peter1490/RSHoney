@@ -551,6 +551,69 @@ async fn alert_rules_are_validated_versioned_and_backtested() {
     assert_eq!(ids(&r), ["fortios.login"]);
 }
 
+/// A disabled route silences its destination: the answer to a write that leaves no alert
+/// destination enabled says so.
+#[tokio::test]
+async fn disabling_the_last_alert_destination_is_said() {
+    let channels = |names: &[(&str, &str)]| {
+        Some(LoadedAlertConfig {
+            loaded_at: Timestamp::from_unix_seconds(common::START as i64).unwrap(),
+            rules: BTreeMap::new(),
+            channels: names
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        })
+    };
+    let live = Arc::new(MemoryLiveAlertConfig::default());
+    live.report(channels(&[("soc-chat", "chat"), ("siem", "intake")]));
+    let port = live.clone();
+    let w = World::new(move |b| b.with_port::<dyn LiveAlertConfig>(port)).await;
+    let c = w.h.contract();
+    let det = w.h.token("dee", &["detection"]);
+    let create = async |name: &str, channel: &str, enabled: bool| {
+        let route = json!({"name": name, "channel": channel, "min_severity": "low",
+                           "enabled": enabled});
+        let r = w.h.post("/api/v1/detection/routes", &det, route).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+        c.check("createNotificationRoute", &r);
+        r
+    };
+    // The chat destination has no route: it still gets alerts.
+    let siem = create("siem", "siem", false).await;
+    assert!(siem.json.get("warning").is_none(), "{}", siem.text());
+    let chat = create("soc-chat", "chat", true).await;
+    assert!(chat.json.get("warning").is_none(), "{}", chat.text());
+    // Disabling it leaves none.
+    let mut off = chat.json["spec"].clone();
+    off["enabled"] = json!(false);
+    let path = format!("/api/v1/detection/routes/{}", off["id"].as_str().unwrap());
+    let r = put(&w, &path, &det, &chat.etag(), off).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    c.check("replaceNotificationRoute", &r);
+    let warning = r.json["warning"].as_str().unwrap_or_default();
+    assert!(
+        warning.starts_with("no destination receives alerts"),
+        "{}",
+        r.text()
+    );
+    // It is said of the write, not of the record.
+    let r = w.h.get(&path, &det).await;
+    assert!(r.json.get("warning").is_none(), "{}", r.text());
+    c.check("getNotificationRoute", &r);
+    // A creation says it too, and nothing is said when the destinations are not known.
+    live.report(channels(&[
+        ("siem", "intake"),
+        ("soc-chat", "chat"),
+        ("pager", "paging"),
+    ]));
+    let pager = create("pager", "paging", false).await;
+    assert!(pager.json["warning"].is_string(), "{}", pager.text());
+    live.report(None);
+    let later = create("later", "webhook", false).await;
+    assert!(later.json.get("warning").is_none(), "{}", later.text());
+}
+
 #[tokio::test]
 async fn routes_windows_and_scanners() {
     // The engine delivers alerts to a chat and a mail-like intake destination.
