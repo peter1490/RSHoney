@@ -564,3 +564,36 @@ async fn the_farm_answers_the_redis_reference_probes_byte_for_byte() {
     }
     farm.stop().await;
 }
+
+/// The engine keeps its sorted sets and streams to itself: the service cannot save them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sorted_set_that_cannot_be_saved_is_reported() {
+    let mut farm = farm().await;
+    let mut s = TcpStream::connect(farm.addr(DECOY_IP, REDIS_PORT))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    s.write_all(b"ZADD scores 1 one\r\nSET kept yes\r\n")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut got = Vec::new();
+    while got.len() < b":1\r\n+OK\r\n".len() {
+        let mut b = [0u8; 256];
+        let n = s.read(&mut b).await.unwrap_or_else(|e| panic!("{e}"));
+        assert!(n > 0, "closed after {got:?}");
+        got.extend_from_slice(&b[..n]);
+    }
+    assert_eq!(String::from_utf8_lossy(&got), ":1\r\n+OK\r\n");
+    drop(s);
+    let events = farm.wait_summaries(1).await;
+    let reported: Vec<String> = events
+        .iter()
+        .map(ToString::to_string)
+        .filter(|e| e.contains("keyspace_not_saved"))
+        .collect();
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert!(
+        reported[0].contains("1 sorted sets or streams are not saved"),
+        "{reported:?}"
+    );
+    farm.stop().await;
+}

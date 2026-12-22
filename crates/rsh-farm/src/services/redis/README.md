@@ -124,6 +124,9 @@ Anomaly codes of the service itself: `keyspace_not_loaded`, `keyspace_not_saved`
 
 ## Gaps
 
+* Sorted sets and streams are not saved between an actor's sessions: `rsh-proto-redis` gives
+  no public way to read or restore them. A session that changed some reports
+  `keyspace_not_saved` with their number (the rest of its changes are saved).
 * No engine-level pipeline depth bound other than the persona's query buffer.
 * The facts tree also carries account passwords; `${fact:accounts…}` is refused here, but
   the node could drop them from the tree for every service.
