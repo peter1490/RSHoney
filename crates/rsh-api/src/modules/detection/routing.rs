@@ -268,27 +268,10 @@ fn engine_accepts(
 }
 
 impl NotificationRoute {
-    /// The route as an `rsh-alert` destination (`DestinationSpec`'s serde form).
+    /// The route as an `rsh-alert` destination (`DestinationSpec`'s serde form): the form
+    /// the workers load it in.
     pub fn engine_destination(&self) -> serde_json::Value {
-        serde_json::json!({
-            "name": self.name,
-            "enabled": self.enabled,
-            "min_severity": self.min_severity,
-            "notify_on": self.notify_on,
-            "rules": if self.rules.is_empty() { None } else { Some(&self.rules) },
-            "exclude_rules": self.exclude_rules,
-            "rate_limit": self.rate_limit.as_ref().map(|r| serde_json::json!({
-                "max": r.max,
-                "per": r.per,
-                "overflow": r.overflow.unwrap_or(RateOverflow::Digest),
-                "exempt_min_severity": r.exempt_min_severity,
-            })),
-            "digest": self.digest.as_ref().map(|d| serde_json::json!({
-                "every": d.every,
-                "immediate_min_severity": d.immediate_min_severity,
-                "max_items": d.max_items.unwrap_or(100),
-            })),
-        })
+        rsh_alert::console::destination_of(&serde_json::to_value(self).unwrap_or_default())
     }
 }
 
@@ -469,21 +452,13 @@ pub struct MaintenanceCalendar {
 }
 
 impl MaintenanceWindow {
-    /// The window as an `rsh-alert` maintenance spec (`MaintenanceSpec`'s serde form).
+    /// The window as an `rsh-alert` maintenance spec (`MaintenanceSpec`'s serde form): the
+    /// form the workers load it in.
     pub fn engine_maintenance(&self) -> serde_json::Value {
-        serde_json::json!({
-            "id": self.key(),
-            "reason": self.reason,
-            "decoys": self.decoys,
-            "sensors": self.sensors,
-            "sensor_groups": self.sensor_groups,
-            "start": self.start,
-            "end": self.end,
-            "repeat_every": self.repeat_every,
-            "until": self.until,
-            "max_severity": self.max_severity,
-            "calendar": self.calendar,
-        })
+        rsh_alert::console::maintenance_of(
+            &serde_json::to_value(self).unwrap_or_default(),
+            &self.key(),
+        )
     }
 }
 
@@ -661,9 +636,10 @@ impl KnownScanner {
 }
 
 impl Resource for KnownScanner {
-    const WRITE_NOTE: &'static str = "Read by this server only: `block_source` refuses the \
-        source. The pipeline takes its scanners from its own files, so an entry here neither \
-        labels a session nor silences an alert.";
+    const WRITE_NOTE: &'static str = "Workers on the same state store read it within one \
+        reload (their `store.console` settings): sessions from these networks are labelled as \
+        a research scanner's and none of their addresses is published to a blocking feed. \
+        `block_source` refuses the source.";
     const KIND: &'static str = "known_scanner";
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()

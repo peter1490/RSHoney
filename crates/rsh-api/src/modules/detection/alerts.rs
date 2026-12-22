@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock};
 
 use axum::response::Response;
 use http::StatusCode;
+use rsh_alert::console::{MatchField, MatchTest, Matcher};
 use rsh_core::vocab::Severity;
 use rsh_core::{ActorId, AlertId, CaseId, SessionId, Timestamp};
 use schemars::JsonSchema;
@@ -17,6 +18,7 @@ use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::SuppressionId;
 use crate::list::FieldSet;
+use crate::list::filter::{Filter, FilterLimits, Predicate, Term};
 use crate::macros::api_enum;
 use crate::modules::cases::CaseDirectory;
 use crate::modules::shared::{Resource, Stored, repo_source};
@@ -455,16 +457,126 @@ impl Resource for Suppression {
                 ),
             ));
         }
-        match crate::list::filter::parse(&self.filter, alert_fields(), ctx.config().list.filter) {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => Err(ApiError::invalid_field(
-                "filter",
-                "an empty filter would match every alert",
-            )),
-            Err(p) => Err(crate::list::filter::body_problems_to_error("filter", p)),
-        }
+        suppression_matcher(&self.filter, ctx.config().list.filter).map(drop)
     }
+}
+
+/// What a suppression can test: what is known when a rule fires.
+const SUPPRESSIBLE: &str = "rule, severity, source.ip, decoy, session or actor";
+
+/// The filter of a suppression in the form the alert engine applies. Refused: an expression
+/// that does not parse, and one testing what the engine cannot know when it decides.
+pub(crate) fn suppression_matcher(filter: &str, limits: FilterLimits) -> Result<Matcher, ApiError> {
+    let parsed = crate::list::filter::parse(filter, alert_fields(), limits)
+        .map_err(|p| crate::list::filter::body_problems_to_error("filter", p))?
+        .ok_or_else(|| {
+            ApiError::invalid_field("filter", "an empty filter would match every alert")
+        })?;
+    let matcher = matcher_of(&parsed).map_err(|e| ApiError::invalid_field("filter", e))?;
+    if !matcher.within_bounds() {
+        return Err(ApiError::invalid_field("filter", "nested too deeply"));
+    }
+    Ok(matcher)
+}
+
+fn matcher_of(filter: &Filter) -> Result<Matcher, String> {
+    let all = |children: &[Filter]| {
+        children
+            .iter()
+            .map(matcher_of)
+            .collect::<Result<Vec<_>, _>>()
+    };
+    match filter {
+        Filter::And(children) => all(children).map(Matcher::All),
+        Filter::Or(children) => all(children).map(Matcher::Any),
+        Filter::Not(child) => matcher_of(child).map(|m| Matcher::Not(Box::new(m))),
+        Filter::Term(term) => term_of(term),
+    }
+}
+
+fn term_of(term: &Term) -> Result<Matcher, String> {
+    let name = term
+        .field
+        .and_then(|i| alert_fields().at(i))
+        .map(|f| f.name.as_str())
+        .ok_or_else(|| format!("bare words cannot be applied; test {SUPPRESSIBLE}"))?;
+    let field = match name {
+        "rule" => MatchField::Rule,
+        "severity" => MatchField::Severity,
+        "source.ip" => MatchField::SourceIp,
+        "decoy" => MatchField::Decoy,
+        "session" => MatchField::Session,
+        "actor" => MatchField::Actor,
+        other => {
+            return Err(format!(
+                "`{other}` is not known when a rule fires; test {SUPPRESSIBLE}"
+            ));
+        }
+    };
+    let test = match &term.predicate {
+        Predicate::Exists => MatchTest::Exists,
+        Predicate::Equals(v) => MatchTest::Equals(v.clone()),
+        Predicate::Ip(ip) => MatchTest::Equals(ip.to_string()),
+        Predicate::Cidr(ip, len) => MatchTest::Cidr(format!("{ip}/{len}")),
+        Predicate::Glob(g) if g.anchored => MatchTest::Glob(g.pattern.clone()),
+        Predicate::Glob(g) => MatchTest::Glob(format!("*{}*", g.pattern)),
+        Predicate::Contains(v) => MatchTest::Glob(format!("*{v}*")),
+        Predicate::Number(..) | Predicate::Date(..) | Predicate::Bool(_) => {
+            return Err(format!("`{name}` cannot be compared this way"));
+        }
+    };
+    Ok(Matcher::Term { field, test })
 }
 
 /// A stored suppression (for ports).
 pub type StoredSuppression = Stored<Suppression>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn matcher(filter: &str) -> Result<Matcher, ApiError> {
+        suppression_matcher(filter, FilterLimits::default())
+    }
+
+    fn term(field: MatchField, test: MatchTest) -> Matcher {
+        Matcher::Term { field, test }
+    }
+
+    #[test]
+    fn a_filter_becomes_the_engines_matcher() {
+        let got = matcher(
+            "rule:auth.* AND (severity:low OR source.ip:203.0.113.0/24) AND NOT actor:*",
+        )
+        .expect("compiles");
+        assert_eq!(
+            got,
+            Matcher::All(vec![
+                term(MatchField::Rule, MatchTest::Glob("auth.*".into())),
+                Matcher::Any(vec![
+                    term(MatchField::Severity, MatchTest::Equals("low".into())),
+                    term(MatchField::SourceIp, MatchTest::Cidr("203.0.113.0/24".into())),
+                ]),
+                Matcher::Not(Box::new(term(MatchField::Actor, MatchTest::Exists))),
+            ])
+        );
+        assert_eq!(
+            matcher("source.ip:203.0.113.9").expect("an address"),
+            term(MatchField::SourceIp, MatchTest::Equals("203.0.113.9".into()))
+        );
+    }
+
+    #[test]
+    fn a_filter_the_engine_cannot_apply_is_refused() {
+        for filter in [
+            "status:open",
+            "title:scan",
+            "scan",
+            "raised_at>2026-01-01",
+            "rule:a AND assignee:someone",
+            "",
+        ] {
+            assert!(matcher(filter).is_err(), "{filter}");
+        }
+    }
+}

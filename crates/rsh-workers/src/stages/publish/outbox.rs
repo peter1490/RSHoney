@@ -108,8 +108,9 @@ impl OutboxState {
     }
 
     /// Takes back the publications `forbidden` names that were not handed over yet, and keeps
-    /// those in flight from being submitted again. Their cursors are freed, so that they can
-    /// be published once nothing forbids them.
+    /// those in flight from being submitted again ([`OutboxState::release_withdrawn`] takes
+    /// them back once their send failed). The cursors of those taken back are freed, so that
+    /// they can be published once nothing forbids them.
     pub(super) fn withdraw(&mut self, forbidden: impl Fn(&Entry) -> bool) -> Vec<Entry> {
         let mut out = Vec::new();
         for queue in [&mut self.staged, &mut self.committed] {
@@ -128,12 +129,33 @@ impl OutboxState {
                 self.withdrawn.insert(e.id.clone());
             }
         }
-        for e in &out {
+        self.free_cursors(&out);
+        out
+    }
+
+    /// The publications withdrawn while they were in flight whose send has since failed.
+    fn release_withdrawn(&mut self) -> Vec<Entry> {
+        let mut out = Vec::new();
+        if self.withdrawn.is_empty() {
+            return out;
+        }
+        for e in std::mem::take(&mut self.committed) {
+            if self.withdrawn.remove(&e.id) {
+                out.push(e);
+            } else {
+                self.committed.push_back(e);
+            }
+        }
+        self.free_cursors(&out);
+        out
+    }
+
+    fn free_cursors(&mut self, entries: &[Entry]) {
+        for e in entries {
             if let Some(i) = &e.indicator {
                 self.published.remove(&i.cursor);
             }
         }
-        out
     }
 
     /// Stages an accepted publication.
@@ -177,11 +199,12 @@ impl OutboxState {
     }
 }
 
-/// What a pump produced: publications delivered or abandoned since the last pump.
+/// What a pump produced: publications delivered, abandoned or withdrawn since the last pump.
 #[derive(Debug, Default)]
 pub(super) struct Settled {
     pub delivered: Vec<Entry>,
     pub abandoned: Vec<Entry>,
+    pub withdrawn: Vec<Entry>,
 }
 
 /// Forwards to the operator's delivery log and keeps the outcome of each item id.
@@ -414,6 +437,7 @@ impl Delivery {
             } else {
                 e.resubmits = e.resubmits.saturating_add(1);
                 if e.resubmits > self.cfg.max_resubmits {
+                    st.withdrawn.remove(&id);
                     out.abandoned.push(e);
                 } else {
                     e.due_ms = now.saturating_add(self.cfg.resubmit_after_ms);
@@ -421,6 +445,7 @@ impl Delivery {
                 }
             }
         }
+        out.withdrawn = st.release_withdrawn();
         self.submit_due(st, force, now);
         out
     }
@@ -436,10 +461,14 @@ impl Delivery {
     fn submit_due(&self, st: &mut OutboxState, force: bool, now: u64) {
         let mut keep = VecDeque::new();
         while let Some(e) = st.committed.pop_front() {
-            if st.delivered.contains(&e.id) || st.withdrawn.remove(&e.id) {
+            if st.delivered.contains(&e.id) {
                 continue;
             }
-            if (!force && e.due_ms > now) || st.in_flight.contains_key(&e.id) {
+            // A withdrawn one waits here for the next pump, which records it.
+            if st.withdrawn.contains(&e.id)
+                || (!force && e.due_ms > now)
+                || st.in_flight.contains_key(&e.id)
+            {
                 keep.push_back(e);
                 continue;
             }

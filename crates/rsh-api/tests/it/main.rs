@@ -16,6 +16,7 @@ mod admin;
 mod auth;
 mod binary;
 mod common;
+mod console_alerts;
 mod contract;
 mod delivery;
 mod detection;

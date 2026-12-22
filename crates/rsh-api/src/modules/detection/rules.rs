@@ -1105,6 +1105,27 @@ mod tests {
     }
 
     #[test]
+    fn the_engine_validator_takes_the_engines_rule_keys() {
+        let mut v = serde_json::json!({
+            "id": "t.brute", "version": 1, "severity": "high", "title": "t", "when": true,
+            "threshold": {"window": "10m", "by": ["source.ip"], "gte": 3,
+                          "fire": "once_per_window"},
+            "exclusive": {"group": "brute", "by": ["source.ip"]},
+        });
+        assert!(EngineRuleValidator.validate(&rule(v.clone())).is_empty());
+        v["threshold"]["fire"] = "sometimes".into();
+        let refused = EngineRuleValidator.validate(&rule(v.clone()));
+        assert!(refused.iter().any(|p| p.location == "threshold.fire"), "{refused:?}");
+        v["threshold"]["fire"] = "every_event".into();
+        v["exclusive"] = serde_json::json!({"group": "brute", "per": []});
+        let refused = EngineRuleValidator.validate(&rule(v));
+        assert!(
+            refused.iter().any(|p| p.location.starts_with("exclusive")),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
     fn durations() {
         assert_eq!(parse_duration("1h30m"), Some(Duration::from_secs(5400)));
         assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));

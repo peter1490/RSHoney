@@ -450,19 +450,19 @@ impl Publish {
         if !taken.is_empty() {
             cx.count("withdrawn_allow_listed", taken.len() as u64);
         }
-        taken
-            .iter()
-            .filter_map(|e| {
-                let value = e.indicator.as_ref()?.value.value_string();
-                self.refusal(
-                    &format!("withdrawn:{}", e.id),
-                    Some(&e.dest),
-                    &value,
-                    "indicator",
-                    "feed_allow_listed",
-                )
-            })
-            .collect()
+        taken.iter().filter_map(|e| self.withdrawal(e)).collect()
+    }
+
+    /// The record of an accepted publication taken back because the lists now forbid it.
+    fn withdrawal(&self, e: &Entry) -> Option<Decision> {
+        let value = e.indicator.as_ref()?.value.value_string();
+        self.refusal(
+            &format!("withdrawn:{}", e.id),
+            Some(&e.dest),
+            &value,
+            "indicator",
+            "feed_allow_listed",
+        )
     }
 
     fn cfg(&self) -> &PublishStageConfig {
@@ -905,6 +905,16 @@ impl Publish {
             return;
         };
         let settled = d.pump(&mut self.outbox, false);
+        for e in &settled.withdrawn {
+            cx.count("withdrawn_allow_listed", 1);
+            if let Some(d) = self.withdrawal(e) {
+                cx.emit(
+                    d.key.clone(),
+                    PartitionHints::default(),
+                    vec![Derived::stored(d.key, DerivedRecord::Publication(d.body))],
+                );
+            }
+        }
         for (e, what) in settled
             .delivered
             .into_iter()

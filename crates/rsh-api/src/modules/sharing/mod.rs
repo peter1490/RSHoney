@@ -575,8 +575,9 @@ pub fn register(r: &mut Registrar) {
             .describe(
                 "Research scanners, content-delivery networks, shared egress, the organisation's \
                  own and partner addresses and names. This server never publishes an allow-listed \
-                 value. The pipeline's own publication reads the allow-list in its file, not \
-                 this one.",
+                 value. Workers on the same state store read this list within one reload (their \
+                 `store.console` settings) and publish nothing on it to a blocking feed, \
+                 whoever wrote the entry.",
             )
             .body::<NewAllowEntry>()
             .body_example(json!({"category": "partner", "kind": "network",

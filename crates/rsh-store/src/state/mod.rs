@@ -32,10 +32,10 @@ pub use pipeline::{
     AlertDetails, CredentialRow, EnrichmentRow, FindingRow, QuarantineRow, SessionRow,
     SourceLinkRow, VisitRow,
 };
-pub use records::{ApiRecord, api_collection_range, api_records};
 pub use query::{
     AggregateValue, RowAggregate, RowCursor, RowFilter, RowQuery, RowSort, SortOrder, SortedPage,
     TextOp,
 };
+pub use records::{ApiRecord, api_collection_range, api_records};
 pub use table::{HistoryEntry, HistoryOp, Meta, StoredRow, TableSpec};
 pub use value::{Doc, SqlType, SqlValue};

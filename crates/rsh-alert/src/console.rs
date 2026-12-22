@@ -96,8 +96,27 @@ pub struct RunReport {
     pub refused: Option<String>,
 }
 
-/// Longest nesting [`mutes_of`] follows.
-const MAX_DEPTH: usize = 64;
+/// Deepest nesting of a [`Matcher`] that is applied. The conditions it becomes are bounded
+/// by the rule language.
+pub const MAX_MATCHER_DEPTH: usize = 24;
+
+impl Matcher {
+    /// Whether the matcher is nested no deeper than [`MAX_MATCHER_DEPTH`]. A deeper one
+    /// covers nothing.
+    pub fn within_bounds(&self) -> bool {
+        fn walk(m: &Matcher, depth: usize) -> bool {
+            depth <= MAX_MATCHER_DEPTH
+                && match m {
+                    Matcher::All(children) | Matcher::Any(children) => {
+                        children.iter().all(|c| walk(c, depth + 1))
+                    }
+                    Matcher::Not(child) => walk(child, depth + 1),
+                    Matcher::Term { .. } => true,
+                }
+        }
+        walk(self, 0)
+    }
+}
 
 /// What is left of a matcher once the rule is known.
 #[derive(Clone, Debug)]
@@ -144,23 +163,12 @@ fn condition(test: &MatchTest, paths: &[String]) -> Value {
     }
 }
 
-fn residual(
-    m: &Matcher,
-    rule: &str,
-    severity: Severity,
-    fields: &EntityFields,
-    depth: usize,
-) -> Residual {
-    if depth > MAX_DEPTH {
-        // Too deep to be read: nothing is hidden by what cannot be understood.
-        return Residual::Never;
-    }
-    let next = depth + 1;
+fn residual(m: &Matcher, rule: &str, severity: Severity, fields: &EntityFields) -> Residual {
     match m {
         Matcher::All(children) => {
             let mut kept = Vec::new();
             for c in children {
-                match residual(c, rule, severity, fields, next) {
+                match residual(c, rule, severity, fields) {
                     Residual::Always => {}
                     Residual::Never => return Residual::Never,
                     Residual::When(v) => kept.push(v),
@@ -171,7 +179,7 @@ fn residual(
         Matcher::Any(children) => {
             let mut kept = Vec::new();
             for c in children {
-                match residual(c, rule, severity, fields, next) {
+                match residual(c, rule, severity, fields) {
                     Residual::Never => {}
                     Residual::Always => return Residual::Always,
                     Residual::When(v) => kept.push(v),
@@ -179,7 +187,7 @@ fn residual(
             }
             combine(kept, "any", Residual::Never)
         }
-        Matcher::Not(child) => match residual(child, rule, severity, fields, next) {
+        Matcher::Not(child) => match residual(child, rule, severity, fields) {
             Residual::Always => Residual::Never,
             Residual::Never => Residual::Always,
             Residual::When(v) => Residual::When(json!({ "not": v })),
@@ -233,17 +241,22 @@ fn combine(mut kept: Vec<Value>, op: &str, empty: Residual) -> Residual {
 
 /// The mutes a suppression becomes against the rules of `pack`: rules sharing a condition
 /// are one mute; one that covers every rule without naming any is global. Empty when the
-/// matcher matches no rule of the pack.
+/// matcher matches no rule of the pack, or is nested too deeply to be read.
 pub fn mutes_of(
     matcher: &Matcher,
     pack: &RulePack,
     fields: &EntityFields,
 ) -> Vec<(MuteScope, Option<Value>)> {
+    // Nothing is hidden by what cannot be understood. The whole matcher is refused: a part
+    // left out under a `Not` would cover everything.
+    if !matcher.within_bounds() {
+        return Vec::new();
+    }
     // Condition (serialised, `None` for "always") → the rules it applies to.
     let mut groups: std::collections::BTreeMap<Option<String>, (Option<Value>, Vec<String>)> =
         std::collections::BTreeMap::new();
     for rule in &pack.rules {
-        let (key, when) = match residual(matcher, &rule.id, rule.severity, fields, 0) {
+        let (key, when) = match residual(matcher, &rule.id, rule.severity, fields) {
             Residual::Never => continue,
             Residual::Always => (None, None),
             Residual::When(v) => (Some(v.to_string()), Some(v)),
@@ -391,6 +404,16 @@ mod tests {
         assert!(hides(&m, "a.low", &hit));
         assert!(!hides(&m, "a.low", &miss));
         assert!(!hides(&m, "a.low", &json!({})));
+    }
+
+    #[test]
+    fn a_matcher_nested_too_deeply_hides_nothing() {
+        let mut m = eq(MatchField::SourceIp, "203.0.113.9");
+        for _ in 0..=MAX_MATCHER_DEPTH {
+            m = Matcher::Not(Box::new(m));
+        }
+        assert!(!m.within_bounds());
+        assert!(mutes_of(&m, &pack(), &EntityFields::default()).is_empty());
     }
 
     #[test]

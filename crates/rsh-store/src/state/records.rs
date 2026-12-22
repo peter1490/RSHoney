@@ -97,3 +97,48 @@ fn record_of(row: &StoredRow, prefix: &str) -> Option<ApiRecord> {
         updated_at: row.meta.updated_at,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rsh_base::TestEnv;
+    use rsh_core::ids::Id;
+
+    use super::*;
+    use crate::state::{MemoryStateStore, StateStoreExt, model::kind};
+
+    async fn write(state: &MemoryStateStore, collection: &str, n: u128) {
+        let id = Uuid::from_u128(api_collection_range(collection).0.as_u128() + n);
+        let row = Setting {
+            id: Id::<kind::Setting>::from_uuid(id).expect("uuid v7"),
+            key: format!("api/{collection}/k{n}"),
+            value: serde_json::json!({ "n": u64::try_from(n).expect("small") }),
+        };
+        state.create("system:test", &row).await.expect("written");
+    }
+
+    #[tokio::test]
+    async fn one_collection_is_listed_whole_or_not_at_all() {
+        let state = MemoryStateStore::new(Arc::new(TestEnv::new(1_767_225_600, 1)));
+        for n in 1..=3 {
+            write(&state, "alert_rule", n).await;
+        }
+        write(&state, "allow_entry", 1).await;
+        let got = api_records(&state, "alert_rule", 3).await.expect("listed");
+        let mut keys: Vec<_> = got.iter().map(|r| r.key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["k1", "k2", "k3"]);
+        assert!(got.iter().all(|r| r.revision == 1));
+        assert!(matches!(
+            api_records(&state, "alert_rule", 2).await,
+            Err(StoreError::LimitExceeded { .. })
+        ));
+        assert!(
+            api_records(&state, "nothing", 2)
+                .await
+                .expect("empty")
+                .is_empty()
+        );
+    }
+}

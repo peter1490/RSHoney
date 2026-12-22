@@ -43181,7 +43181,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Research scanners, content-delivery networks, shared egress, the organisation's own and partner addresses and names. This server never publishes an allow-listed value. The pipeline's own publication reads the allow-list in its file, not this one.\n\nRequires `feeds.publish` (analyst, intel, admin).",
+        "description": "Research scanners, content-delivery networks, shared egress, the organisation's own and partner addresses and names. This server never publishes an allow-listed value. Workers on the same state store read this list within one reload (their `store.console` settings) and publish nothing on it to a blocking feed, whoever wrote the entry.\n\nRequires `feeds.publish` (analyst, intel, admin).",
         "operationId": "createAllowEntry",
         "requestBody": {
           "content": {
@@ -57983,7 +57983,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Read by this server only: `block_source` refuses the source. The pipeline takes its scanners from its own files, so an entry here neither labels a session nor silences an alert.\n\nRequires `detection.write` (detection, admin).",
+        "description": "Workers on the same state store read it within one reload (their `store.console` settings): sessions from these networks are labelled as a research scanner's and none of their addresses is published to a blocking feed. `block_source` refuses the source.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "addKnownScanner",
         "requestBody": {
           "content": {
@@ -58569,7 +58569,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "Read by this server only: `block_source` refuses the source. The pipeline takes its scanners from its own files, so an entry here neither labels a session nor silences an alert.\n\nRequires `detection.write` (detection, admin).",
+        "description": "Workers on the same state store read it within one reload (their `store.console` settings): sessions from these networks are labelled as a research scanner's and none of their addresses is published to a blocking feed. `block_source` refuses the source.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "replaceKnownScanner",
         "parameters": [
           {
