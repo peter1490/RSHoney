@@ -20276,7 +20276,7 @@
             "description": "Kind."
           },
           "leaving": {
-            "description": "A farm node that was deleted or retired and has not stopped yet. It is listed until it\nreports that it stopped, or its credential is revoked by hand.",
+            "description": "A farm node that was deleted or retired and has not stopped yet. It is listed until it\nreports that it stopped, or, its credential revoked or expired, until a day after it was\nlast heard.",
             "type": "boolean"
           },
           "name": {
@@ -64681,7 +64681,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "A change of `state` is published at once. Retiring or deleting a node whose credential was used makes it leave: it is told `down`, keeps receiving the kill list, and is revoked once it reports that it stopped.\n\nRequires `decoys.deploy_internal` (deception, admin).",
+        "description": "A change of `state` is published at once. Retiring or deleting a node whose credential was used makes it leave: it is told `down`, keeps receiving the kill list, and is revoked once it reports that it stopped. Its other credentials are revoked before the change. A node that never answers keeps its credential until it expires or is revoked.\n\nRequires `decoys.deploy_internal` (deception, admin).",
         "operationId": "createFarmNode",
         "requestBody": {
           "content": {
@@ -65267,7 +65267,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "A change of `state` is published at once. Retiring or deleting a node whose credential was used makes it leave: it is told `down`, keeps receiving the kill list, and is revoked once it reports that it stopped.\n\nRequires `decoys.deploy_internal` (deception, admin).",
+        "description": "A change of `state` is published at once. Retiring or deleting a node whose credential was used makes it leave: it is told `down`, keeps receiving the kill list, and is revoked once it reports that it stopped. Its other credentials are revoked before the change. A node that never answers keeps its credential until it expires or is revoked.\n\nRequires `decoys.deploy_internal` (deception, admin).",
         "operationId": "replaceFarmNode",
         "parameters": [
           {

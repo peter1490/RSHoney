@@ -1287,16 +1287,19 @@ async fn revoke_credential(
         .await?
         .ok_or_else(|| ApiError::not_found("node credential"))?;
     if_match.check(&etag("node_credential", &key, cur.revision))?;
+    let event = |detail| AuditEvent::object("node_credential", id).detail(detail);
+    let node = cur.value.node.label();
     if cur.value.revoked_at.is_some() {
+        // Asked again (the first answer was lost): recorded like any revoke, nothing changes.
+        ctx.audit_write(event(json!({"node": node, "already_revoked": true})))
+            .await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let mut next = cur.value.clone();
     next.revoked_at = Some(ctx.now());
-    ctx.audit_write(AuditEvent::object("node_credential", id).detail(json!({"node": next.node.label()})))
-        .await?;
+    ctx.audit_write(event(json!({"node": node}))).await?;
+    // A removed node's machine stays listed until a day after it was last heard ([`leaving`]).
     repo.update(&key, cur.revision, next).await?;
-    // A dead or captured machine is no longer waited for.
-    leaving::forget_credential(&ctx, id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -24,16 +24,21 @@ use rsh_farm::config::NodeConfig;
 use rsh_farm::frontend::Endpoint;
 use rsh_farm::node::{Node, NodeOptions};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use rsh_api::app::ApiBuilder;
+use rsh_api::auth::node::NodeCredentialRecord;
 use rsh_api::backend::StoreBackend;
 use rsh_api::config::ApiConfig;
 use rsh_api::list::{ListQuery, PageOut};
 use rsh_api::modules::fleet::delivery::BundleObjects;
-use rsh_api::modules::fleet::model::{LocalSigner, PendingPublication, SignError, Signer};
+use rsh_api::modules::fleet::model::{
+    FarmLeaving, LocalSigner, PendingPublication, SignError, Signer,
+};
 use rsh_api::modules::fleet::state::DESIRED_KEY;
 use rsh_api::modules::shared::Stored;
 use rsh_api::modules::world::model::GeneratedWorld;
@@ -944,7 +949,7 @@ async fn a_removed_farm_node_is_told_to_stop_and_only_then_loses_its_token() {
 
 #[tokio::test]
 async fn a_retired_farm_node_is_told_to_stop_and_can_be_brought_back() {
-    let fx = setup().await;
+    let mut fx = setup().await;
     upload(&fx, &fx.files).await;
     deploy(&fx).await;
     let persona = catalogue(&fx).await.personas[0].sha256;
@@ -1011,6 +1016,18 @@ async fn a_retired_farm_node_is_told_to_stop_and_can_be_brought_back() {
         )
         .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    // The machine was heard moments ago: it can still serve until its last kill list is too
+    // old, so it stays listed, and what is left to do is said.
+    let rows = farm_rows(&fx).await;
+    assert_eq!(rows[0]["leaving"], true, "{rows:?}");
+    assert!(
+        rows[0]["reasons"]
+            .to_string()
+            .contains("is revoked or expired"),
+        "{rows:?}"
+    );
+    fx.h.env.advance(Duration::from_secs(24 * 3600 + 1));
+    fx.dee = fx.h.token("dee", &["deception"]);
     assert!(farm_rows(&fx).await.is_empty());
 
     // A token issued to a retired node opens the kill list and nothing else.
@@ -2522,4 +2539,359 @@ async fn a_node_report_is_audited_only_when_it_changes() {
     let detail = serde_json::to_value(&last.detail).expect("detail");
     assert_eq!(detail["unrecorded_changes"], 4, "{detail}");
     assert_eq!(detail["failed"], 1, "{detail}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Removals that lose a write, or are cut off.
+
+/// What a [`Rigged`] repository does wrong. Nothing, until a test says so.
+#[derive(Default)]
+struct Rig {
+    /// The next updates that lose against another writer.
+    conflicts: AtomicUsize,
+    /// Updates fail while set.
+    broken: AtomicBool,
+    /// Updates never answer while set.
+    stuck: AtomicBool,
+    /// Deletions wait while set.
+    held: AtomicBool,
+}
+
+struct Rigged<V> {
+    inner: MemoryRepository<V>,
+    rig: Arc<Rig>,
+}
+
+fn rigged<V>(rig: &Arc<Rig>) -> Arc<dyn Repository<V>>
+where
+    V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    Arc::new(Rigged {
+        inner: MemoryRepository::new(1000),
+        rig: rig.clone(),
+    })
+}
+
+impl<V> Repository<V> for Rigged<V>
+where
+    V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    fn get<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Versioned<V>>, StoreError>> {
+        self.inner.get(id)
+    }
+
+    fn list<'a>(
+        &'a self,
+        query: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<Keyed<V>>, StoreError>> {
+        self.inner.list(query)
+    }
+
+    fn insert<'a>(
+        &'a self,
+        id: &'a str,
+        value: V,
+    ) -> BoxFuture<'a, Result<Versioned<V>, StoreError>> {
+        self.inner.insert(id, value)
+    }
+
+    fn update<'a>(
+        &'a self,
+        id: &'a str,
+        expected: u64,
+        value: V,
+    ) -> BoxFuture<'a, Result<Versioned<V>, StoreError>> {
+        Box::pin(async move {
+            if self.rig.stuck.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            if self.rig.broken.load(Ordering::SeqCst) {
+                return Err(StoreError::Unavailable("disk full".into()));
+            }
+            if self
+                .rig
+                .conflicts
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(StoreError::Conflict { current: expected });
+            }
+            self.inner.update(id, expected, value).await
+        })
+    }
+
+    fn delete<'a>(&'a self, id: &'a str, expected: u64) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            while self.rig.held.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.inner.delete(id, expected).await
+        })
+    }
+
+    fn scan<'a>(&'a self, limit: usize) -> BoxFuture<'a, Result<Vec<Keyed<V>>, StoreError>> {
+        self.inner.scan(limit)
+    }
+}
+
+/// A fixture whose farm node has a decoy and has pulled its state: its token is in use.
+async fn running(replace: impl FnOnce(ApiBuilder) -> ApiBuilder) -> (Fx, Sha256Digest) {
+    let fx = setup_on(false, replace).await;
+    upload(&fx, &fx.files).await;
+    deploy(&fx).await;
+    let persona = catalogue(&fx).await.personas[0].sha256;
+    let given = state_of(&fx, &fx.node).await;
+    assert!(!given["decoys"].as_array().expect("decoys").is_empty());
+    (fx, persona)
+}
+
+fn told_to_stop(state: &Value) -> bool {
+    state["decoys"].as_array().is_none_or(Vec::is_empty)
+        && state["farm_nodes"][0]["state"] == "down"
+}
+
+/// The first credential of farm node `farm-1`, as the console lists it.
+async fn first_farm_credential(fx: &Fx) -> (String, String) {
+    let credentials = fx.h.get("/api/v1/node-credentials", &fx.dee).await;
+    let own = credentials.json["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|c| c["node"]["kind"] == "farm_node")
+        .min_by_key(|c| c["id"].as_str().map(str::to_owned))
+        .expect("farm credential")
+        .clone();
+    (
+        format!(
+            "/api/v1/node-credentials/{}",
+            own["id"].as_str().expect("id")
+        ),
+        own["etag"].as_str().expect("etag").to_owned(),
+    )
+}
+
+async fn revoke_path(fx: &Fx, path: &str, etag: &str) -> Resp {
+    fx.h.call_with(
+        Method::DELETE,
+        path,
+        Some(&fx.dee),
+        None,
+        &[("if-match", etag)],
+    )
+    .await
+}
+
+/// A token nothing holds would open the next node of the same name: the removal is refused
+/// while it cannot be revoked, rather than made and left alive.
+#[tokio::test]
+async fn a_removal_that_cannot_revoke_an_unused_token_is_refused() {
+    let rig = Arc::new(Rig::default());
+    let records = rigged::<NodeCredentialRecord>(&rig);
+    let (fx, persona) =
+        running(move |b| b.with_port::<dyn Repository<NodeCredentialRecord>>(records)).await;
+    let unused = farm_node_token(&fx).await;
+
+    rig.broken.store(true, Ordering::SeqCst);
+    let r = set_farm_node(&fx, Method::DELETE, None).await;
+    assert!(r.status.is_server_error(), "{} {}", r.status, r.text());
+    rig.broken.store(false, Ordering::SeqCst);
+    let kept = fx.h.get("/api/v1/farm-nodes/farm-1", &fx.dee).await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.text());
+
+    let r = set_farm_node(&fx, Method::DELETE, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    assert_eq!(
+        node_routes(&fx, &unused, &persona).await,
+        vec![StatusCode::UNAUTHORIZED; 5]
+    );
+}
+
+/// The old node's own polls write its record while the deletion marks it: the mark is tried
+/// again, the node is told to stop, and the next node of the name starts clean.
+#[tokio::test]
+async fn a_deletion_that_loses_a_write_is_still_recorded() {
+    let rig = Arc::new(Rig::default());
+    let records = rigged::<FarmLeaving>(&rig);
+    let (fx, persona) = running(move |b| b.with_port::<dyn Repository<FarmLeaving>>(records)).await;
+    says_it_stopped(&fx, &fx.node, desired_generation(&fx).await).await;
+    let unused = farm_node_token(&fx).await;
+
+    rig.conflicts.store(2, Ordering::SeqCst);
+    let r = set_farm_node(&fx, Method::DELETE, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    assert_eq!(rig.conflicts.load(Ordering::SeqCst), 0, "no write was lost");
+
+    let told = state_of(&fx, &fx.node).await;
+    assert!(told_to_stop(&told), "{told}");
+    assert_eq!(
+        node_routes(&fx, &unused, &persona).await,
+        vec![StatusCode::UNAUTHORIZED; 5]
+    );
+    created(&fx.h, "/api/v1/farm-nodes", &fx.dee, farm_1(json!({}))).await;
+    let rows = farm_rows(&fx).await;
+    let fresh = rows
+        .iter()
+        .find(|r| r.get("leaving").is_none())
+        .expect("the new node");
+    assert_eq!(fresh.get("content"), None, "{fresh}");
+}
+
+/// The answer to a revocation is lost and it is asked again; a leaving node's credential can
+/// be revoked too.
+#[tokio::test]
+async fn a_revocation_can_be_asked_twice() {
+    let (fx, persona) = running(|b| b).await;
+    let r = set_farm_node(&fx, Method::DELETE, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    for _ in 0..2 {
+        let (path, etag) = first_farm_credential(&fx).await;
+        let r = revoke_path(&fx, &path, &etag).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    }
+    assert_eq!(
+        node_routes(&fx, &fx.node, &persona).await,
+        vec![StatusCode::UNAUTHORIZED; 5]
+    );
+}
+
+/// Another publication ends between the flag and the deletion, and the request is cut off
+/// afterwards: the deletion is flagged again, so a node's pull publishes it.
+#[tokio::test]
+async fn a_removal_is_flagged_again_once_it_is_stored() {
+    let nodes = Arc::new(Rig::default());
+    let records = Arc::new(Rig::default());
+    let farm = rigged::<Stored<FarmNode>>(&nodes);
+    let marks = rigged::<FarmLeaving>(&records);
+    let (fx, _) = running(move |b| {
+        b.with_port::<dyn Repository<Stored<FarmNode>>>(farm)
+            .with_port::<dyn Repository<FarmLeaving>>(marks)
+    })
+    .await;
+    let path = "/api/v1/farm-nodes/farm-1";
+    let tag = fx.h.get(path, &fx.dee).await.etag();
+    nodes.held.store(true, Ordering::SeqCst);
+    records.stuck.store(true, Ordering::SeqCst);
+    let precondition = [("if-match", tag.as_str())];
+    let delete =
+        fx.h.call_with(Method::DELETE, path, Some(&fx.dee), None, &precondition);
+    let meanwhile = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let r =
+            fx.h.post("/api/v1/desired-state/publish", &fx.dee, json!({}))
+                .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+        assert!(pending(&fx).await.is_some_and(|p| p.done));
+        nodes.held.store(false, Ordering::SeqCst);
+    };
+    let (cut, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(500), delete),
+        meanwhile
+    );
+    assert!(cut.is_err(), "the request was not cut off");
+    let waiting = pending(&fx).await.expect("flagged");
+    assert!(!waiting.done, "{waiting:?}");
+}
+
+/// A refused retirement leaves a record behind. A node table that is lost afterwards stops
+/// nothing: only a removal that was stored does.
+#[tokio::test]
+async fn a_refused_retirement_never_stops_a_node() {
+    let rig = Arc::new(Rig::default());
+    let farm = rigged::<Stored<FarmNode>>(&rig);
+    let (fx, persona) =
+        running(move |b| b.with_port::<dyn Repository<Stored<FarmNode>>>(farm)).await;
+
+    rig.conflicts.store(1, Ordering::SeqCst);
+    let retired = json!({"name": "farm-1", "max_sessions": 8, "state": "retired"});
+    let r = set_farm_node(&fx, Method::PUT, Some(retired)).await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    assert!(!told_to_stop(&state_of(&fx, &fx.node).await));
+
+    let repo =
+        fx.h.app
+            .port::<dyn Repository<Stored<FarmNode>>>()
+            .expect("farm nodes");
+    let record = repo.get("farm-1").await.expect("read").expect("registered");
+    repo.delete("farm-1", record.revision)
+        .await
+        .expect("record lost");
+    // Refused, which changes nothing on the node; the kill list still reaches it.
+    let mut expected = vec![StatusCode::FORBIDDEN; 5];
+    expected[1] = StatusCode::OK;
+    assert_eq!(node_routes(&fx, &fx.node, &persona).await, expected);
+}
+
+/// Revoking by hand does not stop a machine: its row stays until it has not been heard for as
+/// long as it can serve on its last kill list.
+#[tokio::test]
+async fn a_machine_revoked_by_hand_stays_listed_until_it_is_dark() {
+    let (mut fx, _) = running(|b| b).await;
+    let (path, etag) = first_farm_credential(&fx).await;
+    let r = revoke_path(&fx, &path, &etag).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let r = set_farm_node(&fx, Method::DELETE, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let rows = farm_rows(&fx).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["leaving"], true, "{rows:?}");
+    assert!(
+        rows[0]["reasons"]
+            .to_string()
+            .contains("is revoked or expired"),
+        "{rows:?}"
+    );
+    let switch = engage_global(&fx).await;
+    assert!(
+        switch["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .any(|n| n["node"] == "farm_node:farm-1"),
+        "{switch}"
+    );
+    fx.h.env.advance(Duration::from_secs(24 * 3600 + 1));
+    fx.dee = fx.h.token("dee", &["deception"]);
+    assert!(farm_rows(&fx).await.is_empty());
+}
+
+/// A node that never answers keeps its credential, and its row says until when.
+#[tokio::test]
+async fn a_leaving_row_says_until_when_the_credential_is_valid() {
+    let (fx, _) = running(|b| b).await;
+    let r = set_farm_node(&fx, Method::DELETE, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let credentials = fx.h.get("/api/v1/node-credentials", &fx.dee).await;
+    let until = credentials.json["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|c| c["node"]["kind"] == "farm_node" && c.get("revoked_at").is_none())
+        .find_map(|c| c["expires_at"].as_str())
+        .expect("expiry")
+        .to_owned();
+    let rows = farm_rows(&fx).await;
+    let day = &until[..10];
+    assert!(
+        rows[0]["reasons"].to_string().contains(day),
+        "{day} {rows:?}"
+    );
+}
+
+/// The deletion could never be recorded: the record stops nothing, and the machine is not
+/// forgotten.
+#[tokio::test]
+async fn a_deletion_that_is_never_recorded_is_shown() {
+    let rig = Arc::new(Rig::default());
+    let records = rigged::<FarmLeaving>(&rig);
+    let (fx, _) = running(move |b| b.with_port::<dyn Repository<FarmLeaving>>(records)).await;
+    rig.broken.store(true, Ordering::SeqCst);
+    let r = set_farm_node(&fx, Method::DELETE, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    rig.broken.store(false, Ordering::SeqCst);
+    let rows = farm_rows(&fx).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0]["reasons"].to_string().contains("was not recorded"),
+        "{rows:?}"
+    );
 }

@@ -243,7 +243,8 @@ pub struct NodeHealth {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_age_seconds: Option<u64>,
     /// A farm node that was deleted or retired and has not stopped yet. It is listed until it
-    /// reports that it stopped, or its credential is revoked by hand.
+    /// reports that it stopped, or, its credential revoked or expired, until a day after it was
+    /// last heard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leaving: bool,
 }
@@ -805,9 +806,22 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
     }
     let stale = i64::try_from(policy.node_stale_after_minutes.saturating_mul(60))
         .unwrap_or(i64::MAX);
-    for (_, v) in leaving::standing(&ctx).await? {
+    let mut going: Vec<(leaving::Leaving, bool)> = leaving::standing(&ctx)
+        .await?
+        .into_iter()
+        .map(|l| (l, true))
+        .collect();
+    going.extend(leaving::unrecorded(&ctx).await?.into_iter().map(|l| (l, false)));
+    for ((_, v), recorded) in going {
         let l = v.value;
-        let reasons = leaving::waiting_for(&ctx, &l).await?;
+        let mut reasons = leaving::waiting_for(&ctx, &l).await?;
+        if !recorded {
+            reasons.insert(
+                0,
+                "its removal was not recorded: it is not told to stop. Revoke its credential"
+                    .to_owned(),
+            );
+        }
         let heard = l
             .content
             .as_ref()

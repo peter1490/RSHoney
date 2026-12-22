@@ -93,22 +93,32 @@ publishes too.
 Deleting or retiring a farm node does not take its token away at once: a node with no token
 keeps serving and gets no kill switch.
 
-- The same change writes a **leaving** record, bound to the node's credential ids (one per
-  machine), and publishes. Any change of a farm node's `state` publishes at once.
+- Before the change, a **leaving** record binds the node's credential ids (one record per
+  machine), and every other credential of the node is revoked. A change that cannot do both is
+  refused. Tokens are then revoked even if the change itself is refused.
+- A record stops a machine only once the change is stored: the record is marked deleted
+  (tried again while the store refuses), or the node's record says `retired`. A refused change,
+  and a node table that is lost or restored, stop none. A deletion that could never be marked
+  stops nothing either: its row says `its removal was not recorded` (revoke the credential).
+- The change is flagged, then published. Any change of a farm node's `state` publishes at once.
 - While leaving, the node is given a signed desired state that holds only itself, `down`, and
   an empty catalogue. Objects answer `404`. The kill list and the report are still served.
   Its credential cannot be rotated (`409`). The documents are kept apart (`leaving:<node>`),
   so a new node of the same name is never served them.
 - Sensors see it `down`. Health and the node list of a kill switch show it as `leaving`.
 - Its credential is revoked once it reports that generation with no release and a kill list
-  applied. A node that says nothing stays `leaving` until someone revokes it.
+  applied.
+- **A node that never answers keeps a valid credential until it expires** (the lifetime it was
+  issued with, at most 400 days unless the deployment allows more), or until it is revoked.
+  That credential still opens: the desired state with only itself `down`, an empty catalogue,
+  the report route, and the kill list, which names the decoys, sensors and sessions under a
+  switch and the farm nodes. No object. Its `leaving` row says the date.
 - `revokeNodeCredential` is the immediate route, for a dead or captured machine. A node that
   still runs then gets nothing more: it keeps what it holds and stops everything when its last
-  kill list is a day old.
+  kill list is a day old. So its row stays until a day after it was last heard, then goes.
 - Credentials never used, or expired for a day, hold nothing: they go at once.
 - Bringing a retired node back before it stopped ends the leaving: the same token serves.
-- Only a signed document stops a node. A lost or restored node table, or a `401`, `403` or
-  `404`, stops none.
+- Only a signed document stops a node. A `401`, `403` or `404` stops none.
 
 ## Kill switches (FR-51, FR-53; node side in `rsh-farm`)
 - The kill list is served to every farm node that holds a credential, registered or not, and
