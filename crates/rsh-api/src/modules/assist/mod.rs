@@ -260,16 +260,23 @@ pub fn register(r: &mut Registrar) {
         address,
     );
     r.add(
-        Op::get("/api/v1/assist/exploits/{vuln}", "assistExploitActivity", READ)
-            .summary("Exploit activity for a vulnerability")
-            .describe(RANGE_NOTE)
-            .path_param::<VulnId>("vuln", "Vulnerability identifier (`CVE-2024-3400`…), 1–64 characters.")
-            .query::<ExploitWindow>()
-            .error(ErrorCode::InvalidTimeRange)
-            .error(ErrorCode::InvalidParameter)
-            .ok::<ExploitReport>(200, "Aggregated activity and recent sessions.")
-            .no_not_found()
-            .audit_read(),
+        Op::get(
+            "/api/v1/assist/exploits/{vuln}",
+            "assistExploitActivity",
+            READ,
+        )
+        .summary("Exploit activity for a vulnerability")
+        .describe(RANGE_NOTE)
+        .path_param::<VulnId>(
+            "vuln",
+            "Vulnerability identifier (`CVE-2024-3400`…), 1–64 characters.",
+        )
+        .query::<ExploitWindow>()
+        .error(ErrorCode::InvalidTimeRange)
+        .error(ErrorCode::InvalidParameter)
+        .ok::<ExploitReport>(200, "Aggregated activity and recent sessions.")
+        .no_not_found()
+        .audit_read(),
         exploit,
     );
     r.add(
@@ -319,8 +326,9 @@ fn bounded(
             );
         }
         if end.duration_since(f).is_some_and(|d| d > MAX_RANGE) {
-            return Err(ApiError::new(ErrorCode::InvalidTimeRange)
-                .detail(format!("the time range is longer than {MAX_RANGE_DAYS} days")));
+            return Err(ApiError::new(ErrorCode::InvalidTimeRange).detail(format!(
+                "the time range is longer than {MAX_RANGE_DAYS} days"
+            )));
         }
         return Ok((f, to));
     }
@@ -343,12 +351,14 @@ async fn search(
             term("started_at", Predicate::Date(Cmp::Ge, start)),
         );
     }
-    ctx.audit(AuditEvent::object("assist", "sessions").detail(serde_json::json!({
-        "filter": req.query.filter.is_some(),
-        "from": start,
-        "to": to,
-        "limit": req.query.limit,
-    })))
+    ctx.audit(
+        AuditEvent::object("assist", "sessions").detail(serde_json::json!({
+            "filter": req.query.filter.is_some(),
+            "from": start,
+            "to": to,
+            "limit": req.query.limit,
+        })),
+    )
     .await?;
     let store = ctx.port::<dyn SessionStore>()?;
     let source: Arc<dyn ListSource<AssistSession>> = Arc::new(
@@ -383,17 +393,22 @@ fn window_filter(w: Window, now: Timestamp) -> Result<Option<Filter>, ApiError> 
 
 /// Audits one call of a report operation before its answer is returned.
 async fn audit_report(ctx: &Ctx, what: &str, subject: &str, w: &Window) -> Result<(), ApiError> {
-    ctx.audit(AuditEvent::object("assist", what).detail(serde_json::json!({
-        "subject": crate::error::clip(subject, 128),
-        "from": w.from,
-        "to": w.to,
-    })))
+    ctx.audit(
+        AuditEvent::object("assist", what).detail(serde_json::json!({
+            "subject": crate::error::clip(subject, 128),
+            "from": w.from,
+            "to": w.to,
+        })),
+    )
     .await
     .map(|_| ())
 }
 
 /// Reads up to [`MAX_SCAN`] sessions matching `filter`, newest first, and aggregates them.
-pub async fn activity(store: &dyn SessionStore, filter: Option<Filter>) -> Result<Activity, ApiError> {
+pub async fn activity(
+    store: &dyn SessionStore,
+    filter: Option<Filter>,
+) -> Result<Activity, ApiError> {
     let set = session_fields();
     let sort = SortSpec::parse("-started_at", set)?;
     let mut query = ListQuery::all(set, PAGE);
@@ -456,7 +471,11 @@ fn top(map: BTreeMap<String, u64>) -> Vec<Count> {
         .into_iter()
         .map(|(value, sessions)| Count { value, sessions })
         .collect();
-    v.sort_by(|a, b| b.sessions.cmp(&a.sessions).then_with(|| a.value.cmp(&b.value)));
+    v.sort_by(|a, b| {
+        b.sessions
+            .cmp(&a.sessions)
+            .then_with(|| a.value.cmp(&b.value))
+    });
     v.truncate(TOP);
     v
 }
@@ -534,7 +553,8 @@ async fn address(
 /// True for a plausible vulnerability identifier.
 fn vuln_ok(v: &str) -> bool {
     (1..=64).contains(&v.len())
-        && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
 async fn exploit(
@@ -553,8 +573,7 @@ async fn exploit(
         None | Some("") => None,
         Some(p)
             if p.len() <= 128
-                && p
-                    .bytes()
+                && p.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) =>
         {
             Some(p.to_ascii_lowercase())

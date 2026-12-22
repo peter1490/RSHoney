@@ -91,10 +91,7 @@ impl Holds {
     /// decoy whose address it uses.
     pub fn stops_decoy(&self, d: &Decoy) -> Option<&KillSwitch> {
         self.engaged.iter().find(|k| {
-            self.covers_decoy(k, d)
-                || d.addresses
-                    .iter()
-                    .any(|a| self.decoy_holds(k, *a, Some(d)))
+            self.covers_decoy(k, d) || d.addresses.iter().any(|a| self.decoy_holds(k, *a, Some(d)))
         })
     }
 
@@ -105,8 +102,8 @@ impl Holds {
             let same = old.tunnel_public_key == new.tunnel_public_key
                 && old.addresses == new.addresses
                 && old.group == new.group;
-            let stopped = matches!(new.state, NodeState::Down | NodeState::Retired)
-                || new.state == old.state;
+            let stopped =
+                matches!(new.state, NodeState::Down | NodeState::Retired) || new.state == old.state;
             let covering = self.engaged.iter().find(|k| {
                 // A global switch covers whatever takes this record's place as well, so
                 // nothing escapes it by a change of identity.

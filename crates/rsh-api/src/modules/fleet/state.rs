@@ -1,10 +1,10 @@
 //! Desired state (assemble, validate, version, sign, publish), node pull, kill switches and the
 //! two-person executors of the fleet.
 
-use tokio::sync::Semaphore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 use ipnet::IpNet;
 use rsh_base::BoxFuture;
@@ -106,9 +106,7 @@ async fn scan<R: Resource>(ctx: &Ctx) -> Result<Vec<(String, Versioned<Stored<R>
 /// older keeps it.
 pub(super) async fn records<R: Resource>(ctx: &Ctx) -> Result<Vec<R>, ApiError> {
     let mut all = scan::<R>(ctx).await?;
-    all.sort_by(|(a, x), (b, y)| {
-        (x.value.meta.created_at, a).cmp(&(y.value.meta.created_at, b))
-    });
+    all.sort_by(|(a, x), (b, y)| (x.value.meta.created_at, a).cmp(&(y.value.meta.created_at, b)));
     Ok(all.into_iter().map(|(_, v)| v.value.spec).collect())
 }
 
@@ -144,16 +142,13 @@ pub(super) fn covers_decoy<'a>(
 ) -> bool {
     let target = k.target.as_deref();
     let mut by_sensor = || {
-        sensors.any(|s| {
-            covers_sensor(k, s) && s.addresses.iter().any(|a| decoy.addresses.contains(a))
-        })
+        sensors
+            .any(|s| covers_sensor(k, s) && s.addresses.iter().any(|a| decoy.addresses.contains(a)))
     };
     match k.scope {
         KillSwitchScope::Global => true,
         KillSwitchScope::Decoy => target == Some(decoy.id.to_string().as_str()),
-        KillSwitchScope::SensorGroup => {
-            target == Some(decoy.sensor_group.as_str()) || by_sensor()
-        }
+        KillSwitchScope::SensorGroup => target == Some(decoy.sensor_group.as_str()) || by_sensor(),
         KillSwitchScope::Sensor => by_sensor(),
         KillSwitchScope::Session | KillSwitchScope::TwinFarm => false,
     }
@@ -211,12 +206,10 @@ pub async fn assemble(ctx: &Ctx) -> Result<DesiredState, ApiError> {
         sensors,
         farm_nodes,
         twin_pools: records::<TwinPoolSpec>(ctx).await?,
-        twins_disabled: holds.engaged.iter().any(|k| {
-            matches!(
-                k.scope,
-                KillSwitchScope::TwinFarm | KillSwitchScope::Global
-            )
-        }),
+        twins_disabled: holds
+            .engaged
+            .iter()
+            .any(|k| matches!(k.scope, KillSwitchScope::TwinFarm | KillSwitchScope::Global)),
         internal_ranges: ranges::internal_ranges(ctx).await?,
         audience: None,
     })
@@ -522,11 +515,7 @@ async fn sign(ctx: &Ctx, kind: &str, value: &impl Serialize) -> Result<SignedDoc
 /// was wrong) is not followed: it would leave every later document dated in the future.
 fn signing_time(now: Timestamp, last: Option<Timestamp>) -> Timestamp {
     match last {
-        Some(last)
-            if last
-                .duration_since(now)
-                .is_some_and(|d| d <= SIGNING_LEAD) =>
-        {
+        Some(last) if last.duration_since(now).is_some_and(|d| d <= SIGNING_LEAD) => {
             if last.duration_since(now).is_some_and(|d| d.as_secs() > 0) {
                 tracing::warn!(%last, "this instance's clock is behind the last signing time");
             }
@@ -726,11 +715,7 @@ pub async fn retry_pending(ctx: &Ctx) {
     };
     let now = ctx.now();
     let wait = retry_after(&current.value);
-    if current
-        .value
-        .tried_at
-        .is_some_and(|t| apart(now, t) < wait)
-    {
+    if current.value.tried_at.is_some_and(|t| apart(now, t) < wait) {
         return;
     }
     // Claimed before the attempt: of the nodes pulling now, one tries.
@@ -980,10 +965,14 @@ async fn publish_now(ctx: &Ctx, floor: u64, by: &str) -> Result<Published, ApiEr
         && let Some(c) = &current
     {
         for (sha, persona) in &c.value.personas {
-            personas.entry(sha.clone()).or_insert_with(|| persona.clone());
+            personas
+                .entry(sha.clone())
+                .or_insert_with(|| persona.clone());
         }
         for (sha, files) in &c.value.release_files {
-            release_files.entry(sha.clone()).or_insert_with(|| files.clone());
+            release_files
+                .entry(sha.clone())
+                .or_insert_with(|| files.clone());
         }
     }
     for (_, l) in &going {
@@ -1631,7 +1620,9 @@ impl Stores {
 
     /// Whether any sensor or decoy is in sensor group `group`.
     fn has_group(&self, group: &str) -> bool {
-        self.sensors.iter().any(|(_, s)| s.value.spec.group == group)
+        self.sensors
+            .iter()
+            .any(|(_, s)| s.value.spec.group == group)
             || self
                 .decoys
                 .iter()
@@ -1909,7 +1900,11 @@ pub async fn engage(ctx: &Ctx, body: EngageKillSwitch) -> Result<KillSwitch, Api
 /// paused. A state another engaged switch still covers stays, and that switch takes over
 /// putting it back. Returns what was restored and what could not be: nothing here stops the
 /// publication of the release.
-async fn restore(ctx: &Ctx, released: &KillSwitch, keep: &KeepPaused) -> (Vec<String>, Vec<String>) {
+async fn restore(
+    ctx: &Ctx,
+    released: &KillSwitch,
+    keep: &KeepPaused,
+) -> (Vec<String>, Vec<String>) {
     let mut restored = Vec::new();
     let mut failed = Vec::new();
     let failure = |object: &str, e: &ApiError| {
@@ -1918,9 +1913,8 @@ async fn restore(ctx: &Ctx, released: &KillSwitch, keep: &KeepPaused) -> (Vec<St
     if released.previous.is_empty() {
         return (restored, failed);
     }
-    let read = async {
-        Ok::<_, ApiError>((engaged_switches(ctx).await?, Stores::read(ctx).await?))
-    };
+    let read =
+        async { Ok::<_, ApiError>((engaged_switches(ctx).await?, Stores::read(ctx).await?)) };
     let (engaged, stores) = match read.await {
         Ok(read) => read,
         Err(e) => {
@@ -2038,7 +2032,12 @@ struct ReleaseChange {
 
 /// `names`, at most twenty of them spelled out.
 fn some_of(names: &[String]) -> String {
-    let mut out = names.iter().take(20).cloned().collect::<Vec<_>>().join(", ");
+    let mut out = names
+        .iter()
+        .take(20)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
     if names.len() > 20 {
         out.push_str(&format!(" and {} more", names.len().saturating_sub(20)));
     }
@@ -2279,8 +2278,7 @@ impl ApprovalExecutor for ReleaseExecutor {
             )
             .await?;
             next.notification_failure = Some(NOT_TOLD_YET.to_owned());
-            repo
-                .update(&req.object_id, cur.revision, next.clone())
+            repo.update(&req.object_id, cur.revision, next.clone())
                 .await
                 .map_err(|e| match e {
                     StoreError::Conflict { .. } => ApiError::new(ErrorCode::ApprovalStale),

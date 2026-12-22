@@ -1148,6 +1148,25 @@
               "operation"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Lift the legal hold of a case.",
+            "properties": {
+              "case_id": {
+                "$ref": "#/components/schemas/CaseId",
+                "description": "The case."
+              },
+              "kind": {
+                "const": "legal_hold_release",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "case_id"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -1454,6 +1473,22 @@
               "$ref": "#/components/schemas/SessionId"
             },
             "type": "array"
+          },
+          "sessions_cut": {
+            "description": "Set when `sessions` lists only some of the alert's sessions.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "sessions_total": {
+            "description": "How many sessions the alert has, at least, when `sessions` lists only some of them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "severity": {
             "$ref": "#/components/schemas/Severity",
@@ -1795,6 +1830,33 @@
         ],
         "type": "object"
       },
+      "AlertSessionCoverage": {
+        "description": "How much of an alert's sessions a case keeps as evidence, said when the alert lists only\nsome of them.",
+        "properties": {
+          "complete": {
+            "description": "Whether every session of the alert is among them. When not, the alert's grouping does\nnot say which events are its own: attach the missing sessions as items.",
+            "type": "boolean"
+          },
+          "sessions_kept": {
+            "description": "Sessions kept as evidence of the case.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sessions_total": {
+            "description": "Sessions the alert has, at least.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sessions_total",
+          "sessions_kept",
+          "complete"
+        ],
+        "type": "object"
+      },
       "AlertStatus": {
         "description": "Triage state of an alert.\n\n* `open`: New.\n* `acknowledged`: Someone is on it.\n* `closed`: Done.",
         "enum": [
@@ -1912,6 +1974,17 @@
             "description": "Entity tag.",
             "type": "string"
           },
+          "evidence_sessions": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AlertSessionCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "In the answer of `linkAlertToCase` for an alert that lists only some of its sessions: what\nthe case keeps of them."
+          },
           "exposure_correlation": {
             "description": "Exposure correlation (W1): the organisation's own assets affected by what the alert is\nabout (products, versions, owners), as the pipeline computed it; open shape, bounded by\nthe writer. Read-only."
           },
@@ -1943,6 +2016,22 @@
               "$ref": "#/components/schemas/SessionId"
             },
             "type": "array"
+          },
+          "sessions_cut": {
+            "description": "Set when `sessions` lists only some of the alert's sessions.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "sessions_total": {
+            "description": "How many sessions the alert has, at least, when `sessions` lists only some of them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "severity": {
             "$ref": "#/components/schemas/Severity",
@@ -2788,7 +2877,7 @@
         "type": "string"
       },
       "ApprovalKind": {
-        "description": "What a two-person request changes.\n\n* `decoy.exposure`: Expose a decoy to the internet (`decoys.expose`).\n* `decoy.egress_policy`: Change a decoy's egress policy (`policy.change`).\n* `decoy.twin_policy`: Change a decoy's twin-qualification policy (`policy.change`).\n* `killswitch.release`: Release an engaged kill switch (`decoys.expose`).\n* `credentials.validity_check`: Check captured credentials against the directory (`credentials.cleartext`).\n* `artifact.sharing`: Send an artifact to a sharing partner (`evidence.download`).\n* `profile.gate_override`: Promote a profile past its fidelity gate (`deception.manage`).\n* `feed.external_publication`: Publish to an external blocking feed (`feeds.publish`).\n* `intel.disclosure`: Disclose a vulnerability or campaign to a third party (`intel.write`).\n* `admin.sso_change`: Change the single sign-on settings (`admin.manage`).\n* `admin.retention_below_floor`: Set a retention period below its documented floor (`admin.manage`).\n* `admin.audit_forwarding_off`: Stop forwarding the audit log (`admin.manage`).",
+        "description": "What a two-person request changes.\n\n* `decoy.exposure`: Expose a decoy to the internet (`decoys.expose`).\n* `decoy.egress_policy`: Change a decoy's egress policy (`policy.change`).\n* `decoy.twin_policy`: Change a decoy's twin-qualification policy (`policy.change`).\n* `killswitch.release`: Release an engaged kill switch (`decoys.expose`).\n* `credentials.validity_check`: Check captured credentials against the directory (`credentials.cleartext`).\n* `artifact.sharing`: Send an artifact to a sharing partner (`evidence.download`).\n* `profile.gate_override`: Promote a profile past its fidelity gate (`deception.manage`).\n* `feed.external_publication`: Publish to an external blocking feed (`feeds.publish`).\n* `intel.disclosure`: Disclose a vulnerability or campaign to a third party (`intel.write`).\n* `admin.sso_change`: Change the single sign-on settings (`admin.manage`).\n* `admin.retention_below_floor`: Set a retention period below its documented floor (`admin.manage`).\n* `admin.audit_forwarding_off`: Stop forwarding the audit log (`admin.manage`).\n* `admin.legal_hold_release`: Lift the legal hold of a case (`admin.manage`).",
         "enum": [
           "decoy.exposure",
           "decoy.egress_policy",
@@ -2801,7 +2890,8 @@
           "intel.disclosure",
           "admin.sso_change",
           "admin.retention_below_floor",
-          "admin.audit_forwarding_off"
+          "admin.audit_forwarding_off",
+          "admin.legal_hold_release"
         ],
         "type": "string"
       },
@@ -4493,6 +4583,30 @@
           "id",
           "kind",
           "roles"
+        ],
+        "type": "object"
+      },
+      "AuditForwardingReset": {
+        "additionalProperties": false,
+        "description": "The body of `resetAuditForwarding`.",
+        "properties": {
+          "accept_break_at": {
+            "default": null,
+            "description": "Accept that the log does not continue at this record (`broken_at` of the status): it and\nwhat follows are sent, marked as a break. Without it a broken log stops there again.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why (1–500 characters).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
         ],
         "type": "object"
       },
@@ -6311,6 +6425,53 @@
         ],
         "type": "object"
       },
+      "CapabilityList": {
+        "description": "Every capability.",
+        "properties": {
+          "capabilities": {
+            "description": "In a fixed order.",
+            "items": {
+              "$ref": "#/components/schemas/CapabilityView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "capabilities"
+        ],
+        "type": "object"
+      },
+      "CapabilityView": {
+        "description": "One capability.",
+        "properties": {
+          "configured": {
+            "description": "Whether an adapter stands behind it. A configured one can still miss a part (a sharing\npartner without a connector), which the operation then says. `fidelity_lab` and\n`lab_replay` are not configured until a lab worker is registered: nothing would take\ntheir jobs.",
+            "type": "boolean"
+          },
+          "detail": {
+            "description": "The `detail` of the `501` answers when it is not.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Stable name: the `capability` member of the `501` answers.",
+            "type": "string"
+          },
+          "operations": {
+            "description": "The operations that answer `501 not_configured` without it. Where only the lab worker\nis missing, what is recorded stays readable and is not listed.",
+            "items": {
+              "$ref": "#/components/schemas/DependentOperation"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "configured",
+          "detail",
+          "operations"
+        ],
+        "type": "object"
+      },
       "Capture": {
         "additionalProperties": true,
         "description": "`rshoney.capture`.",
@@ -6536,6 +6697,15 @@
               "null"
             ]
           },
+          "sessions_total": {
+            "description": "For an alert that lists only some of its sessions: how many it has, at least.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "text": {
             "description": "Note text, or a comment on the reference.",
             "type": [
@@ -6569,6 +6739,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "evidence_sessions": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AlertSessionCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For an alert that lists only some of its sessions: what the case keeps of them."
+          },
           "item": {
             "$ref": "#/components/schemas/CaseItem",
             "description": "The item."
@@ -6588,7 +6769,7 @@
         "type": "string"
       },
       "CaseItemKind": {
-        "description": "What an item attached to a case is.\n\n* `alert`: An alert (`alr_…`).\n* `session`: A session (`ses_…`).\n* `artifact`: An artifact (`art_…`).\n* `token_trip`: A honeytoken trip (`trp_…`).\n* `note`: A note written in the case.",
+        "description": "What an item attached to a case is.\n\n* `alert`: An alert (`alr_…`).\n* `session`: A session (`ses_…`).\n* `artifact`: An artifact (its SHA-256).\n* `token_trip`: A honeytoken trip (`trp_…`).\n* `note`: A note written in the case.",
         "enum": [
           "alert",
           "session",
@@ -6651,6 +6832,17 @@
             "format": "uint",
             "minimum": 0,
             "type": "integer"
+          },
+          "legal_hold": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LegalHold"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Legal hold, when one is set."
           },
           "revision": {
             "description": "Revision.",
@@ -6839,12 +7031,34 @@
             },
             "type": "array"
           },
+          "legal_hold": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LegalHold"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Legal hold, when one is set."
+          },
           "resolution": {
             "description": "Resolution (closed cases).",
             "type": [
               "string",
               "null"
             ]
+          },
+          "retain_until": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Evidence of a closed case is kept until this: the closure plus the legal period of the\nretention settings (`case_legal_days`) at the time."
           },
           "revision": {
             "description": "Revision.",
@@ -9938,6 +10152,30 @@
         },
         "required": [
           "items"
+        ],
+        "type": "object"
+      },
+      "DependentOperation": {
+        "description": "An operation that needs a capability.",
+        "properties": {
+          "operation_id": {
+            "description": "Operation id.",
+            "type": "string"
+          },
+          "variant": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RequestVariant"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Which requests of it (absent: all)."
+          }
+        },
+        "required": [
+          "operation_id"
         ],
         "type": "object"
       },
@@ -14947,6 +15185,69 @@
         ],
         "type": "string"
       },
+      "ForwardingStatus": {
+        "description": "Where the audit log stands with one destination.",
+        "properties": {
+          "accepted_breaks": {
+            "description": "Records whose break was accepted.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "broken_at": {
+            "description": "The record it stopped at because the log itself does not continue there: what a reset\nmay accept (`accept_break_at`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failures": {
+            "description": "Failures since the last success.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_seq": {
+            "description": "Last record the destination took (0: none yet).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "problem": {
+            "description": "What went wrong last: it names the record forwarding is stuck at.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sent_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it took records last."
+          },
+          "stopped": {
+            "description": "Nothing more is sent until the destination is reset: the log no longer continues what\nwas sent.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "last_seq",
+          "failures",
+          "stopped"
+        ],
+        "type": "object"
+      },
       "FrameDirection": {
         "description": "Direction of a frame.\n\n* `client_to_server`: From the attacker to the decoy.\n* `server_to_client`: From the decoy to the attacker.",
         "enum": [
@@ -17304,6 +17605,17 @@
       "IntegrationView": {
         "description": "An integration as served: no secret, only whether each is set.",
         "properties": {
+          "audit_forwarding": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ForwardingStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where its audit forwarding stands (absent until something was tried, and on an\nintegration that does not forward)."
+          },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp",
             "description": "Creation."
@@ -19427,6 +19739,30 @@
         ],
         "type": "object"
       },
+      "LegalHold": {
+        "additionalProperties": false,
+        "description": "A legal hold: the case's evidence is exempt from retention and erasure until two\nadministrators lift it (docs/06 §8).",
+        "properties": {
+          "reason": {
+            "description": "Why.",
+            "type": "string"
+          },
+          "set_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When."
+          },
+          "set_by": {
+            "description": "Who set it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "set_by",
+          "set_at",
+          "reason"
+        ],
+        "type": "object"
+      },
       "Licence": {
         "additionalProperties": false,
         "description": "A licence of a product image.",
@@ -21257,6 +21593,20 @@
         ],
         "type": "object"
       },
+      "NewLegalHold": {
+        "additionalProperties": false,
+        "description": "The body of `holdCase`.",
+        "properties": {
+          "reason": {
+            "description": "Why the evidence must be kept (1–1000 characters).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
       "NewMeasurement": {
         "additionalProperties": false,
         "description": "Asking the lab to measure a version.",
@@ -21984,6 +22334,25 @@
             "description": "Last report."
           }
         },
+        "type": "object"
+      },
+      "NotCovered": {
+        "additionalProperties": false,
+        "description": "Data that retention does not act on.",
+        "properties": {
+          "reason": {
+            "description": "Why, and what that means.",
+            "type": "string"
+          },
+          "what": {
+            "description": "The data: `captures` (session recordings).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "what",
+          "reason"
+        ],
         "type": "object"
       },
       "NoteId": {
@@ -25895,6 +26264,24 @@
         ],
         "type": "object"
       },
+      "RequestVariant": {
+        "description": "The value of a field that selects the refused requests of an operation.",
+        "properties": {
+          "field": {
+            "description": "Parameter or body member, dotted (`action`, `kind`, `change.kind`).",
+            "type": "string"
+          },
+          "value": {
+            "description": "Its value; `non_empty` stands for a list with something in it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "value"
+        ],
+        "type": "object"
+      },
       "ResealReport": {
         "description": "What a re-seal did.",
         "properties": {
@@ -26064,12 +26451,59 @@
         ],
         "type": "object"
       },
+      "RetentionCounts": {
+        "additionalProperties": false,
+        "description": "What expiry deletes, or would delete.",
+        "properties": {
+          "captures": {
+            "description": "Packet captures.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "credential_records": {
+            "description": "Attempted-credential rows.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "events": {
+            "description": "Events.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "more": {
+            "default": false,
+            "description": "A per-run limit stopped before all of them.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "events",
+          "credential_records",
+          "captures"
+        ],
+        "type": "object"
+      },
       "RetentionFloors": {
         "additionalProperties": false,
-        "description": "Floors below which a retention change takes two people (docs/06 §8).",
+        "description": "Floors below which a retention change takes two people.\n\nFrom docs/06 §8: events 90 days hot and 13 months in all, events of internal decoys \"as\nevents\" (13 months), attempted credentials 90 days, packet captures 30 days. The plan gives\nno period for the per-source roll-ups, the aggregates, the staging objects and the legal\nperiod of closed cases: their floor is the default in force when nothing is set.",
         "properties": {
+          "aggregates_days": {
+            "description": "Aggregates, days.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "captures_days": {
             "description": "Packet captures, days.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "case_legal_days": {
+            "description": "The legal period of closed cases, days.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -26091,13 +26525,99 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "internal_events_days": {
+            "description": "Events of internal decoys, days.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_rollup_days": {
+            "description": "Per-source roll-ups, days.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "staging_days": {
+            "description": "Staging objects, days.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
           "events_hot_days",
           "events_total_days",
           "credentials_days",
-          "captures_days"
+          "captures_days",
+          "internal_events_days",
+          "source_rollup_days",
+          "aggregates_days",
+          "staging_days",
+          "case_legal_days"
+        ],
+        "type": "object"
+      },
+      "RetentionPassView": {
+        "additionalProperties": false,
+        "description": "One expiry pass.",
+        "properties": {
+          "counted_only": {
+            "description": "Nothing was deleted: the counts are what would be. The first pass of a deployment, and\nthe first one after a period got shorter, only count; deletion starts one interval\nlater.",
+            "type": "boolean"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/RetentionCounts",
+            "description": "What it deleted, or counted."
+          },
+          "finished_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When it finished."
+          },
+          "held": {
+            "description": "Whether events that cases refer to were spared.",
+            "type": "boolean"
+          },
+          "problems": {
+            "description": "What it could not do.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "finished_at",
+          "counted_only",
+          "counts",
+          "held",
+          "problems"
+        ],
+        "type": "object"
+      },
+      "RetentionPreview": {
+        "additionalProperties": false,
+        "description": "What settings would delete.",
+        "properties": {
+          "not_covered": {
+            "description": "What the periods do not reach: none of it is in `would_delete`.",
+            "items": {
+              "$ref": "#/components/schemas/NotCovered"
+            },
+            "type": "array"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/RetentionSettings",
+            "description": "The settings counted: those in force, with the periods of the request."
+          },
+          "would_delete": {
+            "$ref": "#/components/schemas/RetentionCounts",
+            "description": "What a pass under them would delete now."
+          }
+        },
+        "required": [
+          "settings",
+          "would_delete"
         ],
         "type": "object"
       },
@@ -26121,7 +26641,14 @@
             "type": "integer"
           },
           "captures_days": {
-            "description": "Packet captures of unflagged sessions, days.",
+            "description": "Packet captures of unflagged sessions, days. **Without effect** while `not_covered` of\nthe retention view names `captures`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "case_legal_days": {
+            "default": 395,
+            "description": "The legal period: evidence of a closed case is kept this long after the closure, days.\nA case records its date when it is closed.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -26217,7 +26744,7 @@
             "description": "Approval of the last change, when it took two people."
           },
           "enforced": {
-            "description": "Whether this server applies them to the stores. When it does not, the stores keep what\ntheir own configuration says, and changes answer `not_configured`.",
+            "description": "Whether these settings are being carried out: no store has a rule that deletes by\nitself, the rules that move data and clear leftovers read back as these settings, and\nthe last expiry pass deleted under them (it did not only count), recently, with nothing\nleft over and no problem. Also `false` on a server that does not apply retention, where\nchanges answer `not_configured`.",
             "type": "boolean"
           },
           "etag": {
@@ -26227,6 +26754,24 @@
           "floors": {
             "$ref": "#/components/schemas/RetentionFloors",
             "description": "Floors below which a change takes two people."
+          },
+          "last_pass": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RetentionPassView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last expiry pass of the stores, when one ran."
+          },
+          "not_covered": {
+            "description": "What the periods, legal holds and erasure do not reach. Absent when they reach all.",
+            "items": {
+              "$ref": "#/components/schemas/NotCovered"
+            },
+            "type": "array"
           },
           "revision": {
             "description": "Revision (0 until first changed).",
@@ -41601,6 +42146,252 @@
         "x-rsh-implemented": true
       }
     },
+    "/api/v1/admin/integrations/{id}/audit-forwarding/reset": {
+      "post": {
+        "description": "A destination is stopped when the log no longer continues what was sent to it (a restore, a cut, a rewrite): see `audit_forwarding` on the integration. A reset sends every record of the log as it is stored now, so the receiver sees what changed. Where the stored log itself does not continue (`broken_at`), `accept_break_at` sends that record and what follows, marked `chain_break`.\n\nRequires `admin.manage` (admin).",
+        "operationId": "resetAuditForwarding",
+        "parameters": [
+          {
+            "description": "Integration identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/IntegrationId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "reason": "restored from last night's backup"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/AuditForwardingReset"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrationView"
+                }
+              }
+            },
+            "description": "The integration.",
+            "headers": {
+              "ETag": {
+                "description": "Entity tag of the returned revision; send it in If-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not implemented: `not_configured`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Send the audit log to a destination again, from its first record",
+        "tags": [
+          "admin"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "not_configured",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
     "/api/v1/admin/licences": {
       "get": {
         "description": "Requires `admin.manage` (admin).",
@@ -43286,6 +44077,240 @@
         "x-rsh-implemented": true
       }
     },
+    "/api/v1/admin/retention/preview": {
+      "get": {
+        "description": "Nothing is changed or deleted. Periods left out are those in force. To be read before a period is shortened: the next expiry pass after the change deletes that much.\n\nRequires `admin.manage` (admin).",
+        "operationId": "previewRetention",
+        "parameters": [
+          {
+            "description": "Packet captures, days.",
+            "in": "query",
+            "name": "captures_days",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "The legal period of closed cases, days.",
+            "in": "query",
+            "name": "case_legal_days",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Attempted credentials, days.",
+            "in": "query",
+            "name": "credentials_days",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Events kept in all, days.",
+            "in": "query",
+            "name": "events_total_days",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Events of internal decoys, days.",
+            "in": "query",
+            "name": "internal_events_days",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionPreview"
+                }
+              }
+            },
+            "description": "The counts."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not implemented: `not_configured`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Count what retention settings would delete now",
+        "tags": [
+          "admin"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "not_configured",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
     "/api/v1/admin/rollups/rebuild": {
       "post": {
         "description": "Recomputes every roll-up (overview, per source, per credential, per user name, per vulnerability, per session) over the UTC days covering `from` to `to`, at most 31 days. Use it after re-delivered events (the views count them twice until a rebuild) or when a roll-up was added after the events. The audit record is written before the store is asked.\n\nRequires `admin.manage` (admin).",
@@ -44774,6 +45799,16 @@
             },
             "description": "Not found: `not_found`."
           },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
           "412": {
             "content": {
               "application/problem+json": {
@@ -44920,6 +45955,7 @@
           "token_expired",
           "forbidden",
           "not_found",
+          "conflict",
           "precondition_failed",
           "precondition_required",
           "rate_limited",
@@ -46387,7 +47423,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Validates the change against the object's current revision and files a pending request. People only (API keys cannot request). The permission depends on the kind, and both persons must hold it: `decoys.expose` for `decoy.exposure` and `killswitch.release`; `policy.change` for `decoy.egress_policy` and `decoy.twin_policy`; `credentials.cleartext` for `credentials.validity_check`; `evidence.download` for `artifact.sharing`; `deception.manage` for `profile.gate_override`; `feeds.publish` for `feed.external_publication`; `intel.write` for `intel.disclosure`; `admin.manage` for `admin.sso_change`, `admin.retention_below_floor` and `admin.audit_forwarding_off`. `x-rsh-access` lists them all; holding one that is not the kind's own is refused with `forbidden`.\n\nRequires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver), `credentials.cleartext` (intel with a named grant, admin with a named grant), `evidence.download` (analyst, intel, detection, deception, admin), `deception.manage` (deception, admin), `feeds.publish` (analyst, intel, admin), `intel.write` (intel, admin), `admin.manage` (admin); refined by the request.",
+        "description": "Validates the change against the object's current revision and files a pending request. People only (API keys cannot request). The permission depends on the kind, and both persons must hold it: `decoys.expose` for `decoy.exposure` and `killswitch.release`; `policy.change` for `decoy.egress_policy` and `decoy.twin_policy`; `credentials.cleartext` for `credentials.validity_check`; `evidence.download` for `artifact.sharing`; `deception.manage` for `profile.gate_override`; `feeds.publish` for `feed.external_publication`; `intel.write` for `intel.disclosure`; `admin.manage` for `admin.sso_change`, `admin.retention_below_floor`, `admin.legal_hold_release` and `admin.audit_forwarding_off`. `x-rsh-access` lists them all; holding one that is not the kind's own is refused with `forbidden`.\n\nRequires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver), `credentials.cleartext` (intel with a named grant, admin with a named grant), `evidence.download` (analyst, intel, detection, deception, admin), `deception.manage` (deception, admin), `feeds.publish` (analyst, intel, admin), `intel.write` (intel, admin), `admin.manage` (admin); refined by the request.",
         "operationId": "createApproval",
         "requestBody": {
           "content": {
@@ -50257,6 +51293,139 @@
         "x-rsh-implemented": true
       }
     },
+    "/api/v1/capabilities": {
+      "get": {
+        "description": "Any authenticated person or API key.",
+        "operationId": "listCapabilities",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapabilityList"
+                }
+              }
+            },
+            "description": "Every capability and the operations that need it."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "List what this server has configured",
+        "tags": [
+          "capabilities"
+        ],
+        "x-rsh-access": {
+          "kind": "authenticated",
+          "permissions": []
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
     "/api/v1/cases": {
       "get": {
         "description": "Requires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
@@ -51839,7 +53008,7 @@
     },
     "/api/v1/cases/{id}/items": {
       "post": {
-        "description": "Alerts and sessions must exist; artifacts are named by `art_…` or by SHA-256, token trips by `trp_…`. The same object is attached once. A closed case takes no item.\n\nRequires `cases.write` (analyst, intel, detection, admin).",
+        "description": "Alerts and sessions must exist; artifacts are named by their SHA-256 (or the `art_` id of a stored file event, kept as its SHA-256), token trips by `trp_…`. The same object is attached once. A closed case takes no item.\n\nRequires `cases.write` (analyst, intel, detection, admin).",
         "operationId": "addCaseItem",
         "parameters": [
           {
@@ -52058,6 +53227,252 @@
           "rate_limited",
           "internal",
           "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/cases/{id}/legal-hold": {
+      "post": {
+        "description": "What the case refers to (events, stored objects, captures) is exempt from retention and erasure until the hold is lifted. Lifting takes two people: request an admin change of kind `legal_hold_release`. Repeating the request on a held case marks the stored objects again.\n\nRequires `admin.manage` (admin).",
+        "operationId": "holdCase",
+        "parameters": [
+          {
+            "description": "Case identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/CaseId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "reason": "Police complaint: keep until the ruling."
+              },
+              "schema": {
+                "$ref": "#/components/schemas/NewLegalHold"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaseView"
+                }
+              }
+            },
+            "description": "The case, held.",
+            "headers": {
+              "ETag": {
+                "description": "Entity tag of the returned revision; send it in If-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not implemented: `not_configured`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Set a legal hold on a case",
+        "tags": [
+          "cases"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "not_configured",
           "unavailable",
           "audit_unavailable",
           "overloaded",
@@ -99851,6 +101266,11 @@
       "description": "**AI assistant tools** — Read-only, compact answers for an AI assistant: session search, address lookup, exploit activity, actor activity.",
       "name": "assist",
       "x-rsh-status": "complete"
+    },
+    {
+      "description": "**Capabilities** — What this deployment can do: each capability that can answer `501 not_configured`, and the operations concerned.",
+      "name": "capabilities",
+      "x-rsh-status": "framework"
     }
   ],
   "webhooks": {
@@ -100292,6 +101712,21 @@
         ]
       }
     }
+  },
+  "x-rsh-approval-permissions": {
+    "admin.audit_forwarding_off": "admin.manage",
+    "admin.legal_hold_release": "admin.manage",
+    "admin.retention_below_floor": "admin.manage",
+    "admin.sso_change": "admin.manage",
+    "artifact.sharing": "evidence.download",
+    "credentials.validity_check": "credentials.cleartext",
+    "decoy.egress_policy": "policy.change",
+    "decoy.exposure": "decoys.expose",
+    "decoy.twin_policy": "policy.change",
+    "feed.external_publication": "feeds.publish",
+    "intel.disclosure": "intel.write",
+    "killswitch.release": "decoys.expose",
+    "profile.gate_override": "deception.manage"
   },
   "x-rsh-role-matrix": [
     {

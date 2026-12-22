@@ -20,7 +20,9 @@ use std::sync::Arc;
 
 use rsh_base::BoxFuture;
 use rsh_core::event::SealedSecret;
-use rsh_credintel::reveal::{ExternalAuthorization, OpenerConfig, RevealError, SealOpener, StoredSeal};
+use rsh_credintel::reveal::{
+    ExternalAuthorization, OpenerConfig, RevealError, SealOpener, StoredSeal,
+};
 use rsh_credintel::{CryptoError, InMemoryKeyProvider, KeyId, KeyProvider};
 use serde::Deserialize;
 use serde_json::Value;
@@ -149,8 +151,9 @@ impl CredintelOpener {
             .rposition(|l| l.current)
             .unwrap_or(doc.encryption.len().saturating_sub(1));
         for (i, l) in doc.encryption.iter().enumerate() {
-            let bytes = hex::decode(l.key_hex.trim())
-                .map_err(|_| format!("credential keys {shown}: key `{}` is not hexadecimal", l.id))?;
+            let bytes = hex::decode(l.key_hex.trim()).map_err(|_| {
+                format!("credential keys {shown}: key `{}` is not hexadecimal", l.id)
+            })?;
             let key = <[u8; 32]>::try_from(bytes.as_slice())
                 .map_err(|_| format!("credential keys {shown}: key `{}` is not 32 bytes", l.id))?;
             keys.add_encryption_key(KeyId::new(l.id.clone()), key, i == current);

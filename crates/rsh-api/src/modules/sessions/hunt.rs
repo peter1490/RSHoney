@@ -28,8 +28,8 @@ use crate::contract::Op;
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
 use crate::macros::api_enum;
 use crate::modules::artifacts::model::ArtifactCatalog;
-use crate::modules::credentials::directory::DirectoryIndex;
 use crate::modules::credentials::CredentialStore;
+use crate::modules::credentials::directory::DirectoryIndex;
 
 /// Most values of one kind put in a query.
 pub const MAX_HUNT_VALUES: usize = 200;
@@ -254,7 +254,13 @@ fn clause(c: &Clause<'_>, or: &str) -> String {
     }
 }
 
-fn build_text(who: &[Clause<'_>], wher: &[Clause<'_>], and: &str, or: &str, time: String) -> String {
+fn build_text(
+    who: &[Clause<'_>],
+    wher: &[Clause<'_>],
+    and: &str,
+    or: &str,
+    time: String,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !who.is_empty() {
         parts.push(
@@ -270,7 +276,11 @@ fn build_text(who: &[Clause<'_>], wher: &[Clause<'_>], and: &str, or: &str, time
             .map(|c| clause(c, or))
             .collect::<Vec<_>>()
             .join(&format!(" {or} "));
-        parts.push(if wher.len() > 1 { format!("({any})") } else { any });
+        parts.push(if wher.len() > 1 {
+            format!("({any})")
+        } else {
+            any
+        });
     }
     parts.push(time);
     parts.join(&format!(" {and} "))
@@ -303,7 +313,13 @@ const HASH_FIELDS: &[&str] = &[
 ];
 
 /// The queries of `raw` over `[from, to)`.
-fn queries(title: String, subject: HuntSubject, from: Timestamp, to: Timestamp, raw: &Raw) -> HuntQuery {
+fn queries(
+    title: String,
+    subject: HuntSubject,
+    from: Timestamp,
+    to: Timestamp,
+    raw: &Raw,
+) -> HuntQuery {
     let (sources, o1) = clean(&raw.sources);
     let (accounts, o2) = clean(&raw.accounts);
     let (destination_addresses, o3) = clean(&raw.destination_addresses);
@@ -477,16 +493,23 @@ fn window(
             .unwrap_or(first_seen)
     });
     if from >= to {
-        return Err(ApiError::new(ErrorCode::InvalidParameter)
-            .field(FieldProblem::new(Location::Query, "from", "must be before `to`")));
+        return Err(
+            ApiError::new(ErrorCode::InvalidParameter).field(FieldProblem::new(
+                Location::Query,
+                "from",
+                "must be before `to`",
+            )),
+        );
     }
     let max = DAY.saturating_mul(u32::try_from(MAX_HUNT_DAYS).unwrap_or(366));
     if from.checked_add(max).is_some_and(|limit| to > limit) {
-        return Err(ApiError::new(ErrorCode::InvalidParameter).field(FieldProblem::new(
-            Location::Query,
-            "from",
-            format!("the window is at most {MAX_HUNT_DAYS} days"),
-        )));
+        return Err(
+            ApiError::new(ErrorCode::InvalidParameter).field(FieldProblem::new(
+                Location::Query,
+                "from",
+                format!("the window is at most {MAX_HUNT_DAYS} days"),
+            )),
+        );
     }
     Ok((from, to))
 }
@@ -517,7 +540,11 @@ async fn session_hunt(ctx: &Ctx, p: &HuntParams, id: SessionId) -> Result<HuntQu
     ))
 }
 
-async fn artifact_hunt(ctx: &Ctx, p: &HuntParams, sha: Sha256Digest) -> Result<HuntQuery, ApiError> {
+async fn artifact_hunt(
+    ctx: &Ctx,
+    p: &HuntParams,
+    sha: Sha256Digest,
+) -> Result<HuntQuery, ApiError> {
     let stored = ctx
         .port::<dyn ArtifactCatalog>()?
         .get(&sha)
@@ -578,11 +605,13 @@ async fn artifact_hunt(ctx: &Ctx, p: &HuntParams, sha: Sha256Digest) -> Result<H
 
 async fn directory_hunt(ctx: &Ctx, p: &HuntParams, id: &str) -> Result<HuntQuery, ApiError> {
     if id.is_empty() || id.len() > 128 {
-        return Err(ApiError::new(ErrorCode::InvalidParameter).field(FieldProblem::new(
-            Location::Query,
-            "directory_match",
-            "1 to 128 characters",
-        )));
+        return Err(
+            ApiError::new(ErrorCode::InvalidParameter).field(FieldProblem::new(
+                Location::Query,
+                "directory_match",
+                "1 to 128 characters",
+            )),
+        );
     }
     let store = ctx.port::<dyn CredentialStore>()?;
     let index = ctx.port::<dyn DirectoryIndex>()?;
@@ -622,11 +651,13 @@ async fn build(ctx: Ctx, ApiQuery(p): ApiQuery<HuntParams>) -> Result<Json<HuntQ
         + usize::from(p.artifact.is_some())
         + usize::from(p.directory_match.is_some());
     if named != 1 {
-        return Err(ApiError::new(ErrorCode::InvalidParameter).field(FieldProblem::new(
-            Location::Query,
-            "session",
-            "name exactly one of `session`, `artifact`, `directory_match`",
-        )));
+        return Err(
+            ApiError::new(ErrorCode::InvalidParameter).field(FieldProblem::new(
+                Location::Query,
+                "session",
+                "name exactly one of `session`, `artifact`, `directory_match`",
+            )),
+        );
     }
     let q = match (&p.session, &p.artifact, &p.directory_match) {
         (Some(id), _, _) => session_hunt(&ctx, &p, *id).await?,

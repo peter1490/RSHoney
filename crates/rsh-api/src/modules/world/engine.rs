@@ -215,7 +215,8 @@ impl Inner {
             .await;
             return;
         }
-        self.finish(&key, |j| j.state = ContentJobState::Running).await;
+        self.finish(&key, |j| j.state = ContentJobState::Running)
+            .await;
         let me = self.clone();
         let refresh_to = job.refresh_to;
         let spec = def.value.spec.clone();
@@ -409,19 +410,17 @@ impl WorldChecker for WorldEngine {
         Box::pin(async move {
             let inner = self.inner.clone();
             let def = world.clone();
-            let mut out = tokio::task::spawn_blocking(move || {
-                match inner.build(&def, None) {
-                    Ok(w) => rsh_world::check(&w, &inner.options())
-                        .iter()
-                        .map(finding)
-                        .collect(),
-                    Err(e) => vec![WorldFinding {
-                        rule: "generation_failed".into(),
-                        severity: WorldSeverity::Error,
-                        path: "definition".into(),
-                        message: crate::error::clip(&e, 1000),
-                    }],
-                }
+            let mut out = tokio::task::spawn_blocking(move || match inner.build(&def, None) {
+                Ok(w) => rsh_world::check(&w, &inner.options())
+                    .iter()
+                    .map(finding)
+                    .collect(),
+                Err(e) => vec![WorldFinding {
+                    rule: "generation_failed".into(),
+                    severity: WorldSeverity::Error,
+                    path: "definition".into(),
+                    message: crate::error::clip(&e, 1000),
+                }],
             })
             .await
             .map_err(|_| ApiError::unavailable().detail("the world checker stopped"))?;

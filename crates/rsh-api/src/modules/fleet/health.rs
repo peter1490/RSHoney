@@ -84,6 +84,10 @@ pub struct TelemetrySnapshot {
     /// Per node.
     #[serde(default)]
     pub nodes: BTreeMap<String, NodeTelemetry>,
+    /// The source cannot know which desired-state generation a node applied: no node is then
+    /// judged behind.
+    #[serde(default)]
+    pub applied_generation_unreported: bool,
 }
 
 /// Source of fleet telemetry.
@@ -718,6 +722,15 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
         });
     }
     let mut nodes = Vec::new();
+    // Judged against the published generation only where nodes report what they applied.
+    let expected = published.filter(|_| !snap.applied_generation_unreported);
+    let judge = |declared: NodeState, t: Option<&NodeTelemetry>| {
+        let (status, mut reasons) = node_status(declared, t, expected, &policy, now);
+        if published.is_some() && expected.is_none() && status == NodeHealthStatus::Ok {
+            reasons.push("applied desired-state generation not reported".to_owned());
+        }
+        (status, reasons)
+    };
     for (_, v) in repo_of::<Sensor>(&ctx)?.scan(SCAN).await? {
         let s = v.value.spec;
         if s.state == NodeState::Retired {
@@ -725,7 +738,7 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
         }
         let id = s.id.to_string();
         let t = snap.nodes.get(&id);
-        let (status, reasons) = node_status(s.state, t, published, &policy, now);
+        let (status, reasons) = judge(s.state, t);
         nodes.push(NodeHealth {
             kind: NodeKind::Sensor,
             id,
@@ -754,10 +767,12 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             continue;
         }
         let t = snap.nodes.get(&n.name);
-        let (status, reasons) = node_status(n.state, t, published, &policy, now);
+        let (status, reasons) = node_status(n.state, t, expected, &policy, now);
         let content = reported.remove(&n.name);
         let age = content.as_ref().map(|c| {
-            let age = now.unix_seconds().saturating_sub(c.reported_at.unix_seconds());
+            let age = now
+                .unix_seconds()
+                .saturating_sub(c.reported_at.unix_seconds());
             u64::try_from(age).unwrap_or(0)
         });
         let report = content.as_ref().map(|c| &c.report);
@@ -766,6 +781,14 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             None => Vec::new(),
         };
         let (mut status, mut reasons) = with_content(status, reasons, report, age, other);
+        // A content report says which generation the node holds; without one, nothing does.
+        if published.is_some()
+            && expected.is_none()
+            && content.is_none()
+            && status == NodeHealthStatus::Ok
+        {
+            reasons.push("applied desired-state generation not reported".to_owned());
+        }
         // What the node said of its kill list, while that says something about now, and what
         // the control plane itself could not give it.
         let kill = kills
@@ -773,16 +796,25 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             .filter(|k| {
                 now.unix_seconds() - k.reported_at.unix_seconds() < CONTENT_STALE_SECONDS as i64
             })
-            .and_then(|k| kill_list_reason(&k.status));
+            .and_then(|k| {
+                let plain = || {
+                    (k.status != "applied")
+                        .then(|| format!("kill list {}", crate::error::clip(&k.status, 100)))
+                };
+                kill_list_reason(&k.status)
+                    .map(str::to_owned)
+                    .or_else(plain)
+            });
         let unbuilt = publication
             .as_ref()
             .is_some_and(|p| p.stale_catalogues.contains(&n.name))
-            .then_some(
+            .then(|| {
                 "its catalogue could not be built: it keeps the previous one. See the API's log; \
-                 it is tried again",
-            );
+                 it is tried again"
+                    .to_owned()
+            });
         for why in kill.into_iter().chain(unbuilt) {
-            reasons.push(why.to_owned());
+            reasons.push(why);
             if matches!(status, NodeHealthStatus::Ok | NodeHealthStatus::Unknown) {
                 status = NodeHealthStatus::Lagging;
             }
@@ -808,14 +840,19 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             leaving: false,
         });
     }
-    let stale = i64::try_from(policy.node_stale_after_minutes.saturating_mul(60))
-        .unwrap_or(i64::MAX);
+    let stale =
+        i64::try_from(policy.node_stale_after_minutes.saturating_mul(60)).unwrap_or(i64::MAX);
     let mut going: Vec<(leaving::Leaving, bool)> = leaving::standing(&ctx)
         .await?
         .into_iter()
         .map(|l| (l, true))
         .collect();
-    going.extend(leaving::unrecorded(&ctx).await?.into_iter().map(|l| (l, false)));
+    going.extend(
+        leaving::unrecorded(&ctx)
+            .await?
+            .into_iter()
+            .map(|l| (l, false)),
+    );
     for ((_, v), recorded) in going {
         let l = v.value;
         let mut reasons = leaving::waiting_for(&ctx, &l).await?;
@@ -833,7 +870,9 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             .max(l.kill.as_ref().map(|k| k.reported_at));
         let silent = heard.is_none_or(|h| now.unix_seconds() - h.unix_seconds() >= stale);
         let age = l.content.as_ref().map(|c| {
-            let age = now.unix_seconds().saturating_sub(c.reported_at.unix_seconds());
+            let age = now
+                .unix_seconds()
+                .saturating_sub(c.reported_at.unix_seconds());
             u64::try_from(age).unwrap_or(0)
         });
         nodes.push(NodeHealth {

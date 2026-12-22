@@ -40,9 +40,8 @@ pub use apply::DRIFT_RULE;
 use self::model::{
     ArtifactAnswer, ArtifactUpload, ClaimAnswer, ClaimRequest, CorporaPublished, CorpusPublication,
     CreatedLabWorker, DriftSummary, InputRequest, LabBytes, LabCorpus, LabJobKind, LabJobSpec,
-    LabJobView, LabPresence, LabQueueJob, LabQueueState, LabReport, LabSessionRecord,
-    LabWorkerKey, LabWorkerView,
-    LeaseAnswer, LeaseRequest, MAX_ARTIFACT_BYTES, MAX_INPUT_BYTES, MeasureKind,
+    LabJobView, LabPresence, LabQueueJob, LabQueueState, LabReport, LabSessionRecord, LabWorkerKey,
+    LabWorkerView, LeaseAnswer, LeaseRequest, MAX_ARTIFACT_BYTES, MAX_INPUT_BYTES, MeasureKind,
     MeasurementAccepted, NewLabWorker, NewMeasurement, ResultAnswer, ResultRequest, WaitingAnswer,
 };
 use self::queue::{LabDoneJob, LabQueue, LabSlot, Swept};
@@ -708,10 +707,7 @@ async fn create_worker(
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
-async fn revoke_worker(
-    ctx: Ctx,
-    ApiPath(id): ApiPath<LabWorkerId>,
-) -> Result<Response, ApiError> {
+async fn revoke_worker(ctx: Ctx, ApiPath(id): ApiPath<LabWorkerId>) -> Result<Response, ApiError> {
     let keys = repo::<LabWorkerKey>(&ctx)?;
     let cur = keys
         .get(&id.to_string())
@@ -759,10 +755,7 @@ async fn list_jobs(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError
     ctx.list(req, Arc::new(source)).await
 }
 
-async fn cancel_job(
-    ctx: Ctx,
-    ApiPath(id): ApiPath<LabReplayId>,
-) -> Result<Response, ApiError> {
+async fn cancel_job(ctx: Ctx, ApiPath(id): ApiPath<LabReplayId>) -> Result<Response, ApiError> {
     let q = queue(&ctx)?;
     let job = q
         .get(id)
@@ -1190,7 +1183,10 @@ async fn publish_corpora(
                 .as_deref()
                 .is_some_and(|l| !matches!(l, "ok" | "warnings" | "errors"))
         {
-            return Err(ApiError::invalid_field(field, "not a probe set description"));
+            return Err(ApiError::invalid_field(
+                field,
+                "not a probe set description",
+            ));
         }
     }
     let repo = repo::<CorpusSet>(&ctx)?;
@@ -1298,7 +1294,11 @@ async fn delete_corpus(
         return Err(ApiError::new(ErrorCode::InUse)
             .detail("a queued or running measurement uses it: wait for it, or cancel it"));
     }
-    let versions: Vec<&str> = found.iter().take(MAX_CORPORA).map(|(k, _)| k.as_str()).collect();
+    let versions: Vec<&str> = found
+        .iter()
+        .take(MAX_CORPORA)
+        .map(|(k, _)| k.as_str())
+        .collect();
     ctx.audit(
         AuditEvent::object("corpus_set", &set)
             .action("profiles.corpus.delete")

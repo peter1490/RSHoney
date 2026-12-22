@@ -164,6 +164,23 @@ impl StateAuditLog {
         self.shared.set_audit_failing(v);
     }
 
+    /// At most `limit` chain records after sequence number `seq`, oldest first.
+    pub(crate) async fn records_after(
+        &self,
+        seq: i64,
+        limit: u32,
+    ) -> Result<Vec<rsh_store::state::AuditRecord>, AuditError> {
+        self.shared
+            .state
+            .audit_records(seq, limit)
+            .await
+            .map_err(audit_err)
+    }
+
+    pub(crate) fn env(&self) -> &dyn rsh_base::Env {
+        self.shared.env.as_ref()
+    }
+
     async fn exists(&self, seq: i64) -> Result<bool, rsh_store::StoreError> {
         if seq < 1 {
             return Ok(true);

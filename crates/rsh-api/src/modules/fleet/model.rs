@@ -194,8 +194,7 @@ impl Resource for FarmNode {
         });
         &SET
     }
-    const WRITE_NOTE: &'static str =
-        "A change of `state` is published at once. Retiring or deleting a node whose \
+    const WRITE_NOTE: &'static str = "A change of `state` is published at once. Retiring or deleting a node whose \
          credential was used makes it leave: it is told `down`, keeps receiving the kill list, \
          and is revoked once it reports that it stopped. Its other credentials are revoked \
          before the change. A node that never answers keeps its credential until it expires or \

@@ -19,10 +19,10 @@ use std::sync::Arc;
 use axum::Json;
 use axum::response::{IntoResponse, Response};
 use http::{HeaderMap, HeaderValue, StatusCode, header};
+use rsh_core::fleet::catalogue::NodeReport;
 use rsh_core::fleet::{
     Decoy, EgressPolicy, FarmNode, LifecycleState, Sensor, TwinPoolSpec, TwinQualificationPolicy,
 };
-use rsh_core::fleet::catalogue::NodeReport;
 use rsh_core::persona::Persona;
 use rsh_core::{Sha256Digest, Timestamp};
 use schemars::JsonSchema;
@@ -40,19 +40,19 @@ use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, RecordMeta, etag};
 use crate::ids::{KillSwitchId, NodeCredentialId};
 use crate::list::{FieldSet, ListSpec, NoParams};
-use crate::modules::world;
 use crate::modules::shared::{
     Resource, Stored, View, create_resource, crud, delete_resource, get_resource, list_resources,
     load, replace_resource, replace_stored, repo_of, repo_source, view,
 };
+use crate::modules::world;
 use crate::store::{Repository, StoreError, Versioned};
+use exposure::DecoyWritten;
+use holds::Holds;
+use model::FarmLeaving;
 use model::{
     InternalRanges, KeepPaused, KillSwitch, KillSwitchNotifier, LocalSigner, MemoryNotifier,
     NodeKillReport, PendingPublication, ProfileVersion, Published, Signer, kill_switch_fields,
 };
-use exposure::DecoyWritten;
-use model::FarmLeaving;
-use holds::Holds;
 use state::{EngageKillSwitch, FleetFinding, PENDING_COLLECTION, PublicationSummary};
 
 /// Module description.
@@ -288,15 +288,11 @@ fn campaign_template_routes(r: &mut Registrar) {
         templates::create,
     );
     r.add(
-        Op::get(
-            "/api/v1/fleet/templates/{id}",
-            "getCampaignTemplate",
-            READ,
-        )
-        .summary("Get a campaign template")
-        .path_param::<String>("id", tid)
-        .ok::<templates::CampaignTemplate>(200, "The template.")
-        .etag(),
+        Op::get("/api/v1/fleet/templates/{id}", "getCampaignTemplate", READ)
+            .summary("Get a campaign template")
+            .path_param::<String>("id", tid)
+            .ok::<templates::CampaignTemplate>(200, "The template.")
+            .etag(),
         templates::get,
     );
     r.add(
@@ -448,9 +444,7 @@ fn sensor_routes(r: &mut Registrar) {
     r.add(
         Op::post("/api/v1/sensors", "createSensor", DEPLOY)
             .summary("Register a sensor")
-            .describe(
-                "A tunnel key or address that an engaged kill switch holds is refused.",
-            )
+            .describe("A tunnel key or address that an engaged kill switch holds is refused.")
             .body::<mirror::Sensor>()
             .ok::<View<mirror::Sensor>>(201, "Created.")
             .etag()
@@ -547,7 +541,11 @@ async fn publish_sensors(ctx: &Ctx) -> (Option<PublicationSummary>, Option<Strin
         .err()
         .map(|e| format!("kill list: {e}"));
     let (publication, desired) = exposure::publish(ctx).await;
-    let error = list.into_iter().chain(desired).collect::<Vec<_>>().join("; ");
+    let error = list
+        .into_iter()
+        .chain(desired)
+        .collect::<Vec<_>>()
+        .join("; ");
     (publication, (!error.is_empty()).then_some(error))
 }
 
@@ -1179,9 +1177,8 @@ async fn rotate_credential(
             .detail("the node was removed and is being told to stop; revoke the credential"));
     }
     if old.revoked_at.is_some() || now >= old.expires_at || old.replaced_by.is_some() {
-        return Err(ApiError::new(ErrorCode::Conflict).detail(
-            "only a live credential that was not rotated yet rotates; issue a new one",
-        ));
+        return Err(ApiError::new(ErrorCode::Conflict)
+            .detail("only a live credential that was not rotated yet rotates; issue a new one"));
     }
     let overlap = body
         .overlap_seconds
@@ -1226,7 +1223,9 @@ async fn rotate_credential(
     ctx.audit_write(
         AuditEvent::object("node_credential", new_id)
             .action("node_credential.rotate")
-            .detail(json!({"node": rec.node.label(), "replaces": id, "expires_at": rec.expires_at})),
+            .detail(
+                json!({"node": rec.node.label(), "replaces": id, "expires_at": rec.expires_at}),
+            ),
     )
     .await?;
     let out = IssuedNodeCredential {
@@ -1744,9 +1743,9 @@ async fn pull_kill(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
             "missing",
             "unsaved",
         ]
-            .into_iter()
-            .find(|s| *s == said)
-            .unwrap_or("unknown");
+        .into_iter()
+        .find(|s| *s == said)
+        .unwrap_or("unknown");
         match &leaving {
             Some((key, _)) => {
                 if let Err(e) = leaving::note_kill(&ctx, key, generation, status).await {

@@ -330,6 +330,21 @@ impl ReportScheduler {
             .map_err(text)?
             .is_some();
         if !done {
+            // What the author held when the schedule was written is not enough: it is checked
+            // again at every run.
+            let dropped = if schedule.include_internals {
+                super::access::refuse_internals(
+                    state,
+                    &schedule.created_by,
+                    state.config().report_standing_max_age,
+                )
+                .await
+            } else {
+                None
+            };
+            if let Some(why) = dropped {
+                tracing::warn!(schedule = %key, why, "scheduled report scrubbed of internals");
+            }
             let ctx = Ctx::system(
                 state,
                 "report-scheduler",
@@ -351,9 +366,10 @@ impl ReportScheduler {
                     period: ReportPeriod { from, to: due },
                     subject: schedule.subject.clone(),
                     format: schedule.format,
-                    include_internals: schedule.include_internals,
+                    include_internals: schedule.include_internals && dropped.is_none(),
                     schedule_id: Some(schedule.id),
                     requested_by: schedule.created_by.clone(),
+                    internals_dropped: dropped,
                 },
             )
             .await
@@ -436,11 +452,12 @@ impl ReportScheduler {
             report_id: report.id,
             schedule_id,
             kind: report.kind,
+            // A report with internals is read through the API, which checks who reads it.
             title: (!report.include_internals).then(|| report.title.clone()),
             period: report.period,
             format: report.format,
             recipients,
-            output,
+            output: output.filter(|_| !report.include_internals),
         };
         match announce(state, payload, &mut progress).await {
             Ok(()) => {

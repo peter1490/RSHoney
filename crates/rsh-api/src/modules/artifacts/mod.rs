@@ -77,7 +77,10 @@ pub fn register(r: &mut Registrar) {
     r.port(|| Arc::new(DevArchiveBuilder::new(env, MAX_ARCHIVE_BYTES)) as Arc<dyn ArchiveBuilder>);
     r.repository::<ArchiveJob>("archive_job", 100_000);
     r.repository::<ShareRecord>("share_record", 100_000);
-    r.approval_executor(ApprovalKind::ArtifactSharing, Arc::new(ArtifactSharingExecutor));
+    r.approval_executor(
+        ApprovalKind::ArtifactSharing,
+        Arc::new(ArtifactSharingExecutor),
+    );
     r.port(|| Arc::new(DisabledCtiSink) as Arc<dyn CtiSink>);
     r.port(|| Arc::new(ShareSettings::default()));
     r.port(|| {
@@ -809,8 +812,9 @@ impl ApprovalExecutor for ArtifactSharingExecutor {
         Box::pin(async move {
             let sha = Sha256Digest::parse(object_id)
                 .map_err(|_| ApiError::invalid_field("object_id", "an artifact SHA-256"))?;
-            let body: ShareRequest = serde_json::from_value(change.clone())
-                .map_err(|e| ApiError::invalid_field("change", crate::error::clip(&e.to_string(), 200)))?;
+            let body: ShareRequest = serde_json::from_value(change.clone()).map_err(|e| {
+                ApiError::invalid_field("change", crate::error::clip(&e.to_string(), 200))
+            })?;
             let v = load(ctx, &sha).await?;
             let (dest, _) = share_checks(ctx, &sha, &body).await?;
             let mut normalised = body.clone();

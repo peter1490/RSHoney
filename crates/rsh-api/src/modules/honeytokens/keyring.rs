@@ -18,7 +18,7 @@ use rsh_base::{BoxFuture, Env};
 use rsh_core::Sha256Digest;
 use rsh_core::event::HoneytokenKind;
 use rsh_honeytoken::{
-    Discriminator, KeyEntry, KindClass, KindSpec, Keyring, Minter, MinterConfig, PlacementId,
+    Discriminator, KeyEntry, Keyring, KindClass, KindSpec, Minter, MinterConfig, PlacementId,
 };
 
 use super::model::{MintError, MintRequest, Minted, TokenClass, TokenDescriptor, TokenMinter};
@@ -52,14 +52,10 @@ fn api_kind(class: KindClass) -> Option<(HoneytokenKind, TokenClass)> {
         KindClass::SessionId => (HoneytokenKind::SessionCookie, TokenClass::SessionId),
         KindClass::CanaryUrl => (HoneytokenKind::Url, TokenClass::CanaryUrl),
         KindClass::CanaryDns => (HoneytokenKind::DnsName, TokenClass::CanaryDns),
-        KindClass::ConnectionString => {
-            (HoneytokenKind::ConfigSecret, TokenClass::ConnectionString)
-        }
+        KindClass::ConnectionString => (HoneytokenKind::ConfigSecret, TokenClass::ConnectionString),
         KindClass::PrivateKey => (HoneytokenKind::ConfigSecret, TokenClass::PrivateKey),
         KindClass::PreSharedKey => (HoneytokenKind::ConfigSecret, TokenClass::PreSharedKey),
-        KindClass::CommunityString => {
-            (HoneytokenKind::ConfigSecret, TokenClass::CommunityString)
-        }
+        KindClass::CommunityString => (HoneytokenKind::ConfigSecret, TokenClass::CommunityString),
         KindClass::PasswordHash => (HoneytokenKind::ConfigSecret, TokenClass::PasswordHash),
         KindClass::Custom => (HoneytokenKind::Document, TokenClass::Custom),
         KindClass::Username | KindClass::Email => return None,
@@ -88,7 +84,9 @@ impl KeyringMinter {
     pub fn new(minter: Arc<Minter>, specs: &[KindSpec], env: Arc<dyn Env>) -> Result<Self, String> {
         let mut descriptors: Vec<TokenDescriptor> = Vec::new();
         for spec in specs {
-            let kind = spec.build().map_err(|e| format!("kind {}: {e}", spec.id()))?;
+            let kind = spec
+                .build()
+                .map_err(|e| format!("kind {}: {e}", spec.id()))?;
             let Some((api, class)) = api_kind(kind.class()) else {
                 continue;
             };
@@ -118,7 +116,8 @@ impl KeyringMinter {
             .map_err(|_| format!("keyring {}: not a list of key entries", keyring.display()))?;
         let specs: Vec<KindSpec> = serde_yaml_ng::from_str(&read(kinds, "kinds")?)
             .map_err(|e| format!("kinds {}: {e}", kinds.display()))?;
-        let ring = Keyring::new(entries).map_err(|e| format!("keyring {}: {e}", keyring.display()))?;
+        let ring =
+            Keyring::new(entries).map_err(|e| format!("keyring {}: {e}", keyring.display()))?;
         let minter = Minter::from_specs(ring, &specs, MinterConfig::default())
             .map_err(|e| format!("kinds {}: {e}", kinds.display()))?;
         Self::new(Arc::new(minter), &specs, env)
@@ -228,16 +227,17 @@ mod tests {
         // A counter as well: tests run in parallel and the clock may not tell them apart.
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rsh-api-keyring-{}-{n}-{seq}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("rsh-api-keyring-{}-{n}-{seq}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let keyring = dir.join("keyring.yaml");
         let kinds = dir.join("kinds.yaml");
         std::fs::write(
             &keyring,
-            format!("- {{ id: 1, secret: \"{}\", state: active }}\n", "5a".repeat(32)),
+            format!(
+                "- {{ id: 1, secret: \"{}\", state: active }}\n",
+                "5a".repeat(32)
+            ),
         )
         .unwrap();
         std::fs::write(&kinds, KINDS).unwrap();

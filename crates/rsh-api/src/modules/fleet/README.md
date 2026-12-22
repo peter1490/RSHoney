@@ -202,7 +202,7 @@ keeps serving and gets no kill switch.
 
 | Port | Default | Production |
 |---|---|---|
-| `dyn FleetTelemetry` (snapshot per decoy and node) | `MemoryTelemetry` (empty) | metrics pipeline + burn monitor (`rsh-workers`), node reports from `rsh-sensor`/`rsh-farm` |
+| `dyn FleetTelemetry` (snapshot per decoy and node) | `MemoryTelemetry` (empty) | on the stores, `backend::fleet_telemetry` (sessions from the hourly roll-up, node kill-list reports; crate README). Public honeypot tags need a burn monitor |
 | `HealthPolicy` (thresholds) | 24 h silent, 950 ‰ scanners over ≥ 20 sessions, node stale after 10 min | deployment configuration |
 | `dyn Repository<CampaignTemplate>` | `MemoryRepository` (empty) | the state store |
 | `dyn Repository<KillSwitch>`, `Repository<Published>`, `Repository<NodeKillReport>`, `Repository<InternalRanges>`, `FleetLocks` | in memory / state store | the state store |
