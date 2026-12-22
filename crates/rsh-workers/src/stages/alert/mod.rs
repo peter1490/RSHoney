@@ -29,6 +29,7 @@
 
 mod caps;
 mod clock;
+mod console;
 pub mod persist;
 mod view;
 
@@ -46,6 +47,7 @@ use rsh_core::Severity;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::console::ConsoleFeed;
 use crate::error::WorkerError;
 use crate::idempotency::sha256;
 use crate::item::{ItemKind, WorkItem, caps as capability};
@@ -61,6 +63,7 @@ use crate::stages::sessionise::activity_time;
 
 use self::caps::{Capped, Caps, Pending};
 use self::clock::{LaneEnv, UNSET};
+use self::console::{Console, mark_lists};
 pub use self::persist::{AlertStateStore, StatePersistConfig};
 use self::persist::{Persist, PersistTally, Warm};
 
@@ -274,7 +277,8 @@ const MAX_TEXT: usize = 65_536;
 const MAX_DOCS: usize = 4096;
 
 impl AlertStageConfig {
-    fn validate(&self, pack: Option<&RulePack>) -> Result<(), String> {
+    /// `console`: rules may come from the console, after this check.
+    fn validate(&self, pack: Option<&RulePack>, console: bool) -> Result<(), String> {
         let rc = &self.rate_caps;
         if rc.window_secs == 0 || rc.window_secs > 86_400 {
             return Err("rate_caps.window_secs must be between 1 and 86400".into());
@@ -299,6 +303,7 @@ impl AlertStageConfig {
                 ));
             }
             if let Some(p) = pack
+                && !console
                 && p.rule(rule).is_none()
             {
                 return Err(format!(
@@ -323,7 +328,7 @@ impl AlertStageConfig {
                 "inputs.max_documents_per_item must be between 1 and {MAX_DOCS}"
             ));
         }
-        if self.rules_file.is_none() && self.engine_file.is_some() {
+        if self.rules_file.is_none() && self.engine_file.is_some() && !console {
             return Err("engine_file is set but rules_file is not".into());
         }
         let d = &self.digests;
@@ -344,17 +349,29 @@ fn read(path: &Path) -> Result<String, String> {
 /// What every lane shares.
 struct Shared {
     cfg: AlertStageConfig,
+    /// The file's pack (empty without `rules_file`).
     pack: RulePack,
+    /// The file's pack as written: the console's rules are merged into it.
+    file_pack: Option<Value>,
+    /// The file's engine configuration.
     engine_cfg: EngineConfig,
+    /// What the engine is built with: the file's, with room for the console's mutes.
+    lane_cfg: EngineConfig,
+    console: Option<ConsoleFeed>,
 }
+
+/// Longest console mute the engine accepts: the API bounds them
+/// (`suppression_max_lifetime`), not the file's `max_mute`, which is for the file's mutes.
+const CONSOLE_MAX_MUTE: rsh_alert::time::Millis = rsh_alert::time::Millis::days(400);
 
 /// Registration.
 pub fn registration() -> StageRegistration {
     StageRegistration::new(SPEC, |setup| {
         let cfg: AlertStageConfig = setup.parse_config()?;
         let fail = |m: String| WorkerError::setup(NAME, m);
-        let Some(rules_file) = cfg.rules_file.clone() else {
-            cfg.validate(None).map_err(fail)?;
+        let console = setup.services.get::<ConsoleFeed>();
+        if cfg.rules_file.is_none() && console.is_none() {
+            cfg.validate(None, false).map_err(fail)?;
             tracing::warn!(
                 stage = NAME,
                 "no rules_file configured: no rule is loaded, the alert stage raises nothing"
@@ -363,15 +380,24 @@ pub fn registration() -> StageRegistration {
                 Ok(Box::new(PassThrough))
             };
             return Ok(Arc::new(factory) as Arc<dyn crate::stage::LaneFactory>);
+        }
+        let (pack, file_pack) = match &cfg.rules_file {
+            Some(file) => {
+                let text = read(file).map_err(fail)?;
+                let pack = RulePack::from_yaml(&text)
+                    .map_err(|e| fail(format!("{}: {e}", file.display())))?;
+                let value = rsh_alert::rule::yaml_to_json(&text, rsh_alert::rule::MAX_PACK_BYTES)
+                    .map_err(|e| fail(format!("{}: {e}", file.display())))?;
+                (pack, Some(value))
+            }
+            None => (RulePack::default(), None),
         };
-        let pack = RulePack::from_yaml(&read(&rules_file).map_err(fail)?)
-            .map_err(|e| fail(format!("{}: {e}", rules_file.display())))?;
         let engine_cfg = match &cfg.engine_file {
             Some(p) => EngineConfig::from_yaml(&read(p).map_err(fail)?)
                 .map_err(|e| fail(format!("{}: {e}", p.display())))?,
             None => EngineConfig::default(),
         };
-        cfg.validate(Some(&pack)).map_err(fail)?;
+        cfg.validate(Some(&pack), console.is_some()).map_err(fail)?;
         // Builds an engine once: mutes, windows, suppression lists and destinations are
         // checked here, so `--check` reports them.
         Engine::with_config(
@@ -402,10 +428,17 @@ pub fn registration() -> StageRegistration {
                 "alert first-seen memory kept in the checkpoints only (no state store)"
             );
         }
+        let mut lane_cfg = engine_cfg.clone();
+        if console.is_some() {
+            lane_cfg.max_mute = lane_cfg.max_mute.max(CONSOLE_MAX_MUTE);
+        }
         let shared = Arc::new(Shared {
             cfg,
             pack,
+            file_pack,
             engine_cfg,
+            lane_cfg,
+            console,
         });
         let env = setup.env.clone();
         let check_only = setup.check_only;
@@ -415,13 +448,20 @@ pub fn registration() -> StageRegistration {
                 Some(_) => Box::new(CachedStateStore::new(shared.cfg.state.cache.clone())),
                 None => Box::new(MemoryStateStore::default()),
             };
-            let engine = Engine::with_config(
+            let mut engine = Engine::with_config(
                 shared.pack.clone(),
                 store,
                 clock.clone(),
-                shared.engine_cfg.clone(),
+                shared.lane_cfg.clone(),
             )
             .map_err(|e| WorkerError::setup(NAME, format!("engine configuration: {e}")))?;
+            // What the console holds is in force from the first item (and its first-seen
+            // rules are among those whose memory is reloaded below).
+            let mut console = shared.console.clone().map(Console::new);
+            if let Some(c) = console.as_mut() {
+                let closed = c.apply(&mut engine, shared.file_pack.as_ref(), &shared.engine_cfg);
+                debug_assert!(closed.is_empty(), "a new engine has no alert to close");
+            }
             // Cold-start reload, in the background from the start (the first item waits
             // for it, bounded); a restored checkpoint carries the memory as well.
             let warm = match &persist {
@@ -449,6 +489,7 @@ pub fn registration() -> StageRegistration {
                 staged: Vec::new(),
                 last_digest_flush_ms: None,
                 dropped: (0, 0),
+                console,
             }))
         };
         Ok(Arc::new(factory) as Arc<dyn crate::stage::LaneFactory>)
@@ -480,7 +521,6 @@ struct AlertStage {
     clock: Arc<LaneEnv>,
     caps: Caps,
     ticks: u64,
-    #[allow(dead_code)]
     lane: LaneInfo,
     /// The store of the first-seen memory.
     persist: Option<Persist>,
@@ -494,6 +534,8 @@ struct AlertStage {
     last_digest_flush_ms: Option<i64>,
     /// State writes the store refused or that were too large, for the next tick's counters.
     dropped: (u64, u64),
+    /// The console's configuration, when the store is in use.
+    console: Option<Console>,
 }
 
 fn severity_of(s: rsh_alert::Severity) -> Severity {
@@ -632,6 +674,7 @@ fn record_of(alert: &Alert, action: &str, t: &TextLimits) -> AlertRecord {
         last_seen: rsh_core::Timestamp::from_unix_millis(alert.last_seen.0),
         sources: listed(e.source.iter(), t.max_listed),
         summary: Some(clean(&alert.summary, t.max_reason_chars)),
+        muted: alert.silenced,
     }
 }
 
@@ -714,6 +757,7 @@ fn digest_record(d: &Digest, rule: &str, t: &TextLimits) -> AlertRecord {
             ),
             t.max_reason_chars,
         )),
+        muted: false,
     }
 }
 
@@ -784,7 +828,30 @@ impl AlertStage {
         if skipped > 0 {
             cx.count("documents_skipped", skipped);
         }
+        if let Some(c) = &self.console {
+            mark_lists(&mut docs, &c.lists(), c.now_ms());
+        }
         docs
+    }
+
+    /// Gives the engine what the console holds, when it changed.
+    fn apply_console(&mut self) -> Vec<AlertAction> {
+        let shared = self.shared.clone();
+        match self.console.as_mut() {
+            Some(c) => c.apply(
+                &mut self.engine,
+                shared.file_pack.as_ref(),
+                &shared.engine_cfg,
+            ),
+            None => Vec::new(),
+        }
+    }
+
+    async fn report_console(&mut self, cx: &StageContext<'_>) {
+        let lane = self.lane.lane;
+        if let Some(c) = self.console.as_mut() {
+            c.report(lane, cx).await;
+        }
     }
 
     /// Turns engine actions into records, through the caps. Returns the records to emit.
@@ -921,6 +988,7 @@ impl AlertStage {
                 last_seen: rsh_core::Timestamp::from_unix_millis(window),
                 sources: Vec::new(),
                 summary: None,
+                muted: false,
             };
             out.push(Pending {
                 seq: u64::MAX,
@@ -1013,13 +1081,16 @@ impl Stage for AlertStage {
             self.warm_waited = true;
             self.apply_warm(wait, cx).await;
         }
+        // Between two items: the whole of the console's configuration changes at once.
+        let mut actions = self.apply_console();
+        self.report_console(cx).await;
         let docs = self.documents(item, cx);
-        if docs.is_empty() && self.caps.queued() == 0 {
+        if docs.is_empty() && self.caps.queued() == 0 && actions.is_empty() {
             return Ok(());
         }
         cx.count("documents", docs.len() as u64);
         self.clock.begin_item(cx.item_env(item));
-        let actions = self.evaluate(docs);
+        actions.extend(self.evaluate(docs));
         self.clock.end_item();
         let out = self.records(actions, cx);
         cx.gauge("open_alerts", self.engine.open_alerts().len() as f64);
@@ -1042,7 +1113,8 @@ impl Stage for AlertStage {
         } else {
             now_ms
         });
-        let mut actions = self.engine.tick(now);
+        let mut actions = self.apply_console();
+        actions.extend(self.engine.tick(now));
         let every = i64::try_from(self.cfg().digests.flush_every_secs)
             .unwrap_or(i64::MAX / 1000)
             .saturating_mul(1000);
@@ -1057,6 +1129,7 @@ impl Stage for AlertStage {
             }
         }
         self.clock.end_item();
+        self.report_console(cx).await;
         if self.persist.is_some() {
             let (rejected, too_large) = std::mem::take(&mut self.dropped);
             for (name, n) in [
@@ -1129,6 +1202,12 @@ impl Stage for AlertStage {
                 requeued = t.requeued,
                 "alert state written"
             );
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        if let Some(c) = &self.console {
+            c.withdraw(self.lane.lane).await;
         }
     }
 

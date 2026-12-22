@@ -213,6 +213,8 @@ pub struct StoreSection {
     /// The periodic job that merges the novelty lanes' deltas into the shared baseline kept
     /// in the store (off by default).
     pub novelty_baseline: crate::stages::novelty::BaselineJobSettings,
+    /// The console's alert configuration and lists, loaded from the store.
+    pub console: crate::console::ConsoleSettings,
 }
 
 impl Default for StoreSection {
@@ -224,6 +226,7 @@ impl Default for StoreSection {
             objects: true,
             delivery_ledger: true,
             novelty_baseline: crate::stages::novelty::BaselineJobSettings::default(),
+            console: crate::console::ConsoleSettings::default(),
         }
     }
 }
@@ -606,6 +609,7 @@ impl WorkersConfig {
         if self.store.novelty_baseline.enabled {
             self.store.novelty_baseline.validate()?;
         }
+        self.store.console.validate().map_err(WorkerError::config)?;
         if self.source.consumers.is_empty() {
             return Err(WorkerError::config("source.consumers is empty"));
         }

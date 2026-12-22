@@ -71,6 +71,31 @@ pub enum Matcher {
     },
 }
 
+/// Namespace of the keyed documents in which each engine instance reports what it runs.
+pub const REPORT_NAMESPACE: &str = "alert_config_reports";
+
+/// Format of [`RunReport`].
+pub const REPORT_FORMAT: u32 = 1;
+
+/// What one engine instance runs of the console's configuration. Written by rsh-workers with
+/// a time to live, read by rsh-api to say what is enforced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunReport {
+    /// [`REPORT_FORMAT`].
+    pub format: u32,
+    /// The instance (a process and one of its lanes).
+    pub instance: String,
+    /// The latest time, in Unix milliseconds, at which what the instance runs was seen to be
+    /// what the store holds (0: nothing loaded).
+    pub loaded_at_ms: i64,
+    /// Rule id → the revision of the stored rule the engine runs.
+    pub rules: std::collections::BTreeMap<String, u64>,
+    /// Why the latest configuration was refused, if it was (the engine keeps the last good
+    /// one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
 /// Longest nesting [`mutes_of`] follows.
 const MAX_DEPTH: usize = 64;
 

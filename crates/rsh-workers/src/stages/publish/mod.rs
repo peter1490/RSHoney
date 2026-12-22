@@ -20,6 +20,7 @@
 
 mod bounded;
 mod config;
+mod console;
 mod ledger;
 mod observe;
 mod outbox;
@@ -53,11 +54,13 @@ pub use self::ledger::{DeliveryLedger, LedgerStats, StoreDeliveryLedger};
 pub use self::package::{PackageConfig, load_signer};
 use config::ItemClass;
 use observe::Observations;
-use outbox::{Delivery, Entry, Gate, GatedSink, OutboxState, Tracker};
+use outbox::{Delivery, Entry, Gate, GatedSink, Indicator, OutboxState, Tracker};
 use policy::{Global, Proposal};
 
 use bounded::Bounded;
+use console::Gates;
 
+use crate::console::ConsoleFeed;
 use crate::error::WorkerError;
 use crate::item::WorkItem;
 use crate::partition::{Partition, PartitionHints};
@@ -117,6 +120,8 @@ struct Shared {
     env: Arc<dyn Env>,
     /// Destinations exist and this is not a configuration check.
     live: bool,
+    /// The console's lists, when the store is in use.
+    console: Option<ConsoleFeed>,
 }
 
 /// The publication ids `records` show delivered.
@@ -313,6 +318,7 @@ pub fn registration() -> StageRegistration {
             log,
             env: setup.env.clone(),
             live,
+            console: setup.services.get::<ConsoleFeed>(),
         });
         Ok(Arc::new(
             move |_lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
@@ -352,6 +358,8 @@ struct Publish {
     /// Restored publications wait for the delivery records that outlive a checkpoint (the
     /// durable ledger, the delivery log on disk) before any is submitted.
     ledger_check: bool,
+    /// The console's lists, applied to what is published.
+    gates: Option<Gates>,
 }
 
 fn hash_id(parts: &[&str]) -> String {
@@ -413,8 +421,48 @@ impl Publish {
             clock_ms: 0,
             delivery: None,
             ledger_check: false,
+            gates: shared.console.clone().map(Gates::new),
             shared,
         }
+    }
+
+    /// Takes the console's lists up when they changed, and withdraws what they now forbid.
+    fn sync_console(&mut self, cx: &StageContext<'_>) -> Vec<Decision> {
+        let shared = self.shared.clone();
+        let Some(gates) = self.gates.as_mut() else {
+            return Vec::new();
+        };
+        let changed = gates.refresh(
+            shared
+                .dests
+                .iter()
+                .filter_map(|d| Some((d.name.as_str(), d.compiler.as_deref()?))),
+        );
+        if !changed {
+            return Vec::new();
+        }
+        let gates = &*gates;
+        let taken = self.outbox.withdraw(|e| {
+            e.indicator
+                .as_ref()
+                .is_some_and(|i| gates.forbids(&e.dest, &i.value))
+        });
+        if !taken.is_empty() {
+            cx.count("withdrawn_allow_listed", taken.len() as u64);
+        }
+        taken
+            .iter()
+            .filter_map(|e| {
+                let value = e.indicator.as_ref()?.value.value_string();
+                self.refusal(
+                    &format!("withdrawn:{}", e.id),
+                    Some(&e.dest),
+                    &value,
+                    "indicator",
+                    "feed_allow_listed",
+                )
+            })
+            .collect()
     }
 
     fn cfg(&self) -> &PublishStageConfig {
@@ -582,6 +630,15 @@ impl Publish {
                 out.extend(self.refusal(origin, Some(name), &subject, "indicator", "tlp_exceeds"));
                 continue;
             }
+            let compiler = match self.gates.as_ref().map(|g| g.compiler(name)) {
+                Some(Ok(Some(with_lists))) => with_lists,
+                Some(Err(code)) => {
+                    cx.count(&reason_counter(code), 1);
+                    out.extend(self.refusal(origin, Some(name), &subject, "indicator", code));
+                    continue;
+                }
+                Some(Ok(None)) | None => compiler.clone(),
+            };
             let cand = IndicatorCandidate {
                 indicator: e.value.clone(),
                 confidence: e.confidence,
@@ -641,7 +698,7 @@ impl Publish {
             }
             let expires = entry.expires.unix_millis();
             let id = format!("pub-{}", hash_id(&[name, &key, &expires.to_string()]));
-            self.outbox.published.insert(cursor, expires);
+            self.outbox.published.insert(cursor.clone(), expires);
             let feed_id = compiler.policy().feed_id.clone();
             let body = json!({
                 "type": "indicator",
@@ -659,6 +716,10 @@ impl Publish {
                     severity: None,
                     body,
                 },
+                Some(Indicator {
+                    value: e.value.clone(),
+                    cursor,
+                }),
             );
             cx.count("accepted", 1);
             let mut body = PublicationRecord::new(PublicationDecision::Accepted);
@@ -712,6 +773,11 @@ impl Publish {
                 continue;
             }
             let name = dest.name.as_str();
+            if a.muted {
+                cx.count("refused_muted", 1);
+                out.extend(self.refusal(origin, Some(name), &subject, "alert", "muted"));
+                continue;
+            }
             if tlp > dest.cfg.max_tlp {
                 cx.count("refused_tlp_exceeds", 1);
                 out.extend(self.refusal(origin, Some(name), &subject, "alert", "tlp_exceeds"));
@@ -761,7 +827,7 @@ impl Publish {
                 indicators: Vec::new(),
             };
             self.outbox
-                .stage(id.clone(), name.to_owned(), envelope.to_item());
+                .stage(id.clone(), name.to_owned(), envelope.to_item(), None);
             cx.count("accepted", 1);
             let mut body = PublicationRecord::new(PublicationDecision::Accepted);
             body.publication_id = Some(id.clone());
@@ -908,6 +974,7 @@ impl Stage for Publish {
         }
         self.ensure_started();
         self.check_ledger().await;
+        let withdrawn = self.sync_console(cx);
         let shared = self.shared.clone();
         let cfg = &shared.cfg;
         if let Some(ev) = item.event.as_ref() {
@@ -965,7 +1032,7 @@ impl Stage for Publish {
         // Decisions are made at the item's own time, so that they do not depend on the order
         // in which items from different upstream lanes reach this one.
         let now_ms = item_time(item).unwrap_or(self.clock_ms);
-        let mut out = Vec::new();
+        let mut out = withdrawn;
         let key = item.key.clone();
         for p in released {
             let origin = format!("{key}#released#{}:{}", p.indicator_type, p.value);
@@ -1016,6 +1083,13 @@ impl Stage for Publish {
         }
         self.ensure_started();
         self.check_ledger().await;
+        for d in self.sync_console(cx) {
+            cx.emit(
+                d.key.clone(),
+                PartitionHints::default(),
+                vec![Derived::stored(d.key, DerivedRecord::Publication(d.body))],
+            );
+        }
         self.settle(cx);
         cx.gauge("dead_letters", self.shared.dead.len() as f64);
         if let Some(l) = &self.shared.file_log {

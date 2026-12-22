@@ -13,6 +13,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use rsh_base::{BoxFuture, Env};
 use rsh_publish::delivery::{DeliveryEngine, DeliveryLog, DeliveryRecord, Outcome};
+use rsh_publish::indicator::IndicatorValue;
 use rsh_publish::sink::ResponseClass;
 use rsh_publish::{Batch, DeliveryError, DeliveryItem, Receipt, Sink};
 use serde::{Deserialize, Serialize};
@@ -38,9 +39,21 @@ pub(super) struct Entry {
     /// Times resubmitted after a dead letter.
     #[serde(default)]
     pub resubmits: u32,
+    /// What an indicator publication would block, for the lists added after it was accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indicator: Option<Indicator>,
     /// Not before this monotonic instant, ms (runtime only).
     #[serde(skip)]
     pub due_ms: u64,
+}
+
+/// The indicator of a pending publication.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Indicator {
+    /// Its value.
+    pub value: IndicatorValue,
+    /// Its key in the publication cursor.
+    pub cursor: String,
 }
 
 /// Outbox state kept in the snapshot.
@@ -60,6 +73,9 @@ pub(super) struct OutboxState {
     pub delivered: Bounded<String, ()>,
     /// Rate windows: destination → (window start ms, accepted in window).
     pub rate: BTreeMap<String, (i64, u64)>,
+    /// Publications in flight that must not be submitted again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub withdrawn: BTreeSet<String>,
 }
 
 impl OutboxState {
@@ -73,6 +89,7 @@ impl OutboxState {
             published: Bounded::new(limits.max_published),
             delivered: Bounded::new(limits.max_delivered),
             rate: BTreeMap::new(),
+            withdrawn: BTreeSet::new(),
         }
     }
 
@@ -90,8 +107,43 @@ impl OutboxState {
             .saturating_add(self.in_flight.len())
     }
 
+    /// Takes back the publications `forbidden` names that were not handed over yet, and keeps
+    /// those in flight from being submitted again. Their cursors are freed, so that they can
+    /// be published once nothing forbids them.
+    pub(super) fn withdraw(&mut self, forbidden: impl Fn(&Entry) -> bool) -> Vec<Entry> {
+        let mut out = Vec::new();
+        for queue in [&mut self.staged, &mut self.committed] {
+            let mut keep = VecDeque::new();
+            for e in std::mem::take(queue) {
+                if forbidden(&e) {
+                    out.push(e);
+                } else {
+                    keep.push_back(e);
+                }
+            }
+            *queue = keep;
+        }
+        for e in self.in_flight.values() {
+            if forbidden(e) {
+                self.withdrawn.insert(e.id.clone());
+            }
+        }
+        for e in &out {
+            if let Some(i) = &e.indicator {
+                self.published.remove(&i.cursor);
+            }
+        }
+        out
+    }
+
     /// Stages an accepted publication.
-    pub(super) fn stage(&mut self, id: String, dest: String, item: DeliveryItem) {
+    pub(super) fn stage(
+        &mut self,
+        id: String,
+        dest: String,
+        item: DeliveryItem,
+        indicator: Option<Indicator>,
+    ) {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         self.staged.push_back(Entry {
@@ -100,6 +152,7 @@ impl OutboxState {
             item,
             seq,
             resubmits: 0,
+            indicator,
             due_ms: 0,
         });
     }
@@ -355,6 +408,7 @@ impl Delivery {
                 continue;
             };
             if ok {
+                st.withdrawn.remove(&id);
                 st.delivered.insert(id, ());
                 out.delivered.push(e);
             } else {
@@ -382,7 +436,7 @@ impl Delivery {
     fn submit_due(&self, st: &mut OutboxState, force: bool, now: u64) {
         let mut keep = VecDeque::new();
         while let Some(e) = st.committed.pop_front() {
-            if st.delivered.contains(&e.id) {
+            if st.delivered.contains(&e.id) || st.withdrawn.remove(&e.id) {
                 continue;
             }
             if (!force && e.due_ms > now) || st.in_flight.contains_key(&e.id) {

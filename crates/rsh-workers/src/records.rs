@@ -594,6 +594,9 @@ pub struct AlertRecord {
     /// One-line summary.
     #[serde(default)]
     pub summary: Option<String>,
+    /// A silent mute covers it: it is recorded and no destination is told of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
 }
 
 impl AlertRecord {
@@ -621,6 +624,7 @@ impl AlertRecord {
             last_seen: None,
             sources: Vec::new(),
             summary: None,
+            muted: false,
         }
     }
 }
