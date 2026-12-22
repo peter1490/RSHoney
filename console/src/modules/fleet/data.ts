@@ -8,7 +8,7 @@
  * called by nodes, never by the console.
  */
 
-import { useMemo } from 'react';
+import { useContext, useMemo } from 'react';
 import {
   useApiInfiniteList,
   useApiMutation,
@@ -17,10 +17,11 @@ import {
   useSecretMutation,
 } from '@/api';
 import type { CallArgs } from '@/api/contract';
-import type { FieldCatalog } from '@/api/schemas';
+import type { FieldCatalog, KillSwitch } from '@/api/schemas';
+import { ClockContext } from '@/app/time';
+import { refreshInterval } from '@/domain/killStanding';
 import type { FieldDescriptor } from '@/lib/query';
 import { quoteValue } from '@/lib/query';
-import { refreshInterval } from './killStanding';
 
 /** Rows per page of the fleet lists (the API accepts up to 500). */
 export const FLEET_PAGE_SIZE = 100;
@@ -149,30 +150,62 @@ export function useChangedSince<
 
 // --- Kill switches -------------------------------------------------------------------------
 
+/** The history of switches, followed, so that it does not contradict what is read above it. */
 export function useKillSwitches(search: ListSearch) {
-  return useApiInfiniteList('listKillSwitches', listArgs(search), { limit: FLEET_PAGE_SIZE });
+  return useApiInfiniteList('listKillSwitches', listArgs(search), {
+    limit: FLEET_PAGE_SIZE,
+    refetchInterval: 30_000,
+  });
 }
 
-/**
- * Engaged switches (a decoy page shows the ones covering it). Read again while a page shows
- * them: often until every switch is confirmed on the nodes.
- */
-export function useEngagedKillSwitches() {
+/** How often a list of switches is read again: the most pressing of them decides. */
+export function engagedInterval(items: readonly KillSwitch[], now: number): number {
+  return Math.min(30_000, ...items.map((k) => refreshInterval(k, now)));
+}
+
+/** Whether the API holds more than it answered. */
+export function isCut(list: {
+  items: readonly unknown[];
+  total?: number | null;
+  next_cursor?: string | null;
+}): boolean {
+  return list.next_cursor != null || (list.total ?? 0) > list.items.length;
+}
+
+function useSwitchList(q: string) {
+  const clock = useContext(ClockContext);
   return useApiQuery(
     'listKillSwitches',
-    { query: { q: 'state:engaged', limit: LOOKUP_LIMIT } },
+    { query: { q, sort: '-engaged_at', limit: LOOKUP_LIMIT } },
     {
       staleTime: 0,
-      refetchInterval: (query) =>
-        Math.min(30_000, ...(query.state.data?.body.items ?? []).map(refreshInterval)),
+      // A tab left in the background stops polling: read again as soon as it is looked at.
+      refetchOnWindowFocus: true,
+      refetchInterval: (query) => engagedInterval(query.state.data?.body.items ?? [], clock()),
     },
   );
 }
 
+/**
+ * Engaged switches other than session switches, newest first (a decoy page shows the ones
+ * covering it). Session switches are never released: asked for together, they would push the
+ * others out of the page read.
+ */
+export function useEngagedKillSwitches() {
+  return useSwitchList('state:engaged -scope:session');
+}
+
+/** Engaged session switches, newest first: each is over 24 hours after it was engaged. */
+export function useSessionKillSwitches() {
+  return useSwitchList('state:engaged scope:session');
+}
+
 export function useKillSwitch(id: string) {
+  const clock = useContext(ClockContext);
   return useApiQuery('getKillSwitch', id ? { path: { id } } : null, {
     staleTime: 0,
-    refetchInterval: (query) => refreshInterval(query.state.data?.body),
+    refetchOnWindowFocus: true,
+    refetchInterval: (query) => refreshInterval(query.state.data?.body, clock()),
   });
 }
 

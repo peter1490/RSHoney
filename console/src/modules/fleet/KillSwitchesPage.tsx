@@ -4,6 +4,7 @@ import { withGlobalParams } from '@/app/navigation';
 import { useOperationAccess } from '@/auth';
 import {
   Badge,
+  Banner,
   Button,
   Card,
   ErrorState,
@@ -13,15 +14,27 @@ import {
   Select,
   Skeleton,
 } from '@/components';
+import { isOver, problems } from '@/domain/killStanding';
 import { isOneOf } from '@/domain/vocab';
-import type { ColumnDef, SortState } from '@/investigation';
+import {
+  StaleWarning,
+  useNowTicking,
+  useOutOfDate,
+  Verdict,
+  type ColumnDef,
+  type SortState,
+} from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
-import { useEngagedKillSwitches, useKillSwitches } from './data';
+import {
+  engagedInterval,
+  isCut,
+  useEngagedKillSwitches,
+  useKillSwitches,
+  useSessionKillSwitches,
+} from './data';
 import { EngageKillSwitchDialog } from './EngageKillSwitchDialog';
 import { FleetListView, useFleetListState } from './FleetList';
-import { problems, standing } from './killStanding';
-import { StaleWarning, Verdict } from './StandingViews';
 import { FleetNav, styles } from './ui';
 import { KILL_SWITCH_SCOPES, SCOPE_LABEL } from './vocab';
 import { paths } from '@/app/paths';
@@ -29,10 +42,13 @@ import { paths } from '@/app/paths';
 const DEFAULT_SORT: SortState = { id: 'engaged_at', desc: true };
 const STATES = ['engaged', 'released'] as const satisfies readonly KillSwitchState[];
 
-export function KillSwitchStateBadge({ state }: { state: KillSwitchState }) {
+/** The record's state; a session switch the server dropped after 24 hours is shown as over. */
+export function KillSwitchStateBadge({ k }: { k: KillSwitch }) {
+  const over = isOver(k, useNowTicking());
+  if (over) return <Badge tone="neutral">Over</Badge>;
   return (
-    <Badge tone={state === 'engaged' ? 'danger' : 'neutral'}>
-      {state === 'engaged' ? 'Engaged' : 'Released'}
+    <Badge tone={k.state === 'engaged' ? 'danger' : 'neutral'}>
+      {k.state === 'engaged' ? 'Engaged' : 'Released'}
     </Badge>
   );
 }
@@ -45,16 +61,56 @@ const failures = (k: KillSwitch) =>
 
 const title = (k: KillSwitch) => `${SCOPE_LABEL[k.scope]}${k.target ? `: ${k.target}` : ''}`;
 
+/** Session switches shown with their standing; the rest are counted, and are in the history. */
+const SESSIONS_SHOWN = 10;
+
+/** Switches, each with its standing on the nodes. */
+function SwitchList({
+  items,
+  label,
+  asOf,
+}: {
+  items: readonly KillSwitch[];
+  label: string;
+  asOf: number | null;
+}) {
+  const location = useLocation();
+  return (
+    <ul className={styles.standingList} aria-label={label}>
+      {items.map((k) => (
+        <li key={k.id}>
+          <h3>
+            <Link to={withGlobalParams(paths.killSwitch(k.id), location.search)}>{title(k)}</Link>
+          </h3>
+          <Verdict k={k} label={`Node standing of ${title(k)}`} asOf={asOf} />
+          {failures(k).length > 0 && <p className={styles.danger}>{failures(k).join('. ')}.</p>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /**
  * Every engaged switch and whether the nodes apply it, read again while the page is open. An
- * empty list is only said when the API answered it.
+ * empty list is only said when the API answered it, and a list the API cut says so.
  */
 function InForce() {
-  const location = useLocation();
+  const now = useNowTicking();
   const q = useEngagedKillSwitches();
-  const items = [...(q.data?.items ?? [])].sort((a, b) => b.engaged_at.localeCompare(a.engaged_at));
+  const sessions = useSessionKillSwitches();
+  const items = q.data?.items ?? [];
+  // Ended ones stay engaged for ever in the records: only the last day's are in force.
+  const recent = (sessions.data?.items ?? []).filter((k) => !isOver(k, now));
+  const asOf = useOutOfDate(q, engagedInterval(items, now));
+  const sessionsAsOf = useOutOfDate(sessions, engagedInterval(recent, now));
+  const staleAt = asOf ?? sessionsAsOf;
+  const failed = q.error ?? sessions.error;
+  const sessionsCut =
+    sessions.data !== undefined &&
+    isCut(sessions.data) &&
+    recent.length === sessions.data.items.length;
   return (
-    <Card title="In force now" subtitle="Engaged switches and what the nodes report">
+    <Card title="Engaged switches" subtitle="What the nodes report of each">
       {q.isPending ? (
         <Skeleton height={80} />
       ) : !q.data ? (
@@ -66,29 +122,44 @@ function InForce() {
         />
       ) : (
         <div className={styles.stack}>
-          {q.isError && <StaleWarning at={q.dataUpdatedAt} reason={q.error.message} />}
+          {staleAt && <StaleWarning at={staleAt} reason={failed?.message} />}
+          {isCut(q.data) && (
+            <Banner tone="warning" label="List cut">
+              <span>
+                Only the newest {formatInt(items.length)} of{' '}
+                {formatInt(q.data.total ?? items.length)} engaged switches are read here: find the
+                others in the history below.
+              </span>
+            </Banner>
+          )}
           {items.length === 0 ? (
-            <p className={styles.muted}>No kill switch is engaged.</p>
+            <p className={styles.muted}>
+              No kill switch {asOf ? 'was engaged when last read' : 'is engaged'}
+              {sessions.data && recent.length === 0 ? '' : ', session switches aside'}.
+            </p>
           ) : (
-            <ul className={styles.standingList} aria-label="Engaged switches">
-              {items.map((k) => (
-                <li key={k.id}>
-                  <h3>
-                    <Link to={withGlobalParams(paths.killSwitch(k.id), location.search)}>
-                      {title(k)}
-                    </Link>
-                  </h3>
-                  <Verdict
-                    k={k}
-                    label={`Node standing of ${title(k)}`}
-                    asOf={q.isError ? q.dataUpdatedAt : null}
-                  />
-                  {failures(k).length > 0 && (
-                    <p className={styles.danger}>{failures(k).join('. ')}.</p>
-                  )}
-                </li>
-              ))}
-            </ul>
+            <SwitchList items={items} label="Engaged switches" asOf={asOf} />
+          )}
+          {!sessions.data && sessions.isError && (
+            <p className={styles.danger}>Whether session switches are engaged is not known.</p>
+          )}
+          {recent.length > 0 && (
+            <>
+              <p className={styles.muted}>
+                {formatInt(recent.length)}
+                {sessionsCut ? ' or more' : ''} session{' '}
+                {recent.length === 1 ? 'switch' : 'switches'} of the last 24 hours
+                {recent.length > SESSIONS_SHOWN
+                  ? `, the newest ${formatInt(SESSIONS_SHOWN)} shown here`
+                  : ''}
+                .
+              </p>
+              <SwitchList
+                items={recent.slice(0, SESSIONS_SHOWN)}
+                label="Session switches"
+                asOf={sessionsAsOf}
+              />
+            </>
           )}
         </div>
       )}
@@ -117,19 +188,8 @@ const COLUMNS: ColumnDef<KillSwitch>[] = [
     id: 'state',
     header: 'State',
     value: (k) => k.state,
-    cell: (k) => <KillSwitchStateBadge state={k.state} />,
+    cell: (k) => <KillSwitchStateBadge k={k} />,
     width: 110,
-  },
-  {
-    id: 'nodes',
-    header: 'On the nodes',
-    value: (k) => standing(k).short,
-    cell: (k) => {
-      const s = standing(k);
-      return <Badge tone={s.tone}>{s.short}</Badge>;
-    },
-    width: 170,
-    sortable: false,
   },
   {
     id: 'problems',

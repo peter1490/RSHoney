@@ -12,7 +12,12 @@ import { paths } from '@/app/paths';
 import { useOperationAccess } from '@/auth';
 import { Banner, Button, Card, ChangeError, Checkbox, describeError } from '@/components';
 import { ApprovalRequest, ApprovalStatus } from '@/components/approval';
+import { pausedDecoys, releaseEffect, type ReleaseItem } from '@/domain/killStanding';
+import { useNowTicking, useOutOfDate } from '@/investigation';
+import { formatTimestamp } from '@/lib/format';
 import {
+  engagedInterval,
+  isCut,
   useApprovalsFor,
   useDecoyLookup,
   useEngagedKillSwitches,
@@ -20,7 +25,6 @@ import {
   useSensorLookup,
 } from './data';
 import { AffectedLink } from './EngageKillSwitchDialog';
-import { pausedDecoys, releaseEffect, type ReleaseItem } from './killStanding';
 import { styles } from './ui';
 
 /** Decoys listed one by one for the keep-paused choice; above this, only "every decoy". */
@@ -80,6 +84,13 @@ export function ReleasePanel({ k }: { k: KillSwitch }) {
   const add = [...chosen].filter((d) => !already.has(d));
   const choice = all && !alreadyAll ? { all: true } : add.length ? { decoys: add } : null;
 
+  const now = useNowTicking();
+  const engagedAsOf = useOutOfDate(engaged, engagedInterval(engaged.data?.items ?? [], now));
+  const incomplete = engagedAsOf
+    ? `the engaged switches were last read at ${formatTimestamp(engagedAsOf)}`
+    : engaged.data && isCut(engaged.data)
+      ? 'not every engaged switch was read: one may cover it'
+      : null;
   const read = engaged.data && decoys.data && sensors.data;
   const effect = read
     ? releaseEffect(
@@ -88,8 +99,10 @@ export function ReleasePanel({ k }: { k: KillSwitch }) {
         {
           decoys: new Map(decoys.data.items.map((d) => [d.id, d.spec])),
           sensors: new Map(sensors.data.items.map((s) => [s.id, s.spec])),
+          allSensors: !isCut(sensors.data),
         },
         { all, decoys: chosen },
+        incomplete,
       )
     : null;
   const unreadable = engaged.error ?? decoys.error ?? sensors.error;

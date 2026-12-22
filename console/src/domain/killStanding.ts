@@ -3,6 +3,8 @@
  * stress, so every reading errs on the side of "not confirmed": a switch is in force on the nodes
  * only when every node the API lists reports a kill list that carries it and calls that list
  * applied, and no publication failed. A record that says `engaged` says nothing about the nodes.
+ *
+ * Read by the fleet pages and by the approval page, which executes releases.
  */
 
 import type { Decoy, KillSwitch, NodeApplication, Sensor } from '@/api/schemas';
@@ -107,7 +109,22 @@ export function nodeRows(k: KillSwitch): NodeRow[] {
     .sort((a, b) => a.rank - b.rank || a.node.localeCompare(b.node));
 }
 
-export type Verdict = 'confirmed' | 'waiting' | 'not_published' | 'unknown';
+export type Verdict = 'confirmed' | 'waiting' | 'not_published' | 'unknown' | 'over';
+
+/**
+ * How long a session switch stays in the kill list (`SESSION_KILL_TTL` in
+ * `crates/rsh-api/src/modules/fleet`). The server never releases its record.
+ */
+export const SESSION_KILL_TTL_MS = 24 * 3_600_000;
+
+/** A session switch the server no longer sends to any node, although it still reads `engaged`. */
+export function isOver(k: KillSwitch, now: number): boolean {
+  return (
+    k.state === 'engaged' &&
+    k.scope === 'session' &&
+    now - Date.parse(k.engaged_at) > SESSION_KILL_TTL_MS
+  );
+}
 
 export interface Standing {
   verdict: Verdict;
@@ -132,13 +149,23 @@ function others(rows: readonly NodeRow[]): string {
   return [...counts].map(([label, n]) => `${formatInt(n)} ${label.toLowerCase()}`).join(', ');
 }
 
-export function standing(k: KillSwitch): Standing {
+export function standing(k: KillSwitch, now: number): Standing {
   const rows = nodeRows(k);
   const total = rows.length;
   const confirmed = rows.filter((r) => r.confirmed).length;
   const released = k.state === 'released';
   const what = released ? 'the release' : 'this switch';
   const counts = { total, confirmed };
+  if (isOver(k, now))
+    return {
+      ...counts,
+      verdict: 'over',
+      tone: 'neutral',
+      headline: 'Over: it left the kill list after 24 hours',
+      detail:
+        'The record still says engaged. No node receives it any more, and no session lasts that long.',
+      short: 'Over',
+    };
   if (k.publication_error != null || k.kill_list_generation == null)
     return {
       ...counts,
@@ -194,6 +221,9 @@ export interface Problem {
 /** What the server said it could not do, in the order of what matters. */
 export function problems(k: KillSwitch): Problem[] {
   const out: Problem[] = [];
+  // After a release the desired state carries the restored states: what was not restored, or not
+  // published, stays stopped on the nodes.
+  const released = k.state === 'released';
   if (k.publication_error)
     out.push({
       title: 'The kill list was not published',
@@ -204,16 +234,20 @@ export function problems(k: KillSwitch): Problem[] {
     });
   if (k.not_changed && k.not_changed.length > 0)
     out.push({
-      title: 'Records that could not be changed',
+      title: released ? 'Objects that were not restored' : 'Records that could not be changed',
       words: k.not_changed.join('; '),
-      consequence: 'What is published follows the switches, not these records.',
+      consequence: released
+        ? 'They stay stopped until someone changes their state.'
+        : 'What is published follows the switches, not these records.',
       tone: 'warning',
     });
   if (k.desired_state_error)
     out.push({
       title: 'The desired state was not published',
       words: k.desired_state_error,
-      consequence: 'The kill list does not depend on it.',
+      consequence: released
+        ? 'What the release restored does not reach the nodes until the desired state is published.'
+        : 'The kill list does not depend on it.',
       tone: 'warning',
     });
   if (k.notification_failure)
@@ -254,6 +288,8 @@ export interface ReleaseEffect {
 export interface Lookups {
   decoys: ReadonlyMap<string, Decoy>;
   sensors: ReadonlyMap<string, Sensor>;
+  /** Whether `sensors` holds every sensor: without it, "none carries this decoy" cannot be said. */
+  allSensors: boolean;
 }
 
 const carries = (decoy: Decoy, sensor: Sensor) =>
@@ -282,8 +318,10 @@ export function covers(
   const decoy = lookups.decoys.get(id);
   if (!decoy) return 'unsure';
   if (k.scope === 'sensor_group' && decoy.sensor_group === target) return true;
-  if (k.scope === 'sensor' && !lookups.sensors.has(target)) return 'unsure';
-  return sensors.some((s) => carries(decoy, s));
+  if (sensors.some((s) => carries(decoy, s))) return true;
+  // A sensor that was not read may be the one that carries it.
+  const missing = k.scope === 'sensor' ? !lookups.sensors.has(target) : !lookups.allSensors;
+  return missing ? 'unsure' : false;
 }
 
 /**
@@ -296,6 +334,8 @@ export function releaseEffect(
   engaged: readonly KillSwitch[],
   lookups: Lookups,
   keep: { all: boolean; decoys: ReadonlySet<string> },
+  /** Why `engaged` may not hold every engaged switch (a list cut, or out of date). */
+  incomplete: string | null = null,
 ): ReleaseEffect {
   const effect: ReleaseEffect = { back: [], stays: [], unsure: [] };
   const others = engaged.filter((o) => o.id !== k.id && o.state === 'engaged');
@@ -321,6 +361,7 @@ export function releaseEffect(
     if (covering)
       effect.stays.push({ ...item, why: `another engaged switch covers it (${covering.id})` });
     else if (unsure) effect.unsure.push({ ...item, why: 'another engaged switch may cover it' });
+    else if (incomplete) effect.unsure.push({ ...item, why: incomplete });
     else effect.back.push(item);
   }
   return effect;
@@ -339,6 +380,12 @@ export function hasAheadNodes(k: KillSwitch): boolean {
 }
 
 /** How often to read again: often until the nodes are confirmed, then to notice a change. */
-export function refreshInterval(k: KillSwitch | undefined): number {
-  return k && standing(k).verdict === 'confirmed' ? 30_000 : 5_000;
+export function refreshInterval(k: KillSwitch | undefined, now: number): number {
+  const verdict = k ? standing(k, now).verdict : null;
+  return verdict === 'confirmed' || verdict === 'over' ? 30_000 : 5_000;
+}
+
+/** A reading older than this, a few intervals, no longer says what is true now. */
+export function staleAfter(intervalMs: number): number {
+  return Math.max(3 * intervalMs, 20_000);
 }

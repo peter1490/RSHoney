@@ -270,7 +270,7 @@ describe('engaging from the keyboard', () => {
 });
 
 describe('from a sensor', () => {
-  it('proposes its switch, and the sensor page then says it is stopped', async () => {
+  it('proposes its switch, and the sensor page then says it is covered', async () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['deception'] });
     const sensors = await runtime.transport.call('listSensors', { query: {} });
@@ -288,8 +288,8 @@ describe('from a sensor', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Engage' }));
     await screen.findByRole('dialog', { name: 'Kill switch engaged' });
     await router.navigate(paths.sensor(sensor.id));
-    expect(await screen.findByRole('status', { name: 'Kill switches in force' })).toHaveTextContent(
-      'Sensor suspect',
-    );
+    expect(
+      await screen.findByRole('region', { name: 'Kill switches covering this' }),
+    ).toHaveTextContent('Sensor suspect');
   });
 });

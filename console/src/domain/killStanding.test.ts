@@ -1,6 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import type { Decoy, KillSwitch, NodeApplication, Sensor } from '@/api/schemas';
-import { hasAheadNodes, nodeRows, problems, releaseEffect, standing } from './killStanding';
+import {
+  covers,
+  hasAheadNodes,
+  nodeRows,
+  problems,
+  refreshInterval,
+  releaseEffect,
+  SESSION_KILL_TTL_MS,
+  staleAfter,
+  standing,
+} from './killStanding';
+
+const NOW = Date.parse('2026-12-14T12:00:00Z');
 
 const node = (name: string, status: string, list: string | null = 'applied'): NodeApplication => ({
   node: `farm_node:${name}`,
@@ -25,7 +37,7 @@ const engaged = (over: Partial<KillSwitch> = {}): KillSwitch => ({
 
 describe('standing of a kill switch', () => {
   it('is confirmed only when every node applies it', () => {
-    expect(standing(engaged())).toMatchObject({
+    expect(standing(engaged(), NOW)).toMatchObject({
       verdict: 'confirmed',
       headline: 'Applied by all 2 nodes',
     });
@@ -39,7 +51,7 @@ describe('standing of a kill switch', () => {
     ['applied', 'stale', 'warning'],
     ['quarantined', 'applied', 'warning'],
   ])('is not confirmed with a node %s, list %s', (status, list, tone) => {
-    const s = standing(engaged({ nodes: [node('a', 'applied'), node('b', status, list)] }));
+    const s = standing(engaged({ nodes: [node('a', 'applied'), node('b', status, list)] }), NOW);
     expect(s).toMatchObject({ verdict: 'waiting', confirmed: 1, total: 2, tone });
     expect(s.headline).toBe('1 of 2 nodes apply this switch');
   });
@@ -59,7 +71,7 @@ describe('standing of a kill switch', () => {
       { publication_error: 'signer unreachable' },
       { kill_list_generation: null },
     ])
-      expect(standing(engaged(over))).toMatchObject({
+      expect(standing(engaged(over), NOW)).toMatchObject({
         verdict: 'not_published',
         tone: 'danger',
         headline: 'The nodes do not have this switch',
@@ -67,14 +79,53 @@ describe('standing of a kill switch', () => {
   });
 
   it('does not know when the API lists no node', () => {
-    expect(standing(engaged({ nodes: [] }))).toMatchObject({ verdict: 'unknown' });
-    expect(standing(engaged({ nodes: undefined }))).toMatchObject({ verdict: 'unknown' });
+    expect(standing(engaged({ nodes: [] }), NOW)).toMatchObject({ verdict: 'unknown' });
+    expect(standing(engaged({ nodes: undefined }), NOW)).toMatchObject({ verdict: 'unknown' });
   });
 
   it('speaks of the release once released', () => {
-    expect(standing(engaged({ state: 'released' })).headline).toBe(
+    expect(standing(engaged({ state: 'released' }), NOW).headline).toBe(
       'Release applied by all 2 nodes',
     );
+  });
+
+  it('is over for a session switch the server dropped, however many nodes once applied it', () => {
+    const at = (age: number) =>
+      engaged({
+        scope: 'session',
+        target: 'ses_1',
+        engaged_at: new Date(NOW - age).toISOString(),
+      });
+    expect(standing(at(SESSION_KILL_TTL_MS), NOW)).toMatchObject({ verdict: 'confirmed' });
+    const over = at(SESSION_KILL_TTL_MS + 1000);
+    expect(standing(over, NOW)).toMatchObject({ verdict: 'over', tone: 'neutral', short: 'Over' });
+    expect(refreshInterval(over, NOW)).toBe(30_000);
+    // Only session switches end by themselves.
+    expect(standing(engaged({ engaged_at: '2026-01-01T00:00:00Z' }), NOW).verdict).toBe(
+      'confirmed',
+    );
+  });
+
+  it('holds a reading good for a few intervals only', () => {
+    expect(staleAfter(5_000)).toBe(20_000);
+    expect(staleAfter(30_000)).toBe(90_000);
+  });
+
+  it('says what a released switch left stopped', () => {
+    const list = problems(
+      engaged({
+        state: 'released',
+        not_changed: ['decoy:x: conflict'],
+        desired_state_error: 'invalid object',
+      }),
+    );
+    expect(list.map((p) => [p.title, p.consequence])).toEqual([
+      ['Objects that were not restored', 'They stay stopped until someone changes their state.'],
+      [
+        'The desired state was not published',
+        'What the release restored does not reach the nodes until the desired state is published.',
+      ],
+    ]);
   });
 
   it('notices a node ahead of the published list', () => {
@@ -124,6 +175,7 @@ describe('what a release puts back', () => {
       ['d3', decoy('g2', '10.0.0.3')],
     ]),
     sensors: new Map([['s1', sensor('s1', 'g3', '10.0.0.2')]]),
+    allSensors: true,
   };
   const other = engaged({ id: 'ksw_2', scope: 'sensor', target: 's1' });
   const none = { all: false, decoys: new Set<string>() };
@@ -156,6 +208,19 @@ describe('what a release puts back', () => {
       none,
     );
     expect(names(recorded.stays)).toEqual(['decoy:d1']);
+  });
+
+  it('is not certain of what an incomplete reading does not show', () => {
+    const group = engaged({ id: 'ksw_4', scope: 'sensor_group', target: 'g9' });
+    // A sensor of the group that was not read may carry the decoy.
+    const partial = { ...lookups, allSensors: false };
+    expect(covers(group, 'decoy', 'd1', partial)).toBe('unsure');
+    expect(covers(group, 'decoy', 'd1', lookups)).toBe(false);
+    expect(names(releaseEffect(released, [group], partial, none).back)).toEqual(['farm_node:f1']);
+    // A list of switches that was cut may hide one that covers anything.
+    const cut = releaseEffect(released, [], lookups, none, 'not every engaged switch was read');
+    expect(cut.back).toEqual([]);
+    expect(cut.unsure).toHaveLength(5);
   });
 
   it('keeps everything under an engaged global switch', () => {

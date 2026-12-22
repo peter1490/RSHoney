@@ -1,6 +1,6 @@
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
 import { useMemo, useState } from 'react';
-import type { ExposureClass, KillSwitch, DecoyView, Sensor, Decoy } from '@/api/schemas';
+import type { ExposureClass, Decoy } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
 import { useTimeRange } from '@/app/time';
@@ -17,10 +17,11 @@ import {
 } from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { quoteValue } from '@/lib/query';
+import { CoveringSwitches, useCovering } from './CoveringSwitches';
 import {
+  isCut,
   useApprovalsFor,
   useDecoy,
-  useEngagedKillSwitches,
   useFleetHealth,
   usePersona,
   useLastDegradedSession,
@@ -28,11 +29,10 @@ import {
   useSensorLookup,
   useInternalRanges,
 } from './data';
-import { covers } from './killStanding';
 import { publicAddress } from './addresses';
 import { DecoyActions } from './DecoyActions';
 import { BurnBadge, ChannelBadge, ExposureBadge, FleetNav, LifecycleBadge, styles } from './ui';
-import { EXPOSURE_CLASS_LABEL, SCOPE_LABEL, isInternetFacing } from './vocab';
+import { EXPOSURE_CLASS_LABEL, isInternetFacing } from './vocab';
 import { ApprovalRequest, ApprovalStatus } from '@/components/approval';
 
 const APPROVAL_SCOPE_LABEL: Record<string, string> = {
@@ -41,18 +41,6 @@ const APPROVAL_SCOPE_LABEL: Record<string, string> = {
   egress: 'Egress policy',
   twin_policy: 'Twin policy',
 };
-
-/** Engaged kill switches that stop this decoy (the ones `setDecoyLifecycle` checks). */
-export function coveringSwitches(
-  switches: readonly KillSwitch[],
-  decoy: DecoyView,
-  sensors: ReadonlyMap<string, Sensor>,
-): readonly KillSwitch[] {
-  const lookups = { decoys: new Map([[decoy.id, decoy.spec]]), sensors };
-  return switches.filter(
-    (k) => k.state === 'engaged' && covers(k, 'decoy', decoy.id, lookups) === true,
-  );
-}
 
 /**
  * One decoy (docs/05 §2.9, workflows W4 and W5): placement, persona, profile versions and
@@ -66,7 +54,6 @@ export function DecoyPage() {
   const navigate = useNavigate();
   const resource = useDecoy(id);
   const health = useFleetHealth();
-  const switches = useEngagedKillSwitches();
   const sensors = useSensorLookup();
   const ranges = useInternalRanges();
   const approvals = useApprovalsFor(id, !!resource.data);
@@ -76,17 +63,17 @@ export function DecoyPage() {
   const decoy = resource.data?.body ?? null;
   const etag = resource.data?.etag ?? decoy?.meta.etag ?? '';
   const burn = useMemo(() => health.data?.decoys.find((d) => d.id === id), [health.data, id]);
-  const covering = useMemo(
-    () =>
-      decoy
-        ? coveringSwitches(
-            switches.data?.items ?? [],
-            decoy,
-            new Map((sensors.data?.items ?? []).map((s) => [s.id, s.spec])),
-          )
-        : [],
-    [decoy, switches.data, sensors.data],
+  const coveringState = useCovering(
+    'decoy',
+    id,
+    {
+      decoys: new Map(decoy ? [[decoy.id, decoy.spec]] : []),
+      sensors: new Map((sensors.data?.items ?? []).map((s) => [s.id, s.spec])),
+      allSensors: !!sensors.data && !isCut(sensors.data),
+    },
+    !decoy || sensors.isPending,
   );
+  const covering = coveringState.covering;
   const link = (to: string) => withGlobalParams(to, location.search);
 
   if (resource.isPending)
@@ -139,22 +126,10 @@ export function DecoyPage() {
         }
       />
       <FleetNav />
-      {covering.length > 0 && (
-        <div role="status" aria-label="Kill switches in force" className={styles.danger}>
-          <p style={{ margin: 0 }}>
-            <strong>Stopped by a kill switch.</strong> Deploying or resuming this decoy is refused
-            until every switch below is released (two-person request).
-          </p>
-          <ul className={styles.list}>
-            {covering.map((k) => (
-              <li key={k.id}>
-                <Link to={link(paths.killSwitch(k.id))}>{SCOPE_LABEL[k.scope]}</Link> engaged by{' '}
-                {k.engaged_by} at {formatTimestamp(k.engaged_at)}: <span>{k.reason}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
+      <CoveringSwitches
+        state={coveringState}
+        effect="Deploying or resuming this decoy is refused until every switch below is released (two-person request)."
+      />
       {pending.length > 0 && (
         <div className={styles.stack}>
           {pending.map((a) => (

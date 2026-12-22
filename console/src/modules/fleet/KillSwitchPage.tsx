@@ -5,11 +5,18 @@ import { paths } from '@/app/paths';
 import { useTimeRange } from '@/app/time';
 import { Banner, Card, ErrorState, KeyValues, Page, PageHeader, Skeleton } from '@/components';
 import { ApprovalRequest, ApprovalStatus } from '@/components/approval';
+import { hasAheadNodes, refreshInterval } from '@/domain/killStanding';
+import {
+  StaleWarning,
+  SwitchProblems,
+  useNowTicking,
+  useOutOfDate,
+  Verdict,
+} from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useApprovalsFor, useKillSwitch } from './data';
 import { AffectedLink } from './EngageKillSwitchDialog';
-import { hasAheadNodes } from './killStanding';
-import { NodeTable, StaleWarning, SwitchProblems, Verdict } from './StandingViews';
+import { NodeTable } from './StandingViews';
 import { KillSwitchStateBadge } from './KillSwitchesPage';
 import { ReleasePanel } from './ReleasePanel';
 import { FleetNav, styles } from './ui';
@@ -27,6 +34,8 @@ export function KillSwitchPage() {
   const location = useLocation();
   const { now } = useTimeRange();
   const k = useKillSwitch(id);
+  const clock = useNowTicking();
+  const asOf = useOutOfDate(k, refreshInterval(k.data, clock));
   const link = (to: string) => withGlobalParams(to, location.search);
   const crumbs = [
     { label: 'Fleet', to: link(paths.fleet) },
@@ -47,7 +56,6 @@ export function KillSwitchPage() {
       </Page>
     );
   const s = k.data;
-  const stale = k.isError;
   const title = `${SCOPE_LABEL[s.scope]}${s.target ? `: ${s.target}` : ''}`;
 
   return (
@@ -55,15 +63,15 @@ export function KillSwitchPage() {
       <PageHeader
         title={title}
         breadcrumbs={[...crumbs, { label: s.id }]}
-        meta={<KillSwitchStateBadge state={s.state} />}
+        meta={<KillSwitchStateBadge k={s} />}
       />
       <FleetNav />
-      {stale && <StaleWarning at={k.dataUpdatedAt} reason={k.error.message} />}
-      <Verdict k={s} asOf={stale ? k.dataUpdatedAt : null} />
+      {asOf && <StaleWarning at={asOf} reason={k.error?.message} />}
+      <Verdict k={s} asOf={asOf} />
       <SwitchProblems k={s} />
       {hasAheadNodes(s) && <Restored />}
       <Card title="Nodes" subtitle="What each node reports, worst first">
-        <NodeTable k={s} now={now} />
+        <NodeTable k={s} now={now} outOfDate={asOf !== null} />
       </Card>
       {s.state === 'engaged' && s.scope !== 'session' && <ReleasePanel k={s} />}
       <div className={styles.grid2}>

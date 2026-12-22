@@ -1,90 +1,13 @@
-/**
- * The standing of a kill switch on the nodes, to be read at a glance: a verdict in words with an
- * icon (colour never carries it alone), what the server could not do, and every node, worst
- * first.
- */
+/** The nodes of a kill switch, worst first. The verdict above them is shared (`@/investigation`). */
 
-import { AlertTriangle, CheckCircle2, HelpCircle, OctagonAlert } from 'lucide-react';
 import { Link, useLocation } from 'react-router';
 import type { KillSwitch } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
-import { Badge, Banner } from '@/components';
+import { Badge } from '@/components';
 import { formatInt, formatRelative, formatTimestamp } from '@/lib/format';
-import { listWordLabel, nodeRows, problems, standing, type Standing } from './killStanding';
+import { listWordLabel, nodeRows } from '@/domain/killStanding';
 import { styles } from './ui';
-
-function Icon({ standing: s }: { standing: Standing }) {
-  const I =
-    s.verdict === 'confirmed'
-      ? CheckCircle2
-      : s.verdict === 'unknown'
-        ? HelpCircle
-        : s.tone === 'danger'
-          ? OctagonAlert
-          : AlertTriangle;
-  return <I size={22} aria-hidden="true" />;
-}
-
-/** The verdict: whether the nodes apply the switch, in one line, announced when it changes. */
-export function Verdict({
-  k,
-  label = 'Node standing',
-  asOf,
-}: {
-  k: KillSwitch;
-  label?: string;
-  /** When the reading was taken, when the last refresh failed. */
-  asOf?: number | null;
-}) {
-  const s = standing(k);
-  return (
-    <div
-      className={styles.verdict}
-      data-tone={s.tone}
-      data-verdict={s.verdict}
-      role="status"
-      aria-label={label}
-    >
-      <Icon standing={s} />
-      <div>
-        <strong className={styles.verdictHeadline}>{s.headline}</strong>
-        <span className={styles.verdictDetail}>
-          {s.detail}
-          {asOf ? ` As read at ${formatTimestamp(asOf)}: it may be out of date.` : ''}
-        </span>
-      </div>
-    </div>
-  );
-}
-
-/** What the server could not do, each in its own alert, with its words. */
-export function SwitchProblems({ k }: { k: KillSwitch }) {
-  return (
-    <>
-      {problems(k).map((p) => (
-        <Banner key={p.title} tone={p.tone} label={p.title}>
-          <span>
-            <strong>{p.title}:</strong> {p.words}
-          </span>
-          {p.consequence && <span>{p.consequence}</span>}
-        </Banner>
-      ))}
-    </>
-  );
-}
-
-/** Says that what is on screen is not current. */
-export function StaleWarning({ at, reason }: { at: number; reason: string }) {
-  return (
-    <Banner tone="danger" label="Not up to date">
-      <span>
-        <strong>The last refresh failed</strong> ({reason}). What follows was read at{' '}
-        {formatTimestamp(at)} and may no longer be true.
-      </span>
-    </Banner>
-  );
-}
 
 /** `farm_node:<name>` or `sensor:<id>`, as a link to its page. */
 export function NodeLink({ node }: { node: string }) {
@@ -102,7 +25,16 @@ export function NodeLink({ node }: { node: string }) {
 }
 
 /** Every node the API lists for the switch, worst first. */
-export function NodeTable({ k, now }: { k: KillSwitch; now: number }) {
+export function NodeTable({
+  k,
+  now,
+  outOfDate = false,
+}: {
+  k: KillSwitch;
+  now: number;
+  /** The reading is too old to vouch for: no node is shown as good. */
+  outOfDate?: boolean;
+}) {
   const rows = nodeRows(k);
   if (rows.length === 0)
     return (
@@ -112,7 +44,9 @@ export function NodeTable({ k, now }: { k: KillSwitch; now: number }) {
     );
   return (
     <table className={styles.table}>
-      <caption className={styles.muted}>Nodes, worst first ({formatInt(rows.length)})</caption>
+      <caption className={styles.muted}>
+        Nodes, worst first ({formatInt(rows.length)}){outOfDate ? ', as last read' : ''}
+      </caption>
       <thead>
         <tr>
           <th scope="col">Standing</th>
@@ -128,7 +62,7 @@ export function NodeTable({ k, now }: { k: KillSwitch; now: number }) {
         {rows.map((r) => (
           <tr key={r.node}>
             <td>
-              <Badge tone={r.tone} title={r.meaning}>
+              <Badge tone={outOfDate ? 'neutral' : r.tone} title={r.meaning}>
                 {r.label}
               </Badge>
               {!r.confirmed && <span className={styles.small}> {r.meaning}</span>}

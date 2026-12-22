@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link, useLocation } from 'react-router';
-import { isApiError } from '@/api';
+import { mayHaveBeenDone, useInvalidateModules } from '@/api';
 import type { KillSwitch, KillSwitchScope } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useOperationAccess } from '@/auth';
@@ -15,6 +15,14 @@ import {
   Textarea,
   TextInput,
 } from '@/components';
+import { refreshInterval } from '@/domain/killStanding';
+import {
+  StaleWarning,
+  SwitchProblems,
+  useNowTicking,
+  useOutOfDate,
+  Verdict,
+} from '@/investigation';
 import { formatInt } from '@/lib/format';
 import {
   useDecoyLookup,
@@ -24,7 +32,6 @@ import {
   useSensorLookup,
   LOOKUP_LIMIT,
 } from './data';
-import { SwitchProblems, Verdict } from './StandingViews';
 import { sensorGroups } from './placement';
 import { PermissionLine, styles } from './ui';
 import {
@@ -72,13 +79,14 @@ export interface EngageKillSwitchDialogProps {
 export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDialogProps) {
   const access = useOperationAccess('engageKillSwitch');
   const engage = useEngageKillSwitch();
+  const invalidate = useInvalidateModules();
   const decoys = useDecoyLookup();
   const sensors = useSensorLookup();
   const health = useFleetHealth();
   const [scope, setScope] = useState<KillSwitchScope>(initial?.scope ?? 'decoy');
   const [target, setTarget] = useState(initial?.target ?? '');
   const [reason, setReason] = useState('');
-  const [engaged, setEngaged] = useState<KillSwitch | null>(null);
+  const [engaged, setEngaged] = useState<{ k: KillSwitch; at: number } | null>(null);
 
   const exposed = (decoys.data?.items ?? []).filter(
     (d) => isExposedState(d.spec.lifecycle) || d.spec.lifecycle === 'approved',
@@ -90,11 +98,10 @@ export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDia
     atLeast: (decoys.data?.items.length ?? 0) >= LOOKUP_LIMIT,
     read: !!decoys.data && !!sensors.data,
   });
-  // No answer, or a failure after the server took the request: the switch may be engaged.
+  // No answer, a success that could not be read, a failure after the server took the request, or
+  // a conflict (the server answers 409 only once the switch is recorded): it may be engaged.
   const unsure =
-    isApiError(engage.error) &&
-    (engage.error.code === 'network' ||
-      (engage.error.status >= 500 && !engage.error.isNotConfigured));
+    engage.error !== null && (mayHaveBeenDone(engage.error) || engage.error.status === 409);
   const needsTarget = scopeNeedsTarget(scope);
   const ready = access.allowed && reason.trim().length > 0 && (!needsTarget || !!target.trim());
 
@@ -108,13 +115,15 @@ export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDia
           ...(needsTarget ? { target: target.trim() } : {}),
         },
       });
-      setEngaged(res.body);
-    } catch {
-      // Shown from the mutation's error.
+      setEngaged({ k: res.body, at: Date.now() });
+    } catch (error) {
+      // Shown from the mutation's error. It may be engaged: read the switches again.
+      if (mayHaveBeenDone(error)) void invalidate(['fleet']);
     }
   };
 
-  if (engaged) return <Engaged key="engaged" initial={engaged} onClose={onClose} />;
+  if (engaged)
+    return <Engaged key="engaged" initial={engaged.k} answeredAt={engaged.at} onClose={onClose} />;
 
   const targetControl = (() => {
     switch (scope) {
@@ -222,14 +231,16 @@ export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDia
             maxLength={1000}
           />
         </Field>
-        <ChangeError error={engage.error} label="Kill switch refused" />
-        {unsure && (
+        {unsure ? (
           <Banner tone="danger" label="Outcome unknown">
             <span>
               <strong>The switch may or may not have been engaged.</strong> Check the list of kill
               switches before trying again.
             </span>
+            <span>{engage.error?.message}</span>
           </Banner>
+        ) : (
+          <ChangeError error={engage.error} label="Kill switch refused" />
         )}
       </form>
     </Dialog>
@@ -273,16 +284,35 @@ function reachOf(
  * The switch just recorded. Recorded is not applied: the verdict on the nodes comes first and is
  * read again until it is confirmed.
  */
-function Engaged({ initial, onClose }: { initial: KillSwitch; onClose: () => void }) {
+function Engaged({
+  initial,
+  answeredAt,
+  onClose,
+}: {
+  initial: KillSwitch;
+  /** When the engagement answered: what it said is the reading until a newer one. */
+  answeredAt: number;
+  onClose: () => void;
+}) {
   const location = useLocation();
   const q = useKillSwitch(initial.id);
   const k = q.data ?? initial;
+  const now = useNowTicking();
+  const asOf = useOutOfDate(
+    { dataUpdatedAt: q.dataUpdatedAt || answeredAt, isError: q.isError },
+    refreshInterval(k, now),
+  );
+  const released = k.state === 'released';
   return (
     <Dialog
       open
       onClose={onClose}
-      title="Kill switch engaged"
-      description="Recorded. Whether the nodes apply it is shown below and read again until they do."
+      title={released ? 'Kill switch released' : 'Kill switch engaged'}
+      description={
+        released
+          ? 'It was released since. Whether the nodes apply the release is shown below.'
+          : 'Recorded. Whether the nodes apply it is shown below and read again until they do.'
+      }
       size="md"
       footer={
         <Button variant="primary" onClick={onClose}>
@@ -291,7 +321,8 @@ function Engaged({ initial, onClose }: { initial: KillSwitch; onClose: () => voi
       }
     >
       <div className={styles.stack} role="group" aria-label="Kill switch state">
-        <Verdict k={k} asOf={q.isError ? q.dataUpdatedAt : null} />
+        {asOf && <StaleWarning at={asOf} reason={q.error?.message} />}
+        <Verdict k={k} asOf={asOf} />
         <SwitchProblems k={k} />
         <KeyValues
           label="Engaged"

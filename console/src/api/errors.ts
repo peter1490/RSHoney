@@ -127,6 +127,17 @@ export function isApiError(value: unknown): value is ApiError {
   return value instanceof ApiError;
 }
 
+/**
+ * Whether a change that failed this way may nevertheless have been made: no answer (network,
+ * time-out), a success that could not be read, or a failure after the server took the request.
+ * A refusal (4xx), or a server that says it cannot do it at all, changed nothing.
+ */
+export function mayHaveBeenDone(error: unknown): boolean {
+  if (!isApiError(error)) return true;
+  if (error.isNotConfigured || error.isUnavailable) return false;
+  return error.status < 300 || error.status >= 500;
+}
+
 /** The field errors of a refused change (`validation_failed`, `policy_violation`), in order. */
 export function fieldProblemsOf(error: unknown): readonly FieldProblem[] {
   return isApiError(error) ? error.fieldErrors : [];
