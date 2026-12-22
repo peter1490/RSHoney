@@ -3,14 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-use rsh_alert::{AlertAction, Engine, EngineConfig};
+use rsh_alert::{AlertAction, Engine, EngineConfig, ReloadReport};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use tokio::task::JoinHandle;
 
-use crate::console::{ConsoleFeed, Lists, build};
+use crate::console::{AlertSet, Built, ConsoleFeed, ConsoleSnapshot, Lists, build};
 use crate::stage::StageContext;
 
 /// Longest a report waits for the store.
@@ -74,6 +76,41 @@ struct Applied {
     disabled: BTreeSet<String>,
     /// Every destination the applied configuration has, routed or not.
     destinations: BTreeSet<String>,
+    /// What it was made of, kept with the engine's state.
+    set: Arc<AlertSet>,
+}
+
+/// The last set of the console that the engine took, as the engine's snapshot keeps it, so
+/// that a restart runs it again while the store's is refused or cannot be read.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Saved {
+    set: AlertSet,
+    loaded_at_ms: i64,
+    #[serde(default)]
+    ever_routed: BTreeSet<String>,
+}
+
+/// Gives `engine` the configuration `snapshot` makes with the files; `Err` says why it is
+/// refused.
+fn load(
+    engine: &mut Engine,
+    file_pack: Option<&Value>,
+    config: &EngineConfig,
+    snapshot: &ConsoleSnapshot,
+    now_ms: i64,
+) -> Result<(ReloadReport, Built), String> {
+    let built = build(file_pack, config, snapshot, now_ms)?;
+    let report = engine
+        .reload(&built.document)
+        .map_err(|e| crate::console::refusal_of(&e))?;
+    for r in &report.rejected {
+        tracing::warn!(
+            location = %r.location,
+            reason = %r.message,
+            "console configuration: an entry was left out"
+        );
+    }
+    Ok((report, built))
 }
 
 /// One lane's view of the console.
@@ -133,13 +170,78 @@ impl Console {
         })
     }
 
-    pub(super) fn lists(&self) -> std::sync::Arc<Lists> {
+    pub(super) fn lists(&self) -> Arc<Lists> {
         self.feed.lists()
     }
 
     /// Now, by the clock the console's writes are stamped with.
     pub(super) fn now_ms(&self) -> i64 {
         self.feed.now_ms()
+    }
+
+    /// The destinations that have a stored route while no set of the console was ever taken:
+    /// what their route asks is not known, and nothing is sent to them.
+    pub(super) fn held(&self) -> BTreeSet<String> {
+        if self.applied.is_some() {
+            return BTreeSet::new();
+        }
+        let (snapshot, _) = self.feed.current();
+        snapshot.routes.iter().map(|r| r.name.clone()).collect()
+    }
+
+    /// What the engine's snapshot keeps of the console.
+    pub(super) fn saved(&self) -> Option<Saved> {
+        self.applied.as_ref().map(|a| Saved {
+            set: (*a.set).clone(),
+            loaded_at_ms: a.loaded_at_ms,
+            ever_routed: self.ever_routed.clone(),
+        })
+    }
+
+    /// Runs the set `saved` again, before the engine's state is restored over it. What the
+    /// store holds now is then looked at again, between two items as always: a set it takes
+    /// replaces this one, closing the alerts of the rules it no longer has.
+    pub(super) fn restore(
+        &mut self,
+        saved: Saved,
+        engine: &mut Engine,
+        file_pack: Option<&Value>,
+        config: &EngineConfig,
+    ) {
+        self.ever_routed.extend(saved.ever_routed);
+        let set = Arc::new(saved.set);
+        let snapshot = (*set).clone().into_snapshot();
+        match load(engine, file_pack, config, &snapshot, self.feed.now_ms()) {
+            // No generation: the report keeps the time the set was loaded.
+            Ok((_, built)) => self.take(built, u64::MAX, saved.loaded_at_ms, set),
+            Err(why) => tracing::error!(
+                reason = %why,
+                "the console's last configuration cannot be run again with these files"
+            ),
+        }
+        self.seen = 0;
+        self.changed = true;
+    }
+
+    /// Records that the engine runs `built`.
+    fn take(&mut self, built: Built, generation: u64, loaded_at_ms: i64, set: Arc<AlertSet>) {
+        let destinations = built
+            .document
+            .destinations
+            .iter()
+            .map(|d| d.name.clone())
+            .collect();
+        let (rules, routes, disabled) = (built.rules, built.routes, built.disabled);
+        self.ever_routed.extend(routes.iter().cloned());
+        self.applied = Some(Applied {
+            generation,
+            loaded_at_ms,
+            rules,
+            routes,
+            disabled,
+            destinations,
+            set,
+        });
     }
 
     /// Gives `engine` the latest snapshot when it is new. A refused set changes nothing;
@@ -156,43 +258,15 @@ impl Console {
         }
         self.seen = snapshot.generation;
         self.changed = true;
-        let built = build(file_pack, config, &snapshot, self.feed.now_ms());
-        let outcome = built.and_then(|b| {
-            engine
-                .reload(&b.document)
-                .map(|report| (report, b))
-                .map_err(|e| crate::console::refusal_of(&e))
-        });
-        match outcome {
+        match load(engine, file_pack, config, &snapshot, self.feed.now_ms()) {
             Ok((report, built)) => {
-                let destinations = built
-                    .document
-                    .destinations
-                    .iter()
-                    .map(|d| d.name.clone())
-                    .collect();
-                let (rules, routes, disabled) = (built.rules, built.routes, built.disabled);
-                self.ever_routed.extend(routes.iter().cloned());
-                for r in &report.rejected {
-                    tracing::warn!(
-                        location = %r.location,
-                        reason = %r.message,
-                        "console configuration: an entry was left out"
-                    );
-                }
                 tracing::info!(
                     generation = snapshot.generation,
-                    rules = rules.len(),
+                    rules = built.rules.len(),
                     "console configuration applied"
                 );
-                self.applied = Some(Applied {
-                    generation: snapshot.generation,
-                    loaded_at_ms: confirmed,
-                    rules,
-                    routes,
-                    disabled,
-                    destinations,
-                });
+                let set = Arc::new(snapshot.alert_set());
+                self.take(built, snapshot.generation, confirmed, set);
                 self.refused = None;
                 report.actions
             }

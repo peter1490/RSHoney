@@ -165,13 +165,15 @@ characters with spaces and bounds every text (`text.*`). Tests:
   So a flood of low alerts cannot hold back a critical one
   (`a_flood_of_lower_alerts_cannot_hold_back_a_critical_one`).
 * **Snapshot** (lane 0, JSON, format 1): lane clock, tick counter, `rsh_alert::EngineSnapshot`,
-  cap windows and queue. Restore checks the format; rules removed since the snapshot are dropped
-  with a warning. Size stays flat once the limits are reached
-  (`state_stays_bounded_under_a_flood_of_distinct_keys`).
+  cap windows and queue, and the console's last accepted set (no secret). Restore checks the
+  format, runs that set again before the engine's state (crate README, "Restarts"), and drops
+  rules removed since the snapshot with a warning. Size stays flat once the limits are reached
+  (`state_stays_bounded_under_a_flood_of_distinct_keys`); the console's set is bounded by
+  `store.console.max_records` per collection.
 
 Metrics (`rsh_workers_stage_counter_total{stage="alert",name=…}` and the stage gauge family): `documents`, `documents_skipped`,
 `alerts_opened`, `firings_suppressed`, `records_emitted`, `rate_capped_rule`,
-`rate_capped_global`, `rate_cap_released`, `rate_cap_dropped`; gauges `open_alerts`,
+`rate_capped_global`, `rate_cap_released`, `rate_cap_dropped`, `digests_held_back`; gauges `open_alerts`,
 `rate_cap_queue`. Labels never carry input values.
 
 ## Late, out-of-order events and closed sessions

@@ -25,7 +25,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use parking_lot::RwLock;
-use rsh_alert::console::{Matcher, REPORT_FORMAT, REPORT_NAMESPACE, RunReport, values};
+use rsh_alert::console::{
+    Matcher, REPORT_FORMAT, REPORT_NAMESPACE, RunReport, destination_of, values,
+};
 use rsh_base::Env;
 use rsh_store::StoreError;
 use rsh_store::actor_state::CasActorStateStore;
@@ -115,7 +117,7 @@ impl ConsoleSettings {
 }
 
 /// A console alert rule.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RuleRecord {
     /// Rule id.
     pub id: String,
@@ -126,7 +128,7 @@ pub struct RuleRecord {
 }
 
 /// A console notification route.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RouteRecord {
     /// Destination name.
     pub name: String,
@@ -135,7 +137,7 @@ pub struct RouteRecord {
 }
 
 /// A console maintenance window.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowRecord {
     /// Record id.
     pub id: String,
@@ -144,7 +146,7 @@ pub struct WindowRecord {
 }
 
 /// A console suppression or mute.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SuppressionRecord {
     /// Record id.
     pub id: String,
@@ -184,6 +186,53 @@ pub struct ConsoleSnapshot {
     /// What of the lists cannot be read (a record, or more records than are read), and what
     /// is therefore not published ([`Lists::holds`]).
     pub lists_problem: Option<String>,
+}
+
+/// The records the engine's configuration is made of, as they are kept with the engine's
+/// state. A route is reduced to the fields a destination is made of: nothing else of a record,
+/// and so no secret, goes into a checkpoint.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AlertSet {
+    /// Alert rules.
+    pub rules: Vec<RuleRecord>,
+    /// Notification routes.
+    pub routes: Vec<RouteRecord>,
+    /// Maintenance windows.
+    pub windows: Vec<WindowRecord>,
+    /// Suppressions and mutes.
+    pub suppressions: Vec<SuppressionRecord>,
+}
+
+impl ConsoleSnapshot {
+    /// The engine's part of the snapshot.
+    pub fn alert_set(&self) -> AlertSet {
+        AlertSet {
+            rules: self.rules.clone(),
+            routes: self
+                .routes
+                .iter()
+                .map(|r| RouteRecord {
+                    name: r.name.clone(),
+                    spec: destination_of(&r.spec),
+                })
+                .collect(),
+            windows: self.windows.clone(),
+            suppressions: self.suppressions.clone(),
+        }
+    }
+}
+
+impl AlertSet {
+    /// A snapshot holding this set and no list, for [`build`].
+    pub fn into_snapshot(self) -> ConsoleSnapshot {
+        ConsoleSnapshot {
+            rules: self.rules,
+            routes: self.routes,
+            windows: self.windows,
+            suppressions: self.suppressions,
+            ..ConsoleSnapshot::default()
+        }
+    }
 }
 
 /// The records of one collection, or why they are more than this instance takes.
@@ -436,10 +485,23 @@ impl ConsoleFeed {
             }
         }
 
+        // Read past the set's bound: the names say which destinations have a stored route,
+        // also while the set is refused.
+        let max = self.0.settings.max_records;
         let routes = taken(
-            self.collection("notification_route").await?,
+            self.up_to(
+                "notification_route",
+                max.max(self.0.settings.list_bound),
+                " (store.console.max_records)",
+            )
+            .await?,
             &mut out.problems,
         );
+        if routes.len() > max {
+            out.problems.push(format!(
+                "notification_route: more than {max} records (store.console.max_records)"
+            ));
+        }
         mark_all(&mut h, "notification_route", &routes);
         for r in routes {
             match r.value.get("spec") {

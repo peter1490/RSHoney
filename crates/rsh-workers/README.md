@@ -98,6 +98,16 @@ and validated whole, and the engine swaps it between two items of a lane. A set 
 its collections) changes nothing: the last good one stays, `console_refused` is 1 and the reason,
 with the record, is logged and reported (rsh-api serves it as `refused`).
 
+**Restarts.** The alert lane's checkpoint keeps the last set it took (rules, routes reduced to
+the fields of a destination, windows and suppressions; no secret), and a restored lane runs it
+again before it looks at the store's: a set that is refused, or cannot be read, then changes
+nothing. Until a set was ever taken (a first start on a refused set), **nothing is sent to a
+destination that has a stored route**, since what the route asks is not known (`not_routed`; a
+digest of theirs is dropped and counted `digests_held_back`). Two cases are not covered: a lane
+without a checkpoint (no state backend) forgets its set on restart, and a lane that starts with
+the store unreadable and nothing restored does not know which routes are stored, and serves the
+files' destinations as the files say.
+
 The two lists (known scanners and allow-list) are applied apart from that set: a refused set does
 not stop a new allow entry from applying. Networks and names are read by the functions the API
 writes them with (`rsh_alert::console::values`), so what the API takes is what is applied. The

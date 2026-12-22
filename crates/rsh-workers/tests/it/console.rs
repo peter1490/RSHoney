@@ -749,6 +749,215 @@ async fn report(console: &Console) -> Option<RunReport> {
 const INTERNAL: &str = "crit.internal-decoy";
 const TOKEN: &str = "crit.honeytoken-production";
 
+/// [`routed_with`] on a state backend, so that a second run restores what the first kept.
+/// The console is left as it is: read or not.
+async fn routed_on(
+    env: &Arc<TestEnv>,
+    console: &Console,
+    hook: &sp::Receiver,
+    all: &sp::Receiver,
+    state: &MemoryStateBackend,
+    alert: Value,
+) -> Harness {
+    Harness::builder()
+        .env(env.clone())
+        .registry(sa::registry())
+        .services(console.services())
+        .state(state.clone())
+        .stage_config("alert", sa::config(alert))
+        .stage_config(
+            "publish",
+            sp::config(
+                vec![
+                    sp::webhook("soc-hook", &hook.url(), &["alerts"], "red"),
+                    sp::webhook("all", &all.url(), &["alerts"], "red"),
+                ],
+                json!({}),
+            ),
+        )
+        .configure(|c| {
+            c.checkpoint_interval_ms = 50;
+            c.tick_interval_ms = 0;
+        })
+        .start()
+        .await
+        .expect("pipeline")
+}
+
+/// A console rule that opens one alert for each source of HTTP events.
+async fn probe_rule(console: &Console) {
+    console
+        .write(
+            "alert_rule",
+            1,
+            json!({"spec": {"id": "r1", "version": 1, "severity": "medium",
+                            "title": "console probe {{source.ip}}",
+                            "when": {"field": "event.dataset", "eq": "rshoney.http"},
+                            "dedup": {"by": ["source.ip"]}}}),
+        )
+        .await;
+}
+
+/// A record the engine cannot take: the console's set is refused as a whole.
+async fn unreadable_rule(console: &Console) {
+    console
+        .write("alert_rule", 3, json!({"spec": {"id": "somebody-else"}}))
+        .await;
+}
+
+/// Ticks until the alert lane reports the console's set as refused.
+async fn until_refused(h: &Harness, env: &TestEnv, console: &Console) {
+    for _ in 0..400 {
+        h.tick().await.expect("tick");
+        env.advance(Duration::from_secs(1));
+        if report(console).await.and_then(|r| r.refused).is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never refused: {:?}", report(console).await);
+}
+
+/// The actions of the alert records about `rule`.
+fn actions_about(h: &Harness, rule: &str) -> Vec<String> {
+    h.derived()
+        .into_iter()
+        .filter_map(|(_, d)| match d {
+            DerivedRecord::Alert(a) if a.rule == rule => serde_json::to_value(a.action)
+                .ok()?
+                .as_str()
+                .map(str::to_owned),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_set_stays_in_force_across_a_restart() {
+    let env = support::test_env(536);
+    let console = console(&env);
+    probe_rule(&console).await;
+    console
+        .write(
+            "notification_route",
+            2,
+            json!({"spec": {"name": "soc-hook", "channel": "webhook", "min_severity": "low",
+                            "enabled": false}}),
+        )
+        .await;
+    console.feed.refresh().await.expect("read");
+    console.feed.start_reporting();
+    let (hook, all) = (sp::Receiver::start().await, sp::Receiver::start().await);
+    let state = MemoryStateBackend::new();
+    let mut h = routed_on(&env, &console, &hook, &all, &state, json!({})).await;
+    let decoy = support::decoy_id(&env);
+    let touch = |ip: &str, sid: &str, secs: i64, n: u64| {
+        sa::internal(sa::event(Dataset::Http, sid, ip, &decoy, secs, n))
+    };
+    let sid = support::session_id(&env);
+    h.send_event(&touch("192.0.2.10", &sid, 1, 1), FARM)
+        .await
+        .expect("sent");
+    h.settle().await.expect("settled");
+    until(&h, &env, || about(&all, "console probe 192.0.2.10") > 0).await;
+
+    unreadable_rule(&console).await;
+    console.feed.refresh().await.expect("read");
+    until_refused(&h, &env, &console).await;
+    h.finish().await.expect("stopped");
+
+    // The next run finds the console's set still refused.
+    let restarted = console_on(&env, console.state.clone(), console.docs.clone());
+    restarted.feed.refresh().await.expect("read");
+    restarted.feed.start_reporting();
+    let mut h = routed_on(&env, &restarted, &hook, &all, &state, json!({})).await;
+    let other = support::session_id(&env);
+    h.send_event(&touch("192.0.2.11", &other, 2, 2), FARM)
+        .await
+        .expect("sent");
+    h.send_event(&touch("192.0.2.10", &sid, 3, 3), FARM)
+        .await
+        .expect("sent");
+    h.settle().await.expect("settled");
+    until(&h, &env, || about(&all, "console probe 192.0.2.11") > 0).await;
+    until_refused(&h, &env, &restarted).await;
+    // The rule is still run, its open alert is neither closed nor opened again, and the
+    // disabled route's destination still gets nothing.
+    assert_eq!(about(&all, "console probe 192.0.2.10"), 1, "{}", all.text());
+    assert!(
+        !actions_about(&h, "r1").iter().any(|a| a == "closed"),
+        "{:?}",
+        actions_about(&h, "r1")
+    );
+    assert!(hook.items().is_empty(), "{}", hook.text());
+    let said = report(&restarted).await.expect("reported");
+    assert!(said.rules.contains_key("r1"), "{said:?}");
+    h.finish().await.expect("stopped");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn until_a_set_is_taken_nothing_goes_to_a_destination_with_a_stored_route() {
+    let env = support::test_env(537);
+    let console = console(&env);
+    console
+        .write(
+            "notification_route",
+            2,
+            json!({"spec": {"name": "soc-hook", "channel": "webhook", "min_severity": "low"}}),
+        )
+        .await;
+    unreadable_rule(&console).await;
+    console.feed.refresh().await.expect("read");
+    console.feed.start_reporting();
+    let (hook, all) = (sp::Receiver::start().await, sp::Receiver::start().await);
+    let state = MemoryStateBackend::new();
+    let caps = json!({"rate_caps": {"window_secs": 3600, "per_rule": 1}});
+    let mut h = routed_on(&env, &console, &hook, &all, &state, caps).await;
+    let sid = support::session_id(&env);
+    for n in 1..=2 {
+        let decoy = support::decoy_id(&env);
+        let touch = sa::internal(sa::event(
+            Dataset::Http,
+            &sid,
+            "192.0.2.10",
+            &decoy,
+            n as i64,
+            n,
+        ));
+        h.send_event(&touch, FARM).await.expect("sent");
+    }
+    h.settle().await.expect("settled");
+    // The file's alerts and cap notices go where no route is stored, and nowhere else.
+    until(&h, &env, || {
+        about(&all, "Internal decoy") > 0 && all.text().contains("rate cap")
+    })
+    .await;
+    let mut rounds = 0;
+    until(&h, &env, || {
+        rounds += 1;
+        rounds > 10
+    })
+    .await;
+    assert!(hook.items().is_empty(), "{}", hook.text());
+
+    // The set is taken: the route is applied.
+    console.remove("alert_rule", 3).await;
+    console.feed.refresh().await.expect("read");
+    let decoy = support::decoy_id(&env);
+    let touch = sa::internal(sa::event(
+        Dataset::Honeytoken,
+        &sid,
+        "192.0.2.11",
+        &decoy,
+        3,
+        3,
+    ));
+    h.send_event(&touch, FARM).await.expect("sent");
+    h.settle().await.expect("settled");
+    until(&h, &env, || !hook.items().is_empty()).await;
+    h.finish().await.expect("stopped");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_route_decides_what_its_destination_gets() {
     let env = support::test_env(523);

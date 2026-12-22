@@ -513,6 +513,9 @@ struct Snapshot {
     /// Lane time of the last forced digest release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_digest_flush_ms: Option<i64>,
+    /// The console's set the engine ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    console: Option<console::Saved>,
 }
 
 /// The stage instance of one lane.
@@ -885,9 +888,19 @@ impl AlertStage {
             .as_ref()
             .map(console::Console::routes)
             .unwrap_or_default();
+        // Destinations nothing may be sent to: they have a route no set was ever taken with.
+        let held = self
+            .console
+            .as_ref()
+            .map(console::Console::held)
+            .unwrap_or_default();
         for a in actions {
             if let AlertAction::Digest { digest } = &a {
                 digests = digests.saturating_add(1);
+                if held.contains(&digest.destination) {
+                    cx.count("digests_held_back", 1);
+                    continue;
+                }
                 let dg = &self.cfg().digests;
                 let routed = managed.contains(&digest.destination);
                 // What was held for a route since deleted comes back when it goes.
@@ -901,14 +914,15 @@ impl AlertStage {
                 }
                 let mut rec = digest_record(digest, &dg.rule, &text);
                 // The digest is its own destination's and no other's.
-                rec.routing = (!managed.is_empty() || orphaned).then(|| {
-                    let (mut to, skip): (Vec<_>, Vec<_>) = managed
+                rec.routing = (!managed.is_empty() || orphaned || !held.is_empty()).then(|| {
+                    let (mut to, mut skip): (Vec<_>, Vec<_>) = managed
                         .iter()
                         .cloned()
                         .partition(|m| *m == digest.destination);
                     if orphaned {
                         to.push(digest.destination.clone());
                     }
+                    skip.extend(held.iter().cloned());
                     AlertRouting {
                         to,
                         skip,
@@ -960,6 +974,12 @@ impl AlertStage {
                 _ => continue,
             };
             let mut routing = routing_of(&managed, routes);
+            if !held.is_empty() {
+                routing
+                    .get_or_insert_with(AlertRouting::default)
+                    .skip
+                    .extend(held.iter().cloned());
+            }
             // What a console route asks for is raised whatever `emit` leaves out, for the
             // destinations of those routes alone.
             if !emitted {
@@ -1025,7 +1045,11 @@ impl AlertStage {
         let disabled = self
             .console
             .as_ref()
-            .map(console::Console::disabled)
+            .map(|c| {
+                let mut closed = c.disabled();
+                closed.extend(c.held());
+                closed
+            })
             .unwrap_or_default();
         for (rule, severity, why) in r.newly_capped {
             let which = match why {
@@ -1299,6 +1323,7 @@ impl Stage for AlertStage {
             caps: self.caps.clone(),
             state_writes: self.staged.iter().map(|(_, w)| w.clone()).collect(),
             last_digest_flush_ms: self.last_digest_flush_ms,
+            console: self.console.as_ref().and_then(console::Console::saved),
         };
         serde_json::to_vec(&snap)
             .map(Some)
@@ -1315,6 +1340,16 @@ impl Stage for AlertStage {
             )));
         }
         self.clock.set(snap.clock_ms);
+        // The console's rules first: the engine drops the state of a rule it does not have.
+        if let (Some(c), Some(saved)) = (self.console.as_mut(), snap.console) {
+            let shared = &self.shared;
+            c.restore(
+                saved,
+                &mut self.engine,
+                shared.file_pack.as_ref(),
+                &shared.engine_cfg,
+            );
+        }
         let report = self
             .engine
             .restore(snap.engine)
