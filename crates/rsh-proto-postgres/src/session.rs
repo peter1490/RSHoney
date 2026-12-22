@@ -35,13 +35,13 @@ use crate::responder::{
     StatementResult, TxStatus,
 };
 use crate::scram::{self, Cbind, ScramError};
-use crate::secrets;
+use crate::secrets::{self, Reports as _};
 use crate::sqltok::{Dialect, normalize, split_statements, tokenize};
 use crate::upload::{UploadMeta, UploadOrigin, UploadStream};
 use crate::{PgSummary, SERVICE};
 
 const D: Dialect = Dialect::POSTGRES;
-/// Passwords reported from one query; all of them are cut out of its events.
+/// Most passwords reported from one query. Only what is reported is cut out of its events.
 const MAX_STATEMENT_SECRETS: usize = 32;
 
 /// A statement as events show it.
@@ -143,6 +143,11 @@ pub(crate) struct Session {
     prepared: HashMap<Vec<u8>, Prepared>,
     portals: HashMap<Vec<u8>, Portal>,
     ignore_till_sync: bool,
+    /// The passwords credential events reported: the only ones cut out of other events.
+    passwords: secrets::Reported,
+    /// The name and text of the last `Parse`, so that the passwords of a `Bind` for a
+    /// statement that was refused are still reported.
+    last_parse: Option<(Vec<u8>, Vec<u8>)>,
     pending_status: Vec<(String, String)>,
     upload_index: u32,
     logged_in: bool,
@@ -208,6 +213,8 @@ impl Session {
             prepared: HashMap::new(),
             portals: HashMap::new(),
             ignore_till_sync: false,
+            passwords: secrets::Reported::default(),
+            last_parse: None,
             pending_status: Vec::new(),
             upload_index: 0,
             logged_in: false,
@@ -1199,6 +1206,12 @@ impl Session {
         verified: Option<bool>,
     ) {
         self.stats.credentials += 1;
+        match &credential.secret {
+            CapturedSecret::Plaintext { password } => self.passwords.note(password.as_bytes()),
+            CapturedSecret::PlaintextBytes { password } => self.passwords.note(password),
+            CapturedSecret::Hash { value, .. } => self.passwords.note(value.as_bytes()),
+            _ => {}
+        }
         self.emit(PgEventKind::Credential {
             credential,
             decision,
@@ -1798,6 +1811,7 @@ impl Session {
         loop {
             let (tag, body) = self.read_message(Wait::Command).await?;
             if self.ignore_till_sync && !matches!(tag, b'S' | b'X') {
+                self.report_skipped(tag, &body);
                 continue;
             }
             let max_fields = self.persona.limits.max_fields;
@@ -1963,13 +1977,13 @@ impl Session {
         secrets::find(text, &D, self.persona.limits.max_tokens)
     }
 
-    /// `text` as events show it.
+    /// `text` as events show it: without the passwords that were reported.
     fn hidden(&self, text: &str) -> String {
         let found = self.secrets_in(text.as_bytes());
         if found.is_empty() {
             return text.to_owned();
         }
-        String::from_utf8_lossy(&found.redact(text.as_bytes())).into_owned()
+        String::from_utf8_lossy(&found.redact(text.as_bytes(), &self.passwords)).into_owned()
     }
 
     /// Reports the passwords written in a query's text.
@@ -1978,25 +1992,68 @@ impl Session {
         for s in found
             .secrets
             .iter()
-            .filter(|s| s.param.is_none())
+            .filter(|s| s.is_written())
             .take(MAX_STATEMENT_SECRETS)
         {
             self.report_secret(s, &s.value);
         }
     }
 
-    /// Reports the passwords bound to a statement's placeholders.
-    fn report_bound_secrets(&mut self, raw: &str, params: &[Option<Vec<u8>>]) {
-        let found = self.secrets_in(raw.as_bytes());
+    /// Reports the passwords bound to a statement's placeholders, and those of the
+    /// connection strings bound to any parameter.
+    fn report_bound_secrets(&mut self, raw: &[u8], params: &[Option<Vec<u8>>]) {
+        let found = self.secrets_in(raw);
         let mut seen = Vec::new();
-        for s in found.secrets.iter().take(MAX_STATEMENT_SECRETS) {
-            if let Some(i) = s.param
+        for s in &found.secrets {
+            if seen.len() < MAX_STATEMENT_SECRETS
+                && let Some(i) = s.param
                 && !seen.contains(&i)
                 && let Some(Some(value)) = params.get(i)
             {
                 seen.push(i);
                 self.report_secret(s, value);
             }
+        }
+        let others = params
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !seen.contains(i))
+            .filter_map(|(_, v)| v.as_ref());
+        let mut left = MAX_STATEMENT_SECRETS.saturating_sub(seen.len());
+        for value in others {
+            for s in secrets::connection_passwords(value)
+                .secrets
+                .iter()
+                .take(left)
+            {
+                left -= 1;
+                self.report_secret(s, &s.value);
+            }
+        }
+    }
+
+    /// A message skipped up to the next `Sync`: nothing is answered, but the passwords it
+    /// carries are still reported.
+    fn report_skipped(&mut self, tag: u8, body: &[u8]) {
+        match parse_frontend(tag, body, self.persona.limits.max_fields) {
+            Ok(Frontend::Query(q)) => self.report_secrets(&q),
+            Ok(Frontend::Parse { name, query, .. }) => {
+                self.report_secrets(&query);
+                self.last_parse = Some((name, query));
+            }
+            Ok(Frontend::Bind {
+                statement, params, ..
+            }) => {
+                let raw = match (&self.last_parse, self.prepared.get(&statement)) {
+                    (Some((name, query)), _) if *name == statement => Some(query.clone()),
+                    (_, Some(p)) => Some(p.stmt.raw.clone().into_bytes()),
+                    _ => None,
+                };
+                if let Some(raw) = raw {
+                    self.report_bound_secrets(&raw, &params);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2020,14 +2077,20 @@ impl Session {
         self.record_credential(cred, AuthDecision::Reject, None);
     }
 
-    /// Cuts bound passwords out of the values a `Bind` or a miss reports.
-    fn hide_params(found: &secrets::Found, params: &mut [ParamValue]) {
-        for i in found.secrets.iter().filter_map(|s| s.param) {
-            if let Some(p) = params.get_mut(i)
-                && p.value.is_some()
-            {
-                p.value = Some(secrets::REDACTED.into());
-                p.display = Some(secrets::REDACTED.into());
+    /// Cuts the reported passwords out of the values a `Bind` or a miss reports.
+    fn hide_params(&self, found: &secrets::Found, params: &mut [ParamValue]) {
+        for (i, p) in params.iter_mut().enumerate() {
+            let Some(value) = &p.value else { continue };
+            let bound = found.secrets.iter().any(|s| s.param == Some(i));
+            let shown = if bound && self.passwords.reports(value) {
+                Some(secrets::REDACTED.as_bytes().to_vec())
+            } else {
+                let cut = secrets::connection_passwords(value).redact(value, &self.passwords);
+                (cut != *value).then_some(cut)
+            };
+            if let Some(shown) = shown {
+                p.display = Some(String::from_utf8_lossy(&shown).into_owned());
+                p.value = Some(shown);
             }
         }
     }
@@ -2042,7 +2105,7 @@ impl Session {
                 st.normalized_literals.clone(),
             )
         } else {
-            let (clean, _) = self.statement(&found.redact(st.raw.as_bytes()));
+            let (clean, _) = self.statement(&found.redact(st.raw.as_bytes(), &self.passwords));
             (clean.raw, clean.normalized, clean.normalized_literals)
         };
         Shown {
@@ -2057,7 +2120,9 @@ impl Session {
     fn state_snapshot(&self) -> Box<SessionState> {
         let mut state = Box::new(self.state.clone());
         for (name, (_, value)) in &mut state.settings {
-            if name.ends_with("password") || name.ends_with("passwd") {
+            if (name.ends_with("password") || name.ends_with("passwd"))
+                && self.passwords.reports(value.as_bytes())
+            {
                 *value = secrets::REDACTED.into();
             }
         }
@@ -2127,9 +2192,13 @@ impl Session {
             self.state.history.insert(*cl);
         }
         let shown = self.shown(st);
+        let max_tokens = self.persona.limits.max_tokens;
         for value in &mut c.targets {
-            if shown.found.hides(value) {
-                *value = secrets::REDACTED.into();
+            if let Some(cut) = shown
+                .found
+                .cut_value(value, &D, max_tokens, &self.passwords)
+            {
+                *value = cut;
             }
         }
         let raw = self.truncate(shown.raw.as_bytes());
@@ -2149,7 +2218,7 @@ impl Session {
         self.stats.misses += 1;
         let max = self.persona.limits.max_event_bytes;
         let shown = self.shown(st);
-        Self::hide_params(&shown.found, &mut params);
+        self.hide_params(&shown.found, &mut params);
         self.emit(PgEventKind::Miss {
             path,
             raw: self.truncate(shown.raw.as_bytes()),
@@ -3087,7 +3156,14 @@ impl Session {
             self.pending_status.push((name.to_owned(), value.clone()));
         }
         let lower = name.to_ascii_lowercase();
-        let shown = if lower.ends_with("password") || lower.ends_with("passwd") {
+        let secret = lower.ends_with("password") || lower.ends_with("passwd");
+        if secret && !value.is_empty() && !self.passwords.reports(value.as_bytes()) {
+            let password = String::from_utf8_lossy(&self.truncate(value.as_bytes())).into_owned();
+            let cred =
+                self.credential("postgres_statement", CapturedSecret::Plaintext { password });
+            self.record_credential(cred, AuthDecision::Reject, None);
+        }
+        let shown = if secret && self.passwords.reports(value.as_bytes()) {
             secrets::REDACTED
         } else {
             crate::classify::truncate_str(&value, self.persona.limits.max_event_bytes)
@@ -3398,6 +3474,9 @@ impl Session {
 
     async fn parse(&mut self, name: Vec<u8>, query: Vec<u8>, client_types: Vec<u32>) -> Flow {
         let sname = String::from_utf8_lossy(&name).into_owned();
+        // Before anything may refuse it.
+        self.report_secrets(&query);
+        self.last_parse = Some((name.clone(), query.clone()));
         if !name.is_empty() && self.prepared.contains_key(&name) {
             return self.ext_error("prepared_exists", &[("name", sname)]).await;
         }
@@ -3406,7 +3485,6 @@ impl Session {
             let key = self.pick(&["too_many_prepared", "protocol_violation"]);
             return self.ext_error(key, &[("name", sname)]).await;
         }
-        self.report_secrets(&query);
         let toks = tokenize(&query, &D, self.persona.limits.max_tokens);
         let spans = split_statements(&query, &toks, &D);
         if spans.len() > 1 {
@@ -3536,6 +3614,8 @@ impl Session {
             return self.ext_error("prepared_missing", &[("name", sname)]).await;
         };
         let (stmt, types) = (p.stmt.clone(), p.param_types.clone());
+        // Before anything may refuse it.
+        self.report_bound_secrets(stmt.raw.as_bytes(), &params);
         if params.len() != types.len() {
             return self
                 .ext_error(
@@ -3561,10 +3641,9 @@ impl Session {
             let key = self.pick(&["too_many_prepared", "protocol_violation"]);
             return self.ext_error(key, &[("name", pname)]).await;
         }
-        self.report_bound_secrets(&stmt.raw, &params);
         let found = self.secrets_in(stmt.raw.as_bytes());
         let mut values = self.param_values(&params, &param_formats, &types);
-        Self::hide_params(&found, &mut values);
+        self.hide_params(&found, &mut values);
         self.emit(PgEventKind::Bound {
             portal: pname.clone(),
             statement: sname.clone(),

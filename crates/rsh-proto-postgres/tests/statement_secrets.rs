@@ -133,11 +133,15 @@ impl QueryResponder for Accept {
     }
 }
 
-#[tokio::test]
-async fn bound_values_and_unanswered_statements() {
+fn accepting() -> Opts {
     let mut o = Opts::new(alpha());
     o.services = Some(PgServices::new(Arc::new(Accept)).with_backend_pid(4242));
-    let mut h = start(o);
+    o
+}
+
+#[tokio::test]
+async fn bound_values_and_unanswered_statements() {
+    let mut h = start(accepting());
     login_clear(&mut h, "appdb").await;
     let mut wire = parse(
         "s",
@@ -161,4 +165,100 @@ async fn bound_values_and_unanswered_statements() {
         if params[0].value.as_deref() == Some(b"<redacted>".as_slice())))
     );
     assert_only_in_credentials(&events, &["Pw-lit-6", "Pw-bound-7"]);
+}
+
+/// Whether some event that is not a credential shows `text`.
+fn shown(events: &[PgEvent], text: &str) -> bool {
+    events
+        .iter()
+        .filter(|e| !matches!(e.kind, PgEventKind::Credential { .. }))
+        .any(|e| {
+            let mut found = Vec::new();
+            texts(&serde_json::to_value(&e.kind).unwrap(), &mut found);
+            found
+                .iter()
+                .any(|t| t.windows(text.len()).any(|w| w == text.as_bytes()))
+        })
+}
+
+#[tokio::test]
+async fn a_bind_skipped_after_a_refused_parse_still_reports_its_password() {
+    let mut h = start(Opts::new(alpha()));
+    login_clear(&mut h, "appdb").await;
+    // Two statements cannot be prepared: the `Bind` sent with them is discarded.
+    let mut wire = parse("s", "SELECT 1; UPDATE a SET password = $1", &[25]);
+    wire.extend(bind("", "s", &[Some(b"Pw-skipped-8")], &[]));
+    wire.extend(execute("", 0));
+    // So is a second `Parse`, with a password written in it.
+    wire.extend(parse("t", "ALTER ROLE z PASSWORD 'Pw-skipped-9'", &[]));
+    wire.extend(sync());
+    send(&mut h.client, &wire).await;
+    until_ready(&mut h.client).await;
+    let (_, events) = finish(h).await;
+    assert_eq!(
+        captured(&events),
+        expect(&[("clearuser", "Pw-skipped-8"), ("z", "Pw-skipped-9")])
+    );
+    assert_only_in_credentials(&events, &["Pw-skipped-8", "Pw-skipped-9"]);
+}
+
+#[tokio::test]
+async fn a_connection_string_bound_to_a_parameter_gives_its_password() {
+    let mut h = start(accepting());
+    login_clear(&mut h, "appdb").await;
+    let mut wire = parse("s", "SELECT dblink_connect($1)", &[25]);
+    wire.extend(bind(
+        "",
+        "s",
+        &[Some(b"host=10.0.0.9 user=app password=Pw-conn-10 dbname=x")],
+        &[],
+    ));
+    wire.extend(execute("", 0));
+    wire.extend(sync());
+    send(&mut h.client, &wire).await;
+    until_ready(&mut h.client).await;
+    let (_, events) = finish(h).await;
+    assert_eq!(captured(&events), expect(&[("app", "Pw-conn-10")]));
+    assert_only_in_credentials(&events, &["Pw-conn-10"]);
+    // Only the password is replaced: the rest of the string stays.
+    assert!(shown(
+        &events,
+        "host=10.0.0.9 user=app password=<redacted> dbname=x"
+    ));
+}
+
+#[tokio::test]
+async fn a_password_past_the_cap_is_shown_because_nothing_reports_it() {
+    let mut h = start(accepting());
+    login_clear(&mut h, "appdb").await;
+    let sql: String = (0..40)
+        .map(|i| format!("ALTER ROLE r{i} PASSWORD 'Pw-many-{i:02}';"))
+        .collect();
+    send(&mut h.client, &query(&sql)).await;
+    until_ready(&mut h.client).await;
+    let (_, events) = finish(h).await;
+    let reported = captured(&events);
+    assert_eq!(reported.len(), 32);
+    for i in 0..40 {
+        let password = format!("Pw-many-{i:02}");
+        let credential = reported.iter().any(|(_, p)| *p == password);
+        // Each is in a credential event or in the statement, never in neither.
+        assert_eq!(credential, !shown(&events, &password), "{password}");
+    }
+}
+
+#[tokio::test]
+async fn a_password_that_is_also_a_word_is_cut_only_where_it_was_read() {
+    let mut h = start(accepting());
+    login_clear(&mut h, "appdb").await;
+    send(
+        &mut h.client,
+        &query("ALTER ROLE bob PASSWORD 'cmdshell'; SELECT xp_cmdshell('whoami')"),
+    )
+    .await;
+    until_ready(&mut h.client).await;
+    let (_, events) = finish(h).await;
+    assert_eq!(captured(&events), expect(&[("bob", "cmdshell")]));
+    assert!(shown(&events, "PASSWORD '<redacted>'"));
+    assert!(shown(&events, "xp_cmdshell"));
 }
