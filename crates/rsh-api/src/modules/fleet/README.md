@@ -42,7 +42,12 @@ publishes too.
   not hold the old version cannot get it (the record no longer hashes to what is named).
 - A persona holds honey passwords. They leave the control plane to farm nodes only, in this
   object, and no answer without `deception.manage`, event or log line carries them.
-- A retired farm node gets `403`.
+- A farm node's credentials are revoked when it is deleted or retired (audited
+  `node_credential.revoke`): its token gets `401` on every node route, also when a node of the
+  same name is registered again. A token whose node is not registered, or is retired, gets
+  `403`. A node still running then keeps what it holds, gets no later kill switch, and stops
+  everything once its last list is `dark_after_ms` old (a day): set it `down` and let it stop
+  before removing it.
 - `worlds` lists the generated world of every `world:<id>/…` content root of a delivered
   persona: the frozen bytes the world engine kept, at most 64 MiB. A world generated again
   after a publication goes out with the next one. A deployment without the world engine

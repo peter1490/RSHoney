@@ -8,7 +8,7 @@ use rsh_base::{BoxFuture, Env};
 use rsh_core::fleet::signing::{
     SignedDocument, SigningError, generate_signing_key, key_id_for, sign,
 };
-use rsh_core::fleet::{Decoy, FarmNode, LifecycleState, Sensor, TwinPoolSpec};
+use rsh_core::fleet::{Decoy, FarmNode, LifecycleState, NodeState, Sensor, TwinPoolSpec};
 use rsh_core::persona::Persona;
 use rsh_core::vocab::ExposureClass;
 use rsh_core::{PersonaId, ProfileRef, Sha256Digest, Timestamp};
@@ -16,6 +16,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::retire;
 use crate::app::Ctx;
 use crate::authz::Permission;
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
@@ -190,6 +191,19 @@ impl Resource for FarmNode {
     }
     fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
         name_ok(&self.name)
+    }
+    // A node that is deleted or retired loses its credentials: its token opens nothing, and
+    // does not come back to life with a new node of the same name.
+    fn before_delete<'a>(ctx: &'a Ctx, key: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(retire::revoke_farm_credentials(ctx, key, "the farm node was deleted"))
+    }
+    fn before_replace<'a>(ctx: &'a Ctx, next: &'a Self) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async move {
+            if next.state != NodeState::Retired {
+                return Ok(());
+            }
+            retire::revoke_farm_credentials(ctx, &next.name, "the farm node was retired").await
+        })
     }
 }
 

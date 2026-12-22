@@ -1591,6 +1591,7 @@ async fn pull_desired(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError
     let doc = match &ctx.principal().node {
         Some(NodeRef::Sensor { sensor_id }) => sensor_document(&ctx, *sensor_id).await?,
         Some(NodeRef::FarmNode { .. }) => {
+            delivery::farm_node(&ctx).await?;
             state::desired_document(&ctx, &["farm".to_owned()]).await?.1
         }
         None => return Err(ApiError::new(ErrorCode::Forbidden)),
@@ -1599,6 +1600,10 @@ async fn pull_desired(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError
 }
 
 async fn pull_kill(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
+    // Before anything is taken from the request: a removed farm node reports nothing either.
+    if matches!(ctx.principal().node, Some(NodeRef::FarmNode { .. })) {
+        delivery::farm_node(&ctx).await?;
+    }
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     if let Some(generation) = text("rsh-kill-generation").and_then(|v| v.parse::<u64>().ok())
         && let Some(said) = text("rsh-kill-status")

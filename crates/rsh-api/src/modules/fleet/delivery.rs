@@ -252,16 +252,17 @@ async fn object_of_catalogue(ctx: &Ctx, sha: Sha256Digest) -> Result<Option<Byte
         .map_err(|e| ApiError::unavailable().detail(e.to_string()))
 }
 
-/// The farm node making the request; 403 for anything else, and for a retired node.
+/// The farm node making the request; 403 for anything else, and for a node that is retired
+/// or no longer registered.
 pub async fn farm_node(ctx: &Ctx) -> Result<String, ApiError> {
     let Some(NodeRef::FarmNode { name }) = &ctx.principal().node else {
         return Err(ApiError::new(ErrorCode::Forbidden));
     };
-    let retired = repo_of::<FarmNode>(ctx)?
+    let registered = repo_of::<FarmNode>(ctx)?
         .get(name)
         .await?
-        .is_some_and(|n| n.value.spec.state == NodeState::Retired);
-    if retired {
+        .is_some_and(|n| n.value.spec.state != NodeState::Retired);
+    if !registered {
         return Err(ApiError::new(ErrorCode::Forbidden));
     }
     Ok(name.clone())

@@ -13,6 +13,7 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use rsh_base::{Env, SystemEnv, TestEnv};
+use rsh_core::fleet::FarmNode;
 use rsh_core::fleet::catalogue::{CATALOGUE_KIND, NodeCatalogue};
 use rsh_core::fleet::signing::{SignedDocument, TrustedKeys};
 use rsh_core::{Sha256Digest, Timestamp};
@@ -26,6 +27,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 use rsh_api::backend::StoreBackend;
 use rsh_api::modules::fleet::model::{LocalSigner, Signer};
+use rsh_api::modules::shared::Stored;
+use rsh_api::store::Repository;
 use rsh_api::modules::world::ports::WorldPolicy;
 
 use super::common::{self, Harness, Resp, relaxed};
@@ -545,25 +548,105 @@ async fn a_node_report_is_shown_in_fleet_health() {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 }
 
+/// The status every node route answers to `token`: desired state, kill list, catalogue,
+/// an object, a report.
+async fn node_routes(fx: &Fx, token: &str, object_sha: &Sha256Digest) -> Vec<StatusCode> {
+    let mut out = Vec::new();
+    for path in [
+        "/api/v1/nodes/desired-state".to_owned(),
+        "/api/v1/nodes/kill-switches".to_owned(),
+        "/api/v1/nodes/catalogue".to_owned(),
+        format!("/api/v1/nodes/objects/{}", object_sha.to_hex()),
+    ] {
+        out.push(fx.h.get(&path, token).await.status);
+    }
+    let report = json!({"releases": [], "problems": [], "failed": []});
+    out.push(
+        fx.h.post("/api/v1/nodes/report", token, report)
+            .await
+            .status,
+    );
+    out
+}
+
+async fn farm_node_token(fx: &Fx) -> String {
+    let r = created(
+        &fx.h,
+        "/api/v1/farm-nodes/farm-1/credentials",
+        &fx.dee,
+        json!({}),
+    )
+    .await;
+    r.json["token"].as_str().expect("token").to_owned()
+}
+
+async fn set_farm_node(fx: &Fx, method: Method, body: Option<Value>) -> Resp {
+    let path = "/api/v1/farm-nodes/farm-1";
+    let tag = fx.h.get(path, &fx.dee).await.etag();
+    fx.h.call_with(method, path, Some(&fx.dee), body, &[("if-match", &tag)])
+        .await
+}
+
 #[tokio::test]
-async fn a_retired_farm_node_gets_nothing() {
+async fn a_removed_farm_node_s_token_opens_nothing() {
     let fx = setup().await;
     upload(&fx, &fx.files).await;
     deploy(&fx).await;
-    let path = "/api/v1/farm-nodes/farm-1";
-    let tag = fx.h.get(path, &fx.dee).await.etag();
-    let r =
-        fx.h.call_with(
-            Method::PUT,
-            path,
-            Some(&fx.dee),
-            Some(json!({"name": "farm-1", "max_sessions": 8, "state": "retired"})),
-            &[("if-match", &tag)],
-        )
-        .await;
+    let persona = catalogue(&fx).await.personas[0].sha256;
+    let served = vec![
+        StatusCode::OK,
+        StatusCode::OK,
+        StatusCode::OK,
+        StatusCode::OK,
+        StatusCode::NO_CONTENT,
+    ];
+    assert_eq!(node_routes(&fx, &fx.node, &persona).await, served);
+
+    // Retired: the credential is revoked, and stays revoked when the node comes back.
+    let retired = json!({"name": "farm-1", "max_sessions": 8, "state": "retired"});
+    let r = set_farm_node(&fx, Method::PUT, Some(retired)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = fx.h.get("/api/v1/nodes/catalogue", &fx.node).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert_eq!(
+        node_routes(&fx, &fx.node, &persona).await,
+        vec![StatusCode::UNAUTHORIZED; 5]
+    );
+    let active = json!({"name": "farm-1", "max_sessions": 8, "state": "active"});
+    let r = set_farm_node(&fx, Method::PUT, Some(active.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(
+        node_routes(&fx, &fx.node, &persona).await,
+        vec![StatusCode::UNAUTHORIZED; 5]
+    );
+
+    // Deleted: the same, also when a node of the name is registered again.
+    let token = farm_node_token(&fx).await;
+    assert_eq!(node_routes(&fx, &token, &persona).await, served);
+    let r = set_farm_node(&fx, Method::DELETE, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    assert_eq!(
+        node_routes(&fx, &token, &persona).await,
+        vec![StatusCode::UNAUTHORIZED; 5]
+    );
+    created(&fx.h, "/api/v1/farm-nodes", &fx.dee, active).await;
+    assert_eq!(
+        node_routes(&fx, &token, &persona).await,
+        vec![StatusCode::UNAUTHORIZED; 5]
+    );
+
+    // A live credential whose node record is gone (lost, or removed by another path) is
+    // refused too.
+    let token = farm_node_token(&fx).await;
+    let repo = fx
+        .h
+        .app
+        .port::<dyn Repository<Stored<FarmNode>>>()
+        .expect("farm nodes");
+    let record = repo.get("farm-1").await.expect("read").expect("registered");
+    repo.delete("farm-1", record.revision).await.expect("delete");
+    assert_eq!(
+        node_routes(&fx, &token, &persona).await,
+        vec![StatusCode::FORBIDDEN; 5]
+    );
 }
 
 /// The clock of the application's test environment, moving: the node must agree with the

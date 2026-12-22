@@ -129,8 +129,12 @@ pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static
     ) -> BoxFuture<'a, Option<Vec<bool>>> {
         Box::pin(async { None })
     }
-    /// Refuses deletion while referenced.
+    /// Refuses deletion while referenced, and does what has to happen before it.
     fn before_delete<'a>(_ctx: &'a Ctx, _key: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// What has to happen before a replacement is stored, for what the change takes away.
+    fn before_replace<'a>(_ctx: &'a Ctx, _next: &'a Self) -> BoxFuture<'a, Result<(), ApiError>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -294,6 +298,7 @@ pub async fn replace_resource<R: Resource>(
     }
     spec.check_change(&current.value.spec, &ctx)?;
     spec.validate(&ctx)?;
+    R::before_replace(&ctx, &spec).await?;
     let mut next = Stored {
         spec,
         meta: current.value.meta.clone(),
