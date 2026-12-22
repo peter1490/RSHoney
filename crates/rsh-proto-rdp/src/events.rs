@@ -112,6 +112,14 @@ pub enum DisconnectReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum RdpEvent {
+    /// A reply could not be written, or the transport failed: what follows is read and not
+    /// answered, and the passwords in it are not put to the policy.
+    Unanswered {
+        /// Where the session was.
+        stage: Stage,
+        /// The transport error.
+        error: String,
+    },
     /// The X.224 Connection Request, raw and parsed.
     ConnectionRequest {
         raw: Vec<u8>,

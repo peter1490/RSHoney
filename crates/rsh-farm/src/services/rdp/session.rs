@@ -373,6 +373,8 @@ pub struct Telemetry {
     actor: String,
     remember: Option<Arc<Authenticated>>,
     budget: Budget,
+    /// The engine said that the client can no longer be answered.
+    unanswered: bool,
 }
 
 impl std::fmt::Debug for Telemetry {
@@ -399,6 +401,7 @@ impl Telemetry {
             actor,
             remember,
             budget: Budget::new(max_events, kept_events, BUDGET),
+            unanswered: false,
         }
     }
 
@@ -419,7 +422,10 @@ impl Telemetry {
         self.budget.emit(&ctx, event).await;
     }
 
-    async fn emit_rdp(&mut self, d: RdpDetail) {
+    async fn emit_rdp(&mut self, mut d: RdpDetail) {
+        if self.unanswered {
+            d.extra.insert("answered".into(), json!(false));
+        }
         let e = boxed::event(&self.ctx.emitter, Payload::Rdp(d));
         self.emit(e).await;
     }
@@ -431,7 +437,10 @@ impl Telemetry {
     }
 
     async fn rdp(&mut self, event: RdpEvent) {
-        if !matches!(event, RdpEvent::Anomaly { .. }) {
+        if !matches!(
+            event,
+            RdpEvent::Anomaly { .. } | RdpEvent::Unanswered { .. }
+        ) {
             count_request(&self.ctx);
         }
         match event {
@@ -590,6 +599,7 @@ impl Telemetry {
                     .insert("password_present".into(), json!(info.password_present));
                 self.emit_rdp(d).await;
             }
+            RdpEvent::Unanswered { .. } => self.unanswered = true,
             RdpEvent::Credential {
                 source,
                 credential,
@@ -597,6 +607,9 @@ impl Telemetry {
             } => {
                 let mut extra = Map::new();
                 extra.insert("source".into(), json!(label(&source)));
+                if self.unanswered {
+                    extra.insert("answered".into(), json!(false));
+                }
                 if matches!(decision, Some(rsh_base::AuthDecision::Accept { .. }))
                     && let Some(r) = &self.remember
                 {

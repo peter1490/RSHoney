@@ -108,11 +108,25 @@ pub async fn serve_connection(
         stdsec: None,
         client_random: None,
         client_license_encrypt: false,
+        lost: None,
     };
     let total = Duration::from_millis(persona.timeouts.session_total_ms);
     let reason = match tokio::time::timeout(total, session.run()).await {
         Ok(Stop(reason)) => reason,
         Err(_) => DisconnectReason::Timeout,
+    };
+    // What a lost client sent ran out, or its time did: the loss is why the session ended.
+    let reason = match (reason, &session.lost) {
+        (
+            DisconnectReason::PeerClosed
+            | DisconnectReason::Timeout
+            | DisconnectReason::SessionEnded
+            | DisconnectReason::Io { .. },
+            Some(lost),
+        ) => DisconnectReason::Io {
+            error: lost.error.clone(),
+        },
+        (reason, _) => reason,
     };
     session.finish(reason).await;
     let elapsed = env.monotonic().saturating_sub(started);
@@ -164,6 +178,18 @@ pub(crate) struct Session {
     pub(crate) client_random: Option<[u8; RANDOM_LEN]>,
     /// The client set `SEC_LICENSE_ENCRYPT_CS`.
     pub(crate) client_license_encrypt: bool,
+    /// Set once the client cannot be answered.
+    pub(crate) lost: Option<Lost>,
+}
+
+/// A client that can no longer be answered. What it had sent is still read, within the
+/// close grace.
+pub(crate) struct Lost {
+    /// The transport error that lost it.
+    error: String,
+    until: tokio::time::Instant,
+    /// Bytes that may still be read.
+    budget: u64,
 }
 
 /// Standard RDP security as announced in `SC_SECURITY`.
@@ -267,22 +293,82 @@ impl Session {
     }
 
     pub(crate) async fn read_exact(&mut self, buf: &mut [u8], timeout_ms: u64) -> Flow<()> {
-        let Some(io) = self.io.as_mut() else {
-            return Err(Stop(DisconnectReason::PeerClosed));
-        };
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), io.read_exact(buf)).await {
-            Err(_) => Err(Stop(DisconnectReason::Timeout)),
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                Err(Stop(DisconnectReason::PeerClosed))
-            }
-            Ok(Err(e)) => Err(Stop(DisconnectReason::Io {
-                error: e.to_string(),
-            })),
-            Ok(Ok(_)) => Ok(()),
+        let now = tokio::time::Instant::now();
+        let mut deadline = now
+            .checked_add(Duration::from_millis(timeout_ms))
+            .unwrap_or(now);
+        if let Some(lost) = self.lost.as_mut() {
+            deadline = deadline.min(lost.until);
+            let Some(left) = lost.budget.checked_sub(buf.len() as u64) else {
+                return Err(Stop(DisconnectReason::PeerClosed));
+            };
+            lost.budget = left;
         }
+        let mut filled = 0;
+        while filled < buf.len() {
+            let Some(io) = self.io.as_mut() else {
+                return Err(Stop(DisconnectReason::PeerClosed));
+            };
+            let rest = buf.get_mut(filled..).unwrap_or_default();
+            match tokio::time::timeout_at(deadline, io.read(rest)).await {
+                Err(_) => return Err(Stop(DisconnectReason::Timeout)),
+                Ok(Ok(0)) => {
+                    if filled > 0 {
+                        let cut = buf.get(..filled).unwrap_or_default().to_vec();
+                        self.anomaly(
+                            "truncated_pdu",
+                            format!("the client closed after {filled} of {} bytes", buf.len()),
+                            &cut,
+                        );
+                    }
+                    return Err(Stop(DisconnectReason::PeerClosed));
+                }
+                Ok(Ok(n)) => filled = filled.saturating_add(n),
+                Ok(Err(e)) => {
+                    let error = e.to_string();
+                    // A reset is reported once, ahead of what had already arrived.
+                    if self.lost.is_none() && self.lose(&error) {
+                        if let Some(lost) = &self.lost {
+                            deadline = deadline.min(lost.until);
+                        }
+                        continue;
+                    }
+                    return Err(Stop(DisconnectReason::Io { error }));
+                }
+            }
+        }
+        Ok(())
     }
 
+    /// The client cannot be answered any more; `false` when the persona reads nothing then.
+    fn lose(&mut self, error: &str) -> bool {
+        let limits = &self.persona.limits;
+        if limits.close_grace_ms == 0 || limits.close_grace_bytes == 0 {
+            return false;
+        }
+        if self.lost.is_none() {
+            let now = tokio::time::Instant::now();
+            self.lost = Some(Lost {
+                error: error.to_owned(),
+                until: now
+                    .checked_add(Duration::from_millis(limits.close_grace_ms))
+                    .unwrap_or(now),
+                budget: limits.close_grace_bytes,
+            });
+            self.emit(RdpEvent::Unanswered {
+                stage: self.stage,
+                error: error.to_owned(),
+            });
+        }
+        true
+    }
+
+    /// Writes to the client. A write that fails loses the client and, within the close
+    /// grace, is not an error: what the client had sent is still read.
     pub(crate) async fn write(&mut self, bytes: &[u8]) -> Flow<()> {
+        if self.lost.is_some() {
+            return Ok(());
+        }
         let Some(io) = self.io.as_mut() else {
             return Err(Stop(DisconnectReason::PeerClosed));
         };
@@ -291,11 +377,17 @@ impl Session {
             io.flush().await
         }
         .await;
-        res.map_err(|e| {
-            Stop(DisconnectReason::Io {
-                error: e.to_string(),
-            })
-        })
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let error = e.to_string();
+                if self.lose(&error) {
+                    Ok(())
+                } else {
+                    Err(Stop(DisconnectReason::Io { error }))
+                }
+            }
+        }
     }
 
     async fn send_tpkt(&mut self, tpdu: &[u8]) -> Flow<()> {
@@ -490,6 +582,9 @@ impl Session {
 
     /// Reads and discards until the peer closes or the hang timeout elapses.
     async fn hang(&mut self) {
+        if self.lost.is_some() {
+            return;
+        }
         let Some(io) = self.io.as_mut() else {
             return;
         };
@@ -1181,6 +1276,8 @@ impl Session {
         let (decision, accepted) = match nla_principal {
             // Already authenticated by CredSSP: the Client Info PDU is informational.
             Some(_) => (None, true),
+            // Nothing is decided for a client that cannot be told.
+            None if self.lost.is_some() => (None, false),
             None => {
                 let decision = self
                     .auth
@@ -1200,8 +1297,9 @@ impl Session {
         });
         // A valid auto-reconnect cookie gives the session back whatever the password.
         let owner = cookie.and_then(|c| self.reconnect(&c));
+        let answering = self.lost.is_none();
         let connected = match owner {
-            Some(owner) if !accepted => {
+            Some(owner) if !accepted && answering => {
                 self.summary.authenticated_principal = Some(owner);
                 true
             }
@@ -1210,6 +1308,7 @@ impl Session {
         // Whoever connects to a session ends its cookie ([MS-RDPBCGR] 1.3.1.5): from here on
         // only one issued afterwards is accepted.
         if connected
+            && answering
             && let Some(principal) = &self.summary.authenticated_principal
             && let Some(store) = self.handler.reconnect_store()
         {
@@ -1332,18 +1431,23 @@ impl Session {
                         value: hex::encode(password),
                     },
                 };
-                let decision = self
-                    .auth
-                    .check(&self.conn, crate::SERVICE, &credential)
-                    .await;
+                let decision = if self.lost.is_some() {
+                    None
+                } else {
+                    Some(
+                        self.auth
+                            .check(&self.conn, crate::SERVICE, &credential)
+                            .await,
+                    )
+                };
                 let principal = match &decision {
-                    AuthDecision::Accept { principal } => Some(principal.clone()),
-                    AuthDecision::Reject => None,
+                    Some(AuthDecision::Accept { principal }) => Some(principal.clone()),
+                    Some(AuthDecision::Reject) | None => None,
                 };
                 self.emit(RdpEvent::Credential {
                     source: CredentialSource::Rdstls,
                     credential,
-                    decision: Some(decision),
+                    decision,
                 });
                 principal
             }

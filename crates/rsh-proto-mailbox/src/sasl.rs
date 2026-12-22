@@ -33,6 +33,21 @@ pub(crate) trait SaslHost: Send {
     fn exchange<'a>(&'a mut self, data: Option<&'a [u8]>) -> BoxFuture<'a, Step>;
     /// Records an anomaly, with the response it is about.
     fn sasl_anomaly(&mut self, kind: AnomalyKind, detail: String, raw: Option<&[u8]>);
+    /// Whether the client can still be answered. When not, a credential is recorded without
+    /// asking the policy.
+    fn answering(&self) -> bool;
+}
+
+/// Mechanisms whose client speaks without anything from the server: their responses can be
+/// read from a client that is gone.
+pub(crate) fn client_speaks_first(kind: &MechanismKind) -> bool {
+    matches!(
+        kind,
+        MechanismKind::Plain
+            | MechanismKind::Login
+            | MechanismKind::Xoauth2
+            | MechanismKind::Oauthbearer
+    )
 }
 
 /// Persona-derived parameters of one exchange.
@@ -169,14 +184,17 @@ pub(crate) fn apop_digest(timestamp: &[u8], password: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-/// Asks the policy. With `verify`, an accepted challenge–response is only accepted when it
-/// verifies against the honey account's known password.
+/// Asks the policy, unless the client can no longer be answered.
 async fn decide(
+    answering: bool,
     handler: &Arc<dyn MailboxHandler>,
     conn: &ConnInfo,
     service: &str,
     cred: &CapturedCredential,
 ) -> AuthDecision {
+    if !answering {
+        return AuthDecision::Reject;
+    }
     handler.auth_policy().check(conn, service, cred).await
 }
 
@@ -222,7 +240,7 @@ pub(crate) async fn run<H: SaslHost>(
                 workstation: None,
                 secret: secret_from_bytes(password.to_vec()),
             };
-            let decision = decide(&handler, conn, service, &credential).await;
+            let decision = decide(host.answering(), &handler, conn, service, &credential).await;
             SaslOutcome::Done {
                 credential,
                 authzid: (!authzid.is_empty()).then(|| text(authzid)),
@@ -243,7 +261,7 @@ pub(crate) async fn run<H: SaslHost>(
                 workstation: None,
                 secret: secret_from_bytes(password),
             };
-            let decision = decide(&handler, conn, service, &credential).await;
+            let decision = decide(host.answering(), &handler, conn, service, &credential).await;
             SaslOutcome::Done {
                 credential,
                 authzid: None,
@@ -294,7 +312,7 @@ pub(crate) async fn run<H: SaslHost>(
                     )),
                 },
             };
-            let mut decision = decide(&handler, conn, service, &credential).await;
+            let mut decision = decide(host.answering(), &handler, conn, service, &credential).await;
             if matches!(decision, AuthDecision::Accept { .. }) {
                 let verified = handler
                     .auth_policy()
@@ -336,8 +354,9 @@ pub(crate) async fn run<H: SaslHost>(
                 workstation: None,
                 secret: CapturedSecret::Plaintext { password: token },
             };
-            let decision = decide(&handler, conn, service, &credential).await;
+            let decision = decide(host.answering(), &handler, conn, service, &credential).await;
             if decision == AuthDecision::Reject
+                && host.answering()
                 && let Some(err) = &p.oauth_failure
             {
                 // The client acknowledges the error with an empty response, or hangs up: the
@@ -425,7 +444,7 @@ pub(crate) async fn run<H: SaslHost>(
                     crackable: None,
                 },
             };
-            let mut decision = decide(&handler, conn, service, &credential).await;
+            let mut decision = decide(host.answering(), &handler, conn, service, &credential).await;
             if matches!(decision, AuthDecision::Accept { .. }) {
                 let signature = match (&final_parts, sane) {
                     (Some(f), true) => handler

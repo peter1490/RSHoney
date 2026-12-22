@@ -213,14 +213,24 @@ when the sink names no credential file; read at start, never logged).
 **Recording sink `s3`.** `recorder.sink: {kind: s3, endpoint, region (us-east-1), bucket,
 key_prefix, path_style (true), access_key_id_file, secret_access_key_file, ca_file,
 expirable (false), request_timeout_ms (60000), spool: {dir, max_bytes (1 GiB), max_objects
-(100000), on_full: refuse | drop_oldest, retry_initial_ms (500), retry_max_ms (30000)}}`.
+(100000), body_share_percent (50), source_share_percent (10), on_full: refuse | drop_oldest,
+retry_initial_ms (500), retry_max_ms (30000)}}`.
 Every object is written to the local spool first (`tmp/`, then `ready/<sha256>`), so a
 session never waits for the store; a drainer uploads oldest first with exponential backoff
 and deletes after the store acknowledged it (the store verifies the digest). Unfinished
 writes are deleted at start; finished ones left by an earlier run are uploaded. When the
 spool is full, `refuse` fails the commit (the recorder reports a storage failure and the twin
 gate closes) and `drop_oldest` deletes the oldest waiting object; both are counted
-(`objects_spool_refused`, `objects_spool_evicted`). Credentials come from the files or the
+(`objects_spool_refused`, `objects_spool_evicted`).
+
+**Room for captures.** What clients send (bodies, files, stored requests, the recorder's
+`begin_body`) takes at most `body_share_percent` of both limits, and one client address (an
+IPv6 /64) that already holds `source_share_percent` of that has its next object declined.
+Declining is not a storage failure: the event or the manifest says it, and the twin gate
+stays open. The same bytes waiting twice cost nothing. Under `drop_oldest` a client's object
+only ever pushes out another client object, and a capture pushes those out first. The budgets
+count what waits in the spool, so they bind when the store is slow or down; they do not bound
+what reaches the store over time. Credentials come from the files or the
 environment variables above; errors name the file or variable, never the value; `--check`
 builds the client.
 
@@ -397,10 +407,78 @@ assigned later by attribution); connection events add `rshoney.connection.farm_n
 (`replica`/`twin`/`synthetic`) with `basis` `exact`/`class`/`degraded`/`twin`/`synthetic`
 and the route. HTTP events add JA4H, the HTTP/2 client fingerprint (Akamai format), profile
 annotations (credentials removed), vuln CVEs and attack stage, miss reason, twin refusal, and
-`rshoney.capture.request_body_sha256`. Credentials go only in `rshoney.credential` events
+`rshoney.capture.request_body_sha256` with the raw request's facts (below). Credentials go only in `rshoney.credential` events
 (`honey_account`, `result`). TLS events carry JA3/JA4 and the stored ClientHello's hash.
 Honeytokens planted by a route produce `rshoney.honeytoken` (`emitted`, keyed value hash).
-An SMB path anomaly is reported once for a path, not once for each call on it. Every session
+**Raw requests.** Each HTTP request is kept as one object of the recording, head and body as
+received (media type `application/http`, label `http-request`), so that it can be replayed.
+The event names it: `rshoney.capture.request_sha256`, `request_bytes` (how long the request
+held was), `request_truncated`, and `request_form`: `exact`, or `rebuilt` for HTTP/2, which
+has no such bytes on the wire (this is its HTTP/1.1 form, not the client's bytes, and it has
+no trailers: a replay must not take it for the original). It is cut at
+`limits.stored_request_bytes` of the connection policy (64 KiB, what the lab replays at
+most), and `limits.stored_requests` (1,024) bounds how many different ones a connection keeps;
+the same bytes again are not stored again. An object that is not kept is named as missing,
+`request_not_kept` or `request_body_not_kept`: `limit` (the connection's or the recording's
+own bound), `budget` (the spool has no room for what this client sends, see the S3 sink) or
+`storage`. `request_truncated` is also true when
+the request was answered on its head, whose body is then only in the recording, and for an
+HTTP/2 body longer than what is held. The body object (`request_body_sha256`) stays as
+before, so those bytes are stored twice, the part of them inside the limit: a replay needs
+one object for a request, and nothing can compose two. Not kept this way: pipelined bytes
+discarded after a closing answer and a body drained after an early answer (both are in the
+recording), and the requests a decoy pushes itself.
+
+**Publication behind the answer.** No HTTP answer waits for the recording's sink. A request's
+event, and the TLS handshake's, go to a queue of the connection: one task stores their objects
+and publishes them in order, so an event leaves once the sink has taken what it names. The
+queue holds `limits.publish_queue` events (16) and `limits.publish_queue_bytes` (1 MiB) of
+the connection policy; past either, the next request is not handled until there is room,
+which a client sees as a busy server, and nothing is dropped. The other events of a request
+(credential, honeytoken, anomaly) do not wait. A session that ends empties its queue before
+its summary (20 s at most). A cancelled one has 1 s: the events left then go out with
+`request_not_kept` or `request_body_not_kept` set to `stopped`. A request that was being
+handled or was waiting for room is recorded too (`rshoney.response.cause: cancelled`,
+`answered: false`). Lost at a hard stop (the process killed, or a session task that does not
+end within the node's two seconds): the queued events and their objects; the recording's
+raw streams are lost with them.
+
+**Access mark.** The recorder's manifest has no field that says who may read an artifact, so
+an object that holds, or may hold, a credential has `access=credential` at the end of its
+label, and its event says `rshoney.capture.request_access: credential`. That is a request
+with a reported credential, an `Authorization`, `Proxy-Authorization` or `Cookie` field, a
+login field or URL password of the profile, or a persona password; and every HTTP/2 body
+longer than what is held, which is stored before it can be read. The SQL services mark what
+they store alike: a captured statement (PostgreSQL, MySQL) or the statement of a host request
+(SQL Server) that writes a password or holds one of the decoy's (the event's file or
+`statement` object says `access: credential`), a bulk load that holds one, the MySQL
+handshake response (it holds the client's answer), and a SQL Server login record with a
+federated token (its passwords are zeroed; the token is not). Events say of that token only the
+feature's identifier, length and library: it is in its `fedauth` credential event, also when the
+decoy offers no federated authentication. **What the API has to do
+with it:** serve a marked object in clear (the replay view included) only to who may read
+clear passwords (`credentials.cleartext`), and audit it as a reveal; keep it out of
+exports and disclosures otherwise. The mark is a lower bound (a secret nothing recognised is
+not marked), so an unmarked object stays what it is today: attacker bytes, never served raw.
+The session's captures hold every credential too and have no label to mark: a session with a
+credential event needs the same rule. **What the API and the lab have to read:**
+`request_sha256` is the request; `request_body_sha256`, which the API takes for it today, is
+only the body. A truncated request is not to be offered for replay.
+
+**A client that leaves.** A request of an HTTP/1 client that could no longer be answered is
+never shown to the profile or a twin. So is one that never became whole (a head or a body cut
+by the client's FIN, a timeout) or that the connection policy dealt with by itself; its
+`cause` is then the connection's end, or `policy` (with `answered: true` when the policy wrote
+something). When the session ends such a request yields its `rshoney.http`
+event with `answered: false` and the cause, and its credential events without a decision:
+those of its authorization and URL fields, and those in the fields where the profile reads a
+login (`credentials` of the bundle, whatever their `when` says). At most 256 such requests a
+connection; how many more there were is said in an anomaly. A Telnet client that leaves is
+handled alike: what was recorded but not served says `answered: false`, and commands say they
+were not executed. So do SQL Server batches, FTP commands, and MySQL and PostgreSQL
+statements (outcome `not_run`); a login among them has no decision. IMAP and POP3 commands
+are alike; a message such a client appends is kept and not stored. An RDP password sent by
+a client that had left has no decision. An SMB path anomaly is reported once for a path, not once for each call on it. Every session
 ends with a `rshoney.connection` `close` summary carrying byte counts, duration,
 close reason (`panic`, `max_duration`, …) and `rshoney.capture.manifest_sha256`. Datagrams
 beyond the per-source budget share an aggregate session closed by one summary
@@ -409,6 +487,14 @@ bytes, replies, timer sends and refused sends; overflow summaries carry no sourc
 anomalies (`rshoney.anomaly`, protocol `farm` or the engine): `budget_refused` (rate-limited
 per source and window, plus a window summary) and `events_dropped` (a service queue dropped
 events; a few events per session, never one per drop).
+
+**A request with many passwords.** A statement, batch or call gets a credential event for each
+of its first 256 passwords (SQL Server: distinct, with their account). Past those, its events
+say how many were left (`passwords_not_reported`) and carry `access: credential`; nothing cuts
+them, so they stay in the statement. The MySQL and PostgreSQL engines also count them in a
+`passwords_not_reported` anomaly. `passwords_uncounted: true` says that there were more than
+were even counted (SQL Server: a request looks up 64 variables; one connection string is read
+for at most 64 passwords).
 
 **Redaction.** Passwords belong in `rshoney.credential` events, where they are sealed or
 redacted downstream. One rule (`shared::redact`): **only bytes that a credential event of the
@@ -443,8 +529,13 @@ PostgreSQL, MySQL and Redis engines wait for room, at most `credential_wait_ms` 
 default, `bridge` or `capture` section of the service descriptor), before they take the next
 command: a flood is slowed instead of losing evidence. A credential event that still finds no
 room, or that the sink refuses, is dropped and counted, reports nothing, and its password is
-cut from no other event. Residual: a sink that refuses an event after the queue took it loses
-a password the engine has already cut from its own record.
+cut from no other event. A sink that refuses a credential event after the queue took it is
+another matter: events built meanwhile may already have the password cut, and they are not
+rewritten. As soon as the sink takes an event again (or when the session ends) a
+`rshoney.anomaly` event with code `credentials_refused` says how many credential events were
+lost that way (`credentials`); the passwords are then only in the session's recording. A sink
+that still refuses at the end of the session takes that report with it: the metric
+`events_rejected` counts both.
 
 Apart from that rule, the `Emitter` redacts every event: any honey password of the decoy's
 persona accounts (enabled or not) is replaced by `[redacted]` wherever it occurs as a
@@ -651,6 +742,22 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   content from it yet. A world generated again is published at a node's next pull. A node without `node.state_dir` does not
   pull the node catalogue. The HTTPS routes are exercised end to end by
   `rsh-api`'s tests, not against a deployed control plane.
+- HTTP/2: the trailers of a rebuilt request are dropped, yet its event says
+  `request_truncated: false` (only `request_form: rebuilt` says it is not the client's bytes).
+  An upload reset midway is not recorded: `rsh-http2` does not hand it over.
+- The `access=credential` mark is missing from uploads and mail that hold a persona password
+  and from data forwarded over SSH. The mark is a label: names a client chooses are escaped
+  (`access%3Dcredential`) on FTP, SMB, PostgreSQL and MySQL uploads, not in the SSH labels.
+- A connection string is read for at most 64 passwords; later ones get neither a credential
+  event nor the mark.
+- SMB: a manifest's `rules.max_depth` above 512 is refused at build, because `rsh-vfs` frees
+  a tree recursively. The captured server accepts 2 049.
+- Commands a client sent before it left are recorded behind a slow command for Telnet only;
+  no other service has that case tested.
+- Several of these paths are not covered against mutations: the `cut` flag, `stored_requests`,
+  the anomaly of dropped requests, the manifest marks of SQL Server bulk loads and logins,
+  PostgreSQL and the MySQL handshake, `answered: false` outside TDS and Telnet, and the
+  shared SMB scope.
 - Kill switches: the list names sensors and groups, not addresses; a node resolves them with
   the sensors and decoys of the last desired state it verified (and `frontend.tunnel`'s static
   sensors), so a sensor or group it has never heard of stops nothing until it does. A switch
@@ -659,6 +766,10 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   (`rsh_core::fleet::kill`), the HTTPS pull is the desired state's client.
 - HTTP/HTTPS, SSH, Telnet, SMTP, IMAP, POP3, SNMP and IKE are attached; see `SERVICES.md`
   for the rest and what each engine needs.
+- Raw requests: the manifest has no access field (the mark is in the label), captures are not
+  marked, and the API and `rsh-lab` still take the body's digest for the request's.
+- HTTP/2: requests of a client that leaves are not recorded this way (the HTTP/2 engine is not
+  part of this work).
 - The S3 sink is tested against rsh-store's in-memory double only, not a real S3 or RustFS.
 - SFTP `hard_link` lets a user link a file they do not own. Linux with
   `fs.protected_hardlinks=1` refuses that. Not captured (the capture only links over an
