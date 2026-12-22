@@ -1,9 +1,24 @@
 import { Check, Play, Undo2, X } from 'lucide-react';
 import { useState } from 'react';
-import { isApiError } from '@/api';
+import {
+  ANSWER_TIMEOUT_MS,
+  errorSentence,
+  isApiError,
+  mayHaveBeenDone,
+  type NotConfigured as Missing,
+} from '@/api';
 import type { ApprovalStatus } from '@/api/schemas';
 import type { Decision } from '@/auth';
-import { Button, ConfirmDialog, describeError, Field, Textarea, useToast } from '@/components';
+import {
+  Button,
+  ConfirmDialog,
+  describeError,
+  Field,
+  NotConfigured,
+  Textarea,
+  useToast,
+} from '@/components';
+import { useOverdue } from '@/lib/hooks/useOverdue';
 import { APPROVAL_STATUS_LABEL, styles } from './ui';
 
 export interface TwoPersonRequest {
@@ -70,7 +85,8 @@ type Pending = 'approve' | 'reject' | 'cancel' | 'execute' | null;
 
 /**
  * Approve, reject (with a reason), withdraw and execute a two-person request. A control the
- * caller cannot use is disabled, with the reason as its title and written under the buttons.
+ * caller cannot use is disabled, with the reason as its title and written under the buttons; so
+ * are all of them while one of them waits for its answer.
  */
 export function TwoPersonPanel({
   request,
@@ -80,6 +96,9 @@ export function TwoPersonPanel({
   actions,
   what,
   onChanged,
+  unavailable,
+  executedNote,
+  conflictMayFollow = false,
 }: {
   request: TwoPersonRequest;
   me: string | null;
@@ -90,27 +109,54 @@ export function TwoPersonPanel({
   what: string;
   /** Called after every attempt (a failed execution changes the request too). */
   onChanged?: () => void;
+  /** What the server said it lacks to execute this request, once it has refused. */
+  unavailable?: Missing | null;
+  /** Where to read what an execution did, when "executed" does not say it. */
+  executedNote?: string;
+  /** An execution can answer 409 after it changed something. */
+  conflictMayFollow?: boolean;
 }) {
   const toast = useToast();
   const [open, setOpen] = useState<Pending>(null);
   const [comment, setComment] = useState('');
+  /** What was sent and has no answer yet. */
+  const [sent, setSent] = useState<string | null>(null);
+  const overdue = useOverdue(sent !== null, ANSWER_TIMEOUT_MS);
+  const waiting =
+    sent === null
+      ? ''
+      : overdue
+        ? `${sent}: no answer after ${ANSWER_TIMEOUT_MS / 1000} seconds. It may still take effect: read the state on this page again before doing anything else.`
+        : `${sent} sent: nothing else can be done until it is answered.`;
   const reasons = twoPersonReasons(request, me, permission, rule);
 
   const run = async (label: string, done: string, call: () => Promise<unknown>) => {
     setOpen(null);
+    setSent(label);
+    const executing = label === 'Execution';
     try {
       await call();
-      toast.show({ title: done, tone: 'success' });
+      toast.show({
+        title: done,
+        tone: 'success',
+        ...(executing && executedNote ? { description: executedNote } : {}),
+      });
     } catch (err) {
       const stale = isApiError(err) && err.code === 'approval_stale';
+      const unknown =
+        mayHaveBeenDone(err) ||
+        (executing && conflictMayFollow && isApiError(err) && err.code === 'conflict');
       toast.show({
-        title: `${label} failed`,
+        title: unknown ? `${label}: outcome unknown` : `${label} failed`,
         description: stale
           ? 'The object changed since the request, so it was not applied. File a new request.'
-          : describeError(err),
+          : unknown
+            ? `${errorSentence(err)} It may have been done: read the state on this page before trying again.`
+            : describeError(err),
         tone: 'danger',
       });
     } finally {
+      setSent(null);
       onChanged?.();
     }
   };
@@ -127,7 +173,7 @@ export function TwoPersonPanel({
           variant="primary"
           icon={<Check size={14} aria-hidden="true" />}
           disabled={!!reasons.decide || actions.pending}
-          title={reasons.decide || undefined}
+          title={reasons.decide || waiting || undefined}
           onClick={() => {
             setComment('');
             setOpen('approve');
@@ -139,15 +185,15 @@ export function TwoPersonPanel({
           variant="danger"
           icon={<X size={14} aria-hidden="true" />}
           disabled={!!reasons.decide || actions.pending}
-          title={reasons.decide || undefined}
+          title={reasons.decide || waiting || undefined}
           onClick={() => setOpen('reject')}
         >
           Reject
         </Button>
         <Button
           icon={<Play size={14} aria-hidden="true" />}
-          disabled={!!reasons.execute || actions.pending}
-          title={reasons.execute || undefined}
+          disabled={!!reasons.execute || !!unavailable || actions.pending}
+          title={reasons.execute || unavailable?.detail || waiting || undefined}
           onClick={() => setOpen('execute')}
         >
           Execute
@@ -156,12 +202,24 @@ export function TwoPersonPanel({
           variant="ghost"
           icon={<Undo2 size={14} aria-hidden="true" />}
           disabled={!!reasons.cancel || actions.pending}
-          title={reasons.cancel || undefined}
+          title={reasons.cancel || waiting || undefined}
           onClick={() => setOpen('cancel')}
         >
           Withdraw
         </Button>
       </div>
+      {unavailable && (
+        <NotConfigured
+          detail={unavailable.detail}
+          capability={unavailable.capability}
+          consequence="The approved change was not applied."
+        />
+      )}
+      {waiting && (
+        <p className={overdue ? styles.warning : styles.muted} role="status" aria-label="Waiting">
+          {waiting}
+        </p>
+      )}
       {hints.length > 0 && (
         <p className={styles.muted} aria-label="Why controls are disabled">
           {hints.join(' ')}

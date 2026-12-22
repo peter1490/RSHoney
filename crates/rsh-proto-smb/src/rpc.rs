@@ -1485,4 +1485,51 @@ pub(crate) mod tests {
         let joined: Vec<u8> = pdus.concat();
         assert_eq!(response_stub(&joined), Some(stub));
     }
+
+    /// `NetrShareGetInfo(public, 502)` as rpcclient sent it to the samba-4.22.11 reference, and
+    /// the reference's answer byte for byte (relay log ref-tools 0020): referent ids continue
+    /// after the request's one pointer, `current_uses` 1 with only IPC$ connected, Samba's
+    /// default share ACL.
+    #[test]
+    fn share_get_info_502_matches_the_reference() {
+        let persona: SmbPersona = serde_yaml_ng::from_str(include_str!(
+            "../tests/fixtures/captured-samba-4.22.11/persona.yaml"
+        ))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let request = hex::decode(
+            "000002001f000000000000001f00000066007300300031002e006e006f00720074006800770069006e00\
+             64002d00740072006100640069006e0067002e006500780061006d0070006c0065000000000007000000\
+             00000000070000007000750062006c006900630000000000f6010000",
+        )
+        .unwrap_or_default();
+        let reference = hex::decode(
+            "f60100000400020008000200000000000c00020000000000ffffffff01000000100002001400020030000000\
+             180002000700000000000000070000007000750062006c0069006300000000001100000000000000110000\
+             005000750062006c0069006300200064006f00630075006d0065006e00740073000000000014000000000000\
+             001400000043003a005c007300720076005c00730061006d00620061005c007000750062006c00690063000\
+             0000100000000000000010000000000000030000000010004800000000000000000000000001400000002001c\
+             000100000000001400ff011f0001010000000000010000000000000000",
+        )
+        .unwrap_or_default();
+        let mut alloc = || 1u32;
+        let mut rnd = |b: &mut [u8]| b.fill(7);
+        let caller = RpcCaller {
+            persona: &persona,
+            assoc_group: &mut alloc,
+            random: &mut rnd,
+            home: None,
+            share_uses: vec![("IPC$".into(), 1)],
+            kind: crate::events::SessionKind::Anonymous,
+            user: None,
+            host: None,
+        };
+        match srvsvc(16, &request, &caller) {
+            Outcome::Reply { stub, werror, .. } => {
+                assert_eq!(werror, 0);
+                assert_eq!(hex::encode(stub), hex::encode(reference));
+            }
+            Outcome::Fault { status, .. } => panic!("fault {status:#x}"),
+            Outcome::Start(_) => panic!("a share query starts no program"),
+        }
+    }
 }

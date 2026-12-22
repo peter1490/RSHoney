@@ -32,6 +32,7 @@ use std::sync::Arc;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use http::StatusCode;
+use rsh_alert::console::values;
 use rsh_core::Timestamp;
 use rsh_core::fleet::{Decoy, Sensor};
 use rsh_core::persona::Persona;
@@ -48,7 +49,9 @@ use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::{AllowEntryId, DisclosureId, FeedId};
 use crate::list::{ListSpec, NoParams};
-use crate::modules::shared::repo_source;
+use crate::modules::detection::live::lists_refusal;
+use crate::modules::detection::routing::KnownScanner;
+use crate::modules::shared::{check_room, repo_source};
 use crate::store::{Repository, Versioned};
 use guard::{GuardPolicy, canonical_allow_value};
 use model::*;
@@ -342,11 +345,18 @@ pub struct FeedView {
     pub revision: u64,
     /// Entity tag.
     pub etag: String,
+    /// Why the workers hold values back from the feeds they deliver (those of origin
+    /// `pipeline`): part of the known-scanner and allow lists cannot be read. This server
+    /// goes on serving what was published through it. Absent when the workers read the lists,
+    /// or when nothing can say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
 }
 
 impl FeedView {
-    fn of(v: Versioned<Feed>, now: Timestamp) -> Self {
+    fn of(v: Versioned<Feed>, now: Timestamp, refused: Option<String>) -> Self {
         Self {
+            refused,
             effective_publication: v.value.effective_publication(now),
             etag: etag("feed", &v.value.id.to_string(), v.revision),
             revision: v.revision,
@@ -371,6 +381,12 @@ pub struct FeedDetail {
     pub entry_count: u64,
     /// Delivery outside the organisation.
     pub delivery: DeliveryStatus,
+    /// Why the workers hold values back from the feeds they deliver (those of origin
+    /// `pipeline`): part of the known-scanner and allow lists cannot be read. This server
+    /// goes on serving what was published through it. Absent when the workers read the lists,
+    /// or when nothing can say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
 }
 
 /// An allow-list entry as served.
@@ -383,11 +399,17 @@ pub struct AllowView {
     pub revision: u64,
     /// Entity tag.
     pub etag: String,
+    /// Why the workers hold values back from their feeds: part of the known-scanner and
+    /// allow lists cannot be read; the entry at fault is named (not necessarily this one).
+    /// Absent when they read them, or when nothing can say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
 }
 
 impl AllowView {
-    fn of(v: Versioned<AllowEntry>) -> Self {
+    fn of(v: Versioned<AllowEntry>, refused: Option<String>) -> Self {
         Self {
+            refused,
             etag: etag("allow_entry", &v.value.id.to_string(), v.revision),
             revision: v.revision,
             entry: v.value,
@@ -432,6 +454,7 @@ pub fn publication(r: &mut Registrar) -> (Arc<dyn Repository<Feed>>, Arc<dyn Pub
     let inventory = r.port(|| {
         Arc::new(FleetOpsecInventory::new(decoys, sensors, personas)) as Arc<dyn OpsecInventory>
     });
+    let scanners = r.resource_repository::<KnownScanner>(10_000);
     let entries = r.repository::<PublishedEntry>("feed_entry", 1_000_000);
     let tombstones = r.repository::<ports::Tombstone>("feed_tombstone", ports::MAX_TOMBSTONES);
     let engine = r.port(|| {
@@ -442,6 +465,7 @@ pub fn publication(r: &mut Registrar) -> (Arc<dyn Repository<Feed>>, Arc<dyn Pub
                 GuardPolicy::default(),
                 entries,
             )
+            .with_scanners(scanners)
             .with_tombstones(tombstones),
         ) as Arc<dyn PublicationEngine>
     });
@@ -454,7 +478,10 @@ pub fn register(r: &mut Registrar) {
     taxii::register(r);
     keys::register(r);
     edit::register(r);
-    for kind in [ApprovalKind::ExternalFeedPublication, ApprovalKind::Disclosure] {
+    for kind in [
+        ApprovalKind::ExternalFeedPublication,
+        ApprovalKind::Disclosure,
+    ] {
         r.approval_executor(kind, Arc::new(SharingExecutor(kind)));
     }
     r.repository::<Disclosure>("disclosure", 10_000);
@@ -575,9 +602,14 @@ pub fn register(r: &mut Registrar) {
             .describe(
                 "Research scanners, content-delivery networks, shared egress, the organisation's \
                  own and partner addresses and names. This server never publishes an allow-listed \
-                 value. The pipeline's own publication reads the allow-list in its file, not \
-                 this one.",
+                 value. Workers on the same state store read this list within one reload (their \
+                 `store.console` settings) and publish nothing on it to a blocking feed, \
+                 whoever wrote the entry. An entry silences no alert, whatever its category: \
+                 it only labels the source. To collapse a scanner's alerts, declare it as a \
+                 known scanner (`addKnownScanner`). A network or a name is stored in its one \
+                 form (`192.0.2.0/24`, lower case); at most 10,000 entries are taken.",
             )
+            .errors(&[ErrorCode::PolicyViolation])
             .body::<NewAllowEntry>()
             .body_example(json!({"category": "partner", "kind": "network",
                                  "value": "192.0.2.0/24", "note": "Partner VPN egress"}))
@@ -731,45 +763,52 @@ async fn detail(ctx: &Ctx, v: Versioned<Feed>, status: StatusCode) -> Result<Res
         feed: v.value,
         entry_count,
         delivery,
+        refused: lists_refusal(ctx).await,
     };
     Ok(tagged(status, &d.etag.clone(), &d))
 }
 
 async fn list_feeds(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
     let env = ctx.state.env().clone();
+    let refused = lists_refusal(&ctx).await;
     let Some(pipe) = pipeline(&ctx) else {
         let source = repo_source(feeds(&ctx)?, move |_, v| {
-            FeedView::of(v, Timestamp::now(env.as_ref()))
+            FeedView::of(v, Timestamp::now(env.as_ref()), refused.clone())
         });
         return ctx.list(req, source).await;
     };
     // The API's feeds and the pipeline's, evaluated together.
     let repo = feeds(&ctx)?;
-    let source: Arc<dyn crate::list::export::ListSource<FeedView>> = Arc::new(
-        move |q: crate::list::ListQuery| -> rsh_base::BoxFuture<
-            'static,
-            Result<crate::list::PageOut<FeedView>, ApiError>,
-        > {
-            let (repo, pipe, env) = (repo.clone(), pipe.clone(), env.clone());
-            Box::pin(async move {
-                let now = Timestamp::now(env.as_ref());
-                let mut rows: Vec<(String, FeedView)> = repo
-                    .scan(MAX_FEEDS)
-                    .await?
-                    .into_iter()
-                    .map(|(k, v)| (k, FeedView::of(v, now)))
-                    .collect();
-                for f in pipe.feeds().await.map_err(port_down)? {
-                    let v = Versioned {
-                        revision: PIPELINE_REVISION,
-                        value: f,
-                    };
-                    rows.push((v.value.id.to_string(), FeedView::of(v, now)));
-                }
-                Ok(crate::modules::credentials::rows::select_rows(rows, &q))
-            })
-        },
-    );
+    let source: Arc<dyn crate::list::export::ListSource<FeedView>> =
+        Arc::new(
+            move |q: crate::list::ListQuery| -> rsh_base::BoxFuture<
+                'static,
+                Result<crate::list::PageOut<FeedView>, ApiError>,
+            > {
+                let (repo, pipe, env) = (repo.clone(), pipe.clone(), env.clone());
+                let refused = refused.clone();
+                Box::pin(async move {
+                    let now = Timestamp::now(env.as_ref());
+                    let mut rows: Vec<(String, FeedView)> = repo
+                        .scan(MAX_FEEDS)
+                        .await?
+                        .into_iter()
+                        .map(|(k, v)| (k, FeedView::of(v, now, refused.clone())))
+                        .collect();
+                    for f in pipe.feeds().await.map_err(port_down)? {
+                        let v = Versioned {
+                            revision: PIPELINE_REVISION,
+                            value: f,
+                        };
+                        rows.push((
+                            v.value.id.to_string(),
+                            FeedView::of(v, now, refused.clone()),
+                        ));
+                    }
+                    Ok(crate::modules::credentials::rows::select_rows(rows, &q))
+                })
+            },
+        );
     ctx.list(req, source).await
 }
 
@@ -1029,7 +1068,10 @@ fn allow_repo(ctx: &Ctx) -> Result<Arc<dyn Repository<AllowEntry>>, ApiError> {
 }
 
 async fn list_allow(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
-    let source = repo_source(allow_repo(&ctx)?, |_, v| AllowView::of(v));
+    let refused = lists_refusal(&ctx).await;
+    let source = repo_source(allow_repo(&ctx)?, move |_, v| {
+        AllowView::of(v, refused.clone())
+    });
     ctx.list(req, source).await
 }
 
@@ -1046,6 +1088,11 @@ async fn create_allow(
         &GuardPolicy::default(),
     )
     .map_err(|m| ApiError::invalid_field("value", m))?;
+    let held = allow_repo(&ctx)?
+        .scan_readable(values::MAX_LIST_ENTRIES)
+        .await?
+        .len();
+    check_room(held, values::MAX_LIST_ENTRIES, "allow_entry")?;
     let entry = AllowEntry {
         id: AllowEntryId::generate(ctx.env()),
         category: body.category,
@@ -1061,7 +1108,8 @@ async fn create_allow(
     let key = entry.id.to_string();
     ctx.audit_write(AuditEvent::object("allow_entry", &key).after(&entry))
         .await?;
-    let v = AllowView::of(allow_repo(&ctx)?.insert(&key, entry).await?);
+    let stored = allow_repo(&ctx)?.insert(&key, entry).await?;
+    let v = AllowView::of(stored, lists_refusal(&ctx).await);
     Ok(tagged(StatusCode::CREATED, &v.etag.clone(), &v))
 }
 
@@ -1192,15 +1240,13 @@ async fn create_disclosure(
     if let Some(a) = approval_id {
         ev = ev.approval(a);
     }
-    ctx.audit_write(
-        ev.detail(json!({
-                "two_person": "requested",
-                "recipient": d.recipient,
-                "include_internals": d.include_internals,
-                "redactions": d.redactions,
-                "manifest_sha256": d.package.manifest_sha256,
-            })),
-    )
+    ctx.audit_write(ev.detail(json!({
+        "two_person": "requested",
+        "recipient": d.recipient,
+        "include_internals": d.include_internals,
+        "redactions": d.redactions,
+        "manifest_sha256": d.package.manifest_sha256,
+    })))
     .await?;
     let v = DisclosureView::of(disclosures(&ctx)?.insert(&key, d).await?, now);
     Ok(tagged(StatusCode::CREATED, &v.etag.clone(), &v))
@@ -1239,9 +1285,7 @@ async fn decide_disclosure(
                 let view = DisclosureView::of(load_disclosure(&ctx, id).await?, ctx.now());
                 return Ok(tagged(StatusCode::OK, &view.etag.clone(), &view));
             }
-            Some(rejected) => {
-                decided_of(&cur.value.approval, &rejected, TwoPersonVerdict::Reject)
-            }
+            Some(rejected) => decided_of(&cur.value.approval, &rejected, TwoPersonVerdict::Reject),
         },
         None => decide_two_person(&ctx, &cur.value.approval, &body)?,
     };

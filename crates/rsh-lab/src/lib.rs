@@ -16,7 +16,9 @@
 //! * [`compiler`] turns an analysis and its captures into an `rsh-profile` bundle with a
 //!   provenance sidecar, validates generalisations through the real runtime, and gates the
 //!   result over TCP through the real HTTP engine ([`replica`]); it also learns new captures
-//!   into a bundle and classifies drift.
+//!   into a bundle and classifies drift;
+//! * [`runner`] is the worker (`rsh-lab serve`) that does the control plane's lab jobs: replays
+//!   of misses and sessions, scores and drift checks.
 #![forbid(unsafe_code)]
 
 pub mod align;
@@ -36,6 +38,7 @@ pub mod recognise;
 pub mod reference;
 pub mod replica;
 pub mod report;
+pub mod runner;
 pub mod score;
 pub mod segment;
 pub mod stats;

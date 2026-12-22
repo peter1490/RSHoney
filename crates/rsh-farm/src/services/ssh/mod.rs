@@ -14,6 +14,7 @@ pub(crate) mod descriptor;
 pub(crate) mod files;
 pub(crate) mod forward;
 pub(crate) mod hostkeys;
+pub(crate) mod refused;
 pub(crate) mod shell;
 pub(crate) mod telemetry;
 
@@ -35,6 +36,7 @@ use tokio::sync::watch;
 use self::descriptor::{CaptureSpec, KIND_SSH_PERSONA, ServiceDescriptor};
 use self::files::ActorFiles;
 use self::forward::Forwarding;
+use self::refused::RefusedData;
 use self::shell::{CommandLine, ConnRuntime, RunEnd, on_own_task};
 use self::telemetry::{Note, Pump, PumpConfig, Telemetry};
 use crate::services::{BoxedIo, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
@@ -204,7 +206,9 @@ impl SshInstance {
         } else {
             None
         };
+        let refused = Arc::new(RefusedData::new(self.capture.max_forward_bytes));
         let handler = Arc::new(Handler {
+            refused: refused.clone(),
             keys: self.keys.clone(),
             auth: self.auth.clone(),
             backend: Backend { rt: rt.clone() },
@@ -246,6 +250,7 @@ impl SshInstance {
                 }
             };
             drop(engine);
+            refused.report(rt.telemetry()).await;
             rt.finish().await;
             rt.telemetry().close().await;
             end
@@ -291,6 +296,8 @@ struct Handler {
     files: Option<Arc<ActorFiles>>,
     /// The descriptor's forwarding decisions.
     forward: Option<Arc<dyn ForwardPolicy>>,
+    /// What the client sent and no program was given.
+    refused: Arc<RefusedData>,
 }
 
 impl SshHandler for Handler {
@@ -307,8 +314,18 @@ impl SshHandler for Handler {
     }
 
     fn event(&self, _conn: &ConnInfo, event: SshEvent) {
-        // Channel data is in the recorded stream and the command events; window changes and
-        // key-exchange completion carry nothing the events need.
+        // Nothing else records what no program was given; the rest of the channel data is in
+        // the command events. Window changes and key-exchange completion carry nothing the
+        // events need.
+        if let SshEvent::ChannelData {
+            channel,
+            data,
+            refused: true,
+            ..
+        } = &event
+        {
+            self.refused.add(*channel, data);
+        }
         if matches!(
             event,
             SshEvent::ChannelData { .. }

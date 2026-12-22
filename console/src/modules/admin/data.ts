@@ -20,6 +20,7 @@ import type {
   NewApproval,
   NewBackup,
   NewGrant,
+  RebuildRollups,
   RetentionSettings,
 } from '@/api/schemas';
 
@@ -50,6 +51,24 @@ export function useApprovals(args: ListArgs, enabled = true) {
 
 export function useApproval(id: string) {
   return useApiQuery('getApproval', id ? { path: { id } } : null);
+}
+
+/**
+ * A request read again now, whatever is cached, and followed until its execution has ended: for
+ * when something else says that it moved on.
+ */
+export function useApprovalAgain(id: string) {
+  return useApiQuery(
+    'getApproval',
+    { path: { id } },
+    {
+      refetchOnMount: 'always',
+      refetchInterval: (query) => {
+        const status = query.state.data?.body.effective_status;
+        return status === 'executed' || status === 'failed' ? false : 5_000;
+      },
+    },
+  );
 }
 
 export function useCreateApproval() {
@@ -295,4 +314,33 @@ export function useBackup(id: string) {
 export function useStartBackup() {
   const m = useApiMutation('startBackup');
   return { ...m, run: (body: NewBackup) => m.mutateAsync({ body }) };
+}
+
+// --- Role matrix and maintenance ---------------------------------------------------------------
+
+/** The role matrix as the server applies it. */
+export function useRoleMatrix() {
+  return useApiQuery('getRoleMatrix', {});
+}
+
+/** Quarantined events asked for in one page (the API answers no more pages). */
+export const QUARANTINE_SHOWN = 100;
+
+export function useQuarantines(code: string, enabled = true) {
+  return useApiQuery(
+    'listQuarantines',
+    enabled ? { query: { code: code || undefined, limit: QUARANTINE_SHOWN } } : null,
+    // Keeps the reason codes on screen while another reason loads.
+    { keepPrevious: true },
+  );
+}
+
+export function useRebuildRollups() {
+  const m = useApiMutation('rebuildRollups');
+  return { ...m, run: (body: RebuildRollups) => m.mutateAsync({ body }) };
+}
+
+export function useResealSecrets() {
+  const m = useApiMutation('resealSecrets');
+  return { ...m, run: () => m.mutateAsync({}) };
 }

@@ -165,6 +165,8 @@ export interface InfiniteListOptions {
   limit?: number;
   enabled?: boolean;
   staleTime?: number;
+  /** Read the loaded pages again this often, for a list that changes under the reader. */
+  refetchInterval?: number;
 }
 
 /**
@@ -179,7 +181,7 @@ export function useApiInfiniteList<I extends ListOperationId>(
 ) {
   assertReadable(id);
   const transport = useTransport();
-  const { limit, enabled = true, staleTime } = options;
+  const { limit, enabled = true, staleTime, refetchInterval } = options;
   const query = useInfiniteQuery({
     queryKey: [...apiQueryKey(id, args), 'pages', limit ?? null] as const,
     queryFn: async ({ pageParam, signal }) => {
@@ -200,6 +202,7 @@ export function useApiInfiniteList<I extends ListOperationId>(
     placeholderData: keepPreviousData,
     enabled: args !== null && enabled,
     ...(staleTime !== undefined ? { staleTime } : {}),
+    ...(refetchInterval !== undefined ? { refetchInterval } : {}),
   });
   const pages = query.data?.pages;
   const rows = useMemo<ListItem<I>[]>(() => (pages ?? []).flatMap((p) => p.items), [pages]);

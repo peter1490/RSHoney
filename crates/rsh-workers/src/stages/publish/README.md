@@ -31,7 +31,8 @@ How the ids are built:
 
 - For an indicator, the publication id is a hash of (destination, canonical indicator key,
   expiry).
-- For an alert, it is a hash of (destination, the alert's dedup key).
+- For an alert, it is a hash of (destination, the alert's dedup key); for a destination with a
+  console route, of (destination, the record's key), so each notification has its own.
 
 The id is also the delivery item's id: the webhook body's `publication_id` or `alert_id`. It
 serves as the downstream idempotency key.
@@ -102,7 +103,11 @@ These run in order for each destination:
 4. **Severity** (alerts only; `below_severity`): `min_severity`.
 5. **Cursor** (`already_published`). For indicators, the same destination and value is
    refused while an earlier publication has not expired. For alerts, the same dedup key is
-   refused.
+   refused, or the same record key on a destination with a console route. A record a route does
+   not address to a destination is refused there first (`not_routed`).
+
+With a store, the console's known scanners and allow-list are added to every destination's
+allow-list, and its routes apply (crate README, "The console's configuration and lists").
 6. **Rate cap** (`rate_capped`): at most `rate.max_items` per `rate.window_secs` of lane time.
 7. **Outbox bound** (`outbox_full`): at most `limits.max_outbox` pending publications.
 

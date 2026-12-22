@@ -549,6 +549,19 @@ async fn written_files_stay_in_the_overlay_and_are_stored_not_run() {
         c.write(fid, 6000, &payload[6000..]).await.status(),
         status::SUCCESS
     );
+    // Two ranges of the file are locked in one request.
+    let mut lock = Vec::new();
+    lock.extend(48u16.to_le_bytes());
+    lock.extend(2u16.to_le_bytes());
+    lock.extend(0u32.to_le_bytes());
+    lock.extend(fid);
+    for (offset, length) in [(0u64, 512u64), (4096, 1)] {
+        lock.extend(offset.to_le_bytes());
+        lock.extend(length.to_le_bytes());
+        lock.extend(0x12u32.to_le_bytes()); // exclusive, fail immediately
+        lock.extend(0u32.to_le_bytes());
+    }
+    assert_eq!(c.call(0x000A, &lock).await.status(), status::SUCCESS);
     c.close(fid).await;
     // The writer sees its file.
     let (st, back) = c.read_file("Scans\\update.exe").await;
@@ -569,6 +582,17 @@ async fn written_files_stay_in_the_overlay_and_are_stored_not_run() {
     let sees_it = names.iter().any(|n| n == "update.exe");
     drop(other);
     let v = farm.wait_summaries(2).await;
+    let locks = smb_events(&v, "LOCK");
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    assert_eq!(str_at(locks[0], "/rshoney/smb/path"), "\\Scans\\update.exe");
+    assert_eq!(
+        locks[0].pointer("/rshoney/smb/elements"),
+        Some(&serde_json::json!(2))
+    );
+    assert_eq!(
+        locks[0].pointer("/rshoney/smb/ranges/1"),
+        Some(&serde_json::json!({"offset": 4096, "length": 1, "flags": 0x12}))
+    );
     let files = of_dataset(&v, "rshoney.file");
     assert_eq!(files.len(), 1, "{files:?}");
     let f = files[0];

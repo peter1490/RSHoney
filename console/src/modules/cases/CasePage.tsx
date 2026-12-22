@@ -20,6 +20,7 @@ import {
   TabPanel,
   Tabs,
   useToast,
+  failureTitle,
 } from '@/components';
 import { formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
@@ -51,7 +52,11 @@ function AttachBanner({ c, target }: { c: CaseView; target: AttachTarget }) {
     } catch (err) {
       if (isApiError(err) && err.code === 'already_exists') setParams({ attach: null });
       toast.show({
-        title: `The ${label} was not attached`,
+        title: failureTitle(
+          err,
+          `The ${label} was not attached`,
+          `Attaching the ${label}: outcome unknown`,
+        ),
         description: describeError(err),
         tone: 'danger',
       });

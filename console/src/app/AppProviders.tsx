@@ -11,6 +11,11 @@ import { ClockContext } from './time';
 /**
  * The query client. Reads retry transient failures (network, 429 with its `Retry-After`, 502–504)
  * at most twice; mutations are never retried (`useApiMutation` forces it).
+ *
+ * Every request is made when it is asked for, whatever the browser says about being online
+ * (`networkMode: 'always'`). The default holds requests back and sends them on reconnection: a
+ * click on "Engage", given up and cancelled, would be carried out later, and a page that polls
+ * would fall silent without saying so.
  */
 export function createQueryClient(): QueryClient {
   return new QueryClient({
@@ -20,8 +25,10 @@ export function createQueryClient(): QueryClient {
         refetchOnWindowFocus: false,
         retry: shouldRetryQuery,
         retryDelay: queryRetryDelay,
+        networkMode: 'always',
+        refetchOnReconnect: true,
       },
-      mutations: { retry: false },
+      mutations: { retry: false, networkMode: 'always' },
     },
   });
 }

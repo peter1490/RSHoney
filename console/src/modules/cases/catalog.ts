@@ -24,6 +24,17 @@ const f = (
 export const CASE_STATUSES = ['open', 'investigating', 'closed'] as const;
 export const CASE_ITEM_KINDS = ['alert', 'session', 'artifact', 'token_trip', 'note'] as const;
 
+export const EVIDENCE_EXPORT_CATALOG: FieldCatalog = {
+  operation_id: 'listCaseEvidenceExports',
+  default_sort: '-requested_at',
+  time_field: 'requested_at',
+  fields: [
+    f('id', 'keyword', 'Identifier.'),
+    f('requested_by', 'keyword', 'Requester.'),
+    f('requested_at', 'date', 'Request time.', { sortable: true }),
+  ],
+};
+
 export const CASE_CATALOG: FieldCatalog = {
   operation_id: 'listCases',
   default_sort: '-updated_at',

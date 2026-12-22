@@ -1262,6 +1262,21 @@ async fn operation_inner(
                     req.extensions_mut().insert(scope);
                     principal
                 })
+        } else if matches!(spec.access, Access::Lab) {
+            // The lab worker's routes take its key and nothing else.
+            let route = format!("{} {}", spec.method, spec.path);
+            crate::modules::profiles::lab::authenticate(
+                &state,
+                req.headers(),
+                now,
+                from.as_deref(),
+                &route,
+            )
+            .await
+            .map(|(principal, scope)| {
+                req.extensions_mut().insert(scope);
+                principal
+            })
         } else {
             state
                 .authn()
@@ -1292,6 +1307,8 @@ async fn operation_inner(
     let request_id = current_request_id().unwrap_or_default();
     let decision = if matches!(spec.access, Access::FeedKey) {
         Ok(Decision::FeedKey)
+    } else if matches!(spec.access, Access::Lab) {
+        Ok(Decision::Lab)
     } else {
         state.authz().decide(&principal, spec.access, now).await
     };

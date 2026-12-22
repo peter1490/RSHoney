@@ -20,16 +20,19 @@ mod crypto;
 pub mod events;
 pub mod fs;
 pub mod host;
+mod locks;
+mod notify;
 pub mod persona;
 mod rpc;
 mod scope;
 mod server;
+mod shortname;
 mod smb2;
 mod wire;
 
 pub use events::{
-    AnomalyKind, AuthOutcome, BasicHandler, ClientContext, EndReason, EventSink, NegotiateInfo,
-    SessionKind, SessionPrincipal, SessionSummary, SmbEvent, SmbHandler, SmbSummary,
+    AnomalyKind, AuthOutcome, BasicHandler, ClientContext, EndReason, EventSink, LockRange,
+    NegotiateInfo, SessionKind, SessionPrincipal, SessionSummary, SmbEvent, SmbHandler, SmbSummary,
 };
 pub use fs::{
     BasicInfo, FileMeta, FileTimes, FsError, MemFs, OpenId, OpenIntent, SmbFilesystem, SmbPath,

@@ -1,5 +1,6 @@
 import { Plus } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import type { AllowView } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import { Button } from '@/components';
 import { ListView, type SortState, useTableUrlState } from '@/investigation';
@@ -28,6 +29,7 @@ export function AllowListTab() {
   const fields = useSharingFields('listAllowEntries');
   const canCreate = useOperationAccess('createAllowEntry');
   const [adding, setAdding] = useState(false);
+  const [open, setOpen] = useState<AllowView | null>(null);
 
   return (
     <>
@@ -58,10 +60,12 @@ export function AllowListTab() {
         columns={ALLOW_COLUMNS}
         defaultSort={DEFAULT_SORT}
         rowKey={(a) => a.id}
+        onRowActivate={setOpen}
         emptyTitle="No allow-list entry matches"
         emptyDescription={query ? 'Change the query.' : 'The allow-list is empty.'}
       />
       {adding && <AllowEntryDialog onClose={() => setAdding(false)} />}
+      {open && <AllowEntryDialog key={open.id} current={open} onClose={() => setOpen(null)} />}
     </>
   );
 }

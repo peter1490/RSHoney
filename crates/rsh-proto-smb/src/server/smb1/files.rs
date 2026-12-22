@@ -23,7 +23,7 @@ use crate::events::{AnomalyKind, SessionPrincipal, SmbEvent};
 use crate::fs::{FileMeta, SmbFilesystem, SmbPath, StreamInfo};
 use crate::persona::{ShareKind, Smb1FilesPersona, Smb1Legacy};
 use crate::server::file::{access, range_is_valid, stream_list};
-use crate::server::path::{NameError, Pattern, parse_create_name};
+use crate::server::path::{NameError, Pattern, parse_create_name, within};
 use crate::server::{Conn, Request, Session, Target, nt};
 use crate::smb2::info::{self, FileInfoCtx, file_class, fs_class};
 use crate::smb2::{Header, cmd, msg};
@@ -520,6 +520,7 @@ impl Conn {
             NameError::InvalidParameter => st.invalid_parameter,
             NameError::NameInvalid => st.object_name_invalid,
             NameError::SyntaxBad => st.object_path_syntax_bad,
+            NameError::PathNotFound => st.object_path_not_found,
             NameError::StreamNotFound => st.object_name_not_found,
         }
     }
@@ -1103,7 +1104,7 @@ impl Conn {
             None => ("", name),
         };
         let pattern = if pattern.is_empty() { "*" } else { pattern }.to_owned();
-        let path = match parse_create_name(dir) {
+        let path = match within(parse_create_name(dir), self.persona.files.path_limits) {
             Ok(path) => path,
             Err(e) => {
                 self.anomaly(
@@ -1302,10 +1303,10 @@ impl Conn {
             .and_then(|s| s.volume.clone())
             .ok_or(st.invalid_device_request)?;
         let (class, encoded) = match level {
-            FsLevel::Fscc(class) => (class, info::fs_info(class, &vol)),
+            FsLevel::Fscc(class) => (class, info::fs_info(class, &vol, &c.t.share)),
             FsLevel::Allocation => (
                 fs_class::SIZE,
-                info::fs_info(fs_class::SIZE, &vol).map(|(s, _)| {
+                info::fs_info(fs_class::SIZE, &vol, &c.t.share).map(|(s, _)| {
                     let u64_at = |o: usize| crate::wire::le_u64(&s, o).unwrap_or(0);
                     let u32_at = |o: usize| le_u32(&s, o).unwrap_or(0);
                     let mut b = Vec::with_capacity(18);
@@ -1355,6 +1356,8 @@ impl Conn {
             stream_name: &p.files.default_stream_name,
             streams,
             delete_pending: false,
+            alternate_name: p.files.alternate_name.as_ref(),
+            is_root: path.is_root(),
         };
         let name_info = || {
             let n = utf16le(&full);
@@ -1364,6 +1367,13 @@ impl Conn {
             (b, 4)
         };
         let encoded = match level {
+            // Classes that SMB2 answers by persona rule are not passed through here.
+            QueryLevel::Fscc(
+                file_class::NAME
+                | file_class::DISPOSITION
+                | file_class::ALLOCATION
+                | file_class::END_OF_FILE,
+            ) => None,
             QueryLevel::Fscc(class) => info::file_info(class, &ctx),
             QueryLevel::Name => Some(name_info()),
             QueryLevel::Standard => {
@@ -1421,7 +1431,8 @@ impl Conn {
         if c.t.maximal & access::FILE_READ_ATTRIBUTES == 0 {
             return Err(st.access_denied);
         }
-        let path = match parse_create_name(relative(&name)) {
+        let limits = self.persona.files.path_limits;
+        let path = match within(parse_create_name(relative(&name)), limits) {
             Ok(path) => path,
             Err(e) => {
                 self.anomaly(

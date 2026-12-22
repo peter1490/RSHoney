@@ -100,6 +100,8 @@ rsh-workers = { path = "../rsh-workers" }
 # One direction only, as above.
 rsh-farm = { path = "../rsh-farm" }
 tempfile = { workspace = true }
+# The lab worker against the real routes (tests/it/lab_worker.rs). Same direction.
+rsh-lab = { path = "../rsh-lab" }
 
 [lints]
 workspace = true

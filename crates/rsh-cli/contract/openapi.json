@@ -1743,6 +1743,13 @@
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
           },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this rule). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "spec": {
             "$ref": "#/components/schemas/AlertRule",
             "description": "Specification."
@@ -2142,6 +2149,13 @@
           "note": {
             "description": "Note.",
             "type": "string"
+          },
+          "refused": {
+            "description": "Why the workers hold values back from their feeds: part of the known-scanner and\nallow lists cannot be read; the entry at fault is named (not necessarily this one).\nAbsent when they read them, or when nothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "revision": {
             "description": "Revision.",
@@ -3437,6 +3451,19 @@
         ],
         "type": "object"
       },
+      "ArtifactAnswer": {
+        "description": "Where an upload went.",
+        "properties": {
+          "sha256": {
+            "$ref": "#/components/schemas/Sha256Digest",
+            "description": "Digest of the bytes kept."
+          }
+        },
+        "required": [
+          "sha256"
+        ],
+        "type": "object"
+      },
       "ArtifactCapability": {
         "description": "A capability tag with its rule (`rsh_malware::rules::CapabilityHit`).",
         "properties": {
@@ -3931,6 +3958,25 @@
           "engine",
           "rule",
           "layer"
+        ],
+        "type": "object"
+      },
+      "ArtifactUpload": {
+        "additionalProperties": false,
+        "description": "Uploading a reference's answer.",
+        "properties": {
+          "data_b64": {
+            "description": "The answer (at most 64 KiB decoded).",
+            "type": "string"
+          },
+          "lease": {
+            "description": "The lease token.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "lease",
+          "data_b64"
         ],
         "type": "object"
       },
@@ -6972,6 +7018,82 @@
         ],
         "type": "object"
       },
+      "ClaimAnswer": {
+        "description": "The answer to a claim.",
+        "properties": {
+          "job": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClaimedJob"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The job, or nothing to do."
+          }
+        },
+        "type": "object"
+      },
+      "ClaimRequest": {
+        "additionalProperties": false,
+        "description": "Asking for a job.",
+        "properties": {
+          "kinds": {
+            "default": [],
+            "description": "Kinds this worker does (empty: all).",
+            "items": {
+              "$ref": "#/components/schemas/LabJobKind"
+            },
+            "type": "array"
+          },
+          "lease_seconds": {
+            "description": "Lease wanted, seconds (30–1800, default 600).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ClaimedJob": {
+        "description": "A leased job.",
+        "properties": {
+          "attempt": {
+            "description": "Which try this is (1 for the first).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "$ref": "#/components/schemas/LabReplayId",
+            "description": "Job."
+          },
+          "lease": {
+            "description": "Send it with every call about this job.",
+            "type": "string"
+          },
+          "lease_expires_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the lease lapses without a renewal."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/LabJobSpec",
+            "description": "What it is about."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "attempt",
+          "lease",
+          "lease_expires_at"
+        ],
+        "type": "object"
+      },
       "ClassCount": {
         "additionalProperties": false,
         "description": "Observations per source class.",
@@ -7750,6 +7872,64 @@
         ],
         "type": "object"
       },
+      "CorporaPublished": {
+        "description": "What a publication took.",
+        "properties": {
+          "kept": {
+            "description": "`set@version` already published with other content, which was kept.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "not_stored": {
+            "description": "`set@version` left out for lack of room.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sets": {
+            "description": "Set versions written: the ones not published before.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sets",
+          "kept",
+          "not_stored"
+        ],
+        "type": "object"
+      },
+      "CorpusPublication": {
+        "additionalProperties": false,
+        "description": "The lab's probe sets, published by a worker that holds a job.",
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/LabReplayId",
+            "description": "A job the worker holds."
+          },
+          "lease": {
+            "description": "Its lease token.",
+            "type": "string"
+          },
+          "sets": {
+            "description": "At most 200 sets.",
+            "items": {
+              "$ref": "#/components/schemas/PublishedCorpus"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "job",
+          "lease",
+          "sets"
+        ],
+        "type": "object"
+      },
       "CorpusSet": {
         "additionalProperties": false,
         "description": "A probe corpus set (`lab/corpus/<set>`, format v1).",
@@ -7856,6 +8036,38 @@
         },
         "required": [
           "items"
+        ],
+        "type": "object"
+      },
+      "CorpusVersion": {
+        "additionalProperties": false,
+        "description": "A probe set version a result was measured with.",
+        "properties": {
+          "set": {
+            "description": "Set name.",
+            "type": "string"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Sha256Digest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Digest of the set's files as the lab computed it."
+          },
+          "version": {
+            "description": "Version.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "set",
+          "version"
         ],
         "type": "object"
       },
@@ -8001,6 +8213,24 @@
         "required": [
           "token",
           "key"
+        ],
+        "type": "object"
+      },
+      "CreatedLabWorker": {
+        "description": "A new worker key; the token is shown once.",
+        "properties": {
+          "token": {
+            "description": "`rshl_…`: give it to `rsh-lab serve`.",
+            "type": "string"
+          },
+          "worker": {
+            "$ref": "#/components/schemas/LabWorkerView",
+            "description": "The key."
+          }
+        },
+        "required": [
+          "worker",
+          "token"
         ],
         "type": "object"
       },
@@ -10615,6 +10845,93 @@
         ],
         "type": "object"
       },
+      "DriftSummary": {
+        "additionalProperties": false,
+        "description": "The last drift check of a published bundle.",
+        "properties": {
+          "alert": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AlertId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The alert raised for it."
+          },
+          "changed": {
+            "description": "Probes the bundle does not answer as the reference does.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "changed_probes": {
+            "default": [],
+            "description": "Some of them (at most 50).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "checked_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When."
+          },
+          "compared": {
+            "description": "Probes compared.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "detail": {
+            "description": "What the lab noted about the check.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "job": {
+            "$ref": "#/components/schemas/LabReplayId",
+            "description": "The job."
+          },
+          "not_reported": {
+            "default": 0,
+            "description": "Probes the lab left out of its report, which holds a bounded number.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "profile": {
+            "$ref": "#/components/schemas/ProfileRef",
+            "description": "Profile version checked."
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/LabProvenance",
+            "description": "What it was measured against."
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabWorkerRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The worker that reported it."
+          }
+        },
+        "required": [
+          "profile",
+          "checked_at",
+          "job",
+          "compared",
+          "changed",
+          "provenance"
+        ],
+        "type": "object"
+      },
       "EgressMode": {
         "description": "What happens to traffic a twin sends out (docs/07 §2.2).",
         "oneOf": [
@@ -13178,6 +13495,13 @@
               "null"
             ]
           },
+          "refused": {
+            "description": "Why the workers hold values back from the feeds they deliver (those of origin\n`pipeline`): part of the known-scanner and allow lists cannot be read. This server\ngoes on serving what was published through it. Absent when the workers read the lists,\nor when nothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "revision": {
             "description": "Revision.",
             "format": "uint64",
@@ -13736,6 +14060,13 @@
           },
           "recipient": {
             "description": "External recipient.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refused": {
+            "description": "Why the workers hold values back from the feeds they deliver (those of origin\n`pipeline`): part of the known-scanner and allow lists cannot be read. This server\ngoes on serving what was published through it. Absent when the workers read the lists,\nor when nothing can say.",
             "type": [
               "string",
               "null"
@@ -16625,6 +16956,25 @@
         ],
         "type": "object"
       },
+      "InputRequest": {
+        "additionalProperties": false,
+        "description": "Reading one input of a job.",
+        "properties": {
+          "lease": {
+            "description": "The lease token.",
+            "type": "string"
+          },
+          "sha256": {
+            "$ref": "#/components/schemas/Sha256Digest",
+            "description": "A digest the job names."
+          }
+        },
+        "required": [
+          "lease",
+          "sha256"
+        ],
+        "type": "object"
+      },
       "IntegrationId": {
         "description": "Integration identifier: `int_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^int_[0-7][0-9a-hjkmnp-tv-z]{25}$",
@@ -17368,7 +17718,7 @@
         "type": "string"
       },
       "KnownScannerView": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "description": "A record of the console that the running engines load, as served.",
         "properties": {
           "id": {
             "description": "Identifier.",
@@ -17377,6 +17727,13 @@
           "meta": {
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
+          },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this one). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "spec": {
             "$ref": "#/components/schemas/KnownScanner",
@@ -17422,6 +17779,19 @@
         ],
         "type": "object"
       },
+      "LabBytes": {
+        "description": "Bytes, base64 (attacker bytes: decode as data).",
+        "properties": {
+          "data_b64": {
+            "description": "The bytes.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data_b64"
+        ],
+        "type": "object"
+      },
       "LabComparison": {
         "description": "How a reference system's answer compares with the decoy's.\n\n* `identical`: Byte for byte the decoy's answer (after the profile's declared variables).\n* `different`: The answers differ (`differences` lists where).\n* `no_answer`: The reference gave no answer (closed, timed out).\n* `misbehaved`: The reference behaved abnormally (crash, hang, error page, reset).\n* `error`: The replay of this transaction failed in the lab.",
         "enum": [
@@ -17433,10 +17803,49 @@
         ],
         "type": "string"
       },
+      "LabCorpus": {
+        "additionalProperties": false,
+        "description": "A probe set the control plane knows, for the lab to compare with its own.",
+        "properties": {
+          "set": {
+            "description": "Set name.",
+            "type": "string"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Sha256Digest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Digest of the set's files."
+          },
+          "version": {
+            "description": "Version.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "set",
+          "version"
+        ],
+        "type": "object"
+      },
       "LabJob": {
         "additionalProperties": false,
         "description": "A queued lab job.",
         "properties": {
+          "detail": {
+            "description": "Why it failed, or what the lab noted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "$ref": "#/components/schemas/LabReplayId",
             "description": "Job."
@@ -17448,6 +17857,17 @@
           "profile": {
             "$ref": "#/components/schemas/ProfileRef",
             "description": "Profile version whose reference answers."
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the answer was measured against."
           },
           "queued_at": {
             "$ref": "#/components/schemas/Timestamp",
@@ -17468,9 +17888,31 @@
             "$ref": "#/components/schemas/Sha256Digest",
             "description": "Raw request."
           },
+          "response": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabResponse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The reference's answer (the digest of its bytes, not the bytes)."
+          },
           "state": {
             "$ref": "#/components/schemas/LabJobState",
             "description": "State."
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabWorkerRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The worker that took it, and reported what follows."
           }
         },
         "required": [
@@ -17484,11 +17926,408 @@
         ],
         "type": "object"
       },
+      "LabJobKind": {
+        "description": "What a lab job does.\n\n* `miss_replay`: Replay the raw request of a miss against the reference.\n* `session_replay`: Replay the recorded requests of a session against the reference.\n* `score`: Score a profile version on its bytes. Timing and fingerprints are not measured.\n* `drift`: Compare a published bundle with the answers of a reference build.",
+        "enum": [
+          "miss_replay",
+          "session_replay",
+          "score",
+          "drift"
+        ],
+        "type": "string"
+      },
+      "LabJobSpec": {
+        "description": "What a job is about.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Replay one miss.",
+            "properties": {
+              "kind": {
+                "const": "miss_replay",
+                "type": "string"
+              },
+              "miss": {
+                "$ref": "#/components/schemas/MissId",
+                "description": "The miss."
+              },
+              "profile": {
+                "$ref": "#/components/schemas/ProfileRef",
+                "description": "Profile version that missed."
+              },
+              "protocol": {
+                "description": "Protocol of the request.",
+                "type": "string"
+              },
+              "reference": {
+                "description": "Reference instance asked for (`patched`, `unpatched` or a reference name).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "request_sha256": {
+                "$ref": "#/components/schemas/Sha256Digest",
+                "description": "The raw request."
+              }
+            },
+            "required": [
+              "kind",
+              "miss",
+              "profile",
+              "protocol",
+              "request_sha256"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Replay a session.",
+            "properties": {
+              "kind": {
+                "const": "session_replay",
+                "type": "string"
+              },
+              "profile": {
+                "description": "Profile version it was answered with.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reference": {
+                "description": "Reference instance asked for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "requests": {
+                "description": "The requests, in order.",
+                "items": {
+                  "$ref": "#/components/schemas/LabRequest"
+                },
+                "type": "array"
+              },
+              "session": {
+                "$ref": "#/components/schemas/SessionId",
+                "description": "The session."
+              }
+            },
+            "required": [
+              "kind",
+              "session",
+              "requests"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Score a version.",
+            "properties": {
+              "bundle_sha256": {
+                "$ref": "#/components/schemas/Sha256Digest",
+                "description": "SHA-256 of the bundle's `manifest.yaml`: the lab scores that bundle or none."
+              },
+              "corpora": {
+                "default": [],
+                "description": "Probe sets the control plane knows.",
+                "items": {
+                  "$ref": "#/components/schemas/LabCorpus"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "const": "score",
+                "type": "string"
+              },
+              "profile": {
+                "$ref": "#/components/schemas/ProfileRef",
+                "description": "Profile version."
+              }
+            },
+            "required": [
+              "kind",
+              "profile",
+              "bundle_sha256"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Compare a bundle with a reference build.",
+            "properties": {
+              "bundle_sha256": {
+                "$ref": "#/components/schemas/Sha256Digest",
+                "description": "SHA-256 of the bundle's `manifest.yaml`."
+              },
+              "corpora": {
+                "default": [],
+                "description": "Probe sets the control plane knows.",
+                "items": {
+                  "$ref": "#/components/schemas/LabCorpus"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "const": "drift",
+                "type": "string"
+              },
+              "profile": {
+                "$ref": "#/components/schemas/ProfileRef",
+                "description": "Profile version (the published bundle)."
+              },
+              "reference": {
+                "description": "Reference build to compare with (absent: the one the bundle was compiled from).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "profile",
+              "bundle_sha256"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "LabJobState": {
         "description": "State of a lab job.\n\n* `queued`: Waiting for the lab.\n* `running`: Running.\n* `done`: Done.\n* `failed`: Failed.",
         "enum": [
           "queued",
           "running",
+          "done",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "LabJobView": {
+        "description": "A job as listed (without the lease token).",
+        "properties": {
+          "attempts": {
+            "description": "Tries so far.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "detail": {
+            "description": "Why it failed, or what the lab noted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "End."
+          },
+          "id": {
+            "$ref": "#/components/schemas/LabReplayId",
+            "description": "Job."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LabJobKind",
+            "description": "Kind."
+          },
+          "lab": {
+            "$ref": "#/components/schemas/LabPresence",
+            "description": "Whether a lab worker has been seen."
+          },
+          "lease_expires_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When its lease lapses."
+          },
+          "not_before": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Not offered to a worker before this time (a retry after a failure)."
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the result was measured against."
+          },
+          "queued_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Queue time."
+          },
+          "queued_by": {
+            "description": "Requester.",
+            "type": "string"
+          },
+          "sets_not_stored": {
+            "description": "`set@version` the worker last published under this job that were not stored: there was\nno room (delete some), or the version already holds other content (the set needs a new\none).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/LabJobSpec",
+            "description": "What it is about."
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "First start."
+          },
+          "state": {
+            "$ref": "#/components/schemas/LabQueueState",
+            "description": "State."
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabWorkerRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The worker that holds it, or held it last: on a finished job, the one that reported it."
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "spec",
+          "state",
+          "attempts",
+          "queued_at",
+          "queued_by",
+          "lab"
+        ],
+        "type": "object"
+      },
+      "LabJobViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/LabJobView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "LabPresence": {
+        "description": "Whether a lab worker has been seen: a job waits while none calls.",
+        "properties": {
+          "worker_last_seen": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When a worker whose key still works last called (to the minute); null: never."
+          }
+        },
+        "type": "object"
+      },
+      "LabProvenance": {
+        "additionalProperties": false,
+        "description": "What a result was measured against: every result names it.",
+        "properties": {
+          "capture_ids": {
+            "description": "Captures the result rests on.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "corpora": {
+            "description": "Probe sets and their versions.",
+            "items": {
+              "$ref": "#/components/schemas/CorpusVersion"
+            },
+            "type": "array"
+          },
+          "image": {
+            "description": "Image the reference definition pins.",
+            "type": "string"
+          },
+          "image_digest": {
+            "description": "Digest of the image that ran (`sha256:…`).",
+            "type": "string"
+          },
+          "reference": {
+            "description": "Lab reference (`nginx-1.30.9`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reference",
+          "image",
+          "image_digest",
+          "capture_ids",
+          "corpora"
+        ],
+        "type": "object"
+      },
+      "LabQueueState": {
+        "description": "Where a lab job stands.\n\n* `queued`: Waiting for a worker.\n* `leased`: Held by a worker until its lease expires.\n* `done`: Done.\n* `failed`: Given up.",
+        "enum": [
+          "queued",
+          "leased",
           "done",
           "failed"
         ],
@@ -17523,6 +18362,17 @@
           "id": {
             "$ref": "#/components/schemas/LabReplayId",
             "description": "Replay (the `lab_replay` of the `replay_in_lab` action)."
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What it was measured against."
           },
           "reference_misbehaved": {
             "description": "A reference misbehaved: a candidate unknown flaw (workflow W7).",
@@ -17579,6 +18429,17 @@
               "$ref": "#/components/schemas/ReplayedTransaction"
             },
             "type": "array"
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabWorkerRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The worker that took it, and reported what follows."
           }
         },
         "required": [
@@ -17597,6 +18458,398 @@
         ],
         "type": "string"
       },
+      "LabReport": {
+        "description": "The result of a job.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A miss replay.",
+            "properties": {
+              "detail": {
+                "description": "Why there is no candidate, or what else the lab noted.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "miss_replay",
+                "type": "string"
+              },
+              "proposed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RouteCandidate"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The candidate route (miss replays)."
+              },
+              "provenance": {
+                "$ref": "#/components/schemas/LabProvenance",
+                "description": "What it was measured against."
+              },
+              "reference_misbehaved": {
+                "default": false,
+                "description": "A reference misbehaved: a candidate unknown flaw.",
+                "type": "boolean"
+              },
+              "responses": {
+                "description": "The answers, one per request sent.",
+                "items": {
+                  "$ref": "#/components/schemas/LabResponse"
+                },
+                "type": "array"
+              },
+              "skipped": {
+                "description": "Transactions whose request could not be sent, and why.",
+                "items": {
+                  "$ref": "#/components/schemas/SkippedRequest"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "provenance",
+              "responses"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A session replay.",
+            "properties": {
+              "detail": {
+                "description": "Why there is no candidate, or what else the lab noted.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "session_replay",
+                "type": "string"
+              },
+              "proposed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RouteCandidate"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The candidate route (miss replays)."
+              },
+              "provenance": {
+                "$ref": "#/components/schemas/LabProvenance",
+                "description": "What it was measured against."
+              },
+              "reference_misbehaved": {
+                "default": false,
+                "description": "A reference misbehaved: a candidate unknown flaw.",
+                "type": "boolean"
+              },
+              "responses": {
+                "description": "The answers, one per request sent.",
+                "items": {
+                  "$ref": "#/components/schemas/LabResponse"
+                },
+                "type": "array"
+              },
+              "skipped": {
+                "description": "Transactions whose request could not be sent, and why.",
+                "items": {
+                  "$ref": "#/components/schemas/SkippedRequest"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "provenance",
+              "responses"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A score.",
+            "properties": {
+              "byte_parity": {
+                "$ref": "#/components/schemas/ByteParity",
+                "description": "Byte parity over every probe."
+              },
+              "detail": {
+                "description": "What the lab noted.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "score",
+                "type": "string"
+              },
+              "layers": {
+                "description": "Layers, `timing` as not measured.",
+                "items": {
+                  "$ref": "#/components/schemas/LayerScore"
+                },
+                "type": "array"
+              },
+              "omitted": {
+                "default": 0,
+                "description": "Probes left out of `probes`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "probes": {
+                "description": "Probes that differ (and, for scores, those that match), at most 500.",
+                "items": {
+                  "$ref": "#/components/schemas/ProbeDiff"
+                },
+                "type": "array"
+              },
+              "provenance": {
+                "$ref": "#/components/schemas/LabProvenance",
+                "description": "What it was measured against."
+              },
+              "score": {
+                "description": "Weighted score 0–100 (trends only).",
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "sets": {
+                "description": "Corpus sets.",
+                "items": {
+                  "$ref": "#/components/schemas/SetScore"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "provenance",
+              "layers",
+              "sets",
+              "byte_parity",
+              "probes"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A drift check.",
+            "properties": {
+              "byte_parity": {
+                "$ref": "#/components/schemas/ByteParity",
+                "description": "Byte parity over every probe."
+              },
+              "detail": {
+                "description": "What the lab noted.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "drift",
+                "type": "string"
+              },
+              "layers": {
+                "description": "Layers, `timing` as not measured.",
+                "items": {
+                  "$ref": "#/components/schemas/LayerScore"
+                },
+                "type": "array"
+              },
+              "omitted": {
+                "default": 0,
+                "description": "Probes left out of `probes`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "probes": {
+                "description": "Probes that differ (and, for scores, those that match), at most 500.",
+                "items": {
+                  "$ref": "#/components/schemas/ProbeDiff"
+                },
+                "type": "array"
+              },
+              "provenance": {
+                "$ref": "#/components/schemas/LabProvenance",
+                "description": "What it was measured against."
+              },
+              "score": {
+                "description": "Weighted score 0–100 (trends only).",
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "sets": {
+                "description": "Corpus sets.",
+                "items": {
+                  "$ref": "#/components/schemas/SetScore"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "provenance",
+              "layers",
+              "sets",
+              "byte_parity",
+              "probes"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "The job could not be done.",
+            "properties": {
+              "kind": {
+                "const": "failed",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why, without any attacker byte.",
+                "type": "string"
+              },
+              "retryable": {
+                "description": "Trying again could work (the reference was busy, Docker was down).",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "reason",
+              "retryable"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "LabRequest": {
+        "additionalProperties": false,
+        "description": "A request of a session to replay.",
+        "properties": {
+          "decoy_response_sha256": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Sha256Digest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The response the decoy gave."
+          },
+          "protocol": {
+            "description": "Protocol as recorded (`http`, `https`…).",
+            "type": "string"
+          },
+          "request_sha256": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Sha256Digest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The request bytes in the object store, when they were kept."
+          },
+          "transaction": {
+            "$ref": "#/components/schemas/TransactionId",
+            "description": "Transaction."
+          }
+        },
+        "required": [
+          "transaction",
+          "protocol"
+        ],
+        "type": "object"
+      },
+      "LabResponse": {
+        "additionalProperties": false,
+        "description": "One answer of the reference to one request.",
+        "properties": {
+          "comparison": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabComparison"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Comparison with the decoy's answer (absent: the decoy's answer was not kept)."
+          },
+          "detail": {
+            "description": "What the lab noted (why the request was not sent, a reset, a timeout).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "differences": {
+            "description": "Where they differ.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "length": {
+            "description": "Bytes the reference sent, before any cut.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "response_sha256": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Sha256Digest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The answer, uploaded first as a job artifact (absent: the reference gave none)."
+          },
+          "transaction": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransactionId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The transaction whose request was sent (session replays)."
+          },
+          "truncated": {
+            "default": false,
+            "description": "The artifact holds only the first 64 KiB.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "length"
+        ],
+        "type": "object"
+      },
       "LabVerdict": {
         "description": "LabVerdict of a lab measurement (`rsh-lab` `score@1`).\n\n* `pass`: The gate passes.\n* `fail`: Something failed.\n* `incomplete`: Something required was not measured.",
         "enum": [
@@ -17605,6 +18858,117 @@
           "incomplete"
         ],
         "type": "string"
+      },
+      "LabWorkerId": {
+        "description": "LabWorker identifier: `lbw_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
+        "pattern": "^lbw_[0-7][0-9a-hjkmnp-tv-z]{25}$",
+        "type": "string"
+      },
+      "LabWorkerRef": {
+        "additionalProperties": false,
+        "description": "The lab worker behind a job and what it reported: the key, and its name at the time.",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/LabWorkerId",
+            "description": "The worker key."
+          },
+          "name": {
+            "description": "The key's name when the worker took the job.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "LabWorkerView": {
+        "description": "A worker key as served.",
+        "properties": {
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Creation time."
+          },
+          "created_by": {
+            "description": "Creator.",
+            "type": "string"
+          },
+          "expires_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Expiry."
+          },
+          "id": {
+            "$ref": "#/components/schemas/LabWorkerId",
+            "description": "Identifier."
+          },
+          "last_used_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Last use."
+          },
+          "name": {
+            "description": "Lab machine.",
+            "type": "string"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Revocation time."
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "created_by",
+          "created_at",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "LabWorkerViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/LabWorkerView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
       },
       "Lagged": {
         "description": "`event: lagged` — events dropped because this subscriber read too slowly.",
@@ -17761,6 +19125,33 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "LeaseAnswer": {
+        "description": "A renewed lease.",
+        "properties": {
+          "lease_expires_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When it now lapses."
+          }
+        },
+        "required": [
+          "lease_expires_at"
+        ],
+        "type": "object"
+      },
+      "LeaseRequest": {
+        "additionalProperties": false,
+        "description": "Renewing a lease.",
+        "properties": {
+          "lease": {
+            "description": "The lease token.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "lease"
+        ],
         "type": "object"
       },
       "LeftOut": {
@@ -18338,7 +19729,7 @@
         "type": "string"
       },
       "MaintenanceWindowView": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "description": "A record of the console that the running engines load, as served.",
         "properties": {
           "id": {
             "description": "Identifier.",
@@ -18347,6 +19738,13 @@
           "meta": {
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
+          },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this one). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "spec": {
             "$ref": "#/components/schemas/MaintenanceWindow",
@@ -18474,6 +19872,27 @@
           "permission",
           "capability",
           "roles"
+        ],
+        "type": "object"
+      },
+      "MeasureKind": {
+        "description": "The measurements a person may ask for.\n\n* `score`: Score the version.\n* `drift`: Check it against a reference build.",
+        "enum": [
+          "score",
+          "drift"
+        ],
+        "type": "string"
+      },
+      "MeasurementAccepted": {
+        "description": "A queued measurement.",
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/LabJobView",
+            "description": "The job."
+          }
+        },
+        "required": [
+          "job"
         ],
         "type": "object"
       },
@@ -19562,6 +20981,59 @@
         ],
         "type": "object"
       },
+      "NewLabWorker": {
+        "additionalProperties": false,
+        "description": "Request to register a lab worker.",
+        "properties": {
+          "expires_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Expiry (default 90 days)."
+          },
+          "name": {
+            "description": "Lab machine (1–200 characters).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "NewMeasurement": {
+        "additionalProperties": false,
+        "description": "Asking the lab to measure a version.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/MeasureKind",
+            "description": "What to measure."
+          },
+          "reference": {
+            "default": null,
+            "description": "The reference build to compare with (a lab reference name): required for a drift\ncheck, refused for a score.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "description": "Version (`name@version` is the profile in the path plus this).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "kind"
+        ],
+        "type": "object"
+      },
       "NewNodeCredential": {
         "additionalProperties": false,
         "description": "Request for a node credential.",
@@ -20187,7 +21659,7 @@
           },
           "enabled": {
             "default": true,
-            "description": "Enabled (default true).",
+            "description": "Enabled (default true). A disabled route is not the same as none: its destination gets\nnothing at all while it is stored disabled.",
             "type": "boolean"
           },
           "exclude_rules": {
@@ -20219,14 +21691,14 @@
                 "type": "null"
               }
             ],
-            "description": "Integration holding the endpoint and its secrets (administration module)."
+            "description": "Not used: the workers deliver through the destination of their own configuration that\nis called `name`, with its endpoint and secrets. A route that sets it is refused."
           },
           "min_severity": {
             "$ref": "#/components/schemas/Severity",
             "description": "Lowest severity sent."
           },
           "name": {
-            "description": "Destination name in the alert engine (`siem`, `chat-soc`): 1–64 of `a-z 0-9 _ -`.",
+            "description": "Destination name in the alert engine (`siem`, `chat-soc`): 1–64 of `a-z 0-9 _ -`. The\nworkers need a destination of this name for alerts, of a kind `channel` can use.",
             "type": "string"
           },
           "notify_on": {
@@ -20273,7 +21745,7 @@
         "type": "string"
       },
       "NotificationRouteView": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "description": "A notification route as served.",
         "properties": {
           "id": {
             "description": "Identifier.",
@@ -20283,9 +21755,23 @@
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
           },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this one). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "spec": {
             "$ref": "#/components/schemas/NotificationRoute",
             "description": "Specification."
+          },
+          "warning": {
+            "description": "Only in the answer to a create or replace, when it was accepted but worth telling its\nauthor about (no alert destination left enabled). To be shown to them.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -22078,9 +23564,34 @@
             "description": "Corpus.",
             "type": "string"
           },
+          "detail": {
+            "description": "What the lab noted about the measurement.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "job": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabReplayId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The lab job that made it."
+          },
           "measured_at": {
             "$ref": "#/components/schemas/Timestamp",
             "description": "When."
+          },
+          "not_reported": {
+            "default": 0,
+            "description": "Probes the lab left out of its report, which holds a bounded number.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "omitted": {
             "description": "Probes left out by `probe`, `failed_only` or `limit`.",
@@ -22099,6 +23610,17 @@
             "$ref": "#/components/schemas/ProfileRef",
             "description": "Version compared."
           },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What it was measured against."
+          },
           "reference": {
             "default": [],
             "description": "Reference capture identifiers.",
@@ -22113,6 +23635,17 @@
               "boolean",
               "null"
             ]
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabWorkerRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The worker that reported it."
           }
         },
         "required": [
@@ -22369,6 +23902,10 @@
             "$ref": "#/components/schemas/ReleaseChannel",
             "description": "Channel left."
           },
+          "gate": {
+            "$ref": "#/components/schemas/GateStatus",
+            "description": "The fidelity gate the registry recorded for the version promoted (`not_measured` when it\nrecords none: never reported as passed)."
+          },
           "gate_override": {
             "anyOf": [
               {
@@ -22398,7 +23935,8 @@
           "from",
           "to",
           "version",
-          "blockers"
+          "blockers",
+          "gate"
         ],
         "type": "object"
       },
@@ -22414,6 +23952,11 @@
         "additionalProperties": false,
         "description": "A route the compiler proposes after a replay.",
         "properties": {
+          "approved": {
+            "default": false,
+            "description": "Always false for a route the lab proposes: a person approves it by releasing a bundle\nthat holds it.",
+            "type": "boolean"
+          },
           "detail": {
             "description": "Detail.",
             "type": [
@@ -22439,6 +23982,17 @@
           "tier": {
             "description": "Tier (`exact`, `parametric`, `class`).",
             "type": "string"
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabWorkerRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The worker that reported it."
           }
         },
         "required": [
@@ -22499,6 +24053,73 @@
           "issued_by",
           "key_id",
           "audiences"
+        ],
+        "type": "object"
+      },
+      "PublishedCorpus": {
+        "additionalProperties": false,
+        "description": "One probe set, as `rsh-lab` read it.",
+        "properties": {
+          "description": {
+            "default": "",
+            "description": "Description.",
+            "type": "string"
+          },
+          "lint": {
+            "description": "Lint result (`ok`, `warnings`, `errors`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probes": {
+            "description": "Probes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "services": {
+            "default": [],
+            "description": "Services probed.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "set": {
+            "description": "Set name.",
+            "type": "string"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Sha256Digest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Digest of the set's files."
+          },
+          "tags": {
+            "default": [],
+            "description": "Tags used.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "Version.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "set",
+          "version",
+          "probes"
         ],
         "type": "object"
       },
@@ -23186,7 +24807,7 @@
           },
           "sha256": {
             "$ref": "#/components/schemas/Sha256Digest",
-            "description": "Digest of the whole response."
+            "description": "Digest of the response as kept (the whole response unless the lab cut it)."
           },
           "transaction": {
             "$ref": "#/components/schemas/TransactionId",
@@ -23378,6 +24999,10 @@
             "$ref": "#/components/schemas/LabJob",
             "description": "The queued job."
           },
+          "lab": {
+            "$ref": "#/components/schemas/LabPresence",
+            "description": "Whether a lab worker is there to take it."
+          },
           "miss": {
             "$ref": "#/components/schemas/MissView",
             "description": "The miss after the change."
@@ -23385,7 +25010,8 @@
         },
         "required": [
           "job",
-          "miss"
+          "miss",
+          "lab"
         ],
         "type": "object"
       },
@@ -23496,8 +25122,15 @@
         "description": "One transaction of a lab replay.",
         "properties": {
           "comparison": {
-            "$ref": "#/components/schemas/LabComparison",
-            "description": "Outcome."
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabComparison"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Outcome (absent: the decoy's answer was not kept, so nothing was compared)."
           },
           "detail": {
             "description": "What the lab noted (bounded text).",
@@ -23528,8 +25161,7 @@
         },
         "required": [
           "transaction",
-          "reference",
-          "comparison"
+          "reference"
         ],
         "type": "object"
       },
@@ -23913,6 +25545,38 @@
           }
         ],
         "type": "string"
+      },
+      "ResultAnswer": {
+        "description": "What became of a job after its result.",
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/LabQueueState",
+            "description": "The job's state now."
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
+      "ResultRequest": {
+        "additionalProperties": false,
+        "description": "Reporting a result.",
+        "properties": {
+          "lease": {
+            "description": "The lease token.",
+            "type": "string"
+          },
+          "report": {
+            "$ref": "#/components/schemas/LabReport",
+            "description": "The result."
+          }
+        },
+        "required": [
+          "lease",
+          "report"
+        ],
+        "type": "object"
       },
       "Resumption": {
         "additionalProperties": false,
@@ -24378,6 +26042,32 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "RouteCandidate": {
+        "additionalProperties": false,
+        "description": "A route the compiler proposes from a replay: a candidate, never approved by the lab.",
+        "properties": {
+          "detail": {
+            "description": "What the candidate is and where the lab keeps it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "route_id": {
+            "description": "Route identifier in the candidate bundle.",
+            "type": "string"
+          },
+          "tier": {
+            "description": "Tier (`exact`, `parametric`, `class`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "route_id",
+          "tier"
+        ],
         "type": "object"
       },
       "RouteChannel": {
@@ -25369,6 +27059,24 @@
             ],
             "description": "Bundle measured."
           },
+          "detail": {
+            "description": "What the lab noted about the measurement.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "job": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabReplayId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The lab job that made it."
+          },
           "layers": {
             "description": "Layers.",
             "items": {
@@ -25383,6 +27091,17 @@
           "profile": {
             "$ref": "#/components/schemas/ProfileRef",
             "description": "Version measured."
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What it was measured against."
           },
           "score": {
             "description": "Weighted score 0–100 (trends only; the verdict decides).",
@@ -25403,6 +27122,17 @@
           "verdict": {
             "$ref": "#/components/schemas/LabVerdict",
             "description": "LabVerdict."
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabWorkerRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The worker that reported it."
           }
         },
         "required": [
@@ -26090,6 +27820,17 @@
             ],
             "description": "`block_source`: the entry."
           },
+          "lab": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabPresence"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`replay_in_lab`: whether a lab worker is there to take it."
+          },
           "lab_replay": {
             "anyOf": [
               {
@@ -26747,8 +28488,13 @@
             "format": "double",
             "type": "number"
           },
+          "held_out": {
+            "default": false,
+            "description": "Kept out of the compilation. The sets that are not add up to the report's byte parity.",
+            "type": "boolean"
+          },
           "probes": {
-            "description": "Probes replayed.",
+            "description": "Probes compared.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -26759,7 +28505,7 @@
           },
           "verdict": {
             "$ref": "#/components/schemas/LabVerdict",
-            "description": "LabVerdict."
+            "description": "LabVerdict. `pass` needs probes, all of them identical."
           }
         },
         "required": [
@@ -27080,6 +28826,31 @@
           "key_id",
           "payload",
           "signature"
+        ],
+        "type": "object"
+      },
+      "SkippedRequest": {
+        "additionalProperties": false,
+        "description": "A request that was not sent.",
+        "properties": {
+          "reason": {
+            "description": "Why.",
+            "type": "string"
+          },
+          "transaction": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransactionId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Transaction."
+          }
+        },
+        "required": [
+          "reason"
         ],
         "type": "object"
       },
@@ -28147,7 +29918,7 @@
         "type": "string"
       },
       "SuppressionView": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "description": "A record of the console that the running engines load, as served.",
         "properties": {
           "id": {
             "description": "Identifier.",
@@ -28156,6 +29927,13 @@
           "meta": {
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
+          },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this one). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "spec": {
             "$ref": "#/components/schemas/Suppression",
@@ -30720,16 +32498,31 @@
             ],
             "description": "Release channel (absent when not registered for deployment)."
           },
-          "gate": {
+          "drift": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/GateState"
+                "$ref": "#/components/schemas/DriftSummary"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Gate as the registry records it."
+            "description": "The last drift check of this bundle, when one ran."
+          },
+          "gate": {
+            "$ref": "#/components/schemas/GateState",
+            "description": "Gate as the registry records it (`not_measured` when the registry does not know the\nbundle: never taken for a pass)."
+          },
+          "gate_override": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GateOverride"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The latest gate override of this version, requested or used."
           },
           "profile": {
             "$ref": "#/components/schemas/ProfileRef",
@@ -30759,7 +32552,8 @@
           }
         },
         "required": [
-          "profile"
+          "profile",
+          "gate"
         ],
         "type": "object"
       },
@@ -30811,6 +32605,17 @@
               }
             ],
             "description": "Gate status (absent: the registry does not know the bundle)."
+          },
+          "gate_override": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GateOverride"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The latest gate override of this version, requested or used."
           },
           "profile": {
             "$ref": "#/components/schemas/ProfileRef",
@@ -30916,6 +32721,22 @@
         "minLength": 1,
         "pattern": "^[A-Za-z0-9._:-]{1,64}$",
         "type": "string"
+      },
+      "WaitingAnswer": {
+        "description": "The kinds of job waiting for a worker.",
+        "properties": {
+          "kinds": {
+            "description": "Kinds with a job to take (none: nothing to claim).",
+            "items": {
+              "$ref": "#/components/schemas/LabJobKind"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kinds"
+        ],
+        "type": "object"
       },
       "WebhookEvent": {
         "description": "Events a subscription receives.\n\n* `alert.raised`: An alert was raised.\n* `alert.updated`: An alert changed state.\n* `honeytoken.tripped`: A honeytoken tripped.\n* `artifact.captured`: A new artifact was captured.\n* `fidelity.event`: A fidelity event (miss surge, drift).\n* `report.ready`: A scheduled report is ready.\n* `ping`: Test delivery.",
@@ -31766,6 +33587,11 @@
       "feedKeyBasic": {
         "description": "The same feed key as the password; the user name is ignored.",
         "scheme": "basic",
+        "type": "http"
+      },
+      "labWorker": {
+        "description": "A lab worker key `rshl_…` (`createLabWorker`): takes lab jobs and reports their results, nothing else.",
+        "scheme": "bearer",
         "type": "http"
       },
       "nodeCredential": {
@@ -43181,7 +45007,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Research scanners, content-delivery networks, shared egress, the organisation's own and partner addresses and names. This server never publishes an allow-listed value. The pipeline's own publication reads the allow-list in its file, not this one.\n\nRequires `feeds.publish` (analyst, intel, admin).",
+        "description": "Research scanners, content-delivery networks, shared egress, the organisation's own and partner addresses and names. This server never publishes an allow-listed value. Workers on the same state store read this list within one reload (their `store.console` settings) and publish nothing on it to a blocking feed, whoever wrote the entry. An entry silences no alert, whatever its category: it only labels the source. To collapse a scanner's alerts, declare it as a known scanner (`addKnownScanner`). A network or a name is stored in its one form (`192.0.2.0/24`, lower case); at most 10,000 entries are taken.\n\nRequires `feeds.publish` (analyst, intel, admin).",
         "operationId": "createAllowEntry",
         "requestBody": {
           "content": {
@@ -43286,7 +45112,7 @@
                 }
               }
             },
-            "description": "Unprocessable content: `validation_failed`."
+            "description": "Unprocessable content: `validation_failed`, `policy_violation`."
           },
           "429": {
             "content": {
@@ -43364,6 +45190,7 @@
         "x-rsh-error-codes": [
           "invalid_json",
           "validation_failed",
+          "policy_violation",
           "unsupported_media_type",
           "payload_too_large",
           "headers_too_large",
@@ -50410,6 +52237,195 @@
           "timeout"
         ],
         "x-rsh-fields": "/api/v1/fields/listCorpora",
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/corpora/{set}": {
+      "delete": {
+        "description": "Removes a probe set the lab published, or one `version` of it: at most 2000 versions are kept, and a new one is not stored once they are. Refused while a queued or running measurement uses it. A lab worker publishes its sets again with its next job.\n\nRequires `deception.manage` (deception, admin).",
+        "operationId": "deleteCorpusSet",
+        "parameters": [
+          {
+            "description": "Set name.",
+            "in": "path",
+            "name": "set",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only this version (default: every version of the set).",
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The set is gone."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`, `in_use`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Delete a probe set",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "deception.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "in_use",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
         "x-rsh-implemented": true
       }
     },
@@ -57983,7 +59999,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Read by this server only: `block_source` refuses the source. The pipeline takes its scanners from its own files, so an entry here neither labels a session nor silences an alert.\n\nRequires `detection.write` (detection, admin).",
+        "description": "Workers on the same state store read it within one reload (their `store.console` settings): sessions from these networks are labelled as a research scanner's, the engine's default `known-scanners` suppression list hides their alerts up to `high`, and none of their addresses is published to a blocking feed. `block_source` refuses the source.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "addKnownScanner",
         "requestBody": {
           "content": {
@@ -58569,7 +60585,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "Read by this server only: `block_source` refuses the source. The pipeline takes its scanners from its own files, so an entry here neither labels a session nor silences an alert.\n\nRequires `detection.write` (detection, admin).",
+        "description": "Workers on the same state store read it within one reload (their `store.console` settings): sessions from these networks are labelled as a research scanner's, the engine's default `known-scanners` suppression list hides their alerts up to `high`, and none of their addresses is published to a blocking feed. `block_source` refuses the source.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "replaceKnownScanner",
         "parameters": [
           {
@@ -60235,7 +62251,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Requires `detection.write` (detection, admin).",
+        "description": "Alerts are delivered by the workers, through the destination of their configuration that has the route's name; from then on that destination gets what the route asks for. An enabled route is refused while no running worker has such a destination. A disabled route silences its destination, which gets nothing until the route is enabled or deleted; when that leaves no alert destination enabled, the answer says so in `warning`.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "createNotificationRoute",
         "requestBody": {
           "content": {
@@ -60832,7 +62848,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "Requires `detection.write` (detection, admin).",
+        "description": "Alerts are delivered by the workers, through the destination of their configuration that has the route's name; from then on that destination gets what the route asks for. An enabled route is refused while no running worker has such a destination. A disabled route silences its destination, which gets nothing until the route is enabled or deleted; when that leaves no alert destination enabled, the answer says so in `warning`.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "replaceNotificationRoute",
         "parameters": [
           {
@@ -73337,6 +75353,2546 @@
         "x-rsh-implemented": true
       }
     },
+    "/api/v1/lab/jobs": {
+      "get": {
+        "description": "Requires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "operationId": "listLabJobs",
+        "parameters": [
+          {
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "maxLength": 2048,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "`json` (default), `csv` or `jsonl`. CSV and JSON lines stream every matching row.",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ExportFormat"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "description": "Start of the time range (RFC 3339), on the catalog's time field.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "description": "Page size, 1–500 (default 50). Ignored by exports.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint32",
+              "maximum": 500,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Filter expression (see the filter grammar in the API description). At most 4096 bytes.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Sort: comma-separated field names, `-` for descending (`-started_at,source.ip`).",
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "End of the time range (RFC 3339, exclusive).",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LabJobViewPage"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/LabJobView"
+                }
+              },
+              "text/csv": {}
+            },
+            "description": "A page of results (`format=json`), or every matching row streamed as CSV (`format=csv`) or JSON lines (`format=jsonl`).",
+            "headers": {
+              "x-export-row-limit": {
+                "description": "On exports: the most rows the export returns.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`, `invalid_filter`, `invalid_sort`, `invalid_cursor`, `invalid_time_range`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "The lab's job queue",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "data.read"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "invalid_filter",
+          "invalid_sort",
+          "invalid_cursor",
+          "invalid_time_range",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-fields": "/api/v1/fields/listLabJobs",
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/lab/jobs/{id}": {
+      "delete": {
+        "description": "A job that is waiting or running; a worker holding it loses its lease. Whoever may ask for one may cancel it: `deception.manage`, or `cases.write` for a session replay.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "operationId": "cancelLabJob",
+        "parameters": [
+          {
+            "description": "Lab job identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LabReplayId"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The job is over; what waits for it says it was cancelled."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Cancel a lab job",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "data.read"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/lab/worker/claim": {
+      "post": {
+        "description": "The oldest waiting job of a wanted kind, under a lease. `job` is absent when there is nothing to do. `conflict` while this worker already holds a job.\n\nThe key of a lab worker (`rshl_…`) only.",
+        "operationId": "claimLabJob",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "kinds": [
+                  "miss_replay"
+                ],
+                "lease_seconds": 600
+              },
+              "schema": {
+                "$ref": "#/components/schemas/ClaimRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimAnswer"
+                }
+              }
+            },
+            "description": "The job, or nothing."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "labWorker": []
+          }
+        ],
+        "summary": "Take the next job",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "lab_worker",
+          "permissions": []
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/lab/worker/corpora": {
+      "post": {
+        "description": "The key of a lab worker (`rshl_…`) only.",
+        "operationId": "publishLabCorpora",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "job": "lrp_01kdvdna00fyy8p04rcyrask9j",
+                "lease": "…",
+                "sets": [
+                  {
+                    "probes": 40,
+                    "set": "http-core",
+                    "version": 1
+                  }
+                ]
+              },
+              "schema": {
+                "$ref": "#/components/schemas/CorpusPublication"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CorporaPublished"
+                }
+              }
+            },
+            "description": "How many were new, and which versions were kept."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "labWorker": []
+          }
+        ],
+        "summary": "Publish the lab's probe sets",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "lab_worker",
+          "permissions": []
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/lab/worker/jobs/{id}/artifacts": {
+      "post": {
+        "description": "The key of a lab worker (`rshl_…`) only.",
+        "operationId": "uploadLabJobArtifact",
+        "parameters": [
+          {
+            "description": "Lab job identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LabReplayId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "data_b64": "aGVsbG8=",
+                "lease": "…"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/ArtifactUpload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArtifactAnswer"
+                }
+              }
+            },
+            "description": "Its digest."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`, `policy_violation`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "labWorker": []
+          }
+        ],
+        "summary": "Upload a reference's answer",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "lab_worker",
+          "permissions": []
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "policy_violation",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/lab/worker/jobs/{id}/heartbeat": {
+      "post": {
+        "description": "The key of a lab worker (`rshl_…`) only.",
+        "operationId": "renewLabJob",
+        "parameters": [
+          {
+            "description": "Lab job identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LabReplayId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "lease": "…"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/LeaseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LeaseAnswer"
+                }
+              }
+            },
+            "description": "The new expiry."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "labWorker": []
+          }
+        ],
+        "summary": "Renew the lease of a job",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "lab_worker",
+          "permissions": []
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/lab/worker/jobs/{id}/inputs": {
+      "post": {
+        "description": "The key of a lab worker (`rshl_…`) only.",
+        "operationId": "readLabJobInput",
+        "parameters": [
+          {
+            "description": "Lab job identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LabReplayId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "lease": "…",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/InputRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LabBytes"
+                }
+              }
+            },
+            "description": "The bytes, base64."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`, `policy_violation`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "labWorker": []
+          }
+        ],
+        "summary": "Read the bytes a job names",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "lab_worker",
+          "permissions": []
+        },
+        "x-rsh-audit": "sensitive_read",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "policy_violation",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/lab/worker/jobs/{id}/result": {
+      "post": {
+        "description": "Checked against the job, then written where the console reads it: the miss, the session's lab evidence, the scorecard and diff, or the drift check and its alert.\n\nThe key of a lab worker (`rshl_…`) only.",
+        "operationId": "reportLabJob",
+        "parameters": [
+          {
+            "description": "Lab job identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LabReplayId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "lease": "…",
+                "report": {
+                  "kind": "failed",
+                  "reason": "the reference did not start",
+                  "retryable": true
+                }
+              },
+              "schema": {
+                "$ref": "#/components/schemas/ResultRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultAnswer"
+                }
+              }
+            },
+            "description": "The job's state."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "labWorker": []
+          }
+        ],
+        "summary": "Report the result of a job",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "lab_worker",
+          "permissions": []
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/lab/worker/waiting": {
+      "get": {
+        "description": "What a claim would find work for. Reading it changes nothing: a worker asks this on each poll and claims only when one of its kinds is there, so that polling does not fill the audit log.\n\nThe key of a lab worker (`rshl_…`) only.",
+        "operationId": "waitingLabJobs",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WaitingAnswer"
+                }
+              }
+            },
+            "description": "The kinds; none: nothing to do."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "labWorker": []
+          }
+        ],
+        "summary": "Kinds of job waiting",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "lab_worker",
+          "permissions": []
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/lab/workers": {
+      "get": {
+        "description": "Requires `admin.manage` (admin).",
+        "operationId": "listLabWorkers",
+        "parameters": [
+          {
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "maxLength": 2048,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "`json` (default), `csv` or `jsonl`. CSV and JSON lines stream every matching row.",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ExportFormat"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "description": "Start of the time range (RFC 3339), on the catalog's time field.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "description": "Page size, 1–500 (default 50). Ignored by exports.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint32",
+              "maximum": 500,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Filter expression (see the filter grammar in the API description). At most 4096 bytes.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Sort: comma-separated field names, `-` for descending (`-started_at,source.ip`).",
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "End of the time range (RFC 3339, exclusive).",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LabWorkerViewPage"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/LabWorkerView"
+                }
+              },
+              "text/csv": {}
+            },
+            "description": "A page of results (`format=json`), or every matching row streamed as CSV (`format=csv`) or JSON lines (`format=jsonl`).",
+            "headers": {
+              "x-export-row-limit": {
+                "description": "On exports: the most rows the export returns.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`, `invalid_filter`, `invalid_sort`, `invalid_cursor`, `invalid_time_range`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "List the lab workers' keys",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "invalid_filter",
+          "invalid_sort",
+          "invalid_cursor",
+          "invalid_time_range",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-fields": "/api/v1/fields/listLabWorkers",
+        "x-rsh-implemented": true
+      },
+      "post": {
+        "description": "For `rsh-lab serve`. The key takes lab jobs, reads the bytes a job names and reports its result, and nothing else. Whoever holds it can report results that were never measured, a clean drift check and a score included: keep it on the lab machine. If it is lost, revoke it (`revokeLabWorker`); what it reported carries its id, in `worker` on jobs and results and as `labworker:{id}` in the audit log. The token is in this answer only. People only.\n\nRequires `admin.manage` (admin).",
+        "operationId": "createLabWorker",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "name": "lab host 1"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/NewLabWorker"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedLabWorker"
+                }
+              }
+            },
+            "description": "The key and its token."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`, `human_required`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Create the key of a lab worker",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "human_required",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/lab/workers/{id}": {
+      "delete": {
+        "description": "Requires `admin.manage` (admin).",
+        "operationId": "revokeLabWorker",
+        "parameters": [
+          {
+            "description": "Lab worker identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LabWorkerId"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The key takes no more jobs; a job it holds lapses."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Revoke a lab worker's key",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
     "/api/v1/live/pins": {
       "get": {
         "description": "Requires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
@@ -81013,6 +85569,245 @@
           "not_found",
           "rate_limited",
           "internal",
+          "not_configured",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/profiles/{name}/lab-jobs": {
+      "post": {
+        "description": "`score` replays the lab's probe sets against the version's reference and decoy and writes the scorecard and diff (bytes; timing and fingerprints are not measured). `drift` compares the published bundle with the reference build it names and raises an alert when they differ.\n\nRequires `deception.manage` (deception, admin).",
+        "operationId": "createProfileLabJob",
+        "parameters": [
+          {
+            "description": "Profile name.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "kind": "score",
+                "version": "1.4.2"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/NewMeasurement"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeasurementAccepted"
+                }
+              }
+            },
+            "description": "The queued job."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not implemented: `not_configured`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Ask the lab to score a version or check it for drift",
+        "tags": [
+          "profiles"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "deception.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
           "not_configured",
           "unavailable",
           "audit_unavailable",

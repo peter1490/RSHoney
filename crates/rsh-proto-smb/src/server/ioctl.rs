@@ -1,5 +1,6 @@
 //! `IOCTL`: validate-negotiate, named-pipe transceive, and persona statuses for the rest.
 
+use super::fsctl::FSCTL_NETWORK_INTERFACE_INFO;
 use super::{Conn, Reply, Request, Target, nt};
 use crate::events::{AnomalyKind, EndReason, SmbEvent};
 use crate::persona::{TransceiveInterim, ValidateNegotiatePolicy};
@@ -44,21 +45,32 @@ impl Conn {
                     self.transceive(req, file_id, &io.input, io.max_output)
                         .await
                 }
+                FSCTL_NETWORK_INTERFACE_INFO if self.persona.ioctl.network_interface.is_some() => {
+                    match self.network_interfaces(io.file_id, io.max_output) {
+                        Some(reply) => (reply, None),
+                        None => (Reply::err(self.persona.ioctl.default_status), None),
+                    }
+                }
                 code => {
                     // A code that acts on a file fails on its handle before anything else.
-                    let status =
-                        if !HANDLELESS.contains(&code) && self.open_for(req, file_id).is_none() {
-                            st.file_closed
-                        } else {
-                            self.persona
-                                .ioctl
-                                .statuses
-                                .iter()
-                                .find(|s| s.ctl_code == code)
-                                .map(|s| s.status)
-                                .unwrap_or(self.persona.ioctl.default_status)
-                        };
-                    (Reply::err(status), None)
+                    if !HANDLELESS.contains(&code) && self.open_for(req, file_id).is_none() {
+                        (Reply::err(st.file_closed), None)
+                    } else if let Some(served) = self
+                        .file_code(req, file_id, code, &io.input, io.max_output)
+                        .await
+                    {
+                        served
+                    } else {
+                        let status = self
+                            .persona
+                            .ioctl
+                            .statuses
+                            .iter()
+                            .find(|s| s.ctl_code == code)
+                            .map(|s| s.status)
+                            .unwrap_or(self.persona.ioctl.default_status);
+                        (Reply::err(status), None)
+                    }
                 }
             }
         };

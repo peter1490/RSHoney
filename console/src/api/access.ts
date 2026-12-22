@@ -19,6 +19,8 @@ export interface Decision {
   permission: Permission | null;
   /** Refused only for lack of an active named grant (the API answers `grant_required`). */
   needsGrant: boolean;
+  /** Refused because the server said it has nothing configured to do it (`reason` is its words). */
+  notConfigured?: boolean;
 }
 
 /** What each permission lets one do, as the API's role matrix words it. */
@@ -89,7 +91,10 @@ export function decidePermission(
     : refuse(permission, `Needs a named grant: ${label}`, true);
 }
 
-/** Decides an operation's declared access (`public`, `authenticated`, `node`, `permission`, `any_of`). */
+/**
+ * Decides an operation's declared access (`public`, `authenticated`, `node`, `feed_key`,
+ * `permission`, `any_of`). A kind the console does not know is refused: never granted by default.
+ */
 export function decideAccess(
   who: WhoAmI | null,
   access: OperationMeta['access'],
@@ -109,6 +114,8 @@ export function decideAccess(
       return who && who.kind !== 'anonymous' ? ok : refuse(null, 'Sign in first');
     case 'node':
       return who?.kind === 'node' ? ok : refuse(null, 'Only farm nodes and sensors call this');
+    case 'feed_key':
+      return refuse(null, 'Only a consumer of the feed calls this, with a feed key');
     case 'any_of': {
       const decisions = access.permissions.map((p) => decidePermission(who, p, now));
       return (
@@ -118,7 +125,7 @@ export function decideAccess(
         refuse(null, 'Not allowed')
       );
     }
-    default: {
+    case 'permission': {
       let result = ok;
       for (const p of access.permissions) {
         const d = decidePermission(who, p, now);
@@ -126,6 +133,10 @@ export function decideAccess(
         if (MODE_RANK[d.mode ?? 'direct'] < MODE_RANK[result.mode ?? 'direct']) result = d;
       }
       return result;
+    }
+    default: {
+      const unknown: never = access.kind;
+      return refuse(null, `Not allowed: unknown access kind ${String(unknown)}`);
     }
   }
 }

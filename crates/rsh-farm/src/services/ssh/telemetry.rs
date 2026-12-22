@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rsh_base::{AuthDecision, BoxFuture, CapturedCredential, CapturedSecret};
+use rsh_base::{AuthDecision, BoxFuture, CapturedCredential};
 use rsh_clishell::event::ParsedLine;
 use rsh_clishell::{EventRecord, ResponseSource as ShellSource, ShellEvent};
 use rsh_core::event::{
@@ -65,6 +65,17 @@ pub enum Note {
         data: Vec<u8>,
         /// Content beyond the capture limit was not kept.
         truncated: bool,
+    },
+    /// SSH channel data that no program was given, over the whole connection.
+    RefusedData {
+        /// Channel it was sent to (`None`: several, past those told apart).
+        channel: Option<u32>,
+        /// Its first bytes.
+        data: Vec<u8>,
+        /// Bytes in all.
+        bytes: u64,
+        /// Messages they came in.
+        messages: u64,
     },
     /// The command of session `channel` is complete (exit code when known).
     Flush {
@@ -152,6 +163,11 @@ impl Telemetry {
         }
     }
 
+    /// Queues `note`, waiting for room.
+    pub async fn deliver(&self, note: Note) {
+        let _ = self.tx.send(note).await;
+    }
+
     /// Notes dropped so far.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
@@ -159,7 +175,7 @@ impl Telemetry {
 
     /// Ends the session's telemetry (waits for room in the queue).
     pub async fn close(&self) {
-        let _ = self.tx.send(Note::Close).await;
+        self.deliver(Note::Close).await;
     }
 }
 
@@ -474,6 +490,12 @@ impl Pump {
                 telemetry.release(u64::try_from(data.len()).unwrap_or(u64::MAX));
                 self.written(path, data, truncated).await
             }
+            Note::RefusedData {
+                channel,
+                data,
+                bytes,
+                messages,
+            } => self.refused_data(channel, &data, bytes, messages).await,
             Note::Flush { channel, exit_code } => self.flush(channel, exit_code).await,
             Note::Event(event) => self.ctx.emitter.emit(*event).await,
             Note::Anomaly {
@@ -491,6 +513,22 @@ impl Pump {
 
     fn ssh_event(&self, detail: SshDetail) -> BoxFuture<'_, ()> {
         self.emit_payload(Payload::Ssh(detail))
+    }
+
+    /// Data no program was given: what was kept of it as an object, and how much there was.
+    async fn refused_data(&mut self, channel: Option<u32>, data: &[u8], bytes: u64, messages: u64) {
+        let object = self.store(BodyRole::Other, "ssh-refused-data", data).await;
+        let mut d = ssh_detail();
+        d.channel = Some(SshChannel {
+            id: channel,
+            ..SshChannel::default()
+        });
+        d.extra.insert("refused_bytes".into(), json!(bytes));
+        d.extra.insert("refused_messages".into(), json!(messages));
+        if let Some(o) = object.and_then(|o| serde_json::to_value(o).ok()) {
+            d.extra.insert("refused_data".into(), o);
+        }
+        self.ssh_event(d).await;
     }
 
     async fn ssh(&mut self, e: SshEvent) {
@@ -611,15 +649,14 @@ impl Pump {
                     extra.insert("security_key".into(), bounded_json(k));
                 }
                 self.credential(&a.credential, &decision, extra).await;
-                if let Some(new) = &a.new_password {
+                // The raw bytes: a new password need not be text.
+                if let Some(new) = &a.new_secret {
                     let changed = CapturedCredential {
                         mechanism: "password-change".into(),
                         username: a.credential.username.clone(),
                         domain: None,
                         workstation: None,
-                        secret: CapturedSecret::Plaintext {
-                            password: new.clone(),
-                        },
+                        secret: new.clone(),
                     };
                     let mut extra = Map::new();
                     extra.insert("attempt".into(), json!(a.index));
@@ -633,6 +670,7 @@ impl Pump {
                 refused,
                 window,
                 max_packet,
+                socket_path,
                 ..
             } => {
                 let mut d = ssh_detail();
@@ -645,6 +683,9 @@ impl Pump {
                 d.extra.insert("max_packet".into(), json!(max_packet));
                 if let Some(code) = refused {
                     d.extra.insert("refused".into(), json!(code));
+                }
+                if let Some(path) = socket_path {
+                    d.extra.insert("socket_path".into(), json!(cut(&path)));
                 }
                 self.ssh_event(d).await;
             }

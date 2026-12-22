@@ -37,6 +37,7 @@ pub mod backtest;
 pub mod calendar;
 pub mod condition;
 pub mod config;
+pub mod console;
 pub mod engine;
 pub mod error;
 mod lru;

@@ -1,10 +1,10 @@
 import { Send } from 'lucide-react';
 import { useState } from 'react';
+import { useNotConfigured } from '@/api';
 import type { ArtifactWithAnalysis, ShareDestination, Tlp } from '@/api/schemas';
 import { usePermission } from '@/auth';
 import {
   Badge,
-  Banner,
   Button,
   Card,
   Checkbox,
@@ -12,6 +12,8 @@ import {
   ErrorState,
   Field,
   KeyValues,
+  NotConfigured,
+  NotConfiguredNotice,
   ReasonDialog,
   Select,
   SkeletonText,
@@ -84,7 +86,7 @@ export function SharePanel({
   const [tlpChoice, setTlp] = useState<Tlp>('amber');
   const [withSample, setWithSample] = useState(false);
   const [caseId, setCaseId] = useState('');
-  const blocker = perm.allowed ? '' : perm.reason || 'Needs feeds.publish';
+  const refused = useNotConfigured('shareArtifact');
   const partners = destinations.data?.destinations ?? [];
   // Without the list (an older API, or the read failed) the identifier is typed, as before;
   // the API checks it against the sharing configuration either way.
@@ -99,6 +101,11 @@ export function SharePanel({
   const fieldError = (f: string) => op.fieldErrors.find((e) => e.field === f)?.message;
   const dest = typed ? destination.trim() : (partner?.id ?? '');
   const connectorOff = destinations.data?.connector_configured === false;
+  const blocker = !perm.allowed
+    ? perm.reason || 'Needs feeds.publish'
+    : connectorOff
+      ? 'No CTI connector is configured on this server: nothing would be sent'
+      : (refused?.detail ?? '');
 
   return (
     <Card
@@ -124,10 +131,13 @@ export function SharePanel({
       }
     >
       {connectorOff && (
-        <p className={styles.muted} role="note">
-          No CTI connector is configured: the API refuses shares and nothing is sent.
-        </p>
+        <NotConfigured
+          detail="No CTI connector is configured on this server"
+          capability="cti_sharing"
+          consequence="Nothing can be shared from here: the API refuses and nothing is sent."
+        />
       )}
+      <NotConfiguredNotice operation="shareArtifact" />
       {artifact.shares.length === 0 ? (
         <p className={styles.muted}>This artifact was not shared.</p>
       ) : (
@@ -215,11 +225,6 @@ export function SharePanel({
             />
           ) : (
             <>
-              {connectorOff && (
-                <Banner tone="warning" label="No CTI connector">
-                  No CTI connector is configured: the API will refuse the share and send nothing.
-                </Banner>
-              )}
               <Field
                 label="Partner"
                 hint="Established partners from the sharing configuration"

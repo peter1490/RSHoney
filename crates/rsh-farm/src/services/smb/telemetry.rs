@@ -50,6 +50,8 @@ const NEGOTIATE_EXCERPT: usize = 1024;
 const DATA_EXCERPT: usize = 256;
 /// Uploaded files listed in one service event.
 const MAX_LINKED: usize = 8;
+/// Byte ranges shown of one `LOCK` request; `elements` counts all of them.
+const MAX_RANGES: usize = 16;
 
 /// The shares of an instance, by upper-cased name.
 pub type Shares = BTreeMap<String, Arc<ShareWorld>>;
@@ -653,6 +655,8 @@ impl Telemetry {
                 path,
                 operation,
                 target,
+                offset,
+                length,
                 accepted,
                 status,
                 ..
@@ -665,8 +669,38 @@ impl Telemetry {
                 if let Some(t) = target {
                     d.extra.insert("target".into(), json!(capped_str(&t)));
                 }
+                if let Some(o) = offset {
+                    d.extra.insert("offset".into(), json!(o));
+                }
+                if let Some(l) = length {
+                    d.extra.insert("length".into(), json!(l));
+                }
                 d.extra.insert("accepted".into(), json!(accepted));
                 self.emit_smb(d).await;
+            }
+            SmbEvent::Lock {
+                share,
+                path,
+                elements,
+                ranges,
+                status,
+                ..
+            } => {
+                let key = format!(
+                    "lock|{}|{}|{status}",
+                    share.to_uppercase(),
+                    path.to_uppercase()
+                );
+                if self.first(key) {
+                    let mut d = self.detail("LOCK");
+                    d.share = Some(capped_str(&share));
+                    d.path = Some(capped_str(&path));
+                    d.status = Some(status_hex(status));
+                    d.extra.insert("elements".into(), json!(elements));
+                    let shown = ranges.get(..MAX_RANGES).unwrap_or(&ranges);
+                    d.extra.insert("ranges".into(), json!(shown));
+                    self.emit_smb(d).await;
+                }
             }
             SmbEvent::FileClose {
                 share,

@@ -23,6 +23,7 @@ import {
   Textarea,
   TextInput,
   useToast,
+  failureTitle,
 } from '@/components';
 import { SEVERITY_LABEL } from '@/domain/vocab';
 import { EntityLink } from '@/investigation';
@@ -383,7 +384,7 @@ export function AlertPage() {
       if (isApiError(err) && err.isPreconditionFailed) onStale();
       else
         toast.show({
-          title: 'Not acknowledged',
+          title: failureTitle(err, 'Not acknowledged', 'Acknowledgement: outcome unknown'),
           description: otherErrors(err, []) ?? undefined,
           tone: 'danger',
         });

@@ -11,6 +11,8 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   icon?: ReactNode;
   /** Shows a spinner and disables the button. */
   loading?: boolean;
+  /** While loading, stay focusable (and do nothing) so that focus is not thrown to the page. */
+  keepFocus?: boolean;
   /** Toggle buttons: renders aria-pressed and the pressed style. */
   pressed?: boolean;
 }
@@ -26,8 +28,10 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
     size = 'md',
     icon,
     loading = false,
+    keepFocus = false,
     pressed,
     disabled,
+    onClick,
     className,
     children,
     type = 'button',
@@ -46,9 +50,11 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
         pressed && styles.pressed,
         className,
       )}
-      disabled={disabled || loading}
+      disabled={disabled || (loading && !keepFocus)}
+      aria-disabled={(loading && keepFocus) || undefined}
       aria-busy={loading || undefined}
       aria-pressed={pressed}
+      onClick={loading ? (e) => e.preventDefault() : onClick}
       {...rest}
     >
       {loading ? <span className={styles.spinner} aria-hidden="true" /> : icon}

@@ -26,6 +26,8 @@ import {
   TextInput,
   useToast,
   When,
+  failureTitle,
+  ChangeError,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
 import { useTimeRange } from '@/app/time';
@@ -260,11 +262,7 @@ function CreateGrantDialog({
             required
           />
         </Field>
-        {create.error && errors.length === 0 && (
-          <p className={styles.errors} role="alert">
-            {create.error.detail ?? create.error.message}
-          </p>
-        )}
+        {errors.length === 0 && <ChangeError error={create.error} />}
         <FieldErrors errors={errors} />
       </form>
     </Dialog>
@@ -322,7 +320,11 @@ function GrantBody({ id }: { id: string }) {
           tone: 'warning',
         });
       } else
-        toast.show({ title: 'Revocation failed', description: describeError(err), tone: 'danger' });
+        toast.show({
+          title: failureTitle(err, 'Revocation failed', 'Revocation: outcome unknown'),
+          description: describeError(err),
+          tone: 'danger',
+        });
     }
   };
 

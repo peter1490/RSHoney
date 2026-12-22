@@ -35,6 +35,8 @@ des = "0.9"
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-decode"] }
 
 [dev-dependencies]
+# The paused clock, for tests of time limits.
+tokio = { workspace = true, features = ["test-util"] }
 proptest = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }

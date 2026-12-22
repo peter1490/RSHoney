@@ -361,7 +361,9 @@ export function generate(text) {
   opsTs += `  /** Declared error statuses (problem documents). */\n  readonly errors: readonly number[];\n  readonly errorCodes: readonly string[];\n`;
   opsTs += `  /** A success response carries an \`ETag\`. */\n  readonly etag: boolean;\n`;
   opsTs += `  /** A list endpoint (\`q\`, \`sort\`, \`cursor\`, \`limit\`, field catalog). */\n  readonly list: boolean;\n  readonly stream: boolean;\n`;
-  opsTs += `  readonly access: { readonly kind: string; readonly permissions: readonly S.Permission[] };\n`;
+  const kinds = [...new Set(ops.map((o) => table[o.op.operationId].access.kind))].sort();
+  opsTs += `  /** How the API decides who may call it; a new kind is a type error in \`access.ts\`. */\n`;
+  opsTs += `  readonly access: {\n    readonly kind: ${kinds.map((k) => JSON.stringify(k)).join(' | ')};\n    readonly permissions: readonly S.Permission[];\n  };\n`;
   opsTs += `  readonly audit: string;\n}\n\n`;
   opsTs += `export const OPERATIONS = ${jsonLiteral(table)} as const satisfies { readonly [I in keyof Operations]: OperationMeta };\n`;
 

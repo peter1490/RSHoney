@@ -121,6 +121,8 @@ pub struct StoreBackends {
     pub objects: Arc<dyn rsh_core::ports::ObjectStore>,
     /// In-memory doubles (refused in production unless allowed).
     pub in_memory: bool,
+    /// The clock the backends were opened with.
+    pub env: Arc<dyn Env>,
     probes: Vec<Probe>,
 }
 
@@ -143,8 +145,9 @@ impl StoreBackends {
             )),
             state: Arc::new(MemoryStateStore::new(env.clone())),
             docs: Arc::new(MemoryCasActorStateStore::new(env.clone())),
-            objects: Arc::new(rsh_store::objects::MemoryObjects::new(env)),
+            objects: Arc::new(rsh_store::objects::MemoryObjects::new(env.clone())),
             in_memory: true,
+            env,
             probes: Vec::new(),
         }
     }
@@ -176,7 +179,7 @@ impl StoreBackends {
         let captures = Arc::new(rsh_store::objects::S3ObjectStore::new(
             &cfg.s3,
             rsh_store::objects::ObjectKind::Capture,
-            env,
+            env.clone(),
         )?);
         let samples: Arc<dyn rsh_core::ports::ObjectStore> = Arc::new(
             promote::PromotingObjectStore::new(objects.clone(), captures),
@@ -215,6 +218,7 @@ impl StoreBackends {
             docs,
             objects: samples,
             in_memory: false,
+            env,
             probes,
         })
     }

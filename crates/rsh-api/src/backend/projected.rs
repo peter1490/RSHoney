@@ -5,7 +5,7 @@
 //! |---|---|---|
 //! | `Case` | `cases`, `case_items` | items follow the record (added and removed); token-trip items have no store kind and are not projected; an artifact item is an `object` item by artifact id; an unset severity is `informational`; `legal_hold` and `retain_until` are kept as other components set them |
 //! | `Stored<SavedSearch>` | `saved_searches` | owner = creator; `query` = `{operation_id, q, sort}` |
-//! | `Stored<Suppression>` | `suppression_rules` | `matcher` = `{filter}` |
+//! | `Stored<Suppression>` | `suppression_rules` | `matcher` = `{filter, compiled}`, `compiled` being the [`Matcher`](rsh_alert::console::Matcher) the workers apply |
 //! | `IntegrationRecord` | `integrations` | `config` = endpoint, audit forwarding, plain settings and the names of the secrets (never the sealed values) |
 //! | `Stored<Persona>` | `personas` | `name` = persona slug, `descriptor` = the persona |
 //! | `Stored<ProfileVersion>` | `profile_versions` | id derived from the creation time and `name@version`; channel → status (`development` draft, `canary` verified, `fleet` active, `withdrawn` retired); a version a decoy row references is retired rather than removed |
@@ -41,14 +41,24 @@ use uuid::Uuid;
 use super::clean_text;
 use super::docs::{Projection, Projector};
 use crate::app::Registrar;
+use crate::list::filter::FilterLimits;
 use crate::modules::admin::integrations::IntegrationRecord;
 use crate::modules::cases::model::{Case, CaseItemKind, CaseStatus};
-use crate::modules::detection::alerts::{Suppression, SuppressionKind};
+use crate::modules::detection::alerts::{Suppression, SuppressionKind, suppression_matcher};
 use crate::modules::fleet::model::{ProfileVersion, Published, ReleaseChannel};
 use crate::modules::sessions::SavedSearch;
 use crate::modules::shared::Stored;
 
 type R<T> = Result<T, rsh_store::StoreError>;
+
+/// Limits a stored suppression filter is read again with (it was validated when written).
+const STORED_FILTER: FilterLimits = FilterLimits {
+    max_bytes: 64 << 10,
+    max_depth: 64,
+    max_terms: 1024,
+    max_value_bytes: 4096,
+    max_wildcards: 64,
+};
 
 /// Registers the repositories of the projected records (before the modules, which then share
 /// them), with the capacities their modules use.
@@ -401,7 +411,12 @@ impl Projection<Stored<Suppression>> for SuppressionProjection {
                     SuppressionKind::Mute => RuleKind::Mute,
                 },
                 name: clean_text(&v.spec.name, 256),
-                matcher: json!({ "filter": v.spec.filter }),
+                // The writes are validated with the configured limits, which may be wider
+                // than the defaults.
+                matcher: json!({
+                    "filter": v.spec.filter,
+                    "compiled": suppression_matcher(&v.spec.filter, STORED_FILTER).ok(),
+                }),
                 reason: clean_text(&v.spec.reason, 1024),
                 expires_at: Some(v.spec.expires_at),
                 created_by,

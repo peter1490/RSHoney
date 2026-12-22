@@ -39,7 +39,13 @@ export const MATCH_CLASSES = [
   'real_executive',
   'real_privileged',
 ] as const;
-export const MATCH_STRENGTHS = ['exact', 'local_part_only', 'confusable', 'pattern'] as const;
+export const MATCH_STRENGTHS = [
+  'exact',
+  'local_part_only',
+  'confusable',
+  'pattern',
+  'format_variant',
+] as const;
 export const VALIDITY_STATUSES = [
   'pending',
   'rejected',

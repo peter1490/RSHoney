@@ -47,6 +47,7 @@ const SECTIONS = [
   { to: paths.alertRules, label: 'Rules', end: false },
   { to: paths.alertRouting(), label: 'Routing', end: false },
   { to: paths.ruleDrafts, label: 'Detection content', end: false },
+  { to: paths.deliveries, label: 'Deliveries', end: false },
 ] as const;
 
 /** Sections of the module. */

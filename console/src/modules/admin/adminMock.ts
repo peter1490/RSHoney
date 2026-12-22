@@ -870,6 +870,7 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
   };
   const retentionView = (): S.RetentionView => ({
     settings: retention.value.settings,
+    enforced: ctx.hasCapability('retention'),
     floors: RETENTION_FLOORS,
     revision: retention.revision,
     etag: etagFor('retention', retention.revision),
@@ -1834,6 +1835,27 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
           days,
           requested_by: by(req.principal),
           completed_at: iso(now),
+        },
+      };
+    },
+    resealSecrets: (req) => {
+      log(
+        req.principal,
+        'resealSecrets',
+        'POST /api/v1/admin/secrets/reseal',
+        { kind: 'secrets', id: 'sealed' },
+        {},
+      );
+      // Illustrative: no key was rotated in the mock, so every value is already current.
+      return {
+        status: 200,
+        body: {
+          sealing_key_id: 'illustrative-key-1',
+          resealed: 0,
+          current: integrations.size,
+          conflicts: 0,
+          unreadable_count: 0,
+          unreadable: [],
         },
       };
     },

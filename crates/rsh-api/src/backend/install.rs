@@ -38,11 +38,18 @@ use crate::modules::credentials::honey::HoneyCredentialStore;
 use crate::modules::credentials::patterns::PatternStore;
 use crate::modules::detection::alerts::Alert;
 use crate::modules::detection::drafts::DraftRecord;
+use crate::modules::detection::live::LiveAlertConfig;
 use crate::modules::exploits::novelty::NoveltyQueue;
 use crate::modules::exploits::stats::ExploitStats;
 use crate::modules::fleet::delivery::BundleObjects;
 use crate::modules::honeytokens::model::TripStore;
 use crate::modules::overview::ports::{ActivityStats, PlatformSignals};
+use crate::modules::profiles::lab::model::{LabQueueJob, LabSessionRecord, LabWorkerKey};
+use crate::modules::profiles::lab::queue::{LabDoneJob, LabSlot};
+use crate::modules::profiles::model::{DiffReport, Miss, Scorecard};
+use crate::modules::profiles::ports::FidelityLab;
+use crate::modules::sessions::actions::LabReplayQueue;
+use crate::modules::sessions::evidence::LabEvidence;
 use crate::modules::sessions::model::SessionStore;
 use crate::modules::sharing::ports::PipelineFeeds;
 use crate::modules::system::{Check, ReadinessProbe};
@@ -290,7 +297,49 @@ impl StoreBackend {
             ObjectIndex::new(self.shared.state.clone(), self.buckets.clone())
                 .with_built(self.built_objects()),
         );
+        // The fidelity lab's records, shared by its routes and by the ports other modules use.
+        let lab_jobs: Arc<dyn Repository<LabQueueJob>> = self.documents("lab_job", 10_000);
+        let lab_workers: Arc<dyn Repository<LabWorkerKey>> =
+            self.documents("lab_worker", crate::modules::profiles::lab::MAX_WORKERS);
+        let lab_done: Arc<dyn Repository<LabDoneJob>> = self.documents("lab_done", 10_000);
+        let lab_slots: Arc<dyn Repository<LabSlot>> = self.documents("lab_slot", 100);
+        let lab_sessions: Arc<dyn Repository<LabSessionRecord>> =
+            self.documents("lab_session", 100_000);
+        let lab_scores: Arc<dyn Repository<Scorecard>> = self.documents("lab_score", 10_000);
+        let lab_diffs: Arc<dyn Repository<DiffReport>> = self.documents("lab_diff", 10_000);
+        let misses: Arc<dyn Repository<Miss>> = self.documents("miss", 100_000);
+        let lab = Arc::new(super::lab::StoreLab {
+            jobs: lab_jobs.clone(),
+            done: lab_done.clone(),
+            slots: lab_slots.clone(),
+            workers: lab_workers.clone(),
+            misses: misses.clone(),
+            sessions: lab_sessions.clone(),
+            scores: lab_scores.clone(),
+            diffs: lab_diffs.clone(),
+            objects: objects.clone(),
+            env: self.env.clone(),
+        });
+        // Only with the documents the engines report to can the console's rules, routes,
+        // windows and suppressions be said to run.
+        let builder = match &self.actor_state {
+            Some(docs) => builder.with_port::<dyn LiveAlertConfig>(Arc::new(
+                super::alert_config::ReportedAlertConfig::new(docs.clone()),
+            )),
+            None => builder,
+        };
         builder
+            .with_port::<dyn Repository<LabQueueJob>>(lab_jobs)
+            .with_port::<dyn Repository<LabDoneJob>>(lab_done)
+            .with_port::<dyn Repository<LabSlot>>(lab_slots)
+            .with_port::<dyn Repository<LabWorkerKey>>(lab_workers)
+            .with_port::<dyn Repository<LabSessionRecord>>(lab_sessions)
+            .with_port::<dyn Repository<Scorecard>>(lab_scores)
+            .with_port::<dyn Repository<DiffReport>>(lab_diffs)
+            .with_port::<dyn Repository<Miss>>(misses)
+            .with_port::<dyn FidelityLab>(lab.clone())
+            .with_port::<dyn LabReplayQueue>(lab.clone())
+            .with_port::<dyn LabEvidence>(lab)
             .with_port::<dyn ChangeFeed>(Arc::new(super::changes::StoreChangeFeed::new(
                 self.shared.clone(),
             )))
@@ -338,6 +387,18 @@ impl StoreBackend {
 }
 
 impl StoreBackend {
+    /// The repository of `collection` on the state store.
+    fn documents<V>(&self, collection: &'static str, capacity: usize) -> Arc<dyn Repository<V>>
+    where
+        V: Clone + serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
+    {
+        Arc::new(super::docs::DocRepository::new(
+            self.shared.clone(),
+            collection,
+            capacity,
+        ))
+    }
+
     /// The registry of the archives the platform built, on the state store.
     fn built_objects(&self) -> Arc<dyn Repository<BuiltObject>> {
         Arc::new(super::docs::DocRepository::new(

@@ -161,20 +161,47 @@ pub const HANDOFFS: &[Handoff] = &[
         "rsh-api/src/modules/fleet/delivery.rs",
         "Repository<GeneratedWorld>",
     ),
-    // Not taken up yet.
-    unread("alert_rule", "rules for the alert engine"),
-    unread("suppression", "suppressions for the alert engine"),
-    unread("table:SuppressionRule", "suppressions, typed"),
-    unread("notification_route", "routes for the alert engine"),
-    unread("maintenance_window", "windows for the alert engine"),
-    unread(
-        "known_scanner",
-        "scanners; this API's response guard reads them, the pipeline reads its own files",
+    read(
+        "alert_rule",
+        "rules for the alert engine",
+        "rsh-workers/src/console/mod.rs",
+        "collection(\"alert_rule\")",
     ),
-    unread(
+    read(
+        "suppression",
+        "suppressions for the alert engine, through their typed table",
+        "rsh-workers/src/console/mod.rs",
+        "list::<SuppressionRule>",
+    ),
+    read(
+        "table:SuppressionRule",
+        "suppressions, typed",
+        "rsh-workers/src/console/mod.rs",
+        "list::<SuppressionRule>",
+    ),
+    read(
+        "notification_route",
+        "routes for the alert engine",
+        "rsh-workers/src/console/mod.rs",
+        "up_to(\"notification_route\"",
+    ),
+    read(
+        "maintenance_window",
+        "windows for the alert engine",
+        "rsh-workers/src/console/mod.rs",
+        "collection(\"maintenance_window\")",
+    ),
+    read(
+        "known_scanner",
+        "scanners, for this API's response guard and the pipeline's stages",
+        "rsh-workers/src/console/mod.rs",
+        "list(\"known_scanner\")",
+    ),
+    read(
         "allow_entry",
-        "the allow-list; this API applies it to what it serves, the pipeline's publisher \
-         reads its own file",
+        "the allow-list, for what this API serves and what the pipeline publishes",
+        "rsh-workers/src/console/mod.rs",
+        "list(\"allow_entry\")",
     ),
     unread("table:PersonaRow", "personas, typed"),
     unread("table:ProfileRow", "profile releases, typed"),
@@ -183,11 +210,6 @@ pub const HANDOFFS: &[Handoff] = &[
     unread("table:DesiredStateDoc", "published states, typed"),
     unread("table:IntegrationRow", "integrations, typed"),
     unread("integration_record", "settings of the tools to connect to"),
-    unread("corpus_set", "traffic for the fidelity lab"),
-    unread(
-        "gate_override",
-        "fidelity gate overrides for the release pipeline",
-    ),
     unread("table:ApiKey", "API keys, typed"),
     unread("table:Approval", "approvals, typed"),
     unread("table:NamedGrant", "grants, typed"),
@@ -247,8 +269,8 @@ capabilities! {
     AUDIT_FORWARDING = "audit_forwarding":
         "no audit forwarder is configured on this server; the audit log would not be sent";
     LIVE_ALERT_CONFIG = "live_alert_config":
-        "nothing on this server applies the console's alert configuration to the alert engine, \
-         which reads its own files; nothing was stored";
+        "this server has no documents shared with the workers, so nothing says the alert engine \
+         would apply this; nothing was stored";
     WEBHOOKS = "webhooks":
         "webhook delivery is not configured on this server; nothing would be sent";
     NOTIFICATIONS = "notifications":

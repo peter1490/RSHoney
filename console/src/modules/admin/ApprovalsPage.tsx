@@ -2,7 +2,7 @@ import { Plus } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { isApiError } from '@/api';
-import type { ApprovalKind, ApprovalStatus, ApprovalView } from '@/api/schemas';
+import type { ApprovalStatus, ApprovalView } from '@/api/schemas';
 import { useAuth, useOperationAccess } from '@/auth';
 import {
   Button,
@@ -21,13 +21,14 @@ import {
   Textarea,
   TextInput,
   useToast,
+  ChangeError,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
 import { useTimeRange } from '@/app/time';
 import { formatRelative, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
-import { APPROVAL_KINDS, APPROVAL_STATUSES } from './catalog';
+import { APPROVAL_KINDS, APPROVAL_STATUSES, HAND_FILED_KINDS } from './catalog';
 import { useApprovals, useCreateApproval } from './data';
 import { AdminNav, ApprovalStatusBadge, APPROVAL_STATUS_LABEL, Mono, styles } from './ui';
 import { paths } from '@/app/paths';
@@ -254,7 +255,7 @@ function NewApprovalDialog({
 }) {
   const create = useCreateApproval();
   const toast = useToast();
-  const [kind, setKind] = useState<ApprovalKind>('decoy.exposure');
+  const [kind, setKind] = useState<(typeof HAND_FILED_KINDS)[number]>('decoy.exposure');
   const [objectId, setObjectId] = useState('');
   const [change, setChange] = useState('{\n  "exposure": "external_unattributed"\n}');
   const [reason, setReason] = useState('');
@@ -331,7 +332,7 @@ function NewApprovalDialog({
           <Select
             value={kind}
             onChange={(v) => setKind(v)}
-            options={APPROVAL_KINDS.map((k) => ({ value: k, label: approvalKindLabel(k) }))}
+            options={HAND_FILED_KINDS.map((k) => ({ value: k, label: approvalKindLabel(k) }))}
           />
         </Field>
         <Field label="Object identifier" hint="A decoy (dcy_…) or a kill switch (ksw_…).">
@@ -362,11 +363,7 @@ function NewApprovalDialog({
             onChange={(e) => setTtl(e.target.value)}
           />
         </Field>
-        {create.error && fieldErrors.length === 0 && (
-          <p className={styles.errors} role="alert">
-            {create.error.detail ?? create.error.message}
-          </p>
-        )}
+        {fieldErrors.length === 0 && <ChangeError error={create.error} />}
         <FieldErrors errors={fieldErrors} />
       </form>
     </Dialog>

@@ -7,6 +7,7 @@ import { withGlobalParams } from '@/app/navigation';
 import { useTimeRange } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
+  NotConfigured,
   Button,
   EmptyState,
   ErrorState,
@@ -39,6 +40,7 @@ import {
   useTripExport,
   useTrips,
   type TripArgs,
+  useTokenDescriptors,
 } from './data';
 import styles from './honeytokens.module.css';
 import { KeyStandingBadge, KindBadge, ObservedOnBadge, StateBadge, words } from './ui';
@@ -156,6 +158,11 @@ function TokensView() {
   const navigate = useNavigate();
   const location = useLocation();
   const access = useOperationAccess('createHoneytoken');
+  // The kinds the minter publishes: a server without a minter says so here, before anyone fills
+  // a form.
+  const descriptors = useTokenDescriptors();
+  const noMinter =
+    isApiError(descriptors.error) && descriptors.error.isNotConfigured ? descriptors.error : null;
   const [q, setQ] = useSearchParamState('q', '', { replace: false });
   const [kind, setKind] = useSearchParamState('kind', '', { replace: false });
   const [state, setState] = useSearchParamState('state', '', { replace: false });
@@ -196,14 +203,21 @@ function TokensView() {
             <Button
               variant="primary"
               icon={<KeyRound size={14} aria-hidden="true" />}
-              disabled={!access.allowed}
-              title={!access.allowed ? access.reason : undefined}
+              disabled={!access.allowed || !!noMinter}
+              title={!access.allowed ? access.reason : (noMinter?.detail ?? undefined)}
               onClick={() => setCreating(true)}
             >
               Create honeytoken
             </Button>
           </span>
         </div>
+        {noMinter && (
+          <NotConfigured
+            detail={noMinter.detail ?? noMinter.title}
+            capability={noMinter.capability}
+            consequence="No new honeytoken can be created. The tokens below still trip."
+          />
+        )}
         <QueryBar
           value={q}
           onSubmit={setQ}
