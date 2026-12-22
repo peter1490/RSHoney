@@ -296,6 +296,8 @@ describe('A suppression list left open', () => {
       now += 6 * 24 * 3_600_000;
       await act(() => vi.advanceTimersByTimeAsync(NOW_TICK_MS));
       expect(row).toHaveTextContent('Enabled, expired');
+      for (const badge of within(row as HTMLElement).getAllByText(/expired/i))
+        expect(badge).toHaveAttribute('data-tone', 'neutral');
     } finally {
       vi.useRealTimers();
     }

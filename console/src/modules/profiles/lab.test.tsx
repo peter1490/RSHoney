@@ -74,6 +74,27 @@ describe('Lab jobs', () => {
     expect(screen.queryByText('Done')).toBeNull();
   });
 
+  it('warns on a job whose probe sets the server did not store', async () => {
+    const rt = runtimeFor();
+    const done = await jobIn(rt, 'done');
+    const real = rt.transport.call.bind(rt.transport) as unknown as (
+      ...args: unknown[]
+    ) => Promise<{ body: unknown }>;
+    vi.spyOn(rt.transport, 'call').mockImplementation((async (...args: unknown[]) => {
+      const res = await real(...args);
+      if (args[0] !== 'listLabJobs') return res;
+      const body = res.body as { items: S.LabJobView[] };
+      const items = body.items.map((j) =>
+        j.id === done.id ? { ...j, sets_not_stored: ['http-baseline@9'] } : j,
+      );
+      return { ...res, body: { ...body, items } };
+    }) as unknown as typeof rt.transport.call);
+    renderApp({ path: `/profiles?view=jobs&job=${done.id}`, runtime: rt });
+    expect(await screen.findByRole('alert', { name: 'Probe sets not stored' })).toHaveTextContent(
+      'The worker published http-baseline@9 and the server did not store it',
+    );
+  });
+
   it('cancels a waiting replay, after which the miss no longer waits for the lab', async () => {
     const user = userEvent.setup();
     const rt = runtimeFor();
@@ -175,7 +196,11 @@ describe('Measurements', () => {
     const user = userEvent.setup();
     const rt = runtimeFor();
     renderApp({ path: '/profiles/cisco-asa?tab=scorecard', runtime: rt });
-    await user.click(await screen.findByRole('button', { name: 'Ask the lab to score it' }));
+    const ask = await screen.findByRole('button', { name: 'Ask the lab to score it' });
+    expect(screen.getByRole('region', { name: /^Ask the lab about / })).toHaveTextContent(
+      'its verdict is never a pass, and it moves no channel',
+    );
+    await user.click(ask);
     const queued = await screen.findByRole('status', { name: 'Queued measurement' });
     expect(queued).toHaveTextContent(/nothing is measured yet/);
     expect(queued).toHaveTextContent(/waits until a worker takes it/);

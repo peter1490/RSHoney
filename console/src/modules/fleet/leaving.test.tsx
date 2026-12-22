@@ -148,6 +148,31 @@ describe('A farm node in trouble', () => {
     expect(await screen.findByRole('alert', { name: 'Kill list' })).toHaveTextContent(words);
   });
 
+  it('says on its page that it refuses its desired state, and which decoys it serves', async () => {
+    renderApp({ path: paths.farmNode('farm-3'), runtime: troubled() });
+    const banner = await screen.findByRole('alert', { name: 'Desired state refused or not kept' });
+    expect(banner).toHaveTextContent('Refuses its desired state: no key it trusts verifies it');
+    expect(banner).toHaveTextContent('(bad_signature)');
+    const card = screen.getByRole('region', { name: 'What the node says it runs' });
+    expect(card).toHaveTextContent('Decoys it servesOnly those labelled for it');
+  });
+
+  it('has no such lines on a node that serves and takes everything', async () => {
+    renderApp({ path: paths.farmNode('farm-1'), runtime: troubled() });
+    const card = await screen.findByRole('region', { name: 'What the node says it runs' });
+    expect(card).not.toHaveTextContent('Decoys it serves');
+    expect(screen.queryByRole('alert', { name: 'Desired state refused or not kept' })).toBeNull();
+  });
+
+  it('is named where the publication kept its old content catalogue', async () => {
+    renderApp({ path: paths.desiredState, runtime: troubled() });
+    const banner = await screen.findByRole('alert', { name: 'Content catalogues not built' });
+    expect(banner).toHaveTextContent('could not be built');
+    expect(banner).toHaveTextContent('keeps the content held before');
+    const list = within(banner).getByRole('list', { name: 'Farm nodes with an old catalogue' });
+    expect(within(list).getByRole('link', { name: 'farm-2' })).toBeInTheDocument();
+  });
+
   it('has no such banner while its kill list is applied', async () => {
     renderApp({ path: paths.farmNode('farm-1'), runtime: deception() });
     await screen.findByRole('region', { name: 'What the node says it runs' });
@@ -169,6 +194,26 @@ describe('A node that was removed and may still run', () => {
     expect(section).toHaveTextContent('Revoking its credential does not stop the machine');
     const grid = screen.getByRole('grid', { name: 'Node health' });
     expect(within(grid).getByText('Leaving')).toBeInTheDocument();
+  });
+
+  it('is counted among the nodes leaving', async () => {
+    const runtime = deception();
+    await remove(runtime, 'farm-1');
+    renderApp({ path: paths.fleetHealth, runtime });
+    await screen.findByRole('region', { name: 'Leaving node farm-1' });
+    expect(screen.getByText('Nodes leaving').parentElement).toHaveTextContent('Nodes leaving1');
+  });
+
+  it('is not said to have stopped when it is deleted', async () => {
+    const user = userEvent.setup();
+    renderApp({ path: paths.farmNode('farm-1'), runtime: deception() });
+    await user.click(await screen.findByRole('button', { name: 'Delete' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Delete farm-1' });
+    await user.click(within(dialog).getByRole('button', { name: 'Delete' }));
+    const notifications = screen.getByRole('region', { name: 'Notifications' });
+    expect(await within(notifications).findByText('farm-1 deleted')).toBeInTheDocument();
+    expect(notifications).toHaveTextContent('Its machine may still run.');
+    expect(notifications).not.toHaveTextContent(/has stopped|is stopped/);
   });
 
   it('keeps its page: what is awaited, its last report and its credentials', async () => {

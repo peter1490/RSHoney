@@ -374,6 +374,8 @@ export default defineMock((ctx) => {
       issued_by: p.issuedBy,
       key_id: p.keyId,
       audiences: [...p.audiences],
+      // Nodes that keep their previous catalogue: the publication goes out without it.
+      ...(store.staleCatalogues.length > 0 ? { stale_catalogues: [...store.staleCatalogues] } : {}),
     };
   };
   /** Refuses (`policy_violation`) when the state would not validate with `decoys` applied. */

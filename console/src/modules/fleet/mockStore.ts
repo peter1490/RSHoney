@@ -741,7 +741,11 @@ export function troubleNodes(store: FleetStore, now: number): void {
   if (content)
     store.farmContent.set('farm-3', {
       ...content,
-      report: { ...content.report, desired_state_problems: ['bad_signature'] },
+      report: {
+        ...content.report,
+        desired_state_problems: ['bad_signature'],
+        labelled_only: true,
+      },
     });
   const farm = store.farmNodes.get('farm-3');
   if (farm)

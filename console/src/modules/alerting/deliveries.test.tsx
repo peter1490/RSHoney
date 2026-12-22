@@ -106,6 +106,15 @@ describe('alert rules: enforced or not', () => {
     await waitFor(() => expect(within(table).getAllByText('Runs it').length).toBeGreaterThan(0));
   });
 
+  it('never shows a rule the engine does not run as healthy', async () => {
+    const runtime = testRuntime({ roles: ['viewer'], unconfigured: ['live_alert_config'] });
+    renderApp({ path: paths.alertRules, runtime });
+    const grid = await screen.findByRole('grid', { name: 'Alert rules' });
+    const [badge] = await within(grid).findAllByText('Enabled, not running');
+    expect(badge).toHaveAttribute('data-tone', 'warning');
+    expect(within(grid).queryByText('Enabled')).toBeNull();
+  });
+
   it('says of a revision the engine does not run only that it is not running', async () => {
     const runtime = testRuntime({ roles: ['detection'], unconfigured: ['live_alert_config'] });
     renderApp({ path: paths.alertRule('internal-decoy-interaction'), runtime });

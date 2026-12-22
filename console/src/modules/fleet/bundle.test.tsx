@@ -5,7 +5,8 @@
 
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type * as S from '@/api/schemas';
 import { paths } from '@/app/paths';
 import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
 import { bundlePath, overLimit, sha256Hex } from './bundleFiles';
@@ -34,6 +35,10 @@ async function openVersion(runtime: TestRuntime) {
   const input = within(card).getByLabelText('Bundle folder');
   return { user, card, input };
 }
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe('Bundle paths and limits', () => {
   it('drops the folder a directory upload names first', () => {
@@ -170,5 +175,43 @@ describe('Farm nodes running a version', () => {
     expect(table).toHaveTextContent(node.name);
     expect(table).toHaveTextContent('The registered one');
     expect(table).toHaveTextContent('From the control plane');
+    expect(table).not.toHaveTextContent('Another bundle than the registered one');
+  });
+
+  it('never calls another bundle the registered one', async () => {
+    const runtime = testRuntime({ roles: ['deception'] });
+    const health = await runtime.transport.call('getFleetHealth');
+    const release = health.body.nodes.flatMap((n) => n.content?.report.releases ?? [])[0];
+    if (!release) throw new Error('no node runs a release');
+    const real = runtime.transport.call.bind(runtime.transport) as unknown as (
+      ...args: unknown[]
+    ) => Promise<{ body: unknown }>;
+    vi.spyOn(runtime.transport, 'call').mockImplementation((async (...args: unknown[]) => {
+      const res = await real(...args);
+      if (args[0] !== 'getFleetHealth') return res;
+      const body = res.body as S.FleetHealth;
+      const nodes = body.nodes.map((n) =>
+        n.content
+          ? {
+              ...n,
+              content: {
+                ...n.content,
+                report: {
+                  ...n.content.report,
+                  releases: (n.content.report.releases ?? []).map((r) => ({
+                    ...r,
+                    bundle_sha256: '0'.repeat(64),
+                  })),
+                },
+              },
+            }
+          : n,
+      );
+      return { ...res, body: { ...body, nodes } };
+    }) as unknown as typeof runtime.transport.call);
+    renderApp({ path: paths.profileVersion(release.profile), runtime });
+    const table = await screen.findByRole('table', { name: 'Farm nodes running the version' });
+    expect(table).toHaveTextContent('Another bundle than the registered one');
+    expect(table).not.toHaveTextContent('The registered one');
   });
 });

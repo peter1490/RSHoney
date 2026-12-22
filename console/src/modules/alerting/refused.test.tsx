@@ -3,9 +3,9 @@
  * that acts. A route the server accepted with a warning shows it.
  */
 
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { isApiError } from '@/api';
 import { paths } from '@/app/paths';
 import { renderApp, testRuntime } from '@/test/utils';
@@ -46,6 +46,22 @@ describe('A refused configuration', () => {
       ).toBeInTheDocument();
       view.unmount();
     }
+  });
+
+  it('is on the page of one rule, and on a rules query that matches nothing', async () => {
+    const view = renderApp({
+      path: paths.alertRule('internal-decoy-interaction'),
+      runtime: refusedRuntime(),
+    });
+    expect(await screen.findByRole('alert', { name: 'Configuration refused' })).toHaveTextContent(
+      'suppression weekend-scans',
+    );
+    view.unmount();
+    renderApp({
+      path: `${paths.alertRules}?q=name:nothing-by-this-name`,
+      runtime: refusedRuntime(),
+    });
+    expect(await screen.findByRole('alert', { name: 'Configuration refused' })).toBeInTheDocument();
   });
 
   it('is not there when the engines take the configuration', async () => {
@@ -128,6 +144,33 @@ describe('A route the server has something to say about', () => {
     expect(dialog).toHaveTextContent('its destination gets nothing at all');
     await user.click(within(dialog).getByRole('button', { name: 'Save' }));
     expect(await screen.findByText(/no destination receives alerts/)).toBeInTheDocument();
+  });
+
+  it('does not let the warning leave by itself', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTimeAsync });
+      const runtime = testRuntime({ roles: ['detection'] });
+      const routes = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
+      const last = routes.at(-1);
+      if (!last) throw new Error('no route');
+      for (const r of routes.slice(0, -1))
+        await runtime.transport.call('replaceNotificationRoute', {
+          path: { id: r.id },
+          body: { ...r.spec, enabled: false },
+          ifMatch: r.meta.etag,
+        });
+      renderApp({ path: `${paths.alertRouting('routes')}&edit=${last.id}`, runtime });
+      const dialog = await screen.findByRole('dialog', { name: `Route ${last.spec.name}` });
+      await user.click(within(dialog).getByRole('checkbox', { name: 'Enabled' }));
+      await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+      await screen.findByText(/no destination receives alerts/);
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(screen.getByText(/no destination receives alerts/)).toBeInTheDocument();
+      expect(screen.queryByText('Route saved')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('is refused when it names an integration or e-mail, as the server refuses it', async () => {
