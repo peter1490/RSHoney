@@ -1343,13 +1343,21 @@ impl Engine {
             }
             actions.push(AlertAction::Suppressed { firing });
         }
+        // The most severe of each group, of all firings and of those that will be told: a
+        // silently muted one takes nothing from one that is told, so that a mute hides only
+        // what it matches.
         let mut best: BTreeMap<String, crate::alert::Severity> = BTreeMap::new();
-        for (f, _, _, _) in &survivors {
+        let mut best_told: BTreeMap<String, crate::alert::Severity> = BTreeMap::new();
+        for (f, _, _, silenced) in &survivors {
             if let Some(rule) = self.pack.rules.get(f.rule)
                 && let Some(x) = &rule.exclusive
             {
                 let e = best.entry(x.clone()).or_insert(rule.severity);
                 *e = (*e).max(rule.severity);
+                if !silenced {
+                    let e = best_told.entry(x.clone()).or_insert(rule.severity);
+                    *e = (*e).max(rule.severity);
+                }
             }
         }
         for (f, key, parts, silenced) in survivors {
@@ -1360,7 +1368,7 @@ impl Engine {
             let mut superseded = rule
                 .exclusive
                 .as_ref()
-                .and_then(|x| best.get(x))
+                .and_then(|x| if silenced { &best } else { &best_told }.get(x))
                 .is_some_and(|b| severity < *b);
             let activity = self.activity_of(rule, &f, &parts);
             let slot = match (&rule.exclusive, &activity) {
@@ -1380,9 +1388,9 @@ impl Engine {
                         continue;
                     }
                     if let Some(a) = self.open.peek(k) {
-                        if a.severity > severity {
+                        if a.severity > severity && (silenced || !a.silenced) {
                             superseded = true;
-                        } else if a.severity < severity {
+                        } else if a.severity < severity && (!silenced || a.silenced) {
                             lower.push(k.clone());
                         }
                     }

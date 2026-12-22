@@ -481,3 +481,87 @@ fn config_with_invalid_suppression_is_rejected_with_location() {
         "{err}"
     );
 }
+
+/// Two rules of one exclusive group.
+const GROUP: &str = r#"
+  - {id: x.high, version: 1, severity: high, exclusive: g, title: h, when: {field: k, eq: 1}}
+  - {id: x.low, version: 1, severity: low, exclusive: g, title: l, when: {field: k, exists: true}}
+"#;
+
+/// A silent mute of the rule `rule`.
+fn quiet_rule(rule: &str, env: &rsh_base::TestEnv) -> MuteSpec {
+    let mut m = mute("quiet", MuteScope::Rules(vec![rule.into()]), 3600, env);
+    m.silent = true;
+    m
+}
+
+/// `(rule, told)` of the alerts opened: not silenced, and counted as notified.
+fn told_of(actions: &[AlertAction]) -> Vec<(String, bool)> {
+    let mut v: Vec<(String, bool)> = actions
+        .iter()
+        .filter_map(|a| match a {
+            AlertAction::Opened { alert, .. } => Some((
+                alert.rule_id.clone(),
+                !alert.silenced && alert.notifications == 1,
+            )),
+            _ => None,
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_silent_mute_of_the_severe_rule_of_a_group_hides_no_other() {
+    let env = env();
+    let mut e = engine(pack(GROUP), env.clone());
+    e.add_mute(quiet_rule("x.high", &env)).unwrap();
+    // Within one event: the muted rule is raised and tells nobody; the other one does.
+    let a = e.process(&ev(&env, json!({"k": 1})));
+    assert_eq!(
+        told_of(&a),
+        vec![("x.high".to_owned(), false), ("x.low".to_owned(), true)],
+        "{a:?}"
+    );
+    assert_eq!(e.stats().superseded, 0);
+    // Across events: the muted alert, open, supersedes nothing that is told.
+    let a = e.process(&ev(&env, json!({"k": 2, "source": {"ip": "192.0.2.9"}})));
+    assert_eq!(told_of(&a), vec![("x.low".to_owned(), true)], "{a:?}");
+    advance(&env, 60);
+    assert!(
+        !e.process(&ev(&env, json!({"k": 1})))
+            .iter()
+            .any(|a| matches!(a, AlertAction::Closed { .. })),
+        "a muted firing closes no alert that was told"
+    );
+    assert_eq!(e.open_alerts().len(), 3);
+}
+
+#[test]
+fn a_silent_mute_of_the_group_leaves_one_alert() {
+    let env = env();
+    let mut e = engine(pack(GROUP), env.clone());
+    let mut m = quiet_rule("x.high", &env);
+    m.scope = MuteScope::Global;
+    e.add_mute(m).unwrap();
+    let a = e.process(&ev(&env, json!({"k": 1})));
+    assert_eq!(told_of(&a), vec![("x.high".to_owned(), false)], "{a:?}");
+    assert!(e.process(&ev(&env, json!({"k": 2}))).is_empty());
+    assert_eq!(e.open_alerts().len(), 1);
+}
+
+#[test]
+fn once_the_mute_is_over_the_severe_rule_supersedes_again() {
+    let env = env();
+    let mut e = engine(pack(GROUP), env.clone());
+    e.add_mute(quiet_rule("x.high", &env)).unwrap();
+    e.process(&ev(&env, json!({"k": 1})));
+    assert_eq!(e.open_alerts().len(), 2);
+    advance(&env, 7200);
+    let a = e.process(&ev(&env, json!({"k": 1})));
+    assert!(
+        a.iter()
+            .any(|a| matches!(a, AlertAction::Closed { alert, .. } if alert.rule_id == "x.low")),
+        "{a:?}"
+    );
+}

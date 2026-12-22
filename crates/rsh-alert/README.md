@@ -239,7 +239,7 @@ goes on to deduplication, the alert it opens or updates carries `silenced: true`
 routed to no destination, neither at once nor in a digest. The mark follows the latest
 firing: once the mute is over, the next firing clears it. A muted firing counts for nothing
 in the notification schedule (`notifications`, `last_notified_at`), so that the mute hides
-only what it matches:
+only what it matches (exclusive groups included, below):
 
 * an alert opened under it has `notifications: 0`, and the first firing no mute covers
   notifies it at once, routed as `opened` (the action is a re-notification);
@@ -281,7 +281,9 @@ rule with `exclusive` records its group and an activity key (the hash of the rul
 while a more severe alert of the group is open for the same activity, the firing is
 superseded (counted, dropped). When it opens or updates an alert, the less severe open
 alerts of the group for that activity close with reason `superseded` and
-`superseded_by: <alert id>`. The default `exploit` group shares its deduplication key
+`superseded_by: <alert id>`. A silently muted alert or firing supersedes and closes muted ones
+only, within one event and across events: the unmuted rule of a group is raised and told
+although a more severe one is muted. The default `exploit` group shares its deduplication key
 (the vulnerability), so a medium "product we run" alert closes when the high "exposed
 assets" alert opens for the same vulnerability.
 
