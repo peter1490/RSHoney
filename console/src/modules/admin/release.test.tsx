@@ -4,19 +4,20 @@
  * "failed".
  */
 
-import { screen, within } from '@testing-library/react';
+import { act, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api';
 import type { ApprovalView, KillSwitch, WhoAmI } from '@/api/schemas';
 import { paths } from '@/app/paths';
-import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
+import { renderApp, TEST_NOW, testRuntime, type TestRuntime } from '@/test/utils';
 
 type Untyped = (...args: unknown[]) => Promise<{ body: unknown }>;
 
 /**
  * An approved release request of mine, and a server that does `outcome` when it is executed:
- * the request and the switch then read as given.
+ * the request and the switch then read as given. It is executed by the page's call, or behind
+ * its back with `executeElsewhere`.
  */
 async function approvedRelease(
   outcome: (
@@ -24,6 +25,8 @@ async function approvedRelease(
     me: string,
   ) => {
     fail?: ApiError;
+    /** The execution is never answered. */
+    hangs?: boolean;
     approval: Partial<ApprovalView>;
     switch: Partial<KillSwitch>;
   },
@@ -42,6 +45,7 @@ async function approvedRelease(
   const served: Untyped = async (...args) => {
     if (args[0] === 'executeApproval') {
       executed = true;
+      if (after.hangs) return new Promise<never>(() => undefined);
       if (after.fail) throw after.fail;
       const read = await call('getApproval', args[1]);
       return { ...read, body: { ...mine, ...after.approval } };
@@ -56,7 +60,13 @@ async function approvedRelease(
   vi.spyOn(runtime.transport, 'call').mockImplementation(
     served as unknown as typeof runtime.transport.call,
   );
-  return { runtime, a: mine };
+  return {
+    runtime,
+    a: mine,
+    executeElsewhere: () => {
+      executed = true;
+    },
+  };
 }
 
 async function execute() {
@@ -67,6 +77,23 @@ async function execute() {
 }
 
 const card = () => screen.findByRole('region', { name: 'The kill switch' });
+
+const releasedByIt = () => screen.queryByRole('alert', { name: /Released by this request/ });
+
+/** A release whose execution is recorded as under way since `since`. */
+const underWay = (since: number) => (request: ApprovalView, me: string) => ({
+  approval: {
+    status: 'executing' as const,
+    effective_status: 'executing' as const,
+    executed_by: me,
+    executed_at: new Date(since).toISOString(),
+  },
+  switch: { state: 'released' as const, release_approval: request.id },
+});
+
+const passes = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+afterEach(() => vi.useRealTimers());
 
 describe('executing a release', () => {
   it('shows what the nodes apply and what the release could not do', async () => {
@@ -129,6 +156,72 @@ describe('executing a release', () => {
     expect(
       await within(region).findByRole('alert', { name: 'Released by this request all the same' }),
     ).toHaveTextContent('This request released the switch');
+  });
+
+  it('raises nothing when the other person executed it while the page was open', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const server = await approvedRelease((request) => ({
+      approval: { status: 'executed', effective_status: 'executed' },
+      switch: { state: 'released', release_approval: request.id },
+    }));
+    renderApp({ path: paths.approval(server.a.id), runtime: server.runtime });
+    const region = await card();
+    expect(region).toHaveTextContent('Still engaged: nothing is released.');
+    server.executeElsewhere();
+    // The switch is polled; the page does not read the request again by itself.
+    await passes(40_000);
+    expect(region).not.toHaveTextContent('Still engaged');
+    expect(releasedByIt()).toBeNull();
+    expect(screen.getByRole('button', { name: 'Execute' })).toHaveAttribute(
+      'title',
+      'Already executed',
+    );
+  });
+
+  it('raises nothing while my own execution is under way', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { runtime, a } = await approvedRelease((request, me) => ({
+      ...underWay(TEST_NOW)(request, me),
+      hangs: true,
+    }));
+    renderApp({ path: paths.approval(a.id), runtime });
+    const region = await card();
+    await execute();
+    await passes(40_000);
+    expect(region).not.toHaveTextContent('Still engaged');
+    expect(releasedByIt()).toBeNull();
+  });
+
+  it('raises it when an execution has been under way for longer than the server allows', async () => {
+    const server = await approvedRelease(underWay(TEST_NOW - 60_000));
+    server.executeElsewhere();
+    renderApp({ path: paths.approval(server.a.id), runtime: server.runtime });
+    const region = await card();
+    expect(
+      await within(region).findByRole('alert', { name: 'Released by this request all the same' }),
+    ).toHaveTextContent('although it is marked executing');
+  });
+
+  it('says why every control waits while an execution has no answer', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { runtime, a } = await approvedRelease(() => ({
+      hangs: true,
+      approval: {},
+      switch: {},
+    }));
+    renderApp({ path: paths.approval(a.id), runtime });
+    await card();
+    await execute();
+    const waiting = await screen.findByRole('status', { name: 'Waiting' });
+    expect(waiting).toHaveTextContent(
+      'Execution sent: nothing else can be done until it is answered.',
+    );
+    const withdraw = screen.getByRole('button', { name: 'Withdraw' });
+    expect(withdraw).toBeDisabled();
+    expect(withdraw).toHaveAttribute('title', waiting.textContent);
+    await passes(36_000);
+    expect(waiting).toHaveTextContent('Execution: no answer after 35 seconds.');
+    expect(waiting).toHaveTextContent('It may still take effect');
   });
 
   it('says a refusal before anything changed is a failure', async () => {

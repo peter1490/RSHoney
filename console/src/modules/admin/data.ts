@@ -53,6 +53,24 @@ export function useApproval(id: string) {
   return useApiQuery('getApproval', id ? { path: { id } } : null);
 }
 
+/**
+ * A request read again now, whatever is cached, and followed until its execution has ended: for
+ * when something else says that it moved on.
+ */
+export function useApprovalAgain(id: string) {
+  return useApiQuery(
+    'getApproval',
+    { path: { id } },
+    {
+      refetchOnMount: 'always',
+      refetchInterval: (query) => {
+        const status = query.state.data?.body.effective_status;
+        return status === 'executed' || status === 'failed' ? false : 5_000;
+      },
+    },
+  );
+}
+
 export function useCreateApproval() {
   const m = useApiMutation('createApproval');
   return { ...m, run: (body: NewApproval) => m.mutateAsync({ body }) };

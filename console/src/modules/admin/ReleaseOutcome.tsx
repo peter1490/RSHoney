@@ -18,10 +18,40 @@ import {
   useOutOfDate,
   Verdict,
 } from '@/investigation';
+import { useApprovalAgain } from './data';
 import { APPROVAL_STATUS_LABEL, styles } from './ui';
 
 /** The object of a release request that publishes past what restored nodes hold. */
 const GENERATION = 'generation';
+
+/** The API gives up on a request after this long (its default request timeout). */
+const EXECUTION_LIMIT_MS = 30_000;
+
+/**
+ * The switch says that request `id` released it, while the request on screen does not say
+ * "executed". Usually the request is just old: it was read before someone executed it, or its
+ * answer is on the way. So it is read again, and only what that read says is called a stop.
+ */
+function StoppedExecution({ id }: { id: string }) {
+  const now = useNowTicking();
+  const q = useApprovalAgain(id);
+  const a = q.data;
+  if (!q.isFetchedAfterMount || q.isError || !a) return null;
+  const stopped =
+    a.effective_status === 'failed' ||
+    (a.effective_status === 'executing' &&
+      now - Date.parse(a.executed_at ?? '') > EXECUTION_LIMIT_MS);
+  if (!stopped) return null;
+  return (
+    <Banner tone="danger" label="Released by this request all the same">
+      <span>
+        <strong>This request released the switch</strong>, although it is marked{' '}
+        {APPROVAL_STATUS_LABEL[a.effective_status].toLowerCase()}: the execution stopped after the
+        release was recorded.
+      </span>
+    </Banner>
+  );
+}
 
 export function ReleaseOutcome({ a }: { a: ApprovalView }) {
   const location = useLocation();
@@ -62,15 +92,9 @@ export function ReleaseOutcome({ a }: { a: ApprovalView }) {
         )
       ) : (
         <div className={styles.stack}>
-          {asOf && <StaleWarning at={asOf} reason={q.error?.message} />}
+          {typeof asOf === 'number' && <StaleWarning at={asOf} reason={q.error?.message} />}
           {k.release_approval === a.id && a.effective_status !== 'executed' && (
-            <Banner tone="danger" label="Released by this request all the same">
-              <span>
-                <strong>This request released the switch</strong>, although it is marked{' '}
-                {APPROVAL_STATUS_LABEL[a.effective_status].toLowerCase()}: the execution stopped
-                after the release was recorded.
-              </span>
-            </Banner>
+            <StoppedExecution id={a.id} />
           )}
           {k.state === 'engaged' && (
             <p className={styles.muted}>Still engaged: nothing is released.</p>
