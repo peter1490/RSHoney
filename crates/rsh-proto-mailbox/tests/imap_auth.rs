@@ -116,10 +116,12 @@ async fn plain_requires_sasl_ir_for_an_initial_response() {
         done.await.unwrap().authenticated_as.as_deref(),
         Some("alice")
     );
+    let creds = credentials(&rig);
+    assert_eq!(creds.len(), 2, "the refused attempt is recorded too");
     assert_eq!(
-        credentials(&rig).len(),
-        1,
-        "the refused IR never reached the policy"
+        creds[0].1,
+        AuthDecision::Reject,
+        "without asking the policy"
     );
 }
 

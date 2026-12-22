@@ -125,7 +125,8 @@ async fn kestrel_conversation_is_byte_exact() {
     assert_eq!(summary.end_reason, EndReason::Quit);
     assert_eq!(summary.authenticated_as.as_deref(), Some("alice"));
     assert_eq!(summary.user.as_deref(), Some("alice"));
-    assert_eq!(summary.credentials, 1);
+    // The login, and two passwords refused without a check (before USER, and once logged in).
+    assert_eq!(summary.credentials, 3);
     assert!(!summary.anonymous);
 
     let kinds = probes.kinds();

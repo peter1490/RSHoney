@@ -1002,6 +1002,54 @@ pub(crate) fn header_date_days(v: &[u8]) -> Option<i64> {
     Some(days_from_civil(year, month, day))
 }
 
+/// Seconds since the epoch (UTC) of an RFC 5322 `Date:` value. An unreadable time counts as
+/// 00:00:00 and an unreadable zone as UTC (RFC 5256 §2.2); `None` without a date.
+pub(crate) fn header_date_unix(v: &[u8]) -> Option<i64> {
+    let day = header_date_days(v)?;
+    let s = strip_comments(&unfold(v));
+    let s = String::from_utf8_lossy(&s).into_owned();
+    let mut rest = s.split_whitespace().skip_while(|w| !w.contains(':'));
+    let time = rest.next().and_then(|t| {
+        let mut p = t.split(':').map(|x| x.parse::<u32>().ok());
+        let hour = p.next()??;
+        let minute = p.next()??;
+        let second = match p.next() {
+            Some(x) => x?,
+            None => 0,
+        };
+        // 60 is a leap second.
+        (hour < 24 && minute < 60 && second <= 60)
+            .then(|| i64::from(hour * 3600 + minute * 60 + second))
+    });
+    let zone = rest.next().and_then(zone_offset).unwrap_or(0);
+    let local = day.checked_mul(86_400)?.checked_add(time.unwrap_or(0))?;
+    local.checked_sub(if time.is_some() { zone } else { 0 })
+}
+
+/// Seconds east of UTC of `+hhmm`, `-hhmm` or one of the RFC 5322 §4.3 zone names.
+fn zone_offset(z: &str) -> Option<i64> {
+    let digits = |d: &str| {
+        let n: i64 = d.parse().ok().filter(|_| d.len() == 4)?;
+        (n >= 0 && n % 100 < 60).then_some((n / 100) * 3600 + (n % 100) * 60)
+    };
+    if let Some(d) = z.strip_prefix('+') {
+        return digits(d);
+    }
+    if let Some(d) = z.strip_prefix('-') {
+        return digits(d).map(|o| -o);
+    }
+    let hours = match z.to_ascii_uppercase().as_str() {
+        "UT" | "GMT" => 0,
+        "EDT" => -4,
+        "EST" | "CDT" => -5,
+        "CST" | "MDT" => -6,
+        "MST" | "PDT" => -7,
+        "PST" => -8,
+        _ => return None,
+    };
+    Some(hours * 3600)
+}
+
 /// Case-insensitive (ASCII) substring test.
 pub(crate) fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {

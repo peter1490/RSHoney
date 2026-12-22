@@ -1,6 +1,7 @@
 //! The SMTP command state machine.
 
 use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,9 +22,9 @@ use crate::handler::SmtpHandler;
 use crate::persona::{
     AuthCheck, BareLfPolicy, BdatCheck, DataCheck, EndOfData, ErrorCount, ErrorEnforce, EtrnCheck,
     FinalToken, FlushPolicy, ForbiddenCommands, HeloCharset, HeloValidation, MailCheck,
-    MechanismKind, OverLongLine, OversizeAction, ProxyCheck, RcptCheck, SizeCount, SmtpPersona,
-    SoftDelayScope, StartTlsCheck, StartTlsPipelined, SyntaxRules, VerifyBehaviour,
-    ViolationAction,
+    MechanismKind, OverLongLine, OversizeAction, ProxyCheck, ProxyCommandConfig, ProxyForm,
+    ProxyValue, RcptCheck, SizeCount, SmtpPersona, SoftDelayScope, StartTlsCheck,
+    StartTlsPipelined, SyntaxRules, VerifyBehaviour, ViolationAction, XclientEffects,
 };
 use crate::policy::{QueryPurpose, RecipientDecision, RecipientQuery};
 use crate::reply::{EnhancedPlacement, Reply};
@@ -62,6 +63,7 @@ struct Extra<'a> {
     mechanism: Option<&'a str>,
     challenge: Option<&'a str>,
     param: Option<&'a str>,
+    value: Option<&'a str>,
     address: Option<&'a str>,
     domain: Option<&'a str>,
     notify: Option<&'a str>,
@@ -71,6 +73,136 @@ struct Extra<'a> {
 struct Helo {
     name: String,
     esmtp: bool,
+}
+
+/// Why an XCLIENT or XFORWARD line was refused.
+struct ProxyRefusal<'a> {
+    reply: &'a Reply,
+    name: Option<String>,
+    value: Option<String>,
+}
+
+/// The attributes of an XCLIENT or XFORWARD line, or the first thing wrong with it.
+fn proxy_attributes<'a>(
+    c: &'a ProxyCommandConfig,
+    arg: &[u8],
+) -> Result<Vec<MailParam>, ProxyRefusal<'a>> {
+    let refuse = |reply: &'a Reply, name: Option<&str>, value: Option<&str>| ProxyRefusal {
+        reply,
+        name: name.map(str::to_owned),
+        value: value.map(str::to_owned),
+    };
+    let unknown = c.bad_attribute.as_ref().unwrap_or(&c.syntax);
+    let not_a_pair = c.not_a_pair.as_ref().unwrap_or(unknown);
+    let mut attrs: Vec<MailParam> = Vec::new();
+    for tok in arg
+        .split(|&b| b == b' ' || b == b'\t')
+        .filter(|t| !t.is_empty())
+    {
+        if attrs.len() >= MAX_PROXY_ATTRS {
+            return Err(refuse(&c.syntax, None, None));
+        }
+        let Some(eq) = tok.iter().position(|&b| b == b'=') else {
+            return Err(refuse(not_a_pair, None, None));
+        };
+        let (name, value) = tok.split_at(eq);
+        let value = value.get(1..).unwrap_or(&[]);
+        if c.require_value && value.is_empty() {
+            return Err(refuse(not_a_pair, None, None));
+        }
+        // With a list of attributes anything else is simply an unknown name.
+        if c.attributes.is_empty()
+            && (name.is_empty()
+                || !name
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_'))
+        {
+            return Err(refuse(not_a_pair, None, None));
+        }
+        if c.max_value_length.is_some_and(|max| value.len() > max) {
+            let reply = c
+                .value_too_long
+                .as_ref()
+                .or(c.bad_value.as_ref())
+                .unwrap_or(&c.syntax);
+            return Err(refuse(reply, None, None));
+        }
+        let sent = String::from_utf8_lossy(name).into_owned();
+        let name = sent.to_ascii_uppercase();
+        if !c.attributes.is_empty() && !c.attributes.contains(&name) {
+            return Err(refuse(unknown, Some(&sent), None));
+        }
+        let raw = String::from_utf8_lossy(value).into_owned();
+        let value = command::xtext_decode(&raw).unwrap_or(raw);
+        if let Some(rule) = c.values.get(&name)
+            && !proxy_value_ok(rule, &value)
+        {
+            let reply = c.bad_value.as_ref().unwrap_or(&c.syntax);
+            return Err(refuse(reply, Some(&name), Some(&value)));
+        }
+        attrs.retain(|a| a.keyword != name);
+        attrs.push(MailParam {
+            keyword: name,
+            value: Some(value),
+        });
+    }
+    Ok(attrs)
+}
+
+/// Keeps one entry per attribute, the latest claim.
+fn merge_attributes(kept: &mut Vec<MailParam>, new: Vec<MailParam>) {
+    for a in new {
+        kept.retain(|x| x.keyword != a.keyword);
+        if kept.len() < MAX_PROXY_ATTRS {
+            kept.push(a);
+        }
+    }
+}
+
+/// The address an `ADDR` value names: dotted IPv4, or `IPV6:` and an IPv6 address.
+fn claimed_ip(value: &str) -> Option<IpAddr> {
+    match value.split_at_checked(5) {
+        Some((tag, rest)) if tag.eq_ignore_ascii_case("IPV6:") => {
+            rest.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
+        }
+        _ => value.parse::<Ipv4Addr>().ok().map(IpAddr::V4),
+    }
+}
+
+fn proxy_value_ok(rule: &ProxyValue, value: &str) -> bool {
+    if rule.words.iter().any(|w| w.eq_ignore_ascii_case(value)) {
+        return true;
+    }
+    if rule.max_length.is_some_and(|max| value.len() > max) {
+        return false;
+    }
+    match rule.form {
+        None => false,
+        Some(ProxyForm::Ipv4) => value.parse::<Ipv4Addr>().is_ok(),
+        Some(ProxyForm::Ip) => claimed_ip(value).is_some(),
+        Some(ProxyForm::Number) => !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+        Some(ProxyForm::Hostname) => is_hostname(value),
+    }
+}
+
+fn is_hostname(value: &str) -> bool {
+    !value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && value.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+/// Whether an EHLO keyword line is the one for `keyword`.
+fn first_word_is(line: &Template, keyword: &str) -> bool {
+    line.source()
+        .split(|c: char| c.is_whitespace() || c == '=')
+        .find(|w| !w.is_empty())
+        .is_some_and(|w| w.eq_ignore_ascii_case(keyword))
 }
 
 /// Capabilities derived from one EHLO keyword list.
@@ -274,6 +406,8 @@ pub(crate) struct Session {
     messages: u32,
     errors: u32,
     error_limit_pending: bool,
+    /// The line being read was cut at `limits.command_line_split`.
+    split_line: bool,
     commands: u32,
     credentials: u32,
     replies_this_cmd: Vec<u16>,
@@ -281,8 +415,14 @@ pub(crate) struct Session {
     /// A refused BDAT chunk left a failed transfer (`data.bdat_discarded`).
     bdat_failed: bool,
     junk: u32,
+    /// What XCLIENT has claimed so far, one entry per attribute.
     xclient: Vec<MailParam>,
     xforward: Vec<MailParam>,
+    /// The `ADDR` an XCLIENT claimed, where the persona lets claims act. `Some(None)`: the
+    /// claim says the address is unknown.
+    claimed_address: Option<Option<IpAddr>>,
+    /// The `LOGIN` of the latest XCLIENT, where the persona counts it as authentication.
+    xclient_login: Option<String>,
 }
 
 impl Session {
@@ -300,14 +440,15 @@ impl Session {
             Caps::from_list(k.for_state(false, true)),
             Caps::from_list(k.for_state(true, true)),
         ];
+        let deadline = Instant::now() + Duration::from_secs(persona.limits.max_session_secs);
         let stream = Stream::new(
             io,
             handler.clone(),
             persona.limits.max_session_input_bytes,
             Duration::from_secs(persona.limits.write_timeout_secs),
+            deadline,
         );
         let start = env.monotonic();
-        let deadline = Instant::now() + Duration::from_secs(persona.limits.max_session_secs);
         let tls = conn.tls.clone();
         Self {
             conn,
@@ -326,6 +467,7 @@ impl Session {
             messages: 0,
             errors: 0,
             error_limit_pending: false,
+            split_line: false,
             commands: 0,
             credentials: 0,
             replies_this_cmd: Vec::new(),
@@ -334,6 +476,8 @@ impl Session {
             junk: 0,
             xclient: Vec::new(),
             xforward: Vec::new(),
+            claimed_address: None,
+            xclient_login: None,
         }
     }
 
@@ -382,10 +526,15 @@ impl Session {
         } else {
             g.early_talker_window_ms
         };
-        if window > 0 {
+        if window > 0 || g.early_talker_pending_check {
             let delay = Duration::from_millis(window);
             let started = Instant::now();
-            match self.stream.fill(delay).await {
+            let arrived = if window > 0 {
+                self.stream.fill(delay).await
+            } else {
+                self.stream.fill_arrived().await
+            };
+            match arrived {
                 Ok(()) => {
                     let raw = self.stream.excerpt();
                     self.anomaly(
@@ -420,13 +569,15 @@ impl Session {
         };
         let line = match self
             .stream
-            .read_line(p.limits.command_line_max, timeout, p.syntax.line_ending)
+            .read_line(
+                p.limits.command_line_max,
+                timeout,
+                p.syntax.line_ending,
+                p.limits.command_line_split.map(|s| s.bytes),
+            )
             .await
         {
             Ok(l) => l,
-            Err(StreamError::Timeout) if Instant::now() >= self.deadline => {
-                return self.session_limit().await;
-            }
             Err(e) => return self.read_failure(e, "command").await,
         };
         self.commands = self.commands.saturating_add(1);
@@ -446,10 +597,21 @@ impl Session {
                 (verb.clone(), redacted)
             }
         };
-        let flow = self.handle_line(&line, content, parsed).await;
+        let credentials = self.credentials;
+        let mut flow = self.handle_line(&line, content, parsed).await;
+        // The last piece of a split line may end the connection.
+        self.split_line |= line.more;
+        if !line.more
+            && std::mem::take(&mut self.split_line)
+            && p.limits.command_line_split.is_some_and(|s| s.close_after)
+            && matches!(flow, Flow::Continue)
+        {
+            flow = Flow::Close(EndReason::PolicyClose);
+        }
         let (raw, redacted) = match redacted_raw {
-            Some(r) => (r, true),
-            None => (line.content.clone(), false),
+            // Hidden only when a credential event has it.
+            Some(r) if self.credentials > credentials || self.refused_auth(content) => (r, true),
+            _ => (line.content.clone(), false),
         };
         let replies = std::mem::take(&mut self.replies_this_cmd);
         self.emit(SmtpEventKind::Command {
@@ -513,7 +675,8 @@ impl Session {
             _ => ("", false),
         };
         let pipe = &p.pipelining;
-        if self.stream.buffered() > 0
+        // The rest of a split line is input waiting, buffered yet or not.
+        if (self.stream.buffered() > 0 || line.more)
             && verb != "STARTTLS"
             && !pipe.exempt.iter().any(|v| v == verb)
             && (known || pipe.check_unknown_commands)
@@ -709,11 +872,13 @@ impl Session {
         let p = &self.persona;
         let mut text = Vec::with_capacity(8);
         text.push(p.ehlo.first_line.clone());
+        let withdrawn = self.xclient_withdrawn();
         text.extend(
             p.ehlo
                 .keywords
                 .for_state(self.tls.is_some(), self.auth.is_some())
                 .iter()
+                .filter(|t| !(withdrawn && first_word_is(t, "XCLIENT")))
                 .cloned(),
         );
         Reply {
@@ -747,8 +912,9 @@ impl Session {
                     .max_messages
                     .filter(|max| self.messages >= *max)
                     .map(|_| p.mail.too_many_messages.as_ref().unwrap_or(&p.mail.nested)),
-                MailCheck::AuthRequired => (p.auth.required_for_mail && self.auth.is_none())
-                    .then_some(&p.mail.auth_required),
+                MailCheck::AuthRequired => (p.auth.required_for_mail
+                    && self.decision_login().is_none())
+                .then_some(&p.mail.auth_required),
                 MailCheck::Syntax => parsed.as_ref().err().map(|e| match e {
                     PathError::Address => p.mail.address_syntax.as_ref().unwrap_or(&p.mail.syntax),
                     PathError::Command | PathError::Params => &p.mail.syntax,
@@ -986,7 +1152,10 @@ impl Session {
                 persona: &p,
                 address: &shown,
                 sender: Some(&sender),
-                authenticated_as: self.auth.as_deref(),
+                authenticated_as: self.decision_login(),
+                client_address: self.client_address(),
+                xclient: &self.xclient,
+                xforward: &self.xforward,
                 purpose: QueryPurpose::Rcpt,
             })
             .await;
@@ -1560,7 +1729,10 @@ impl Session {
                 persona: &p,
                 address: &addr,
                 sender: None,
-                authenticated_as: self.auth.as_deref(),
+                authenticated_as: self.decision_login(),
+                client_address: self.client_address(),
+                xclient: &self.xclient,
+                xforward: &self.xforward,
                 purpose,
             })
             .await;
@@ -1746,6 +1918,34 @@ impl Session {
         }
     }
 
+    /// Records the credential in the initial response of an AUTH command that was refused
+    /// without reading it; `false` when there is none.
+    fn refused_auth(&mut self, line: &[u8]) -> bool {
+        let mut words = line
+            .split(|b| matches!(b, b' ' | b'\t'))
+            .filter(|w| !w.is_empty())
+            .skip(1);
+        let (Some(mech), Some(response)) = (words.next(), words.next()) else {
+            return false;
+        };
+        let mech = String::from_utf8_lossy(mech).to_ascii_uppercase();
+        let Some((username, secret)) = auth::decode_b64(response)
+            .ok()
+            .and_then(|r| auth::carried_secret(&mech, &r))
+        else {
+            return false;
+        };
+        let credential = CapturedCredential {
+            mechanism: mech.to_ascii_lowercase(),
+            username,
+            domain: None,
+            workstation: self.helo.as_ref().map(|h| h.name.clone()),
+            secret: auth::secret_from_bytes(secret),
+        };
+        self.record_credential(credential, None, AuthDecision::Reject);
+        true
+    }
+
     /// The reply refusing `mech` (not offered, not served, or an initial response where the
     /// persona forbids one), if any.
     fn mechanism_refusal(&self, mech: &str, caps: &Caps, has_initial: bool) -> Option<&Reply> {
@@ -1875,6 +2075,52 @@ impl Session {
             .await
     }
 
+    /// The client address decisions are made on: the peer, unless XCLIENT claimed another.
+    fn client_address(&self) -> Option<IpAddr> {
+        self.claimed_address
+            .unwrap_or_else(|| Some(self.conn.peer.ip()))
+    }
+
+    /// Who the client counts as: the AUTH principal, or else a login claimed by XCLIENT.
+    fn decision_login(&self) -> Option<&str> {
+        self.auth.as_deref().or(self.xclient_login.as_deref())
+    }
+
+    /// The claimed address has taken the client out of the networks allowed to send XCLIENT.
+    fn xclient_withdrawn(&self) -> bool {
+        let Some(claimed) = self.claimed_address else {
+            return false;
+        };
+        let networks = self
+            .persona
+            .xclient
+            .as_ref()
+            .and_then(|c| c.effects.as_ref())
+            .map_or(&[][..], |e| e.authorized_networks.as_slice());
+        !networks.is_empty() && !claimed.is_some_and(|ip| networks.iter().any(|n| n.contains(&ip)))
+    }
+
+    /// Lets accepted XCLIENT claims act on later decisions, as far as the persona says.
+    fn apply_xclient(&mut self, effects: &XclientEffects, attrs: &[MailParam]) {
+        let get = |name: &str| {
+            attrs
+                .iter()
+                .find(|a| a.keyword == name)
+                .and_then(|a| a.value.as_deref())
+        };
+        if let Some(addr) = get("ADDR") {
+            self.claimed_address = Some(claimed_ip(addr));
+        }
+        // A login lasts until the next XCLIENT, unlike the client attributes.
+        self.xclient_login = get("LOGIN")
+            .filter(|v| {
+                effects.login_authenticates
+                    && !v.is_empty()
+                    && !v.eq_ignore_ascii_case("[UNAVAILABLE]")
+            })
+            .map(|v| v.chars().take(MAX_DETAIL_CHARS).collect());
+    }
+
     /// XCLIENT (`xclient`) or XFORWARD. The claimed attributes are reported and, when the
     /// persona accepts them, recorded for the envelope; the connection itself is unchanged.
     async fn cmd_proxy(&mut self, args: &[u8], line: &Line, xclient: bool) -> Flow {
@@ -1902,49 +2148,28 @@ impl Session {
             };
             self.anomaly(kind, detail, Some(&line.content));
         }
+        let authorized = c.allowed && !(xclient && self.xclient_withdrawn());
         for check in &p.check_order.proxy {
             let refusal = match check {
                 ProxyCheck::InTransaction => self.tx.is_some().then_some(&c.in_transaction),
                 ProxyCheck::Syntax => arg.is_empty().then_some(&c.syntax),
-                ProxyCheck::Authorization => (!c.allowed).then_some(&c.unauthorized),
+                ProxyCheck::Authorization => (!authorized).then_some(&c.unauthorized),
             };
             if let Some(r) = refusal {
                 return self.send(r, &Extra::default()).await;
             }
         }
-        let mut attrs: Vec<MailParam> = Vec::new();
-        for tok in arg
-            .split(|&b| b == b' ' || b == b'\t')
-            .filter(|t| !t.is_empty())
-        {
-            let bad = c.bad_attribute.as_ref().unwrap_or(&c.syntax);
-            if attrs.len() >= MAX_PROXY_ATTRS {
-                return self.send(&c.syntax, &Extra::default()).await;
+        let attrs = match proxy_attributes(c, arg) {
+            Ok(attrs) => attrs,
+            Err(e) => {
+                let extra = Extra {
+                    param: e.name.as_deref(),
+                    value: e.value.as_deref(),
+                    ..Extra::default()
+                };
+                return self.send(e.reply, &extra).await;
             }
-            let Some(eq) = tok.iter().position(|&b| b == b'=') else {
-                return self.send(bad, &Extra::default()).await;
-            };
-            let (name, value) = tok.split_at(eq);
-            let value = value.get(1..).unwrap_or(&[]);
-            if name.is_empty()
-                || !name
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
-            {
-                return self.send(bad, &Extra::default()).await;
-            }
-            let name = String::from_utf8_lossy(name).to_ascii_uppercase();
-            if !c.attributes.is_empty() && !c.attributes.contains(&name) {
-                return self.send(bad, &Extra::default()).await;
-            }
-            let raw = String::from_utf8_lossy(value).into_owned();
-            let value = command::xtext_decode(&raw).unwrap_or(raw);
-            attrs.retain(|a| a.keyword != name);
-            attrs.push(MailParam {
-                keyword: name,
-                value: Some(value),
-            });
-        }
+        };
         let names = attrs
             .iter()
             .map(|a| a.keyword.as_str())
@@ -1954,14 +2179,12 @@ impl Session {
         if xclient {
             self.abort_transaction().await;
             self.helo = None;
-            self.xclient = attrs;
-        } else {
-            for a in attrs {
-                self.xforward.retain(|x| x.keyword != a.keyword);
-                if self.xforward.len() < MAX_PROXY_ATTRS {
-                    self.xforward.push(a);
-                }
+            if let Some(effects) = &c.effects {
+                self.apply_xclient(effects, &attrs);
             }
+            merge_attributes(&mut self.xclient, attrs);
+        } else {
+            merge_attributes(&mut self.xforward, attrs);
         }
         self.send(&c.ok, &Extra::default()).await
     }
@@ -1986,7 +2209,7 @@ impl Session {
         };
         let line = match self
             .stream
-            .read_line(p.limits.auth_line_max, timeout, p.syntax.line_ending)
+            .read_line(p.limits.auth_line_max, timeout, p.syntax.line_ending, None)
             .await
         {
             Ok(l) => l,
@@ -2001,7 +2224,11 @@ impl Session {
             self.anomaly(
                 AnomalyKind::OverLongLine,
                 format!("SASL line of {} bytes", line.length),
-                None,
+                Some(
+                    line.content
+                        .get(..line.content.len().min(EXCERPT))
+                        .unwrap_or(&[]),
+                ),
             );
             return Sasl::Stop(self.send(&p.auth.bad_base64, &extra).await);
         }
@@ -2344,6 +2571,7 @@ impl Session {
         c.mechanism = extra.mechanism;
         c.challenge = extra.challenge;
         c.param = extra.param;
+        c.value = extra.value;
         c.address = extra.address;
         c.domain = extra.domain;
         c.notify = extra.notify;
@@ -2504,6 +2732,7 @@ impl Session {
     async fn read_failure(&mut self, e: StreamError, state: &str) -> Flow {
         let p = self.persona.clone();
         match e {
+            StreamError::Timeout if Instant::now() >= self.deadline => self.session_limit().await,
             StreamError::Timeout => {
                 let reason = EndReason::Timeout {
                     state: state.into(),

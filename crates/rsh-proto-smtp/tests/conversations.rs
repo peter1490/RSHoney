@@ -653,6 +653,84 @@ async fn early_talker_is_rejected_before_banner() {
     }
 }
 
+/// A persona which looks once for pending input, without waiting.
+fn pending_check() -> rsh_proto_smtp::SmtpPersona {
+    let mut p = postfix();
+    p.greeting.delay_ms = 0;
+    p.greeting.early_talker_window_ms = 0;
+    p.greeting.early_talker_pending_check = true;
+    p
+}
+
+#[tokio::test(start_paused = true)]
+async fn input_already_pending_is_seen_without_waiting() {
+    let t0 = tokio::time::Instant::now();
+    let mut h = start(pending_check());
+    h.client.send("EHLO eager.test\r\n").await;
+    h.client
+        .expect("554 5.5.1 Error: SMTP protocol synchronization\r\n")
+        .await;
+    h.client.expect_closed().await;
+    let (summary, _, _) = h.finish().await;
+    assert_eq!(summary.end_reason, EndReason::PolicyClose);
+
+    // Nothing pending: the banner comes at once, and the session goes on as usual.
+    let mut h = start(pending_check());
+    h.client.expect(POSTFIX_BANNER).await;
+    h.client.send("QUIT\r\n").await;
+    h.client.expect("221 2.0.0 Bye\r\n").await;
+    assert_eq!(t0.elapsed(), Duration::ZERO);
+}
+
+/// The same over TCP, where the runtime learns of readiness from the kernel.
+async fn greeting_over_tcp(sent_before_accept: &str) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    client
+        .write_all(sent_before_accept.as_bytes())
+        .await
+        .unwrap();
+    // Real time, so that the bytes are in the server's receive buffer.
+    std::thread::sleep(Duration::from_millis(20));
+    let (stream, _) = listener.accept().await.unwrap();
+    let services = rsh_proto_smtp::SmtpServices::new(std::sync::Arc::new(
+        rsh_proto_smtp::MemorySink::new(1024),
+    ));
+    let server = tokio::spawn(rsh_proto_smtp::serve_connection(
+        stream,
+        rsh_base::ConnInfo::for_test(),
+        std::sync::Arc::new(pending_check()),
+        std::sync::Arc::new(services),
+        std::sync::Arc::new(rsh_base::TestEnv::default()),
+    ));
+    let mut first = [0u8; 512];
+    let n = client.read(&mut first).await.unwrap();
+    drop(client);
+    server.await.unwrap().unwrap();
+    String::from_utf8_lossy(&first[..n]).into_owned()
+}
+
+#[tokio::test]
+async fn pending_input_is_seen_on_a_socket() {
+    for _ in 0..10 {
+        let first = greeting_over_tcp("EHLO eager.test\r\n").await;
+        assert!(first.starts_with("554 "), "{first}");
+        assert!(greeting_over_tcp("").await.starts_with("220 "));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_input_is_seen_on_a_socket_by_a_threaded_runtime() {
+    for _ in 0..10 {
+        let first = greeting_over_tcp("EHLO eager.test\r\n").await;
+        assert!(first.starts_with("554 "), "{first}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn patient_client_gets_delayed_banner() {
     let mut p = postfix();

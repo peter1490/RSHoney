@@ -117,14 +117,56 @@ struct Session {
     stats: Stats,
     cur: CurCmd,
     pending_end: Option<EndReason>,
+    /// The last name USER gave, whatever the answer was.
+    last_user: Option<String>,
     /// Identity of this session as a maildrop lock holder.
     lock_holder: u64,
-    /// The maildrop lock is held for `principal`.
-    locked: bool,
+    /// The maildrop lock, while this session holds it.
+    lock: Option<MaildropLock>,
 }
 
 /// Lock-holder identities, unique within the process.
 static NEXT_LOCK_HOLDER: AtomicU64 = AtomicU64::new(1);
+
+/// A held maildrop lock. It is released even when the session's future is dropped, so a caller
+/// that cancels a connection never leaves the maildrop locked.
+struct MaildropLock {
+    handler: Arc<dyn MailboxHandler>,
+    principal: String,
+    holder: u64,
+    released: bool,
+}
+
+impl MaildropLock {
+    async fn release(mut self) {
+        self.handler
+            .mail_store()
+            .unlock_maildrop(&self.principal, self.holder)
+            .await;
+        self.released = true;
+    }
+}
+
+impl Drop for MaildropLock {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let (handler, principal, holder) = (
+            Arc::clone(&self.handler),
+            std::mem::take(&mut self.principal),
+            self.holder,
+        );
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                handler
+                    .mail_store()
+                    .unlock_maildrop(&principal, holder)
+                    .await;
+            });
+        }
+    }
+}
 
 fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
@@ -178,14 +220,15 @@ impl Session {
         env: Arc<dyn Env>,
     ) -> Self {
         let l = &p.limits.session;
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(l.max_secs);
         let stream = Stream::new(
             io,
             Arc::clone(&handler),
             l.max_input_bytes,
             Duration::from_secs(l.write_timeout_secs),
+            deadline,
         );
-        let started = Instant::now();
-        let deadline = started + Duration::from_secs(l.max_secs);
         Self {
             p,
             handler,
@@ -206,8 +249,15 @@ impl Session {
             stats: Stats::default(),
             cur: CurCmd::default(),
             pending_end: None,
+            last_user: None,
             lock_holder: NEXT_LOCK_HOLDER.fetch_add(1, Ordering::Relaxed),
-            locked: false,
+            lock: None,
+        }
+    }
+
+    async fn release_lock(&mut self) {
+        if let Some(lock) = self.lock.take() {
+            lock.release().await;
         }
     }
 
@@ -220,16 +270,7 @@ impl Session {
             Err(End(r)) => r,
         };
         self.stream.close().await;
-        if self.locked
-            && let Some(principal) = &self.principal
-        {
-            let handler = Arc::clone(&self.handler);
-            handler
-                .mail_store()
-                .unlock_maildrop(principal, self.lock_holder)
-                .await;
-            self.locked = false;
-        }
+        self.release_lock().await;
         let profile = std::mem::take(&mut self.profile);
         self.event(MailboxEventKind::ClientProfile(profile));
         self.event(MailboxEventKind::SessionEnd(reason.clone()));
@@ -429,7 +470,9 @@ impl Session {
                     let _ = self.stream.queue(&b).await;
                 }
                 let _ = self.stream.flush().await;
-                End(if deadline {
+                // The limit may have come in the middle of a line, after the state timer was
+                // chosen.
+                End(if deadline || Instant::now() >= self.deadline {
                     EndReason::SessionLimit
                 } else {
                     EndReason::Timeout {
@@ -524,11 +567,46 @@ impl Session {
                 self.emit_command(&line.content, false);
                 continue;
             }
+            let credentials = self.stats.credentials;
             let res = self.execute(&line.content).await;
-            let redact = matches!(self.cur.verb.as_str(), "PASS" | "AUTH" | "APOP");
+            // Hidden only when a credential event has it.
+            let redact = matches!(self.cur.verb.as_str(), "PASS" | "AUTH" | "APOP")
+                && (self.stats.credentials > credentials || self.refused_credential(&line.content));
             self.emit_command(&line.content, redact);
             res?;
         }
+    }
+
+    /// Records the credential of a PASS or AUTH that was refused without reading it (no USER,
+    /// mechanism not offered, TLS required); `false` when there is none.
+    fn refused_credential(&mut self, line: &[u8]) -> bool {
+        let mut words = line.splitn(2, |&b| b == b' ').skip(1);
+        let rest = words.next().unwrap_or_default();
+        let credential = if self.cur.verb == "PASS" && !rest.is_empty() {
+            CapturedCredential {
+                mechanism: "pop3-user".into(),
+                username: self.last_user.clone(),
+                domain: None,
+                workstation: None,
+                secret: sasl::secret_from_bytes(rest.to_vec()),
+            }
+        } else if self.cur.verb == "AUTH" {
+            let mut args = rest.split(|&b| b == b' ').filter(|a| !a.is_empty());
+            let (Some(mech), Some(ir)) = (args.next(), args.next()) else {
+                return false;
+            };
+            let Some(c) = sasl::decode_b64(ir)
+                .ok()
+                .and_then(|r| sasl::carried_credential(&lossy(mech).to_ascii_uppercase(), &r))
+            else {
+                return false;
+            };
+            c
+        } else {
+            return false;
+        };
+        self.record_credential(credential, None, AuthDecision::Reject);
+        true
     }
 
     fn emit_command(&mut self, line: &[u8], redact: bool) {
@@ -817,6 +895,7 @@ impl Session {
                 Err(_) => Vec::new(),
             };
             if gone.is_empty() {
+                self.release_lock().await;
                 self.ok(&p.errors.server_failure, Values::default()).await?;
                 self.flush().await?;
                 return Err(End(EndReason::Logout));
@@ -826,6 +905,7 @@ impl Session {
                 uids: uid_ranges(&gone, 64),
             });
         }
+        self.release_lock().await;
         let (count, size) = match &self.state {
             State::Transaction(m) => m.totals(),
             State::Authorization { .. } => (0, 0),
@@ -915,6 +995,7 @@ impl Session {
             return self.err(&p.errors.syntax_error, Values::default()).await;
         };
         let user = lossy(name);
+        self.last_user = Some(user.clone());
         if !self.capa_has("USER") {
             return self
                 .err(
@@ -990,15 +1071,17 @@ impl Session {
                         self.state = State::Authorization { user: None };
                         return self.err(locked, v).await;
                     }
-                    self.locked = true;
+                    self.lock = Some(MaildropLock {
+                        handler: Arc::clone(&self.handler),
+                        principal: principal.clone(),
+                        holder: self.lock_holder,
+                        released: false,
+                    });
                 }
                 let snap = match store.open(&principal, MAILDROP, true).await {
                     Ok(s) => s,
                     Err(_) => {
-                        if self.locked {
-                            store.unlock_maildrop(&principal, self.lock_holder).await;
-                            self.locked = false;
-                        }
+                        self.release_lock().await;
                         return self.err(&p.errors.server_failure, v).await;
                     }
                 };
@@ -1152,7 +1235,7 @@ impl Session {
                         self.anomaly(
                             AnomalyKind::MalformedSasl,
                             "initial response is not base64",
-                            None,
+                            Some(ir),
                         );
                         return self.err(&p.auth.bad_base64, mv).await;
                     }
@@ -1206,6 +1289,9 @@ impl Session {
             } => {
                 let user = credential.username.clone().unwrap_or_default();
                 self.record_credential(credential, authzid, decision.clone());
+                if let Some(r) = self.pending_end.take() {
+                    return Err(End(r));
+                }
                 self.finish_auth(decision, &user, true).await
             }
             SaslOutcome::Cancelled { username } => {
@@ -1215,19 +1301,22 @@ impl Session {
                 });
                 self.err(&p.auth.cancelled, mv).await
             }
-            SaslOutcome::BadBase64 => {
-                self.anomaly(AnomalyKind::MalformedSasl, "response is not base64", None);
-                self.err(&p.auth.bad_base64, mv).await
-            }
+            SaslOutcome::BadBase64 => self.err(&p.auth.bad_base64, mv).await,
             SaslOutcome::Failed => {
                 self.reply(&p.auth.auth_failed, mv, false).await?;
                 self.auth_failed().await
             }
             SaslOutcome::Unsupported => self.err(&p.auth.unsupported, mv).await,
-            SaslOutcome::Stopped => Err(End(self
-                .pending_end
-                .take()
-                .unwrap_or(EndReason::ClientClosed))),
+            SaslOutcome::Stopped { username } => {
+                self.event(MailboxEventKind::AuthAborted {
+                    mechanism: mech.clone(),
+                    username,
+                });
+                Err(End(self
+                    .pending_end
+                    .take()
+                    .unwrap_or(EndReason::ClientClosed)))
+            }
         }
     }
 
@@ -1487,7 +1576,7 @@ impl SaslHost for Session {
                         self.anomaly(
                             AnomalyKind::OverLongLine,
                             format!("SASL response of {} bytes", l.length),
-                            None,
+                            Some(&l.content),
                         );
                         return Step::BadBase64;
                     }
@@ -1497,15 +1586,22 @@ impl SaslHost for Session {
                     }
                     match sasl::decode_b64(c) {
                         Ok(d) => Step::Data(d),
-                        Err(()) => Step::BadBase64,
+                        Err(()) => {
+                            self.anomaly(
+                                AnomalyKind::MalformedSasl,
+                                "response is not base64",
+                                Some(c),
+                            );
+                            Step::BadBase64
+                        }
                     }
                 }
             }
         })
     }
 
-    fn sasl_anomaly(&mut self, kind: AnomalyKind, detail: String) {
-        self.anomaly(kind, detail, None);
+    fn sasl_anomaly(&mut self, kind: AnomalyKind, detail: String, raw: Option<&[u8]>) {
+        self.anomaly(kind, detail, raw);
     }
 }
 

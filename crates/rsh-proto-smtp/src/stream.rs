@@ -7,6 +7,7 @@ use std::time::Duration;
 use bytes::{BufMut, BytesMut};
 use rsh_base::BoxedIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 
 use crate::events::LineEndingSeen;
 use crate::handler::SmtpHandler;
@@ -45,6 +46,8 @@ pub(crate) struct Line {
     pub too_long: bool,
     /// Full content length, including discarded bytes.
     pub length: usize,
+    /// This is a piece of a split line: the rest follows.
+    pub more: bool,
 }
 
 pub(crate) struct Stream {
@@ -54,6 +57,8 @@ pub(crate) struct Stream {
     handler: Arc<dyn SmtpHandler>,
     max_input: u64,
     write_timeout: Duration,
+    /// When the session ends, whatever the client does.
+    deadline: Instant,
     eof: bool,
     pub bytes_in: u64,
     pub bytes_out: u64,
@@ -66,6 +71,7 @@ impl Stream {
         handler: Arc<dyn SmtpHandler>,
         max_input: u64,
         write_timeout: Duration,
+        deadline: Instant,
     ) -> Self {
         Self {
             io: Some(io),
@@ -74,6 +80,7 @@ impl Stream {
             handler,
             max_input,
             write_timeout,
+            deadline,
             eof: false,
             bytes_in: 0,
             bytes_out: 0,
@@ -148,7 +155,27 @@ impl Stream {
 
     /// Flushes, then reads once (at most [`READ_CHUNK`] bytes) into the buffer.
     pub async fn fill(&mut self, timeout: Duration) -> Result<(), StreamError> {
+        self.fill_within(Some(timeout)).await
+    }
+
+    /// Takes input that has already arrived, without waiting for any: a timeout error means
+    /// there is none.
+    pub async fn fill_arrived(&mut self) -> Result<(), StreamError> {
+        // One turn of the runtime, so that a socket's readiness has been picked up.
+        tokio::task::yield_now().await;
+        self.fill_within(None).await
+    }
+
+    async fn fill_within(&mut self, timeout: Option<Duration>) -> Result<(), StreamError> {
         self.flush().await?;
+        // The state timer starts again with every read, and a client that always has bytes ready
+        // never lets a timer fire: the session limit is checked here, on every read.
+        tokio::task::coop::consume_budget().await;
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(StreamError::Timeout);
+        }
+        let timeout = timeout.map(|t| t.min(left));
         if self.eof {
             return Err(StreamError::Eof {
                 partial: Vec::new(),
@@ -166,21 +193,34 @@ impl Stream {
             return Err(StreamError::Io("stream unavailable".into()));
         };
         let mut limited = (&mut self.buf).limit(want);
+        let arrival = async {
+            match timeout {
+                Some(t) => tokio::time::timeout(t, io.read_buf(&mut limited))
+                    .await
+                    .ok(),
+                // One poll of the read, and no other.
+                None => tokio::select! {
+                    biased;
+                    r = io.read_buf(&mut limited) => Some(r),
+                    () = std::future::ready(()) => None,
+                },
+            }
+        };
         let read = tokio::select! {
             biased;
             () = self.handler.shutdown_signal() => return Err(StreamError::Shutdown),
-            r = tokio::time::timeout(timeout, io.read_buf(&mut limited)) => r,
+            r = arrival => r,
         };
         match read {
-            Err(_) => Err(StreamError::Timeout),
-            Ok(Err(e)) => Err(StreamError::Io(e.to_string())),
-            Ok(Ok(0)) => {
+            None => Err(StreamError::Timeout),
+            Some(Err(e)) => Err(StreamError::Io(e.to_string())),
+            Some(Ok(0)) => {
                 self.eof = true;
                 Err(StreamError::Eof {
                     partial: Vec::new(),
                 })
             }
-            Ok(Ok(n)) => {
+            Some(Ok(n)) => {
                 self.bytes_in = self.bytes_in.saturating_add(n as u64);
                 self.peak = self.peak.max(self.buf.len());
                 Ok(())
@@ -189,19 +229,36 @@ impl Stream {
     }
 
     /// Reads one line of at most `max` content bytes. Longer lines are consumed to their end
-    /// in bounded memory and returned truncated with `too_long` set.
+    /// in bounded memory and returned truncated with `too_long` set. With `split`, a line
+    /// of more than that many bytes (terminator included) is instead cut there: the piece
+    /// comes back with `more` set and the next call reads on from the cut.
     pub async fn read_line(
         &mut self,
         max: usize,
         timeout: Duration,
         mode: LineEnding,
+        split: Option<usize>,
     ) -> Result<Line, StreamError> {
         let mut scanned = 0usize;
         let mut discarding = false;
         let mut kept: Vec<u8> = Vec::new();
         let mut dropped_total = 0usize;
         loop {
-            if let Some(end) = find_eol(&self.buf, scanned, mode) {
+            let eol = find_eol(&self.buf, scanned, mode);
+            if let Some(n) = split
+                && self.buf.len() >= n
+                && eol.is_none_or(|end| end >= n)
+            {
+                let piece = self.buf.split_to(n);
+                return Ok(Line {
+                    content: piece.get(..max.min(n)).unwrap_or(&[]).to_vec(),
+                    ending: LineEndingSeen::None,
+                    too_long: n > max,
+                    length: n,
+                    more: true,
+                });
+            }
+            if let Some(end) = eol {
                 let raw = self.buf.split_to(end.saturating_add(1));
                 let (content_len, ending) = classify(&raw);
                 let content = raw.get(..content_len).unwrap_or(&[]);
@@ -211,6 +268,7 @@ impl Stream {
                         ending,
                         too_long: true,
                         length: dropped_total.saturating_add(content_len),
+                        more: false,
                     });
                 }
                 if content_len > max {
@@ -219,6 +277,7 @@ impl Stream {
                         ending,
                         too_long: true,
                         length: content_len,
+                        more: false,
                     });
                 }
                 return Ok(Line {
@@ -226,10 +285,12 @@ impl Stream {
                     ending,
                     too_long: false,
                     length: content_len,
+                    more: false,
                 });
             }
             scanned = self.buf.len();
-            if self.buf.len() > max.saturating_add(1) {
+            // With a split the buffer is bounded by it instead.
+            if split.is_none() && self.buf.len() > max.saturating_add(1) {
                 // Over-long: keep a prefix for the event, drop the rest, but keep a final CR
                 // that may start the CRLF.
                 let keep_tail = self.buf.last() == Some(&b'\r');

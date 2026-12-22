@@ -20,13 +20,15 @@
 //! | `{chunk_size}` | size of the current BDAT chunk |
 //! | `{mechanism}` | SASL mechanism of the current AUTH command |
 //! | `{challenge}` | base64 server challenge or token in a 334 prompt |
-//! | `{param}` | the MAIL/RCPT parameter a reply is about, as sent (sanitised) |
+//! | `{param}` | the MAIL/RCPT parameter or XCLIENT/XFORWARD attribute name a reply is about (sanitised) |
+//! | `{value}` | the XCLIENT/XFORWARD value a reply refuses (sanitised) |
 //! | `{address}` | the address looked up by VRFY/EXPN, without brackets (sanitised) |
 //! | `{domain}` | the ETRN domain, without its option character (sanitised) |
 //! | `{ret}`, `{envid}` | DSN `RET` and `ENVID` of the transaction (sanitised) |
 //! | `{notify}`, `{orcpt}` | DSN `NOTIFY` and `ORCPT` of the current RCPT (sanitised) |
 //! | `{rand_hex:N}`, `{rand_HEX:N}` | N random hexadecimal digits, lower or upper case |
 //! | `{rand_alnum:N}`, `{rand_digits:N}` | N random alphanumeric characters or digits |
+//! | `{usec_HEX:N}` | microseconds of the current second in upper-case hex, at least N digits (the start of a Postfix short queue id) |
 //! | `{uuid}`, `{UUID}` | a random version-4 UUID, lower or upper case |
 //!
 //! `N` is between 1 and 64. Randomness comes from [`rsh_base::Env`].
@@ -77,6 +79,7 @@ enum Var {
     Mechanism,
     Challenge,
     Param,
+    Value,
     Address,
     Domain,
     Ret,
@@ -87,6 +90,7 @@ enum Var {
     RandHexUpper(u8),
     RandAlnum(u8),
     RandDigits(u8),
+    UsecHexUpper(u8),
     Uuid,
     UuidUpper,
 }
@@ -218,6 +222,7 @@ fn parse_var(name: &str) -> Result<Var, String> {
         "mechanism" => no_arg(Var::Mechanism),
         "challenge" => no_arg(Var::Challenge),
         "param" => no_arg(Var::Param),
+        "value" => no_arg(Var::Value),
         "address" => no_arg(Var::Address),
         "domain" => no_arg(Var::Domain),
         "ret" => no_arg(Var::Ret),
@@ -230,6 +235,7 @@ fn parse_var(name: &str) -> Result<Var, String> {
         "rand_HEX" => Ok(Var::RandHexUpper(len(arg)?)),
         "rand_alnum" => Ok(Var::RandAlnum(len(arg)?)),
         "rand_digits" => Ok(Var::RandDigits(len(arg)?)),
+        "usec_HEX" => Ok(Var::UsecHexUpper(len(arg)?)),
         other => Err(format!("unknown placeholder {{{other}}}")),
     }
 }
@@ -283,6 +289,7 @@ pub(crate) struct RenderContext<'a> {
     pub mechanism: Option<&'a str>,
     pub challenge: Option<&'a str>,
     pub param: Option<&'a str>,
+    pub value: Option<&'a str>,
     pub address: Option<&'a str>,
     pub domain: Option<&'a str>,
     pub ret: Option<&'a str>,
@@ -317,6 +324,7 @@ impl<'a> RenderContext<'a> {
             mechanism: None,
             challenge: None,
             param: None,
+            value: None,
             address: None,
             domain: None,
             ret: None,
@@ -350,6 +358,7 @@ impl<'a> RenderContext<'a> {
             Var::QueueId => out.push_str(self.queue_id.unwrap_or("")),
             Var::Mechanism => push_sanitised(self.mechanism, self.echo_max, out),
             Var::Param => push_sanitised(self.param, self.echo_max, out),
+            Var::Value => push_sanitised(self.value, self.echo_max, out),
             Var::Address => push_sanitised(self.address, self.echo_max, out),
             Var::Domain => push_sanitised(self.domain, self.echo_max, out),
             Var::Ret => push_sanitised(self.ret, self.echo_max, out),
@@ -381,6 +390,15 @@ impl<'a> RenderContext<'a> {
             }
             Var::ChunkSize => {
                 let _ = write!(out, "{}", self.chunk_size.unwrap_or(0));
+            }
+            Var::UsecHexUpper(n) => {
+                let micros = self
+                    .env
+                    .now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.subsec_micros())
+                    .unwrap_or(0);
+                let _ = write!(out, "{micros:0width$X}", width = usize::from(n));
             }
             Var::RandHex(n) => push_random(self.env, n, b"0123456789abcdef", out),
             Var::RandHexUpper(n) => push_random(self.env, n, b"0123456789ABCDEF", out),
@@ -473,6 +491,23 @@ mod tests {
         let mut ctx = RenderContext::new(&env, &conn, "h", None);
         ctx.sender = Some("a\r\n250 injected\0@b");
         assert_eq!(t.render_string(&ctx), "<a250 injected@b>");
+    }
+
+    #[test]
+    fn microseconds_are_five_hex_digits() {
+        let env = rsh_base::TestEnv::default();
+        let conn = ConnInfo::for_test();
+        let ctx = RenderContext::new(&env, &conn, "h", None);
+        let t = Template::parse("{usec_HEX:5}").unwrap();
+        for step in [0, 1, 41, 999_000] {
+            env.advance(std::time::Duration::from_micros(step));
+            let micros = env
+                .now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.subsec_micros())
+                .unwrap();
+            assert_eq!(t.render_string(&ctx), format!("{micros:05X}"));
+        }
     }
 
     #[test]

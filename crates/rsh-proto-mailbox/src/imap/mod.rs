@@ -5,10 +5,15 @@
 //! capture, mailbox access through the [`crate::MailStore`], and telemetry. Every byte sent
 //! comes from the [`ImapPersona`].
 
+mod acl;
 mod fetch;
 mod mailbox;
+mod metadata;
+mod notify;
 mod parser;
 mod wire;
+
+pub(crate) use notify::event_bit;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -117,6 +122,8 @@ pub(crate) struct Session {
     bad: u32,
     failures: u32,
     anomalies: u32,
+    /// The registration of NOTIFY SET.
+    notify: Option<notify::Watch>,
     enabled: Vec<String>,
     profile: ClientProfile,
     stats: Stats,
@@ -125,6 +132,8 @@ pub(crate) struct Session {
     limits: ParseLimits,
     /// CONDSTORE is enabled (RFC 7162 §3.1).
     condstore: bool,
+    /// CONDSTORE was just enabled with a mailbox selected: HIGHESTMODSEQ is still to be sent.
+    modseq_unannounced: bool,
     /// QRESYNC is enabled (RFC 7162 §3.2).
     qresync: bool,
     /// UTF8=ACCEPT is enabled (RFC 6855): mailbox names are UTF-8 on the wire.
@@ -134,6 +143,25 @@ pub(crate) struct Session {
     /// IMAP4rev2 is enabled (RFC 9051): UTF-8 names, ESEARCH, no \Recent.
     rev2: bool,
 }
+
+/// What IMAP4rev2 folded into the base protocol (RFC 9051, appendix E item 2). Only the FETCH
+/// side of BINARY is part of it.
+const REV2_FOLDED: &[&str] = &[
+    "NAMESPACE",
+    "UNSELECT",
+    "UIDPLUS",
+    "ESEARCH",
+    "SEARCHRES",
+    "ENABLE",
+    "IDLE",
+    "SASL-IR",
+    "LIST-EXTENDED",
+    "LIST-STATUS",
+    "MOVE",
+    "LITERAL-",
+    "SPECIAL-USE",
+    "STATUS=SIZE",
+];
 
 fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
@@ -168,14 +196,15 @@ impl Session {
             .iter()
             .any(|l| l.iter().any(|c| c.eq_ignore_ascii_case("BINARY"))),
         };
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(l.session.max_secs);
         let stream = Stream::new(
             io,
             Arc::clone(&handler),
             l.session.max_input_bytes,
             Duration::from_secs(l.session.write_timeout_secs),
+            deadline,
         );
-        let started = Instant::now();
-        let deadline = started + Duration::from_secs(l.session.max_secs);
         Self {
             p,
             handler,
@@ -191,6 +220,7 @@ impl Session {
             failures: 0,
             anomalies: 0,
             enabled: Vec::new(),
+            notify: None,
             profile: ClientProfile::default(),
             stats: Stats::default(),
             cur: CurCmd::default(),
@@ -199,6 +229,7 @@ impl Session {
             condstore: false,
             qresync: false,
             utf8_accept: false,
+            modseq_unannounced: false,
             compressed: false,
             rev2: false,
         }
@@ -237,7 +268,12 @@ impl Session {
     async fn serve(&mut self) -> R {
         self.greet().await?;
         loop {
-            match self.read_command().await? {
+            let input = self.read_command().await?;
+            if !matches!(input, Input::Skip) {
+                // What others changed is told before the command is answered.
+                self.notify_poll(true).await?;
+            }
+            match input {
                 Input::Skip => {}
                 Input::Command { bytes, literals } => self.execute(bytes, literals).await?,
                 Input::Append {
@@ -246,6 +282,7 @@ impl Session {
                     literals,
                 } => self.execute_append(start, prefix, literals).await?,
             }
+            self.notify_absorb().await;
         }
     }
 
@@ -277,8 +314,17 @@ impl Session {
             .for_state(self.tls(), self.authenticated())
     }
 
+    /// Whether the client may use `c`: advertised in this state, or part of IMAP4rev2 once
+    /// that is what the session speaks.
     fn has_cap(&self, c: &str) -> bool {
         self.caps().iter().any(|x| x.eq_ignore_ascii_case(c))
+            || self.rev2 && REV2_FOLDED.iter().any(|x| x.eq_ignore_ascii_case(c))
+    }
+
+    /// A server that offers IMAP4rev2 alone speaks it without being asked to.
+    fn only_rev2(&self) -> bool {
+        let lists = |c: &str| self.caps().iter().any(|x| x.eq_ignore_ascii_case(c));
+        lists("IMAP4rev2") && !lists("IMAP4rev1")
     }
 
     fn caps_text(&self) -> String {
@@ -294,9 +340,39 @@ impl Session {
     /// available (the command is then a syntax error).
     fn enable_condstore(&mut self) -> bool {
         if self.condstore_available() {
+            self.modseq_unannounced |= !self.condstore && matches!(self.state, State::Selected(_));
             self.condstore = true;
         }
         self.condstore
+    }
+
+    /// RFC 7162 §3.1: the first enabling command with a mailbox selected is answered with its
+    /// HIGHESTMODSEQ, before the responses of that command.
+    async fn announce_modseq(&mut self) -> R {
+        if !std::mem::take(&mut self.modseq_unannounced) {
+            return Ok(());
+        }
+        let p = Arc::clone(&self.p);
+        let (Some(c), State::Selected(sel)) = (p.condstore.as_ref(), &self.state) else {
+            return Ok(());
+        };
+        let folder = sel.folder.clone();
+        let handler = Arc::clone(&self.handler);
+        let principal = self.principal();
+        let Ok(status) = handler.mail_store().status(&principal, &folder).await else {
+            return Ok(());
+        };
+        let text = c.highest_modseq.render(&self.ctx(Values {
+            modseq: Some(status.highest_modseq),
+            ..Values::default()
+        }));
+        self.queue(format!("* {text}\r\n").as_bytes()).await
+    }
+
+    /// Whether unsolicited FETCH responses carry the UID: a QRESYNC server once CONDSTORE is
+    /// enabled (RFC 7162 §3.2.4) and an IMAP4rev2 session (RFC 9051).
+    fn uid_in_updates(&self) -> bool {
+        self.rev2 || self.condstore && self.has_cap("QRESYNC")
     }
 
     fn state_name(&self) -> &'static str {
@@ -451,7 +527,8 @@ impl Session {
             let _ = self.send_inner(r, "*", Values::default()).await;
         }
         let _ = self.stream.flush().await;
-        End(if deadline {
+        // The limit may have come in the middle of a line, after the state timer was chosen.
+        End(if deadline || Instant::now() >= self.deadline {
             EndReason::SessionLimit
         } else {
             EndReason::Timeout {
@@ -605,7 +682,9 @@ impl Session {
         let p = Arc::clone(&self.p);
         let secs = self.command_secs();
         let state = self.state_name();
-        let line = self.read_line_timed(p.limits.line_max, secs, state).await?;
+        let line = self
+            .read_line_watching(p.limits.line_max, secs, state)
+            .await?;
         self.note_line(&line);
         if line.too_long {
             self.over_long(&line).await?;
@@ -876,9 +955,47 @@ impl Session {
             &verb,
             raw_verb.bytes().any(|b| b.is_ascii_lowercase()),
         );
+        let credentials = self.stats.credentials;
         let res = self.execute_inner(&bytes, tag, &verb).await;
+        // Hidden only when a credential event has it.
+        if self.cur.redact.is_some()
+            && self.stats.credentials == credentials
+            && !self.refused_credential(&bytes)
+        {
+            self.cur.redact = None;
+        }
         self.emit_command(&bytes, literals);
         res
+    }
+
+    /// Records the credential of a LOGIN or AUTHENTICATE that was refused without reading it
+    /// (wrong state, mechanism not offered); `false` when there is none.
+    fn refused_credential(&mut self, bytes: &[u8]) -> bool {
+        let credential = match parser::parse_command(bytes, &self.limits).map(|c| c.args) {
+            Ok(Args::Login { user, pass, .. }) => CapturedCredential {
+                mechanism: "imap-login".into(),
+                username: Some(sasl::text(&user)),
+                domain: None,
+                workstation: None,
+                secret: sasl::secret_from_bytes(pass),
+            },
+            Ok(Args::Authenticate {
+                mechanism,
+                initial: Some(ir),
+                ..
+            }) => {
+                let Some(c) = sasl::decode_b64(&ir)
+                    .ok()
+                    .and_then(|r| sasl::carried_credential(&mechanism, &r))
+                else {
+                    return false;
+                };
+                c
+            }
+            _ => return false,
+        };
+        self.record_credential(credential, None, AuthDecision::Reject);
+        true
     }
 
     /// Capability an extension verb needs in the list of the state it is used in.
@@ -894,9 +1011,11 @@ impl Session {
             return false;
         }
         let need = match verb {
-            "IDLE" | "NAMESPACE" | "ID" | "ENABLE" | "UNSELECT" | "MOVE" => verb,
+            "IDLE" | "NAMESPACE" | "ID" | "ENABLE" | "UNSELECT" | "MOVE" | "NOTIFY" => verb,
             "GETQUOTA" | "GETQUOTAROOT" | "SETQUOTA" => "QUOTA",
             "COMPRESS" => "COMPRESS=DEFLATE",
+            "GETACL" | "SETACL" | "DELETEACL" | "LISTRIGHTS" | "MYRIGHTS" => "ACL",
+            "GETMETADATA" | "SETMETADATA" => "METADATA",
             _ => return true,
         };
         let pre = c.not_authenticated.iter().any(|v| v == verb);
@@ -905,8 +1024,12 @@ impl Session {
         } else {
             self.p.capabilities.for_state(self.tls(), !pre)
         };
+        if self.rev2 && REV2_FOLDED.contains(&need) {
+            return true;
+        }
         list.iter().any(|x| {
             x.eq_ignore_ascii_case(need)
+                || need == "METADATA" && x.eq_ignore_ascii_case("METADATA-SERVER")
                 || need == "QUOTA"
                     && x.len() > 6
                     && x.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("QUOTA="))
@@ -959,6 +1082,16 @@ impl Session {
                 .send(&p.errors.syntax_error, &tag, Values::default())
                 .await;
         }
+        if !self.rev2 && self.authenticated() && self.only_rev2() {
+            self.rev2 = true;
+        }
+        // RFC 6855 §3 and RFC 9051: once UTF-8 is accepted, anything else is BAD.
+        if (self.utf8_accept || self.rev2) && std::str::from_utf8(bytes).is_err() {
+            self.anomaly(AnomalyKind::SyntaxError, "not valid UTF-8", Some(bytes));
+            return self
+                .send(&p.errors.syntax_error, &tag, Values::default())
+                .await;
+        }
         let mut parsed = None;
         for check in &p.syntax.check_order {
             match check {
@@ -976,6 +1109,8 @@ impl Session {
                     }
                 }
                 ImapCheck::Arguments => {
+                    // The FETCH side of BINARY is part of IMAP4rev2.
+                    self.limits.binary |= self.rev2;
                     parsed = Some(parser::parse_command(bytes, &self.limits));
                     if matches!(parsed, Some(Err(_))) {
                         break;
@@ -1025,6 +1160,13 @@ impl Session {
         let verb = cmd.verb.clone();
         if uid {
             self.cur.verb = format!("UID {verb}");
+        }
+        // Without SEARCHRES, `$` is not a sequence set.
+        if cmd.args.uses_saved() && !self.searchres() {
+            self.anomaly(AnomalyKind::SyntaxError, "$ without SEARCHRES", Some(bytes));
+            return self
+                .send(&p.errors.syntax_error, tag, Values::default())
+                .await;
         }
         match (verb.as_str(), cmd.args) {
             ("CAPABILITY", _) => {
@@ -1132,6 +1274,44 @@ impl Session {
                     .await
             }
             ("IDLE", _) => self.cmd_idle(tag).await,
+            ("NOTIFY", Args::Notify(set)) => self.cmd_notify(tag, set).await,
+            (
+                "GETMETADATA",
+                Args::GetMetadata {
+                    mailbox,
+                    entries,
+                    depth,
+                    max_size,
+                },
+            ) => {
+                self.cmd_getmetadata(tag, &mailbox, &entries, depth, max_size)
+                    .await
+            }
+            ("SETMETADATA", Args::SetMetadata { mailbox, changes }) => {
+                self.cmd_setmetadata(tag, &mailbox, changes).await
+            }
+            (
+                "GETACL" | "MYRIGHTS" | "LISTRIGHTS" | "SETACL" | "DELETEACL",
+                Args::Acl {
+                    mailbox,
+                    identifier,
+                    rights,
+                },
+            ) => {
+                let command = match (verb.as_str(), identifier, rights) {
+                    ("GETACL", ..) => acl::AclCommand::Get,
+                    ("MYRIGHTS", ..) => acl::AclCommand::My,
+                    ("LISTRIGHTS", Some(id), _) => acl::AclCommand::ListRights(id),
+                    ("SETACL", Some(id), Some(r)) => acl::AclCommand::Set(id, r),
+                    ("DELETEACL", Some(id), _) => acl::AclCommand::Delete(id),
+                    _ => {
+                        return self
+                            .send(&p.errors.syntax_error, tag, Values::default())
+                            .await;
+                    }
+                };
+                self.cmd_acl(tag, &mailbox, command).await
+            }
             ("GETQUOTA", Args::Quota(root)) => self.cmd_getquota(tag, &root).await,
             ("GETQUOTAROOT", Args::Quota(m)) => self.cmd_getquotaroot(tag, &m).await,
             ("SETQUOTA", Args::SetQuota { root, limits }) => {
@@ -1190,6 +1370,52 @@ impl Session {
                     unchanged_since,
                 };
                 self.cmd_store(tag, uid, &set, change).await
+            }
+            (
+                "SORT",
+                Args::Sort {
+                    criteria,
+                    charset,
+                    key,
+                    span,
+                },
+            ) => {
+                if !self.has_cap("SORT") {
+                    return self
+                        .send(&p.errors.unknown_command, tag, Values::default())
+                        .await;
+                }
+                let order = mailbox::Ordering::Sort(criteria);
+                let raw = bytes.get(span).unwrap_or(&[]).to_vec();
+                self.cmd_sort(tag, uid, order, charset, key, raw).await
+            }
+            (
+                "THREAD",
+                Args::Thread {
+                    algorithm,
+                    charset,
+                    key,
+                    span,
+                },
+            ) => {
+                let references = self.has_cap("THREAD=REFERENCES");
+                let subjects = self.has_cap("THREAD=ORDEREDSUBJECT");
+                if !references && !subjects {
+                    return self
+                        .send(&p.errors.unknown_command, tag, Values::default())
+                        .await;
+                }
+                let order = match algorithm.as_str() {
+                    "REFERENCES" if references => mailbox::Ordering::References,
+                    "ORDEREDSUBJECT" if subjects => mailbox::Ordering::OrderedSubject,
+                    _ => {
+                        return self
+                            .send(&p.errors.syntax_error, tag, Values::default())
+                            .await;
+                    }
+                };
+                let raw = bytes.get(span).unwrap_or(&[]).to_vec();
+                self.cmd_sort(tag, uid, order, charset, key, raw).await
             }
             ("COPY" | "MOVE", Args::Copy { set, mailbox }) => {
                 let is_move = verb == "MOVE";
@@ -1437,7 +1663,7 @@ impl Session {
                         self.anomaly(
                             AnomalyKind::MalformedSasl,
                             "initial response is not base64",
-                            None,
+                            Some(&ir),
                         );
                         return self.send(&p.auth.bad_base64, tag, mv).await;
                     }
@@ -1492,6 +1718,9 @@ impl Session {
             } => {
                 let username = credential.username.clone().unwrap_or_default();
                 self.record_credential(credential, authzid, decision.clone());
+                if let Some(r) = self.pending_end.take() {
+                    return Err(End(r));
+                }
                 self.finish_auth(tag, decision, &username, Some(&mech))
                     .await
             }
@@ -1502,19 +1731,22 @@ impl Session {
                 });
                 self.send(&p.auth.cancelled, tag, mv).await
             }
-            SaslOutcome::BadBase64 => {
-                self.anomaly(AnomalyKind::MalformedSasl, "response is not base64", None);
-                self.send(&p.auth.bad_base64, tag, mv).await
-            }
+            SaslOutcome::BadBase64 => self.send(&p.auth.bad_base64, tag, mv).await,
             SaslOutcome::Failed => {
                 self.send(&p.auth.authenticate_failed, tag, mv).await?;
                 self.auth_failed().await
             }
             SaslOutcome::Unsupported => self.send(&p.auth.unsupported, tag, mv).await,
-            SaslOutcome::Stopped => Err(End(self
-                .pending_end
-                .take()
-                .unwrap_or(EndReason::ClientClosed))),
+            SaslOutcome::Stopped { username } => {
+                self.event(MailboxEventKind::AuthAborted {
+                    mechanism: mech.clone(),
+                    username,
+                });
+                Err(End(self
+                    .pending_end
+                    .take()
+                    .unwrap_or(EndReason::ClientClosed)))
+            }
         }
     }
 
@@ -1598,6 +1830,7 @@ impl Session {
         }
         line.push_str("\r\n");
         self.queue(line.as_bytes()).await?;
+        self.announce_modseq().await?;
         self.event(MailboxEventKind::Enabled {
             requested,
             enabled: newly,
@@ -1713,7 +1946,12 @@ impl Session {
         self.continuation(text).await?;
         let start = Instant::now();
         let idle_end = start + Duration::from_secs(p.timeouts.idle_secs);
-        let poll = Duration::from_secs(p.idle.poll_secs);
+        // With NOTIFY registered, changes are looked for at least as often as it asks (§4).
+        let poll_secs = match (&self.notify, &p.notify) {
+            (Some(_), Some(n)) => p.idle.poll_secs.min(n.poll_secs),
+            _ => p.idle.poll_secs,
+        };
+        let poll = Duration::from_secs(poll_secs);
         let mut next_poll = start + poll;
         let mut next_keep = p
             .idle
@@ -1760,6 +1998,7 @@ impl Session {
                         return Err(self.on_timeout(now >= self.deadline, "idle").await);
                     }
                     if now >= next_poll {
+                        self.notify_poll(true).await?;
                         self.resync().await?;
                         self.flush().await?;
                         next_poll = now + poll;
@@ -1813,7 +2052,7 @@ impl SaslHost for Session {
                         self.anomaly(
                             AnomalyKind::OverLongLine,
                             format!("SASL response of {} bytes", l.length),
-                            None,
+                            Some(&l.content),
                         );
                         return Step::BadBase64;
                     }
@@ -1823,14 +2062,21 @@ impl SaslHost for Session {
                     }
                     match sasl::decode_b64(c) {
                         Ok(d) => Step::Data(d),
-                        Err(()) => Step::BadBase64,
+                        Err(()) => {
+                            self.anomaly(
+                                AnomalyKind::MalformedSasl,
+                                "response is not base64",
+                                Some(c),
+                            );
+                            Step::BadBase64
+                        }
                     }
                 }
             }
         })
     }
 
-    fn sasl_anomaly(&mut self, kind: AnomalyKind, detail: String) {
-        self.anomaly(kind, detail, None);
+    fn sasl_anomaly(&mut self, kind: AnomalyKind, detail: String, raw: Option<&[u8]>) {
+        self.anomaly(kind, detail, raw);
     }
 }

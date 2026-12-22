@@ -126,6 +126,10 @@ impl TelnetOption {
     pub const XDISPLOC: Self = Self(35);
     /// Old `ENVIRON` (RFC 1408).
     pub const ENVIRON: Self = Self(36);
+    /// `AUTHENTICATION` (RFC 2941).
+    pub const AUTHENTICATION: Self = Self(37);
+    /// `ENCRYPT` (RFC 2946).
+    pub const ENCRYPT: Self = Self(38);
     /// `NEW-ENVIRON` (RFC 1572).
     pub const NEW_ENVIRON: Self = Self(39);
     /// `CHARSET` (RFC 2066).

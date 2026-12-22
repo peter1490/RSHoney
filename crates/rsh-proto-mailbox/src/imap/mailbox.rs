@@ -7,6 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
+use super::acl::Rights;
 use super::fetch::{self, FetchStyle};
 use super::parser::{self, AppendStart, FetchItem, SelectParams};
 use super::wire;
@@ -19,13 +20,36 @@ use crate::persona::{
     ViolationAction,
 };
 use crate::search::{SearchKey, SeqSet, format_ranges};
-use crate::store::{MailDate, MessageMeta, SearchLimits, StoreError, canonical_flag};
+use crate::sortthread::{self, Criterion, Entry, SortKey};
+use crate::store::{
+    AppendMessage, MailDate, MessageMeta, SearchLimits, StoreError, canonical_flag,
+};
 use crate::template::Values;
 
 /// UID ranges kept in one event.
 const EVENT_RANGES: usize = 64;
 /// Longest LIST pattern evaluated.
 const PATTERN_MAX: usize = 1024;
+
+/// An APPEND message received in full: its declaration, the bytes kept for the store (when they
+/// fit the budget), its SHA-256 and its size.
+type ReceivedAppend = (parser::AppendPart, Option<Vec<u8>>, String, u64);
+
+/// How SORT or THREAD orders what matched.
+pub(super) enum Ordering {
+    Sort(Vec<Criterion>),
+    References,
+    OrderedSubject,
+}
+
+/// The header of a message, up to and with the empty line (all of it when that was not read).
+fn header_of(raw: &[u8]) -> &[u8] {
+    let end = raw.iter().enumerate().find_map(|(i, &b)| {
+        let rest = raw.get(i + 1..).unwrap_or_default();
+        (b == b'\n' && (rest.starts_with(b"\r\n") || rest.starts_with(b"\n"))).then_some(i + 1)
+    });
+    raw.get(..end.unwrap_or(raw.len())).unwrap_or(raw)
+}
 
 /// The selected mailbox as this session sees it.
 pub(super) struct Selected {
@@ -36,9 +60,32 @@ pub(super) struct Selected {
     pub msgs: Vec<MessageMeta>,
     /// UIDs that are \Recent for this session, ascending.
     pub recent: Vec<u32>,
+    /// The saved search result, `$` (RFC 5182): UIDs, ascending.
+    pub saved: Vec<u32>,
+    /// What the user may do with this mailbox (ACL), as of SELECT (RFC 4314 §5.1.1 allows
+    /// keeping it until the mailbox is selected again).
+    pub(super) rights: Rights,
 }
 
 impl Selected {
+    /// The saved messages which are still there, in sequence order.
+    fn saved_uids(&self) -> Vec<u32> {
+        self.saved
+            .iter()
+            .copied()
+            .filter(|&u| self.seq_of(u).is_some())
+            .collect()
+    }
+
+    /// UID ranges named by a set of UIDs.
+    fn uid_ranges(&self, set: &SeqSet) -> Vec<(u32, u32)> {
+        if set.is_saved() {
+            to_ranges(&self.saved_uids())
+        } else {
+            set.resolve(self.max_uid())
+        }
+    }
+
     fn seq_of(&self, uid: u32) -> Option<usize> {
         self.msgs
             .binary_search_by_key(&uid, |m| m.uid)
@@ -60,6 +107,9 @@ impl Selected {
 
     /// UIDs addressed by a set, in sequence order. `Err` for an invalid message number.
     fn resolve(&self, set: &SeqSet, uid: bool) -> Result<Vec<u32>, ()> {
+        if set.is_saved() {
+            return Ok(self.saved_uids());
+        }
         if uid {
             let ranges = set.resolve(self.max_uid());
             return Ok(self
@@ -86,6 +136,9 @@ impl Selected {
 
     /// Message-number ranges converted to UID ranges.
     fn seq_to_uid_ranges(&self, set: &SeqSet) -> Vec<(u32, u32)> {
+        if set.is_saved() {
+            return to_ranges(&self.saved_uids());
+        }
         let n = self.count();
         let mut uids: Vec<u32> = set
             .resolve(n)
@@ -273,6 +326,14 @@ fn missing_ranges(known: &[(u32, u32)], present: &[u32], max: usize) -> Vec<(u32
     out
 }
 
+/// STATUS counters computed from the message list.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct StatusTotals {
+    size: u64,
+    deleted: u64,
+    deleted_storage: u64,
+}
+
 /// Whether a search key uses MODSEQ.
 fn uses_modseq(k: &SearchKey) -> bool {
     match k {
@@ -337,7 +398,10 @@ fn item_name(i: &FetchItem, st: &FetchStyle) -> String {
 }
 
 impl Session {
-    fn store_reply<'p>(p: &'p crate::persona::ImapPersona, e: &StoreError) -> &'p ImapReply {
+    pub(super) fn store_reply<'p>(
+        p: &'p crate::persona::ImapPersona,
+        e: &StoreError,
+    ) -> &'p ImapReply {
         let m = &p.mailboxes;
         match e {
             StoreError::NoSuchFolder | StoreError::NotSelectable => &p.errors.no_such_mailbox,
@@ -352,7 +416,7 @@ impl Session {
     }
 
     /// Decodes a client mailbox name; `None` (with an anomaly) when it is not valid.
-    fn decode_name(&mut self, raw: &[u8]) -> Option<String> {
+    pub(super) fn decode_name(&mut self, raw: &[u8]) -> Option<String> {
         let name = if self.utf8_names() {
             String::from_utf8(raw.to_vec()).ok()
         } else {
@@ -510,12 +574,14 @@ impl Session {
         let refused = !self.has_cap("LIST-EXTENDED")
             || !status.is_empty() && !self.has_cap("LIST-STATUS")
             || special && !self.has_cap("SPECIAL-USE")
+            || !self.status_items_allowed(&status)
             || status.iter().any(|i| i == "HIGHESTMODSEQ") && !self.enable_condstore();
         if refused {
             return self
                 .send(&p.errors.syntax_error, tag, Values::default())
                 .await;
         }
+        self.announce_modseq().await?;
         let opts = ListOpts {
             subscribed_only: has(selection, "SUBSCRIBED"),
             special_only: has(selection, "SPECIAL-USE"),
@@ -571,7 +637,7 @@ impl Session {
             return self.send(ok, tag, Values::default()).await;
         }
         let principal = self.principal();
-        let folders = match store.folders(&principal).await {
+        let mut folders = match store.folders(&principal).await {
             Ok(f) => f,
             Err(e) => {
                 return self
@@ -579,6 +645,14 @@ impl Session {
                     .await;
             }
         };
+        // RFC 4314 §4: without the `l` right a mailbox is not listed.
+        let mut listed = Vec::with_capacity(folders.len());
+        for f in folders.drain(..) {
+            if self.rights_on(&f.name).await.has('l') {
+                listed.push(f);
+            }
+        }
+        let folders = listed;
         let fulls: Vec<String> = pattern_list
             .iter()
             .map(|pat| normalise_inbox(format!("{reference_s}{pat}"), delim))
@@ -718,8 +792,11 @@ impl Session {
                 self.queue(&out).await?;
                 if !opts.status.is_empty() && c.selectable && !c.virtual_parent {
                     // RFC 5819: the STATUS response follows its LIST response.
-                    if let Ok(s) = store.status(&principal, &c.name).await {
-                        let line = self.status_line(&c.name, &s, &opts.status);
+                    if self.rights_on(&c.name).await.has('r')
+                        && let Ok(s) = store.status(&principal, &c.name).await
+                    {
+                        let totals = self.status_totals(&c.name, &opts.status).await;
+                        let line = self.status_line(&c.name, &s, totals, &opts.status);
                         self.queue(&line).await?;
                         if statuses.len() < 64 {
                             statuses.push(c.name.clone());
@@ -748,8 +825,49 @@ impl Session {
     // STATUS
     // -----------------------------------------------------------------------------------
 
+    /// Whether the client may ask for these STATUS items: SIZE and DELETED come with
+    /// IMAP4rev2 or their own capability, DELETED-STORAGE with the storage quota (RFC 9208).
+    fn status_items_allowed(&self, items: &[String]) -> bool {
+        items.iter().all(|i| match i.as_str() {
+            "SIZE" => self.rev2 || self.has_cap("STATUS=SIZE"),
+            "DELETED" => self.rev2 || self.has_cap("QUOTA=RES-MESSAGE"),
+            "DELETED-STORAGE" => self.has_cap("QUOTA=RES-STORAGE"),
+            _ => true,
+        })
+    }
+
+    /// The counters of the STATUS items that need the message list.
+    async fn status_totals(&mut self, folder: &str, items: &[String]) -> StatusTotals {
+        let mut t = StatusTotals::default();
+        if !items
+            .iter()
+            .any(|i| matches!(i.as_str(), "SIZE" | "DELETED" | "DELETED-STORAGE"))
+        {
+            return t;
+        }
+        let principal = self.principal();
+        let handler = Arc::clone(&self.handler);
+        let Ok(metas) = handler.mail_store().messages(&principal, folder).await else {
+            return t;
+        };
+        for m in metas {
+            t.size = t.size.saturating_add(m.size);
+            if m.has_flag("\\Deleted") {
+                t.deleted = t.deleted.saturating_add(1);
+                t.deleted_storage = t.deleted_storage.saturating_add(m.size);
+            }
+        }
+        t
+    }
+
     /// `* STATUS name (items)`.
-    fn status_line(&self, name: &str, s: &crate::store::FolderStatus, items: &[String]) -> Vec<u8> {
+    pub(super) fn status_line(
+        &self,
+        name: &str,
+        s: &crate::store::FolderStatus,
+        t: StatusTotals,
+        items: &[String],
+    ) -> Vec<u8> {
         let mut out = b"* STATUS ".to_vec();
         wire::mailbox(
             &mut out,
@@ -768,6 +886,9 @@ impl Session {
                 "UIDNEXT" => u64::from(s.uid_next),
                 "UIDVALIDITY" => u64::from(s.uid_validity),
                 "HIGHESTMODSEQ" => s.highest_modseq,
+                "SIZE" => t.size,
+                "DELETED" => t.deleted,
+                "DELETED-STORAGE" => t.deleted_storage,
                 _ => u64::from(s.unseen),
             };
             out.extend_from_slice(format!("{it} {v}").as_bytes());
@@ -782,18 +903,25 @@ impl Session {
         let Some(name) = self.decode_name(raw) else {
             return self.send_mb(&p.errors.no_such_mailbox, tag, &shown).await;
         };
-        if items.iter().any(|i| i == "HIGHESTMODSEQ") && !self.enable_condstore() {
+        if !self.status_items_allowed(items)
+            || items.iter().any(|i| i == "HIGHESTMODSEQ") && !self.enable_condstore()
+        {
             return self
                 .send(&p.errors.syntax_error, tag, Values::default())
                 .await;
         }
+        if !self.need_right(tag, &name, &shown, "r").await? {
+            return Ok(());
+        }
+        self.announce_modseq().await?;
         let handler = Arc::clone(&self.handler);
         let principal = self.principal();
         let s = match handler.mail_store().status(&principal, &name).await {
             Ok(s) => s,
             Err(e) => return self.send_mb(Self::store_reply(&p, &e), tag, &shown).await,
         };
-        let out = self.status_line(&name, &s, items);
+        let totals = self.status_totals(&name, items).await;
+        let out = self.status_line(&name, &s, totals, items);
         self.queue(&out).await?;
         self.event(MailboxEventKind::FolderStatus {
             folder: name,
@@ -806,7 +934,7 @@ impl Session {
     // SELECT / EXAMINE
     // -----------------------------------------------------------------------------------
 
-    fn flags_text(&self, keywords: &[String]) -> (String, String) {
+    fn flags_text(&self, keywords: &[String], rights: Rights) -> (String, String) {
         let f = &self.p.flags;
         let mut flags = f.mailbox.clone();
         for k in keywords {
@@ -826,6 +954,8 @@ impl Session {
             }
             perm.push(x.clone());
         }
+        // RFC 4314 §5.1.1: only what the user may change stays.
+        perm.retain(|x| rights.may_change(x));
         (wire::flags(&flags), wire::flags(&perm))
     }
 
@@ -844,9 +974,12 @@ impl Session {
                 .send(&p.errors.syntax_error, tag, Values::default())
                 .await;
         }
+        // The new mailbox reports its own HIGHESTMODSEQ.
+        self.modseq_unannounced = false;
         if matches!(self.state, State::Selected(_)) {
             self.state = State::Auth;
-            if self.qresync
+            // RFC 7162 §3.2.11: whether or not the client enabled anything.
+            if (self.condstore_available() || self.rev2)
                 && let Some(c) = &p.condstore
             {
                 let line = c.closed.render(&self.ctx(Values::default()));
@@ -857,6 +990,12 @@ impl Session {
         let Some(name) = self.decode_name(raw) else {
             return self.send_mb(&p.errors.no_such_mailbox, tag, &shown).await;
         };
+        let rights = self.rights_on(&name).await;
+        if !rights.has('r') {
+            return self.send_mb(Self::denial(&p, rights), tag, &shown).await;
+        }
+        // RFC 4314 §5.2: nothing the user could change makes the mailbox read-only.
+        let read_only = read_only || !rights.any("ieswt");
         let handler = Arc::clone(&self.handler);
         let principal = self.principal();
         let snap = match handler
@@ -877,7 +1016,7 @@ impl Session {
             .iter()
             .position(|m| !m.has_flag("\\Seen"))
             .map(|i| i as u64 + 1);
-        let (flags, perm) = self.flags_text(&snap.status.keywords);
+        let (flags, perm) = self.flags_text(&snap.status.keywords, rights);
         let wire_name = lossy(&self.wire_name(&name));
         let mut out = Vec::new();
         {
@@ -927,6 +1066,8 @@ impl Session {
             read_only,
             msgs,
             recent,
+            saved: Vec::new(),
+            rights,
         });
         if let Some(q) = &params.qresync
             && q.uid_validity == uid_validity
@@ -1013,6 +1154,24 @@ impl Session {
                 }
             },
         };
+        // RFC 4314 §4: the rights of CREATE, DELETE, RENAME and SUBSCRIBE.
+        let needed = match op {
+            FolderOp::Create => self.parent_of(&name).await.map(|f| (f, "k")),
+            FolderOp::Delete | FolderOp::Rename => Some((name.clone(), "x")),
+            FolderOp::Subscribe => Some((name.clone(), "l")),
+            FolderOp::Unsubscribe => None,
+        };
+        if let Some((folder, right)) = needed
+            && !self.need_right(tag, &folder, &shown, right).await?
+        {
+            return Ok(());
+        }
+        if let Some(to) = &new_name
+            && let Some(parent) = self.parent_of(to).await
+            && !self.need_right(tag, &parent, &shown, "k").await?
+        {
+            return Ok(());
+        }
         let principal = self.principal();
         let now = self.env.now();
         let res = match (op, &new_name) {
@@ -1097,13 +1256,18 @@ impl Session {
 
     /// Announces changes made to the selected mailbox by other sessions.
     pub(super) async fn resync(&mut self) -> R {
+        self.resync_with(true).await.map(|_| ())
+    }
+
+    /// The same, leaving expunges for later unless `expunges`. Returns the UIDs that arrived.
+    pub(super) async fn resync_with(&mut self, expunges: bool) -> R<Vec<u32>> {
         let Some((folder, _)) = self.selected_folder() else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let handler = Arc::clone(&self.handler);
         let principal = self.principal();
         let Ok(mut metas) = handler.mail_store().messages(&principal, &folder).await else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         metas.sort_by_key(|m| m.uid);
         let gone: Vec<u32> = match &self.state {
@@ -1113,46 +1277,49 @@ impl Session {
                 .map(|m| m.uid)
                 .filter(|u| metas.binary_search_by_key(u, |m| m.uid).is_err())
                 .collect(),
-            _ => return Ok(()),
+            _ => return Ok(Vec::new()),
         };
-        if !gone.is_empty() {
+        if expunges && !gone.is_empty() {
             self.announce_expunged(&gone).await?;
         }
-        let mut out = Vec::new();
+        let mut changed: Vec<usize> = Vec::new();
+        let mut arrived: Option<usize> = None;
+        let mut new_uids = Vec::new();
         if let State::Selected(sel) = &mut self.state {
             let max = sel.max_uid();
             for m in &metas {
-                if let Some(seq) = sel.seq_of(m.uid) {
-                    let changed = sel
-                        .msgs
-                        .get(seq - 1)
-                        .is_some_and(|old| old.flags != m.flags);
-                    if let Some(old) = sel.msgs.get_mut(seq - 1) {
-                        old.modseq = m.modseq;
-                    }
-                    if changed {
-                        if let Some(old) = sel.msgs.get_mut(seq - 1) {
-                            old.flags = m.flags.clone();
-                        }
-                        let f = sel.flags_with_recent(m);
-                        let ms = if self.condstore {
-                            format!(" MODSEQ ({})", m.modseq)
-                        } else {
-                            String::new()
-                        };
-                        out.extend_from_slice(
-                            format!("* {seq} FETCH (FLAGS ({f}){ms})\r\n").as_bytes(),
-                        );
+                if let Some(seq) = sel.seq_of(m.uid)
+                    && let Some(old) = sel.msgs.get_mut(seq - 1)
+                {
+                    old.modseq = m.modseq;
+                    if old.flags != m.flags {
+                        old.flags = m.flags.clone();
+                        changed.push(seq);
                     }
                 }
             }
             let new: Vec<MessageMeta> = metas.into_iter().filter(|m| m.uid > max).collect();
             if !new.is_empty() {
+                new_uids = new.iter().map(|m| m.uid).collect();
                 sel.msgs.extend(new);
-                out.extend_from_slice(format!("* {} EXISTS\r\n", sel.msgs.len()).as_bytes());
+                arrived = Some(sel.msgs.len());
             }
         }
-        self.queue(&out).await
+        let uid = self.uid_in_updates();
+        let mut out = Vec::new();
+        if let State::Selected(sel) = &self.state {
+            for seq in changed {
+                if let Some(m) = sel.msgs.get(seq - 1) {
+                    let body = self.flag_items(sel, m, uid);
+                    out.extend_from_slice(format!("* {seq} FETCH ({body})\r\n").as_bytes());
+                }
+            }
+        }
+        if let Some(n) = arrived {
+            out.extend_from_slice(format!("* {n} EXISTS\r\n").as_bytes());
+        }
+        self.queue(&out).await?;
+        Ok(new_uids)
     }
 
     // -----------------------------------------------------------------------------------
@@ -1283,6 +1450,7 @@ impl Session {
         if let Some((folder, read_only)) = self.selected_folder()
             && expunge
             && !read_only
+            && self.selected_rights().has('e')
         {
             let handler = Arc::clone(&self.handler);
             let principal = self.principal();
@@ -1317,6 +1485,10 @@ impl Session {
         if read_only {
             return self.send(&p.errors.read_only, tag, Values::default()).await;
         }
+        let rights = self.selected_rights();
+        if !rights.has('e') {
+            return self.send_mb(Self::denial(&p, rights), tag, &folder).await;
+        }
         let only: Option<Vec<u32>> = match (&set, &self.state) {
             (Some(s), State::Selected(sel)) => Some(sel.resolve(s, true).unwrap_or_default()),
             _ => None,
@@ -1342,6 +1514,19 @@ impl Session {
                 uids: uid_ranges(&gone, EVENT_RANGES),
             });
         }
+        // RFC 7162 §3.2.7: the new HIGHESTMODSEQ after a removal, once QRESYNC is enabled.
+        if self.qresync
+            && !gone.is_empty()
+            && let Some(r) = p.condstore.as_ref().and_then(|c| c.expunge_ok.as_ref())
+            && let Some((folder, _)) = self.selected_folder()
+            && let Ok(s) = handler.mail_store().status(&principal, &folder).await
+        {
+            let v = Values {
+                modseq: Some(s.highest_modseq),
+                ..Values::default()
+            };
+            return self.send(r, tag, v).await;
+        }
         self.send(&p.replies.expunge_ok, tag, Values::default())
             .await
     }
@@ -1349,6 +1534,59 @@ impl Session {
     // -----------------------------------------------------------------------------------
     // SEARCH
     // -----------------------------------------------------------------------------------
+
+    /// The selected folder, and `key` with everything relative to this session resolved.
+    fn resolve_key(&self, key: SearchKey) -> Option<(String, SearchKey)> {
+        let State::Selected(sel) = &self.state else {
+            return None;
+        };
+        let recent = to_ranges(&sel.recent);
+        let resolved = key.map_relative(&|k| match k {
+            SearchKey::Seq(set) => Some(SearchKey::Uids(sel.seq_to_uid_ranges(set))),
+            SearchKey::UidSet(set) => Some(SearchKey::Uids(sel.uid_ranges(set))),
+            SearchKey::Recent => Some(SearchKey::Uids(recent.clone())),
+            SearchKey::New => Some(SearchKey::And(vec![
+                SearchKey::Uids(recent.clone()),
+                SearchKey::Unseen,
+            ])),
+            SearchKey::Old => Some(SearchKey::Not(Box::new(SearchKey::Uids(recent.clone())))),
+            _ => None,
+        });
+        Some((sel.folder.clone(), resolved))
+    }
+
+    /// What the user may do with the selected mailbox.
+    fn selected_rights(&self) -> Rights {
+        match &self.state {
+            State::Selected(sel) => sel.rights,
+            _ => Rights::ALL,
+        }
+    }
+
+    /// The saved search result exists for this session (RFC 5182, part of IMAP4rev2).
+    pub(super) fn searchres(&self) -> bool {
+        self.rev2 || self.has_cap("SEARCHRES")
+    }
+
+    /// UIDs of the messages with these sequence numbers.
+    fn uids_of(&self, numbers: &[u32]) -> Vec<u32> {
+        let State::Selected(sel) = &self.state else {
+            return Vec::new();
+        };
+        numbers
+            .iter()
+            .filter_map(|&n| {
+                let i = usize::try_from(n).ok()?.checked_sub(1)?;
+                sel.msgs.get(i).map(|m| m.uid)
+            })
+            .collect()
+    }
+
+    fn save_result(&mut self, uids: Vec<u32>) {
+        if let State::Selected(sel) = &mut self.state {
+            sel.saved = uids;
+        }
+    }
 
     pub(super) async fn cmd_search(
         &mut self,
@@ -1360,9 +1598,10 @@ impl Session {
         ret: Option<Vec<String>>,
     ) -> R {
         let p = Arc::clone(&self.p);
-        let esearch_refused = ret.as_ref().is_some_and(|r| {
-            !(self.has_cap("ESEARCH") || self.rev2) || r.iter().any(|o| o == "SAVE")
-        });
+        let save = ret.as_ref().is_some_and(|r| r.iter().any(|o| o == "SAVE"));
+        let esearch_refused = ret
+            .as_ref()
+            .is_some_and(|_| !(self.has_cap("ESEARCH") || self.rev2) || save && !self.searchres());
         // RFC 9051 §6.4.4: an IMAP4rev2 session always gets ESEARCH (ALL by default).
         let ret = match ret {
             None if self.rev2 => Some(Vec::new()),
@@ -1383,6 +1622,10 @@ impl Session {
         if let Some(cs) = &charset
             && !p.search.charsets.iter().any(|c| c.eq_ignore_ascii_case(cs))
         {
+            // RFC 5182 §2.1: a refused SEARCH with SAVE leaves an empty result.
+            if save {
+                self.save_result(Vec::new());
+            }
             return self
                 .send(
                     &p.search.bad_charset,
@@ -1394,30 +1637,12 @@ impl Session {
                 )
                 .await;
         }
+        self.announce_modseq().await?;
         let criteria: String = key.to_string().chars().take(1024).collect();
-        let (folder, resolved) = match &self.state {
-            State::Selected(sel) => {
-                let recent = to_ranges(&sel.recent);
-                let resolved = key.map_relative(&|k| match k {
-                    SearchKey::Seq(set) => Some(SearchKey::Uids(sel.seq_to_uid_ranges(set))),
-                    SearchKey::UidSet(set) => Some(SearchKey::Uids(set.resolve(sel.max_uid()))),
-                    SearchKey::Recent => Some(SearchKey::Uids(recent.clone())),
-                    SearchKey::New => Some(SearchKey::And(vec![
-                        SearchKey::Uids(recent.clone()),
-                        SearchKey::Unseen,
-                    ])),
-                    SearchKey::Old => {
-                        Some(SearchKey::Not(Box::new(SearchKey::Uids(recent.clone()))))
-                    }
-                    _ => None,
-                });
-                (sel.folder.clone(), resolved)
-            }
-            _ => {
-                return self
-                    .send(&p.errors.needs_selected, tag, Values::default())
-                    .await;
-            }
+        let Some((folder, resolved)) = self.resolve_key(key) else {
+            return self
+                .send(&p.errors.needs_selected, tag, Values::default())
+                .await;
         };
         let limits = SearchLimits {
             scan_bytes: p.limits.search_scan_bytes_max,
@@ -1433,6 +1658,9 @@ impl Session {
         {
             Ok(o) => o,
             Err(e) => {
+                if save {
+                    self.save_result(Vec::new());
+                }
                 return self
                     .send(Self::store_reply(&p, &e), tag, Values::default())
                     .await;
@@ -1451,19 +1679,51 @@ impl Session {
         };
         nums.sort_unstable();
         nums.dedup();
+        if save {
+            // RFC 5182 §2.4: with MIN or MAX and no ALL or COUNT, only those are kept.
+            let asked = |o: &str| ret.iter().flatten().any(|x| x == o);
+            let ends = !(asked("ALL") || asked("COUNT")) && (asked("MIN") || asked("MAX"));
+            let kept: Vec<u32> = if ends {
+                let min = nums.first().filter(|_| asked("MIN"));
+                let max = nums.last().filter(|_| asked("MAX"));
+                min.into_iter().chain(max).copied().collect()
+            } else {
+                nums.clone()
+            };
+            self.save_result(if uid { kept } else { self.uids_of(&kept) });
+        }
         if modseq_key {
             self.refresh_modseqs().await;
         }
+        // RFC 4731 §3.2: with only MIN and MAX asked, the MODSEQ is that of the messages
+        // returned; otherwise the highest of every match.
+        let ends_only = ret
+            .as_ref()
+            .is_some_and(|r| !r.is_empty() && r.iter().all(|o| o == "MIN" || o == "MAX"));
+        let counted: Vec<u32> = if ends_only {
+            let asked = |o: &str| ret.iter().flatten().any(|x| x == o);
+            let min = nums.first().filter(|_| asked("MIN"));
+            let max = nums.last().filter(|_| asked("MAX"));
+            min.into_iter().chain(max).copied().collect()
+        } else {
+            nums.clone()
+        };
         let highest = match &self.state {
-            State::Selected(sel) if modseq_key => outcome
-                .uids
+            State::Selected(sel) if modseq_key => counted
                 .iter()
-                .filter_map(|&u| sel.seq_of(u).and_then(|s| sel.msgs.get(s - 1)))
+                .filter_map(|&n| {
+                    let seq = if uid { sel.seq_of(n)? } else { n as usize };
+                    sel.msgs.get(seq.checked_sub(1)?)
+                })
                 .map(|m| m.modseq)
                 .max(),
             _ => None,
         };
         let mut line;
+        // RFC 5182: SAVE alone asks for no response at all.
+        let silent = ret
+            .as_ref()
+            .is_some_and(|r| !r.is_empty() && r.iter().all(|o| o == "SAVE"));
         if let Some(opts) = &ret {
             // RFC 4731: one ESEARCH response, also when nothing matches.
             let asked: Vec<String> = if opts.is_empty() {
@@ -1492,12 +1752,12 @@ impl Session {
                         }
                     }
                     "COUNT" => line.push_str(&format!(" COUNT {}", nums.len())),
-                    _ => {
-                        if !nums.is_empty() {
-                            line.push_str(" ALL ");
-                            line.push_str(&format_ranges(&to_ranges(&nums)));
-                        }
+                    "ALL" if !nums.is_empty() => {
+                        line.push_str(" ALL ");
+                        line.push_str(&format_ranges(&to_ranges(&nums)));
                     }
+                    // SAVE adds nothing to the response.
+                    _ => {}
                 }
             }
             if let Some(h) = highest {
@@ -1517,7 +1777,9 @@ impl Session {
             }
         }
         line.push_str("\r\n");
-        self.queue(line.as_bytes()).await?;
+        if !silent {
+            self.queue(line.as_bytes()).await?;
+        }
         self.event(MailboxEventKind::Search {
             folder,
             criteria,
@@ -1526,6 +1788,182 @@ impl Session {
             budget_exhausted: outcome.budget_exhausted,
         });
         self.send(&p.search.ok, tag, Values::default()).await
+    }
+
+    // -----------------------------------------------------------------------------------
+    // SORT and THREAD (RFC 5256)
+    // -----------------------------------------------------------------------------------
+
+    pub(super) async fn cmd_sort(
+        &mut self,
+        tag: &str,
+        uid: bool,
+        order: Ordering,
+        charset: String,
+        key: SearchKey,
+        raw: Vec<u8>,
+    ) -> R {
+        let p = Arc::clone(&self.p);
+        let Some(texts) = &p.sort else {
+            return self
+                .send(&p.errors.unknown_command, tag, Values::default())
+                .await;
+        };
+        if !p
+            .search
+            .charsets
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&charset))
+        {
+            return self
+                .send(
+                    &p.search.bad_charset,
+                    tag,
+                    Values {
+                        arg: Some(&charset),
+                        ..Values::default()
+                    },
+                )
+                .await;
+        }
+        let modseq_key = uses_modseq(&key);
+        if modseq_key && !self.enable_condstore() {
+            return self
+                .send(&p.errors.syntax_error, tag, Values::default())
+                .await;
+        }
+        self.announce_modseq().await?;
+        let criteria: String = key.to_string().chars().take(1024).collect();
+        let Some((folder, resolved)) = self.resolve_key(key) else {
+            return self
+                .send(&p.errors.needs_selected, tag, Values::default())
+                .await;
+        };
+        let limits = SearchLimits {
+            scan_bytes: p.limits.search_scan_bytes_max,
+            mime_depth: p.limits.mime_depth_max,
+            mime_parts: p.limits.mime_parts_max,
+        };
+        let handler = Arc::clone(&self.handler);
+        let principal = self.principal();
+        let found = handler
+            .mail_store()
+            .search(&principal, &folder, &resolved, limits)
+            .await;
+        let outcome = match found {
+            Ok(o) => o,
+            Err(e) => {
+                return self
+                    .send(Self::store_reply(&p, &e), tag, Values::default())
+                    .await;
+            }
+        };
+        if modseq_key {
+            self.refresh_modseqs().await;
+        }
+        let mut matched: Vec<(u32, MessageMeta)> = match &self.state {
+            State::Selected(sel) => outcome
+                .uids
+                .iter()
+                .filter_map(|&u| {
+                    let seq = sel.seq_of(u)?;
+                    let meta = sel.msgs.get(seq.checked_sub(1)?)?.clone();
+                    Some((u32::try_from(seq).ok()?, meta))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        matched.sort_unstable_by_key(|(seq, _)| *seq);
+        matched.dedup_by_key(|(seq, _)| *seq);
+        let mut exhausted = outcome.budget_exhausted || matched.len() > p.limits.sort_messages_max;
+        matched.truncate(p.limits.sort_messages_max);
+        let highest = matched.iter().map(|(_, m)| m.modseq).max();
+
+        // Arrival time and size need no header.
+        let need_header = match &order {
+            Ordering::Sort(c) => c
+                .iter()
+                .any(|c| !matches!(c.key, SortKey::Arrival | SortKey::Size)),
+            _ => true,
+        };
+        let mime = MimeLimits {
+            depth: p.limits.mime_depth_max,
+            parts: p.limits.mime_parts_max,
+        };
+        let mut read: u64 = 0;
+        let mut entries = Vec::with_capacity(matched.len());
+        for (seq, meta) in &matched {
+            let mut header = Bytes::new();
+            if need_header {
+                let want = meta.size.min(p.limits.sort_header_bytes_max);
+                read = read.saturating_add(want);
+                if read > p.limits.search_scan_bytes_max {
+                    exhausted = true;
+                    break;
+                }
+                header = match handler
+                    .mail_store()
+                    .read(&principal, &folder, meta.uid, 0..want)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return self
+                            .send(Self::store_reply(&p, &e), tag, Values::default())
+                            .await;
+                    }
+                };
+            }
+            entries.push(Entry::read(
+                if uid { meta.uid } else { *seq },
+                *seq,
+                meta.internal_date.unix,
+                meta.size,
+                header_of(&header),
+                mime,
+            ));
+        }
+        let matches = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+        let (mut line, ok) = match order {
+            Ordering::Sort(criteria) => {
+                let mut line = String::from("* SORT");
+                for n in sortthread::sort(&mut entries, &criteria) {
+                    line.push(' ');
+                    line.push_str(&n.to_string());
+                }
+                // RFC 7162 §3.1.6.
+                if modseq_key
+                    && !entries.is_empty()
+                    && let Some(h) = highest
+                {
+                    line.push_str(&format!(" (MODSEQ {h})"));
+                }
+                (line, &texts.sort_ok)
+            }
+            Ordering::References | Ordering::OrderedSubject => {
+                let threads = if matches!(order, Ordering::References) {
+                    sortthread::references(&entries)
+                } else {
+                    sortthread::ordered_subject(&entries)
+                };
+                let mut line = String::from("* THREAD");
+                if !threads.is_empty() {
+                    line.push(' ');
+                    line.push_str(&threads);
+                }
+                (line, &texts.thread_ok)
+            }
+        };
+        line.push_str("\r\n");
+        self.queue(line.as_bytes()).await?;
+        self.event(MailboxEventKind::Search {
+            folder,
+            criteria,
+            raw: super::capped(&raw),
+            matches,
+            budget_exhausted: exhausted,
+        });
+        self.send(ok, tag, Values::default()).await
     }
 
     // -----------------------------------------------------------------------------------
@@ -1550,6 +1988,7 @@ impl Session {
                 .send(&p.errors.syntax_error, tag, Values::default())
                 .await;
         }
+        self.announce_modseq().await?;
         self.refresh_modseqs().await;
         let (folder, read_only, mut uids) = match &self.state {
             State::Selected(sel) => match sel.resolve(set, uid) {
@@ -1575,7 +2014,7 @@ impl Session {
         }
         if let (Some(cs), true) = (changed_since, vanished) {
             let scope = match &self.state {
-                State::Selected(sel) => set.resolve(sel.max_uid()),
+                State::Selected(sel) => sel.uid_ranges(set),
                 _ => Vec::new(),
             };
             let out = self.vanished_earlier(&folder, &scope, cs).await;
@@ -1617,7 +2056,7 @@ impl Session {
         if items
             .iter()
             .any(|i| matches!(i, FetchItem::Binary { .. } | FetchItem::BinarySize(_)))
-            && !self.has_cap("BINARY")
+            && !(self.has_cap("BINARY") || self.rev2)
         {
             return self
                 .send(&p.errors.syntax_error, tag, Values::default())
@@ -1625,6 +2064,7 @@ impl Session {
         }
         let mut unknown_cte = false;
         let sets_seen = !read_only
+            && self.selected_rights().has('s')
             && items.iter().any(|i| {
                 matches!(
                     i,
@@ -1866,10 +2306,11 @@ impl Session {
                     }
                 }
             }
-            if !flags_requested
-                && p.fetch.report_implicit_seen
-                && implicit.binary_search(&u).is_ok()
-            {
+            let newly_seen = implicit.binary_search(&u).is_ok();
+            if newly_seen && self.uid_in_updates() && !items.contains(&FetchItem::Uid) {
+                out.extend_from_slice(format!(" UID {u}").as_bytes());
+            }
+            if !flags_requested && p.fetch.report_implicit_seen && newly_seen {
                 out.extend_from_slice(format!(" FLAGS ({flags})").as_bytes());
                 if self.condstore && !items.contains(&FetchItem::Modseq) {
                     out.extend_from_slice(format!(" MODSEQ ({})", meta.modseq).as_bytes());
@@ -1895,6 +2336,10 @@ impl Session {
         });
         self.stats.messages_read = self.stats.messages_read.saturating_add(count);
         self.stats.content_bytes = self.stats.content_bytes.saturating_add(content_bytes);
+        // Without a tag this is a notification, not a command.
+        if tag.is_empty() {
+            return Ok(());
+        }
         if unknown_cte && let Some(r) = &p.fetch.unknown_cte {
             return self.send(r, tag, Values::default()).await;
         }
@@ -1924,6 +2369,7 @@ impl Session {
                 .send(&p.errors.syntax_error, tag, Values::default())
                 .await;
         }
+        self.announce_modseq().await?;
         self.refresh_modseqs().await;
         let (folder, mut uids) = match &self.state {
             State::Selected(sel) if sel.read_only => {
@@ -1973,22 +2419,60 @@ impl Session {
         let allow_new = p.flags.permanent.iter().any(|f| f == "\\*");
         let handler = Arc::clone(&self.handler);
         let principal = self.principal();
-        let updated = if uids.is_empty() {
-            Vec::new()
-        } else {
+        // RFC 4314 §4: flags the user has no right to are left alone; a STORE that could
+        // change nothing at all is refused.
+        let rights = self.selected_rights();
+        let allowed: Vec<String> = flags
+            .iter()
+            .filter(|f| rights.may_change(f))
+            .cloned()
+            .collect();
+        let nothing = match op {
+            FlagOp::Replace => !rights.any("swt"),
+            FlagOp::Add | FlagOp::Remove => !flags.is_empty() && allowed.is_empty(),
+        };
+        if nothing {
+            return self.send_mb(Self::denial(&p, rights), tag, &folder).await;
+        }
+        // REPLACE with partial rights keeps the protected flags of each message.
+        let per_message: Vec<(Vec<u32>, Vec<String>)> =
+            if op == FlagOp::Replace && !rights.all_flags() {
+                uids.iter()
+                    .map(|&u| {
+                        let kept = match &self.state {
+                            State::Selected(sel) => sel
+                                .seq_of(u)
+                                .and_then(|s| sel.msgs.get(s - 1))
+                                .map(|m| m.flags.as_slice())
+                                .unwrap_or_default(),
+                            _ => &[],
+                        };
+                        let mut new = allowed.clone();
+                        new.extend(kept.iter().filter(|f| !rights.may_change(f)).cloned());
+                        (vec![u], new)
+                    })
+                    .collect()
+            } else {
+                vec![(uids.clone(), allowed)]
+            };
+        let mut updated = Vec::new();
+        for (targets, new) in &per_message {
+            if targets.is_empty() {
+                continue;
+            }
             match handler
                 .mail_store()
-                .set_flags(&principal, &folder, &uids, op, &flags, allow_new)
+                .set_flags(&principal, &folder, targets, op, new, allow_new)
                 .await
             {
-                Ok(u) => u,
+                Ok(u) => updated.extend(u),
                 Err(e) => {
                     return self
                         .send(Self::store_reply(&p, &e), tag, Values::default())
                         .await;
                 }
             }
-        };
+        }
         if let State::Selected(sel) = &mut self.state {
             for (u, f) in &updated {
                 if let Some(seq) = sel.seq_of(*u)
@@ -2009,8 +2493,9 @@ impl Session {
                 if silent {
                     // With CONDSTORE the new mod-sequence is reported even for .SILENT.
                     let moved = before.iter().any(|(x, old)| x == u && *old != m.modseq);
-                    if self.condstore && moved {
-                        let body = match (uid, p.fetch.uid_placement) {
+                    // RFC 7162 §3.1.3: a conditional store always reports the MODSEQ.
+                    if self.condstore && (moved || unchanged_since.is_some()) {
+                        let body = match (uid || self.uid_in_updates(), p.fetch.uid_placement) {
                             (false, _) => format!("MODSEQ ({})", m.modseq),
                             (true, UidPlacement::First) => format!("UID {u} MODSEQ ({})", m.modseq),
                             (true, UidPlacement::Last) => format!("MODSEQ ({}) UID {u}", m.modseq),
@@ -2019,7 +2504,7 @@ impl Session {
                     }
                     continue;
                 }
-                let body = self.flag_items(sel, m, uid);
+                let body = self.flag_items(sel, m, uid || self.uid_in_updates());
                 out.extend_from_slice(format!("* {seq} FETCH ({body})\r\n").as_bytes());
             }
         }
@@ -2108,6 +2593,15 @@ impl Session {
         if uids.is_empty() {
             return self.send_mb(ok, tag, &shown).await;
         }
+        // RFC 4314 §4 and RFC 6851 §3: `i` on the destination; MOVE also removes.
+        if !self.need_right(tag, &to, &shown, "i").await? {
+            return Ok(());
+        }
+        let source = self.selected_rights();
+        if is_move && !(source.has('t') && source.has('e')) {
+            return self.send_mb(Self::denial(&p, source), tag, &folder).await;
+        }
+        let target = self.rights_on(&to).await;
         let handler = Arc::clone(&self.handler);
         let store = handler.mail_store();
         let principal = self.principal();
@@ -2123,6 +2617,32 @@ impl Session {
             }
             Err(e) => return self.send_mb(Self::store_reply(&p, &e), tag, &shown).await,
         };
+        // Flags the user may not set in the destination are not carried over.
+        if !target.all_flags() {
+            let strip: Vec<(u32, Vec<String>)> = match &self.state {
+                State::Selected(sel) => r
+                    .mapping
+                    .iter()
+                    .filter_map(|&(s, d)| {
+                        let m = sel.seq_of(s).and_then(|n| sel.msgs.get(n - 1))?;
+                        let lost: Vec<String> = m
+                            .flags
+                            .iter()
+                            .filter(|f| !target.may_change(f))
+                            .cloned()
+                            .collect();
+                        (!lost.is_empty()).then_some((d, lost))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for (uid, lost) in strip {
+                // Best effort: the copy itself has been made.
+                let _ = store
+                    .set_flags(&principal, &to, &[uid], FlagOp::Remove, &lost, true)
+                    .await;
+            }
+        }
         let (src, dst) = uid_set_pair(&r.mapping);
         let uidplus = self.has_cap("UIDPLUS");
         let v = Values {
@@ -2133,6 +2653,7 @@ impl Session {
             ..Values::default()
         };
         let moved: Vec<u32> = r.mapping.iter().map(|(s, _)| *s).collect();
+        let into_selected = crate::store::same_folder(&folder, &to);
         self.event(MailboxEventKind::Copied {
             from: folder,
             to,
@@ -2144,6 +2665,12 @@ impl Session {
                 self.send_inner(cu, "*", v.clone()).await?;
             }
             self.announce_expunged(&moved).await?;
+        }
+        // The copies are new messages of the selected mailbox (RFC 3501 §5.2: EXISTS).
+        if into_selected {
+            self.resync().await?;
+        }
+        if is_move {
             self.send(&p.copy.move_ok, tag, v).await
         } else if uidplus {
             self.send(&p.copy.copy_ok_uidplus, tag, v).await
@@ -2218,6 +2745,11 @@ impl Session {
             self.reject_literal(s.size, s.nonsync).await?;
             return self.send_mb(&p.append.trycreate, tag, &shown).await;
         };
+        let rights = self.rights_on(&folder).await;
+        if !rights.has('i') {
+            self.reject_literal(s.size, s.nonsync).await?;
+            return self.send_mb(Self::denial(&p, rights), tag, &shown).await;
+        }
         let handler = Arc::clone(&self.handler);
         let store = handler.mail_store();
         let principal = self.principal();
@@ -2237,15 +2769,29 @@ impl Session {
             }
         }
         // Every message is received before any is stored (RFC 3502: all or none).
-        let mut received: Vec<(parser::AppendPart, Option<Vec<u8>>, String, u64)> = Vec::new();
+        let mut received: Vec<ReceivedAppend> = Vec::new();
         let mut part = first;
         loop {
-            let (kept, sha256, got) = self.receive_append(&folder, &part, tag, budget).await?;
+            let (kept, sha256, got) = match self.receive_append(&folder, &part, tag, budget).await {
+                Ok(r) => r,
+                Err(end) => {
+                    self.not_stored(&folder, &received);
+                    return Err(end);
+                }
+            };
             budget = budget.saturating_sub(if kept.is_some() { part.size } else { 0 });
             let secs = self.command_secs();
-            let rest = self
+            let rest = match self
                 .read_line_timed(p.limits.line_max, secs, "append")
-                .await?;
+                .await
+            {
+                Ok(l) => l,
+                Err(end) => {
+                    received.push((part, kept, sha256, got));
+                    self.not_stored(&folder, &received);
+                    return Err(end);
+                }
+            };
             let mut tail: &[u8] = &rest.content;
             if part.utf8 {
                 match tail.strip_prefix(b")") {
@@ -2284,9 +2830,7 @@ impl Session {
                     },
                     Some(&rest.content),
                 );
-                for (part, _, sha256, got) in &received {
-                    self.event(Self::appended_event(&folder, part, *got, sha256, false));
-                }
+                self.not_stored(&folder, &received);
                 if let Some((n, nonsync)) = parser::literal_marker(tail) {
                     self.reject_literal(n, nonsync).await?;
                 }
@@ -2295,64 +2839,68 @@ impl Session {
                     .await;
             }
             if let Some(n) = next {
-                if self.nonsync_violation(&n, tag).await? {
-                    for (part, _, sha256, got) in &received {
-                        self.event(Self::appended_event(&folder, part, *got, sha256, false));
-                    }
-                    return Ok(());
+                let violation = self.nonsync_violation(&n, tag).await;
+                if !matches!(violation, Ok(false)) {
+                    self.not_stored(&folder, &received);
+                    return violation.map(|_| ());
                 }
                 part = n;
             }
         }
-        let offset = p.date_format.as_ref().map_or(0, |d| d.utc_offset_minutes);
-        let now = MailDate::from_system(self.env.now(), offset);
-        let mut uids: Vec<u32> = Vec::new();
-        let mut uid_validity = 0u32;
-        let mut failure: Option<StoreError> = None;
-        for (part, kept, sha256, got) in received {
-            let stored = match (&failure, kept) {
-                (None, Some(bytes)) => {
-                    let date = part.date.as_ref().map_or(now, |(d, _)| *d);
-                    let flags: Vec<String> = part
-                        .flags
-                        .iter()
-                        .filter(|f| !f.eq_ignore_ascii_case("\\Recent"))
-                        .map(|f| canonical_flag(f))
-                        .collect();
-                    match store
-                        .append(&principal, &folder, &flags, date, Bytes::from(bytes))
-                        .await
-                    {
-                        Ok(r) => {
-                            uid_validity = r.uid_validity;
-                            uids.push(r.uid);
-                            true
-                        }
-                        Err(e) => {
-                            failure = Some(e);
-                            false
-                        }
-                    }
-                }
-                (None, None) => {
-                    failure = Some(StoreError::OverQuota);
-                    false
-                }
-                (Some(_), _) => false,
-            };
-            if stored {
-                self.stats.appended = self.stats.appended.saturating_add(1);
-            }
-            self.event(Self::appended_event(&folder, &part, got, &sha256, stored));
-        }
-        if let Some(e) = failure {
-            let r = match e {
-                StoreError::NoSuchFolder | StoreError::NotSelectable => &p.append.trycreate,
-                StoreError::OverQuota | StoreError::LimitReached(_) => &p.append.over_quota,
-                other => Self::store_reply(&p, &other),
-            };
+        // RFC 3502: a zero-length message cancels the whole APPEND.
+        if let Some(r) = &p.append.empty_message
+            && received.iter().any(|(part, ..)| part.size == 0)
+        {
+            self.not_stored(&folder, &received);
             return self.send_mb(r, tag, &shown).await;
         }
+        let offset = p.date_format.as_ref().map_or(0, |d| d.utc_offset_minutes);
+        let now = MailDate::from_system(self.env.now(), offset);
+        let mut messages = Vec::with_capacity(received.len());
+        for (part, kept, ..) in &mut received {
+            let Some(bytes) = kept.take() else { continue };
+            messages.push(AppendMessage {
+                flags: part
+                    .flags
+                    .iter()
+                    .filter(|f| !f.eq_ignore_ascii_case("\\Recent") && rights.may_change(f))
+                    .map(|f| canonical_flag(f))
+                    .collect(),
+                internal_date: part.date.as_ref().map_or(now, |(d, _)| *d),
+                message: Bytes::from(bytes),
+            });
+        }
+        // A message that did not fit the budget was not kept: then none is stored.
+        let outcome = if messages.len() < received.len() {
+            Err(StoreError::OverQuota)
+        } else {
+            store.append_all(&principal, &folder, messages).await
+        };
+        for (part, _, sha256, got) in &received {
+            if outcome.is_ok() {
+                self.stats.appended = self.stats.appended.saturating_add(1);
+            }
+            self.event(Self::appended_event(
+                &folder,
+                part,
+                *got,
+                sha256,
+                outcome.is_ok(),
+            ));
+        }
+        let done = match outcome {
+            Ok(done) => done,
+            Err(e) => {
+                let r = match e {
+                    StoreError::NoSuchFolder | StoreError::NotSelectable => &p.append.trycreate,
+                    StoreError::OverQuota | StoreError::LimitReached(_) => &p.append.over_quota,
+                    other => Self::store_reply(&p, &other),
+                };
+                return self.send_mb(r, tag, &shown).await;
+            }
+        };
+        let uid_validity = done.first().map_or(0, |r| r.uid_validity);
+        let uids: Vec<u32> = done.iter().map(|r| r.uid).collect();
         if self
             .selected_folder()
             .is_some_and(|(f, _)| crate::store::same_folder(&f, &folder))
@@ -2434,6 +2982,13 @@ impl Session {
             },
         )
         .await
+    }
+
+    /// Reports messages that arrived in full and were not stored.
+    fn not_stored(&mut self, folder: &str, received: &[ReceivedAppend]) {
+        for (part, _, sha256, got) in received {
+            self.event(Self::appended_event(folder, part, *got, sha256, false));
+        }
     }
 
     fn appended_event(

@@ -58,7 +58,9 @@ pub async fn serve_connection(
 
 - Async methods: `stat`, `list(dir, max)` and `read(path, offset, len)`.
 - Optional: `mkdir`, `remove_file`, `remove_dir`, `rename`, `open_write` and `set_mode`
-  (`SITE CHMOD`; `OverlayFs` implements it). They return `ReadOnly` by default. `directory_order(dir)` gives the `readdir` order (default `None`).
+  (`SITE CHMOD`). They return `ReadOnly` by default. `set_owner` and `set_mtime` (used with
+  `unix_writes`) return `Unsupported` by default. `OverlayFs` implements all of them.
+  `directory_order(dir)` gives the `readdir` order (default `None`).
 - Implementations:
   - `MemoryFs::from_seed(&FsSeed)`: an immutable tree with optional case-insensitive names.
     Synthetic content (`size` + `pattern`) costs no memory.
@@ -77,8 +79,8 @@ pub async fn serve_connection(
 | Event | Fields / notes |
 |---|---|
 | `SessionStart`, `SessionEnd(EndReason)` | |
-| `Command` | verb, raw bytes, line ending, reply codes; the `PASS` argument is redacted |
-| `Credential` | `CapturedCredential`, raw user name bytes, decision |
+| `Command` | verb, raw bytes, line ending, reply codes; the `PASS` argument is redacted (the `Credential` event has it) |
+| `Credential` | `CapturedCredential`, raw user name bytes, decision; also for a `PASS` that was refused without a check (no `USER`, already logged in, TLS required): `reject` |
 | `Login` | |
 | `Tls` | upgrade outcome, plain-text bytes discarded after `AUTH` |
 | `PassiveOpened` | |
@@ -125,7 +127,7 @@ Two shared shapes:
 | Section | What it fixes |
 |---|---|
 | `identity`, `date_format` | host name; `{date}` format and clock offset |
-| top level | `gated_commands` (verb → fixed reply, checked after the login gate: e.g. writes refused by configuration); `unix_permissions` (enforce the seed's mode bits with the principal's `UnixIdentity`) |
+| top level | `gated_commands` (verb → fixed reply, checked after the login gate: e.g. writes refused by configuration); `unix_permissions` (enforce the seed's mode bits with the principal's `UnixIdentity`: search on every directory of a path, read to open a file, copy it or list a directory, ownership for `SITE CHMOD`); `unix_writes` (with it: write bits and sticky directories are checked for writes, deletes and renames; new nodes belong to the session, with the umask applied; the directory's time moves) |
 | `wire` | case-insensitive verbs; `crlf_only` or `lf_accepted`; reply line ending; Telnet `literal` / `strip` / `strip_and_refuse`; extra-space and trailing-space handling; `strip_trailing_crs`; pipelining (`process` or `discard` queued input; flush `each_reply` or `when_input_drained`) |
 | `greeting` | banner reply and delay |
 | `limits` | line length (`line_max_includes_terminator`) and over-long action (`reply`, `truncate`, `disconnect`; `over_long_line_immediate`: act at the limit without waiting for the end of the line); oversized-argument threshold; failed logins; session input and time; write timeout; upload cap; listing entries; data chunk; path length |
@@ -140,8 +142,8 @@ Two shared shapes:
 | `mlst` | facts (spelling, order, defaults); type and perm values; modify format; cdir/pdir lines; MLST layout; replies; `OPTS MLST` |
 | `passive` | PASV/EPSV replies; announced address (`control_local`, `listener`, `fixed`); port range; IPv6, `EPSV ALL` and bad-protocol replies (`epsv_bad_argument`, `epsv_all_allows_eprt`); peer check and its reply; `foreign_peers` (`refuse`, or `skip` with `max`) |
 | `active` | PORT/EPRT replies; syntax and protocol errors; refusal of foreign and privileged targets; `eprt_parse` (`strict` or C-like `lenient`), `eprt_bad_syntax`, `eprt_refused`; `clear_setup_first` |
-| `transfer` | opening/complete replies per verb (`already_open` 125 variant); STOU name template and `stou_naming` (`use_argument`, `collision_suffix` with `{n}`, `max_tries`); preliminary reply before or after connecting; error replies; over-cap action (`truncate` or `abort`); ASCII conversions; `watch_abor`; `stall_reply` |
-| `commands` | one optional block per verb (an absent block means `not_implemented`), including FEAT plain/TLS, HELP, STAT (`path_all`, `words` for `{type_word}` `{control_word}` `{data_word}`), SITE sub-commands, `SITE UMASK` (`{umask}`), `SITE CHMOD` (`site.chmod`) and `SITE CPFR`/`CPTO` (`site.copy`, `max_bytes`), STAT `during_transfer` (`{bytes}`), MODE/STRU/TYPE `values` (per-argument replies), `REST` (`lenient_max_digits`), `OPTS` (`utf8_exact`), `ABOR` (`idle_keeps_data`) and the rest |
+| `transfer` | opening/complete replies per verb (`already_open` 125 variant); STOU name template and `stou_naming` (`use_argument`, `collision_suffix` with `{n}`, `suffix_default`, `max_tries`; `{arg}` in the STOU replies is then the chosen name); `rest_stor_keeps_tail`; preliminary reply before or after connecting; error replies; over-cap action (`truncate` or `abort`); ASCII conversions; `watch_abor`; `stall_reply` |
+| `commands` | one optional block per verb (an absent block means `not_implemented`), including FEAT plain/TLS, HELP, STAT (`path_all`, `words` for `{type_word}` `{control_word}` `{data_word}`), SITE sub-commands, `SITE UMASK` (`{umask}`), `SITE CHMOD` (`site.chmod`, `lenient_mode`, `mode_mask`), `rnfr_persists` and `SITE CPFR`/`CPTO` (`site.copy`, `max_bytes`), STAT `during_transfer` (`{bytes}`), MODE/STRU/TYPE `values` (per-argument replies), `mode_block`, `mode_compressed`, `stru_record` and `type_ebcdic` (`reply`, `newline: nl|lf`), which make the transfers of RFC 959 3.1 and 3.4 take effect, `lang` (`languages`, `ok`, `unsupported`; RFC 2640), `REST` (`lenient_max_digits`), `OPTS` (`utf8_exact`), `ABOR` (`idle_keeps_data`) and the rest |
 | `aliases`, `custom_commands` | e.g. `XPWD: PWD`; extra verbs with fixed replies |
 | `command_delays` | per verb (after aliases): a `{min_ms, max_ms, draws}` delay before the command is handled |
 
@@ -154,7 +156,8 @@ Filesystem seeds (`FsSeed`):
 
 Fixtures:
 - `tests/fixtures/captured-vsftpd-3.0.5/`: **captured** from vsftpd 3.0.5 (Debian 13), with
-  `PROVENANCE.md` (where each value was observed);
+  `PROVENANCE.md` (where each value was observed): `persona.yaml` (stock, `write_enable=NO`)
+  and `persona-writable.yaml` (`write_enable=YES`);
 - `tests/fixtures/illustrative-kestrel.yaml` and `illustrative-lumen.yaml`, plus their seeds:
   **invented** products, with the UNVERIFIED header.
 
@@ -163,14 +166,16 @@ Fixtures:
 ### vsftpd 3.0.5 (Debian 13), lab reference `vsftpd-3.0.5`
 
 `tests/fixtures/captured-vsftpd-3.0.5/` holds a persona and a filesystem captured from the
-reference on 2026-12-16. `PROVENANCE.md` there gives the image, the capture commands and, for
-each persona field, where it was observed.
+reference on 2026-12-16, and the write-enabled variant and two probes on 2026-12-22.
+`PROVENANCE.md` there gives the image, the capture commands and, for each persona field,
+where it was observed.
 
 What is verified, and how:
 
 | Check | Result |
 |---|---|
 | `tests/vsftpd_parity.rs` (plain `cargo test`, no Docker): 57 recorded conversations replayed in memory against the engine with the captured persona, byte for byte (replies, listings and file data, connection ends, TLS outcomes), plus timing classes (delays and timeouts within 1.1 s + 1 %) | 57 / 57 identical |
+| 16 write conversations (`write_enable=YES`: STOR, APPE, STOU, REST, MKD, RMD, DELE, RNFR/RNTO, SITE CHMOD, umask, permissions) replayed the same way with `persona-writable.yaml` | 16 / 16 identical; two captures of the reference were identical to each other |
 | Same conversations over TCP against `examples/lab_candidate.rs` on loopback | 57 / 57 identical (the 55 quick ones on the final build; the 2 slow ones on the build before the last close change, which does not affect them) |
 | The reference against itself: a second run of the 55 quick scenarios | 55 / 55 identical |
 | curl 8.7.1 (LibreSSL), 24 cases: listings, RETR (REST, ASCII, PASV/EPSV), every write command with `upload`, wrong password, anonymous, active mode, AUTH TLS with PROT P/C, CCC | 24 / 24 identical (replies, data, exit codes, delay class) |
@@ -189,6 +194,7 @@ cargo run --example lab_scenarios -- run --target 127.0.0.1:18140 --own-ip 10.23
     --sni ftp.northwind-trading.example \
     --scenarios tests/fixtures/captured-vsftpd-3.0.5/scenarios.yaml --out ref.json [--slow]
 lab/down.sh vsftpd-3.0.5
+# the write-enabled variant: PROVENANCE.md; the engine as it: lab_candidate --writable
 # the engine on the same ports (reference down), then the same runner, rsh-lab or any client
 cargo run --example lab_candidate -- --listen 127.0.0.1:18140 --passive 18141-18144 \
     --cert lab/out/certs/northwind/ftp/cert.pem --key lab/out/certs/northwind/ftp/key.pem
@@ -223,9 +229,6 @@ Known differences and limits of the evidence:
   (no close_notify, but a FIN); the engine has no access to the TCP stream under the TLS layer
   and releases it at once, so with input pending the client may see a RST without a FIN. Not
   observed on the reference.
-- **Data-connection peer check**: stock vsftpd refuses a passive data connection from another
-  address (`pasv_promiscuous=NO`); the lab cannot show it (one gateway address), and the
-  persona leaves `passive.check_peer` off.
 - **Assumed** (not observed): `timeouts.tls_handshake_secs`, `tls.pipelined_after_auth`, the
   exact recent-date window (`recent_window_secs`, only bounded) and `future_tolerance_secs`.
 - **Data stall** (421 after a period without progress, checked every 300 s) was observed with a
@@ -238,6 +241,15 @@ Known differences and limits of the evidence:
 - `passive.announce` and `port_range` are the lab's `pasv_address` and port range: set them per
   deployment. The filesystem `order:` of volatile directories (`/dev`, `/proc`…) may differ
   between containers.
+
+### RFC 959 representations and `LANG` (no reference server)
+
+Block, compressed and record-structure framing and EBCDIC (code page 037; the table was
+generated from Python's `cp037` codec) are checked against the byte layouts of RFC 959 3.1.1.2,
+3.1.2.2 and 3.4 in unit tests, with round-trip and arbitrary-input property tests
+(`src/framing.rs`), and end to end in `tests/options.rs`. No independent client or server was
+run against them; vsftpd 3.0.5 has none of these. What a real server compresses is its own
+choice: the engine sends literal runs only.
 
 ### Interop
 
@@ -256,7 +268,8 @@ For the illustrative personas (product behaviour not taken from a reference):
   the path check.
 - Each transfer consumes the `PASV`/`PORT` setup. A transfer refused before connecting keeps
   it.
-- A stalled transfer gets `transfer.aborted` unless `transfer.stall_reply` is set.
+- A stalled transfer gets `transfer.aborted` unless `transfer.stall_reply` is set. A client that
+  breaks the data connection of an upload gets `transfer.upload_aborted` (default: `aborted`).
 
 **`ABOR` and pipelining**
 - During a transfer, only the first complete control line is examined. `ABOR` aborts, with
@@ -287,22 +300,26 @@ For the illustrative personas (product behaviour not taken from a reference):
 - Timers use tokio time, because `rsh_base::Env` has no sleep. Wall clock, elapsed time and
   randomness do come from `Env`.
 - Not implemented:
-  - `MODE B/C`, `STRU R/P` and `TYPE E` transfers: `commands.mode/stru/type.values` give
-    each argument its own reply, but transfers stay in stream mode, file structure and the
-    current representation;
-  - `LANG` and `CLNT` beyond `custom_commands`;
+  - `STRU P` (page structure), and `TYPE E T`/`E C` carriage controls;
+  - restart markers in block and compressed mode (`REST` counts bytes of the file);
+  - `CLNT` beyond `custom_commands`;
+  - `MDTM <YYYYMMDDHHMMSS> <file>` as a way to set the time (vsftpd 3.0.5 with
+    `write_enable=YES` answers `213 File modification time set.`; the engine looks for a file
+    of that name);
   - `SITE` sub-commands with behaviour other than `UMASK`, `CHMOD` and `CPFR`/`CPTO`;
-  - `SITE CHMOD` on the seeded `MemoryFs` alone and on filesystems that keep the default
+  - `SITE CHMOD` and uploads on the seeded `MemoryFs` alone and on filesystems that keep the default
     `FtpFileSystem::set_mode` (read-only): the reply is `chmod.fail`.
 - Wildcards (`listing.glob`): only the last component of an operand is a pattern (`*`, `?`,
   optionally `{a,b}`; `[…]` is literal); matches come in listing order; an expanded
-  directory lists its entries without a header line.
-- `STAT` during a transfer needs `transfer.watch_abor`; other commands still wait for the
-  end of the transfer.
+  directory lists its entries without a header line. Matches and expanded entries together
+  stay within `limits.max_listing_entries`.
+- During a transfer only `ABOR` (with `transfer.watch_abor`) and `STAT` (with
+  `commands.stat.during_transfer`) are served; other commands wait for the end of the
+  transfer.
 - One data connection per `PASV`: after the client's connection the listener is closed.
   `passive.foreign_peers: skip` only lets connections from foreign addresses be closed while
   waiting.
-- None of the options added in this round (`listing.glob`, `values` replies,
-  `stat.during_transfer`, `site.chmod`, `site.copy`, `command_delays`,
-  `transfer.stou_naming`, `passive.foreign_peers`) has values captured from a real server,
-  and no tests cover them yet. Their defaults keep the vsftpd 3.0.5 bytes.
+- `listing.glob`, `values` replies, `stat.during_transfer`, `site.copy`, `command_delays` and
+  `passive.foreign_peers: skip` have no values captured from a real server (vsftpd 3.0.5 has
+  none of them). `tests/options.rs` tests their mechanism with invented values; their defaults
+  keep the earlier behaviour.

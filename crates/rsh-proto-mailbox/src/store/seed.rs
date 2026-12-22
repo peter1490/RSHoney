@@ -98,6 +98,8 @@ pub struct MessageSeed {
 pub(crate) struct MailboxState {
     pub folders: Vec<FolderState>,
     pub quota_bytes: Option<u64>,
+    /// Annotations of the server set by this principal.
+    pub metadata: super::Annotations,
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +118,10 @@ pub(crate) struct FolderState {
     pub vanished: Vec<(u32, u64)>,
     /// Modification sequences at or below this one are no longer covered by `vanished`.
     pub vanished_floor: u64,
+    /// Access control list, once a client has changed it.
+    pub acl: Option<super::Acl>,
+    /// Annotations set by clients.
+    pub metadata: super::Annotations,
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +149,8 @@ impl FolderState {
             highest_modseq: 1,
             vanished: Vec::new(),
             vanished_floor: 0,
+            acl: None,
+            metadata: Default::default(),
         }
     }
 
@@ -271,6 +279,7 @@ impl MailboxSeed {
         Ok(MailboxState {
             folders,
             quota_bytes: self.quota_bytes,
+            metadata: Default::default(),
         })
     }
 }

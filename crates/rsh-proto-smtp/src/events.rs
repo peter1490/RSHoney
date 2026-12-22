@@ -26,6 +26,8 @@ pub enum LineEndingSeen {
     Crlf,
     /// LF without CR.
     Lf,
+    /// Not terminated: the line was cut at `limits.command_line_split` and goes on.
+    None,
 }
 
 /// Why the connection ended.

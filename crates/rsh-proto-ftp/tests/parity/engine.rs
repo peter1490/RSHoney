@@ -25,7 +25,12 @@ pub fn fixture_dir() -> std::path::PathBuf {
 
 /// The captured persona, validated.
 pub fn persona() -> FtpPersona {
-    let text = std::fs::read_to_string(fixture_dir().join("persona.yaml")).expect("persona");
+    persona_file("persona.yaml")
+}
+
+/// A persona of the fixture directory, validated.
+pub fn persona_file(name: &str) -> FtpPersona {
+    let text = std::fs::read_to_string(fixture_dir().join(name)).expect("persona");
     let p: FtpPersona = serde_yaml_ng::from_str(&text).expect("persona parses");
     p.validate().expect("persona validates");
     p
@@ -35,6 +40,18 @@ pub fn persona() -> FtpPersona {
 pub fn seed() -> FsSeed {
     let text = std::fs::read_to_string(fixture_dir().join("fs.yaml")).expect("fs seed");
     serde_yaml_ng::from_str(&text).expect("fs seed parses")
+}
+
+/// The captured filesystem plus the root-owned file in `/tmp` that was made on the reference
+/// before the write captures (`w-other-owner`).
+pub fn writable_seed() -> FsSeed {
+    let mut s = seed();
+    let extra: rsh_proto_ftp::SeedEntry = serde_yaml_ng::from_str(
+        r#"{ path: "/tmp/w-root", content: "root file\n", mode: "0644", owner: root, group: root, uid: 0, gid: 0 }"#,
+    )
+    .expect("seed entry");
+    s.entries.push(extra);
+    s
 }
 
 /// The lab accounts: `jsmith` and `upload` (Dockerfile of the reference).

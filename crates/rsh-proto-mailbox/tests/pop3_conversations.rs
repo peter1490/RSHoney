@@ -121,13 +121,17 @@ async fn persona_a_transcript() {
     assert_eq!(s.messages_read, 3);
 
     let creds = credentials(&rig);
-    assert_eq!(creds.len(), 2);
-    assert_eq!(creds[0].0.mechanism, "pop3-user");
-    assert_eq!(creds[0].1, AuthDecision::Reject);
-    assert_eq!(creds[1].0.mechanism, "apop");
+    // The second is `PASS` without a new `USER`: refused, and recorded.
+    assert_eq!(creds.len(), 3);
+    for c in &creds[..2] {
+        assert_eq!(c.0.mechanism, "pop3-user");
+        assert_eq!(c.0.username.as_deref(), Some("alice"));
+        assert_eq!(c.1, AuthDecision::Reject);
+    }
+    assert_eq!(creds[2].0.mechanism, "apop");
     let CapturedSecret::ChallengeResponse {
         scheme, crackable, ..
-    } = &creds[1].0.secret
+    } = &creds[2].0.secret
     else {
         panic!("APOP is a challenge–response");
     };

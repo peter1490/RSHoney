@@ -1,9 +1,12 @@
 //! Recipient decisions: what drives user enumeration and relay behaviour.
 
+use std::net::IpAddr;
+
 use rsh_base::{BoxFuture, ConnInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::persona::SmtpPersona;
+use crate::sink::MailParam;
 
 /// Verdict on one recipient.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,8 +43,16 @@ pub struct RecipientQuery<'a> {
     pub address: &'a str,
     /// The current reverse path, for RCPT.
     pub sender: Option<&'a str>,
-    /// The principal of a successful AUTH.
+    /// Who the client counts as: the principal of a successful AUTH, or a login claimed by
+    /// XCLIENT where the persona counts it.
     pub authenticated_as: Option<&'a str>,
+    /// The client address to decide on: the peer, or the one XCLIENT claimed where the persona
+    /// lets claims act. `None`: the claim says it is unknown.
+    pub client_address: Option<IpAddr>,
+    /// Everything XCLIENT has claimed, one entry per attribute. Unverified.
+    pub xclient: &'a [MailParam],
+    /// The XFORWARD claims for the current message. Unverified.
+    pub xforward: &'a [MailParam],
     /// RCPT, VRFY or EXPN.
     pub purpose: QueryPurpose,
 }
@@ -54,8 +65,8 @@ pub trait RecipientPolicy: Send + Sync + 'static {
 
 /// Default policy from the persona's [`crate::persona::RecipientDirectory`]: recipients in
 /// the persona's domains are accepted (only listed users when a user list is given),
-/// `postmaster` always exists, anything else is relay unless the client authenticated and the
-/// persona allows authenticated relay.
+/// `postmaster` always exists, anything else is relay unless the client is in one of the
+/// relay networks, or authenticated and the persona allows authenticated relay.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PersonaRecipientPolicy;
 
@@ -64,7 +75,10 @@ impl PersonaRecipientPolicy {
     pub fn decide(query: &RecipientQuery<'_>) -> RecipientDecision {
         let dir = &query.persona.recipients;
         let relay = || {
-            if query.authenticated_as.is_some() && dir.relay_for_authenticated {
+            let trusted = query
+                .client_address
+                .is_some_and(|ip| dir.relay_networks.iter().any(|n| n.contains(&ip)));
+            if trusted || (query.authenticated_as.is_some() && dir.relay_for_authenticated) {
                 RecipientDecision::Accept
             } else {
                 RecipientDecision::RejectRelay

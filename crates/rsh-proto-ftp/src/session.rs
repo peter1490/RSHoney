@@ -13,14 +13,15 @@ use crate::data::{AddressFamily, PassiveListener, PassiveRequest, pasv_tuple};
 use crate::events::{
     AnomalyKind, EndReason, FsOp, FtpEvent, FtpEventKind, LineEndingSeen, TlsOutcome,
 };
+use crate::framing::{Form, Mode};
 use crate::fs::{FileKind, FsError, FtpFileSystem};
 use crate::handler::{FtpHandler, UnixIdentity};
 use crate::listing::{self, MlsKind};
 use crate::path::{self, FtpPath, PathShape};
 use crate::persona::{
-    AfterAuthInput, Announce, AnonymousPassword, EmptyArgument, EprtParse, ExtraInput, FlushPolicy,
-    FtpPersona, KNOWN_VERBS, ListArgument, MlstPath, OkFail, OverLongLine, SiteChmod, SiteCopy,
-    format_unix,
+    AfterAuthInput, Announce, AnonymousPassword, EbcdicNewline, EmptyArgument, EprtParse,
+    ExtraInput, FlushPolicy, FtpPersona, KNOWN_VERBS, ListArgument, MlstPath, OkFail, OverLongLine,
+    SiteChmod, SiteCopy, format_unix,
 };
 use crate::reply::Reply;
 use crate::template::RenderContext;
@@ -30,6 +31,15 @@ use crate::{FtpSummary, SERVICE};
 const MAX_REPLY_CODES: usize = 16;
 /// Most active targets kept in the summary.
 const MAX_TARGETS: usize = 32;
+
+/// What a write does, as `unix_writes` judges it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// A file is made or its content written.
+    Content,
+    /// A directory entry is made, removed or renamed.
+    Entry,
+}
 
 /// What the loop does next.
 #[derive(Debug)]
@@ -100,6 +110,10 @@ pub(crate) struct Session {
     pub writable: bool,
     pub upload_dirs: Vec<FtpPath>,
     pub xtype: XferType,
+    /// `MODE`, `STRU R` and the line end of `TYPE E`, where the persona offers them.
+    pub mode: Mode,
+    pub record: bool,
+    pub ebcdic: Option<u8>,
     pub rest: u64,
     pub rnfr: Option<FtpPath>,
     /// Source named by `SITE CPFR`.
@@ -145,14 +159,15 @@ impl Session {
         env: Arc<dyn Env>,
     ) -> Self {
         let l = &persona.limits;
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(l.max_session_secs);
         let ctl = Control::new(
             io,
             Arc::clone(&handler),
             l.max_session_input_bytes,
             Duration::from_secs(l.write_timeout_secs),
+            deadline,
         );
-        let now = Instant::now();
-        let deadline = now + Duration::from_secs(l.max_session_secs);
         let login_deadline = persona
             .timeouts
             .login_secs
@@ -192,6 +207,9 @@ impl Session {
             writable: false,
             upload_dirs: Vec::new(),
             xtype: XferType::Ascii,
+            mode: Mode::Stream,
+            record: false,
+            ebcdic: None,
             rest: 0,
             rnfr: None,
             cpfr: None,
@@ -249,6 +267,16 @@ impl Session {
     }
 
     /// The principal, or empty before login.
+    /// How data travels on the data connection.
+    pub(crate) fn form(&self) -> Form {
+        Form {
+            mode: self.mode,
+            record: self.record,
+            ebcdic: self.ebcdic,
+            text: self.xtype == XferType::Ascii,
+        }
+    }
+
     pub(crate) fn principal_name(&self) -> String {
         self.principal().unwrap_or_default().to_owned()
     }
@@ -276,6 +304,9 @@ impl Session {
             .and_then(|s| s.words.as_ref());
         let ctx = RenderContext {
             type_word: words.map(|w| match self.xtype {
+                XferType::Ascii if self.ebcdic.is_some() => {
+                    w.ebcdic.as_ref().unwrap_or(&w.ascii).as_str()
+                }
                 XferType::Ascii => w.ascii.as_str(),
                 XferType::Image => w.binary.as_str(),
             }),
@@ -350,7 +381,7 @@ impl Session {
     }
 
     /// Sends a reply and closes afterwards whatever it says.
-    async fn reply_then_close(&mut self, r: Option<&Reply>, reason: EndReason) -> Flow {
+    pub(crate) async fn reply_then_close(&mut self, r: Option<&Reply>, reason: EndReason) -> Flow {
         if let Some(r) = r {
             let r = r.clone();
             if let Flow::Close(EndReason::Io { error }) = self.reply(&r, &Extra::default()).await {
@@ -413,22 +444,18 @@ impl Session {
         }
     }
 
-    /// Time until the nearest deadline, capped by the idle timeout.
-    fn read_timeout(&self) -> Duration {
-        let now = Instant::now();
-        let mut t = Duration::from_secs(self.persona.timeouts.idle_secs);
-        t = t.min(self.deadline.saturating_duration_since(now));
-        if !self.logged_in()
-            && let Some(d) = self.login_deadline
-        {
-            t = t.min(d.saturating_duration_since(now));
+    /// The session limit, or the login limit when that comes first and nobody is logged in.
+    fn read_deadline(&self) -> Instant {
+        match self.login_deadline {
+            Some(d) if !self.logged_in() => d.min(self.deadline),
+            _ => self.deadline,
         }
-        t
     }
 
     async fn next_command(&mut self) -> Flow {
         let p = Arc::clone(&self.persona);
-        let timeout = self.read_timeout();
+        self.ctl.set_deadline(self.read_deadline());
+        let timeout = Duration::from_secs(p.timeouts.idle_secs);
         let limit = LineLimit {
             max: p.limits.line_max,
             with_terminator: p.limits.line_max_includes_terminator,
@@ -501,6 +528,7 @@ impl Session {
         }
         let mut redacted = false;
         let mut verb_for_event = String::new();
+        let credentials = self.credentials;
         let flow = 'cmd: {
             if line.too_long {
                 self.anomaly(
@@ -568,7 +596,7 @@ impl Session {
             if verb == "PASS" {
                 redacted = true;
             }
-            if verb != "RNTO" {
+            if verb != "RNTO" && !p.commands.rnfr_persists {
                 self.rnfr = None;
             }
             if let Some(d) = p.command_delays.get(&verb) {
@@ -593,7 +621,11 @@ impl Session {
         let raw = if redacted {
             let mut r = line.content.clone();
             if let Some(sp) = r.iter().position(|&b| b == b' ') {
-                r.truncate(sp.saturating_add(1));
+                let password = r.split_off(sp.saturating_add(1));
+                // Refused without a check (no USER, already logged in, TLS required).
+                if self.credentials == credentials && !password.is_empty() {
+                    self.refused_password(password);
+                }
             }
             r
         } else {
@@ -635,7 +667,8 @@ impl Session {
 
     async fn dispatch(&mut self, verb: &str, arg: Option<&[u8]>) -> Flow {
         let p = Arc::clone(&self.persona);
-        let known = KNOWN_VERBS.contains(&verb);
+        // `LANG` is a command of this engine only where the persona has it.
+        let known = KNOWN_VERBS.contains(&verb) && (verb != "LANG" || p.commands.lang.is_some());
         let allowed = p.pre_login.allowed.iter().any(|v| v == verb)
             && !(self.tls.is_some() && p.pre_login.plain_only.iter().any(|v| v == verb));
         if !self.logged_in() && verb != "USER" && verb != "PASS" && !allowed {
@@ -699,6 +732,18 @@ impl Session {
             "ALLO" => self.fixed(c.allo.as_ref(), &x).await,
             "SMNT" => self.fixed(c.smnt.as_ref(), &x).await,
             "HOST" => self.fixed(c.host.as_ref(), &x).await,
+            "LANG" => {
+                let Some(l) = &c.lang else {
+                    return Flow::Continue;
+                };
+                let listed = arg.is_none_or(|a| {
+                    l.languages
+                        .iter()
+                        .any(|t| t.as_bytes().eq_ignore_ascii_case(a))
+                });
+                let r = if listed { &l.ok } else { &l.unsupported };
+                self.reply(r, &x).await
+            }
             "FEAT" => {
                 let Some(f) = &c.feat else {
                     return Flow::Continue;
@@ -812,7 +857,27 @@ impl Session {
                 let Some(pr) = pr else { return Flow::Continue };
                 let ok = arg.is_some_and(|a| a.eq_ignore_ascii_case(accepted));
                 let key = arg.map(|a| String::from_utf8_lossy(a).to_ascii_uppercase());
-                let r = if ok {
+                let offered = match (verb == "MODE", key.as_deref()) {
+                    (true, Some("B")) => c.mode_block.as_ref().map(|r| (r, Some(Mode::Block))),
+                    (true, Some("C")) => c
+                        .mode_compressed
+                        .as_ref()
+                        .map(|r| (r, Some(Mode::Compressed))),
+                    (false, Some("R")) => c.stru_record.as_ref().map(|r| (r, None)),
+                    _ => None,
+                };
+                let r = if let Some((r, mode)) = offered {
+                    match mode {
+                        Some(mode) => self.mode = mode,
+                        None => self.record = true,
+                    }
+                    r
+                } else if ok {
+                    if verb == "MODE" {
+                        self.mode = Mode::Stream;
+                    } else {
+                        self.record = false;
+                    }
                     &pr.accepted
                 } else {
                     key.as_ref()
@@ -829,10 +894,14 @@ impl Session {
                 self.writable = false;
                 self.upload_dirs.clear();
                 self.xtype = XferType::Ascii;
+                self.mode = Mode::Stream;
+                self.record = false;
+                self.ebcdic = None;
                 self.rest = 0;
                 self.data = DataSetup::None;
                 self.epsv_all = false;
                 self.cpfr = None;
+                self.rnfr = None;
                 self.fixed(c.rein.as_ref(), &x).await
             }
             "ABOR" => {
@@ -973,6 +1042,31 @@ impl Session {
             _ => &p.login.user_ok,
         };
         self.reply(r, &Extra::default()).await
+    }
+
+    /// Records a password that was refused without asking the policy: the command event hides
+    /// it, so this is the only event that has it.
+    fn refused_password(&mut self, password: Vec<u8>) {
+        let user = self.user_raw.clone();
+        self.credentials = self.credentials.saturating_add(1);
+        self.emit(FtpEventKind::Credential {
+            credential: CapturedCredential {
+                mechanism: "password".to_owned(),
+                username: user
+                    .as_deref()
+                    .map(|u| String::from_utf8_lossy(u).into_owned()),
+                domain: None,
+                workstation: None,
+                secret: match String::from_utf8(password) {
+                    Ok(password) => CapturedSecret::Plaintext { password },
+                    Err(e) => CapturedSecret::PlaintextBytes {
+                        password: e.into_bytes(),
+                    },
+                },
+            },
+            username_raw: user.unwrap_or_default(),
+            decision: AuthDecision::Reject,
+        });
     }
 
     async fn cmd_pass(&mut self, arg: Option<&[u8]>) -> Flow {
@@ -1207,6 +1301,14 @@ impl Session {
         }
     }
 
+    /// Whether the session owns a node, as `chmod` requires. Always true when permissions
+    /// are not enforced.
+    pub(crate) fn owns(&self, meta: &crate::fs::FileMeta) -> bool {
+        self.unix
+            .as_ref()
+            .is_none_or(|id| id.uid == 0 || id.uid == meta.uid)
+    }
+
     /// Whether every directory above `path` grants search permission (the path can be
     /// reached). Always true when permissions are not enforced.
     pub(crate) async fn may_reach(&mut self, fs: &dyn FtpFileSystem, path: &FtpPath) -> bool {
@@ -1222,6 +1324,67 @@ impl Session {
             cur = cur.join(c);
         }
         true
+    }
+
+    /// Whether Unix permissions let the session make `change` to `target`. Always true
+    /// without `unix_writes`.
+    pub(crate) async fn unix_allows(
+        &mut self,
+        fs: &dyn FtpFileSystem,
+        target: &FtpPath,
+        change: Change,
+    ) -> bool {
+        if !self.persona.unix_writes || self.unix.as_ref().is_none_or(|id| id.uid == 0) {
+            return true;
+        }
+        if !self.may_reach(fs, target).await {
+            return false;
+        }
+        let node = fs.stat(target).await.ok();
+        // Replacing a file asks the file, everything else its directory.
+        if change == Change::Content
+            && let Some(m) = &node
+            && !m.is_dir()
+        {
+            return self.may(m, 2);
+        }
+        match fs.stat(&target.parent()).await {
+            Ok(dir) if dir.is_dir() && self.may(&dir, 2) && self.may(&dir, 1) => {
+                let sticky = change == Change::Entry && dir.mode & 0o1000 != 0;
+                !sticky || self.owns(&dir) || node.is_none_or(|m| self.owns(&m))
+            }
+            _ => false,
+        }
+    }
+
+    /// Moves the modification time of the directory holding `path`, after an entry there
+    /// was made, removed or renamed (`unix_writes`).
+    pub(crate) async fn touch_parent(&mut self, fs: &dyn FtpFileSystem, path: &FtpPath) {
+        if !self.persona.unix_writes {
+            return;
+        }
+        let now = self.now_unix();
+        if let Err(e) = fs.set_mtime(&path.parent(), now).await {
+            tracing::debug!(error = %e, "directory time not kept");
+        }
+    }
+
+    /// Gives a node the session has just created to its identity, with `mode` less the
+    /// umask (`unix_writes`). A filesystem that keeps neither is left as it is.
+    pub(crate) async fn claim_new(&mut self, fs: &dyn FtpFileSystem, path: &FtpPath, mode: u32) {
+        if !self.persona.unix_writes {
+            return;
+        }
+        let Some(id) = &self.unix else {
+            return;
+        };
+        let name = self.principal_name();
+        if let Err(e) = fs.set_owner(path, id.uid, id.gid, &name).await {
+            tracing::debug!(error = %e, "owner not kept");
+        }
+        if let Err(e) = fs.set_mode(path, mode & !self.umask).await {
+            tracing::debug!(error = %e, "mode not kept");
+        }
     }
 
     pub(crate) fn path_anomaly(&mut self, shapes: &[PathShape], raw: &[u8]) {
@@ -1313,6 +1476,11 @@ impl Session {
             path: Some(&shown),
             ..x
         };
+        // rmdir(2) refuses a path that ends in `.` (EINVAL) or `..` (ENOTEMPTY).
+        let last = arg.and_then(|a| a.split(|&b| b == b'/').rfind(|c| !c.is_empty()));
+        if op == FsOp::Rmdir && matches!(last, Some(b"." | b"..")) {
+            return self.reply(&r.fail, &x).await;
+        }
         if !self.can_write(&target, false) {
             let deny = self.persona.replies.permission_denied.clone();
             self.emit(FtpEventKind::FsChange {
@@ -1327,12 +1495,22 @@ impl Session {
             return self.reply(&r.fail, &x).await;
         };
         let now = self.now_unix();
-        let res = match op {
-            FsOp::Mkdir => fs.mkdir(&target, now).await,
-            FsOp::Rmdir => fs.remove_dir(&target).await,
-            FsOp::Delete => fs.remove_file(&target).await,
-            FsOp::Rename | FsOp::Chmod | FsOp::Copy => Err(FsError::Unsupported),
+        let res = if !self.unix_allows(fs.as_ref(), &target, Change::Entry).await {
+            Err(FsError::PermissionDenied)
+        } else {
+            match op {
+                FsOp::Mkdir => fs.mkdir(&target, now).await,
+                FsOp::Rmdir => fs.remove_dir(&target).await,
+                FsOp::Delete => fs.remove_file(&target).await,
+                FsOp::Rename | FsOp::Chmod | FsOp::Copy => Err(FsError::Unsupported),
+            }
         };
+        if res.is_ok() {
+            if op == FsOp::Mkdir {
+                self.claim_new(fs.as_ref(), &target, 0o777).await;
+            }
+            self.touch_parent(fs.as_ref(), &target).await;
+        }
         self.emit(FtpEventKind::FsChange {
             op,
             path: target.display_lossy(),
@@ -1375,12 +1553,17 @@ impl Session {
             arg: Some(mode_raw),
             ..Extra::default()
         };
-        let mode = std::str::from_utf8(mode_raw)
-            .ok()
-            .filter(|m| {
-                !m.is_empty() && m.len() <= 4 && m.bytes().all(|b| (b'0'..=b'7').contains(&b))
-            })
-            .and_then(|m| u32::from_str_radix(m, 8).ok());
+        let mode = if c.lenient_mode {
+            (!mode_raw.is_empty()).then(|| parse_octal_prefix(mode_raw))
+        } else {
+            std::str::from_utf8(mode_raw)
+                .ok()
+                .filter(|m| {
+                    !m.is_empty() && m.len() <= 4 && m.bytes().all(|b| (b'0'..=b'7').contains(&b))
+                })
+                .and_then(|m| u32::from_str_radix(m, 8).ok())
+        };
+        let mode = mode.map(|m| m & c.mode_mask.unwrap_or(0o7777));
         let Some(mode) = mode.filter(|_| !path_raw.is_empty()) else {
             return self.reply(&c.bad_argument, &x).await;
         };
@@ -1394,11 +1577,13 @@ impl Session {
             path: Some(&shown),
             ..x
         };
-        let res = if !self.can_write(&target, false) || !self.may_reach(fs.as_ref(), &target).await
-        {
-            Err(FsError::PermissionDenied)
-        } else {
+        let allowed = self.can_write(&target, false)
+            && self.may_reach(fs.as_ref(), &target).await
+            && fs.stat(&target).await.map_or(true, |m| self.owns(&m));
+        let res = if allowed {
             fs.set_mode(&target, mode).await
+        } else {
+            Err(FsError::PermissionDenied)
         };
         self.emit(FtpEventKind::FsChange {
             op: FsOp::Chmod,
@@ -1431,7 +1616,10 @@ impl Session {
                 ..Extra::default()
             };
             let ok = self.may_reach(fs.as_ref(), &target).await
-                && fs.stat(&target).await.is_ok_and(|m| !m.is_dir());
+                && fs
+                    .stat(&target)
+                    .await
+                    .is_ok_and(|m| !m.is_dir() && self.may(&m, 4));
             self.cpfr = ok.then(|| target.clone());
             return self
                 .reply(if ok { &c.cpfr_ok } else { &c.cpfr_fail }, &x)
@@ -1525,7 +1713,20 @@ impl Session {
         }
         let now = self.now_unix();
         let res = match self.fs() {
-            Some(fs) => fs.rename(&from, &to, now).await,
+            Some(fs) => {
+                if self.unix_allows(fs.as_ref(), &from, Change::Entry).await
+                    && self.unix_allows(fs.as_ref(), &to, Change::Entry).await
+                {
+                    let res = fs.rename(&from, &to, now).await;
+                    if res.is_ok() {
+                        self.touch_parent(fs.as_ref(), &from).await;
+                        self.touch_parent(fs.as_ref(), &to).await;
+                    }
+                    res
+                } else {
+                    Err(FsError::PermissionDenied)
+                }
+            }
             None => Err(FsError::NotFound),
         };
         self.emit(FtpEventKind::FsChange {
@@ -1617,14 +1818,29 @@ impl Session {
         match words.as_slice() {
             [b"A"] | [b"A", b"N"] => {
                 self.xtype = XferType::Ascii;
+                self.ebcdic = None;
                 self.reply(&t.ascii, &x).await
             }
             [b"I"] => {
                 self.xtype = XferType::Image;
+                self.ebcdic = None;
                 self.reply(&t.image, &x).await
+            }
+            [b"E"] | [b"E", b"N"] if self.persona.commands.type_ebcdic.is_some() => {
+                let Some(e) = self.persona.commands.type_ebcdic.clone() else {
+                    return Flow::Continue;
+                };
+                // A text type: the conversions of TYPE A apply before the code page.
+                self.xtype = XferType::Ascii;
+                self.ebcdic = Some(match e.newline {
+                    EbcdicNewline::Nl => 0x15,
+                    EbcdicNewline::Lf => 0x25,
+                });
+                self.reply(&e.reply, &x).await
             }
             [b"L", b"8"] | [b"L8"] if t.local8.is_some() => {
                 self.xtype = XferType::Image;
+                self.ebcdic = None;
                 let r = t.local8.clone().unwrap_or_else(|| t.unknown.clone());
                 self.reply(&r, &x).await
             }
@@ -1838,6 +2054,11 @@ impl Session {
         let p = Arc::clone(&self.persona);
         let fs = self.fs()?;
         let meta = fs.stat(target).await.ok()?;
+        if !self.may_reach(fs.as_ref(), target).await
+            || (meta.is_dir() && !directory && !self.may(&meta, 4))
+        {
+            return None;
+        }
         let now = self.now_unix();
         let rules = &p.listing;
         let mut out = Vec::new();
@@ -1905,8 +2126,8 @@ impl Session {
             Err(f) => return self.path_fail(f, &m.not_found, &x).await,
         };
         let meta = match self.fs() {
-            Some(fs) => fs.stat(&target).await.ok(),
-            None => None,
+            Some(fs) if self.may_reach(fs.as_ref(), &target).await => fs.stat(&target).await.ok(),
+            _ => None,
         };
         let shown = self.display(&target);
         let x = Extra {

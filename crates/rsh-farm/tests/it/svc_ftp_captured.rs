@@ -179,6 +179,10 @@ async fn the_farm_answers_the_vsftpd_reference_conversations_byte_for_byte() {
         let c = scenario::run(s, &transport, &target).await;
         let mut rn = scenario::normalise(r, s, engine_own_ip());
         let mut cn = scenario::normalise(&c, s, own_ip);
+        // The reference's own files name 127.0.0.1 (`pasv_address`), which is the client here.
+        for e in &mut rn.events {
+            e.data = e.data.replace(own_ip, "{own_ip}");
+        }
         mask_pasv_address(&mut rn);
         mask_pasv_address(&mut cn);
         for d in scenario::compare(&rn, &cn) {

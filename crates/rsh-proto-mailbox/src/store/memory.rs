@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use super::seed::{FolderState, MailboxState, Msg, derive_guid};
 use super::{
-    AppendResult, CopyResult, FlagUpdates, FolderInfo, FolderSnapshot, FolderStatus, MailDate,
-    MailStore, MessageMeta, SearchLimits, SearchOutcome, StoreError, StoreResult, StoreSeed,
-    canonical_flag, same_folder,
+    Acl, Annotations, AppendMessage, AppendResult, CopyResult, FlagUpdates, FolderInfo,
+    FolderSnapshot, FolderStatus, MailDate, MailStore, MessageMeta, SearchLimits, SearchOutcome,
+    StoreError, StoreResult, StoreSeed, canonical_flag, same_folder,
 };
 use crate::events::FlagOp;
 use crate::persona::{PersonaError, perr};
@@ -129,6 +129,7 @@ impl MemoryStore {
                 empty: MailboxState {
                     folders: vec![FolderState::empty("INBOX", seed.empty_uid_validity)],
                     quota_bytes: None,
+                    metadata: Default::default(),
                 },
             },
             limits,
@@ -320,6 +321,31 @@ fn next_uid(folder: &mut FolderState) -> StoreResult<u32> {
         .checked_add(1)
         .ok_or_else(|| StoreError::LimitReached("UID space exhausted".into()))?;
     Ok(uid)
+}
+
+/// Adds one message at the end of a folder whose limits the caller has checked.
+fn push_message(
+    f: &mut FolderState,
+    flags: &[String],
+    internal_date: MailDate,
+    message: Bytes,
+    limits: &StoreLimits,
+) -> StoreResult<AppendResult> {
+    let admitted = admit_flags(f, flags, true, limits);
+    let uid = next_uid(f)?;
+    let guid = derive_guid(f.uid_validity, uid, &message);
+    let uid_validity = f.uid_validity;
+    let modseq = f.bump_modseq();
+    f.messages.push(Msg {
+        uid,
+        flags: admitted,
+        internal_date,
+        raw: message,
+        guid,
+        recent: true,
+        modseq,
+    });
+    Ok(AppendResult { uid_validity, uid })
 }
 
 fn uid_validity_for_new(mb: &MailboxState, now: SystemTime) -> u32 {
@@ -593,7 +619,8 @@ impl MailStore for MemoryStore {
                     }
                 }
                 m.flags.truncate(limits.flags_per_message);
-                if before != m.flags {
+                // The same flags in another order are not a change (RFC 7162 §3.1.11).
+                if before.len() != m.flags.len() || !before.iter().all(|x| m.flags.contains(x)) {
                     changed = true;
                     m.modseq = next;
                 }
@@ -665,6 +692,48 @@ impl MailStore for MemoryStore {
         Box::pin(async move { r })
     }
 
+    fn append_all<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        messages: Vec<AppendMessage>,
+    ) -> BoxFuture<'a, StoreResult<Vec<AppendResult>>> {
+        let r = self.with(principal, |p, limits| {
+            let total = messages
+                .iter()
+                .fold(0u64, |a, m| a.saturating_add(m.message.len() as u64));
+            if p.appended.saturating_add(total) > limits.append_bytes_per_principal {
+                return Err(StoreError::OverQuota);
+            }
+            let f = find_mut(&mut p.mailbox, folder)?;
+            if !selectable(f) {
+                return Err(StoreError::NotSelectable);
+            }
+            // Everything that could refuse a later message is checked before the first.
+            if f.messages.len().saturating_add(messages.len()) > limits.messages_per_folder {
+                return Err(StoreError::LimitReached("messages per folder".into()));
+            }
+            let count = u32::try_from(messages.len()).unwrap_or(u32::MAX);
+            if f.uid_next.checked_add(count).is_none() {
+                return Err(StoreError::LimitReached("UID space exhausted".into()));
+            }
+            let mut done = Vec::with_capacity(messages.len());
+            for m in messages {
+                done.push(push_message(
+                    f,
+                    &m.flags,
+                    m.internal_date,
+                    m.message,
+                    limits,
+                )?);
+            }
+            p.appended = p.appended.saturating_add(total);
+            p.dirty |= !done.is_empty();
+            Ok(done)
+        });
+        Box::pin(async move { r })
+    }
+
     fn append<'a>(
         &'a self,
         principal: &'a str,
@@ -685,23 +754,10 @@ impl MailStore for MemoryStore {
             if f.messages.len() >= limits.messages_per_folder {
                 return Err(StoreError::LimitReached("messages per folder".into()));
             }
-            let admitted = admit_flags(f, flags, true, limits);
-            let uid = next_uid(f)?;
-            let guid = derive_guid(f.uid_validity, uid, &message);
-            let uid_validity = f.uid_validity;
-            let modseq = f.bump_modseq();
-            f.messages.push(Msg {
-                uid,
-                flags: admitted,
-                internal_date,
-                raw: message,
-                guid,
-                recent: true,
-                modseq,
-            });
+            let done = push_message(f, flags, internal_date, message, limits)?;
             p.appended = p.appended.saturating_add(size);
             p.dirty = true;
-            Ok(AppendResult { uid_validity, uid })
+            Ok(done)
         });
         Box::pin(async move { r })
     }
@@ -741,7 +797,14 @@ impl MailStore for MemoryStore {
             }
             for n in to_create {
                 let uv = uid_validity_for_new(&p.mailbox, now);
-                p.mailbox.folders.push(FolderState::empty(&n, uv));
+                let mut folder = FolderState::empty(&n, uv);
+                // A new mailbox takes the list of its parent (RFC 4314 §4).
+                folder.acl = n
+                    .rsplit_once(d)
+                    .and_then(|(parent, _)| find(&p.mailbox, parent))
+                    .and_then(|i| p.mailbox.folders.get(i))
+                    .and_then(|f| f.acl.clone());
+                p.mailbox.folders.push(folder);
             }
             p.dirty = true;
             Ok(())
@@ -858,6 +921,100 @@ impl MailStore for MemoryStore {
             v.sort_unstable();
             v.dedup();
             Ok(Some(v))
+        });
+        Box::pin(async move { r })
+    }
+
+    fn acl<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Option<Acl>>> {
+        let r = self.with(principal, |p, _| {
+            let i = find(&p.mailbox, folder).ok_or(StoreError::NoSuchFolder)?;
+            Ok(p.mailbox.folders.get(i).and_then(|f| f.acl.clone()))
+        });
+        Box::pin(async move { r })
+    }
+
+    fn set_acl<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        acl: Acl,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        let r = self.with(principal, |p, limits| {
+            let size = |a: &Acl| -> u64 { a.iter().map(|(i, r)| (i.len() + r.len()) as u64).sum() };
+            let f = find_mut(&mut p.mailbox, folder)?;
+            // What the list grows by counts against the principal's append budget.
+            let grows = size(&acl).saturating_sub(f.acl.as_ref().map_or(0, size));
+            let spent = p.appended.saturating_add(grows);
+            if spent > limits.append_bytes_per_principal {
+                return Err(StoreError::OverQuota);
+            }
+            p.appended = spent;
+            f.acl = Some(acl);
+            p.dirty = true;
+            Ok(())
+        });
+        Box::pin(async move { r })
+    }
+
+    fn metadata<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<Annotations>> {
+        let r = self.with(principal, |p, _| match folder {
+            None => Ok(p.mailbox.metadata.clone()),
+            Some(name) => {
+                let i = find(&p.mailbox, name).ok_or(StoreError::NoSuchFolder)?;
+                Ok(p.mailbox
+                    .folders
+                    .get(i)
+                    .map(|f| f.metadata.clone())
+                    .unwrap_or_default())
+            }
+        });
+        Box::pin(async move { r })
+    }
+
+    fn set_metadata<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: Option<&'a str>,
+        changes: Vec<(String, Option<Bytes>)>,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        let r = self.with(principal, |p, limits| {
+            let held = match folder {
+                None => &mut p.mailbox.metadata,
+                Some(name) => &mut find_mut(&mut p.mailbox, name)?.metadata,
+            };
+            let size = |a: &Annotations| -> u64 {
+                a.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum()
+            };
+            let mut next = held.clone();
+            for (name, value) in changes {
+                match value {
+                    Some(v) => {
+                        next.insert(name, v);
+                    }
+                    None => {
+                        next.remove(&name);
+                    }
+                }
+            }
+            // What the annotations grow by counts against the principal's append budget.
+            let spent = p
+                .appended
+                .saturating_add(size(&next).saturating_sub(size(held)));
+            if spent > limits.append_bytes_per_principal {
+                return Err(StoreError::OverQuota);
+            }
+            *held = next;
+            p.appended = spent;
+            p.dirty = true;
+            Ok(())
         });
         Box::pin(async move { r })
     }

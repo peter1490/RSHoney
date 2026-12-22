@@ -140,6 +140,10 @@ pub enum AnomalyKind {
     IdleViolation,
     /// SETQUOTA: an attempt to change the storage limits.
     QuotaChangeAttempt,
+    /// SETACL or DELETEACL: an attempt to change who may access a mailbox.
+    AclChangeAttempt,
+    /// SETMETADATA: a client stored or removed an annotation.
+    MetadataChange,
     /// A POP3 login refused because another session holds the maildrop.
     MaildropLocked,
 }

@@ -39,7 +39,7 @@ pub const KNOWN_VERBS: &[&str] = &[
     "USER", "PASS", "ACCT", "CWD", "CDUP", "SMNT", "REIN", "QUIT", "PORT", "PASV", "TYPE", "STRU",
     "MODE", "RETR", "STOR", "STOU", "APPE", "ALLO", "REST", "RNFR", "RNTO", "ABOR", "DELE", "RMD",
     "MKD", "PWD", "LIST", "NLST", "SITE", "SYST", "STAT", "HELP", "NOOP", "FEAT", "OPTS", "SIZE",
-    "MDTM", "MLST", "MLSD", "EPRT", "EPSV", "AUTH", "PBSZ", "PROT", "CCC", "HOST",
+    "MDTM", "MLST", "MLSD", "EPRT", "EPSV", "AUTH", "PBSZ", "PROT", "CCC", "HOST", "LANG",
 ];
 
 /// Complete description of one FTP product build as served by one decoy.
@@ -104,6 +104,15 @@ pub struct FtpPersona {
     /// not enforced.
     #[serde(default)]
     pub unix_permissions: bool,
+    /// With `unix_permissions`, writes are judged as the system would judge them: creating,
+    /// removing and renaming need write and search permission on the directory, replacing a
+    /// file needs write permission on the file, and in a sticky directory only the owner of
+    /// the node or of the directory removes or renames it. New files and directories belong
+    /// to the session's identity, with 0666 and 0777 less the session umask, and the
+    /// directory's modification time moves. A refused write gets the command's own failure
+    /// reply.
+    #[serde(default)]
+    pub unix_writes: bool,
     /// Delay before the engine handles a command (upper-case verb, after `aliases`), for
     /// products that are slow on some commands. Absent verbs answer at once.
     #[serde(default)]
@@ -1168,6 +1177,9 @@ pub struct TransferRules {
     pub cant_open: Reply,
     /// The data connection broke during the transfer.
     pub aborted: Reply,
+    /// The data connection of an upload broke. Absent: `aborted`.
+    #[serde(default)]
+    pub upload_aborted: Option<Reply>,
     /// `RETR` of a missing file.
     pub not_found: Reply,
     /// `RETR` of a directory. Absent: `not_found`.
@@ -1181,6 +1193,10 @@ pub struct TransferRules {
     pub ascii_download: AsciiDownload,
     /// ASCII uploads.
     pub ascii_upload: AsciiUpload,
+    /// `STOR` after `REST` writes over the file from that offset and keeps what follows the
+    /// uploaded bytes. Default: the file ends with them.
+    #[serde(default)]
+    pub rest_stor_keeps_tail: bool,
     /// The control connection is read during a transfer so that `ABOR` interrupts it.
     /// Default: true. If false, commands wait until the transfer ends.
     #[serde(default = "yes")]
@@ -1201,6 +1217,10 @@ pub struct StouNaming {
     pub use_argument: bool,
     /// Appended when the name exists; `{n}` is replaced by 1, 2, … (for example `.{n}`).
     pub collision_suffix: String,
+    /// The `stou_name` is never used as it is: the first file already gets suffix 1. A name
+    /// given as argument is used as it is when free.
+    #[serde(default)]
+    pub suffix_default: bool,
     /// Names tried, the first one included, before `upload_denied` (1 to 1000).
     pub max_tries: u32,
 }
@@ -1252,8 +1272,8 @@ pub struct StatReplies {
     #[serde(default)]
     pub words: Option<StatWords>,
     /// `STAT` without argument while a transfer runs (`{bytes}`: bytes moved so far),
-    /// answered at once. Needs `transfer.watch_abor`. Absent: `STAT` waits until the
-    /// transfer ends.
+    /// answered at once. Without `transfer.watch_abor`, `ABOR` still waits for the end of
+    /// the transfer. Absent: `STAT` waits until the transfer ends.
     #[serde(default)]
     pub during_transfer: Option<Reply>,
 }
@@ -1266,6 +1286,9 @@ pub struct StatWords {
     pub ascii: String,
     /// `{type_word}` in TYPE I.
     pub binary: String,
+    /// `{type_word}` in TYPE E. Absent: `ascii`.
+    #[serde(default)]
+    pub ebcdic: Option<String>,
     /// `{control_word}` on a plain control connection.
     pub control_plain: String,
     /// `{control_word}` under TLS.
@@ -1309,6 +1332,13 @@ pub struct SiteChmod {
     pub fail: Reply,
     /// Mode or path missing, or the mode is not octal.
     pub bad_argument: Reply,
+    /// The mode is read as the octal digits the argument begins with (`75x` is 75, `abc` is
+    /// 0). Default: one to four octal digits, anything else is `bad_argument`.
+    #[serde(default)]
+    pub lenient_mode: bool,
+    /// The mode bits that can be set (511 is `0o777`). Default: `0o7777`.
+    #[serde(default)]
+    pub mode_mask: Option<u32>,
 }
 
 /// `SITE CPFR` / `SITE CPTO`.
@@ -1417,7 +1447,8 @@ pub struct TypeReplies {
     #[serde(default)]
     pub local8: Option<Reply>,
     /// Replies to other arguments (upper case, words joined by one space: `E`, `E N`,
-    /// `A T`, `L 7`…). They change only the reply: the representation stays as it was.
+    /// `A T`, `L 7`…). They change only the reply: the representation stays as it was
+    /// (`commands.type_ebcdic` is what makes `TYPE E` take effect).
     #[serde(default)]
     pub values: BTreeMap<String, Reply>,
     /// Anything else.
@@ -1431,11 +1462,45 @@ pub struct ParamReplies {
     /// `MODE S` / `STRU F`.
     pub accepted: Reply,
     /// Replies to other arguments (upper case: `B`, `C`, `R`, `P`…). They change only the
-    /// reply: transfers stay in stream mode and file structure.
+    /// reply: what makes `MODE B`, `MODE C` and `STRU R` take effect is `commands.mode_block`,
+    /// `mode_compressed` and `stru_record`.
     #[serde(default)]
     pub values: BTreeMap<String, Reply>,
     /// Anything else.
     pub other: Reply,
+}
+
+/// `TYPE E`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EbcdicType {
+    /// Reply to `TYPE E`.
+    pub reply: Reply,
+    /// The byte that ends a line.
+    pub newline: EbcdicNewline,
+}
+
+/// The line end of EBCDIC text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EbcdicNewline {
+    /// `NL`, 0x15 (RFC 959 3.1.1.2).
+    Nl,
+    /// `LF`, 0x25.
+    Lf,
+}
+
+/// `LANG` (RFC 2640). Only the reply to `LANG` itself depends on the language: every other
+/// text stays as the persona has it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LangReplies {
+    /// Language tags accepted, compared without case.
+    pub languages: Vec<String>,
+    /// A listed tag, or no argument (`{arg}`).
+    pub ok: Reply,
+    /// Any other tag (`{arg}`).
+    pub unsupported: Reply,
 }
 
 /// `ABOR`.
@@ -1518,6 +1583,10 @@ pub struct CommandReplies {
     /// `RNTO`.
     #[serde(default)]
     pub rnto: Option<RntoReplies>,
+    /// The file named by `RNFR` is remembered until `RNTO`, whatever comes in between.
+    /// Default: any other command forgets it.
+    #[serde(default)]
+    pub rnfr_persists: bool,
     /// `SIZE`.
     #[serde(default)]
     pub size: Option<SizeReplies>,
@@ -1536,6 +1605,23 @@ pub struct CommandReplies {
     /// `STRU`.
     #[serde(default)]
     pub stru: Option<ParamReplies>,
+    /// `MODE B` accepted: transfers use block mode (RFC 959 3.4.2). Absent: as `mode` says.
+    #[serde(default)]
+    pub mode_block: Option<Reply>,
+    /// `MODE C` accepted: compressed mode (3.4.3). Absent: as `mode` says.
+    #[serde(default)]
+    pub mode_compressed: Option<Reply>,
+    /// `STRU R` accepted: record structure (3.1.2.2), a record being a line of text. Absent:
+    /// as `stru` says.
+    #[serde(default)]
+    pub stru_record: Option<Reply>,
+    /// `TYPE E` (and `E N`) accepted: data is sent in EBCDIC, code page 037. Absent: as
+    /// `type` says.
+    #[serde(default)]
+    pub type_ebcdic: Option<EbcdicType>,
+    /// `LANG` (RFC 2640). Absent: not implemented.
+    #[serde(default)]
+    pub lang: Option<LangReplies>,
     /// `ALLO`.
     #[serde(default)]
     pub allo: Option<Reply>,
@@ -1576,6 +1662,7 @@ impl FtpPersona {
             "PASV" => self.passive.pasv.is_some(),
             "EPSV" => self.passive.epsv.is_some(),
             "STRU" => c.stru.is_some(),
+            "LANG" => c.lang.is_some(),
             "MODE" => c.mode.is_some(),
             "STOU" => self.transfer.stou.is_some(),
             "APPE" => self.transfer.appe.is_some(),
@@ -1617,6 +1704,45 @@ impl FtpPersona {
         }
         if let Some(df) = &self.date_format {
             df.check().map_err(|e| perr("date_format", e))?;
+        }
+        for (name, offered, base) in [
+            (
+                "commands.mode_block",
+                self.commands.mode_block.is_some(),
+                self.commands.mode.is_some(),
+            ),
+            (
+                "commands.mode_compressed",
+                self.commands.mode_compressed.is_some(),
+                self.commands.mode.is_some(),
+            ),
+            (
+                "commands.stru_record",
+                self.commands.stru_record.is_some(),
+                self.commands.stru.is_some(),
+            ),
+        ] {
+            if offered && !base {
+                return Err(perr(
+                    name,
+                    "needs the command's own replies (`mode` or `stru`)",
+                ));
+            }
+        }
+        if let Some(l) = &self.commands.lang
+            && (l.languages.is_empty()
+                || l.languages.len() > 64
+                || l.languages.iter().any(|t| {
+                    t.is_empty() || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }))
+        {
+            return Err(perr(
+                "commands.lang.languages",
+                "1 to 64 tags of letters, digits and '-'",
+            ));
+        }
+        if self.unix_writes && !self.unix_permissions {
+            return Err(perr("unix_writes", "needs unix_permissions"));
         }
         let mut result = Ok(());
         self.visit_replies(&mut |path, r| {
@@ -1772,6 +1898,19 @@ impl FtpPersona {
                 ));
             }
         }
+        if let Some(mask) = self
+            .commands
+            .site
+            .as_ref()
+            .and_then(|s| s.chmod.as_ref())
+            .and_then(|c| c.mode_mask)
+            && mask > 0o7777
+        {
+            return Err(perr(
+                "commands.site.chmod.mode_mask",
+                "at most 4095 (0o7777)",
+            ));
+        }
         if let Some(tls) = &self.tls {
             if tls.mechanisms.is_empty() {
                 return Err(perr("tls.mechanisms", "at least one mechanism"));
@@ -1841,6 +1980,7 @@ impl FtpPersona {
                     &w.control_tls,
                     &w.data_clear,
                     &w.data_private,
+                    w.ebcdic.as_ref().unwrap_or(&w.ascii),
                 ]
                 .iter()
                 .any(|m| m.contains(['\r', '\n']))
@@ -2053,6 +2193,9 @@ impl FtpPersona {
         f("transfer.no_data_connection", &t.no_data_connection);
         f("transfer.cant_open", &t.cant_open);
         f("transfer.aborted", &t.aborted);
+        if let Some(r) = &t.upload_aborted {
+            f("transfer.upload_aborted", r);
+        }
         f("transfer.not_found", &t.not_found);
         opt(f, "transfer.is_directory", &t.is_directory);
         f("transfer.upload_denied", &t.upload_denied);
@@ -2140,6 +2283,16 @@ impl FtpPersona {
                     f(&format!("{p}.values.{k}"), r);
                 }
             }
+        }
+        opt(f, "commands.mode_block", &c.mode_block);
+        opt(f, "commands.mode_compressed", &c.mode_compressed);
+        opt(f, "commands.stru_record", &c.stru_record);
+        if let Some(x) = &c.type_ebcdic {
+            f("commands.type_ebcdic.reply", &x.reply);
+        }
+        if let Some(x) = &c.lang {
+            f("commands.lang.ok", &x.ok);
+            f("commands.lang.unsupported", &x.unsupported);
         }
         opt(f, "commands.allo", &c.allo);
         opt(f, "commands.acct", &c.acct);

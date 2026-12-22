@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicU16, Ordering};
 
 use rsh_base::{BoxFuture, BoxedIo, ConnInfo, SystemEnv};
 use rsh_proto_ftp::{
-    DataChannelProvider, DataError, FtpServices, MemoryFs, PassiveListener, PassiveRequest,
-    serve_connection,
+    DataChannelProvider, DataError, FtpFileSystem, FtpServices, MemoryFs, OverlayFs, OverlayLimits,
+    PassiveListener, PassiveRequest, serve_connection,
 };
 use tokio::net::TcpListener;
 
@@ -106,7 +106,14 @@ async fn main() -> std::process::ExitCode {
         _ => engine::LabTls::self_signed(),
     };
     let tls = Arc::new(tls);
-    let fs = Arc::new(MemoryFs::from_seed(&engine::seed()).expect("seed builds"));
+    // `--writable`: the reference with `write_enable=YES` (persona-writable.yaml).
+    let writable = args.iter().any(|a| a == "--writable");
+    let fs: Arc<dyn FtpFileSystem> = if writable {
+        let base = MemoryFs::from_seed(&engine::writable_seed()).expect("seed builds");
+        Arc::new(OverlayFs::new(Arc::new(base), OverlayLimits::default()))
+    } else {
+        Arc::new(MemoryFs::from_seed(&engine::seed()).expect("seed builds"))
+    };
     let services = Arc::new(
         FtpServices::new(fs)
             .with_auth_policy(Arc::new(engine::LabAccounts))
@@ -119,7 +126,11 @@ async fn main() -> std::process::ExitCode {
             }))
             .with_unix_identities(engine::identities()),
     );
-    let persona = Arc::new(engine::persona());
+    let persona = Arc::new(engine::persona_file(if writable {
+        "persona-writable.yaml"
+    } else {
+        "persona.yaml"
+    }));
     let env = Arc::new(SystemEnv::new());
     let listener = TcpListener::bind(listen).await.expect("bind");
     eprintln!("serving on {listen}, passive {min}-{max}, clients seen as {peer_ip}");

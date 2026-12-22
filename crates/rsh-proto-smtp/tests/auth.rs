@@ -57,8 +57,10 @@ async fn plain_initial_response_accept_and_reject() {
     c.expect("221 2.0.0 Bye\r\n").await;
     let (summary, events, _) = h.finish().await;
     assert_eq!(summary.authenticated_as.as_deref(), Some("alice"));
-    assert_eq!(summary.credentials, 2);
+    // The third was refused because the session was logged in already.
+    assert_eq!(summary.credentials, 3);
     let creds = credentials(&events);
+    assert_eq!(creds[2].2, AuthDecision::Reject);
     assert_eq!(creds[0].0.mechanism, "plain");
     assert_eq!(creds[0].0.username.as_deref(), Some("alice"));
     assert_eq!(creds[0].0.workstation.as_deref(), Some("c.test"));

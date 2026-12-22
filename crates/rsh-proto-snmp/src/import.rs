@@ -49,6 +49,7 @@ pub struct ImportReport {
 /// Textual names and the identifiers they stand for, as `snmptranslate -Tz` prints them
 /// (`"sysDescr"  "1.3.6.1.2.1.1.1"`, quotes optional), one per line. A name may carry its
 /// module (`SNMPv2-MIB::sysDescr`); lookups try the module-qualified form, then the bare name.
+/// [`parse_mibs`](crate::mib::parse_mibs) builds one from MIB files.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NameMap {
     names: BTreeMap<String, Oid>,
@@ -128,10 +129,15 @@ impl NameMap {
             name.rsplit_once("::")
                 .map_or(name.clone(), |(_, n)| n.to_owned())
         };
-        let base = self
-            .get(&lookup)
-            .ok_or_else(|| format!("unknown name {lookup:?}"))?;
-        let mut arcs = base.arcs().to_vec();
+        // The three roots of the registration tree (X.660) need no map: net-snmp prints
+        // them by name but `snmptranslate -Tz` does not list them.
+        let mut arcs = match (self.get(&lookup), lookup.as_str()) {
+            (Some(base), _) => base.arcs().to_vec(),
+            (None, "ccitt") => vec![0],
+            (None, "iso") => vec![1],
+            (None, "joint-iso-ccitt") => vec![2],
+            (None, _) => return Err(format!("unknown name {lookup:?}")),
+        };
         let mut notes = Vec::new();
         for seg in segments.iter().skip(named + 1) {
             match seg {
@@ -152,6 +158,15 @@ impl NameMap {
         }
         Ok((Oid::from(arcs), notes))
     }
+}
+
+/// Whether `text` is an identifier written from a root of the registration tree, as
+/// net-snmp prints it when no MIB is loaded (`iso.3.6.1…`).
+fn starts_at_a_root(text: &str) -> bool {
+    let t = text.trim_start();
+    ["iso.", "ccitt.", "joint-iso-ccitt."]
+        .iter()
+        .any(|root| t.starts_with(root))
 }
 
 enum Segment {
@@ -428,7 +443,8 @@ fn parse_value(rest: &str, names: Option<&NameMap>) -> Result<Parsed, String> {
         }
         // net-snmp renders a zero-length OID as `.0` (and `06 01 00` as `.0.0`); a single
         // arc cannot come from a standard decoding, so `.0` is read as zero-length.
-        "OID" if matches!(body.trim(), "" | "." | ".0" | "0") => {
+        // With MIBs loaded net-snmp writes the same `.0` as `ccitt`, the name of that arc.
+        "OID" if matches!(body.trim(), "" | "." | ".0" | "0" | "ccitt") => {
             flags.push("zero-length OID rendering (`.0`): zero-length encoding assumed".into());
             p(
                 ValueType::Oid,
@@ -440,14 +456,15 @@ fn parse_value(rest: &str, names: Option<&NameMap>) -> Result<Parsed, String> {
         "OID" => {
             let o: Oid = match (body.trim().parse::<Oid>(), names) {
                 (Ok(o), _) => o,
-                (Err(_), Some(n)) => {
+                (Err(_), n) if n.is_some() || starts_at_a_root(body) => {
                     let (o, notes) = n
+                        .unwrap_or(&NameMap::new())
                         .resolve(body.trim())
                         .map_err(|e| format!("OID value {body:?}: {e}"))?;
                     flags.extend(notes);
                     o
                 }
-                (Err(_), None) => {
+                (Err(_), _) => {
                     return Err(format!("textual or bad OID value {body:?} (use -On)"));
                 }
             };
@@ -507,6 +524,7 @@ fn import(text: &str, source: &str, names: Option<&NameMap>) -> (TreeDescriptor,
             o.starts_with('.')
                 || o.starts_with(|c: char| c.is_ascii_digit())
                 || o.contains("::")
+                || starts_at_a_root(o)
                 || names.is_some_and(|n| {
                     !o.contains(' ')
                         && o.split(['.', '['])
@@ -546,19 +564,21 @@ fn import(text: &str, source: &str, names: Option<&NameMap>) -> (TreeDescriptor,
         let mut id_notes = Vec::new();
         let oid: Oid = match (oid_text.trim().parse(), names) {
             (Ok(o), _) => o,
-            (Err(_), Some(n)) => match n.resolve(oid_text) {
-                Ok((o, notes)) => {
-                    id_notes = notes;
-                    o
+            (Err(_), n) if n.is_some() || starts_at_a_root(oid_text) => {
+                match n.unwrap_or(&NameMap::new()).resolve(oid_text) {
+                    Ok((o, notes)) => {
+                        id_notes = notes;
+                        o
+                    }
+                    Err(e) => {
+                        report
+                            .skipped
+                            .push((line_no, format!("identifier {:?}: {e}", oid_text.trim())));
+                        continue;
+                    }
                 }
-                Err(e) => {
-                    report
-                        .skipped
-                        .push((line_no, format!("identifier {:?}: {e}", oid_text.trim())));
-                    continue;
-                }
-            },
-            (Err(_), None) => {
+            }
+            (Err(_), _) => {
                 report.skipped.push((
                     line_no,
                     format!("not a numeric identifier: {:?}", oid_text.trim()),

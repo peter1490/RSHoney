@@ -7,10 +7,12 @@
 
 use std::ops::Range;
 
+use super::metadata::Depth;
 use crate::events::FlagOp;
 use crate::mime::{days_from_civil, month_number};
 use crate::persona::IMAP_VERBS;
 use crate::search::{SearchKey, SeqNum, SeqSet};
+use crate::sortthread::{Criterion, SortKey};
 use crate::store::MailDate;
 
 /// Bounds applied while parsing.
@@ -116,6 +118,44 @@ pub(crate) struct SelectParams {
 }
 
 /// Parsed arguments.
+/// `NOTIFY SET`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NotifySet {
+    /// The STATUS indicator.
+    pub status: bool,
+    pub groups: Vec<NotifyGroup>,
+}
+
+/// One event group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NotifyGroup {
+    pub filter: NotifyFilter,
+    /// Empty for `NONE`.
+    pub events: Vec<NotifyEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NotifyFilter {
+    Selected,
+    SelectedDelayed,
+    Inboxes,
+    Personal,
+    Subscribed,
+    Subtree(Vec<Vec<u8>>),
+    Mailboxes(Vec<Vec<u8>>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NotifyEvent {
+    pub name: String,
+    /// The attributes of `MessageNew (…)`.
+    pub fetch: Vec<FetchItem>,
+}
+
+/// Event groups of one NOTIFY, events of one group and mailboxes of one filter.
+const NOTIFY_GROUPS_MAX: usize = 16;
+const NOTIFY_NAMES_MAX: usize = 64;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Args {
     None,
@@ -189,6 +229,26 @@ pub(crate) enum Args {
         mailbox: Vec<u8>,
     },
     UidExpunge(SeqSet),
+    /// GETACL, MYRIGHTS, LISTRIGHTS, SETACL and DELETEACL: the mailbox and what follows it.
+    Acl {
+        mailbox: Vec<u8>,
+        identifier: Option<Vec<u8>>,
+        rights: Option<Vec<u8>>,
+    },
+    /// GETMETADATA (RFC 5464). The mailbox is empty for server annotations.
+    GetMetadata {
+        mailbox: Vec<u8>,
+        entries: Vec<Vec<u8>>,
+        depth: Depth,
+        max_size: Option<u64>,
+    },
+    /// SETMETADATA: entries with their new value, `None` for NIL.
+    SetMetadata {
+        mailbox: Vec<u8>,
+        changes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    },
+    /// NOTIFY (RFC 5465); `None` for `NOTIFY NONE`.
+    Notify(Option<NotifySet>),
     /// GETQUOTA root, GETQUOTAROOT mailbox.
     Quota(Vec<u8>),
     /// SETQUOTA root (resource limit …).
@@ -198,6 +258,38 @@ pub(crate) enum Args {
     },
     /// COMPRESS algorithm, upper case.
     Compress(String),
+    /// SORT (RFC 5256).
+    Sort {
+        criteria: Vec<Criterion>,
+        charset: String,
+        key: SearchKey,
+        /// Span of the search criteria in the command bytes.
+        span: Range<usize>,
+    },
+    /// THREAD (RFC 5256).
+    Thread {
+        /// Upper case.
+        algorithm: String,
+        charset: String,
+        key: SearchKey,
+        span: Range<usize>,
+    },
+}
+
+impl Args {
+    /// Whether `$` appears among the arguments.
+    pub(crate) fn uses_saved(&self) -> bool {
+        match self {
+            Self::Fetch { set, .. } | Self::Store { set, .. } | Self::Copy { set, .. } => {
+                set.is_saved()
+            }
+            Self::UidExpunge(set) => set.is_saved(),
+            Self::Search { key, .. } | Self::Sort { key, .. } | Self::Thread { key, .. } => {
+                key.uses_saved()
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A parsed command.
@@ -498,6 +590,98 @@ impl<'a> P<'a> {
             .is_some_and(|s| s.eq_ignore_ascii_case(w))
     }
 
+    /// `(filter events)` of NOTIFY SET.
+    fn notify_group(&mut self) -> PResult<NotifyGroup> {
+        if !self.eat(b'(') {
+            return syn("expected an event group");
+        }
+        let word = self.atom()?.to_ascii_lowercase();
+        self.sp()?;
+        let filter = match word.as_slice() {
+            b"selected" => NotifyFilter::Selected,
+            b"selected-delayed" => NotifyFilter::SelectedDelayed,
+            b"inboxes" => NotifyFilter::Inboxes,
+            b"personal" => NotifyFilter::Personal,
+            b"subscribed" => NotifyFilter::Subscribed,
+            b"subtree" | b"mailboxes" => {
+                let mut names = Vec::new();
+                if self.eat(b'(') {
+                    loop {
+                        names.push(self.astring()?);
+                        if names.len() > NOTIFY_NAMES_MAX {
+                            return Err(FailKind::Limit("too many mailboxes".into()));
+                        }
+                        if self.eat(b')') {
+                            break;
+                        }
+                        self.sp()?;
+                    }
+                } else {
+                    names.push(self.astring()?);
+                }
+                self.sp()?;
+                if word == b"subtree" {
+                    NotifyFilter::Subtree(names)
+                } else {
+                    NotifyFilter::Mailboxes(names)
+                }
+            }
+            _ => return syn("unknown mailbox filter"),
+        };
+        let mut events = Vec::new();
+        if self.eat(b'(') {
+            loop {
+                let name = lossy_string(self.atom()?);
+                let mut fetch = Vec::new();
+                if name.eq_ignore_ascii_case("MessageNew") && self.peek_ci(b" (") {
+                    self.sp()?;
+                    fetch = self.fetch_items()?;
+                }
+                events.push(NotifyEvent { name, fetch });
+                if events.len() > NOTIFY_GROUPS_MAX {
+                    return Err(FailKind::Limit("too many events".into()));
+                }
+                if self.eat(b')') {
+                    break;
+                }
+                self.sp()?;
+            }
+        } else if !self.atom()?.eq_ignore_ascii_case(b"NONE") {
+            return syn("expected events or NONE");
+        }
+        if !self.eat(b')') {
+            return syn("unterminated event group");
+        }
+        Ok(NotifyGroup { filter, events })
+    }
+
+    /// `(MAXSIZE n DEPTH d)` of GETMETADATA.
+    fn metadata_options(&mut self, depth: &mut Depth, max_size: &mut Option<u64>) -> PResult<()> {
+        if !self.eat(b'(') {
+            return syn("expected options");
+        }
+        loop {
+            let name = self.atom()?.to_ascii_uppercase();
+            self.sp()?;
+            match name.as_slice() {
+                b"MAXSIZE" => *max_size = Some(self.number64()?),
+                b"DEPTH" => {
+                    *depth = match self.atom()?.to_ascii_lowercase().as_slice() {
+                        b"0" => Depth::Zero,
+                        b"1" => Depth::One,
+                        b"infinity" => Depth::Infinity,
+                        _ => return syn("DEPTH is 0, 1 or infinity"),
+                    };
+                }
+                _ => return syn("unknown GETMETADATA option"),
+            }
+            if self.eat(b')') {
+                return Ok(());
+            }
+            self.sp()?;
+        }
+    }
+
     fn list_mailbox(&mut self) -> PResult<Vec<u8>> {
         match self.peek() {
             Some(b'"' | b'{') => self.string(),
@@ -551,6 +735,15 @@ impl<'a> P<'a> {
             }
         }
         Ok(SeqSet(out))
+    }
+
+    /// The message set of a command or search key: also `$`, alone (RFC 5182).
+    fn message_set(&mut self) -> PResult<SeqSet> {
+        if self.eat(b'$') {
+            Ok(SeqSet(Vec::new()))
+        } else {
+            self.seq_set()
+        }
     }
 
     fn flag(&mut self) -> PResult<String> {
@@ -831,8 +1024,11 @@ impl<'a> P<'a> {
             self.leave();
             return Ok(SearchKey::And(v));
         }
-        if self.peek().is_some_and(|b| b.is_ascii_digit() || b == b'*') {
-            return self.seq_set().map(SearchKey::Seq);
+        if self
+            .peek()
+            .is_some_and(|b| b.is_ascii_digit() || b == b'*' || b == b'$')
+        {
+            return self.message_set().map(SearchKey::Seq);
         }
         let kw = self.keyword()?;
         let s = |p: &mut Self| -> PResult<Vec<u8>> {
@@ -898,7 +1094,7 @@ impl<'a> P<'a> {
             }
             "UID" => {
                 self.sp()?;
-                SearchKey::UidSet(self.seq_set()?)
+                SearchKey::UidSet(self.message_set()?)
             }
             "MODSEQ" => {
                 self.sp()?;
@@ -1100,7 +1296,7 @@ pub(crate) fn parse_command(b: &[u8], lim: &ParseLimits) -> Result<Command, Pars
         };
         if !matches!(
             sub.as_str(),
-            "FETCH" | "SEARCH" | "STORE" | "COPY" | "MOVE" | "EXPUNGE"
+            "FETCH" | "SEARCH" | "SORT" | "THREAD" | "STORE" | "COPY" | "MOVE" | "EXPUNGE"
         ) {
             return Err(fail(
                 Some(verb),
@@ -1129,7 +1325,15 @@ fn status_items(p: &mut P<'_>) -> PResult<Vec<String>> {
         let k = p.keyword()?.to_ascii_uppercase();
         if !matches!(
             k.as_str(),
-            "MESSAGES" | "RECENT" | "UIDNEXT" | "UIDVALIDITY" | "UNSEEN" | "HIGHESTMODSEQ"
+            "MESSAGES"
+                | "RECENT"
+                | "UIDNEXT"
+                | "UIDVALIDITY"
+                | "UNSEEN"
+                | "HIGHESTMODSEQ"
+                | "SIZE"
+                | "DELETED"
+                | "DELETED-STORAGE"
         ) {
             return syn("unknown STATUS item");
         }
@@ -1223,6 +1427,29 @@ fn select_params(p: &mut P<'_>) -> PResult<SelectParams> {
     Ok(out)
 }
 
+/// One or more search keys, and where they stand in the command.
+fn search_criteria(p: &mut P<'_>) -> PResult<(SearchKey, Range<usize>)> {
+    let start = p.pos;
+    let mut keys = vec![p.search_key()?];
+    while p.eat(b' ') {
+        keys.push(p.search_key()?);
+    }
+    let span = start..p.pos;
+    let key = if keys.len() == 1 {
+        keys.pop().unwrap_or(SearchKey::All)
+    } else {
+        SearchKey::And(keys)
+    };
+    Ok((key, span))
+}
+
+fn lossy_string(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+/// Entries one METADATA command may name.
+const METADATA_ENTRIES_MAX: usize = 64;
+
 fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
     let args = match verb {
         "CAPABILITY" | "NOOP" | "LOGOUT" | "STARTTLS" | "NAMESPACE" | "CHECK" | "CLOSE"
@@ -1230,7 +1457,7 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
         "EXPUNGE" if !uid => Args::None,
         "EXPUNGE" => {
             p.sp()?;
-            Args::UidExpunge(p.seq_set()?)
+            Args::UidExpunge(p.message_set()?)
         }
         "LOGIN" => {
             p.sp()?;
@@ -1434,6 +1661,63 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
             let items = status_items(p)?;
             Args::Status { mailbox, items }
         }
+        "SORT" => {
+            p.sp()?;
+            if !p.eat(b'(') {
+                return syn("SORT needs criteria");
+            }
+            let mut criteria = Vec::new();
+            loop {
+                let mut name = String::from_utf8_lossy(p.atom()?).to_ascii_uppercase();
+                let reverse = name == "REVERSE";
+                if reverse {
+                    p.sp()?;
+                    name = String::from_utf8_lossy(p.atom()?).to_ascii_uppercase();
+                }
+                let key = match name.as_str() {
+                    "ARRIVAL" => SortKey::Arrival,
+                    "CC" => SortKey::Cc,
+                    "DATE" => SortKey::Date,
+                    "FROM" => SortKey::From,
+                    "SIZE" => SortKey::Size,
+                    "SUBJECT" => SortKey::Subject,
+                    "TO" => SortKey::To,
+                    _ => return syn("unknown sort key"),
+                };
+                criteria.push(Criterion { reverse, key });
+                if criteria.len() > 16 {
+                    return Err(FailKind::Limit("too many sort criteria".into()));
+                }
+                if p.eat(b')') {
+                    break;
+                }
+                p.sp()?;
+            }
+            p.sp()?;
+            let charset = String::from_utf8_lossy(&p.astring()?).to_ascii_uppercase();
+            p.sp()?;
+            let (key, span) = search_criteria(p)?;
+            Args::Sort {
+                criteria,
+                charset,
+                key,
+                span,
+            }
+        }
+        "THREAD" => {
+            p.sp()?;
+            let algorithm = String::from_utf8_lossy(p.atom()?).to_ascii_uppercase();
+            p.sp()?;
+            let charset = String::from_utf8_lossy(&p.astring()?).to_ascii_uppercase();
+            p.sp()?;
+            let (key, span) = search_criteria(p)?;
+            Args::Thread {
+                algorithm,
+                charset,
+                key,
+                span,
+            }
+        }
         "SEARCH" => {
             p.sp()?;
             let mut ret = None;
@@ -1467,17 +1751,7 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
                 charset = Some(String::from_utf8_lossy(&p.astring()?).to_ascii_uppercase());
                 p.sp()?;
             }
-            let start = p.pos;
-            let mut keys = vec![p.search_key()?];
-            while p.eat(b' ') {
-                keys.push(p.search_key()?);
-            }
-            let span = start..p.pos;
-            let key = if keys.len() == 1 {
-                keys.pop().unwrap_or(SearchKey::All)
-            } else {
-                SearchKey::And(keys)
-            };
+            let (key, span) = search_criteria(p)?;
             Args::Search {
                 charset,
                 key,
@@ -1487,7 +1761,7 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
         }
         "FETCH" => {
             p.sp()?;
-            let set = p.seq_set()?;
+            let set = p.message_set()?;
             p.sp()?;
             let items = p.fetch_items()?;
             let mut changed_since = None;
@@ -1524,7 +1798,7 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
         }
         "STORE" => {
             p.sp()?;
-            let set = p.seq_set()?;
+            let set = p.message_set()?;
             p.sp()?;
             let mut unchanged_since = None;
             if p.eat(b'(') {
@@ -1575,12 +1849,123 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
         }
         "COPY" | "MOVE" => {
             p.sp()?;
-            let set = p.seq_set()?;
+            let set = p.message_set()?;
             p.sp()?;
             Args::Copy {
                 set,
                 mailbox: p.astring()?,
             }
+        }
+        "GETACL" | "MYRIGHTS" | "LISTRIGHTS" | "SETACL" | "DELETEACL" => {
+            p.sp()?;
+            let mailbox = p.astring()?;
+            let mut identifier = None;
+            let mut rights = None;
+            if !matches!(verb, "GETACL" | "MYRIGHTS") {
+                p.sp()?;
+                identifier = Some(p.astring()?);
+            }
+            if verb == "SETACL" {
+                p.sp()?;
+                rights = Some(p.astring()?);
+            }
+            Args::Acl {
+                mailbox,
+                identifier,
+                rights,
+            }
+        }
+        "NOTIFY" => {
+            p.sp()?;
+            let word = p.atom()?.to_ascii_uppercase();
+            match word.as_slice() {
+                b"NONE" => Args::Notify(None),
+                b"SET" => {
+                    p.sp()?;
+                    let status = p.peek_ci(b"STATUS ");
+                    if status {
+                        p.atom()?;
+                        p.sp()?;
+                    }
+                    let mut groups = Vec::new();
+                    loop {
+                        groups.push(p.notify_group()?);
+                        if groups.len() > NOTIFY_GROUPS_MAX {
+                            return Err(FailKind::Limit("too many event groups".into()));
+                        }
+                        if !p.eat(b' ') {
+                            break;
+                        }
+                    }
+                    Args::Notify(Some(NotifySet { status, groups }))
+                }
+                _ => return syn("NOTIFY is followed by SET or NONE"),
+            }
+        }
+        "GETMETADATA" => {
+            p.sp()?;
+            let mut depth = Depth::Zero;
+            let mut max_size = None;
+            // RFC 5464 puts the options before the mailbox in its syntax and after it in its
+            // examples: both are read.
+            if p.peek() == Some(b'(') {
+                p.metadata_options(&mut depth, &mut max_size)?;
+                p.sp()?;
+            }
+            let mailbox = p.astring()?;
+            p.sp()?;
+            if p.peek_ci(b"(MAXSIZE ") || p.peek_ci(b"(DEPTH ") {
+                p.metadata_options(&mut depth, &mut max_size)?;
+                p.sp()?;
+            }
+            let mut entries = Vec::new();
+            if p.eat(b'(') {
+                loop {
+                    entries.push(p.astring()?);
+                    if entries.len() > METADATA_ENTRIES_MAX {
+                        return Err(FailKind::Limit("too many metadata entries".into()));
+                    }
+                    if p.eat(b')') {
+                        break;
+                    }
+                    p.sp()?;
+                }
+            } else {
+                entries.push(p.astring()?);
+            }
+            Args::GetMetadata {
+                mailbox,
+                entries,
+                depth,
+                max_size,
+            }
+        }
+        "SETMETADATA" => {
+            p.sp()?;
+            let mailbox = p.astring()?;
+            p.sp()?;
+            if !p.eat(b'(') {
+                return syn("SETMETADATA needs a list");
+            }
+            let mut changes = Vec::new();
+            loop {
+                let entry = p.astring()?;
+                p.sp()?;
+                let value = if p.eat(b'~') {
+                    Some(p.literal()?.to_vec())
+                } else {
+                    p.nstring()?
+                };
+                changes.push((entry, value));
+                if changes.len() > METADATA_ENTRIES_MAX {
+                    return Err(FailKind::Limit("too many metadata entries".into()));
+                }
+                if p.eat(b')') {
+                    break;
+                }
+                p.sp()?;
+            }
+            Args::SetMetadata { mailbox, changes }
         }
         "GETQUOTA" | "GETQUOTAROOT" => {
             p.sp()?;

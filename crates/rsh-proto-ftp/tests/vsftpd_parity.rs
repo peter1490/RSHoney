@@ -22,11 +22,14 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use engine::{LabAccounts, LabTls, OWN_IP, SNI, fixture_dir, identities, persona, seed};
+use engine::{
+    LabAccounts, LabTls, OWN_IP, SNI, fixture_dir, identities, persona, persona_file, seed,
+    writable_seed,
+};
 use rsh_base::{BoxFuture, BoxedIo, ConnInfo, TestEnv};
 use rsh_proto_ftp::{
-    DataChannelProvider, DataError, FtpPersona, FtpServices, MemoryFs, PassiveListener,
-    PassiveRequest, serve_connection,
+    DataChannelProvider, DataError, FtpFileSystem, FtpPersona, FtpServices, MemoryFs, OverlayFs,
+    OverlayLimits, PassiveListener, PassiveRequest, serve_connection,
 };
 use tokio::io::DuplexStream;
 use tokio::sync::mpsc;
@@ -123,8 +126,19 @@ struct MemTransport {
 
 impl MemTransport {
     fn new() -> Self {
+        let fs = MemoryFs::from_seed(&seed()).expect("seed builds");
+        Self::with(persona(), Arc::new(fs))
+    }
+
+    /// The reference with `write_enable=YES`: its persona over a writable tree.
+    fn writable() -> Self {
+        let base = MemoryFs::from_seed(&writable_seed()).expect("seed builds");
+        let fs = OverlayFs::new(Arc::new(base), OverlayLimits::default());
+        Self::with(persona_file("persona-writable.yaml"), Arc::new(fs))
+    }
+
+    fn with(persona: FtpPersona, fs: Arc<dyn FtpFileSystem>) -> Self {
         let net = Arc::new(MemNet::default());
-        let fs = Arc::new(MemoryFs::from_seed(&seed()).expect("seed builds"));
         let tls = Arc::new(LabTls::self_signed());
         let services = FtpServices::new(fs)
             .with_auth_policy(Arc::new(LabAccounts))
@@ -134,7 +148,7 @@ impl MemTransport {
             .with_unix_identities(identities());
         Self {
             net,
-            persona: Arc::new(persona()),
+            persona: Arc::new(persona),
             services: Arc::new(services),
             env: Arc::new(TestEnv::new(CAPTURE_TIME, 7)),
             tls: net::TlsClient::new(SNI),
@@ -210,10 +224,14 @@ fn timing_ok(reference_ms: u64, candidate_ms: u64) -> bool {
     reference_ms.abs_diff(candidate_ms) <= 1100 + reference_ms / 100
 }
 
-async fn replay(only: Option<&str>) -> (usize, Vec<String>) {
-    let file = scenario::load_scenarios(&fixture_dir().join("scenarios.yaml"));
-    let reference = scenario::load_transcripts(&fixture_dir().join("transcripts.json"));
-    let transport = MemTransport::new();
+async fn replay(
+    scenarios: &str,
+    transcripts: &str,
+    transport: MemTransport,
+    only: Option<&str>,
+) -> (usize, Vec<String>) {
+    let file = scenario::load_scenarios(&fixture_dir().join(scenarios));
+    let reference = scenario::load_transcripts(&fixture_dir().join(transcripts));
     let target = scenario::Target {
         own_ip: OWN_IP.to_owned(),
     };
@@ -257,7 +275,13 @@ fn captured_persona_loads() {
 #[tokio::test(start_paused = true)]
 async fn replays_reference_conversations() {
     let only = std::env::var("RSH_FTP_SCENARIO").ok();
-    let (compared, failures) = replay(only.as_deref()).await;
+    let (compared, failures) = replay(
+        "scenarios.yaml",
+        "transcripts.json",
+        MemTransport::new(),
+        only.as_deref(),
+    )
+    .await;
     assert!(compared > 0, "no scenario compared");
     assert!(
         failures.is_empty(),
@@ -265,6 +289,66 @@ async fn replays_reference_conversations() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// The same for the write commands, captured with `write_enable=YES`. The scenarios share one
+/// tree, as they did on the reference.
+#[tokio::test(start_paused = true)]
+async fn replays_reference_write_conversations() {
+    let only = std::env::var("RSH_FTP_SCENARIO").ok();
+    let (compared, failures) = replay(
+        "scenarios-writable.yaml",
+        "transcripts-writable.json",
+        MemTransport::writable(),
+        only.as_deref(),
+    )
+    .await;
+    assert!(only.is_some() || compared >= 16, "{compared}");
+    assert!(
+        failures.is_empty(),
+        "{} difference(s) in {compared} scenario(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The reference judges the address of a passive data connection: a connection from another
+/// host ends the transfer with `425 Security: Bad IP connecting.` and closes the listener
+/// (probe of 2026-12-22 from the lab host: control connection to the server's own address,
+/// data through the gateway; the lab clients of the scenarios all come from one address).
+#[tokio::test(start_paused = true)]
+async fn data_connection_from_another_address_is_refused() {
+    use scenario::Transport;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let t = MemTransport::new();
+    let mut control = BufReader::new(t.control().await.expect("control"));
+    let mut line = String::new();
+    control.read_line(&mut line).await.expect("greeting");
+    for c in ["USER jsmith\r\n", "PASS Northwind2026!\r\n", "PASV\r\n"] {
+        control.write_all(c.as_bytes()).await.expect("write");
+        line.clear();
+        control.read_line(&mut line).await.expect("reply");
+    }
+    let port = scenario::passive_port(line.as_bytes()).expect("227");
+    let sender = {
+        let ports = t.net.ports.lock().expect("ports");
+        ports.open.get(&port).cloned().expect("listening")
+    };
+    let (mut foreign, server) = tokio::io::duplex(1024);
+    let other: SocketAddr = "192.0.2.7:40000".parse().expect("address");
+    sender.send((server, other)).expect("queued");
+    control.write_all(b"LIST\r\n").await.expect("write");
+    line.clear();
+    control.read_line(&mut line).await.expect("reply");
+    assert_eq!(line, "425 Security: Bad IP connecting.\r\n");
+    let mut got = Vec::new();
+    foreign.read_to_end(&mut got).await.expect("closed");
+    assert!(got.is_empty());
+    assert!(t.data(port).await.is_err(), "the listener is gone");
+    control.write_all(b"NOOP\r\n").await.expect("write");
+    line.clear();
+    control.read_line(&mut line).await.expect("reply");
+    assert_eq!(line, "200 NOOP ok.\r\n");
 }
 
 /// Re-captures every quick scenario from a running reference and compares it with the

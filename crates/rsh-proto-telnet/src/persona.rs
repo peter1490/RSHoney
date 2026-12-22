@@ -339,6 +339,9 @@ pub struct Negotiation {
     /// `START_TLS`: absent, the option's subnegotiations are recorded only.
     #[serde(default)]
     pub start_tls: Option<StartTlsRules>,
+    /// `AUTHENTICATION` (RFC 2941) answers. Absent: recorded only.
+    #[serde(default)]
+    pub authentication: Option<AuthenticationRules>,
 }
 
 /// `IAC x` inside a subnegotiation.
@@ -395,6 +398,20 @@ pub struct SubnegReply {
 
 fn one_u32() -> u32 {
     1
+}
+
+/// The answer to a client that sends an authentication token. Nothing is verified: the server
+/// asks with `SB AUTHENTICATION SEND` (an `on_remote_enabled` item), records what comes back
+/// and answers this.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthenticationRules {
+    /// What follows the client's type pair in `SB AUTHENTICATION REPLY`, typically the
+    /// mechanism's refusal code and a reason.
+    pub reply: HexBytes,
+    /// `IS` messages answered per connection.
+    #[serde(default = "one_u32")]
+    pub max_answers: u32,
 }
 
 /// Answers to `CHARSET REQUEST`.
@@ -904,6 +921,14 @@ impl TelnetPersona {
                     ));
                 }
             }
+        }
+        if let Some(a) = &n.authentication
+            && (a.reply.0.is_empty() || a.reply.0.len() > l.subneg_max)
+        {
+            return Err(perr(
+                "negotiation.authentication.reply",
+                "must not be empty, within limits.subneg_max",
+            ));
         }
         if let Some(lm) = &n.linemode
             && let SlcAnswer::Fixed { hex } = &lm.slc

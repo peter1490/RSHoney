@@ -206,6 +206,23 @@ pub type StoreResult<T> = Result<T, StoreError>;
 /// New flag lists after a flag change, by UID.
 pub type FlagUpdates = Vec<(u32, Vec<String>)>;
 
+/// One message of [`MailStore::append_all`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppendMessage {
+    /// Flags to set.
+    pub flags: Vec<String>,
+    /// INTERNALDATE.
+    pub internal_date: MailDate,
+    /// The message bytes.
+    pub message: Bytes,
+}
+
+/// An access control list (RFC 4314): identifier and rights, in the order they are listed.
+pub type Acl = Vec<(String, String)>;
+
+/// Annotations by entry name.
+pub type Annotations = std::collections::BTreeMap<String, Bytes>;
+
 /// The mailbox backend. Methods take the session principal; implementations keep each
 /// principal's mutations apart from the seeded content and from other principals.
 pub trait MailStore: Send + Sync + 'static {
@@ -309,6 +326,44 @@ pub trait MailStore: Send + Sync + 'static {
         message: Bytes,
     ) -> BoxFuture<'a, StoreResult<AppendResult>>;
 
+    /// Appends several messages as one operation: all are stored or none is (MULTIAPPEND,
+    /// RFC 3502). Returns one result per message, in order. The default appends one by one and
+    /// expunges what it had stored when a later message is refused; a store that can do this
+    /// in one step should override it.
+    fn append_all<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        messages: Vec<AppendMessage>,
+    ) -> BoxFuture<'a, StoreResult<Vec<AppendResult>>> {
+        Box::pin(async move {
+            let mut done: Vec<AppendResult> = Vec::new();
+            for m in messages {
+                let stored = self
+                    .append(principal, folder, &m.flags, m.internal_date, m.message)
+                    .await;
+                match stored {
+                    Ok(r) => done.push(r),
+                    Err(e) => {
+                        let uids: Vec<u32> = done.iter().map(|r| r.uid).collect();
+                        let deleted = ["\\Deleted".to_owned()];
+                        if !uids.is_empty()
+                            && self
+                                .set_flags(principal, folder, &uids, FlagOp::Add, &deleted, true)
+                                .await
+                                .is_ok()
+                        {
+                            // Best effort: the refusal is reported either way.
+                            let _ = self.expunge(principal, folder, Some(&uids)).await;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(done)
+        })
+    }
+
     /// Creates a folder (and missing parents).
     fn create<'a>(
         &'a self,
@@ -355,6 +410,50 @@ pub trait MailStore: Send + Sync + 'static {
     fn storage_quota<'a>(&'a self, principal: &'a str) -> BoxFuture<'a, Option<(u64, u64)>> {
         let _ = principal;
         Box::pin(async { None })
+    }
+
+    /// The access control list of a folder (ACL, RFC 4314) as last stored for the principal;
+    /// `None` when it was never changed. Stores without lists answer `None`.
+    fn acl<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Option<Acl>>> {
+        let _ = (principal, folder);
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Replaces the access control list of a folder. The default refuses.
+    fn set_acl<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        acl: Acl,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        let _ = (principal, folder, acl);
+        Box::pin(async { Err(StoreError::LimitReached("acl".into())) })
+    }
+
+    /// Annotations (METADATA, RFC 5464) a principal holds on a folder, or on the server when
+    /// `folder` is `None`. Entry names are lower case.
+    fn metadata<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<Annotations>> {
+        let _ = (principal, folder);
+        Box::pin(async { Ok(Annotations::new()) })
+    }
+
+    /// Sets (or, with `None`, removes) annotations, all or none. The default refuses.
+    fn set_metadata<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: Option<&'a str>,
+        changes: Vec<(String, Option<Bytes>)>,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        let _ = (principal, folder, changes);
+        Box::pin(async { Err(StoreError::LimitReached("annotations".into())) })
     }
 
     /// Takes the exclusive maildrop lock of `principal` for `holder` (POP3, RFC 1939 §8).

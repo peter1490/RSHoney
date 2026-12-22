@@ -79,9 +79,10 @@ are invented. Top-level sections:
 | `negotiation.subneg_when_disabled` | `use` (default: parsed, recorded, flagged and used) or `record_only`. |
 | `negotiation.over_budget` | Beyond `negotiations_per_option`: `ignore` (default) or `refuse` (`WILL` → `DONT`, `DO` → `WONT`). |
 | `negotiation.subneg_replies` | Fixed answers: `{option, prefix (hex), reply: [items], max_times}`. |
-| `negotiation.charset` | `{accept: [names], max_answers}`: `CHARSET REQUEST` answered `ACCEPTED` with the first accepted name the client offers, else `REJECTED`. |
-| `negotiation.linemode` | `{mode_mask, slc: {action: ignore\|ack\|fixed, hex}, max_answers}`: answers to the client's `MODE` (without `MODE_ACK`) and `SLC`. |
-| `negotiation.start_tls` | `{require_server_follows, reset_options, after_handshake: [items], only_before_login, handshake_timeout_secs}`: the client's `SB START_TLS FOLLOWS` (after `WILL START_TLS`) starts the handshake through the handler's `TlsUpgrader`; TLS bytes sent with it are kept. |
+| `negotiation.charset` | `{accept: [names], max_answers}`: `CHARSET REQUEST` answered `ACCEPTED` with the first accepted name the client offers, else `REJECTED`. A client request that crosses one the server has sent is `REJECTED` (RFC 2066). |
+| `negotiation.linemode` | `{mode_mask, slc: {action: ignore\|ack\|fixed, hex}, max_answers}`: answers to the client's `MODE` and `SLC`. A `MODE` with `MODE_ACK`, or equal to the mode in use, gets nothing. A mode inside `mode_mask` is agreed with `MODE_ACK` set; a wider one is answered with the common bits, without it (RFC 1184 §2.2). |
+| `negotiation.start_tls` | `{require_server_follows, reset_options, after_handshake: [items], only_before_login, handshake_timeout_secs}`: the client's `SB START_TLS FOLLOWS` (after `WILL START_TLS`) starts the handshake through the handler's `TlsUpgrader`; TLS bytes sent with it are kept, also when `WILL START_TLS`, `FOLLOWS` and the ClientHello arrive in one read. |
+| `negotiation.authentication` | `{reply (hex), max_answers (default 1)}`: a client's `AUTHENTICATION IS` with a token is answered `REPLY <the client's type pair> <reply>` (RFC 2941). Absent: recorded only. The `SEND` list the server offers is an `on_remote_enabled` item, for example `sb: {option: authentication, hex: "0102020f00"}`. |
 | `input` | `line_endings` ⊂ {`crlf`, `cr_nul`, `lf`, `cr`} (`cr` swallows a following LF or NUL); `erase`, `erase_echo`, `kill`; `non_printable: keep\|drop`; `echo_newline`. Optional: `echo_newline_without_echo`, `kill_echo` (sent once instead of `erase_echo` per character), `high_bytes_printable` (default true), `escape_marks_binary`, `binary_line_endings` (while the client's `BINARY` is on). |
 | `output` | `bare_lf: as_is\|crlf`, `bare_cr: as_is\|cr_nul` (applied to backend output only; persona texts are sent verbatim). Optional: `hold_cr_across_chunks` (default true), `binary_unconverted` (while the server's `BINARY` is on). |
 | `banner` | Sent after the opening. |
@@ -90,6 +91,10 @@ are invented. Top-level sections:
 | `commands` | `ayt` text; `interrupt_at_login: ignore\|restart\|disconnect`; optional `break_at_login` (absent: as `interrupt_at_login`); `erase_commands` (EC and EL) |
 | `limits` | `line_max`, `over_long: {action: truncate\|discard\|disconnect, text}`, `subneg_max`, `negotiations_per_option`, `negotiations_total` (every control sequence received), `max_input_bytes`, `session_secs`, `write_timeout_secs`, `backend_queue`, `backend_chunk`, `max_keystroke_gaps`, `max_line_events`, `max_anomaly_events`, `held_input_max`, `read_buffer` (default 4096) |
 | `timeouts` | `login_secs` + `login_text`, `idle_secs` + `idle_text`, `session_idle_secs` + `session_idle_text` |
+
+`LINEMODE` `FORWARDMASK` (RFC 1184 §2.3) is persona data too: an `on_remote_enabled` item of
+`linemode` whose payload is `DO FORWARDMASK` and the mask (`hex: "fd02…"`; an `IAC` in the
+mask is doubled on the wire). The client's `WILL` or `WONT` is recorded.
 
 Output items take one of these forms: `will|wont|do|dont: <option>`, which goes through the
 RFC 1143 state, so a request that is already satisfied sends nothing; `sb: {option, hex}`;
@@ -124,7 +129,11 @@ Password steps:
   - the terminator and what became of an over-long line;
   - the keystroke count, the number of arrivals, the gaps between arrivals in ms, and the
     duration;
-- `Credential`, with the decision and the attempt number;
+- `Credential`, with the decision and the attempt number. A token a client sends in
+  `AUTHENTICATION IS` is one too: mechanism is the authentication type (`kerberos5`, `ntlm`, …),
+  the user name comes from `AUTHENTICATION NAME`, the secret is a challenge-response with the
+  token as response. Nothing can verify it: the decision is always `Reject` and `AuthPolicy` is
+  not asked. At most 8 per connection, kept also when the option was not agreed;
 - `StartTls` (outcome, TLS parameters or error) and `SubnegAnswered` (each subnegotiation the
   engine sent in answer);
 - `Login`;
@@ -153,7 +162,17 @@ It also carries counters and the end reason.
   policy. curl answers `SB TTYPE SEND` and `SB NEW-ENVIRON SEND`. `USER` from `NEW-ENVIRON`
   fills the user-name step. Typed-ahead input is held through the opening. The login, the
   scripted session and the clean close all work.
-- **Nothing else.** In particular, no fixture describes a real product. Both fixtures are
+- **GNU inetutils `telnet` 2.5** on a pseudo-terminal (`tests/inetutils.rs`, skipped without
+  it or `python3`). In linemode it offers its `SLC` list, takes the acknowledgement,
+  acknowledges the server's `MODE` and edits lines itself. With `-8` it negotiates `BINARY`
+  and then ends lines with a bare CR, so `binary_line_endings` must include `cr` to serve it.
+- **The same client refuses** `AUTHENTICATION` (`WONT`; this build has none) and
+  `DO FORWARDMASK` (`SB LINEMODE WONT FORWARDMASK`).
+- **The RFC texts** (`tests/options.rs`): `CHARSET`, `LINEMODE` `MODE`/`SLC`/`FORWARDMASK`,
+  `BINARY`, `START_TLS` (with a real TLS handshake, rustls on both ends), `AUTHENTICATION` and
+  `ENCRYPT`. No independent peer has exercised `CHARSET`, `START_TLS`, an authentication
+  exchange, an accepted forward mask or `ENCRYPT`.
+- **No reference server.** In particular, no fixture describes a real product. Both fixtures are
   invented (`illustrative-heron.yaml`, a Unix-like host; `illustrative-wren.yaml`, a switch)
   and start with `# UNVERIFIED — not captured from a reference system`.
 
@@ -179,18 +198,20 @@ reference system confirmed.
   `BRK` at login acts like `IP` (`commands.break_at_login`).
 - **Output.** A CR at the end of a backend chunk is held until the next byte
   (`output.hold_cr_across_chunks`).
-- **Implemented from the RFCs, not checked against a server:** `CHARSET` answers, `LINEMODE`
-  `MODE`/`SLC` answers, `START_TLS` (draft-altman-telnet-starttls: the client's `FOLLOWS`
-  starts TLS), `BINARY` line endings and unconverted output.
+- **Implemented from the RFCs, not checked against a reference server:** `CHARSET` answers,
+  `LINEMODE` `MODE`/`SLC` answers, `START_TLS` (draft-altman-telnet-starttls: the client's
+  `FOLLOWS` starts TLS), `BINARY` line endings and unconverted output.
 
 ## Known gaps
 
 - **Synch.** TCP urgent data is not visible through `Io`. `IAC DM` is recorded, but the data
   before it is not discarded.
-- **LINEMODE.** `FORWARDMASK` has no dedicated logic (a fixed answer through `subneg_replies`
-  is possible); the engine keeps editing lines itself whatever mode the client acknowledges.
-- **Not implemented:** `AUTHENTICATION` and `ENCRYPT` mechanisms (fixed answers through
-  `subneg_replies` only). Policies can still accept or refuse these options.
+- **LINEMODE.** The engine keeps editing lines itself whatever mode or forward mask the client
+  acknowledges.
+- **AUTHENTICATION.** Tokens are recorded, never verified: no Kerberos, SRP or other exchange
+  is carried out, and one fixed `REPLY` is all a client gets.
+- **ENCRYPT.** Messages are recorded (`SubnegInfo::Encryption`). There is no key exchange and
+  no stream encryption; fixed answers go through `subneg_replies`.
 - **No in-session "enable" interception.** A second password after login belongs to the
   backend.
 - **Timers use tokio time.** `rsh_base::Env` has no timer, so pauses, delays and timeouts use

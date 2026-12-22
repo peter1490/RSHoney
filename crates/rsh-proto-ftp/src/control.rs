@@ -7,6 +7,7 @@ use std::time::Duration;
 use bytes::{BufMut, BytesMut};
 use rsh_base::BoxedIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 
 use crate::events::LineEndingSeen;
 use crate::handler::FtpHandler;
@@ -66,6 +67,8 @@ pub(crate) struct Control {
     handler: Arc<dyn FtpHandler>,
     max_input: u64,
     write_timeout: Duration,
+    /// When reading ends, whatever the client does.
+    deadline: Instant,
     eof: bool,
     pub bytes_in: u64,
     pub bytes_out: u64,
@@ -78,6 +81,7 @@ impl Control {
         handler: Arc<dyn FtpHandler>,
         max_input: u64,
         write_timeout: Duration,
+        deadline: Instant,
     ) -> Self {
         Self {
             io: Some(io),
@@ -86,11 +90,17 @@ impl Control {
             handler,
             max_input,
             write_timeout,
+            deadline,
             eof: false,
             bytes_in: 0,
             bytes_out: 0,
             peak: 0,
         }
+    }
+
+    /// Moves the time when reading ends (after login the login limit is over).
+    pub fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
     }
 
     /// Bytes received and not yet consumed.
@@ -172,6 +182,14 @@ impl Control {
     /// Flushes, then reads once with a timeout and the shutdown signal.
     pub async fn fill(&mut self, timeout: Duration) -> Result<(), StreamError> {
         self.flush().await?;
+        // The state timer starts again with every read, and a client that always has bytes ready
+        // never lets a timer fire: the session limit is checked here, on every read.
+        tokio::task::coop::consume_budget().await;
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(StreamError::Timeout);
+        }
+        let timeout = timeout.min(left);
         let handler = Arc::clone(&self.handler);
         tokio::select! {
             biased;

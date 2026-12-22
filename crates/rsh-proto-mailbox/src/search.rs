@@ -60,6 +60,13 @@ impl SeqSet {
         })
     }
 
+    /// Whether this is `$`, the saved search result (RFC 5182): the empty set, which the
+    /// wire syntax cannot write otherwise. The engine substitutes the saved messages before a
+    /// store sees a search key.
+    pub fn is_saved(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether any explicit number exceeds `max` (an invalid message sequence number).
     pub fn exceeds(&self, max: u32) -> bool {
         self.0.iter().any(|&(a, b)| {
@@ -75,6 +82,9 @@ impl fmt::Display for SeqSet {
             SeqNum::Num(v) => v.to_string(),
             SeqNum::Star => "*".to_owned(),
         };
+        if self.is_saved() {
+            return f.write_str("$");
+        }
         for (i, &(a, b)) in self.0.iter().enumerate() {
             if i > 0 {
                 f.write_str(",")?;
@@ -196,6 +206,17 @@ impl SearchKey {
             Self::Not(k) => k.has_text_keys(),
             Self::Or(a, b) => a.has_text_keys() || b.has_text_keys(),
             Self::And(v) => v.iter().any(Self::has_text_keys),
+            _ => false,
+        }
+    }
+
+    /// Whether `$` appears anywhere in the key.
+    pub(crate) fn uses_saved(&self) -> bool {
+        match self {
+            Self::Seq(set) | Self::UidSet(set) => set.is_saved(),
+            Self::Not(k) => k.uses_saved(),
+            Self::Or(a, b) => a.uses_saved() || b.uses_saved(),
+            Self::And(v) => v.iter().any(Self::uses_saved),
             _ => false,
         }
     }

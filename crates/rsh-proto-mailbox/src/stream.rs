@@ -7,6 +7,7 @@ use std::time::Duration;
 use bytes::{BufMut, BytesMut};
 use rsh_base::BoxedIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 
 use crate::events::LineEndingSeen;
 use crate::handler::MailboxHandler;
@@ -56,7 +57,12 @@ pub(crate) struct Stream {
     handler: Arc<dyn MailboxHandler>,
     max_input: u64,
     write_timeout: Duration,
+    /// When the session ends, whatever the client does.
+    deadline: Instant,
     eof: bool,
+    /// The kept prefix of an over-long line whose end has not come yet, and how many of its
+    /// bytes were dropped. It outlives a timeout: IDLE and NOTIFY read on after one.
+    over_long: Option<(Vec<u8>, usize)>,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub peak: usize,
@@ -68,6 +74,7 @@ impl Stream {
         handler: Arc<dyn MailboxHandler>,
         max_input: u64,
         write_timeout: Duration,
+        deadline: Instant,
     ) -> Self {
         Self {
             io: Some(io),
@@ -76,7 +83,9 @@ impl Stream {
             handler,
             max_input,
             write_timeout,
+            deadline,
             eof: false,
+            over_long: None,
             bytes_in: 0,
             bytes_out: 0,
             peak: 0,
@@ -100,6 +109,7 @@ impl Stream {
     pub fn discard_buffer(&mut self) -> usize {
         let n = self.buf.len();
         self.buf.clear();
+        self.over_long = None;
         n
     }
 
@@ -152,6 +162,14 @@ impl Stream {
     /// Flushes, then reads once (at most [`READ_CHUNK`] bytes) into the buffer.
     pub async fn fill(&mut self, timeout: Duration) -> Result<(), StreamError> {
         self.flush().await?;
+        // The state timer starts again with every read, and a client that always has bytes ready
+        // never lets a timer fire: the session limit is checked here, on every read.
+        tokio::task::coop::consume_budget().await;
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(StreamError::Timeout);
+        }
+        let timeout = timeout.min(left);
         if self.eof {
             return Err(StreamError::Eof {
                 partial: Vec::new(),
@@ -200,15 +218,12 @@ impl Stream {
         mode: LineEnding,
     ) -> Result<Line, StreamError> {
         let mut scanned = 0usize;
-        let mut discarding = false;
-        let mut kept: Vec<u8> = Vec::new();
-        let mut dropped_total = 0usize;
         loop {
             if let Some(end) = find_eol(&self.buf, scanned, mode) {
                 let raw = self.buf.split_to(end.saturating_add(1));
                 let (content_len, ending) = classify(&raw);
                 let content = raw.get(..content_len).unwrap_or(&[]);
-                if discarding {
+                if let Some((kept, dropped_total)) = self.over_long.take() {
                     return Ok(Line {
                         content: kept,
                         ending,
@@ -238,20 +253,20 @@ impl Stream {
                 let keep_tail = self.buf.last() == Some(&b'\r');
                 let cut = self.buf.len().saturating_sub(usize::from(keep_tail));
                 let dropped = self.buf.split_to(cut);
-                if !discarding {
-                    kept = dropped
-                        .get(..max.min(dropped.len()))
-                        .unwrap_or(&[])
-                        .to_vec();
-                    discarding = true;
-                }
-                dropped_total = dropped_total.saturating_add(dropped.len());
+                let (_, total) = self.over_long.get_or_insert_with(|| {
+                    let kept = dropped.get(..max.min(dropped.len())).unwrap_or(&[]);
+                    (kept.to_vec(), 0)
+                });
+                *total = total.saturating_add(dropped.len());
                 scanned = 0;
             }
             match self.fill(timeout).await {
                 Ok(()) => {}
                 Err(StreamError::Eof { .. }) => {
-                    let mut partial = if discarding { kept } else { self.excerpt() };
+                    let mut partial = match self.over_long.take() {
+                        Some((kept, _)) => kept,
+                        None => self.excerpt(),
+                    };
                     if partial.is_empty() && !self.buf.is_empty() {
                         partial = self.excerpt();
                     }

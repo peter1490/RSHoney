@@ -39,6 +39,12 @@ const CHARSET_REQUEST: u8 = 1;
 const CHARSET_ACCEPTED: u8 = 2;
 const CHARSET_REJECTED: u8 = 3;
 /// `LINEMODE` sub-commands and flags (RFC 1184).
+/// `AUTHENTICATION` commands (RFC 2941 §1).
+const AUTH_IS: u8 = 0;
+const AUTH_REPLY: u8 = 2;
+const AUTH_NAME: u8 = 3;
+/// Authentication tokens kept per connection.
+const AUTH_CAPTURES_MAX: u32 = 8;
 const LM_MODE: u8 = 1;
 const LM_SLC: u8 = 3;
 const LM_MODE_ACK: u8 = 4;
@@ -231,7 +237,15 @@ pub(crate) struct Engine<'a> {
     /// Answers sent per `subneg_replies` rule.
     reply_counts: Vec<u32>,
     charset_answers: u32,
+    /// The server's own `CHARSET REQUEST` has no answer yet.
+    charset_requested: bool,
     linemode_answers: u32,
+    /// The user of `AUTHENTICATION NAME`, the tokens captured and the replies sent.
+    auth_name: Option<Vec<u8>>,
+    auth_captures: u32,
+    auth_answers: u32,
+    /// The `LINEMODE` mode in use, without `MODE_ACK`.
+    linemode_mode: Option<u8>,
 }
 
 enum LoginNext {
@@ -316,7 +330,12 @@ impl<'a> Engine<'a> {
             tls_done: false,
             reply_counts: vec![0; p.negotiation.subneg_replies.len()],
             charset_answers: 0,
+            charset_requested: false,
             linemode_answers: 0,
+            auth_name: None,
+            auth_captures: 0,
+            auth_answers: 0,
+            linemode_mode: None,
         }
     }
 
@@ -404,6 +423,14 @@ impl<'a> Engine<'a> {
                     if *option == TelnetOption::START_TLS && hex.0 == [TLS_FOLLOWS] {
                         self.tls_server_follows = true;
                     }
+                    if *option == TelnetOption::CHARSET && hex.0.first() == Some(&CHARSET_REQUEST) {
+                        self.charset_requested = true;
+                    }
+                    if *option == TelnetOption::LINEMODE
+                        && let [LM_MODE, mask] = hex.0.as_slice()
+                    {
+                        self.linemode_mode = Some(mask & !LM_MODE_ACK);
+                    }
                     subneg_bytes(option.0, &hex.0, &mut self.out);
                 }
                 OutItem::Raw { hex } => self.out.extend_from_slice(&hex.0),
@@ -450,17 +477,28 @@ impl<'a> Engine<'a> {
         if self.fp.first_input_ms.is_none() {
             self.fp.first_input_ms = Some(self.elapsed_ms());
         }
-        let mut tokens = Vec::new();
-        self.decoder.stop_on_tls_follows = self.tls_allowed();
-        if let Some(chunk) = self.rbuf.get(..n) {
-            let used = self.decoder.feed(chunk, &mut tokens);
-            if used < chunk.len() {
-                self.tls_prefix = chunk.get(used..).unwrap_or_default().to_vec();
+        let chunk = std::mem::take(&mut self.rbuf);
+        let mut at = 0usize;
+        while at < n {
+            // Stop after a FOLLOWS: whether TLS starts there depends on the tokens before it,
+            // which may have enabled the option in this same read.
+            self.decoder.stop_on_tls_follows = !self.tls_done
+                && self.p.negotiation.start_tls.is_some()
+                && self.h.tls_upgrader().is_some();
+            let mut tokens = Vec::new();
+            let used = self
+                .decoder
+                .feed(chunk.get(at..n).unwrap_or_default(), &mut tokens);
+            at = at.saturating_add(used.max(1));
+            for t in tokens {
+                self.on_token(t);
+            }
+            if self.tls_requested {
+                self.tls_prefix = chunk.get(at..n).unwrap_or_default().to_vec();
+                break;
             }
         }
-        for t in tokens {
-            self.on_token(t);
-        }
+        self.rbuf = chunk;
         if self.c.bytes_in > self.p.limits.max_input_bytes {
             self.anomaly(
                 AnomalyKind::InputLimit,
@@ -678,6 +716,10 @@ impl<'a> Engine<'a> {
                 &data,
             );
         }
+        // What a client offers as proof is kept whether or not the option is enabled.
+        if opt == TelnetOption::AUTHENTICATION && !malformed {
+            self.capture_authentication(&data);
+        }
         if !enabled {
             self.anomaly(
                 AnomalyKind::UnsolicitedSubneg,
@@ -769,6 +811,7 @@ impl<'a> Engine<'a> {
             return;
         }
         match TelnetOption(option) {
+            TelnetOption::AUTHENTICATION => self.answer_authentication(data),
             TelnetOption::CHARSET => self.answer_charset(data),
             TelnetOption::LINEMODE => self.answer_linemode(data),
             TelnetOption::START_TLS if data == [TLS_FOLLOWS] && self.tls_allowed() => {
@@ -783,15 +826,78 @@ impl<'a> Engine<'a> {
         self.emit(TelnetEventKind::SubnegAnswered { option, payload });
     }
 
+    /// The user of `AUTHENTICATION NAME` and the token of `IS`, as a credential. Nothing can
+    /// verify it, so it is never accepted and the policy is not asked.
+    fn capture_authentication(&mut self, data: &[u8]) {
+        match data {
+            [AUTH_NAME, name @ ..] => {
+                let name = name.get(..subneg::MAX_ENV_TEXT).unwrap_or(name);
+                self.auth_name = Some(name.to_vec());
+            }
+            [AUTH_IS, kind, _modifiers, token @ ..] if *kind != 0 && !token.is_empty() => {
+                if self.auth_captures >= AUTH_CAPTURES_MAX {
+                    return;
+                }
+                self.auth_captures = self.auth_captures.saturating_add(1);
+                let mechanism = subneg::auth_type_name(*kind);
+                let credential = CapturedCredential {
+                    mechanism: mechanism.clone(),
+                    username: self.auth_name.as_deref().map(lossy),
+                    domain: None,
+                    workstation: None,
+                    secret: CapturedSecret::ChallengeResponse {
+                        scheme: mechanism,
+                        challenge: Vec::new(),
+                        response: token.to_vec(),
+                        crackable: None,
+                    },
+                };
+                self.c.credentials = self.c.credentials.saturating_add(1);
+                self.emit(TelnetEventKind::Credential {
+                    step: self.step,
+                    credential,
+                    username_raw: self.auth_name.clone(),
+                    decision: AuthDecision::Reject,
+                    attempt: self.attempts,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// `SB AUTHENTICATION REPLY <the client's type pair> <persona bytes>`.
+    fn answer_authentication(&mut self, data: &[u8]) {
+        let p = self.p;
+        let Some(rules) = &p.negotiation.authentication else {
+            return;
+        };
+        let [AUTH_IS, kind, modifiers, ..] = data else {
+            return;
+        };
+        if *kind == 0 || self.auth_answers >= rules.max_answers {
+            return;
+        }
+        self.auth_answers = self.auth_answers.saturating_add(1);
+        let mut payload = vec![AUTH_REPLY, *kind, *modifiers];
+        payload.extend_from_slice(&rules.reply.0);
+        self.send_subneg(TelnetOption::AUTHENTICATION, payload);
+    }
+
     /// `CHARSET REQUEST [TTABLE] <sep> <names>`: the first accepted name the client offers.
     fn answer_charset(&mut self, data: &[u8]) {
         let p = self.p;
         let Some(rules) = &p.negotiation.charset else {
             return;
         };
-        let Some((&CHARSET_REQUEST, mut rest)) = data.split_first() else {
+        let Some((&command, mut rest)) = data.split_first() else {
             return;
         };
+        if matches!(command, CHARSET_ACCEPTED | CHARSET_REJECTED) {
+            self.charset_requested = false;
+        }
+        if command != CHARSET_REQUEST {
+            return;
+        }
         if self.charset_answers >= rules.max_answers {
             return;
         }
@@ -808,12 +914,17 @@ impl<'a> Engine<'a> {
                 .collect(),
             None => Vec::new(),
         };
-        let chosen = rules.accept.iter().find_map(|want| {
-            offered
-                .iter()
-                .find(|o| o.eq_ignore_ascii_case(want.as_bytes()))
-                .copied()
-        });
+        // RFC 2066: of two crossed requests the server refuses the client's.
+        let chosen = rules
+            .accept
+            .iter()
+            .filter(|_| !self.charset_requested)
+            .find_map(|want| {
+                offered
+                    .iter()
+                    .find(|o| o.eq_ignore_ascii_case(want.as_bytes()))
+                    .copied()
+            });
         let payload = match chosen {
             Some(name) => {
                 let mut v = vec![CHARSET_ACCEPTED];
@@ -835,11 +946,26 @@ impl<'a> Engine<'a> {
             return;
         }
         let payload = match data {
-            [LM_MODE, mask, ..] if mask & LM_MODE_ACK == 0 => {
+            // RFC 1184 §2.2: an acknowledged mode is taken and never answered.
+            [LM_MODE, mask, ..] if mask & LM_MODE_ACK != 0 => {
+                self.linemode_mode = Some(mask & !LM_MODE_ACK);
+                return;
+            }
+            [LM_MODE, mask, ..] => {
                 let Some(allowed) = rules.mode_mask else {
                     return;
                 };
-                vec![LM_MODE, mask & allowed]
+                if self.linemode_mode == Some(*mask) {
+                    return;
+                }
+                // The whole mode is agreed with MODE_ACK; a subset is a counter-proposal.
+                let subset = mask & allowed;
+                if subset == *mask {
+                    self.linemode_mode = Some(*mask);
+                    vec![LM_MODE, mask | LM_MODE_ACK]
+                } else {
+                    vec![LM_MODE, subset]
+                }
             }
             [LM_SLC, triplets @ ..] => match &rules.slc {
                 SlcAnswer::Ignore => return,
@@ -950,6 +1076,16 @@ impl<'a> Engine<'a> {
     // Waiting
     // --------------------------------------------------------------------------------------
 
+    /// Once per round of a waiting loop. A client that always has bytes ready keeps the timers
+    /// from firing, so the session limit is also checked here.
+    async fn within_session(&mut self) -> Result<(), EndReason> {
+        tokio::task::coop::consume_budget().await;
+        if Instant::now() >= self.session_deadline {
+            return Err(EndReason::SessionLimit);
+        }
+        Ok(())
+    }
+
     /// Waits until `until` (or `quiet` without input), answering negotiation and holding data.
     async fn wait_holding(
         &mut self,
@@ -959,6 +1095,10 @@ impl<'a> Engine<'a> {
         let h = self.h;
         let mut quiet_at = quiet.map(|q| Instant::now() + q);
         loop {
+            self.within_session().await?;
+            if Instant::now() >= until {
+                return Ok(());
+            }
             let sd = self.session_deadline;
             let qa = quiet_at.unwrap_or(until);
             tokio::select! {
@@ -1155,7 +1295,8 @@ impl<'a> Engine<'a> {
         };
         let step = self.step;
         let password = s.field == Field::Password;
-        self.line_event(Some(step), &c, password);
+        // A discarded password reaches no credential event, so its line stays readable.
+        self.line_event(Some(step), &c, password && c.fate != LineFate::Discarded);
         self.send_items(&s.after_line);
         if c.fate == LineFate::Discarded {
             if p.login.reprompt_after_discard {
@@ -1340,6 +1481,7 @@ impl<'a> Engine<'a> {
                 }
             }
             self.flush().await?;
+            self.within_session().await?;
             let sd = self.session_deadline;
             let ld = login_deadline.unwrap_or(sd);
             let idle_at = self.last_input + idle;
@@ -1508,6 +1650,7 @@ impl<'a> Engine<'a> {
                 pending.clear();
             }
             self.flush().await?;
+            self.within_session().await?;
             let can_read = self.held.is_empty() && pending.len() < cap;
             let has_pending = !pending.is_empty();
             let sd = self.session_deadline;
@@ -1607,10 +1750,9 @@ impl<'a> Engine<'a> {
         }
         let p = self.p;
         if let Some(c) = self.editor.take_unterminated(&p.limits.over_long) {
-            let redacted = self.stage == Stage::Login
-                && p.login.steps.get(self.step).map(|s| s.field) == Some(Field::Password);
+            // Not hidden, even at the password prompt: no credential event has it.
             let step = (self.stage == Stage::Login).then_some(self.step);
-            self.line_event(step, &c, redacted);
+            self.line_event(step, &c, false);
         }
         if !matches!(end, EndReason::WriteTimeout | EndReason::ClientClosed) {
             let _ = self.flush().await;

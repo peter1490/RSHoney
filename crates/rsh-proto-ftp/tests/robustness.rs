@@ -9,7 +9,9 @@ use std::sync::Arc;
 use common::*;
 use proptest::prelude::*;
 use rsh_base::ConnInfo;
-use rsh_proto_ftp::{EndReason, FtpPersona, NoDataChannels};
+use rsh_proto_ftp::{
+    EbcdicNewline, EbcdicType, EndReason, FtpPersona, LangReplies, NoDataChannels,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Feeds `chunks` to a fresh session (paused time), closes the write side, and returns
@@ -96,8 +98,28 @@ const VERBS: &[&str] = &[
     "USER", "PASS", "CWD", "CDUP", "PWD", "XPWD", "LIST", "NLST", "MLSD", "MLST", "RETR", "STOR",
     "APPE", "STOU", "DELE", "MKD", "RMD", "RNFR", "RNTO", "SIZE", "MDTM", "REST", "TYPE", "MODE",
     "STRU", "PORT", "EPRT", "PASV", "EPSV", "ABOR", "STAT", "SITE", "HELP", "FEAT", "OPTS", "NOOP",
-    "SYST", "AUTH", "PBSZ", "PROT", "CCC", "ALLO", "ACCT", "REIN", "HOST", "CLNT", "XYZZY",
+    "SYST", "AUTH", "PBSZ", "PROT", "CCC", "ALLO", "ACCT", "REIN", "HOST", "CLNT", "LANG", "XYZZY",
 ];
+
+/// Kestrel with every other representation of RFC 959 and `LANG` offered (invented replies).
+fn representations() -> Arc<FtpPersona> {
+    let ok = || serde_yaml_ng::from_str("{ code: 200, text: ok }").expect("reply");
+    let mut p = (*kestrel()).clone();
+    p.commands.mode_block = Some(ok());
+    p.commands.mode_compressed = Some(ok());
+    p.commands.stru_record = Some(ok());
+    p.commands.type_ebcdic = Some(EbcdicType {
+        reply: ok(),
+        newline: EbcdicNewline::Lf,
+    });
+    p.commands.lang = Some(LangReplies {
+        languages: vec!["en".to_owned()],
+        ok: ok(),
+        unsupported: ok(),
+    });
+    p.validate().expect("valid persona");
+    Arc::new(p)
+}
 
 fn arg_strategy() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
@@ -116,6 +138,11 @@ fn arg_strategy() -> impl Strategy<Value = Vec<u8>> {
         Just(b"18446744073709551616".to_vec()),
         Just(b"MLST type;size;".to_vec()),
         Just(b"UTF8 ON".to_vec()),
+        Just(b"B".to_vec()),
+        Just(b"C".to_vec()),
+        Just(b"R".to_vec()),
+        Just(b"E N".to_vec()),
+        Just(b"en".to_vec()),
         Just(vec![b'A'; 2000]),
         proptest::collection::vec(any::<u8>(), 0..64),
     ]
@@ -186,9 +213,13 @@ proptest! {
     #[test]
     fn arbitrary_commands_after_login(
         lines in proptest::collection::vec(line_strategy(), 0..40),
-        lumen_persona in any::<bool>(),
+        which in 0..3,
     ) {
-        let p = if lumen_persona { lumen() } else { kestrel() };
+        let p = match which {
+            0 => lumen(),
+            1 => kestrel(),
+            _ => representations(),
+        };
         let (out, end) = run_session(p, b"USER alice\r\nPASS wonderland\r\n", &[lines.concat()]);
         assert_well_formed(&out);
         prop_assert!(!matches!(end, EndReason::Io { .. } | EndReason::WriteTimeout), "{end:?}");

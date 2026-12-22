@@ -220,7 +220,15 @@ async fn snmp_communities_users_walk_and_events() {
     assert_eq!(snmp::names(&r.pdu), vec![USM_UNKNOWN_USERS]);
 
     // Windows last one second here: the next datagram after that closes the window and the
-    // node publishes its summary.
+    // node publishes its summary. The answer delays alone take about that long, so the
+    // conversation may span two windows: count over all of them.
+    const LEAST: u64 = 20;
+    let summed = |v: &[serde_json::Value], field: &str| -> u64 {
+        actions(v, "rshoney.snmp", "datagram-summary")
+            .iter()
+            .map(|s| u64_at(s, &format!("/rshoney/snmp/aggregate/{field}")))
+            .sum()
+    };
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let _ = c
         .ask(to, &snmp::get(1, "public", 30, &[SYS_DESCR]))
@@ -228,9 +236,7 @@ async fn snmp_communities_users_walk_and_events() {
         .unwrap_or_else(|| panic!("answered"));
     let events = f
         .farm
-        .wait_for("snmp window summary", |v| {
-            !actions(v, "rshoney.snmp", "datagram-summary").is_empty()
-        })
+        .wait_for("snmp window summaries", |v| summed(v, "replies") >= LEAST)
         .await;
     assert_events_valid(&events);
 
@@ -290,22 +296,10 @@ async fn snmp_communities_users_walk_and_events() {
             .iter()
             .any(|e| str_at(e, "/rshoney/response/basis") == Some("synthetic"))
     );
-    let summary = actions(&events, "rshoney.snmp", "datagram-summary")
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("summary"));
-    assert!(
-        u64_at(summary, "/rshoney/snmp/aggregate/datagrams") >= 20,
-        "{summary}"
-    );
-    assert!(
-        u64_at(summary, "/rshoney/snmp/aggregate/repeats") >= 10,
-        "{summary}"
-    );
-    assert!(
-        u64_at(summary, "/rshoney/snmp/aggregate/replies") >= 20,
-        "{summary}"
-    );
+    for (field, least) in [("datagrams", LEAST), ("repeats", 10), ("replies", LEAST)] {
+        let n = summed(&events, field);
+        assert!(n >= least, "{field}: {n}");
+    }
 
     // Secrets only ever appear in credential events.
     for e in &events {

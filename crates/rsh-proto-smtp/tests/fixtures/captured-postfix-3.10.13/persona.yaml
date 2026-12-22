@@ -79,6 +79,11 @@ limits:
   auth_line_max: 2048
   over_long_line:
     action: truncate
+  # A line over 4096 bytes is taken in pieces and the connection closes after the last
+  # (`long-line-*`).
+  command_line_split:
+    bytes: 4096
+    close_after: true
   max_message_size: 10240000
   check_declared_size_at_mail: true
   max_recipients: 1000
@@ -348,7 +353,8 @@ data:
     code: 552
     enhanced: "5.3.4"
     text: "Error: message file too big"
-  queue_id: "{rand_HEX:10}"
+  # A Postfix short queue id: the microseconds of the current second, then the inode.
+  queue_id: "{usec_HEX:5}{rand_HEX:5}"
   end_of_data: crlf_only
   bare_lf:
     action: accept
@@ -523,9 +529,13 @@ etrn:
     text: "Error: MAIL transaction in progress"
   domains: []
 
+# XCLIENT and XFORWARD: the reference authorises nobody, so only `unauthorized`, `syntax` and
+# `in_transaction` are reachable as configured. Everything else was observed after setting
+# smtpd_authorized_xclient_hosts and smtpd_authorized_xforward_hosts to the client's network in
+# the running container. To model such a deployment: set `allowed`, add the two EHLO lines
+# after STARTTLS, and list the authorised networks in `xclient.effects.authorized_networks`.
 xclient:
   allowed: false
-  # Unreached (never authorised): the observed greeting.
   ok:
     code: 220
     text: "{hostname} ESMTP Postfix (Debian)"
@@ -541,10 +551,39 @@ xclient:
     code: 503
     enhanced: "5.5.1"
     text: "Error: MAIL transaction in progress"
+  attributes: [NAME, ADDR, PROTO, HELO, REVERSE_NAME, PORT, LOGIN, DESTADDR, DESTPORT]
+  bad_attribute:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Bad XCLIENT attribute name: {param}"
+  not_a_pair:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Error: attribute=value expected"
+  require_value: true
+  max_value_length: 255
+  value_too_long:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Error: attribute value too long"
+  values:
+    NAME: {form: hostname, words: ["[UNAVAILABLE]", "[TEMPUNAVAIL]"]}
+    REVERSE_NAME: {form: hostname, words: ["[UNAVAILABLE]", "[TEMPUNAVAIL]"]}
+    # inet_protocols = ipv4 in the reference: an IPV6: address is refused.
+    ADDR: {form: ipv4, words: ["[UNAVAILABLE]"]}
+    DESTADDR: {form: ipv4, words: ["[UNAVAILABLE]"]}
+    PORT: {form: number, max_length: 5, words: ["[UNAVAILABLE]"]}
+    DESTPORT: {form: number, max_length: 5, words: ["[UNAVAILABLE]"]}
+    PROTO: {words: [SMTP, ESMTP]}
+  bad_value:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Bad {param} syntax: {value}"
+  effects:
+    login_authenticates: true
 
 xforward:
   allowed: false
-  # Unreached (never authorised): the observed NOOP reply.
   ok:
     code: 250
     enhanced: "2.0.0"
@@ -561,3 +600,28 @@ xforward:
     code: 503
     enhanced: "5.5.1"
     text: "Error: MAIL transaction in progress"
+  attributes: [NAME, ADDR, PROTO, HELO, SOURCE, PORT, IDENT]
+  bad_attribute:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Bad XFORWARD attribute name: {param}"
+  not_a_pair:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Error: attribute=value expected"
+  require_value: true
+  max_value_length: 255
+  value_too_long:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Error: attribute value too long"
+  values:
+    NAME: {form: hostname, words: ["[UNAVAILABLE]"]}
+    ADDR: {form: ipv4, words: ["[UNAVAILABLE]"]}
+    PORT: {form: number, max_length: 5, words: ["[UNAVAILABLE]"]}
+    SOURCE: {words: [LOCAL, REMOTE, "[UNAVAILABLE]"]}
+  bad_value:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Bad {param} syntax: {value}"
+

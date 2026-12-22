@@ -177,13 +177,8 @@ impl TelnetInstance {
                 ctx.env.clone(),
             ));
             let (end, summary) = tokio::select! {
-                r = &mut engine => match r {
-                    Ok(s) => (close_reason(&s.end_reason).to_owned(), Some(s)),
-                    Err(e) => {
-                        tracing::debug!(error = %e, "telnet session failed");
-                        ("error".to_owned(), None)
-                    }
-                },
+                // First, because the command line may already have ended on the same token.
+                biased;
                 () = ctx.cancel.cancelled() => {
                     // The command line stops on the same token; the engine is asked to end
                     // (also at the login prompt) and given the grace period to do so.
@@ -194,6 +189,13 @@ impl TelnetInstance {
                     };
                     ("cancelled".to_owned(), summary)
                 }
+                r = &mut engine => match r {
+                    Ok(s) => (close_reason(&s.end_reason).to_owned(), Some(s)),
+                    Err(e) => {
+                        tracing::debug!(error = %e, "telnet session failed");
+                        ("error".to_owned(), None)
+                    }
+                },
             };
             drop(engine);
             if let Some(s) = summary {
