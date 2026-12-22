@@ -589,6 +589,7 @@ const OWN: &[&str] = &[
     "backtest_run",
     "backup_record",
     "built_object",
+    "case_sync_state",
     "campaign_template",
     "case",
     "content_job",

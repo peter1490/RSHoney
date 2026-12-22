@@ -26,7 +26,8 @@ timeline, which only grow). Attaching an item audits the item (`cases.item.add`)
 |---|---|---|
 | `Repository<Case>`, `Repository<EvidenceExport>` | `MemoryRepository` | the state store (`rsh-store`, PostgreSQL) |
 | `CaseDirectory` (used by detection) | `RepoCaseDirectory` over the case repository (default); `MemoryCaseDirectory` kept for tests | same |
-| `ports::CaseToolSync` (`system`, `push`, `pull`) | `MemoryCaseTool` (keys `CASE-000001`…; `edit_remote` simulates a change there) | a case-tool adapter in the integration crate |
+| `ports::CaseToolSync` (`system`, `push`, `pull`, `comments`, `comment`) | `MemoryCaseTool` (keys `CASE-000001`…; `edit_remote` simulates a change there) | `connectors::case_tool::HttpCaseTool` (templated HTTPS; crate README), injected with `[case_tool]` |
+| `Repository<sync::CaseSyncState>` | `MemoryRepository` | the state store |
 | `ports::EvidencePackager` (`enqueue` → job, `status`) | `MemoryEvidencePackager`: `case.json`, `items/NNNN-<kind>.json` (item plus the resolved session summary or alert), `custody.json`, manifest via `sharing::ports::manifest_of` (`rshoney-evidence/1`) | `archive::StoreEvidencePackager` (the store backend): the same files as a tar archive built with `rsh-publish`'s `EvidencePackageBuilder`, written to the captures bucket and registered as a package; `EvidenceJob.archive_sha256` is downloaded through `downloadObject` |
 
 Evidence items are resolved through `SessionStore` (sessions module) and `Repository<Alert>`
@@ -39,8 +40,10 @@ filter (`sharing::opsec`); the manifest marks scrubbed files `redacted`.
   export is gated by `download`, the same permission as raw captures.
 - Alerts and sessions must exist to be attached; artifacts (`art_…` or a SHA-256) and token
   trips (`trp_…`) are checked for syntax only.
-- Sync: when the remote case changed after ours (`updated_at`), its status and assignee win;
-  a remote close without resolution gets `Closed in <tool>.`. Otherwise ours is pushed.
+- Sync (`sync.rs`): status and assignee are compared with what was last agreed. A field changed
+  on one side goes to the other; changed on both (or nothing agreed yet), the later `updated_at`
+  wins. A remote close without resolution gets `Closed in <tool>.`. Notes become remote comments,
+  once each. If a comment fails the case is synchronised and the call answers 503.
 - A revision conflict on routes without `If-Match` answers 409 `conflict` (no silent retry, so
   each audit record matches one committed change). The export's timeline entry is
   informational and retried three times.
@@ -50,6 +53,7 @@ filter (`sharing::opsec`); the manifest marks scrubbed files `redacted`.
 - Artifacts and token trips are not resolved into the evidence package (no stable port in
   the artifacts and honeytokens modules yet); raw captures are referenced by digest, not
   copied.
-- No webhook or polling from the case tool: sync is on request only.
+- No webhook from the case tool: it is polled. Comments written there, attachments and evidence
+  are not exchanged.
 - `sessions` has its own `CaseOpener` port for the "open a case" session action; wiring it to
   this module is an integration task.

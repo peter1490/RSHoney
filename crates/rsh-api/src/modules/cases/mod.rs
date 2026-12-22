@@ -11,6 +11,7 @@
 pub mod archive;
 pub mod model;
 pub mod ports;
+pub mod sync;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -298,6 +299,7 @@ pub fn register(r: &mut Registrar) {
     let env = r.env();
     r.port(|| Arc::new(RepoCaseDirectory::new(cases, env)) as Arc<dyn CaseDirectory>);
     r.repository::<EvidenceExport>("evidence_export", 100_000);
+    r.repository::<sync::CaseSyncState>(sync::SYNC_STATE, 100_000);
     r.port(|| Arc::new(MemoryCaseTool::default()) as Arc<dyn CaseToolSync>);
     r.port(|| Arc::new(MemoryEvidencePackager::default()) as Arc<dyn EvidencePackager>);
 
@@ -992,82 +994,16 @@ async fn get_export(
 }
 
 async fn sync_case(ctx: Ctx, ApiPath(id): ApiPath<CaseId>) -> Result<Response, ApiError> {
-    let cur = load(&ctx, id).await?;
-    let tool = ctx.port::<dyn CaseToolSync>()?;
-    let system = tool.system();
-    let now = ctx.now();
-    let by = ctx.principal().id.clone();
-    let tool_actor = format!("system:{system}");
-    let mut next = cur.value.clone();
-    let mut applied = Vec::new();
-    let link_key = cur
-        .value
-        .external
-        .as_ref()
-        .filter(|l| l.system == system)
-        .map(|l| l.key.clone());
-    if let Some(k) = &link_key
-        && let Some(remote) = tool.pull(k).await.map_err(port_down)?
-        && remote.updated_at > cur.value.updated_at
-    {
-        if let Some(s) = remote.status
-            && s != next.status
-        {
-            if s == CaseStatus::Closed {
-                next.closed_at = Some(now);
-                if next.resolution.is_none() {
-                    next.resolution = Some(format!("Closed in {system}."));
-                }
-            } else {
-                next.closed_at = None;
-                next.resolution = None;
-            }
-            next.status = s;
-            next.record(now, &tool_actor, "status", Some(s.as_str().to_owned()));
-            applied.push("status".to_owned());
-        }
-        if let Some(a) = &remote.assignee
-            && next.assignee.as_ref() != Some(a)
-        {
-            if check_assignee(a).is_ok() {
-                next.assignee = Some(a.clone());
-                next.record(now, &tool_actor, "assigned", Some(a.clone()));
-                applied.push("assignee".to_owned());
-            } else {
-                tracing::warn!(case = %id, "assignee from the case tool not understood; kept ours");
-            }
-        }
-    }
-    let key = id.to_string();
-    ctx.audit(
-        AuditEvent::object("case", &key)
-            .before(&head(&cur.value))
-            .after(&head(&next))
-            .action("cases.sync")
-            .detail(json!({"system": system, "key": link_key, "applied": applied})),
-    )
-    .await?;
-    let remote = tool
-        .push(&next, link_key.as_deref())
-        .await
-        .map_err(port_down)?;
-    next.external = Some(ExternalLink {
-        system: system.clone(),
-        key: crate::error::clip(&remote.key, 200),
-        url: remote.url.as_deref().map(|u| crate::error::clip(u, 2000)),
-        synced_at: now,
-    });
-    next.record(now, &by, "synced", Some(format!("{system} {}", remote.key)));
-    let v = repo(&ctx)?
-        .update(&key, cur.revision, next)
-        .await
-        .map_err(changed)?;
-    let case = CaseView::of(v);
+    // A person asked: push even when neither side moved.
+    let Some(done) = sync::synchronise(&ctx, id, false).await? else {
+        return Err(ApiError::internal());
+    };
+    let case = CaseView::of(done.version);
     let tag = case.etag.clone();
     let out = SyncResult {
         case,
-        remote,
-        applied,
+        remote: done.remote,
+        applied: done.applied,
     };
     Ok(tagged(StatusCode::ACCEPTED, &tag, &out))
 }

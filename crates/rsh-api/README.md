@@ -317,6 +317,59 @@ A partner without an entry answers `not_configured`; `[cti] producer_name` names
 Verified against `rsh-publish`'s own TAXII server and a MISP stand-in over TLS; not against a
 third-party TAXII server or a MISP instance.
 
+**Case sync** (`[case_tool]`; `connectors::case_tool`, `modules::cases::sync`). `syncCase` and a
+poller exchange cases with the organisation's tool over HTTPS. No product is assumed: the
+operator writes `template_file`.
+
+```yaml
+system: tracker                      # the name shown on linked cases
+find:                                # by our identifier, before creating
+  path: "/api/cases?external={{case_id}}"
+  key: "/0/id"                       # JSON pointer to the key; absent: not found
+create:
+  method: POST                       # POST, PUT or PATCH
+  path: "/api/cases"
+  body: { title: "{{title}}", external: "{{case_id}}", state: "{{status}}" }
+  key: "/id"
+update:
+  method: PATCH
+  path: "/api/cases/{{key}}"
+  body: { title: "{{title}}", state: "{{status}}", owner: "{{assignee}}" }
+comment:                             # optional: without it, notes stay here
+  method: POST
+  path: "/api/cases/{{key}}/comments"
+  body: { message: "{{comment}}", ref: "{{comment_id}}" }
+get:
+  path: "/api/cases/{{key}}"
+  status: "/state"
+  assignee: "/owner"                 # optional
+  updated_at: "/updated"             # optional: RFC 3339, or epoch (ms or s)
+link: "https://tracker.example/cases/{{key}}"    # optional
+status: { open: New, investigating: InProgress, closed: Resolved }
+also: { Duplicate: closed }          # more of their states
+assignee_prefix: "user:"             # theirs `ann` is our `user:ann`
+```
+
+A body member that is one placeholder alone takes its type and is left out without a value.
+Bodies may use `case_id`, `key`, `title`, `description`, `status`, `severity`, `assignee`,
+`tags`, `resolution`; comments also `comment`, `comment_id`; paths and `link` only `case_id` and
+`key` (percent-encoded).
+
+- Settings: `url`, `template_file`, `token_file` (`Authorization: <auth_scheme> <token>`,
+  default `Bearer`), `ca_file`, `poll_secs` (300; 60 to 86 400; 0: on request only). https only,
+  no redirect, no proxy.
+- Once: a case is looked up with `find` before it is created, so a lost answer does not make a
+  second one. Every write carries `idempotency-key`. A note is added once. What both sides last
+  agreed on is the `case_sync_state` document.
+- Status and assignee go both ways: a field changed on one side goes to the other; changed on
+  both, the later `updated_at` wins. Title and description are ours. Comments written in the
+  tool are not read. A state of theirs that the template does not map is not overwritten.
+- The poller touches only cases linked by `syncCase` (closed ones for 30 days), writes only
+  where a side moved, is audited as `system` (`cases.sync`), runs in one process (lease) and
+  stops a pass after five failures in a row.
+
+Verified against a local stand-in over TLS; not against a real case tool.
+
 
 **Alert configuration** (`live_alert_config`, `modules::detection::live::LiveAlertConfig`). The
 alert engine of `rsh-workers` reads its rules, routes, windows and suppressions from files; no

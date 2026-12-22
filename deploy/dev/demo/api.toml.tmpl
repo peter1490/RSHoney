@@ -55,6 +55,13 @@ interval_secs = 3600
 # token_file = "${RUN}/api/partner-token"
 # send_samples = false
 
+# The organisation's case tool; the template format is in crates/rsh-api/README.md.
+# [case_tool]
+# url = "https://tracker.example.test"
+# template_file = "${RUN}/api/case-template.yaml"
+# token_file = "${RUN}/api/case-token"
+# poll_secs = 300
+
 [dev]
 development = true
 api_key_file = "${RUN}/api-key"

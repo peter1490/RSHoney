@@ -377,6 +377,106 @@ pub struct DeployConfig {
     pub inventory: InventorySection,
     /// Where shared artifacts are sent (absent: not configured).
     pub cti: CtiSection,
+    /// The organisation's case tool (absent: not configured).
+    pub case_tool: CaseToolSection,
+}
+
+/// `[case_tool]`: the case tool `syncCase` and the poller use (see
+/// `rsh_api::connectors::case_tool` for the template).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CaseToolSection {
+    /// The tool's base address. Absent: no case tool.
+    pub url: Option<String>,
+    /// The template (YAML).
+    pub template_file: Option<PathBuf>,
+    /// File holding the credential.
+    pub token_file: Option<PathBuf>,
+    /// Scheme written before the credential in `Authorization` (empty: the credential alone).
+    pub auth_scheme: String,
+    /// PEM file of additional trust anchors.
+    pub ca_file: Option<PathBuf>,
+    /// Seconds between polls of the linked cases (60 to 86 400; 0: only `syncCase`).
+    pub poll_secs: u64,
+}
+
+impl Default for CaseToolSection {
+    fn default() -> Self {
+        Self {
+            url: None,
+            template_file: None,
+            token_file: None,
+            auth_scheme: "Bearer".to_owned(),
+            ca_file: None,
+            poll_secs: 300,
+        }
+    }
+}
+
+impl CaseToolSection {
+    fn check(&self) -> Result<(), DeployError> {
+        let Some(url) = &self.url else {
+            return if self.template_file.is_some() || self.token_file.is_some() {
+                Err(invalid("case_tool.url", "missing"))
+            } else {
+                Ok(())
+            };
+        };
+        crate::auth::fetch::check_url(url)
+            .map_err(|_| invalid("case_tool.url", "an https URL (http to loopback only)"))?;
+        if url.contains('?') || url.contains('#') {
+            return Err(invalid("case_tool.url", "a base address, without a query"));
+        }
+        if self.template_file.is_none() {
+            return Err(invalid("case_tool.template_file", "missing"));
+        }
+        if self.token_file.is_none() {
+            return Err(invalid("case_tool.token_file", "missing"));
+        }
+        if self.poll_secs != 0 && !(60..=86_400).contains(&self.poll_secs) {
+            return Err(invalid("case_tool.poll_secs", "0, or 60 to 86400"));
+        }
+        Ok(())
+    }
+
+    /// Time between polls, or `None` when the poller is off.
+    pub fn poll(&self) -> Option<Duration> {
+        (self.url.is_some() && self.poll_secs > 0).then(|| Duration::from_secs(self.poll_secs))
+    }
+
+    /// The adapter, or `None` when no case tool is configured.
+    pub fn build(&self) -> Result<Option<crate::connectors::case_tool::HttpCaseTool>, DeployError> {
+        use crate::connectors::case_tool::{CaseTemplate, HttpCaseTool};
+        use crate::connectors::http::ConnectorHttp;
+        self.check()?;
+        let (Some(url), Some(template), Some(token)) =
+            (&self.url, &self.template_file, &self.token_file)
+        else {
+            return Ok(None);
+        };
+        let read = |name: &str, path: &Path| {
+            read_bounded(path).map_err(|m| invalid(name, format!("{}: {m}", path.display())))
+        };
+        let template = CaseTemplate::parse(&read("case_tool.template_file", template)?)
+            .map_err(|m| invalid("case_tool.template_file", m))?;
+        let token = secret_file("case_tool.token_file", token)?;
+        let authorization = match self.auth_scheme.trim() {
+            "" => token.expose().to_owned(),
+            scheme => format!("{scheme} {}", token.expose()),
+        };
+        let ca = self
+            .ca_file
+            .as_deref()
+            .map(|p| read("case_tool.ca_file", p))
+            .transpose()?;
+        let client = ConnectorHttp::new(
+            ca,
+            Some(zeroize::Zeroizing::new(authorization)),
+            Duration::from_secs(30),
+        )
+        .map_err(|m| invalid("case_tool", m))?;
+        Ok(Some(HttpCaseTool::new(url, template, client)))
+    }
 }
 
 /// `[cti]`: the partners `shareArtifact` sends to. Each `[[cti.connectors]]` names a partner
@@ -1415,6 +1515,7 @@ impl DeployConfig {
         self.retention.check()?;
         self.inventory.check()?;
         self.cti.check(&self.sharing)?;
+        self.case_tool.check()?;
         if let Some(o) = &self.oidc {
             if o.issuer.trim().is_empty() {
                 return Err(invalid("oidc.issuer", "missing"));

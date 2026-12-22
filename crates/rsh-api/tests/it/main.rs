@@ -15,6 +15,7 @@
 mod admin;
 mod auth;
 mod binary;
+mod case_tool;
 mod common;
 mod contract;
 mod cti;
