@@ -1,8 +1,13 @@
 //! The raw requests a decoy received are kept as objects of their own, byte for byte, named
 //! in their events, and marked in the manifest when they hold a credential.
 
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use rsh_base::BoxFuture;
+use rsh_recorder::{MemorySink, ObjectSink, ObjectUpload, StorageError};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -228,5 +233,85 @@ async fn an_http2_request_is_kept_in_its_http1_form_and_says_so() {
             );
         }
     }
+    farm.stop().await;
+}
+
+/// A recording sink that declines everything a client sends, as a spool whose room for it is
+/// used up does, and takes captures and manifests.
+struct NoRoomForClients(Arc<MemorySink>);
+
+impl ObjectSink for NoRoomForClients {
+    fn begin<'a>(
+        &'a self,
+        media_type: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn ObjectUpload>, StorageError>> {
+        self.0.begin(media_type)
+    }
+
+    fn begin_body<'a>(
+        &'a self,
+        _media_type: &'a str,
+        _from: IpAddr,
+    ) -> BoxFuture<'a, Result<Box<dyn ObjectUpload>, StorageError>> {
+        Box::pin(async { Err(StorageError::Refused("no room".into())) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_the_spool_has_no_room_for_says_what_is_missing() {
+    let objects = Arc::new(MemorySink::new());
+    let mut farm = Farm::start(FarmOpts {
+        object_sink: Some(Arc::new(NoRoomForClients(objects.clone()))),
+        ..FarmOpts::default()
+    })
+    .await;
+    farm.sink = objects;
+    send_all(
+        &farm,
+        &post_form("/api/login", "username=a&password=correct-horse"),
+    )
+    .await;
+
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let http = of_dataset(&events, "rshoney.http");
+    assert_eq!(http.len(), 1, "{http:?}");
+    for key in ["request_not_kept", "request_body_not_kept"] {
+        assert_eq!(
+            capture(http[0], key).and_then(Value::as_str),
+            Some("budget"),
+            "{}",
+            http[0]
+        );
+    }
+    for key in ["request_sha256", "request_body_sha256", "request_access"] {
+        assert!(capture(http[0], key).is_none(), "{}", http[0]);
+    }
+    assert_eq!(of_dataset(&events, "rshoney.credential").len(), 1);
+    // The session's own recording is there, and nothing failed: the twin gate stays open.
+    assert!(artifact_labels(&farm, &events).is_empty());
+    let metrics = farm.node().metrics();
+    assert_eq!(metrics.recorder_failures.load(Ordering::SeqCst), 0);
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_request_again_is_one_object() {
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    send_all(&farm, &get_request("/favicon.ico").repeat(3)).await;
+
+    let events = farm.wait_summaries(1).await;
+    let http = of_dataset(&events, "rshoney.http");
+    assert_eq!(http.len(), 3, "{http:?}");
+    let shas: Vec<_> = http
+        .iter()
+        .map(|e| capture(e, "request_sha256").and_then(Value::as_str))
+        .collect();
+    assert!(
+        shas.iter().all(|s| *s == shas[0] && s.is_some()),
+        "{shas:?}"
+    );
+    let manifest = artifact_labels(&farm, &events);
+    assert_eq!(manifest.len(), 1, "{manifest:?}");
     farm.stop().await;
 }

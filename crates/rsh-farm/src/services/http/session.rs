@@ -34,7 +34,7 @@
 //! events, without a decision: those of its authorization and URL fields, and those in the
 //! fields where the profile reads a login, whatever route it was for.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -55,7 +55,7 @@ use rsh_profile::{
     Outcome, PlannedHeader, PlannedMessage, RequestContext, RequestExtras, ResponsePlan,
     ResponseSource,
 };
-use rsh_recorder::{BodyMeta, BodyRole};
+use rsh_recorder::{BodyMeta, BodyRole, RecorderError, Sha256Digest, StorageError};
 use rsh_twin::{ExploitStage, SessionFacts};
 
 use super::HttpInstance;
@@ -107,6 +107,8 @@ pub struct ExchangeIn<'a> {
     /// `raw` is not the whole request: its body was not read, or more was sent than was
     /// held.
     pub cut: bool,
+    /// Why the streamed body was not stored, when it should have been.
+    pub body_not_kept: Option<&'static str>,
 }
 
 impl<'a> ExchangeIn<'a> {
@@ -121,6 +123,7 @@ impl<'a> ExchangeIn<'a> {
             head_request: view.method.eq_ignore_ascii_case(b"HEAD"),
             streamed_body: None,
             cut: false,
+            body_not_kept: None,
         }
     }
 }
@@ -190,8 +193,32 @@ struct State {
     ntlm: Option<Box<dyn TokenExchange>>,
     /// Credential events published so far: a request that adds to it holds a credential.
     reported: u64,
-    /// Requests kept as objects so far.
+    /// Requests of new bytes this connection has tried to keep as objects.
     stored: u32,
+    /// The ones kept, by the digest of their bytes: the same bytes again cost nothing.
+    kept: HashMap<Sha256Digest, KeptRequest>,
+}
+
+/// A request kept as an object.
+#[derive(Clone, Copy)]
+struct KeptRequest {
+    /// The object's digest.
+    object: Sha256Digest,
+    /// Whether the object is shorter than what was given to the recorder.
+    truncated: bool,
+    /// Whether it was stored marked as holding a credential.
+    marked: bool,
+}
+
+/// Why the recorder did not store something: what the event says is missing.
+fn not_kept(error: &RecorderError) -> &'static str {
+    match error {
+        // The sink's budget for what clients send ([`crate::objects`]).
+        RecorderError::Storage(StorageError::Refused(_)) => "budget",
+        // The recording's own limit on bodies.
+        RecorderError::Limit(_) => "limit",
+        _ => "storage",
+    }
 }
 
 #[derive(Default)]
@@ -235,6 +262,8 @@ pub struct StreamedBody {
     /// Every byte is in `kept` and nothing was stored: the session stores it with the
     /// request.
     pub in_kept: bool,
+    /// Why the body was not stored, when it should have been.
+    pub not_kept: Option<&'static str>,
 }
 
 /// The HTTP state of one connection.
@@ -663,6 +692,7 @@ impl HttpSession {
                 h2: false,
                 head_request: r.view.method.eq_ignore_ascii_case(b"HEAD"),
                 streamed_body: None,
+                body_not_kept: None,
                 cut: r.cut,
             };
             Metrics::inc(&self.ctx.metrics.requests);
@@ -827,11 +857,20 @@ impl HttpSession {
         let holds = st.reported > reported
             || matches!(ex.streamed_body, Some(Some(_)))
             || self.may_hold_secret(ex);
+        let mut extra = serde_json::Map::new();
         let body_ref = match &ex.streamed_body {
             Some(r) => r.clone(),
-            None => self.store_body(ex.view, holds).await,
+            None => match self.store_body(ex.view, holds).await {
+                Ok(r) => r,
+                Err(why) => {
+                    extra.insert("request_body_not_kept".into(), why.into());
+                    None
+                }
+            },
         };
-        let mut extra = serde_json::Map::new();
+        if let Some(why) = ex.body_not_kept {
+            extra.insert("request_body_not_kept".into(), why.into());
+        }
         self.keep_request(st, ex, holds, &mut extra).await;
         if holds && (body_ref.is_some() || extra.contains_key("request_sha256")) {
             extra.insert("request_access".into(), "credential".into());
@@ -857,33 +896,47 @@ impl HttpSession {
         if limits.stored_request_bytes == 0 || ex.raw.is_empty() {
             return;
         }
-        if st.stored >= limits.stored_requests {
-            out.insert("request_not_kept".into(), "limit".into());
-            return;
-        }
-        st.stored = st.stored.saturating_add(1);
         let kept = ex
             .raw
             .get(..ex.raw.len().min(limits.stored_request_bytes))
             .unwrap_or_default();
-        let mut meta = BodyMeta::new(BodyRole::Request);
-        meta.label = Some(access::label("http-request", holds));
-        meta.media_type = Some("application/http".into());
-        match self.ctx.recorder.store_body(meta, kept).await {
-            Ok(entry) => {
-                let cut = ex.cut || entry.truncated || kept.len() < ex.raw.len();
-                // HTTP/2 has no such bytes on the wire: this is its HTTP/1.1 form.
-                let form = if ex.h2 { "rebuilt" } else { "wire" };
-                out.insert("request_sha256".into(), entry.sha256.to_hex().into());
-                out.insert("request_bytes".into(), ex.raw.len().into());
-                out.insert("request_truncated".into(), cut.into());
-                out.insert("request_form".into(), form.into());
+        let bytes = Sha256Digest::of(kept);
+        let object = match st.kept.get(&bytes) {
+            Some(k) if k.marked || !holds => *k,
+            _ => {
+                if st.stored >= limits.stored_requests {
+                    out.insert("request_not_kept".into(), "limit".into());
+                    return;
+                }
+                st.stored = st.stored.saturating_add(1);
+                let mut meta = BodyMeta::new(BodyRole::Request);
+                meta.label = Some(access::label("http-request", holds));
+                meta.media_type = Some("application/http".into());
+                match self.ctx.recorder.store_body(meta, kept).await {
+                    Ok(entry) => {
+                        let k = KeptRequest {
+                            object: entry.sha256,
+                            truncated: entry.truncated,
+                            marked: holds,
+                        };
+                        st.kept.insert(bytes, k);
+                        k
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "request not stored");
+                        out.insert("request_not_kept".into(), not_kept(&e).into());
+                        return;
+                    }
+                }
             }
-            Err(e) => {
-                tracing::debug!(error = %e, "request not stored");
-                out.insert("request_not_kept".into(), "storage".into());
-            }
-        }
+        };
+        let cut = ex.cut || object.truncated || kept.len() < ex.raw.len();
+        // HTTP/2 has no such bytes on the wire: this is its HTTP/1.1 form.
+        let form = if ex.h2 { "rebuilt" } else { "wire" };
+        out.insert("request_sha256".into(), object.object.to_hex().into());
+        out.insert("request_bytes".into(), ex.raw.len().into());
+        out.insert("request_truncated".into(), cut.into());
+        out.insert("request_form".into(), form.into());
     }
 
     /// Whether the request holds, or may hold, a secret that no credential event of its own
@@ -911,18 +964,24 @@ impl HttpSession {
             || self.inst.auth.contains_password(&ex.raw)
     }
 
-    async fn store_body(&self, view: &HttpRequestView, holds: bool) -> Option<String> {
+    /// Stores the body of a request: its digest, `None` for a body too small to be one
+    /// object, or why it was not stored.
+    async fn store_body(
+        &self,
+        view: &HttpRequestView,
+        holds: bool,
+    ) -> Result<Option<String>, &'static str> {
         if view.body.is_empty() || view.body.len() < self.inst.http.store_bodies_from {
-            return None;
+            return Ok(None);
         }
         let mut meta = BodyMeta::new(BodyRole::Request);
         meta.label = Some(access::label("http-request-body", holds));
         meta.media_type = header(&view.headers, "content-type").map(|v| capped(v));
         match self.ctx.recorder.store_body(meta, &view.body).await {
-            Ok(entry) => Some(entry.sha256.to_hex()),
+            Ok(entry) => Ok(Some(entry.sha256.to_hex())),
             Err(e) => {
                 tracing::debug!(error = %e, "request body not stored");
-                None
+                Err(not_kept(&e))
             }
         }
     }
@@ -947,7 +1006,7 @@ impl HttpSession {
         let mut received: u64 = 0;
         let mut complete = false;
         let mut writer: Option<rsh_recorder::BodyWriter> = None;
-        let mut failed = false;
+        let mut failed: Option<&'static str> = None;
         while let Some(chunk) = body.next().await {
             let data = match chunk {
                 rsh_http2::BodyChunk::Data(d) => d,
@@ -961,7 +1020,7 @@ impl HttpSession {
             received = received.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
             let room = keep.saturating_sub(kept.len());
             kept.extend_from_slice(data.get(..room.min(data.len())).unwrap_or_default());
-            if failed {
+            if failed.is_some() {
                 continue;
             }
             if writer.is_none() && before.saturating_add(data.len()) >= open_at {
@@ -974,18 +1033,17 @@ impl HttpSession {
                         // What came before this chunk is in the kept prefix (`open_at` is
                         // at most `keep`).
                         let prior = kept.get(..before.min(kept.len())).unwrap_or_default();
-                        if w.write(prior).await.is_err() {
-                            failed = true;
-                        } else {
-                            writer = Some(w);
+                        match w.write(prior).await {
+                            Err(e) => failed = Some(not_kept(&e)),
+                            Ok(()) => writer = Some(w),
                         }
                     }
                     Err(e) => {
                         tracing::debug!(error = %e, "streamed body not stored");
-                        failed = true;
+                        failed = Some(not_kept(&e));
                     }
                 }
-                if failed {
+                if failed.is_some() {
                     continue;
                 }
             }
@@ -994,17 +1052,19 @@ impl HttpSession {
             {
                 tracing::debug!(error = %e, "streamed body not stored");
                 writer = None;
-                failed = true;
+                failed = Some(not_kept(&e));
             }
         }
-        let in_kept =
-            !failed && writer.is_none() && received == u64::try_from(kept.len()).unwrap_or(0);
+        let in_kept = failed.is_none()
+            && writer.is_none()
+            && received == u64::try_from(kept.len()).unwrap_or(0);
         let body_ref = match writer {
             Some(w) if received >= u64::try_from(threshold).unwrap_or(u64::MAX) => {
                 match w.finish().await {
                     Ok(entry) => Some(entry.sha256.to_hex()),
                     Err(e) => {
                         tracing::debug!(error = %e, "streamed body not stored");
+                        failed = Some(not_kept(&e));
                         None
                     }
                 }
@@ -1018,6 +1078,7 @@ impl HttpSession {
             complete,
             body_ref,
             in_kept,
+            not_kept: failed,
         }
     }
 

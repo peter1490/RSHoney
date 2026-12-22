@@ -200,14 +200,24 @@ when the sink names no credential file; read at start, never logged).
 **Recording sink `s3`.** `recorder.sink: {kind: s3, endpoint, region (us-east-1), bucket,
 key_prefix, path_style (true), access_key_id_file, secret_access_key_file, ca_file,
 expirable (false), request_timeout_ms (60000), spool: {dir, max_bytes (1 GiB), max_objects
-(100000), on_full: refuse | drop_oldest, retry_initial_ms (500), retry_max_ms (30000)}}`.
+(100000), body_share_percent (50), source_share_percent (10), on_full: refuse | drop_oldest,
+retry_initial_ms (500), retry_max_ms (30000)}}`.
 Every object is written to the local spool first (`tmp/`, then `ready/<sha256>`), so a
 session never waits for the store; a drainer uploads oldest first with exponential backoff
 and deletes after the store acknowledged it (the store verifies the digest). Unfinished
 writes are deleted at start; finished ones left by an earlier run are uploaded. When the
 spool is full, `refuse` fails the commit (the recorder reports a storage failure and the twin
 gate closes) and `drop_oldest` deletes the oldest waiting object; both are counted
-(`objects_spool_refused`, `objects_spool_evicted`). Credentials come from the files or the
+(`objects_spool_refused`, `objects_spool_evicted`).
+
+**Room for captures.** What clients send (bodies, files, stored requests, the recorder's
+`begin_body`) takes at most `body_share_percent` of both limits, and one client address (an
+IPv6 /64) that already holds `source_share_percent` of that has its next object declined.
+Declining is not a storage failure: the event or the manifest says it, and the twin gate
+stays open. The same bytes waiting twice cost nothing. Under `drop_oldest` a client's object
+only ever pushes out another client object, and a capture pushes those out first. The budgets
+count what waits in the spool, so they bind when the store is slow or down; they do not bound
+what reaches the store over time. Credentials come from the files or the
 environment variables above; errors name the file or variable, never the value; `--check`
 builds the client.
 
@@ -333,8 +343,11 @@ The event names it: `rshoney.capture.request_sha256`, `request_bytes` (how long 
 held was), `request_truncated`, and `request_form`: `wire`, or `rebuilt` for HTTP/2, which
 has no such bytes on the wire (this is its HTTP/1.1 form). It is cut at
 `limits.stored_request_bytes` of the connection policy (64 KiB, what the lab replays at
-most), and `limits.stored_requests` (1,024) bounds how many a connection keeps; past it, or
-when storage fails, the event says `request_not_kept`. `request_truncated` is also true when
+most), and `limits.stored_requests` (1,024) bounds how many different ones a connection keeps;
+the same bytes again are not stored again. An object that is not kept is named as missing,
+`request_not_kept` or `request_body_not_kept`: `limit` (the connection's or the recording's
+own bound), `budget` (the spool has no room for what this client sends, see the S3 sink) or
+`storage`. `request_truncated` is also true when
 the request was answered on its head, whose body is then only in the recording, and for an
 HTTP/2 body longer than what is held. The body object (`request_body_sha256`) stays as
 before, so those bytes are stored twice, the part of them inside the limit: a replay needs

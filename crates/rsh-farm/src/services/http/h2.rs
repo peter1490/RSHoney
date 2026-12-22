@@ -203,6 +203,7 @@ impl H2Front {
         let mut ex = ExchangeIn::new(key, &v, raw, true);
         ex.cut = v.body_length > u64::try_from(v.body.len()).unwrap_or(u64::MAX);
         ex.streamed_body = (!streamed.in_kept).then_some(streamed.body_ref);
+        ex.body_not_kept = streamed.not_kept;
         let reply = self.session.exchange(ex).await;
         self.plan_of(reply)
     }

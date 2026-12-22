@@ -95,6 +95,7 @@ impl HttpHandler for H1Front {
                 h2: false,
                 head_request,
                 streamed_body: None,
+                body_not_kept: None,
                 cut,
             })
             .await;
@@ -127,6 +128,7 @@ impl HttpHandler for H1Front {
                 h2: false,
                 head_request: head.method.as_slice().eq_ignore_ascii_case(b"HEAD"),
                 streamed_body: None,
+                body_not_kept: None,
                 cut: false,
             })
             .await;
