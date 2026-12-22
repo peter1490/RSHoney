@@ -1,0 +1,41 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Farm persona of the decoy that serves the captured Samba engine persona in
+# tests/it/svc_smb_captured.rs. The two accounts are those of the lab reference; host names,
+# system facts and the certificate block are made up.
+persona: nwt-fs01
+host:
+  hostname: nwt-fs01
+  fqdn: nwt-fs01.northwind-trading.example
+os:
+  family: linux
+  name: Debian GNU/Linux
+  version: "13"
+timezone: UTC
+install_date: 2025-11-02T10:00:00Z
+last_boot: 2026-02-27T08:00:00Z
+certificates:
+  - id: web
+    template: illustrative-chain-rsa
+    subject_cn: localhost
+    subject_alt_names: [localhost, 127.0.0.1]
+    not_before: 2026-01-01T00:00:00Z
+    not_after: 2030-01-01T00:00:00Z
+accounts:
+  - username: jsmith
+    password: "Northwind2026!"
+    role: user
+    honey: true
+    services: [smb]
+  - username: mlopez
+    password: Welcome123
+    role: user
+    services: [smb]
+facts:
+  host:
+    name: nwt-fs01
+    boot_time: "2026-02-27T08:00:00Z"
+  files:
+    index_mtime: 1767225600
+  product:
+    version_label: "4.22.11"

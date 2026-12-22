@@ -3,9 +3,17 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use common::*;
-use rsh_base::{AuthDecision, CapturedSecret};
-use rsh_proto_mysql::{MyEvent, MyEventKind, PasswordPath};
+use rsh_base::{
+    AuthDecision, AuthPolicy, BoxFuture, CapturedSecret, ConnInfo, Env, TestEnv, TlsUpgrader,
+};
+use rsh_proto_mysql::responder::QueryResponder;
+use rsh_proto_mysql::{
+    Classifier, EventLog, MyEvent, MyEventKind, MyHandler, MyServices, PasswordPath, UploadSink,
+    serve_connection,
+};
 use serde_json::Value;
 
 /// Every text an event carries, byte arrays (statement and parameter bytes) included.
@@ -166,4 +174,119 @@ async fn prepared_statements_and_bound_values() {
         ]
     );
     assert_only_in_credentials(&events, &["Pw-lit-7", "Pw-bound-8"]);
+}
+
+#[tokio::test]
+async fn only_the_password_is_replaced_and_only_when_it_is_reported() {
+    let caps = cap::BASE | cap::DEPRECATE_EOF;
+    let h = start(Opts::new(alpha()));
+    let Harness {
+        client, task, log, ..
+    } = h;
+    let mut raw = Raw::new(client);
+    let (_, last) = login(&mut raw, caps, "admin", "s3cret", Some("app")).await;
+    assert_eq!(last[0], 0);
+    raw.query1(
+        caps,
+        "CREATE TABLE t (i int) CONNECTION='mysql://fed:Pw-fed-8@10.1.1.1:3306/d/t'",
+    )
+    .await;
+    // Forty passwords in one statement: the first thirty-two are reported.
+    let many: Vec<String> = (0..40)
+        .map(|i| format!("u{i} IDENTIFIED BY 'Pw-many-{i:02}'"))
+        .collect();
+    raw.query1(caps, &format!("CREATE USER {}", many.join(", ")))
+        .await;
+    let (_, events) = finish_parts(raw.s, task, log).await;
+    let got = captured(&events);
+    assert!(got.contains(&("fed".into(), "Pw-fed-8".into())));
+    assert_eq!(got.len(), 33);
+    let shown = |text: &str| {
+        events
+            .iter()
+            .filter(|e| !matches!(e.kind, MyEventKind::Credential { .. }))
+            .any(|e| {
+                let mut found = Vec::new();
+                texts(&serde_json::to_value(&e.kind).unwrap(), &mut found);
+                found
+                    .iter()
+                    .any(|t| t.windows(text.len()).any(|w| w == text.as_bytes()))
+            })
+    };
+    assert!(shown("mysql://fed:<redacted>@10.1.1.1:3306/d/t"));
+    for i in 0..40 {
+        let password = format!("Pw-many-{i:02}");
+        let reported = got.iter().any(|(_, p)| *p == password);
+        assert_eq!(reported, !shown(&password), "{password}");
+    }
+}
+
+/// The shipped handler, as one that cannot keep a credential.
+struct Refusing(MyServices);
+
+impl MyHandler for Refusing {
+    fn on_event(&self, conn: &ConnInfo, event: &MyEvent) {
+        self.0.on_event(conn, event);
+    }
+    fn on_credential(&self, _conn: &ConnInfo, _event: &MyEvent) -> bool {
+        false
+    }
+    fn tls_upgrader(&self) -> Option<&dyn TlsUpgrader> {
+        self.0.tls_upgrader()
+    }
+    fn auth_policy(&self) -> &dyn AuthPolicy {
+        self.0.auth_policy()
+    }
+    fn responder(&self) -> &dyn QueryResponder {
+        self.0.responder()
+    }
+    fn classifier(&self) -> &Classifier {
+        self.0.classifier()
+    }
+    fn upload_sink(&self) -> &dyn UploadSink {
+        self.0.upload_sink()
+    }
+    fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
+        self.0.shutdown_signal()
+    }
+}
+
+#[tokio::test]
+async fn a_password_no_credential_event_kept_is_cut_nowhere() {
+    let caps = cap::BASE | cap::DEPRECATE_EOF;
+    let log = EventLog::new(1000);
+    let services = services(None)
+        .with_observer(Arc::new(log.clone()))
+        .with_auth_policy(Arc::new(default_honey()));
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let env = Arc::new(TestEnv::new(1_767_225_600, 7));
+    let task = tokio::spawn(serve_connection(
+        server,
+        ConnInfo::for_test(),
+        Arc::new(alpha()),
+        Arc::new(Refusing(services)),
+        env as Arc<dyn Env>,
+    ));
+    let mut raw = Raw::new(client);
+    let (_, last) = login(&mut raw, caps, "admin", "s3cret", Some("app")).await;
+    assert_eq!(last[0], 0);
+    for sql in [
+        "ALTER USER 'bob'@'%' IDENTIFIED BY 'Pw-alter-1'",
+        "SET PASSWORD FOR 'carol' = 'Pw-set-2'",
+    ] {
+        raw.query1(caps, sql).await;
+    }
+    let (_, events) = finish_parts(raw.s, task, log).await;
+    assert!(captured(&events).is_empty());
+    let mut shown = Vec::new();
+    for e in &events {
+        texts(&serde_json::to_value(&e.kind).unwrap(), &mut shown);
+    }
+    let holds = |word: &str| {
+        shown
+            .iter()
+            .any(|t| t.windows(word.len()).any(|w| w == word.as_bytes()))
+    };
+    assert!(holds("Pw-alter-1") && holds("Pw-set-2"));
+    assert!(!holds("<redacted>"));
 }

@@ -28,6 +28,7 @@ use super::descriptor::ServiceLimits;
 use super::shares::{OpenFiles, PathAnomaly, ShareFs, ShareWorld, TokenHits};
 use crate::services::SessionCtx;
 use crate::shared::auth::HoneyAuth;
+use crate::shared::boxed::{self, boxed};
 use crate::shared::honeytokens::{NodeHoneytokens, TokenRef};
 use crate::shared::windows::{
     Bridge, Budget, anomaly_event, capped_str, count_request, credential_event, hex_capped, label,
@@ -267,7 +268,7 @@ impl Telemetry {
         open_files: Arc<OpenFiles>,
     ) -> Self {
         Self {
-            budget: Budget::new(deps.limits.max_events, BUDGET),
+            budget: Budget::new(deps.limits.max_events, deps.limits.kept_events, BUDGET),
             ctx,
             auth: deps.auth,
             shares: deps.shares,
@@ -329,7 +330,7 @@ impl Telemetry {
         self.seen.insert(key)
     }
 
-    async fn emit(&mut self, event: Event) {
+    async fn emit(&mut self, event: Box<Event>) {
         let ctx = self.ctx.clone();
         self.budget.emit(&ctx, event).await;
     }
@@ -371,7 +372,7 @@ impl Telemetry {
     }
 
     async fn emit_smb(&mut self, d: SmbDetail) {
-        let event = self.ctx.emitter.event(Payload::Smb(d));
+        let event = boxed::event(&self.ctx.emitter, Payload::Smb(d));
         self.emit(event).await;
     }
 
@@ -492,14 +493,16 @@ impl Telemetry {
                 extra.insert("wrapper".into(), json!(capped_str(&mechanism)));
                 extra.insert("outcome".into(), json!(label(&outcome)));
                 extra.insert("signing".into(), json!(signing));
-                let e = credential_event(
-                    &self.ctx,
-                    &self.auth,
-                    SERVICE,
-                    &credential,
-                    Some(&decision),
-                    extra,
-                );
+                let e = boxed(|| {
+                    credential_event(
+                        &self.ctx,
+                        &self.auth,
+                        SERVICE,
+                        &credential,
+                        Some(&decision),
+                        extra,
+                    )
+                });
                 self.emit(e).await;
             }
             SmbEvent::AuthenticationFailed {
@@ -517,14 +520,16 @@ impl Telemetry {
                 let mut extra = Map::new();
                 extra.insert("smb_session_id".into(), json!(session_id));
                 extra.insert("failure".into(), json!(capped_str(&reason)));
-                let e = credential_event(
-                    &self.ctx,
-                    &self.auth,
-                    SERVICE,
-                    &credential,
-                    Some(&AuthDecision::Reject),
-                    extra,
-                );
+                let e = boxed(|| {
+                    credential_event(
+                        &self.ctx,
+                        &self.auth,
+                        SERVICE,
+                        &credential,
+                        Some(&AuthDecision::Reject),
+                        extra,
+                    )
+                });
                 self.emit(e).await;
             }
             SmbEvent::Logoff { session_id } => {
@@ -886,7 +891,9 @@ impl Telemetry {
                 extra.insert("smb_session_id".into(), json!(session_id));
                 extra.insert("service_name".into(), json!(self.shown(&service)));
                 // A password handed to a service, not an attempt to log on: no verdict.
-                let e = credential_event(&self.ctx, &self.auth, SERVICE, &credential, None, extra);
+                let e = boxed(|| {
+                    credential_event(&self.ctx, &self.auth, SERVICE, &credential, None, extra)
+                });
                 self.emit(e).await;
             }
             SmbEvent::RegistryChange {
@@ -955,26 +962,38 @@ impl Telemetry {
                 if let Some(c) = command {
                     extra.insert("command".into(), json!(capped_str(&c)));
                 }
-                let e = anomaly_event(
-                    &self.ctx,
-                    SERVICE,
-                    &label(&kind),
-                    &detail,
-                    Some(&raw),
-                    extra,
-                );
+                let e = boxed(|| {
+                    anomaly_event(
+                        &self.ctx,
+                        SERVICE,
+                        &label(&kind),
+                        &detail,
+                        Some(&raw),
+                        extra,
+                    )
+                });
                 self.emit(e).await;
             }
         }
     }
 
     async fn path_anomaly(&mut self, a: PathAnomaly) {
+        // Every call on a name parses it again: one anomaly per name and what is odd in it.
+        let key = format!(
+            "vfs|{}|{}|{}",
+            a.fs_id,
+            capped_str(&a.path),
+            a.kinds.join(",")
+        );
+        if !self.first(key) {
+            return;
+        }
         let detail = format!("{} ({})", capped_str(&a.path), a.kinds.join(", "));
         let mut extra = Map::new();
         extra.insert("kinds".into(), json!(a.kinds));
         extra.insert("fs_id".into(), json!(capped_str(&a.fs_id)));
         extra.insert("path".into(), json!(capped_str(&a.path)));
-        let e = anomaly_event(&self.ctx, SERVICE, "vfs_path", &detail, None, extra);
+        let e = boxed(|| anomaly_event(&self.ctx, SERVICE, "vfs_path", &detail, None, extra));
         self.emit(e).await;
     }
 
@@ -1003,7 +1022,7 @@ impl Telemetry {
         if let Some(b) = bytes {
             d.extra.insert("bytes_read".into(), json!(b));
         }
-        let e = self.ctx.emitter.event(Payload::Honeytoken(d));
+        let e = boxed::event(&self.ctx.emitter, Payload::Honeytoken(d));
         self.emit(e).await;
     }
 
@@ -1070,7 +1089,7 @@ impl Telemetry {
                 .extra
                 .insert("stored_truncated".into(), json!(true));
         }
-        let e = self.ctx.emitter.event(Payload::File(FileArtifact {
+        let file = Payload::File(FileArtifact {
             file: File {
                 name,
                 path: Some(capped_str(&rb.canonical)),
@@ -1084,7 +1103,8 @@ impl Telemetry {
                 ..File::default()
             },
             artifact,
-        }));
+        });
+        let e = boxed::event(&self.ctx.emitter, file);
         self.emit(e).await;
     }
 

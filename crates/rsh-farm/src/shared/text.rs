@@ -30,33 +30,41 @@ pub fn bounded_json<T: serde::Serialize>(v: &T, max: usize) -> Value {
     }
 }
 
-/// At most `max` characters of `s`.
+/// At most `max` characters of `s`, for an event, a label or a log line. A persona password
+/// lying across the cut is replaced whole ([`super::redact::cut_chars`]).
 pub fn cap(s: &str, max: usize) -> String {
+    super::redact::cut_chars(s, max)
+}
+
+/// At most `max` characters of `s` as they are, for text that goes back to the client: its
+/// bytes must not depend on what the persona's passwords are.
+pub fn wire_cap(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
 /// At most `max` characters of `s`, control characters replaced by U+FFFD (protocols whose
 /// names may carry them: SMB paths, RDP cookies).
 pub fn cap_clean(s: &str, max: usize) -> String {
-    s.chars()
-        .take(max)
+    cap(s, max)
+        .chars()
         .map(|c| if c.is_control() { '\u{fffd}' } else { c })
         .collect()
 }
 
-/// Bytes as text (non-UTF-8 replaced), at most `max` characters. At most `4 × max` bytes are
-/// decoded, so the work is bounded whatever the input.
+/// Bytes as text (non-UTF-8 replaced), at most `max` characters. At most `4 × max` bytes
+/// (and a password's length more) are decoded, so the work is bounded whatever the input.
 pub fn lossy(b: &[u8], max: usize) -> String {
-    let end = b.len().min(max.saturating_mul(4));
+    let end = b.len().min(max.saturating_mul(4).saturating_add(256));
     cap(
         &String::from_utf8_lossy(b.get(..end).unwrap_or_default()),
         max,
     )
 }
 
-/// The first `max` bytes of `b` in lower-case hexadecimal.
+/// The first `max` bytes of `b` in lower-case hexadecimal, persona passwords replaced first
+/// ([`super::redact::cut_hex`]).
 pub fn hex_capped(b: &[u8], max: usize) -> String {
-    hex::encode(b.get(..max.min(b.len())).unwrap_or_default())
+    super::redact::cut_hex(b, max)
 }
 
 /// A `usize` as `u64` (saturating).

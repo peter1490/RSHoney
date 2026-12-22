@@ -418,6 +418,7 @@ impl FtpInstance {
         {
             tracing::debug!(error = %e, "ftp: actor overlay not saved");
         }
+        bridge.finish();
         drop(bridge);
         pump.finish(task).await;
         match result {

@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use crate::events::anomaly_payload;
 use crate::events::{Basis, Emitter, annotate_response};
 use crate::services::ldap::auth::{LdapAuth, SERVICE};
+use crate::shared::boxed;
 use crate::shared::honeytokens::NodeHoneytokens;
 use crate::shared::honeytokens::TokenPlace;
 use crate::shared::text::{
@@ -73,7 +74,7 @@ fn scope_name(scope: i64) -> String {
 }
 
 fn hex_capped(b: &[u8]) -> String {
-    hex::encode(b.get(..b.len().min(MAX_EVENT_TEXT / 2)).unwrap_or_default())
+    crate::shared::redact::cut_hex(b, MAX_EVENT_TEXT / 2)
 }
 
 fn ldap(operation: &str, message_id: Option<i64>) -> LdapDetail {
@@ -165,19 +166,22 @@ impl Telemetry {
         emitter: &Emitter,
         cred: &CapturedCredential,
         decision: Option<&AuthDecision>,
-    ) -> Event {
-        emitter.event(Payload::Credential(self.attempt(cred, decision)))
+    ) -> Box<Event> {
+        boxed::event(emitter, Payload::Credential(self.attempt(cred, decision)))
     }
 
-    fn token(&self, emitter: &Emitter, token: &str, planted_in: &str, tripped: bool) -> Event {
+    fn token(&self, emitter: &Emitter, token: &str, planted_in: &str, tripped: bool) -> Box<Event> {
         let session = emitter.conn().session_id;
-        emitter.event(Payload::Honeytoken(self.place.detail(
-            &self.honeytokens,
-            token,
-            &session,
-            planted_in,
-            tripped,
-        )))
+        boxed::event(
+            emitter,
+            Payload::Honeytoken(self.place.detail(
+                &self.honeytokens,
+                token,
+                &session,
+                planted_in,
+                tripped,
+            )),
+        )
     }
 
     /// The honeytoken of the entry `dn` names, if any.
@@ -191,7 +195,7 @@ impl Telemetry {
             .map(str::to_owned)
     }
 
-    fn bind(&self, emitter: &Emitter, b: &BindEvent, out: &mut Vec<Event>) {
+    fn bind(&self, emitter: &Emitter, b: &BindEvent, out: &mut Vec<Box<Event>>) {
         let mut d = ldap("bind", Some(b.message_id));
         d.base_dn = Some(lossy(&b.name.0));
         d.result_code = Some(b.result_code);
@@ -211,7 +215,7 @@ impl Telemetry {
         );
         put(&mut d, "entry_dn", json!(b.entry_dn.as_deref().map(capped)));
         put(&mut d, "tls", json!(b.tls));
-        out.push(emitter.event(Payload::Ldap(d)));
+        out.push(boxed::event(emitter, Payload::Ldap(d)));
         if let Some(cred) = &b.credential
             && !(matches!(cred.secret, CapturedSecret::None) && cred.username.is_none())
         {
@@ -241,7 +245,7 @@ impl Telemetry {
         }
     }
 
-    fn search(&self, emitter: &Emitter, s: &SearchEvent) -> Event {
+    fn search(&self, emitter: &Emitter, s: &SearchEvent) -> Box<Event> {
         let attributes = texts(&s.attributes);
         let filter_attrs = filter_attributes(&s.filter_parsed);
         let (req_sensitive, req_password) = self.schema_flags(&attributes);
@@ -307,13 +311,13 @@ impl Telemetry {
             strings(s.honeytokens.iter().cloned()),
         );
         put(&mut d, "filter_raw", json!(hex_capped(&s.filter_raw.0)));
-        let mut e = emitter.transaction_event(Payload::Ldap(d));
+        let mut e = boxed::transaction_event(emitter, Payload::Ldap(d));
         annotate_response(&mut e, self.basis, None);
         e
     }
 
     /// The farm events of one engine event.
-    pub fn events(&self, emitter: &Emitter, ev: &LdapEvent) -> Vec<Event> {
+    pub fn events(&self, emitter: &Emitter, ev: &LdapEvent) -> Vec<Box<Event>> {
         let mut out = Vec::new();
         match ev {
             LdapEvent::Connected { .. } => {}
@@ -326,12 +330,12 @@ impl Telemetry {
                 let mut d = ldap("start_tls", Some(*message_id));
                 put(&mut d, "pipelined_bytes", json!(pipelined_bytes));
                 put(&mut d, "pipelined", json!(label(pipelined)));
-                out.push(emitter.event(Payload::Ldap(d)));
+                out.push(boxed::event(emitter, Payload::Ldap(d)));
             }
             LdapEvent::TlsFailed { message_id, reason } => {
                 let mut d = ldap("start_tls", Some(*message_id));
                 put(&mut d, "failed", json!(capped(reason)));
-                out.push(emitter.event(Payload::Ldap(d)));
+                out.push(boxed::event(emitter, Payload::Ldap(d)));
             }
             LdapEvent::Bind(b) => self.bind(emitter, b, &mut out),
             LdapEvent::Search(s) => out.push(self.search(emitter, s)),
@@ -359,7 +363,7 @@ impl Telemetry {
                 if !password {
                     put(&mut d, "value", json!(lossy(&value.0)));
                 }
-                out.push(emitter.event(Payload::Ldap(d)));
+                out.push(boxed::event(emitter, Payload::Ldap(d)));
             }
             LdapEvent::HoneytokenRead {
                 token,
@@ -392,7 +396,7 @@ impl Telemetry {
                     "value_bytes",
                     json!(value.as_ref().map(|v| v.0.len())),
                 );
-                out.push(emitter.event(Payload::Ldap(d)));
+                out.push(boxed::event(emitter, Payload::Ldap(d)));
             }
             LdapEvent::PasswordModify {
                 message_id,
@@ -413,7 +417,7 @@ impl Telemetry {
                     "new_password_given",
                     json!(new_password.is_some() && generated.is_none()),
                 );
-                out.push(emitter.event(Payload::Ldap(d)));
+                out.push(boxed::event(emitter, Payload::Ldap(d)));
                 let mut attempt = self.attempt(credential, None);
                 if let Some(np) = generated {
                     attempt
@@ -421,7 +425,7 @@ impl Telemetry {
                         .extra
                         .insert("new_password".into(), json!(lossy(&np.0)));
                 }
-                out.push(emitter.event(Payload::Credential(attempt)));
+                out.push(boxed::event(emitter, Payload::Credential(attempt)));
             }
             LdapEvent::PasswordWrite {
                 message_id,
@@ -432,7 +436,7 @@ impl Telemetry {
                 let mut d = ldap("password_write", Some(*message_id));
                 d.base_dn = Some(lossy(&dn.0));
                 d.attributes = Some(vec![capped(attribute)]);
-                out.push(emitter.event(Payload::Ldap(d)));
+                out.push(boxed::event(emitter, Payload::Ldap(d)));
                 out.push(self.credential(emitter, credential, None));
             }
             LdapEvent::Write(w) => {
@@ -476,7 +480,7 @@ impl Telemetry {
                     })
                     .collect();
                 put(&mut d, "changes", Value::Array(changes));
-                out.push(emitter.event(Payload::Ldap(d)));
+                out.push(boxed::event(emitter, Payload::Ldap(d)));
             }
             LdapEvent::Abandon {
                 message_id,
@@ -486,10 +490,13 @@ impl Telemetry {
                 let mut d = ldap("abandon", Some(*message_id));
                 put(&mut d, "target", json!(target));
                 put(&mut d, "effective", json!(effective));
-                out.push(emitter.event(Payload::Ldap(d)));
+                out.push(boxed::event(emitter, Payload::Ldap(d)));
             }
             LdapEvent::Unbind { message_id } => {
-                out.push(emitter.event(Payload::Ldap(ldap("unbind", Some(*message_id)))));
+                out.push(boxed::event(
+                    emitter,
+                    Payload::Ldap(ldap("unbind", Some(*message_id))),
+                ));
             }
             LdapEvent::Cldap {
                 message_id,
@@ -508,7 +515,7 @@ impl Telemetry {
                 put(&mut d, "outcome", json!(capped(outcome)));
                 put(&mut d, "request_bytes", json!(request_bytes));
                 put(&mut d, "response_bytes", json!(response_bytes));
-                let mut e = emitter.event(Payload::Ldap(d));
+                let mut e = boxed::event(emitter, Payload::Ldap(d));
                 if outcome == "answered" {
                     annotate_response(&mut e, self.basis, None);
                 }
@@ -536,7 +543,7 @@ impl Telemetry {
                     }
                     a.extra.insert("raw_hex".into(), json!(hex_capped(&raw.0)));
                 }
-                out.push(emitter.event(p));
+                out.push(boxed::event(emitter, p));
             }
         }
         out

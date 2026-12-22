@@ -2,8 +2,9 @@
 //!
 //! The engine captures a bind name as the client wrote it: a DN, `DOMAIN\user`,
 //! `user@domain` or a bare name. [`LdapAuth`] maps it to an account of the persona — a DN
-//! through the directory entry it names and the descriptor's `accounts.dn_attribute`, a domain
-//! through `accounts.domains` — and asks [`HoneyAuth`]. It never reads a password itself.
+//! through `accounts.names` or the directory entry it names and the descriptor's
+//! `accounts.dn_attribute`, a domain through `accounts.domains` — and asks [`HoneyAuth`]. It
+//! never reads a password itself.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,6 +22,8 @@ pub struct LdapAuth {
     inner: HoneyAuth,
     directory: Arc<dyn DirectoryStore>,
     dn_attribute: Option<String>,
+    /// Normalised DN → account, for DNs that are not entries.
+    names: BTreeMap<String, String>,
     /// Lower-cased client domain → account domain (`None`: accounts without a domain).
     domains: BTreeMap<String, Option<String>>,
 }
@@ -41,13 +44,25 @@ impl LdapAuth {
         inner: HoneyAuth,
         directory: Arc<dyn DirectoryStore>,
         dn_attribute: Option<String>,
+        names: &BTreeMap<String, String>,
         domains: &BTreeMap<String, String>,
     ) -> Self {
         let canonical = dn_attribute.map(|a| directory.schema().canonical(&a));
+        let names = names
+            .iter()
+            .map(|(dn, account)| {
+                let ndn = directory
+                    .schema()
+                    .normalize_dn(dn.as_bytes())
+                    .unwrap_or_else(|_| dn.clone());
+                (ndn, account.clone())
+            })
+            .collect();
         Self {
             inner,
             directory,
             dn_attribute: canonical,
+            names,
             domains: domains
                 .iter()
                 .map(|(k, v)| {
@@ -65,10 +80,14 @@ impl LdapAuth {
         &self.inner
     }
 
-    /// The account name of the entry a DN names, through `dn_attribute`.
+    /// The account name a DN designates: `names`, else the entry it names through
+    /// `dn_attribute`.
     fn account_of_dn(&self, dn: &str) -> Option<String> {
-        let key = self.dn_attribute.as_deref()?;
         let ndn = self.directory.schema().normalize_dn(dn.as_bytes()).ok()?;
+        if let Some(name) = self.names.get(&ndn) {
+            return Some(name.clone());
+        }
+        let key = self.dn_attribute.as_deref()?;
         let id = self.directory.lookup(&ndn)?;
         let entry = self.directory.entry(id)?;
         let value = entry.get(key)?.values.first()?;
@@ -99,9 +118,16 @@ impl LdapAuth {
         out
     }
 
-    /// The verdict on `cred`.
+    /// The verdict on `cred`. A DN bind's identity is the DN as the client wrote it, not the
+    /// account name: personas name privileged identities by DN.
     pub fn decide(&self, service: &str, cred: &CapturedCredential) -> AuthDecision {
-        self.inner.decide(service, &self.map(cred))
+        let decision = self.inner.decide(service, &self.map(cred));
+        match (decision, cred.username.as_deref()) {
+            (AuthDecision::Accept { .. }, Some(dn)) if dn.contains('=') => AuthDecision::Accept {
+                principal: dn.to_owned(),
+            },
+            (decision, _) => decision,
+        }
     }
 
     /// Whether `cred` names a honey account.
@@ -178,10 +204,16 @@ accounts:
         let dir = MemDirectory::from_yaml(DIRECTORY).unwrap_or_else(|e| panic!("{e}"));
         let mut domains = BTreeMap::new();
         domains.insert("corp.example".to_owned(), "CORP".to_owned());
+        let mut names = BTreeMap::new();
+        names.insert(
+            "CN=Manager, DC=corp,DC=example".to_owned(),
+            "alice".to_owned(),
+        );
         LdapAuth::new(
             HoneyAuth::from_persona(&persona),
             Arc::new(dir),
             Some("UID".into()),
+            &names,
             &domains,
         )
     }
@@ -214,6 +246,19 @@ accounts:
         assert!(ok(&cred("alice", None, "pw-alice")));
         assert!(!ok(&cred("alice", Some("OTHER"), "pw-alice")));
         assert!(!ok(&cred("uid=alice,dc=corp,dc=example", None, "wrong")));
+        // The identity of a DN bind is the DN.
+        assert_eq!(
+            p.decide(
+                SERVICE,
+                &cred("UID=Alice,DC=Corp,DC=Example", None, "pw-alice")
+            ),
+            AuthDecision::Accept {
+                principal: "UID=Alice,DC=Corp,DC=Example".into()
+            }
+        );
+        // A DN that is no entry, named by `accounts.names`, however it is written.
+        assert!(ok(&cred("cn=manager,dc=corp,dc=example", None, "pw-alice")));
+        assert!(!ok(&cred("cn=manager,dc=corp,dc=example", None, "wrong")));
         assert!(!ok(&cred(
             "uid=nobody,dc=corp,dc=example",
             None,

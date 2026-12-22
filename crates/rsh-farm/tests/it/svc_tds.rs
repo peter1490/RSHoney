@@ -115,8 +115,12 @@ async fn logins_batches_and_procedure_calls_become_events() {
 
     let events = farm.wait_summaries(3).await;
     assert_events_valid(&events);
-    let creds = of_dataset(&events, "rshoney.credential");
+    let (written, creds): (Vec<_>, Vec<_>) = of_dataset(&events, "rshoney.credential")
+        .into_iter()
+        .partition(|e| str_at(e, "/rshoney/credential/mechanism") == Some("tds_statement"));
     assert_eq!(creds.len(), 3, "{}", dump(&creds));
+    // The two passwords the statement writes, each as a credential.
+    assert_eq!(written.len(), 2, "{}", dump(&written));
     let results: Vec<&str> = creds
         .iter()
         .filter_map(|e| str_at(e, "/rshoney/credential/result"))
@@ -185,9 +189,9 @@ async fn logins_batches_and_procedure_calls_become_events() {
         batches[1]
     );
     let alter = str_at(batches[2], "/rshoney/db/statement").unwrap_or_default();
-    assert!(
-        alter.contains("[redacted]") && alter.contains("New-Pass-1"),
-        "{alter}"
+    assert_eq!(
+        alter,
+        "ALTER LOGIN sa WITH PASSWORD = '<redacted>' OLD_PASSWORD = '<redacted>'"
     );
     let rpcs = db_commands(&events, "RPC");
     assert_eq!(rpcs.len(), 1);
@@ -371,6 +375,92 @@ async fn host_statements_are_captured_and_never_carried_out() {
         );
     }
     assert!(anomalies(&events, "outbound_target").len() >= 3);
+    farm.stop().await;
+}
+
+/// A password a request writes is in its credential event only: not in the statement, the
+/// facts, the procedure parameters or the command events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attackers_password_is_in_its_credential_event_only() {
+    let mut farm = tds_farm(ALPHA_SERVICE).await;
+    let mut c = connect(&farm).await;
+    assert!(logged(&c.logged_in(SA.0, SA.1).await));
+    for sql in [
+        "CREATE LOGIN eve WITH PASSWORD = 'Atk-Batch-1'",
+        "EXEC sp_addlogin 'eve', 'Atk-Placed-2'",
+        "SELECT * FROM OPENROWSET('SQLNCLI', 'Server=127.0.0.1,1;Uid=sa;Pwd=Atk-Conn-3;', 'select 1')",
+        "CREATE CREDENTIAL loot WITH IDENTITY = 'u', SECRET = 'Atk-Secret-4'",
+        "EXEC sp_addlinkedsrvlogin 'TRAP', 'false', NULL, 'sa', 'Atk-Link-5'",
+    ] {
+        let _ = c.batch(sql).await;
+    }
+    let _ = c
+        .rpc(
+            "sp_addlogin",
+            &[nvarchar("", "eve"), nvarchar("", "Atk-Call-6")],
+        )
+        .await;
+    let _ = c
+        .rpc(
+            "sp_executesql",
+            &[nvarchar(
+                "@stmt",
+                "ALTER LOGIN sa WITH PASSWORD = 'Atk-Inner-7'",
+            )],
+        )
+        .await;
+    drop(c);
+
+    let _ = farm.wait_summaries(1).await;
+    let events = farm
+        .wait_for("host statement events", |v| {
+            !anomalies(v, "host_statement").is_empty()
+        })
+        .await;
+    assert_events_valid(&events);
+    let written: Vec<&str> = of_dataset(&events, "rshoney.credential")
+        .into_iter()
+        .filter_map(|e| str_at(e, "/rshoney/credential/secret/value/password"))
+        .collect();
+    let outside: Vec<String> = raw_payloads(&farm)
+        .into_iter()
+        .filter(|p| !p.contains("\"rshoney.credential\""))
+        .collect();
+    for password in [
+        "Atk-Batch-1",
+        "Atk-Placed-2",
+        "Atk-Conn-3",
+        "Atk-Secret-4",
+        "Atk-Link-5",
+        "Atk-Call-6",
+        "Atk-Inner-7",
+    ] {
+        assert!(written.contains(&password), "{password}: {written:?}");
+        for p in &outside {
+            assert!(!p.contains(password), "{password}: {p}");
+        }
+    }
+    farm.stop().await;
+}
+
+/// A decoy password at the end of a text the engine cuts leaves none of its characters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_statement_keeps_no_start_of_a_honey_password() {
+    let mut farm = tds_farm(ALPHA_SERVICE).await;
+    let mut c = connect(&farm).await;
+    assert!(logged(&c.logged_in(SA.0, SA.1).await));
+    // The engine keeps 4096 characters: the cut falls inside the password.
+    let head = "SELECT '";
+    let filler = "x".repeat(4096 - head.len() - 9);
+    let _ = c.batch(&format!("{head}{filler}{}'", SA.1)).await;
+    drop(c);
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let batches = db_commands(&events, "SQLBatch");
+    assert_eq!(batches.len(), 1, "{}", dump(&batches));
+    for p in raw_payloads(&farm) {
+        assert!(!p.contains(&format!("xxx{}", &SA.1[..9])), "{p}");
+    }
     farm.stop().await;
 }
 

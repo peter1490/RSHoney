@@ -40,10 +40,12 @@ use rsh_core::event::{
     TwinState, Url, UserAgent,
 };
 use rsh_fingerprint::{FingerprintKind, Material, Registry};
-use rsh_profile::spec::{OutcomeKindSpec, StageSpec};
+use rsh_http::RawBytes;
+use rsh_profile::spec::{AuthFailureSpec, OutcomeKindSpec, StageSpec};
 use rsh_profile::{
-    Annotations, CredentialAttempt, HeadCheck, HeadOutcome, HttpRequestView, Miss, Outcome,
-    PlannedHeader, PlannedMessage, RequestContext, ResponsePlan, ResponseSource,
+    Annotations, AuthVerdict, CredentialAttempt, HeadCheck, HeadOutcome, HttpRequestView, Miss,
+    Outcome, PlannedHeader, PlannedMessage, RequestContext, RequestExtras, ResponsePlan,
+    ResponseSource,
 };
 use rsh_recorder::{BodyMeta, BodyRole};
 use rsh_twin::{ExploitStage, SessionFacts};
@@ -55,6 +57,7 @@ use crate::events::{Basis, annotate_response};
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::services::SessionCtx;
 use crate::shared::honeytokens::TokenRef;
+use crate::shared::redact::{Presented, percent_decode, url_passwords};
 
 /// Largest NTLM/Negotiate token accepted from a header.
 const MAX_AUTH_TOKEN: usize = 64 * 1024;
@@ -156,6 +159,8 @@ struct NtlmStep {
     reply: Option<(String, String)>,
     credential: Option<(CapturedCredential, AuthDecision)>,
     failure: Option<String>,
+    /// The server's next token, while the exchange goes on.
+    challenge: Option<Vec<u8>>,
 }
 
 /// A request body read as it streamed ([`HttpSession::stream_body`]).
@@ -192,12 +197,7 @@ fn lossy(b: &[u8]) -> String {
 }
 
 fn capped(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b);
-    if s.chars().count() <= MAX_EVENT_VALUE {
-        s.into_owned()
-    } else {
-        s.chars().take(MAX_EVENT_VALUE).collect()
-    }
+    crate::shared::text::cap(&String::from_utf8_lossy(b), MAX_EVENT_VALUE)
 }
 
 fn header<'a>(headers: &'a [(Bytes, Bytes)], name: &str) -> Option<&'a Bytes> {
@@ -351,11 +351,75 @@ fn set_auth_header(plan: &mut ResponsePlan, scheme: &str, value: &str) -> bool {
     false
 }
 
-/// Whether two captures are the same proof: same user and secret, or for a challenge–response
-/// the same scheme and response (the profile's Digest extractor and the engine's write the
-/// challenge inputs in different orders).
+/// Most URL passwords of one request reported as credentials; past it they stay in the event.
+const MAX_URL_CREDENTIALS: usize = 16;
+
+/// The `Basic` credentials with a password that the request's fields hold.
+fn basic_fields(view: &HttpRequestView) -> impl Iterator<Item = CapturedCredential> + '_ {
+    view.headers
+        .iter()
+        .filter(|(name, _)| {
+            name.eq_ignore_ascii_case(b"authorization")
+                || name.eq_ignore_ascii_case(b"proxy-authorization")
+        })
+        .filter_map(|(_, value)| {
+            let value = value.trim_ascii();
+            let at = value.iter().position(|&b| b == b' ' || b == b'\t')?;
+            let credentials = value.get(at..)?.trim_ascii_start();
+            let field = rsh_http::Authorization {
+                header: 0,
+                proxy: false,
+                scheme: RawBytes(Bytes::copy_from_slice(value.get(..at)?)),
+                credentials: RawBytes(Bytes::copy_from_slice(credentials)),
+            };
+            rsh_http::basic_credential(&field).filter(|c| c.secret != CapturedSecret::None)
+        })
+}
+
+/// The passwords of the URLs in the request's target and fields, percent-decoded: what the
+/// server they are meant for would receive.
+fn url_credentials(view: &HttpRequestView) -> impl Iterator<Item = CapturedCredential> + '_ {
+    std::iter::once(&view.target)
+        .chain(view.headers.iter().map(|(_, value)| value))
+        .flat_map(|text| {
+            let text = String::from_utf8_lossy(text);
+            url_passwords(&text)
+                .into_iter()
+                .filter_map(|(at, user)| {
+                    let secret = match String::from_utf8(percent_decode(text.get(at)?, false)) {
+                        Ok(password) => CapturedSecret::Plaintext { password },
+                        Err(e) => CapturedSecret::PlaintextBytes {
+                            password: e.into_bytes(),
+                        },
+                    };
+                    Some(CapturedCredential {
+                        mechanism: "url_userinfo".into(),
+                        username: user.map(|u| {
+                            String::from_utf8_lossy(&percent_decode(&u, false)).into_owned()
+                        }),
+                        domain: None,
+                        workstation: None,
+                        secret,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+}
+
+/// Whether two captures are the same proof: same account and secret, or for a
+/// challenge–response the same scheme and response (the profile's Digest extractor and the
+/// engine's write the challenge inputs in different orders).
 fn same_credential(a: &CapturedCredential, b: &CapturedCredential) -> bool {
-    if a.username != b.username {
+    // An account with its domain split off (`split_domain`) and the same one written whole.
+    let written_whole = |split: &CapturedCredential, whole: &CapturedCredential| match (
+        &split.domain,
+        &split.username,
+        &whole.username,
+    ) {
+        (Some(d), Some(u), Some(w)) => *w == format!("{d}\\{u}") || *w == format!("{u}@{d}"),
+        _ => false,
+    };
+    if a.username != b.username && !written_whole(a, b) && !written_whole(b, a) {
         return false;
     }
     match (&a.secret, &b.secret) {
@@ -467,7 +531,7 @@ impl HttpSession {
             self.pending.lock().early.clear();
         }
         if !late.is_empty() {
-            self.credential_events(st, &[], late, None).await;
+            self.credential_events(st, &[], late, None, None).await;
         }
     }
 
@@ -662,6 +726,7 @@ impl HttpSession {
                     scheme.clone(),
                     rsh_proto_ntlm::www_authenticate(&scheme, &token),
                 ));
+                out.challenge = Some(token);
             }
             TokenStep::Complete {
                 output,
@@ -690,6 +755,33 @@ impl HttpSession {
             }
         }
         Some(out)
+    }
+
+    /// What the profile runtime is told of this request's authentication (see
+    /// [`super::verdict`]); `step` is the NTLM/Negotiate step it made, if any.
+    fn auth_extras(&self, view: &HttpRequestView, step: Option<&NtlmStep>) -> RequestExtras {
+        let verdict = match step {
+            Some(NtlmStep {
+                credential: Some((credential, decision)),
+                ..
+            }) => Some(AuthVerdict::Decided {
+                credential: credential.clone(),
+                decision: decision.clone(),
+            }),
+            Some(NtlmStep {
+                challenge: Some(token),
+                ..
+            }) => Some(AuthVerdict::Challenged {
+                challenge: token.clone(),
+            }),
+            Some(_) => Some(AuthVerdict::Failed {
+                failure: AuthFailureSpec::Malformed,
+            }),
+            None => header(&view.headers, "authorization").map(|_| AuthVerdict::Failed {
+                failure: AuthFailureSpec::Unsupported,
+            }),
+        };
+        self.inst.verdicts.extras(verdict)
     }
 
     fn note_credentials<'a>(
@@ -758,23 +850,22 @@ impl HttpSession {
         }
     }
 
-    /// Credential events: the profile's attempts, the engine's not already covered, and the
-    /// NTLM exchange's.
+    /// Credential events: the profile's attempts, the engine's not already covered, the NTLM
+    /// exchange's, and those the request's own fields hold (`view`). Returns what was
+    /// reported: the only passwords the request's event leaves out.
     async fn credential_events(
         &self,
         st: &mut State,
         profile: &[CredentialAttempt],
         engine: Vec<CapturedCredential>,
         ntlm: Option<(CapturedCredential, AuthDecision)>,
-    ) {
-        // A profile extractor of an NTLM mechanism only carries the farm exchange's verdict:
-        // the exchange's own credential (below) is the one reported. When the runtime runs
-        // the exchange, its attempt is the exchange's credential.
+        view: Option<&HttpRequestView>,
+    ) -> Presented {
+        // An extractor that took the farm exchange's verdict records the exchange's own
+        // credential, which is reported once (below).
         let mut all: Vec<(CapturedCredential, AuthDecision)> = profile
             .iter()
-            .filter(|a| {
-                self.inst.runtime_exchange || !self.inst.verdicts.applies(&a.credential.mechanism)
-            })
+            .filter(|a| !ntlm.as_ref().is_some_and(|(c, _)| *c == a.credential))
             .map(|a| (a.credential.clone(), a.decision.clone()))
             .collect();
         for c in engine {
@@ -786,9 +877,27 @@ impl HttpSession {
         if let Some(n) = ntlm {
             all.push(n);
         }
+        // A `Basic` field no engine reported (a tab after the scheme over HTTP/2).
+        for c in view.into_iter().flat_map(basic_fields) {
+            if !all.iter().any(|(p, _)| p.secret == c.secret) {
+                let d = self.inst.auth.decide("http", &account_identity(&c));
+                all.push((c, d));
+            }
+        }
+        // The passwords of URLs: nothing is decided on them.
+        let mut urls: Vec<CapturedCredential> = Vec::new();
+        for c in view.into_iter().flat_map(url_credentials) {
+            if urls.len() < MAX_URL_CREDENTIALS
+                && !all.iter().any(|(p, _)| p.secret == c.secret)
+                && !urls.iter().any(|p| p.secret == c.secret)
+            {
+                urls.push(c);
+            }
+        }
         self.note_credentials(st, all.iter().map(|(c, d)| (c, d)));
-        for (c, d) in &all {
-            let mut credential = CoreCredential::from_captured("http", c, Some(d));
+        let decided = all.iter().map(|(c, d)| (c, Some(d)));
+        for (c, d) in decided.chain(urls.iter().map(|c| (c, None))) {
+            let mut credential = CoreCredential::from_captured("http", c, d);
             credential.credential.honey_account = Some(
                 c.username
                     .as_deref()
@@ -797,6 +906,10 @@ impl HttpSession {
             let event = self.ctx.emitter.event(Payload::Credential(credential));
             self.ctx.emitter.emit(event).await;
         }
+        Presented::of(
+            all.iter().map(|(c, _)| c).chain(&urls),
+            &self.inst.password_fields,
+        )
     }
 
     fn session_facts(&self, st: &State) -> SessionFacts {
@@ -912,7 +1025,13 @@ impl HttpSession {
             conn: &conn,
             actor: self.ctx.actor.as_deref(),
         };
-        let early = match self.inst.runtime.check_head(ex.view, &rctx).await {
+        let extras = self.auth_extras(ex.view, None);
+        let early = match self
+            .inst
+            .runtime
+            .check_head_with_extras(ex.view, &rctx, &extras)
+            .await
+        {
             HeadOutcome::Continue(check) => {
                 let interim = check.interim().to_vec();
                 self.stash_head(ex.key, check);
@@ -942,11 +1061,19 @@ impl HttpSession {
             ));
         }
         self.note_stage(&mut st, &plan.annotations);
-        self.credential_events(&mut st, &plan.annotations.credentials, engine_creds, None)
+        let presented = self
+            .credential_events(
+                &mut st,
+                &plan.annotations.credentials,
+                engine_creds,
+                None,
+                Some(ex.view),
+            )
             .await;
         let info = info_from_plan(&plan);
         let mut event = self.http_event(
             &ex,
+            &presented,
             info.as_ref(),
             Some(basis_of(plan.annotations.source)),
             Some(&plan.annotations),
@@ -990,11 +1117,13 @@ impl HttpSession {
         {
             match relay::relay(attached, manager, &self.ctx, &ex.raw, ex.head_request).await {
                 Ok(answer) => {
-                    self.credential_events(&mut st, &[], engine_creds, None)
+                    let presented = self
+                        .credential_events(&mut st, &[], engine_creds, None, Some(ex.view))
                         .await;
                     let info = info_from_twin(&answer);
                     let event = self.http_event(
                         &ex,
+                        &presented,
                         Some(&info),
                         Some(Basis::Twin),
                         None,
@@ -1021,6 +1150,7 @@ impl HttpSession {
         } else {
             self.ntlm_step(&mut st, ex.view)
         };
+        let extras = self.auth_extras(ex.view, ntlm.as_ref());
         let (ntlm_reply, ntlm_cred) = match ntlm {
             Some(step) => {
                 if let Some(f) = step.failure {
@@ -1037,30 +1167,32 @@ impl HttpSession {
             conn: &conn,
             actor: self.ctx.actor.as_deref(),
         };
-        // The exchange this request completed decides the profile's NTLM extractors.
-        if let Some((_, decision)) = &ntlm_cred {
-            self.inst.verdicts.set(&conn.session_id, decision.clone());
-        }
         let outcome = match head_check {
             Some(check) => {
                 self.inst
                     .runtime
-                    .respond_after_head(ex.view, &rctx, check)
+                    .respond_after_head_with_extras(ex.view, &rctx, check, &extras)
                     .await
             }
-            None => self.inst.runtime.respond(ex.view, &rctx).await,
+            None => {
+                self.inst
+                    .runtime
+                    .respond_with_extras(ex.view, &rctx, &extras)
+                    .await
+            }
         };
-        self.inst.verdicts.clear(&conn.session_id);
         let reply = match outcome {
             Outcome::Answer(mut plan) => {
                 self.note_stage(&mut st, &plan.annotations);
-                self.credential_events(
-                    &mut st,
-                    &plan.annotations.credentials,
-                    engine_creds,
-                    ntlm_cred,
-                )
-                .await;
+                let presented = self
+                    .credential_events(
+                        &mut st,
+                        &plan.annotations.credentials,
+                        engine_creds,
+                        ntlm_cred,
+                        Some(ex.view),
+                    )
+                    .await;
                 if let Some((scheme, value)) = &ntlm_reply
                     && !set_auth_header(&mut plan, scheme, value)
                 {
@@ -1074,6 +1206,7 @@ impl HttpSession {
                 let info = info_from_plan(&plan);
                 let event = self.http_event(
                     &ex,
+                    &presented,
                     info.as_ref(),
                     Some(basis_of(plan.annotations.source)),
                     Some(&plan.annotations),
@@ -1088,13 +1221,21 @@ impl HttpSession {
             Outcome::Miss(miss) => {
                 Metrics::inc(&metrics.misses);
                 metrics.decoy(&self.ctx.conn.decoy_id, DecoyCounter::Miss);
-                self.credential_events(&mut st, &miss.credentials, engine_creds, ntlm_cred)
+                let presented = self
+                    .credential_events(
+                        &mut st,
+                        &miss.credentials,
+                        engine_creds,
+                        ntlm_cred,
+                        Some(ex.view),
+                    )
                     .await;
                 match self.try_twin(&mut st, &ex).await {
                     Some(Ok(answer)) => {
                         let info = info_from_twin(&answer);
                         let event = self.http_event(
                             &ex,
+                            &presented,
                             Some(&info),
                             Some(Basis::Twin),
                             None,
@@ -1116,6 +1257,7 @@ impl HttpSession {
                                 let info = info_from_plan(&plan);
                                 let event = self.http_event(
                                     &ex,
+                                    &presented,
                                     info.as_ref(),
                                     Some(Basis::Degraded),
                                     Some(&plan.annotations),
@@ -1129,6 +1271,7 @@ impl HttpSession {
                             None => {
                                 let event = self.http_event(
                                     &ex,
+                                    &presented,
                                     None,
                                     None,
                                     None,
@@ -1166,7 +1309,13 @@ impl HttpSession {
             conn: &conn,
             actor: self.ctx.actor.as_deref(),
         };
-        let outcome = self.inst.runtime.respond(ex.view, &rctx).await;
+        // A pushed request is the server's own: no exchange is run for it.
+        let extras = self.auth_extras(ex.view, None);
+        let outcome = self
+            .inst
+            .runtime
+            .respond_with_extras(ex.view, &rctx, &extras)
+            .await;
         let (reply, plan_note) = match outcome {
             Outcome::Answer(plan) => {
                 let status = info_from_plan(&plan).and_then(|i| i.status);
@@ -1216,6 +1365,7 @@ impl HttpSession {
     fn http_event(
         &self,
         ex: &ExchangeIn<'_>,
+        presented: &Presented,
         response: Option<&ResponseInfo>,
         basis: Option<Basis>,
         annotations: Option<&Annotations>,
@@ -1224,7 +1374,14 @@ impl HttpSession {
         body_ref: Option<&str>,
     ) -> Event {
         let view = ex.view;
+        // What the request presented as a password goes in its credential event: it is cut
+        // where it was read, before the length limit.
+        let text = |b: &[u8]| match presented.url(&String::from_utf8_lossy(b)) {
+            Some(cut) => crate::shared::text::cap(&cut, MAX_EVENT_VALUE),
+            None => capped(b),
+        };
         let target = lossy(&view.target);
+        let target = presented.target(&target).unwrap_or(target);
         let (path, query) = match target.split_once('?') {
             Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
             None => (target.clone(), None),
@@ -1253,7 +1410,7 @@ impl HttpSession {
                 ..HttpBody::default()
             }),
             mime_type: header(&view.headers, "content-type").map(|v| capped(v)),
-            referrer: header(&view.headers, "referer").map(|v| capped(v)),
+            referrer: header(&view.headers, "referer").map(|v| text(v)),
             ..HttpRequest::default()
         };
         let response_block = response.map(|r| HttpResponse {
@@ -1271,7 +1428,12 @@ impl HttpSession {
                 .take(MAX_EVENT_HEADERS)
                 .map(|(n, v)| HeaderField {
                     name: Some(capped(n)),
-                    value: Some(capped(v)),
+                    value: Some(
+                        match presented.header(&lossy(n), &String::from_utf8_lossy(v)) {
+                            Some(cut) => crate::shared::text::cap(&cut, MAX_EVENT_VALUE),
+                            None => capped(v),
+                        },
+                    ),
                     ..HeaderField::default()
                 })
                 .collect::<Vec<_>>()
@@ -1298,7 +1460,7 @@ impl HttpSession {
             header_order: Some(header_order),
             ja4h,
             host: host.clone(),
-            raw_target: Some(capped(&view.target)),
+            raw_target: Some(crate::shared::text::cap(&target, MAX_EVENT_VALUE)),
             ..HttpDetail::default()
         };
         if ex.h2
@@ -1322,14 +1484,14 @@ impl HttpSession {
                 ..Http::default()
             },
             url: Some(Url {
-                original: Some(capped(&view.target)),
+                original: Some(crate::shared::text::cap(&target, MAX_EVENT_VALUE)),
                 path: Some(path),
                 query,
                 domain,
                 ..Url::default()
             }),
             user_agent: header(&view.headers, "user-agent").map(|ua| UserAgent {
-                original: Some(capped(ua)),
+                original: Some(text(ua)),
                 ..UserAgent::default()
             }),
             detail: Some(detail),

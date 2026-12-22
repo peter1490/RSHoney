@@ -44,6 +44,8 @@ keyspace:                             # required
   max_saved_bytes: 262144             #   largest saved keyspace (larger: not saved, reported)
 capture:                              # node side, not visible to the client (defaults shown)
   event_queue: 1024                   #   events queued to the bus; beyond: dropped and counted
+  credential_wait_ms: 1000            #   longest wait for room in that queue before the next
+                                      #   command (64 more slots are for credential events)
   max_queued_bytes: 33554432          #   captured content waiting to be stored
   max_file_bytes: 16777216            #   would-be dump file kept (also capped by the persona)
 basis: synthetic                      # exact | class | degraded | synthetic (event labelling)
@@ -65,10 +67,12 @@ time come from the persona's `limits` and `timeouts`; keys and bytes per actor f
   attempt. Each attempt is a `rshoney.credential` event; a secret that proves any persona
   account's password is replaced by `redacted` (`secret_redacted: account_password`), the
   check going through `HoneyAuth::decide` (the service never reads a password).
-* **Commands.** Every command is a `rshoney.db` transaction event: name as sent, arguments
-  with secrets redacted (AUTH, HELLO AUTH, MIGRATE AUTH/AUTH2, CONFIG SET requirepass /
-  masterauth, ACL `>password`, and any argument equal to an account password), outcome and
-  the reply's error.
+  Any other password on a command line (`MIGRATE … AUTH`, `CONFIG SET requirepass`,
+  `ACL SETUSER`, an `AUTH` that was not carried out) is reported by the engine as a credential
+  too: refused (nothing was checked), `via` naming where it was. It is in that event only.
+* **Commands.** Every command is a `rshoney.db` transaction event: name as sent, arguments,
+  outcome and the reply's error. The engine cuts the secrets it reports in credential events,
+  where they stand; the farm cuts only the persona's account passwords.
 * **Keyspace.** One principal key per actor (the source address unless the node names the
   actor); overlapping sessions of one actor share live state; at each session end the
   difference with the seed is saved to the state store, chunked and digested; the overlay
@@ -121,6 +125,9 @@ Anomaly codes of the service itself: `keyspace_not_loaded`, `keyspace_not_saved`
 
 ## Gaps
 
+* Sorted sets and streams are not saved between an actor's sessions: `rsh-proto-redis` gives
+  no public way to read or restore them. A session that changed some reports
+  `keyspace_not_saved` with their number (the rest of its changes are saved).
 * No engine-level pipeline depth bound other than the persona's query buffer.
 * The facts tree also carries account passwords; `${fact:accounts…}` is refused here, but
   the node could drop them from the tree for every service.

@@ -1,0 +1,26 @@
+# UNVERIFIED — not captured from a reference system
+#
+# MySQL service descriptor for the farm's replay of the MySQL 8.4.13 capture: the captured
+# engine persona and recorded exchanges of `rsh-proto-mysql` (`captured-mysql-8.4.13`, read in
+# place). No statement is captured, so that every answer is the reference's recorded one. The
+# connection-id start and the cache capacity are the ones the engine's own replay uses; the
+# limits and bridge bounds are the farm's, not observed.
+persona: captured-mysql-8.4.13
+dialect: captured-mysql-8.4.13
+tls:
+  tls_persona: illustrative-modern
+  certificate: db
+captured:
+  store: []
+  max_statement_bytes: 65536
+  max_per_session: 32
+  rules: []
+limits:
+  max_statements: 100000
+  statements_exceeded_error: access_denied
+bridge:
+  event_queue: 8192
+  cancel_grace_ms: 2000
+server:
+  first_connection_id: 9
+  auth_cache_capacity: 1024

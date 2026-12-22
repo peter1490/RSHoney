@@ -618,10 +618,14 @@ impl Session {
             }
             self.dispatch(&verb, parsed.arg.as_deref()).await
         };
+        // `PASS` behind a space or a tab is not read as one, and still carries a password.
+        let misread = (!redacted).then(|| misread_pass(&line.content)).flatten();
+        redacted |= misread.is_some();
         let raw = if redacted {
             let mut r = line.content.clone();
-            if let Some(sp) = r.iter().position(|&b| b == b' ') {
-                let password = r.split_off(sp.saturating_add(1));
+            let at = misread.or_else(|| r.iter().position(|&b| b == b' ').map(|sp| sp + 1));
+            if let Some(at) = at {
+                let password = r.split_off(at);
                 // Refused without a check (no USER, already logged in, TLS required).
                 if self.credentials == credentials && !password.is_empty() {
                     self.refused_password(password);
@@ -2520,8 +2524,35 @@ pub(crate) fn stream_end(e: StreamError) -> EndReason {
     }
 }
 
+/// Where the password starts in a line that is `PASS` behind spaces or tabs, or with a tab
+/// after it.
+fn misread_pass(line: &[u8]) -> Option<usize> {
+    let start = line.iter().position(|&b| !matches!(b, b' ' | b'\t'))?;
+    let after = start.checked_add(4)?;
+    (line.get(start..after)?.eq_ignore_ascii_case(b"PASS")
+        && matches!(line.get(after), Some(b' ' | b'\t'))
+        && line.len() > after + 1)
+        .then_some(after + 1)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_password_behind_a_space_or_a_tab_is_found() {
+        for (line, at) in [
+            (&b" PASS pw"[..], Some(6)),
+            (b"\t\tpass pw", Some(7)),
+            (b"PASS\tpw", Some(5)),
+            (b" PASSWD pw", None),
+            (b" PASS", None),
+            (b" PASS ", None),
+            (b"USER PASS x", None),
+            (b"", None),
+        ] {
+            assert_eq!(super::misread_pass(line), at, "{line:?}");
+        }
+    }
+
     use super::parse_octal_prefix;
 
     #[test]

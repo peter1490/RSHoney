@@ -620,6 +620,84 @@ async fn written_files_stay_in_the_overlay_and_are_stored_not_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_stream_is_written_listed_and_captured() {
+    const QUERY_INFO: u16 = 16;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let descriptor = dir.path().join("smb-streams.yaml");
+    let text = std::fs::read_to_string(fixtures().join("illustrative-smb-service.yaml"))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .replace(
+            "manifest: illustrative-share-public\n",
+            "manifest: illustrative-share-public\n    alternate_streams: true\n",
+        );
+    std::fs::write(&descriptor, text).unwrap_or_else(|e| panic!("{e}"));
+    let mut farm = windows_farm_with(smb_surfaces(), "illustrative-smb-service.yaml", move |c| {
+        c.catalog
+            .descriptors
+            .entry("smb".into())
+            .or_default()
+            .insert("illustrative-gateway".into(), descriptor);
+    })
+    .await;
+    let mut c = SmbClient::tcp(farm.addr(DECOY_IP, SMB)).await;
+    c.negotiate_21().await;
+    let (user, domain, pass) = SVC_BACKUP;
+    assert_eq!(c.login(user, domain, pass).await.status(), status::SUCCESS);
+    assert_eq!(c.tree_connect("Public").await.status(), status::SUCCESS);
+    let payload = b"MZ illustrative stream";
+    let r = c
+        .create(
+            "notes.txt:payload.exe",
+            RW_ACCESS,
+            FILE_CREATE,
+            NON_DIRECTORY_FILE,
+        )
+        .await;
+    assert_eq!(r.status(), status::SUCCESS);
+    let fid = r.file_id();
+    assert_eq!(c.write(fid, 0, payload).await.status(), status::SUCCESS);
+    c.close(fid).await;
+    // The file the stream hangs from exists, empty, and lists it.
+    let base = c
+        .create("notes.txt", READ_ACCESS, FILE_OPEN, NON_DIRECTORY_FILE)
+        .await;
+    assert_eq!(base.status(), status::SUCCESS);
+    let fid = base.file_id();
+    let mut query = Vec::new();
+    query.extend_from_slice(&41u16.to_le_bytes());
+    query.extend_from_slice(&[1, 22]); // file information, FileStreamInformation
+    query.extend_from_slice(&4096u32.to_le_bytes());
+    query.extend_from_slice(&[0; 16]);
+    query.extend_from_slice(&fid);
+    let streams = c.call(QUERY_INFO, &query).await;
+    assert_eq!(streams.status(), status::SUCCESS);
+    let listed = streams.output();
+    let name = utf16(":payload.exe:$DATA");
+    assert!(
+        listed.windows(name.len()).any(|w| w == name),
+        "stream not listed: {listed:?}"
+    );
+    c.close(fid).await;
+    drop(c);
+    let v = farm.wait_summaries(1).await;
+    let files = of_dataset(&v, "rshoney.file");
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(str_at(files[0], "/file/name"), "notes.txt:payload.exe");
+    assert_eq!(
+        str_at(files[0], "/file/hash/sha256"),
+        hex::encode(Sha256::digest(payload))
+    );
+    // The name is parsed by every call that takes it: it is reported once, not once a call.
+    let odd: Vec<_> = of_dataset(&v, "rshoney.anomaly")
+        .into_iter()
+        .filter(|e| str_at(e, "/rshoney/anomaly/code") == "vfs_path")
+        .collect();
+    assert_eq!(odd.len(), 1, "{odd:?}");
+    assert_events_valid(&v);
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hostile_paths_stay_inside_the_share() {
     let mut farm = smb_farm().await;
     let mut c = SmbClient::tcp(farm.addr(DECOY_IP, SMB)).await;
@@ -1142,6 +1220,50 @@ async fn rdp_nla_attempts_are_judged_by_the_honey_accounts() {
     assert_eq!(str_at(start, "/rshoney/rdp/client_version"), "6");
     assert_events_valid(&v);
     farm.stop().await;
+}
+
+/// A production node runs on tokio's default 2 MiB worker stacks, and a stack overflow
+/// aborts it. Events are large, so one service function that holds them by value can need
+/// megabytes (the SMB telemetry once did): sessions here must fit in a small part of a stack.
+#[test]
+fn sessions_fit_in_a_small_part_of_a_worker_stack() {
+    on_worker_stacks(SMALL_STACK, async {
+        let (user, domain, pass) = SVC_BACKUP;
+        let mut farm = smb_farm().await;
+        let mut c = SmbClient::tcp(farm.addr(DECOY_IP, SMB)).await;
+        c.negotiate_21().await;
+        assert_eq!(c.login(user, domain, pass).await.status(), status::SUCCESS);
+        assert_eq!(c.tree_connect("Public").await.status(), status::SUCCESS);
+        let r = c
+            .create(
+                "Scans\\note.txt",
+                RW_ACCESS,
+                FILE_CREATE,
+                NON_DIRECTORY_FILE,
+            )
+            .await;
+        assert_eq!(r.status(), status::SUCCESS);
+        let fid = r.file_id();
+        assert_eq!(c.write(fid, 0, b"text").await.status(), status::SUCCESS);
+        c.close(fid).await;
+        drop(c);
+        let v = farm.wait_summaries(1).await;
+        assert_eq!(of_dataset(&v, "rshoney.file").len(), 1, "{v:?}");
+        farm.stop().await;
+
+        let mut farm = rdp_farm("illustrative-rdp-service-refuse.yaml").await;
+        let mut c = RdpClient::tcp(farm.addr(DECOY_IP, RDP)).await;
+        assert_eq!(
+            c.connect(None, proto::HYBRID).await,
+            Negotiated::Selected(proto::HYBRID)
+        );
+        let mut c = c.starttls().await;
+        c.nla(user, domain, pass).await;
+        assert!(c.closed_within(Duration::from_secs(20)).await);
+        let v = farm.wait_summaries(1).await;
+        assert!(!of_dataset(&v, "rshoney.credential").is_empty(), "{v:?}");
+        farm.stop().await;
+    });
 }
 
 // ---------------------------------------------------------------------------------------------

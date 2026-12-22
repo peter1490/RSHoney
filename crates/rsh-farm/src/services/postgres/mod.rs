@@ -4,9 +4,9 @@
 //! its descriptor `postgres/<profile name>` says (see [`descriptor`] and `README.md` in this
 //! directory): the engine persona (startup, TLS answer, authentication rules, errors, limits,
 //! timeouts), the dialect of recorded exchanges (version, parameters, the catalogue queries
-//! clients and scanners send), the TLS persona and certificate for `SSLRequest`, the answer to
-//! a `GSSENCRequest`, the answers to statements that would touch the host, the session limits
-//! and the per-actor tables.
+//! clients and scanners send), the TLS persona and certificate for `SSLRequest`, an answer to
+//! a `GSSENCRequest` that replaces the persona's, the answers to statements that would touch
+//! the host, the session limits and the per-actor tables.
 //!
 //! * every authentication attempt (clear text, MD5, SCRAM-SHA-256 and -PLUS) is a credential
 //!   event, decided by the decoy's honey accounts ([`HoneyAuth`] with a `ProofVerifier` for
@@ -36,8 +36,8 @@ use rsh_base::{
 use rsh_core::event::DatabaseDetail;
 use rsh_profile::{ScopeKey, StateKey, StateStore};
 use rsh_proto_postgres::{
-    CancelRegistry, Classifier, Heuristics, Method, PgEvent, PgHandler, PgPersona, PrefixedIo,
-    QueryResponder, RecordedResponder, TlsAnswer, UploadSink, scram,
+    CancelRegistry, Classifier, GssEncAnswer, Heuristics, Method, PgEvent, PgEventKind, PgHandler,
+    PgPersona, PrefixedIo, QueryResponder, RecordedResponder, TlsAnswer, UploadSink, scram,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -143,6 +143,31 @@ fn honey_auth(ctx: &DecoyContext<'_>, persona: &PgPersona) -> HoneyAuth {
         .with_verifier("scram-sha-256-plus", scram)
 }
 
+/// The answers to `GSSENCRequest` the engine has no setting for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GssPrelude {
+    Close,
+    Reply(Vec<u8>),
+}
+
+/// Applies the descriptor's GSS answer: the engine persona's `tls.gssenc` where the engine can
+/// give it, otherwise what the service must do before the engine sees the first packet.
+fn apply_gss(gss: Option<&GssEncryption>, persona: &mut PgPersona) -> Option<GssPrelude> {
+    match gss? {
+        GssEncryption::Refuse => persona.tls.gssenc.answer = GssEncAnswer::Refuse,
+        GssEncryption::Accept { max_token_bytes } => {
+            persona.tls.gssenc.answer = GssEncAnswer::Accept;
+            persona.tls.gssenc.max_token_bytes = *max_token_bytes;
+        }
+        GssEncryption::Close => return Some(GssPrelude::Close),
+        GssEncryption::Reply { reply_hex } => {
+            // `validate` refused anything that does not decode.
+            return Some(hex::decode(reply_hex).map_or(GssPrelude::Close, GssPrelude::Reply));
+        }
+    }
+    None
+}
+
 /// One built PostgreSQL surface.
 pub struct PgInstance {
     profile: String,
@@ -153,7 +178,9 @@ pub struct PgInstance {
     auth: Arc<HoneyAuth>,
     guard: SecretGuard,
     fatal: Arc<BTreeSet<String>>,
-    gss: GssEncryption,
+    /// What the service does itself with a first-packet `GSSENCRequest`, when the engine
+    /// cannot; `None`: the engine answers from its persona.
+    gss: Option<GssPrelude>,
     captured: Arc<CapturedSpec>,
     limits: Arc<SessionLimits>,
     actor_state: Option<Arc<ActorStateSpec>>,
@@ -190,7 +217,8 @@ impl PgInstance {
             .map_err(|e| format!("postgres service descriptor {KIND}/{profile}: {e}"))?;
         desc.validate()
             .map_err(|e| format!("postgres service descriptor {KIND}/{profile}: {e}"))?;
-        let persona: PgPersona = load_yaml(ctx, KIND_PERSONA, &desc.persona)?;
+        let mut persona: PgPersona = load_yaml(ctx, KIND_PERSONA, &desc.persona)?;
+        let gss = apply_gss(desc.gss_encryption.as_ref(), &mut persona);
         persona
             .validate()
             .map_err(|e| format!("{KIND_PERSONA}/{}: {e}", desc.persona))?;
@@ -270,7 +298,7 @@ impl PgInstance {
             auth,
             guard,
             fatal,
-            gss: desc.gss_encryption.clone(),
+            gss,
             captured: Arc::new(desc.captured.clone()),
             limits: Arc::new(desc.limits.clone()),
             actor_state: desc.actor_state.clone().map(Arc::new),
@@ -333,9 +361,14 @@ impl PgInstance {
         }
     }
 
-    /// Reads the first packet when the persona does not leave a `GSSENCRequest` to the
-    /// engine. Returns the bytes read (handed to the engine) or the end of the session.
-    async fn gss_prelude(&self, io: &mut BoxedIo, ctx: &SessionCtx) -> Result<Bytes, SessionEnd> {
+    /// Reads the first packet when the service answers a `GSSENCRequest` itself. Returns the
+    /// bytes read (handed to the engine) or the end of the session.
+    async fn gss_prelude(
+        &self,
+        answer: &GssPrelude,
+        io: &mut BoxedIo,
+        ctx: &SessionCtx,
+    ) -> Result<Bytes, SessionEnd> {
         let mut buf = BytesMut::with_capacity(GSSENC_REQUEST.len());
         let wait = Duration::from_millis(self.persona.timeouts.authentication.ms.max(1));
         let read = async {
@@ -372,10 +405,9 @@ impl PgInstance {
             command: Some("GSSENCRequest".to_owned()),
             ..DatabaseDetail::default()
         };
-        let reply = match &self.gss {
-            GssEncryption::Refuse => return Ok(buf.freeze()),
-            GssEncryption::Close => None,
-            GssEncryption::Reply { reply_hex } => hex::decode(reply_hex).ok(),
+        let reply = match answer {
+            GssPrelude::Close => None,
+            GssPrelude::Reply(bytes) => Some(bytes.clone()),
         };
         d.extra.insert(
             "answer".into(),
@@ -393,14 +425,16 @@ impl PgInstance {
     }
 
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
+        // Statements and parameters, uploads and classification targets are cut at these.
+        ctx.emitter
+            .engine_cuts(&[self.persona.limits.max_event_bytes, 1024, 512]);
         let mut io = io;
-        let prefix = if self.gss == GssEncryption::Refuse {
-            Bytes::new()
-        } else {
-            match self.gss_prelude(&mut io, &ctx).await {
+        let prefix = match &self.gss {
+            None => Bytes::new(),
+            Some(answer) => match self.gss_prelude(answer, &mut io, &ctx).await {
                 Ok(p) => p,
                 Err(end) => return end,
-            }
+            },
         };
         let io: BoxedIo = if prefix.is_empty() {
             io
@@ -421,6 +455,7 @@ impl PgInstance {
         let events: Arc<dyn EventPush> = queue.clone();
         let session = Arc::new(PgSession {
             queue: queue.clone(),
+            credential_wait: Duration::from_millis(self.bridge.credential_wait_ms),
             tls: self
                 .tls
                 .as_ref()
@@ -566,6 +601,8 @@ impl ServiceInstance for PgInstance {
 /// The engine's view of the farm for one session.
 struct PgSession {
     queue: Arc<EventQueue<PgEvent>>,
+    /// Longest wait for room in the queue before the engine reads more.
+    credential_wait: Duration,
     tls: Option<CapturingUpgrader>,
     auth: Arc<HoneyAuth>,
     responder: SessionResponder,
@@ -578,8 +615,30 @@ struct PgSession {
 }
 
 impl PgHandler for PgSession {
-    fn on_event(&self, _conn: &ConnInfo, event: &PgEvent) {
-        self.queue.push(event.clone());
+    fn on_event(&self, conn: &ConnInfo, event: &PgEvent) {
+        if matches!(event.kind, PgEventKind::Credential { .. }) {
+            self.on_credential(conn, event);
+        } else {
+            self.queue.push(event.clone());
+        }
+    }
+
+    fn on_credential(&self, _conn: &ConnInfo, event: &PgEvent) -> bool {
+        // A credential is noted at once, before the responder is asked about the statement
+        // that writes it: what the responder reports of that statement is cut by it. One the
+        // queue cannot take is in no event, so it is cut nowhere.
+        let kept = self.queue.push_credential(event.clone());
+        if kept && let PgEventKind::Credential { credential, .. } = &event.kind {
+            self.queue
+                .emitter()
+                .reported()
+                .note_queued(&credential.secret);
+        }
+        kept
+    }
+
+    fn wait_for_room(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.queue.room(self.credential_wait))
     }
 
     fn tls_upgrader(&self) -> Option<&dyn rsh_base::TlsUpgrader> {

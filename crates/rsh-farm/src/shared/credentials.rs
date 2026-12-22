@@ -241,6 +241,8 @@ impl SecretGuard {
         let mut attempt = CredentialAttempt::from_captured(&self.service, &shown, decision);
         attempt.credential.honey_account = Some(self.auth.is_honey_credential(cred));
         if self.reveals_password(&cred.secret) {
+            // Reported, if not shown: it is cut where it was written like any other.
+            ctx.emitter.reported().note(&cred.secret);
             attempt.credential.secret = Some(SecretField::Redacted);
             attempt.credential.extra.insert(
                 "secret_redacted".into(),

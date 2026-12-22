@@ -40,7 +40,7 @@ mod io;
 pub mod matcher;
 mod persona;
 pub mod responder;
-mod secrets;
+pub mod secrets;
 mod session;
 pub mod sqltok;
 pub mod template;

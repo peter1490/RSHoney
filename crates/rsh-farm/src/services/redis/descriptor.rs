@@ -84,6 +84,10 @@ pub struct CaptureLimits {
     /// Largest would-be file kept (the engine also caps it at `limits.max_persist_bytes`).
     #[serde(default = "default_file_bytes")]
     pub max_file_bytes: usize,
+    /// How long a session waits for room in the event queue before it runs more commands, so
+    /// that a flood does not drop its credentials, in milliseconds.
+    #[serde(default = "crate::shared::pump::default_credential_wait_ms")]
+    pub credential_wait_ms: u64,
 }
 
 impl Default for CaptureLimits {
@@ -92,6 +96,7 @@ impl Default for CaptureLimits {
             event_queue: default_event_queue(),
             max_queued_bytes: default_queued_bytes(),
             max_file_bytes: default_file_bytes(),
+            credential_wait_ms: crate::shared::pump::default_credential_wait_ms(),
         }
     }
 }
