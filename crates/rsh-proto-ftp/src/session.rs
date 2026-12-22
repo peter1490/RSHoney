@@ -484,7 +484,8 @@ impl Session {
                 }
             }
             Err(StreamError::Eof { partial }) => {
-                self.partial_line(&partial, true);
+                // The line was never finished: nothing was asked about it.
+                self.partial_line(&partial, false);
                 Flow::Close(EndReason::ClientClosed)
             }
             Err(StreamError::Shutdown) => {

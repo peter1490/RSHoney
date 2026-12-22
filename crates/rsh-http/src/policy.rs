@@ -566,6 +566,8 @@ pub enum PolicyError {
     StoredRequestsTooLarge,
     #[error("limits.publish_queue must be 1 to 1,024 and publish_queue_bytes 1 to 64 MiB")]
     PublishQueue,
+    #[error("limits.close_grace_ms must be at most 60000 and close_grace_bytes at most 16 MiB")]
+    CloseGrace,
     #[error("timeouts.{0} must be greater than zero")]
     ZeroTimeout(&'static str),
     #[error("max_requests must be greater than zero")]
@@ -598,6 +600,9 @@ impl ConnPolicy {
             || !(1..=64 << 20).contains(&l.publish_queue_bytes)
         {
             return Err(PolicyError::PublishQueue);
+        }
+        if l.close_grace_ms > 60_000 || l.close_grace_bytes > 16 << 20 {
+            return Err(PolicyError::CloseGrace);
         }
         if l.read_chunk > 1024 * 1024 {
             return Err(PolicyError::ReadChunkTooLarge);

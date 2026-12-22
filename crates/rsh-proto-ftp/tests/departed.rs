@@ -114,6 +114,23 @@ async fn a_password_cut_off_by_the_close_is_a_credential_and_not_quoted() {
     }
 }
 
+/// The stream ends inside a `PASS` while the server waits for it: the policy is not asked,
+/// and the credential does not say it was served.
+#[tokio::test]
+async fn a_password_cut_off_while_the_server_waits_was_not_served() {
+    let (svc, probes) = services("kestrel");
+    let (mut c, task) = start(kestrel(), svc, ConnInfo::for_test(), env());
+    c.reply().await;
+    c.cmd("USER alice").await;
+    c.send(b"PASS half-a-sec").await;
+    drop(c);
+    let _ = task.await.unwrap().unwrap();
+    assert_eq!(
+        passwords(&probes.kinds()),
+        [("half-a-sec".to_owned(), false)]
+    );
+}
+
 #[tokio::test]
 async fn with_no_grace_only_what_was_received_is_recorded() {
     let mut p = persona("kestrel");

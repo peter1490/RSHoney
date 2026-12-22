@@ -860,6 +860,12 @@ impl TdsPersona {
         {
             return Err(perr("limits", "every limit must be > 0"));
         }
+        if lim.close_grace_ms > 60_000 {
+            return Err(perr("limits.close_grace_ms", "must be at most 60000"));
+        }
+        if lim.close_grace_bytes > 1 << 24 {
+            return Err(perr("limits.close_grace_bytes", "must be at most 16 MiB"));
+        }
         let to = &self.timeouts;
         if to.login_secs == 0
             || to.session_secs == 0
