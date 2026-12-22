@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 use super::refused::RefusedData;
 use super::telemetry::{Note, Telemetry};
 
-/// Message boundaries remembered per channel, to count the messages left unread.
+/// Message boundaries remembered over all channels, to count the messages left unread.
 const MAX_ENDS: usize = 1 << 16;
 
 /// What the client sent on one channel.
@@ -24,7 +24,7 @@ struct Sent {
     /// The first bytes the engine handed to the command's input, and how many there were.
     data: Vec<u8>,
     bytes: u64,
-    /// Where each of the first messages ends in them, and how many messages there were.
+    /// Where messages end in them (the first of the connection), and how many there were.
     ends: Vec<u64>,
     messages: u64,
     /// What came when no command took input any more.
@@ -51,6 +51,8 @@ struct State {
     /// Bytes kept over all of them: handed to a command, and refused.
     held: usize,
     held_refused: usize,
+    /// Message ends kept over all of them.
+    ends: usize,
 }
 
 /// The `exec` inputs of one connection: the first `limit` bytes handed to commands are kept,
@@ -118,7 +120,8 @@ impl ExecInputs {
             sent.data.extend_from_slice(kept);
             sent.bytes = sent.bytes.saturating_add(len);
             sent.messages = sent.messages.saturating_add(1);
-            if sent.ends.len() < MAX_ENDS {
+            if state.ends < MAX_ENDS {
+                state.ends = state.ends.saturating_add(1);
                 let end = sent.bytes;
                 sent.ends.push(end);
             }
@@ -137,7 +140,7 @@ impl ExecInputs {
     pub async fn report(&self, refused: &RefusedData, telemetry: &Telemetry) {
         let (mut inputs, open) = {
             let mut state = self.state.lock();
-            (state.held, state.held_refused) = (0, 0);
+            (state.held, state.held_refused, state.ends) = (0, 0, 0);
             let mut open: Vec<_> = state.open.drain().map(|(_, i)| i).collect();
             open.sort_by_key(|i| i.channel);
             (std::mem::take(&mut state.closed), open)
