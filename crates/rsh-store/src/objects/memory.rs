@@ -1,6 +1,6 @@
 //! In-memory object store double.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +51,8 @@ pub struct MemoryObjects {
     /// A rule that expires captures by itself is on the store (set by hand: nothing here
     /// sets one).
     expiry_rule: AtomicBool,
+    /// Objects whose delete fails.
+    broken: Mutex<BTreeSet<Sha256Digest>>,
 }
 
 impl std::fmt::Debug for MemoryObjects {
@@ -79,6 +81,7 @@ impl MemoryObjects {
             retention: Mutex::new(None),
             refusing: AtomicBool::new(false),
             expiry_rule: AtomicBool::new(false),
+            broken: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -91,6 +94,11 @@ impl MemoryObjects {
     /// Puts or removes a rule that expires captures, as an older version or a hand would.
     pub fn set_expiry_rule(&self, on: bool) {
         self.expiry_rule.store(on, Ordering::SeqCst);
+    }
+
+    /// Makes every delete of `sha256` fail, as a store that cannot remove that one would.
+    pub fn refuse_delete(&self, sha256: Sha256Digest) {
+        self.broken.lock().insert(sha256);
     }
 
     /// Total bytes held.
@@ -319,6 +327,11 @@ impl ObjectStoreExt for MemoryObjects {
 
     fn delete<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, StoreResult<bool>> {
         Box::pin(async move {
+            if self.broken.lock().contains(sha256) {
+                return Err(StoreError::Unavailable(format!(
+                    "object {sha256} could not be removed"
+                )));
+            }
             let mut inner = self.inner.lock();
             match inner.objects.get(sha256) {
                 None => Ok(false),

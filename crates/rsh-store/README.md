@@ -322,6 +322,8 @@ These are the interpretations, and they are assumptions:
   or object lock), referenced by any case, however old (digest, object, session, or a session of
   an alert of the case) or above `low` severity. `set_case_legal_hold` marks the objects of a
   held case (state flag and object lock).
+  A capture that cannot be deleted is counted and named in the report (`failed`, `failures`)
+  and the walk goes on; five deletes in a row that do not answer end it.
 - A delete of events that another caller stops (`cancel_deletes`) fails for whoever waits for
   it: ClickHouse answers a killed synchronous mutation with HTTP 500 (tried on 26.8), so an
   erasure interrupted that way is not completed.

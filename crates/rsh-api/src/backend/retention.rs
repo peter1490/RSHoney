@@ -1028,6 +1028,14 @@ impl StoreRetention {
         record.records_deleted = rows.deleted;
         record.captures_deleted = captures.report.deleted;
         record.more |= rows.more || captures.report.more;
+        problems.extend(captures.report.failures.iter().cloned());
+        if captures.report.failed > 0 {
+            record.more = true;
+            problems.push(format!(
+                "{} captures could not be deleted",
+                captures.report.failed
+            ));
+        }
         credentials.records_deleted = rows.deleted;
         credentials.more = rows.more;
         let written = [

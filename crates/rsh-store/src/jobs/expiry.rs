@@ -29,6 +29,10 @@ pub const CREDENTIAL_ROWS_PER_STEP: usize = 1_000;
 pub const CAPTURES_PER_STEP: u32 = 100;
 /// How long one capture delete may take.
 const CAPTURE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Capture deletes in a row that do not answer in time end the walk: the store is not there.
+const UNANSWERED_DELETES: u32 = 5;
+/// Captures that could not be deleted and are named in a report.
+const NAMED_FAILURES: usize = 10;
 /// How long the jobs below wait for one delete of events before they stop it. A caller that
 /// steps itself sets its own bound.
 const DELETE_WAIT: Duration = Duration::from_secs(600);
@@ -106,6 +110,8 @@ pub struct CaptureWalk {
     after: Option<uuid::Uuid>,
     listed: usize,
     done: bool,
+    /// Deletes in a row that did not answer in time.
+    unanswered: u32,
     /// What it did so far.
     pub report: CaptureExpiryReport,
 }
@@ -114,6 +120,15 @@ impl CaptureWalk {
     /// Whether no step is left.
     pub fn done(&self) -> bool {
         self.done
+    }
+
+    /// Counts the capture `sha256` as one that stays for now, and why.
+    fn failed(&mut self, sha256: &str, why: &dyn std::fmt::Display) {
+        self.report.failed = self.report.failed.saturating_add(1);
+        if self.report.failures.len() < NAMED_FAILURES {
+            let why = format!("capture {sha256} not deleted: {why}");
+            self.report.failures.push(why);
+        }
     }
 }
 
@@ -491,23 +506,36 @@ impl Jobs<'_> {
                 }
                 match tokio::time::timeout(CAPTURE_DELETE_TIMEOUT, store.delete(&sha)).await {
                     Err(_) => {
-                        return Err(StoreError::Unavailable(
-                            "a capture delete did not finish in time".into(),
-                        ));
+                        walk.failed(&r.sha256, &"the delete did not finish in time");
+                        walk.unanswered += 1;
+                        if walk.unanswered >= UNANSWERED_DELETES {
+                            return Err(StoreError::Unavailable(
+                                "the capture store does not answer deletes".into(),
+                            ));
+                        }
+                        continue;
                     }
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(_)) => walk.unanswered = 0,
                     Ok(Err(StoreError::Forbidden(_))) => {
                         walk.report.kept_locked += 1;
                         continue;
                     }
-                    Ok(Err(e)) => return Err(e),
+                    Ok(Err(e)) => {
+                        walk.failed(&r.sha256, &e);
+                        continue;
+                    }
                 }
-                self.purge::<ObjectRecord>(
-                    r.id,
-                    "objects.expire",
-                    serde_json::json!({ "sha256": r.sha256, "size": r.size, "kind": r.kind }),
-                )
-                .await?;
+                let purged = self
+                    .purge::<ObjectRecord>(
+                        r.id,
+                        "objects.expire",
+                        serde_json::json!({ "sha256": r.sha256, "size": r.size, "kind": r.kind }),
+                    )
+                    .await;
+                if let Err(e) = purged {
+                    walk.failed(&r.sha256, &e);
+                    continue;
+                }
             }
             walk.report.deleted += 1;
             walk.report.bytes_deleted = walk

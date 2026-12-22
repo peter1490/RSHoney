@@ -189,6 +189,10 @@ pub struct CaptureExpiryReport {
     pub kept_locked: u64,
     /// Records whose digest is malformed (left for an operator).
     pub malformed: u64,
+    /// Captures that were due and could not be deleted; the next run tries them again.
+    pub failed: u64,
+    /// Which of them and why, the first few.
+    pub failures: Vec<String>,
     /// The per-run limit stopped the job; run it again.
     pub more: bool,
 }

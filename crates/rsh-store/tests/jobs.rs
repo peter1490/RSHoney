@@ -1198,6 +1198,21 @@ async fn a_page_of_captures_left_part_way_is_counted_once() {
 }
 
 #[tokio::test]
+async fn a_capture_that_cannot_be_deleted_does_not_stop_the_others() {
+    let w = World::new();
+    let stuck = w.object(ObjectKind::Capture, b"stuck", |_| {}).await;
+    w.env.advance(Duration::from_secs(1));
+    w.object(ObjectKind::Capture, b"after it", |_| {}).await;
+    w.env.advance(Duration::from_secs(31 * 86_400));
+    w.captures
+        .refuse_delete(rsh_core::digest::Sha256Digest::parse(&stuck.sha256).unwrap());
+
+    let report = w.jobs().expire_captures().await.unwrap();
+    assert_eq!((report.deleted, report.failed), (1, 1), "{report:?}");
+    assert!(report.failures[0].contains(&stuck.sha256), "{report:?}");
+}
+
+#[tokio::test]
 async fn a_step_stopped_before_it_ran_deletes_nothing() {
     let w = World::new();
     w.insert(&[old(&w, "a", "ses-a")]).await;
