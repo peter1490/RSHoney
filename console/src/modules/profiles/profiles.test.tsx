@@ -346,6 +346,15 @@ describe('Profile page', () => {
     );
   });
 
+  it('links a request that is not the latest to its approval, which holds its reason', async () => {
+    renderApp({
+      path: '/profiles/cisco-asa?tab=release&version=9.16.4%2Br2&to=fleet&override=apv_01older',
+      runtime: runtimeFor(),
+    });
+    const link = await screen.findByRole('link', { name: 'Read it on its approval' });
+    expect(link).toHaveAttribute('href', '/admin/approvals/apv_01older');
+  });
+
   it('changes the vuln packs of a decoy with its tag', async () => {
     const user = userEvent.setup();
     const name = boundProfile();

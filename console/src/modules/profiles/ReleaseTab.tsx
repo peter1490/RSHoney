@@ -387,13 +387,19 @@ function PromoteDialog({
 }
 
 /** What the second person is asked to approve: who asked, why, what it bypasses, until when. */
-function AskedOverride({ override }: { override: S.GateOverride | null }) {
+function AskedOverride({
+  request,
+  override,
+}: {
+  request: string;
+  override: S.GateOverride | null;
+}) {
   const now = useNowTicking();
   if (!override)
     return (
       <p className={styles.warning}>
-        This is not the version’s latest override request, so its reason cannot be shown here. Read
-        it before you approve it.
+        This is not the version’s latest override request, so its reason cannot be shown here.{' '}
+        <Link to={paths.approval(request)}>Read it on its approval</Link> before you approve it.
       </p>
     );
   const over =
@@ -477,7 +483,7 @@ function ExecuteOverride({
       actions={<ShieldAlert size={16} aria-hidden="true" />}
     >
       <div className={styles.form}>
-        <AskedOverride override={record} />
+        <AskedOverride request={request} override={record} />
         <GateList check={check} />
         {check.hard.length > 0 && (
           <p className={styles.danger}>
