@@ -40,6 +40,11 @@ KNOWN_GAPS = {
         "attempt of its own (session.rs, capture_initial), so one MySQL login that switches "
         "plugin counts twice; reported to the engine's owner"
     ),
+    "honeytoken.row_names_decoy": (
+        "rsh-api writes the typed honeytokens row with no decoy (backend/projections.rs, "
+        "HoneytokenProjection sets decoy_id to None), so what the pipeline reads does not name "
+        "the decoy the token is planted on; reported to the API's owner"
+    ),
 }
 
 results = []
@@ -439,6 +444,15 @@ def main():
         t = [x for x in api.list_all("/api/v1/honeytokens/trips", **{"from": window}) if x["token_id"] == ht["token_id"]]
         return bool(t), f"{len(t)} trip(s) of {ht['token_id']}" + (f" (field {t[0].get('field')}, method {t[0].get('method')}, decoy {t[0].get('decoy_id')})" if t else "")
     check("honeytoken.trip_recorded", trips)
+
+    def token_row():
+        # The typed `honeytokens` row the pipeline reads names the decoy the token is planted on.
+        rows = demolib.state_query(
+            "SELECT d.name FROM honeytokens h LEFT JOIN decoys d ON d.id = h.decoy_id "
+            "WHERE h.label = :'p1' AND h.deleted_at IS NULL", ("demo export API key",))
+        names = [r[0] for r in rows]
+        return names == ["web-01"], f"honeytokens row of the demo token: decoy {names or 'no row'}"
+    check("honeytoken.row_names_decoy", token_row)
 
     def cli():
         env = dict(E, RSH_API_URL=API, RSH_API_KEY_FILE=os.path.join(RUN, "api-key"))

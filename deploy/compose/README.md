@@ -359,8 +359,30 @@ $c down -v                     # stop and DELETE every volume (data, keys)
 
 ## Verified
 
-On 2026-12-18, on macOS arm64 with Docker Desktop (Engine 29.10.2, Compose
-v5.8.1, 14 CPUs, 8 GB VM), from a clean state:
+On 2026-12-23, on macOS arm64 with Docker Desktop (Engine 29.10.2, 8 GB VM),
+images built from the tree of that day:
+
+- `setup.sh`, then `up -d --wait` from empty volumes: healthy in 14 s with the
+  images built. `init`, `migrate`, `storage` and `seed` exit 0; 5 decoys run.
+  With the volumes kept: 13 s. `down` takes 4 to 6 s and every container exits
+  0, except Dex, which exits 2 on its stop signal.
+- `check.py` passes all its steps on that stack. An HTTP request and a refused
+  SSH login appear in the API as sessions, credential attempts and alerts. A
+  kill switch on the web decoy is acknowledged by the farm in 3 s, the decoy
+  stops answering while SSH still answers, self-approval of the release gets
+  403, and the decoy is back about 5 s after the release.
+- The farm refuses an unsigned bundle and one signed with another key, at
+  `--check` and at start. With the signature removed from the volume, the
+  restarted farm serves nothing.
+- Fail-closed: started alone, without `farm-guard`, the farm has no
+  configuration and serves nothing. With a guard that cannot install its rules
+  (no `NET_ADMIN`), `up` fails and the farm does not run.
+- ClickHouse: the account `rsh` holds the three grants of
+  `config/clickhouse-users.xml` and no other; reading `system.users` and
+  creating a user are denied. The API and the workers log no refusal.
+
+On 2026-12-18, on the same machine (Compose v5.8.1, 14 CPUs), from a clean
+state:
 
 - `setup.sh` writes `.env` (mode 600, ignored by git) and refuses to overwrite
   it. `docker compose config` resolves the bcrypt hashes intact.

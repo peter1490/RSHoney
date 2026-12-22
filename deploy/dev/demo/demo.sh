@@ -32,7 +32,9 @@ set +a
 
 BIN="$RUN/bin"
 PY=(python3 -I)
-COMPOSE=(docker compose --project-name rsh-dev --project-directory "$DEV" -f "$DEV/compose.yaml" --env-file "$ENV_FILE")
+# Another compose project for the dev stack, to leave the `rsh-dev` volumes alone.
+export DEMO_COMPOSE_PROJECT="${DEMO_COMPOSE_PROJECT:-rsh-dev}"
+COMPOSE=(docker compose --project-name "$DEMO_COMPOSE_PROJECT" --project-directory "$DEV" -f "$DEV/compose.yaml" --env-file "$ENV_FILE")
 COMPONENTS=(farm workers tls api)
 
 say() { printf '%s\n' "demo: $*"; }
@@ -166,7 +168,7 @@ stack_up() {
     return
   fi
   if [ "${1:-}" = fresh ]; then
-    say "resetting the dev stack (rsh-dev containers and volumes)"
+    say "resetting the dev stack ($DEMO_COMPOSE_PROJECT containers and volumes)"
     "${COMPOSE[@]}" --profile monitoring --profile init down --volumes --remove-orphans >>"$RUN/logs/stack.log" 2>&1
   fi
   say "starting the dev stack"
@@ -252,7 +254,7 @@ cmd_up() {
     -- --config "$RUN/config/workers.yaml" run
   wait_http "http://$DEMO_WORKERS_OPS/readyz" 90 workers
 
-  mkdir -p "$RUN/farm/state" "$RUN/farm/object-spool" "$RUN/farm/kill"
+  mkdir -p "$RUN/farm/state" "$RUN/farm/object-spool" "$RUN/farm/kill-decoys"
   render "$DEMO/farm.yaml.tmpl" "$RUN/config/farm.yaml"
   local farm_env=(RSH_NATS_USER="$NATS_FARM_USER" RSH_NATS_PASSWORD="$NATS_FARM_PASSWORD"
     RSH_S3_ACCESS_KEY_ID="$S3_ACCESS_KEY" RSH_S3_SECRET_ACCESS_KEY="$S3_SECRET_KEY")

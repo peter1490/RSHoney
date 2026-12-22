@@ -78,7 +78,9 @@ recorder:
     spool:
       dir: ${RUN}/farm/object-spool
 safety:
+  # Two names that differ in more than case: on macOS `KILL` and `kill` are one path, and a
+  # farm that finds its kill file there holds every decoy.
   kill_file: ${RUN}/farm/KILL
-  decoy_kill_dir: ${RUN}/farm/kill
+  decoy_kill_dir: ${RUN}/farm/kill-decoys
 ops:
   listen: ${DEMO_FARM_OPS}
