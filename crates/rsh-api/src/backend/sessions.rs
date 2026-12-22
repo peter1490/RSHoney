@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use rsh_base::BoxFuture;
 use rsh_core::event::{Column, ColumnType, FlatValue};
-use rsh_core::{SessionId, Timestamp, TransactionId};
+use rsh_core::{SessionId, Sha256Digest, Timestamp, TransactionId};
 use rsh_store::config::QueryLimits;
 use rsh_store::events::{
     EventStore, Filter as EvFilter, Order, SearchQuery, StoredEvent, TimeRange, Value as EvValue,
@@ -673,6 +673,56 @@ pub(crate) fn query_error(e: rsh_store::StoreError) -> StoreError {
 }
 
 impl SessionStore for EventSessionStore {
+    fn naming<'a>(
+        &'a self,
+        sha: &'a Sha256Digest,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<SessionId>, StoreError>> {
+        Box::pin(async move {
+            // No column holds the digest of every kind of object: the event documents are
+            // searched, over the longest window the store takes.
+            let now = Timestamp::now(self.env.as_ref());
+            let to = now.checked_add(SKEW).unwrap_or(now);
+            let from = now
+                .checked_sub(self.max_span().saturating_sub(SKEW))
+                .unwrap_or(Timestamp::UNIX_EPOCH);
+            let filter = EvFilter::Contains {
+                column: EVENT_COLUMN.to_owned(),
+                value: sha.to_hex(),
+                case_insensitive: false,
+            };
+            let q = SearchQuery {
+                range: TimeRange::new(from, to),
+                filter: EvFilter::And {
+                    filters: vec![
+                        filter,
+                        EvFilter::NotNull {
+                            column: SESSION_COLUMN.to_owned(),
+                        },
+                    ],
+                },
+                columns: Some(vec![SESSION_COLUMN.to_owned()]),
+                order: Order::NewestFirst,
+                limit: self.page_rows(),
+                after: None,
+            };
+            let page = self.events.search(&q).await.map_err(store_error)?;
+            let mut out: Vec<SessionId> = Vec::new();
+            for row in &page.rows {
+                if out.len() >= max {
+                    break;
+                }
+                if let Some(FlatValue::String(s)) = row.row.get(SESSION_COLUMN)
+                    && let Ok(id) = SessionId::from_str(s)
+                    && !out.contains(&id)
+                {
+                    out.push(id);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     fn search<'a>(
         &'a self,
         query: &'a ListQuery,

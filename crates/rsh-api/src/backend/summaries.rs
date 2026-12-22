@@ -237,6 +237,14 @@ impl SessionStore for SummarySessionStore {
         })
     }
 
+    fn naming<'a>(
+        &'a self,
+        sha: &'a Sha256Digest,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<SessionId>, StoreError>> {
+        self.events.naming(sha, max)
+    }
+
     fn intake<'a>(
         &'a self,
         id: SessionId,

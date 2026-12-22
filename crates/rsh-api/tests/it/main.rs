@@ -43,6 +43,7 @@ mod mod_exploits;
 mod mod_fleet;
 mod mod_honeytokens;
 mod mod_live;
+mod mod_marks;
 mod mod_overview;
 mod mod_profiles;
 mod mod_reports;

@@ -623,6 +623,22 @@ async fn replay_serves_attacker_bytes_only_as_data() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }
 
+/// The sealed manifest of a session with nothing marked.
+async fn sealed_manifest(sid: SessionId) -> Bytes {
+    use rsh_recorder::{ManifestSigner, MemorySink, NullObserver, Recorder, RecorderConfig};
+    let recorder = Recorder::new(
+        RecorderConfig::default(),
+        Arc::new(MemorySink::new()),
+        Arc::new(NullObserver),
+        Arc::new(rsh_base::TestEnv::new(common::START, 8)),
+        ManifestSigner::from_seed([7; 32], "test"),
+    );
+    let mut conn = rsh_base::ConnInfo::for_test();
+    conn.session_id = sid.to_string();
+    let session = recorder.start_session(conn);
+    session.finish().await.unwrap().manifest_json
+}
+
 #[tokio::test]
 async fn downloads_never_hand_a_browser_something_to_run() {
     let t = setup().await;
@@ -640,12 +656,15 @@ async fn downloads_never_hand_a_browser_something_to_run() {
             .await
     };
 
-    // A session whose capture is a recording and whose bodies are captured content.
-    let pcap = put(b"\xd4\xc3\xb2\xa1\x02\x00\x04\x00recording").await;
-    let request = put(b"POST /x HTTP/1.1\r\n\r\n<html><script>alert(1)</script>").await;
-    let response = put(b"plain text that looks harmless").await;
+    // A session whose capture is a recording (its sealed manifest, as the recorder writes
+    // it: a manifest that cannot be read is treated as marked) and whose bodies are captured
+    // content.
     let env = rsh_base::TestEnv::new(common::START, 31);
     let sid = SessionId::generate(&env);
+    let recording = sealed_manifest(sid).await;
+    let pcap = w.objects.put(recording.clone()).await.unwrap().sha256;
+    let request = put(b"POST /x HTTP/1.1\r\n\r\n<html><script>alert(1)</script>").await;
+    let response = put(b"plain text that looks harmless").await;
     let mut e = Event::new(
         Timestamp::from_unix_seconds(common::START as i64).unwrap(),
         Dataset::Http,
@@ -687,7 +706,7 @@ async fn downloads_never_hand_a_browser_something_to_run() {
     let r = get(pcap, ann.clone()).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     c.check("downloadObject", &r);
-    assert_eq!(r.bytes, b"\xd4\xc3\xb2\xa1\x02\x00\x04\x00recording");
+    assert_eq!(r.bytes, recording);
     let hd = |n: &str| {
         r.headers
             .get(n)

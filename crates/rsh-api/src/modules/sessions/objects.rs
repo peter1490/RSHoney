@@ -29,9 +29,11 @@ use rsh_core::Sha256Digest;
 use rsh_core::ports::ObjectStore;
 use serde_json::json;
 
+use super::marks;
 use super::model::{SessionStore, session_fields};
 use crate::app::{ApiPath, Ctx};
 use crate::audit::AuditEvent;
+use crate::authz::Permission;
 use crate::error::{ApiError, ErrorCode};
 use crate::list::ListQuery;
 use crate::macros::api_enum;
@@ -253,6 +255,22 @@ pub(super) async fn download(
             &format!("An object of unknown origin that looks like {why}"),
             &sha,
         ));
+    }
+    // What holds a credential leaves in clear only for who may read clear passwords, recorded
+    // as a reveal before a byte goes.
+    if let Some(why) = marks::of_object(&ctx, &sha, kind, &bytes).await? {
+        let decision = ctx
+            .require(Permission::CleartextPasswords)
+            .await
+            .map_err(|e| e.detail(why.detail()))?;
+        marks::reveal(
+            &ctx,
+            &decision,
+            "object",
+            sha.to_hex(),
+            json!({ "why": why, "bytes": bytes.len() }),
+        )
+        .await?;
     }
     ctx.audit(AuditEvent::object("object", sha.to_hex()).detail(json!({
         "sha256": sha.to_hex(),

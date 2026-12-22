@@ -44,6 +44,44 @@ Session detail links point the capture to `downloadObject` and the bodies to the
 are audited as `failed` by the framework. Tests: `downloads_never_hand_a_browser_something_to_run`,
 `catalogued_captures_and_samples_are_refused_even_when_they_look_inert`.
 
+## What holds a credential (`marks.rs`, tests in `tests/it/mod_marks.rs`)
+
+The farm marks what it stores when it may hold a credential (`rsh-farm` README, "Access
+mark"). Only who holds `credentials.cleartext` (a named grant) gets such bytes in clear, and
+each time one `revealCredentialSecret` audit record is written first, with the grant; no record,
+no bytes (503). Everyone else gets the metadata and `withheld` (the reason), never a part of
+the bytes. The server decides from what it reads itself:
+
+- **Marked**: a manifest artifact whose label ends in `;access=credential`; an event that says
+  `access: credential` or `request_access: credential`, or that still holds passwords
+  (`passwords_not_reported`, `passwords_uncounted`), and the objects it names.
+- **Captures** (pcap, TLS key log, notes) and recorded frames of a session with a credential
+  event follow the same rule (`credential_session`).
+- **Unreadable** manifest (missing, wrong digest, not one, another session's) or a session whose
+  events are cut: everything of that session counts as marked (`recording_unreadable`).
+- A recording shaped like a capture that no session can be found for is refused
+  (`owner_unknown`).
+
+Ways bytes of a recording leave the API:
+
+| Way | For a marked one |
+|---|---|
+| `downloadObject` | refused (`grant_required` or `forbidden`), or served and recorded as a reveal |
+| `getSessionReplay` | frame with empty `data_b64` and `withheld` |
+| `getSessionLabEvidence` | reference answer, differences and notes of the request left out, `withheld` |
+| `getSession` | statement, command line and detail texts of an event that still holds a password are removed; `withheld` lists the transactions |
+| `getSessionCustody` | metadata only; each artifact says `withheld` |
+| `getNoveltyCandidate`, `triageNoveltyCandidate` | the example request is left out, `example.withheld` |
+| `createArtifactArchive`, `shareArtifact` with `include_sample` (also when approved) | need the grant; the archive is marked in turn |
+| Lab worker's job input | unchanged: the worker replays the request against an isolated reference |
+| Case evidence bundle, session and list exports, search results, live view, reports, assistant, feeds | carry no recording bytes (summaries and indicators only) |
+
+Limits: the mark is a lower bound (a secret nothing recognised stays unmarked). A marked
+object's owners are found by the events that name it and by what the server remembered of
+manifests it read; at most 16 sessions are asked. Searching on `event.*` fields can still
+confirm a guessed value without showing it. A disclosure package carries the request the
+caller pastes, not one read from the server.
+
 ## Safety rules (tests in `tests/mod_sessions.rs`)
 
 - **Per-action permission**: one allowed and one refused role per action; refusals audited.

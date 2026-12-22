@@ -12,6 +12,10 @@ sandbox result and family. **Artifacts are malware.** Their bytes are never retu
 | `createArtifactArchive` | `POST /api/v1/artifacts/{sha256}/archive` | `evidence.download` | Body `{reason, case_id?, encryption?, password?}`. Audited with requester and reason before the vault is read. Responds 202 with the archive record; the archive is downloaded via `downloadObject` (`href`). |
 | `shareArtifact` | `POST /api/v1/artifacts/{sha256}/share` | `feeds.publish` (+ `evidence.download` with `include_sample`) | `If-Match` with the artifact's entity tag. Body `{destination, reason, tlp, include_sample?, case_id?}`. Audited before sending. Responds 202 with the share record. |
 
+A sample that holds, or may hold, a credential (see the sessions module's README) also needs
+`credentials.cleartext` for `createArtifactArchive`, for `shareArtifact` with `include_sample`
+and to download the archive; each is audited as a reveal (`tests/it/mod_marks.rs`).
+
 ## Safety rules (each covered by `tests/mod_artifacts.rs`)
 
 - **Sample bytes live only in `SampleVault`.** The shared `ObjectStore` is a different store, so `downloadObject` cannot serve a raw sample (`GET /api/v1/objects/{sample_sha}` answers 404).

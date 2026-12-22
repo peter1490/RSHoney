@@ -22,7 +22,7 @@ use http::StatusCode;
 use rsh_base::BoxFuture;
 use rsh_core::ports::ObjectStore;
 use rsh_core::ports::memory::{MemoryObjectStore, ObjectStoreLimits};
-use rsh_core::{Sha256Digest, Timestamp};
+use rsh_core::{SessionId, Sha256Digest, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -31,7 +31,8 @@ use std::sync::LazyLock;
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, Registrar, tagged};
 use crate::audit::AuditEvent;
 use crate::authz::approvals::{ApprovalExecutor, ApprovalKind, ApprovalRequest, Prepared};
-use crate::authz::{Access, Permission};
+use crate::modules::sessions::marks;
+use crate::authz::{Access, Decision, Permission};
 use crate::contract::{ModuleInfo, ModuleStatus, Op};
 use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
@@ -128,13 +129,19 @@ pub fn register(r: &mut Registrar) {
             "The only way sample bytes leave the platform. Audited with requester and reason \
              before the sample is read. The archive is stored by its digest and downloaded with \
              `downloadObject` (`href`). Password: the conventional `infected` unless given; a \
-             given password is never echoed.",
+             given password is never echoed. A sample that holds, or may hold, a credential \
+             needs `credentials.cleartext`, to make the archive and to download it, and each \
+             time is audited as a reveal.",
         )
         .path_param::<Sha256Digest>("sha256", "SHA-256 of the artifact.")
         .body::<ArchiveRequest>()
         .body_example(json!({"reason": "Detonation in the offline lab for case IR-2026-014", "case_id": "IR-2026-014"}))
         .ok::<ArchiveJob>(202, "The archive, ready to download.")
-        .errors(&[ErrorCode::PolicyViolation, ErrorCode::Conflict]),
+        .errors(&[
+            ErrorCode::PolicyViolation,
+            ErrorCode::Conflict,
+            ErrorCode::GrantRequired,
+        ]),
         archive,
     );
     r.add(
@@ -155,7 +162,11 @@ pub fn register(r: &mut Registrar) {
         .body::<ShareRequest>()
         .body_example(json!({"destination": "national-cert", "reason": "New loader family seen on the store network", "tlp": "amber"}))
         .ok::<ShareRecord>(202, "Sent.")
-        .errors(&[ErrorCode::PolicyViolation, ErrorCode::Conflict])
+        .errors(&[
+            ErrorCode::PolicyViolation,
+            ErrorCode::Conflict,
+            ErrorCode::GrantRequired,
+        ])
         .error(crate::error::ErrorCode::NotConfigured),
         share,
     );
@@ -563,7 +574,7 @@ async fn archive(
     if let Some(p) = &body.password {
         check_password(p)?;
     }
-    load(&ctx, &sha).await?;
+    let artifact = load(&ctx, &sha).await?.value;
     let builder = ctx.port::<dyn ArchiveBuilder>()?;
     let encryption = body
         .encryption
@@ -575,6 +586,21 @@ async fn archive(
         ));
     }
     require_sample(&ctx, &sha).await?;
+    // A sample that holds a credential leaves only for who may read clear passwords.
+    let marked = match sample_mark(&ctx, &sha, &artifact).await? {
+        Some((why, decision)) => {
+            marks::reveal(
+                &ctx,
+                &decision,
+                KIND,
+                sha.to_hex(),
+                json!({ "why": why, "archive": true }),
+            )
+            .await?;
+            true
+        }
+        None => false,
+    };
     let id = ArchiveJobId::generate(ctx.env());
     let now = ctx.now();
     let me = ctx.principal().id.clone();
@@ -617,6 +643,10 @@ async fn archive(
             tracing::error!(error = %e, "object store refused an archive");
             ApiError::unavailable().detail("the object store is unavailable")
         })?;
+    // Downloading the archive asks for the same as making it.
+    if marked {
+        marks::mark_built(&ctx, &stored.sha256).await?;
+    }
     let job = ArchiveJob {
         id,
         sha256: sha,
@@ -652,13 +682,43 @@ async fn share(
     Ok((StatusCode::ACCEPTED, Json(record)).into_response())
 }
 
+/// The mark of a sample and the right that lets this caller have its bytes all the same
+/// (refused, and recorded as refused, without it).
+async fn sample_mark(
+    ctx: &Ctx,
+    sha: &Sha256Digest,
+    artifact: &StoredArtifact,
+) -> Result<Option<(marks::Withheld, Decision)>, ApiError> {
+    let seen_in: Vec<SessionId> = artifact
+        .recent_sightings
+        .iter()
+        .filter_map(|s| s.session_id)
+        .collect();
+    let Some(why) = marks::of_sample(ctx, sha, &seen_in).await? else {
+        return Ok(None);
+    };
+    let decision = ctx
+        .require(Permission::CleartextPasswords)
+        .await
+        .map_err(|e| e.detail(why.detail()))?;
+    Ok(Some((why, decision)))
+}
+
 /// The partner of `body` and the checks that do not depend on time: partner listed, marking
 /// accepted, sample accepted and stored. Returns the partner and the case reference.
 async fn share_checks(
     ctx: &Ctx,
     sha: &Sha256Digest,
+    artifact: &StoredArtifact,
     body: &ShareRequest,
-) -> Result<(ShareDestination, Option<String>), ApiError> {
+) -> Result<
+    (
+        ShareDestination,
+        Option<String>,
+        Option<(marks::Withheld, Decision)>,
+    ),
+    ApiError,
+> {
     check_text("destination", &body.destination, 1, 64)?;
     check_text("reason", &body.reason, 10, 1000)?;
     let case_id = check_case(&body.case_id)?;
@@ -691,7 +751,12 @@ async fn share_checks(
         }
         require_sample(ctx, sha).await?;
     }
-    Ok((dest, case_id))
+    let marked = if body.include_sample {
+        sample_mark(ctx, sha, artifact).await?
+    } else {
+        None
+    };
+    Ok((dest, case_id, marked))
 }
 
 /// Sends the bundle of `v` to the partner of `body` and records the share (`approval`: the
@@ -703,7 +768,17 @@ async fn perform_share(
     body: ShareRequest,
     approval: Option<crate::ids::ApprovalId>,
 ) -> Result<ShareRecord, ApiError> {
-    let (dest, case_id) = share_checks(ctx, &sha, &body).await?;
+    let (dest, case_id, marked) = share_checks(ctx, &sha, &v.value, &body).await?;
+    if let Some((why, decision)) = &marked {
+        marks::reveal(
+            ctx,
+            decision,
+            KIND,
+            sha.to_hex(),
+            json!({ "why": why, "shared_with": dest.id }),
+        )
+        .await?;
+    }
     let id = ArtifactShareId::generate(ctx.env());
     let now = ctx.now();
     let me = ctx.principal().id.clone();
@@ -816,7 +891,7 @@ impl ApprovalExecutor for ArtifactSharingExecutor {
                 ApiError::invalid_field("change", crate::error::clip(&e.to_string(), 200))
             })?;
             let v = load(ctx, &sha).await?;
-            let (dest, _) = share_checks(ctx, &sha, &body).await?;
+            let (dest, _, _) = share_checks(ctx, &sha, &v.value, &body).await?;
             let mut normalised = body.clone();
             normalised.destination = dest.id.clone();
             normalised.reason = body.reason.trim().to_owned();

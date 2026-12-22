@@ -201,6 +201,33 @@ pub trait SessionStore: Send + Sync + 'static {
         id: SessionId,
         max_transactions: usize,
     ) -> BoxFuture<'a, Result<Option<(SessionRecord, bool)>, StoreError>>;
+    /// Sessions with an event that names the object `sha` (a body, a request, a statement, the
+    /// manifest), at most `max`, newest first. Used to decide whether the object is withheld
+    /// ([`super::marks`]), so an implementation must not answer from the client's words. By
+    /// default the newest sessions of a search are read one by one.
+    fn naming<'a>(
+        &'a self,
+        sha: &'a Sha256Digest,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<SessionId>, StoreError>> {
+        Box::pin(async move {
+            let hex = sha.to_hex();
+            let q = ListQuery::all(session_fields(), MAX_NAMING_SESSIONS);
+            let mut out = Vec::new();
+            for s in self.search(&q).await?.items {
+                if out.len() >= max {
+                    break;
+                }
+                let Some((rec, _)) = self.get(s.id, usize::MAX).await? else {
+                    continue;
+                };
+                if serde_json::to_string(&rec).is_ok_and(|t| t.contains(&hex)) {
+                    out.push(s.id);
+                }
+            }
+            Ok(out)
+        })
+    }
     /// The protected credential records and late enrichment of a session, at most `max` of
     /// each (stores that keep none answer empty).
     fn intake<'a>(
@@ -212,6 +239,9 @@ pub trait SessionStore: Send + Sync + 'static {
         Box::pin(async { Ok(SessionIntake::default()) })
     }
 }
+
+/// Most sessions the default [`SessionStore::naming`] reads.
+pub const MAX_NAMING_SESSIONS: usize = 10_000;
 
 /// In-memory [`SessionStore`] (tests, development), bounded.
 pub struct MemorySessionStore {
@@ -253,6 +283,25 @@ impl MemorySessionStore {
 }
 
 impl SessionStore for MemorySessionStore {
+    fn naming<'a>(
+        &'a self,
+        sha: &'a Sha256Digest,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<SessionId>, StoreError>> {
+        Box::pin(async move {
+            let hex = sha.to_hex();
+            Ok(self
+                .rows
+                .read()
+                .iter()
+                .rev()
+                .filter(|(_, _, json)| json.to_string().contains(&hex))
+                .map(|(_, r, _)| r.summary.id)
+                .take(max)
+                .collect())
+        })
+    }
+
     fn search<'a>(
         &'a self,
         query: &'a ListQuery,
@@ -361,8 +410,10 @@ pub fn record_from_events(
         summary.source_class = summary
             .source_class
             .or_else(|| parse(&v, "/rshoney/attribution/source_class"));
+        // The farm reports the sealed manifest on the connection close.
         summary.capture_sha256 = summary
             .capture_sha256
+            .or_else(|| parse(&v, "/rshoney/capture/manifest_sha256"))
             .or_else(|| parse(&v, "/rshoney/capture/pcap"));
         if let Some(src) = parse::<ResponseSource>(&v, "/rshoney/response/source") {
             sources.insert(src);

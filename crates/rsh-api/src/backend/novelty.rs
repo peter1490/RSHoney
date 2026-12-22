@@ -593,8 +593,8 @@ fn summary(a: &Assembled) -> CandidateSummary {
     }
 }
 
-fn detail(a: &Assembled, example: Option<(Vec<u8>, bool)>) -> CandidateDetail {
-    let (raw, truncated) = example.unwrap_or_default();
+fn detail(a: &Assembled, example: Option<(Vec<u8>, bool, bool)>) -> CandidateDetail {
+    let (raw, truncated, holds_credential) = example.unwrap_or_default();
     CandidateDetail {
         summary: summary(a),
         score_breakdown: a.seed.score.clone(),
@@ -602,6 +602,8 @@ fn detail(a: &Assembled, example: Option<(Vec<u8>, bool)>) -> CandidateDetail {
             raw_base64: base64::engine::general_purpose::STANDARD.encode(&raw),
             truncated,
             preview: preview(&raw),
+            withheld: None,
+            holds_credential,
         },
         follow_ups: a.seed.follow_ups.clone(),
         history: a.seed.history.clone(),
@@ -668,7 +670,7 @@ impl StoreNoveltyQueue {
 
     /// The rebuilt request of the best example of `a` (none without the events store, or when
     /// the event is gone or not a scored kind).
-    async fn example(&self, a: &Assembled) -> Option<(Vec<u8>, bool)> {
+    async fn example(&self, a: &Assembled) -> Option<(Vec<u8>, bool, bool)> {
         let events = self.events.as_ref()?;
         let (key, at) = a.example.as_ref()?;
         let q = SearchQuery {
@@ -696,7 +698,8 @@ impl StoreNoveltyQueue {
                 return None;
             }
         };
-        rebuild_request(&ev, MAX_EXAMPLE_BYTES)
+        let holds = crate::modules::sessions::marks::event_holds_credential(&ev);
+        rebuild_request(&ev, MAX_EXAMPLE_BYTES).map(|(raw, cut)| (raw, cut, holds))
     }
 
     /// Every candidate of the scanned findings.
