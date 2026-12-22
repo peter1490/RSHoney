@@ -291,8 +291,9 @@ because it deletes data; turn it on in one deployment only.
 - **The lock** is a lease of 60 seconds, renewed while held, so a process that dies blocks
   holds for about a minute. A delete is sent only just after a renewal. One case is left: a
   process suspended longer than the lease between that renewal and the send. Its delete of
-  events still spares what was protected meanwhile (the references are read when it runs); a
-  delete of one capture or credential row by key is not covered.
+  events still spares what was protected meanwhile (the references are read when it runs). A
+  delete by key is not covered: one capture, or the credential step the process had begun, which
+  is up to 1 000 rows (the lock is renewed before a step, not before each page of it).
 - **Hosts must have synchronised clocks** (NTP). A lease is dated by the clock of the host that
   takes it, so a replica whose clock is ahead by more than what is left of a lease takes it
   while the holder still counts on it: 90 seconds ahead takes a rules lock that was just
@@ -350,9 +351,16 @@ is set.
   Otherwise the reasons are logged (not in the answer: the contract has no field for them).
 - Settings in force before the first change are those of `[stores.retention]`.
 - **Grants of the ClickHouse user** (on its database `<db>`): `SELECT, INSERT, ALTER, CREATE
-  TABLE, CREATE VIEW ON <db>.*`, `SELECT ON system.mutations`, `SELECT ON system.merges`.
-  `ALTER` covers the deletes, the TTL changes and `KILL MUTATION`. `SYSTEM TTL MERGES` is not
-  used any more.
+  TABLE, CREATE VIEW ON <db>.*`, `SELECT ON system.mutations`, `system.merges`,
+  `system.processes`, `system.server_settings`, `system.merge_tree_settings` and
+  `system.metrics`. `ALTER` covers the deletes, the TTL changes and `KILL MUTATION`. `SYSTEM
+  TTL MERGES` is not used any more. A server where one is missing says so at start.
+- **A mutation pool that can leave a delete waiting unseen** (more threads free for merges than
+  `number_of_free_entries_in_pool_to_execute_mutation` allows for; see `rsh-store`): retention
+  does not start, and no pass deletes. Both say why.
+- **A delete that got no answer** is not reported as not done: the pass says it may still run,
+  leaves that class for the next pass, and a delete still under way is stopped before any protection
+  is answered.
 - `--migrate` also removes the delete rules of existing tables and of the captures bucket.
   After an upgrade it records the new schema checksum: until then readiness says the schema
   differs.
@@ -748,7 +756,9 @@ cluster descriptor (fixtures written from memory) in the proof.
   old TTL rules are tested in `rsh-store` against RustFS 1.0.7 and ClickHouse 26.8.
   `captures_days` deletes nothing in a deployment yet: no component writes an `objects` row
   for a recording (see `rsh-store`). The API's
-  adapter is tested on the in-memory doubles, and two tests on ClickHouse 26.8
+  adapter is tested on the in-memory doubles (shutdown in the middle of a pass included; the
+  server binary with a `SIGTERM` during a pass on real stores is not), and three tests on
+  ClickHouse 26.8
   (`RSH_API_DOCKER_CLICKHOUSE=1`): an upgrade with rules and a delete under way lose nothing
   held, a paused server makes a hold answer 503, and a shorter period is counted first. Not
   tried: AWS S3, a replicated ClickHouse (`system.mutations` and `system.merges` are read on one

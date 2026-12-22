@@ -19,9 +19,13 @@
 //!   a lock it no longer holds. Its delete of events still spares what was protected since it
 //!   read the cases, unless it runs more than a day later; only one that runs between another
 //!   replica's look for deletes and the moment that replica's protection is recorded takes the
-//!   rows of that change. A capture or a credential row that such a process deletes by its key
-//!   is not covered, and neither is a delete of one that a store applies after its client gave
-//!   up.
+//!   rows of that change. What such a process deletes by key is not covered: one capture, or the
+//!   credential step it had begun, up to
+//!   [`CREDENTIAL_ROWS_PER_STEP`](rsh_store::jobs::CREDENTIAL_ROWS_PER_STEP) rows. Neither is a delete
+//!   by key that a store applies after its client gave up.
+//! * **Stopping.** Told that the server stops, a pass sends nothing more, stops its delete,
+//!   records and audits what went, all within [`RetentionLimits::shutdown`]. Before each delete
+//!   it writes where it is, so that the next pass can say that one died.
 //! * **Counting.** The first pass, and every pass under a period shorter than the last one's,
 //!   only counts and records what it would delete; deletion starts one interval later.
 //! * **Always.** [`RetentionGuard`] works whether or not retention is applied; without
@@ -410,6 +414,8 @@ enum PassEnd {
     Lost,
     /// The server is stopping.
     Stopped,
+    /// The send of a day got no answer: the class is left for the next pass.
+    Unanswered,
 }
 
 /// How the delete of a step ended.
@@ -458,6 +464,15 @@ impl StepGate for Gate<'_> {
             Ok(true)
         })
     }
+}
+
+/// Whether the store answered that it takes no such statement, so that none of it runs.
+fn refused(e: &rsh_store::StoreError) -> bool {
+    use rsh_store::StoreError as E;
+    matches!(
+        e,
+        E::Rejected(_) | E::Invalid(_) | E::Schema(_) | E::Forbidden(_) | E::LimitExceeded { .. }
+    )
 }
 
 /// `what` as the store answers it, within `deadline`.
@@ -606,7 +621,12 @@ impl StoreRetention {
 
     /// What an earlier pass, which never recorded its end, left: said in the audit log, once.
     async fn unfinished(&self) -> Result<Option<String>, String> {
-        let Some(left) = self.passes.get(UNDER_WAY).await.map_err(|e| e.to_string())? else {
+        let Some(left) = self
+            .passes
+            .get(UNDER_WAY)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
             return Ok(None);
         };
         let what = left.value.problems.first().cloned().unwrap_or_default();
@@ -883,7 +903,12 @@ impl StoreRetention {
         self.remove_rules(&policy, deadline).await?;
         self.token_trip_rows(None).await?;
         if applied {
-            return Ok(());
+            // On a server where nothing would tell when a delete is over, none is sent.
+            return self
+                .events
+                .delete_preconditions()
+                .await
+                .map_err(|e| e.to_string());
         }
         self.settle_deletes(deadline).await?;
         match self.passes.get(LAST).await.map_err(|e| e.to_string())? {
@@ -1067,13 +1092,16 @@ impl StoreRetention {
                 .map_err(|e| e.to_string())?;
             record.counted_at = counted_at;
             record.would_delete = Some(counts(preview));
+        } else if let Err(e) = self.events.delete_preconditions().await {
+            record.more = true;
+            problems.push(format!("nothing is deleted: {e}"));
         } else {
             self.deleting.store(true, Ordering::SeqCst);
             match self
                 .delete(settings, lease, &policy, &mut record, &mut problems)
                 .await
             {
-                Ok(PassEnd::Done) => {}
+                Ok(PassEnd::Done | PassEnd::Unanswered) => {}
                 Ok(PassEnd::Changed) => {
                     record.more = true;
                     self.wake.notify_one();
@@ -1245,6 +1273,7 @@ impl StoreRetention {
                 record.events_deleted = record.events_deleted.saturating_add(deleted);
                 match end {
                     Ok(PassEnd::Done) => {}
+                    Ok(PassEnd::Unanswered) => break,
                     Ok(end) => return Ok(end),
                     // It would likely fail for the next day too.
                     Err(e) => {
@@ -1262,7 +1291,8 @@ impl StoreRetention {
         }
         // Where the pass is, for a process that dies (`finished_at` is still its beginning).
         let began = record.finished_at;
-        self.mark(began, "credential rows past their period").await?;
+        self.mark(began, "credential rows past their period")
+            .await?;
         while !tally.rows.done() {
             if !self.keep(lease).await? {
                 return Ok(PassEnd::Lost);
@@ -1371,11 +1401,8 @@ impl StoreRetention {
             let Some(planned) = planned.map_err(|e| e.to_string())? else {
                 return Ok(PassEnd::Done);
             };
-            self.mark(
-                record.finished_at,
-                &format!("{}, day {day}", class.name()),
-            )
-            .await?;
+            self.mark(record.finished_at, &format!("{}, day {day}", class.name()))
+                .await?;
             // Sent only with more of the lease left than the client waits for the answer.
             lock.renew().await?;
             if self.halting() {
@@ -1443,8 +1470,17 @@ impl StoreRetention {
                 }
                 Waited::Done => {
                     return match sent {
-                        // Refused, not merely unanswered: nothing of it ran.
-                        Err(e) if gone == 0 => Err(e.to_string()),
+                        // The server said no: nothing of it ran.
+                        Err(e) if gone == 0 && refused(&e) => Err(e.to_string()),
+                        // No answer: the server may have it, or get it yet.
+                        Err(e) if gone == 0 => {
+                            record.more = true;
+                            problems.push(format!(
+                                "a delete of {} got no answer and may still run: {e}",
+                                class.name()
+                            ));
+                            Ok(PassEnd::Unanswered)
+                        }
                         _ => Ok(PassEnd::Done),
                     };
                 }
