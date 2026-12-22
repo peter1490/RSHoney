@@ -9,6 +9,7 @@ use rsh_http::{
     Anomaly, BodyAction, BodyInfo, ConnPolicy, EndReason, Exchange, ExchangeInput, HttpEvent,
     HttpHandler, Request, RequestHead, ResponsePlan, UnparseableCause,
 };
+use rsh_profile::HttpRequestView;
 use rsh_profile::spec::BodyFate;
 
 use super::plan;
@@ -49,26 +50,105 @@ fn raw_request(r: &Request) -> Bytes {
     out.freeze()
 }
 
+/// A request the handler has not been asked about: its event is this front's to hand over.
+fn never_asked(
+    key: u64,
+    view: HttpRequestView,
+    raw: Bytes,
+    head_raw: Option<Bytes>,
+    cut: bool,
+) -> Unanswered {
+    Unanswered {
+        key,
+        view,
+        raw,
+        head_raw,
+        h2: false,
+        cut,
+        cause: "cancelled",
+        answered: false,
+        counted: false,
+        judged: false,
+        credentials: Vec::new(),
+        body: None,
+    }
+}
+
+/// What the engine announced and nothing has recorded yet.
+#[derive(Default)]
+struct Open {
+    /// The request the engine says will not be answered: its index and why.
+    gone: Option<(u64, &'static str)>,
+    /// The request the handler has not been asked about: a head whose body is still being
+    /// read, or an input the policy deals with by itself.
+    waiting: Option<Unanswered>,
+    /// The request answered on its head, whose event is handed over already.
+    early: Option<u64>,
+}
+
 struct H1Front {
     session: Arc<HttpSession>,
-    /// The request announced as not to be answered: its index and why.
-    unanswered: parking_lot::Mutex<Option<(u64, &'static str)>>,
+    open: parking_lot::Mutex<Open>,
 }
 
 impl H1Front {
-    /// The cause, when `index` is the request just announced as unanswered.
-    fn take_unanswered(&self, index: u64) -> Option<&'static str> {
-        self.unanswered
-            .lock()
-            .take()
-            .filter(|(i, _)| *i == index)
-            .map(|(_, cause)| cause)
+    /// Records `request`, which nothing will be asked about. An input with no byte (an idle
+    /// connection the policy answers) is none.
+    fn record(&self, request: Unanswered) {
+        if !request.raw.is_empty() {
+            self.session.unanswered(request);
+        }
+    }
+
+    /// The engine announced an input: it waits for the handler, unless it is not to be
+    /// answered.
+    fn announced(&self, mut request: Unanswered) {
+        let ready = {
+            let mut open = self.open.lock();
+            if open.early == Some(request.key) {
+                return;
+            }
+            let gone = open.gone.take().filter(|(i, _)| *i == request.key);
+            let other = open.waiting.take().filter(|w| w.key != request.key);
+            match gone {
+                Some((_, cause)) => {
+                    request.cause = cause;
+                    [other, Some(request)]
+                }
+                None => {
+                    open.waiting = Some(request);
+                    [other, None]
+                }
+            }
+        };
+        ready.into_iter().flatten().for_each(|r| self.record(r));
+    }
+
+    /// The request of `index`, if it was waiting.
+    fn claim(&self, index: u64) -> Option<Unanswered> {
+        let mut open = self.open.lock();
+        if open.waiting.as_ref().is_some_and(|w| w.key == index) {
+            open.waiting.take()
+        } else {
+            None
+        }
+    }
+
+    /// The connection ended for `cause`: what still waits is recorded.
+    fn close(&self, cause: &'static str) {
+        let waiting = self.open.lock().waiting.take();
+        if let Some(mut request) = waiting {
+            request.cause = cause;
+            self.record(request);
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl HttpHandler for H1Front {
     async fn respond(&self, _conn: &ConnInfo, input: &ExchangeInput) -> ResponsePlan {
+        // The session records it from here.
+        drop(self.claim(input.index));
         let (v, raw, head_raw, head_request, cut) = match &input.exchange {
             Exchange::Request(r) => (
                 view::from_h1(r),
@@ -118,6 +198,14 @@ impl HttpHandler for H1Front {
         info: &BodyInfo,
     ) -> BodyAction {
         let v = view::from_h1_head(head, anomalies);
+        // Recorded as it stands if the connection is stopped before the engine gets further.
+        self.open.lock().waiting = Some(never_asked(
+            info.index,
+            v.clone(),
+            head.raw.bytes().clone(),
+            Some(head.raw.bytes().clone()),
+            true,
+        ));
         let early = self
             .session
             .before_body(ExchangeIn {
@@ -132,6 +220,11 @@ impl HttpHandler for H1Front {
                 done: Default::default(),
             })
             .await;
+        if matches!(early, HeadReply::Early(..)) {
+            let mut open = self.open.lock();
+            open.waiting = None;
+            open.early = Some(info.index);
+        }
         match early {
             // The route's `before: body` interim responses (`100 Continue`…) leave now; with
             // none, the connection policy's own `Expect` handling applies.
@@ -154,42 +247,37 @@ impl HttpHandler for H1Front {
                 index, credential, ..
             } => self.session.engine_credential(*index, credential.clone()),
             HttpEvent::Unanswered { index, cause } => {
-                *self.unanswered.lock() = Some((*index, end_reason(cause)));
+                self.open.lock().gone = Some((*index, end_reason(cause)));
             }
             HttpEvent::RequestReceived { index, request } => {
-                if let Some(cause) = self.take_unanswered(*index) {
-                    self.session.unanswered(Unanswered {
-                        key: *index,
-                        view: view::from_h1(request),
-                        raw: raw_request(request),
-                        head_raw: Some(request.head.raw.bytes().clone()),
-                        h2: false,
-                        cut: !request.body.complete,
-                        cause,
-                        answered: false,
-                        counted: false,
-                        judged: false,
-                        credentials: Vec::new(),
-                        body: None,
-                    });
-                }
+                self.announced(never_asked(
+                    *index,
+                    view::from_h1(request),
+                    raw_request(request),
+                    Some(request.head.raw.bytes().clone()),
+                    !request.body.complete,
+                ));
             }
             HttpEvent::Unparseable { index, input } => {
-                if let Some(cause) = self.take_unanswered(*index) {
-                    self.session.unanswered(Unanswered {
-                        key: *index,
-                        view: view::from_unparseable(input),
-                        raw: input.raw.bytes().clone(),
-                        head_raw: None,
-                        h2: false,
-                        cut: input.cause == UnparseableCause::Limit,
-                        cause,
-                        answered: false,
-                        counted: false,
-                        judged: false,
-                        credentials: Vec::new(),
-                        body: None,
-                    });
+                self.announced(never_asked(
+                    *index,
+                    view::from_unparseable(input),
+                    input.raw.bytes().clone(),
+                    None,
+                    input.cause == UnparseableCause::Limit,
+                ));
+            }
+            // The connection policy answered it without the handler.
+            HttpEvent::ResponseSent {
+                index,
+                bytes,
+                complete,
+                ..
+            } => {
+                if let Some(mut request) = self.claim(*index) {
+                    request.cause = "policy";
+                    request.answered = *complete && *bytes > 0;
+                    self.record(request);
                 }
             }
             _ => {}
@@ -207,23 +295,26 @@ pub async fn serve(
 ) -> SessionEnd {
     let handler = Arc::new(H1Front {
         session,
-        unanswered: parking_lot::Mutex::new(None),
+        open: parking_lot::Mutex::default(),
     });
-    let run = rsh_http::serve_connection_with_abort(io, conn, policy, handler, ctx.env.clone());
-    tokio::select! {
+    let run =
+        rsh_http::serve_connection_with_abort(io, conn, policy, handler.clone(), ctx.env.clone());
+    let reason = tokio::select! {
         r = run => match r {
             Ok(served) => {
                 if let Some(io) = served.reset {
                     ctx.reset_connection();
                     drop(io);
                 }
-                SessionEnd::reason(end_reason(&served.summary.end))
+                end_reason(&served.summary.end)
             }
             Err(e) => {
                 tracing::warn!(error = %e, "HTTP/1 engine refused the connection policy");
-                SessionEnd::reason("engine_error")
+                "engine_error"
             }
         },
-        () = ctx.cancel.cancelled() => SessionEnd::reason("cancelled"),
-    }
+        () = ctx.cancel.cancelled() => "cancelled",
+    };
+    handler.close(reason);
+    SessionEnd::reason(reason)
 }

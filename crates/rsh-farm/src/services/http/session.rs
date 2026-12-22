@@ -509,14 +509,52 @@ fn field_value(view: &HttpRequestView, source: &FieldSourceSpec) -> Option<Vec<u
                 let (key, value) = piece.split_at_checked(at)?;
                 (key == name.as_bytes()).then(|| value.get(1..).unwrap_or_default().to_vec())
             }),
-        FieldSourceSpec::Json(name) => serde_json::from_slice::<serde_json::Value>(&view.body)
-            .ok()?
-            .get(name)?
-            .as_str()
-            .map(|v| v.as_bytes().to_vec()),
+        FieldSourceSpec::Json(name) => {
+            match serde_json::from_slice::<serde_json::Value>(&view.body) {
+                Ok(body) => match body.get(name)? {
+                    serde_json::Value::String(v) => Some(v.as_bytes().to_vec()),
+                    // A password of digits sent as a number is a password.
+                    serde_json::Value::Number(v) => Some(v.to_string().into_bytes()),
+                    _ => None,
+                },
+                // A body that did not come whole: the field, as far as it came.
+                Err(e) if e.is_eof() => cut_json_value(&view.body, name),
+                Err(_) => None,
+            }
+        }
         // The engine reads the `Basic` field.
         FieldSourceSpec::BasicUsername | FieldSourceSpec::BasicPassword => None,
     }
+}
+
+/// The value of `"name":` in a JSON text that stops short: a string (all that came of it when
+/// its end did not) or a number.
+fn cut_json_value(body: &[u8], name: &str) -> Option<Vec<u8>> {
+    let key = serde_json::to_string(name).ok()?;
+    let at = body.windows(key.len()).position(|w| w == key.as_bytes())?;
+    let rest = body.get(at.saturating_add(key.len())..)?.trim_ascii_start();
+    let value = rest.strip_prefix(b":")?.trim_ascii_start();
+    let Some(text) = value.strip_prefix(b"\"") else {
+        let digits = value
+            .iter()
+            .take_while(|&&b| b.is_ascii_digit() || b"+-.eE".contains(&b))
+            .count();
+        return value
+            .get(..digits)
+            .filter(|v| !v.is_empty())
+            .map(<[u8]>::to_vec);
+    };
+    let mut escaped = false;
+    for (i, &b) in text.iter().enumerate() {
+        if b == b'"' && !escaped {
+            let literal = value.get(..i.saturating_add(2))?;
+            return serde_json::from_slice::<String>(literal)
+                .ok()
+                .map(String::into_bytes);
+        }
+        escaped = b == b'\\' && !escaped;
+    }
+    Some(text.to_vec())
 }
 
 /// The logins in the fields where the profile reads one.
@@ -700,9 +738,18 @@ impl HttpSession {
         }
     }
 
-    /// Keeps a request that will not be answered until the session ends.
-    pub fn unanswered(&self, request: Unanswered) {
+    /// Keeps a request the handler did not answer until the session ends.
+    pub fn unanswered(&self, mut request: Unanswered) {
         let mut p = self.pending.lock();
+        // The engine's credentials for it that came before it did.
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut p.credentials)
+            .into_iter()
+            .partition(|(k, _)| *k == request.key);
+        p.credentials = rest;
+        let room = MAX_PENDING_CREDENTIALS.saturating_sub(request.credentials.len());
+        request
+            .credentials
+            .extend(mine.into_iter().take(room).map(|(_, c)| c));
         if p.unanswered.len() < MAX_UNANSWERED {
             p.unanswered.push(request);
         } else {

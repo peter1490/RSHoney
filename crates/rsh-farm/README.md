@@ -390,7 +390,10 @@ credential event needs the same rule. **What the API and the lab have to read:**
 only the body. A truncated request is not to be offered for replay.
 
 **A client that leaves.** A request of an HTTP/1 client that could no longer be answered is
-never shown to the profile or a twin. When the session ends it yields its `rshoney.http`
+never shown to the profile or a twin. So is one that never became whole (a head or a body cut
+by the client's FIN, a timeout) or that the connection policy dealt with by itself; its
+`cause` is then the connection's end, or `policy` (with `answered: true` when the policy wrote
+something). When the session ends such a request yields its `rshoney.http`
 event with `answered: false` and the cause, and its credential events without a decision:
 those of its authorization and URL fields, and those in the fields where the profile reads a
 login (`credentials` of the bundle, whatever their `when` says). At most 256 such requests a

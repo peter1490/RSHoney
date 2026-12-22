@@ -515,3 +515,43 @@ async fn a_session_stopped_while_the_store_is_slow_still_publishes_its_requests(
     );
     assert_eq!(of_dataset(&events, "rshoney.credential").len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_never_became_whole_is_recorded_with_its_password() {
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    // Part of the body, then FIN.
+    let body_cut = format!(
+        "POST /api/login HTTP/1.1\r\nHost: {HOST}\r\n\
+         content-type: application/x-www-form-urlencoded\r\ncontent-length: 100\r\n\r\n\
+         username=admin&password=correct-horse"
+    )
+    .into_bytes();
+    send_all(&farm, &body_cut).await;
+    // A head cut by FIN.
+    let head_cut = format!("GET /admin HTTP/1.1\r\nHost: {HOST}\r\nx-a: 1").into_bytes();
+    send_all(&farm, &head_cut).await;
+
+    let events = farm.wait_summaries(2).await;
+    assert_events_valid(&events);
+    let http = of_dataset(&events, "rshoney.http");
+    assert_eq!(http.len(), 2, "{http:?}");
+    for sent in [&body_cut, &head_cut] {
+        let e = http
+            .iter()
+            .find(|e| {
+                capture(e, "request_bytes").and_then(Value::as_u64) == Some(sent.len() as u64)
+            })
+            .unwrap_or_else(|| panic!("not recorded: {http:?}"));
+        assert_eq!(&stored(&farm, e), sent);
+        assert_eq!(
+            e.pointer("/rshoney/response/answered"),
+            Some(&Value::Bool(false)),
+            "{e}"
+        );
+        assert!(str_at(e, "/rshoney/response/cause").is_some(), "{e}");
+    }
+    let credentials = of_dataset(&events, "rshoney.credential");
+    assert_eq!(credentials.len(), 1, "{credentials:?}");
+    assert_eq!(str_at(credentials[0], "/user/name"), Some("admin"));
+    farm.stop().await;
+}
