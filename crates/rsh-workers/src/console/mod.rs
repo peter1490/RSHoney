@@ -27,6 +27,7 @@ use bytes::Bytes;
 use parking_lot::RwLock;
 use rsh_alert::console::{Matcher, REPORT_FORMAT, REPORT_NAMESPACE, RunReport};
 use rsh_base::Env;
+use rsh_store::StoreError;
 use rsh_store::actor_state::CasActorStateStore;
 use rsh_store::state::model::SuppressionRule;
 use rsh_store::state::{ApiRecord, ListQuery, StateStore, StateStoreExt, api_records};
@@ -166,9 +167,23 @@ pub struct ConsoleSnapshot {
     pub suppressions: Vec<SuppressionRecord>,
     /// Known scanners and allow-list.
     pub lists: Arc<Lists>,
-    /// Rules, routes, windows and suppressions that cannot be read: the engine's set is then
-    /// refused as a whole. (A list entry that cannot be read is left out, and logged.)
+    /// Rules, routes, windows and suppressions that cannot be read, or too many of them: the
+    /// engine's set is then refused as a whole. The lists are applied all the same.
     pub problems: Vec<String>,
+    /// Why the lists are not the whole of what the store holds (an entry that cannot be read,
+    /// or more entries than are taken): nothing is then published to a feed.
+    pub lists_problem: Option<String>,
+}
+
+/// The records of one collection, or why they are more than this instance takes.
+type Collection<T> = Result<Vec<T>, String>;
+
+/// What one read of the store gave.
+struct Read {
+    snapshot: ConsoleSnapshot,
+    fingerprint: [u8; 32],
+    /// A list could not be taken at all: the ones read before stay, for the labels.
+    keep_lists: bool,
 }
 
 struct Current {
@@ -284,7 +299,11 @@ impl ConsoleFeed {
             return Ok(false);
         }
         let deadline = Duration::from_millis(self.0.settings.load_timeout_ms);
-        let (mut snapshot, fingerprint) = tokio::time::timeout(deadline, self.read())
+        let Read {
+            mut snapshot,
+            fingerprint,
+            keep_lists,
+        } = tokio::time::timeout(deadline, self.read())
             .await
             .map_err(|_| "reading the console's records timed out".to_owned())??;
         let mut c = self.0.current.write();
@@ -293,19 +312,36 @@ impl ConsoleFeed {
             return Ok(false);
         }
         snapshot.generation = c.snapshot.generation.saturating_add(1);
+        if keep_lists {
+            snapshot.lists = c.snapshot.lists.clone();
+        }
+        if let Some(why) = &snapshot.lists_problem {
+            tracing::error!(
+                reason = %why,
+                "the console's lists cannot be loaded: nothing is published to a feed"
+            );
+        }
         c.snapshot = Arc::new(snapshot);
         c.confirmed_at_ms = read_at;
         c.fingerprint = fingerprint;
         Ok(true)
     }
 
-    async fn collection(&self, name: &str) -> Result<Vec<ApiRecord>, String> {
-        api_records(self.0.state.as_ref(), name, self.0.settings.max_records)
-            .await
-            .map_err(|e| format!("{name}: {e}"))
+    /// `Err` when the store did not give them; the inner `Err` when there are too many.
+    async fn collection(&self, name: &str) -> Result<Collection<ApiRecord>, String> {
+        let max = self.0.settings.max_records;
+        match api_records(self.0.state.as_ref(), name, max).await {
+            Ok(records) => Ok(Ok(records)),
+            Err(StoreError::LimitExceeded { .. }) => Ok(Err(format!(
+                "{name}: more than {max} records (store.console.max_records)"
+            ))),
+            Err(e) => Err(format!("{name}: {e}")),
+        }
     }
 
-    async fn suppressions(&self) -> Result<Vec<(String, u64, i64, SuppressionRule)>, String> {
+    async fn suppressions(
+        &self,
+    ) -> Result<Collection<(String, u64, i64, SuppressionRule)>, String> {
         let max = self.0.settings.max_records;
         let mut query = ListQuery::new(self.0.state.limits().max_list_rows.max(1));
         let mut out = Vec::new();
@@ -318,7 +354,9 @@ impl ConsoleFeed {
                 .map_err(|e| format!("suppression_rules: {e}"))?;
             for v in page.items {
                 if out.len() >= max {
-                    return Err(format!("more than {max} suppressions"));
+                    return Ok(Err(format!(
+                        "suppression_rules: more than {max} records (store.console.max_records)"
+                    )));
                 }
                 out.push((
                     v.record.id.to_string(),
@@ -329,12 +367,12 @@ impl ConsoleFeed {
             }
             match page.next {
                 Some(n) => query.after = Some(n),
-                None => return Ok(out),
+                None => return Ok(Ok(out)),
             }
         }
     }
 
-    async fn read(&self) -> Result<(ConsoleSnapshot, [u8; 32]), String> {
+    async fn read(&self) -> Result<Read, String> {
         let mut h = Sha256::new();
         let mut out = ConsoleSnapshot::default();
         let mark_all = |h: &mut Sha256, c: &str, records: &[ApiRecord]| {
@@ -343,7 +381,15 @@ impl ConsoleFeed {
             }
         };
 
-        let rules = self.collection("alert_rule").await?;
+        // Too many records of a kind refuses the engine's set, or the lists; it does not
+        // stop the rest from being read.
+        let taken = |c: Collection<ApiRecord>, problems: &mut Vec<String>| {
+            c.unwrap_or_else(|why| {
+                problems.push(why);
+                Vec::new()
+            })
+        };
+        let rules = taken(self.collection("alert_rule").await?, &mut out.problems);
         mark_all(&mut h, "alert_rule", &rules);
         for r in rules {
             match r.value.get("spec") {
@@ -360,7 +406,10 @@ impl ConsoleFeed {
             }
         }
 
-        let routes = self.collection("notification_route").await?;
+        let routes = taken(
+            self.collection("notification_route").await?,
+            &mut out.problems,
+        );
         mark_all(&mut h, "notification_route", &routes);
         for r in routes {
             match r.value.get("spec") {
@@ -375,7 +424,10 @@ impl ConsoleFeed {
             }
         }
 
-        let windows = self.collection("maintenance_window").await?;
+        let windows = taken(
+            self.collection("maintenance_window").await?,
+            &mut out.problems,
+        );
         mark_all(&mut h, "maintenance_window", &windows);
         for r in windows {
             match r.value.get("spec") {
@@ -388,25 +440,37 @@ impl ConsoleFeed {
         }
 
         let mut lists = Lists::default();
-        let scanners = self.collection("known_scanner").await?;
+        let (mut unloaded, mut keep_lists) = (Vec::new(), false);
+        let scanners = taken(self.collection("known_scanner").await?, &mut unloaded);
+        keep_lists |= !unloaded.is_empty();
         mark_all(&mut h, "known_scanner", &scanners);
         for r in &scanners {
             let spec = r.value.get("spec").unwrap_or(&Value::Null);
             if let Err(e) = lists.add_scanner(spec) {
-                tracing::error!(record = %r.key, error = %e, "known scanner cannot be read: left out");
+                unloaded.push(format!("known_scanner {}: {e}", r.key));
             }
         }
         // Allow-list records are the entry itself (no `spec`/`meta` wrapping).
         let allow = self.collection("allow_entry").await?;
+        keep_lists |= allow.is_err();
+        let allow = taken(allow, &mut unloaded);
         mark_all(&mut h, "allow_entry", &allow);
         for r in &allow {
             if let Err(e) = lists.add_allow(&r.value) {
-                tracing::error!(record = %r.key, error = %e, "allow-list entry cannot be read: left out");
+                unloaded.push(format!("allow_entry {}: {e}", r.key));
             }
         }
         out.lists = Arc::new(lists);
+        out.lists_problem = (!unloaded.is_empty()).then(|| engine::message(&unloaded));
 
-        for (id, revision, at, record) in self.suppressions().await? {
+        let suppressions = match self.suppressions().await? {
+            Ok(s) => s,
+            Err(why) => {
+                out.problems.push(why);
+                Vec::new()
+            }
+        };
+        for (id, revision, at, record) in suppressions {
             mark(&mut h, "suppression_rules", &id, revision, at);
             let matcher = record
                 .matcher
@@ -427,8 +491,14 @@ impl ConsoleFeed {
                 (_, None) => out.problems.push(format!("suppression {id}: no expiry")),
             }
         }
-        let fingerprint: [u8; 32] = h.finalize().into();
-        Ok((out, fingerprint))
+        for problem in out.problems.iter().chain(&out.lists_problem) {
+            mark(&mut h, "problem", problem, 0, 0);
+        }
+        Ok(Read {
+            snapshot: out,
+            fingerprint: h.finalize().into(),
+            keep_lists,
+        })
     }
 
     /// The destinations of this instance that alerts are delivered to (name → kind of sink),

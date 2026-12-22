@@ -947,3 +947,180 @@ async fn the_digest_of_a_deleted_route_goes_to_its_destination_alone() {
     assert_eq!(about(&all, "Digest for soc-hook"), 0, "{}", all.text());
     h.finish().await.expect("stopped");
 }
+
+/// A console that takes `max_records` records of each collection.
+fn small_console(env: &Arc<TestEnv>, max_records: usize) -> Console {
+    let clock: Arc<dyn Env> = env.clone();
+    let state: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new(clock.clone()));
+    let docs: Arc<dyn CasActorStateStore> = Arc::new(MemoryCasActorStateStore::new(clock.clone()));
+    let settings = ConsoleSettings {
+        max_records,
+        ..ConsoleSettings::default()
+    };
+    let feed = ConsoleFeed::new(state.clone(), docs.clone(), clock, settings);
+    Console { state, docs, feed }
+}
+
+/// What the alert lane last reported as refused.
+async fn refused_report(console: &Console) -> Option<String> {
+    let key = format!("{}-0", console.feed.instance());
+    let docs: &dyn ActorStateStore = console.docs.as_ref();
+    let body = docs.get(REPORT_NAMESPACE, &key).await.expect("read")?;
+    serde_json::from_slice::<RunReport>(&body)
+        .expect("report")
+        .refused
+}
+
+/// Ticks until the report says `what` (`None`: that nothing is refused).
+async fn until_reported(h: &Harness, env: &TestEnv, console: &Console, what: Option<&str>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        env.advance(Duration::from_secs(6));
+        h.tick().await.expect("tick");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let refused = refused_report(console).await;
+        let there = match what {
+            Some(what) => refused.as_deref().is_some_and(|r| r.contains(what)),
+            None => refused.is_none(),
+        };
+        if there {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what:?} not reported: {refused:?}"
+        );
+    }
+}
+
+/// A pipeline publishing the scripted indicators, the addresses `198.18.<n>.1` for each event
+/// number `n` of `events`.
+async fn feeding(
+    env: &Arc<TestEnv>,
+    console: &Console,
+    rx: &sp::Receiver,
+    events: std::ops::RangeInclusive<u64>,
+) -> (Harness, String, String) {
+    let script = sp::script();
+    let (sid, decoy) = (support::session_id(env), support::decoy_id(env));
+    for n in events {
+        script.lock().insert(
+            sp::event_id(n),
+            vec![sp::indicator(
+                "ipv4",
+                &format!("198.18.{n}.1"),
+                0.9,
+                &[&sid],
+            )],
+        );
+    }
+    console.feed.start_reporting();
+    let dest = sp::webhook("feed", &rx.url(), &["indicators"], "green");
+    let state = MemoryStateBackend::new();
+    let h = publishing(env, console, &script, &state, dest, 50).await;
+    (h, sid, decoy)
+}
+
+async fn propose(h: &mut Harness, sid: &str, decoy: &str, n: u64) {
+    h.send_event(
+        &http(sid, &format!("198.18.{n}.1"), decoy, n as i64, n),
+        FARM,
+    )
+    .await
+    .expect("sent");
+    h.settle().await.expect("settled");
+}
+
+fn refused_unloaded(h: &Harness) -> bool {
+    decisions(h)
+        .iter()
+        .any(|(_, r)| r == "console_lists_unavailable")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_allow_list_keeps_working_while_the_alert_set_is_refused() {
+    let env = support::test_env(533);
+    let console = small_console(&env, 1);
+    console.feed.refresh().await.expect("read");
+    let rx = sp::Receiver::start().await;
+    let (mut h, sid, decoy) = feeding(&env, &console, &rx, 31..=32).await;
+
+    // More windows than the instance takes, and an allow entry written after them.
+    for n in 1..=2 {
+        console
+            .write("maintenance_window", n, json!({"spec": {"id": n}}))
+            .await;
+    }
+    console.allow(1, "198.18.31.0/24").await;
+    console.feed.refresh().await.expect("read again");
+    until_reported(
+        &h,
+        &env,
+        &console,
+        Some("maintenance_window: more than 1 records"),
+    )
+    .await;
+    propose(&mut h, &sid, &decoy, 31).await;
+    propose(&mut h, &sid, &decoy, 32).await;
+    until(&h, &env, || !published(&rx).is_empty()).await;
+    assert_eq!(published(&rx), ["198.18.32.1"]);
+
+    console.remove("maintenance_window", 1).await;
+    console.remove("maintenance_window", 2).await;
+    console.feed.refresh().await.expect("read");
+    until_reported(&h, &env, &console, None).await;
+    h.finish().await.expect("stopped");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publishing_stops_while_the_allow_list_cannot_be_loaded() {
+    let env = support::test_env(534);
+    let console = small_console(&env, 1);
+    console.allow(1, "198.18.41.0/24").await;
+    console.feed.refresh().await.expect("read");
+    let rx = sp::Receiver::start().await;
+    let (mut h, sid, decoy) = feeding(&env, &console, &rx, 42..=45).await;
+
+    // One entry too many: which addresses are allowed is no longer known.
+    console.allow(2, "198.18.42.0/24").await;
+    console.feed.refresh().await.expect("read again");
+    until_reported(&h, &env, &console, Some("allow_entry: more than 1 records")).await;
+    propose(&mut h, &sid, &decoy, 42).await;
+    propose(&mut h, &sid, &decoy, 43).await;
+    assert!(refused_unloaded(&h), "{:?}", decisions(&h));
+    assert!(published(&rx).is_empty(), "{:?}", published(&rx));
+    assert!(
+        refused_report(&console)
+            .await
+            .is_some_and(|r| r.contains("nothing is published"))
+    );
+
+    // Back under the bound: publishing resumes.
+    console.remove("allow_entry", 1).await;
+    console.feed.refresh().await.expect("read");
+    until_reported(&h, &env, &console, None).await;
+    propose(&mut h, &sid, &decoy, 44).await;
+    until(&h, &env, || !published(&rx).is_empty()).await;
+    assert_eq!(published(&rx), ["198.18.44.1"]);
+
+    // An entry that cannot be read stops it too, and is named.
+    console.remove("allow_entry", 2).await;
+    console
+        .write(
+            "allow_entry",
+            9,
+            json!({"category": "partner", "kind": "network", "value": "nope"}),
+        )
+        .await;
+    console.feed.refresh().await.expect("read");
+    until_reported(&h, &env, &console, Some("allow_entry r9")).await;
+    propose(&mut h, &sid, &decoy, 45).await;
+    let mut rounds = 0;
+    until(&h, &env, || {
+        rounds += 1;
+        rounds > 10
+    })
+    .await;
+    assert_eq!(published(&rx), ["198.18.44.1"]);
+    h.finish().await.expect("stopped");
+}

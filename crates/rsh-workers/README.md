@@ -92,11 +92,19 @@ maintenance windows, suppressions and mutes, known scanners and the allow-list
 (rule id, route name = destination name); the others of both are run. Maintenance windows,
 suppressions and mutes of the console are added to the file's.
 
-**Applying.** The set is built and validated whole, and the engine swaps it between two items of
-a lane. A set that is refused (a rule the engine cannot load, a record that cannot be read, more
-than `max_records` in a collection) changes nothing: the last good one stays, `console_refused`
-is 1 and the reason is logged and reported. A list entry that cannot be read is left out and
-logged. While the store does not answer, the last records stay.
+**Applying.** The alert set (rules, routes, maintenance windows, suppressions and mutes) is built
+and validated whole, and the engine swaps it between two items of a lane. A set that is refused
+(a rule the engine cannot load, a record that cannot be read, more than `max_records` in one of
+its collections) changes nothing: the last good one stays, `console_refused` is 1 and the reason,
+with the record, is logged and reported (rsh-api serves it as `refused`).
+
+The two lists (known scanners and allow-list) are applied apart from that set: a refused set does
+not stop a new allow entry from applying. When the lists themselves cannot be taken whole (an
+entry that cannot be read, more than `max_records` in either), which addresses are allowed is not
+known: **no indicator is published** (`console_lists_unavailable`: a new one is refused, one
+waiting stays) until they can. The publish stage sets the gauge `console_lists_unavailable`, the
+reason is logged and reported (`console_refused` is 1), and the labels go on from the last lists
+read. While the store does not answer, the last records stay.
 
 **Reports.** Each alert lane writes what it runs to the actor-state namespace
 `alert_config_reports`: the load time, the revision of each console rule, the destinations

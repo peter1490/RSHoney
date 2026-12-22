@@ -217,10 +217,23 @@ impl Console {
         {
             a.loaded_at_ms = confirmed;
         }
-        cx.gauge(
-            "console_refused",
-            f64::from(u8::from(self.refused.is_some())),
-        );
+        // What cannot be taken of the console's records, in one reason: the lists first.
+        let refused = match &snapshot.lists_problem {
+            Some(lists) => Some(
+                [
+                    Some(format!(
+                        "lists not loaded, nothing is published to feeds: {lists}"
+                    )),
+                    self.refused.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("; "),
+            ),
+            None => self.refused.clone(),
+        };
+        cx.gauge("console_refused", f64::from(u8::from(refused.is_some())));
         if let Some(done) = self.writing.take_if(|w| w.is_finished()) {
             match done.await {
                 Ok(Ok(())) => {}
@@ -249,7 +262,7 @@ impl Console {
             .applied
             .as_ref()
             .map_or_else(Default::default, |a| (a.loaded_at_ms, a.rules.clone()));
-        let (feed, refused) = (self.feed.clone(), self.refused.clone());
+        let feed = self.feed.clone();
         self.writing = Some(tokio::spawn(async move {
             let write = feed.report(lane, loaded_at, &rules, refused.as_deref());
             tokio::time::timeout(REPORT_TIMEOUT, write)

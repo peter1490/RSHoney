@@ -38,7 +38,10 @@ pub fn refusal_of(error: &rsh_alert::LoadError) -> String {
         .issues()
         .iter()
         .take(8)
-        .map(|i| format!("{}: {}", i.location, i.message))
+        .map(|i| match &i.rule {
+            Some(rule) => format!("rule {rule}: {}: {}", i.location, i.message),
+            None => format!("{}: {}", i.location, i.message),
+        })
         .collect();
     if listed.is_empty() {
         message(&[error.to_string()])
@@ -48,7 +51,7 @@ pub fn refusal_of(error: &rsh_alert::LoadError) -> String {
 }
 
 /// A bounded refusal message.
-fn message(parts: &[String]) -> String {
+pub(super) fn message(parts: &[String]) -> String {
     let mut out = String::new();
     for p in parts {
         if !out.is_empty() {

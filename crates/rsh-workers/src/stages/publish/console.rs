@@ -8,8 +8,8 @@
 //! An indicator is held against them when it is accepted, again while it waits, and before
 //! every delivery attempt (see `GatedSink`), so a retry, a restored queue and the submission
 //! after a checkpoint are all judged by the same lists. One that is allow-listed is
-//! withdrawn; while the console's lists were never read none is sent. A send that already
-//! succeeded is not recalled.
+//! withdrawn; while the console's lists were never read, or cannot be loaded whole, none is
+//! sent. A send that already succeeded is not recalled.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ use rsh_publish::{FeedCompiler, IndicatorCandidate, Timestamp};
 
 use crate::console::ConsoleFeed;
 
-/// The reason an indicator is refused while the console's lists were never read.
+/// The reason an indicator is refused while the console's lists cannot be applied.
 pub(super) const UNAVAILABLE: &str = "console_lists_unavailable";
 
 /// What the lists in force say of a pending indicator.
@@ -85,9 +85,12 @@ impl Screen {
         if c.version > 0 && generation == c.generation && !expired {
             return c;
         }
-        // Never read: there is no list to add, and nothing may be published with the files'
-        // lists alone.
-        let loaded = self.feed.is_none() || generation > 0;
+        // Never read, or not the whole of what the store holds: which addresses are allowed
+        // is not known, and nothing may be published.
+        let loaded = self.feed.is_none()
+            || snapshot
+                .as_ref()
+                .is_some_and(|s| s.generation > 0 && s.lists_problem.is_none());
         let entries = match &snapshot {
             Some(s) => s.lists.never_blocked(now),
             None => Vec::new(),
@@ -125,6 +128,14 @@ impl Screen {
         c.expires_at_ms = snapshot.and_then(|s| s.lists.next_expiry(now));
         c.version = c.version.saturating_add(1);
         c
+    }
+
+    /// Whether the console's lists cannot be applied, so that nothing is published.
+    pub(super) fn unavailable(&self) -> bool {
+        self.feed.as_ref().is_some_and(|f| {
+            let snapshot = f.current().0;
+            snapshot.generation == 0 || snapshot.lists_problem.is_some()
+        })
     }
 
     /// Changes when the lists do: what waits to be sent must then be judged again.

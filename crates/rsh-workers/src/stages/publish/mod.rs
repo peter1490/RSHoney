@@ -1144,6 +1144,10 @@ impl Stage for Publish {
             );
         }
         self.settle(cx);
+        cx.gauge(
+            "console_lists_unavailable",
+            f64::from(u8::from(self.screen.unavailable())),
+        );
         cx.gauge("dead_letters", self.shared.dead.len() as f64);
         if let Some(l) = &self.shared.file_log {
             cx.gauge("delivery_log_write_errors", l.write_errors() as f64);
