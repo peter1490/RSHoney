@@ -148,6 +148,10 @@ impl PreparedEvent {
     }
 }
 
+/// What a delete fails with when the set of references it was sent with is not there, or not
+/// whole.
+pub(crate) const NOT_WHOLE: &str = "rshoney: the set of references is not whole";
+
 /// An event that could not be stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectedEvent {
@@ -353,7 +357,8 @@ pub trait EventStore: Send + Sync + 'static {
         Box::pin(async { no_retention() })
     }
 
-    /// Replaces the set `scope` by `references`.
+    /// Replaces the set `scope` by `references`. A delete that spares a scope takes nothing
+    /// unless the set written last for it is whole when the delete runs.
     fn set_references<'a>(
         &'a self,
         _scope: &'a RefScope,
@@ -410,6 +415,12 @@ pub trait EventStore: Send + Sync + 'static {
         _req: &'a DeleteRequest,
         _spare: &'a Spare,
     ) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// Why a delete under way removes nothing and never will: the set of references it was sent
+    /// with is gone or not whole. `None` when no delete is in that state.
+    fn delete_refusal<'a>(&'a self) -> BoxFuture<'a, StoreResult<Option<String>>> {
         Box::pin(async { no_retention() })
     }
 

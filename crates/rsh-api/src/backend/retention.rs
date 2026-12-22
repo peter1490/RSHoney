@@ -384,6 +384,8 @@ enum Waited {
     TooLong,
     /// Stopped to let a protection through.
     GaveWay,
+    /// Stopped because it would never run: the references it was sent with are not whole.
+    Refused(String),
 }
 
 /// Asked before each delete of a page of captures.
@@ -1105,6 +1107,14 @@ impl StoreRetention {
             drop(lock);
             match waited {
                 Waited::GaveWay => {}
+                Waited::Refused(why) => {
+                    record.more = true;
+                    problems.push(format!(
+                        "a delete of {} was refused and was stopped: {why}",
+                        class.name()
+                    ));
+                    return Ok(PassEnd::Done);
+                }
                 Waited::TooLong => {
                     record.more = true;
                     problems.push(format!(
@@ -1139,7 +1149,9 @@ impl StoreRetention {
             if asked.is_none() && self.is_wanted().await {
                 asked = Some(Instant::now());
             }
-            let why = if asked.is_some_and(|a| a.elapsed() >= limits.yield_after) {
+            let why = if let Ok(Some(refused)) = self.events.delete_refusal().await {
+                Waited::Refused(refused)
+            } else if asked.is_some_and(|a| a.elapsed() >= limits.yield_after) {
                 Waited::GaveWay
             } else if started.elapsed() >= limits.step {
                 Waited::TooLong

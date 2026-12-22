@@ -181,6 +181,14 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   delete whose mark is older spares. Sets go in request bodies, so their size is not limited by
   URL or form fields. A new set is written before the old one is removed. Entries of
   `protected` are removed after 24 hours.
+- **A delete takes nothing unless its set is whole.** A set ends with a seal, a row with its
+  size. The condition of a delete names the set written last when it was sent, and each of its
+  looks at the table fails the statement (`throwIf`) unless that look finds all of the set. So
+  an emptied or partly emptied table stops the delete instead of letting it take everything.
+  A failed mutation stays unfinished: `delete_refusal` says so, and whoever waits stops it. A
+  statement is not sent at all when there is no seal, and counts fail the same way. Rows of
+  `protected` lost on their own are not noticed: they only cover a delete already on its way
+  when a case was recorded.
 - **A delete is one mutation on one day partition** (`ALTER TABLE .. DELETE IN PARTITION ID`,
   `mutations_sync = 0`). `pending_deletes` counts what can still remove a row of the events
   table, whoever sent it: the unfinished delete mutations (`system.mutations`) and, when there

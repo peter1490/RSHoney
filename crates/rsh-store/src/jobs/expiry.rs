@@ -117,26 +117,31 @@ impl CaptureWalk {
     }
 }
 
-/// Waits until no delete of events can remove a row any more; after `limit`, stops those left,
-/// waits for what they were doing and says so.
+/// Waits until no delete of events can remove a row any more. One that is refused, or any left
+/// after `limit`, is stopped, what it was doing is waited for, and the answer says so.
 async fn finished(events: &dyn EventStore, limit: Duration) -> StoreResult<()> {
     let deadline = tokio::time::Instant::now() + limit;
     let mut pause = Duration::from_millis(20);
-    let mut stopped = false;
+    let mut stopped = None;
     while events.pending_deletes().await? > 0 {
-        if !stopped && tokio::time::Instant::now() >= deadline {
-            events.cancel_deletes().await?;
-            stopped = true;
+        if stopped.is_none() {
+            let why = match events.delete_refusal().await? {
+                Some(why) => Some(format!("a delete was refused and was stopped: {why}")),
+                None => (tokio::time::Instant::now() >= deadline)
+                    .then(|| format!("a delete did not finish within {limit:?} and was stopped")),
+            };
+            if why.is_some() {
+                events.cancel_deletes().await?;
+                stopped = why;
+            }
         }
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(Duration::from_millis(500));
     }
-    if stopped {
-        return Err(StoreError::Unavailable(format!(
-            "a delete did not finish within {limit:?} and was stopped"
-        )));
+    match stopped {
+        Some(why) => Err(StoreError::Unavailable(why)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn credential() -> Filter {

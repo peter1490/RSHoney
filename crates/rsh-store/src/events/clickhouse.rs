@@ -19,6 +19,7 @@ use serde_json::Value as Json;
 
 use crate::config::{ClickHouseConfig, QueryLimits};
 use crate::error::{StoreError, StoreResult};
+use crate::events::NOT_WHOLE;
 use crate::events::columns::{ColumnRef, canonical_ip, ip_to_v6};
 use crate::events::expiry::{REFERENCE_KINDS, RefMark, RefScope, References, Spare};
 use crate::events::query::{
@@ -62,6 +63,13 @@ pub struct ClickHouseEventStore {
     references_ready: AtomicBool,
 }
 
+/// The set a delete was sent with: when it was written, and how many rows it has with its seal.
+#[derive(Clone, Copy)]
+struct Seal {
+    generation: u64,
+    rows: u64,
+}
+
 /// What a set of references looked like when it was written.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Written {
@@ -93,6 +101,8 @@ const PROTECTED_KEPT_MICROS: u64 = 24 * 3_600 * 1_000_000;
 const REFERENCES_PER_INSERT: usize = 20_000;
 /// The scope of what was protected beside the sets.
 const PROTECTED: &str = "protected";
+/// The kind of the row written after a set: its value is how many references the set has.
+const SEAL: &str = "seal";
 /// The pause between the two looks that must both find no delete. It is for a part a delete
 /// has been given and whose task is not listed yet, and is far longer than that takes: the
 /// server gives a part to a mutation only when a thread is free for it (20 free slots of the
@@ -678,6 +688,48 @@ impl ClickHouseEventStore {
         Ok(())
     }
 
+    /// Says that the set of `scope` dated `generation` has `count` references.
+    async fn insert_seal(&self, scope: &str, count: u64, generation: u64) -> StoreResult<()> {
+        let mut b = Builder::new();
+        let scope = b.string(scope);
+        let kind = b.string(SEAL);
+        let value = b.string(&count.to_string());
+        let generation = b.param("UInt64", generation.to_string());
+        let sql = b.finish(format!(
+            "INSERT INTO {} (`scope`, `kind`, `value`, `generation`) \
+             VALUES ({scope}, {kind}, {value}, {generation})",
+            self.references()
+        ));
+        let settings = vec![
+            ("insert_deduplicate", "0".into()),
+            ("async_insert", "0".into()),
+        ];
+        self.execute(&sql, settings, "references").await
+    }
+
+    /// The set of `scope` written last, as its seal describes it.
+    async fn seal(&self, scope: &str) -> StoreResult<Seal> {
+        let mut b = Builder::new();
+        let name = b.string(scope);
+        let kind = b.string(SEAL);
+        let sql = b.finish(format!(
+            "SELECT `generation`, `value` FROM {} WHERE `scope` = {name} AND `kind` = {kind} \
+             ORDER BY `generation` DESC LIMIT 1",
+            self.references()
+        ));
+        let rows = self.select(&sql, &self.cfg.limits, 1, "references").await?;
+        let of = |i: usize| rows.first().and_then(|r| r.get(i)).and_then(json_u64);
+        match (of(0), of(1)) {
+            (Some(generation), Some(count)) => Ok(Seal {
+                generation,
+                rows: count.saturating_add(1),
+            }),
+            _ => Err(StoreError::Unavailable(format!(
+                "{NOT_WHOLE}: nothing says what the set of {scope} holds"
+            ))),
+        }
+    }
+
     /// Removes the references of `scope` dated before `before`.
     async fn delete_references(&self, scope: &str, before: u64) -> StoreResult<()> {
         let mut b = Builder::new();
@@ -716,17 +768,19 @@ impl ClickHouseEventStore {
         if !unchanged {
             let now = self.server_order().await?;
             self.insert_references(&name, references, Some(now)).await?;
+            let count = u64::try_from(references.len()).unwrap_or(u64::MAX);
+            // Written last: a set without its seal is not one a delete is sent with.
+            self.insert_seal(&name, count, now).await?;
             // The new set is in place before the old one goes: never a moment with neither.
             if rows > 0 {
                 self.delete_references(&name, now).await?;
             }
-            let count = u64::try_from(references.len()).unwrap_or(u64::MAX);
             written.insert(
                 name,
                 Written {
                     digest,
-                    rows: count,
-                    generation: if count == 0 { 0 } else { now },
+                    rows: count.saturating_add(1),
+                    generation: now,
                 },
             );
         }
@@ -749,20 +803,29 @@ impl ClickHouseEventStore {
         Ok(())
     }
 
-    /// The condition under which `spare` names a row in none of the four ways.
-    fn sparing(&self, b: &mut Builder, spare: &Spare) -> String {
+    /// The condition under which `spare` names a row in none of the four ways. It is read when
+    /// the statement runs, not when it is sent, and it fails, taking nothing, unless the set
+    /// of `seal` is then whole. Each look at the references checks what itself has read, so
+    /// nothing can go between the check and the read. The row added to what is read makes the
+    /// check run when the table is empty, whatever the server's settings.
+    fn sparing(&self, b: &mut Builder, spare: &Spare, seal: Seal) -> String {
         let scope = b.string(&spare.scope.name());
         let protected = b.string(PROTECTED);
         let since = b.param("UInt64", spare.since.0.to_string());
+        let generation = b.param("UInt64", seal.generation.to_string());
+        let rows = seal.rows;
         let conditions: Vec<String> = REFERENCE_KINDS
             .iter()
             .map(|(kind, column)| {
                 let kind = b.string(kind);
                 let column = ident(column);
                 format!(
-                    "(isNull({column}) OR {column} NOT IN (SELECT `value` FROM {} WHERE \
-                     `kind` = {kind} AND (`scope` = {scope} OR (`scope` = {protected} AND \
-                     `generation` > {since}))))",
+                    "(isNull({column}) OR {column} NOT IN (SELECT arrayJoin(groupArrayIf(`value`, \
+                     `kind` = {kind} AND (`scope` = {scope} OR `generation` > {since}))) FROM \
+                     (SELECT `scope`, `kind`, `value`, `generation` FROM {} WHERE `scope` = \
+                     {scope} OR `scope` = {protected} UNION ALL SELECT '', '', '', 0) \
+                     HAVING throwIf(countIf(`scope` = {scope} AND `generation` = {generation}) != \
+                     {rows}, '{NOT_WHOLE}') = 0))",
                     self.references()
                 )
             })
@@ -771,13 +834,19 @@ impl ClickHouseEventStore {
     }
 
     /// `WHERE` of the rows of `req` that `spare` does not name.
-    fn taken(&self, b: &mut Builder, req: &DeleteRequest, spare: &Spare) -> StoreResult<String> {
+    fn taken(
+        &self,
+        b: &mut Builder,
+        req: &DeleteRequest,
+        spare: &Spare,
+        seal: Seal,
+    ) -> StoreResult<String> {
         req.range.validate(u32::MAX / 86_400)?;
         let filter = query::validate_filter(&req.filter, &self.cfg.limits)?;
         let from = b.ts(req.range.from);
         let to = b.ts(req.range.to);
         let matching = sql::filter_expr(b, &filter);
-        let sparing = self.sparing(b, spare);
+        let sparing = self.sparing(b, spare, seal);
         Ok(format!(
             "`timestamp` >= {from} AND `timestamp` < {to} AND {matching} AND {sparing}"
         ))
@@ -785,8 +854,9 @@ impl ClickHouseEventStore {
 
     async fn count_taken(&self, req: &DeleteRequest, spare: &Spare) -> StoreResult<u64> {
         self.ensure_references().await?;
+        let seal = self.seal(&spare.scope.name()).await?;
         let mut b = Builder::new();
-        let wh = self.taken(&mut b, req, spare)?;
+        let wh = self.taken(&mut b, req, spare, seal)?;
         let final_ = if self.final_() { " FINAL" } else { "" };
         let sql = b.finish(format!(
             "SELECT count() FROM {}{final_} WHERE {wh}",
@@ -806,8 +876,9 @@ impl ClickHouseEventStore {
         max: usize,
     ) -> StoreResult<Vec<Timestamp>> {
         self.ensure_references().await?;
+        let seal = self.seal(&spare.scope.name()).await?;
         let mut b = Builder::new();
-        let wh = self.taken(&mut b, req, spare)?;
+        let wh = self.taken(&mut b, req, spare, seal)?;
         let limit = b.param("UInt64", max.to_string());
         let sql = b.finish(format!(
             "SELECT intDiv(toUnixTimestamp(`timestamp`), 86400) * 86400 AS `day` FROM {} \
@@ -837,8 +908,9 @@ impl ClickHouseEventStore {
         day: Timestamp,
     ) -> StoreResult<()> {
         self.ensure_references().await?;
+        let seal = self.seal(&spare.scope.name()).await?;
         let mut b = Builder::new();
-        let wh = self.taken(&mut b, req, spare)?;
+        let wh = self.taken(&mut b, req, spare, seal)?;
         // The events table is partitioned by day.
         let date = day.as_offset_date_time().date();
         let partition = format!(
@@ -866,8 +938,9 @@ impl ClickHouseEventStore {
         if n == 0 {
             return Ok(0);
         }
+        let seal = self.seal(&spare.scope.name()).await?;
         let mut b = Builder::new();
-        let wh = self.taken(&mut b, req, spare)?;
+        let wh = self.taken(&mut b, req, spare, seal)?;
         let sql = b.finish(format!(
             "ALTER TABLE {} DELETE WHERE {wh}",
             ident(self.table())
@@ -918,6 +991,22 @@ impl ClickHouseEventStore {
         }
         tokio::time::sleep(UNLISTED_PAUSE).await;
         self.deletes_seen().await
+    }
+
+    /// Why a delete under way takes nothing: the set it was sent with is not whole.
+    async fn refused_delete(&self) -> StoreResult<Option<String>> {
+        let mut b = Builder::new();
+        let name = b.string(self.table());
+        let marker = b.string(NOT_WHOLE);
+        let sql = b.finish(format!(
+            "SELECT count() FROM system.mutations WHERE `database` = currentDatabase() \
+             AND `table` = {name} AND NOT `is_done` AND {DELETING} \
+             AND position(`latest_fail_reason`, {marker}) > 0"
+        ));
+        let rows = self
+            .select(&sql, &self.cfg.limits, 1, "refused_deletes")
+            .await?;
+        Ok((first_count(&rows) > 0).then(|| NOT_WHOLE.to_owned()))
     }
 
     async fn kill_deletes(&self) -> StoreResult<()> {
@@ -1358,6 +1447,10 @@ impl EventStore for ClickHouseEventStore {
 
     fn pending_deletes<'a>(&'a self) -> BoxFuture<'a, StoreResult<u64>> {
         Box::pin(self.unfinished_deletes())
+    }
+
+    fn delete_refusal<'a>(&'a self) -> BoxFuture<'a, StoreResult<Option<String>>> {
+        Box::pin(self.refused_delete())
     }
 
     fn cancel_deletes<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {

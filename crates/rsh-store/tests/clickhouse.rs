@@ -1177,6 +1177,61 @@ async fn retention_delete_steps(c: &Container) -> R<()> {
         return Err(format!("{left} rows left after the stopped delete"));
     }
 
+    // A delete whose set is not whole when it runs takes nothing: emptied, or one row short.
+    let refs = "rsh.events_step_refs";
+    for damage in [
+        format!("TRUNCATE TABLE {refs}"),
+        format!("ALTER TABLE {refs} DELETE WHERE value = 'step-7' SETTINGS mutations_sync = 2"),
+        format!("ALTER TABLE {refs} DELETE WHERE kind = 'seal' SETTINGS mutations_sync = 2"),
+    ] {
+        store
+            .set_references(&RefScope::Retention, &referred)
+            .await
+            .map_err(err("references"))?;
+        let spare = Spare {
+            scope: RefScope::Retention,
+            since: store.reference_mark().await.map_err(err("mark"))?,
+        };
+        client(c, "SYSTEM STOP MERGES rsh.events_step")?;
+        store
+            .start_delete(&request, &spare, day)
+            .await
+            .map_err(err("start"))?;
+        if store
+            .delete_refusal()
+            .await
+            .map_err(err("refusal"))?
+            .is_some()
+        {
+            return Err("refused before it ran".into());
+        }
+        client(c, &damage)?;
+        client(c, "SYSTEM START MERGES rsh.events_step")?;
+        let mut refused = None;
+        for _ in 0..100 {
+            refused = store.delete_refusal().await.map_err(err("refusal"))?;
+            if refused.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let left = client(c, "SELECT count() FROM rsh.events_step FINAL")?;
+        store.cancel_deletes().await.map_err(err("cancel"))?;
+        until_no_delete(&store).await?;
+        if refused.is_none() || left != "20100" {
+            return Err(format!("{damage}: refusal {refused:?}, {left} rows left"));
+        }
+    }
+    // Sent with no set at all: it is not sent.
+    client(c, &format!("TRUNCATE TABLE {refs}"))?;
+    let spare = Spare {
+        scope: RefScope::Retention,
+        since: store.reference_mark().await.map_err(err("mark"))?,
+    };
+    if store.start_delete(&request, &spare, day).await.is_ok() {
+        return Err("sent with no set of references".into());
+    }
+
     // A count writes its own set: what a delete under way reads stays.
     store
         .set_references(&RefScope::Retention, &referred)
@@ -1196,7 +1251,7 @@ async fn retention_delete_steps(c: &Container) -> R<()> {
         .map_err(err("count"))?;
     let kept = client(
         c,
-        "SELECT count() FROM rsh.events_step_refs WHERE scope = 'retention'",
+        "SELECT count() FROM rsh.events_step_refs WHERE scope = 'retention' AND kind != 'seal'",
     )?;
     if all != 20_100 || kept != "20000" {
         return Err(format!("preview {all}, retention references {kept}"));

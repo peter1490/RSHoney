@@ -1615,6 +1615,26 @@ async fn clickhouse_loses_nothing_held_to_an_old_rule_or_a_delete_under_way() {
     assert!(gone, "{} events left", w.events().await);
     assert_eq!(record.events_deleted, 1, "{record:?}");
 
+    // The references are emptied, or lose a row, while a delete waits: it takes nothing, and
+    // the pass says so.
+    for damage in [
+        "TRUNCATE TABLE rsh.events_refs",
+        "ALTER TABLE rsh.events_refs DELETE WHERE kind = 'session' SETTINGS mutations_sync = 2",
+    ] {
+        w.event(400, "expired later").await;
+        let before = w.events().await;
+        w.env.advance(Duration::from_secs(901));
+        sql("SYSTEM STOP MERGES rsh.events");
+        let pass = w.spawn_pass();
+        w.until_pending().await;
+        sql(damage);
+        sql("SYSTEM START MERGES rsh.events");
+        let record = pass.await.unwrap().unwrap();
+        let said = record.problems.iter().any(|p| p.contains("not whole"));
+        assert!(said, "{damage}: {record:?}");
+        assert_eq!(w.events().await, before, "{damage}");
+    }
+
     // The events store stops answering: a hold is refused and nothing is recorded.
     w.retention.set_limits(RetentionLimits {
         protect_within: Duration::from_secs(2),
@@ -2050,6 +2070,10 @@ impl World {
         self.doubles().events.stall_deletes(on);
     }
 
+    fn lose_references(&self) {
+        self.doubles().events.lose_references();
+    }
+
     async fn pending(&self) -> u64 {
         self.backend.events().pending_deletes().await.unwrap()
     }
@@ -2209,6 +2233,38 @@ async fn a_step_that_does_not_finish_is_stopped_and_confirmed_gone() {
     assert_eq!(w.events().await, 1);
     let case = case_with(&w, &[]).await;
     w.hold(&case).await;
+}
+
+/// A delete whose set of references is gone when it runs takes nothing, and the pass says so.
+#[tokio::test]
+async fn a_delete_whose_references_are_gone_is_stopped_and_reported() {
+    let w = world().await;
+    w.retention.set_limits(quick());
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(398, "evidence", session).await;
+    w.event(398, "expired").await;
+    case_with(&w, &[("alert", &w.alert(session).await)]).await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.stall(true);
+    let pass = w.spawn_pass();
+    w.until_pending().await;
+
+    w.lose_references();
+    w.stall(false);
+    let record = pass.await.unwrap().unwrap();
+    assert!(
+        record.problems.iter().any(|p| p.contains("not whole")),
+        "{record:?}"
+    );
+    assert!(record.more, "{record:?}");
+    assert_eq!((record.events_deleted, w.events().await), (0, 2));
+    assert_eq!(w.pending().await, 0);
+    // The next pass writes the set again and takes what is due, and only that.
+    w.env.advance(EVERY);
+    let record = w.pass(&lease).await.unwrap();
+    assert!(record.problems.is_empty(), "{record:?}");
+    assert_eq!((record.events_deleted, w.events().await), (1, 1));
 }
 
 /// Finding 10: the lease of a process that died holding the rules blocks for about a minute.

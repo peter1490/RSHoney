@@ -29,7 +29,8 @@ use crate::events::rollup::{
     validate_rollup,
 };
 use crate::events::{
-    DeleteRequest, EventBatch, EventStore, EventStream, Filter, InsertReport, require_whole_days,
+    DeleteRequest, EventBatch, EventStore, EventStream, Filter, InsertReport, NOT_WHOLE,
+    require_whole_days,
 };
 use crate::health::{HealthReport, SchemaVersion};
 use crate::observer::Backend;
@@ -133,9 +134,25 @@ impl MemoryEventStore {
             }
         };
         for (req, spare, day) in waiting {
-            // What was accepted when it was sent is accepted now.
-            let _ = self.delete_day(&req, &spare, day);
+            // What was accepted when it was sent is accepted now. One whose set is gone takes
+            // nothing and stays under way, as a delete that fails does.
+            if self.delete_day(&req, &spare, day).is_err() && !self.holds_set(&spare) {
+                self.sent.lock().waiting.push((req, spare, day));
+            }
         }
+    }
+
+    /// Loses every set of references, as a truncated table would.
+    pub fn lose_references(&self) {
+        self.references.write().sets.clear();
+    }
+
+    /// Whether the set `spare` reads is there.
+    fn holds_set(&self, spare: &Spare) -> bool {
+        self.references
+            .read()
+            .sets
+            .contains_key(&spare.scope.name())
     }
 
     /// Whether `row` is named by what `spare` reads.
@@ -164,6 +181,12 @@ impl MemoryEventStore {
     fn due(&self, req: &DeleteRequest, spare: &Spare) -> StoreResult<Vec<(Timestamp, String)>> {
         req.range.validate(u32::MAX / 86_400)?;
         let filter = query::validate_filter(&req.filter, &self.limits)?;
+        if !self.holds_set(spare) {
+            return Err(StoreError::Unavailable(format!(
+                "{NOT_WHOLE}: there is no set of {}",
+                spare.scope.name()
+            )));
+        }
         let refs = self.references.read();
         Ok(self
             .inner
@@ -802,6 +825,14 @@ impl EventStore for MemoryEventStore {
                 sessions.pop_last();
             }
             Ok((sessions.into_iter().collect(), more))
+        })
+    }
+
+    fn delete_refusal<'a>(&'a self) -> BoxFuture<'a, StoreResult<Option<String>>> {
+        Box::pin(async move {
+            // Once deletes are no longer held, only refused ones are left.
+            let sent = self.sent.lock();
+            Ok((!sent.stalled && !sent.waiting.is_empty()).then(|| NOT_WHOLE.to_owned()))
         })
     }
 

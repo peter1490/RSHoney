@@ -259,7 +259,9 @@ because it deletes data; turn it on in one deployment only.
   until ClickHouse has nothing under way, and releases. It stops the delete (`KILL MUTATION`)
   after 10 minutes, or 2 seconds after a protection asks for the lock, and then still waits for
   the work the delete had started: a killed delete goes on for a moment and commits. If the
-  settings changed since the pass began, the pass stops and the next one starts over.
+  settings changed since the pass began, the pass stops and the next one starts over. If the
+  set of references the delete was sent with is no longer whole when it runs, it takes nothing:
+  the pass stops it, says so among its problems, and the next pass writes the set again.
 - **Protection before the answer.** Attaching an item, opening a case from a session, linking an
   alert, reopening (by hand or by the case tool) and holding take the rules lock, remove any rule
   that deletes by itself, wait for or stop every delete of events under way whoever sent it (a
