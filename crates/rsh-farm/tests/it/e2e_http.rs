@@ -182,6 +182,44 @@ async fn tls_http2_serves_the_profile() {
     farm.stop().await;
 }
 
+/// A `Basic` credential written with a tab after the scheme over HTTP/2: neither the engine
+/// nor the profile reads it, and its password still goes in a credential event only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_http2_basic_after_a_tab_is_a_credential() {
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    let tls = tls_connect(farm.https_addr(), &[b"h2"]).await;
+    let (client, conn) = h2::client::handshake(tls)
+        .await
+        .unwrap_or_else(|e| panic!("h2 handshake: {e}"));
+    let driver = tokio::spawn(conn);
+    let mut client = client.ready().await.unwrap_or_else(|e| panic!("{e}"));
+    // "tab:Atk-H2-Tab"
+    let basic = "dGFiOkF0ay1IMi1UYWI=";
+    let req = http::Request::builder()
+        .method("GET")
+        .uri(format!("https://{HOST}/favicon.ico"))
+        .header("authorization", format!("Basic\t{basic}"))
+        .body(())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (resp, _) = client
+        .send_request(req, true)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let _ = resp.await.unwrap_or_else(|e| panic!("{e}"));
+    drop(client);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), driver).await;
+    let events = farm.wait_summaries(1).await;
+    farm.stop().await;
+    let reporting = of_dataset(&events, "rshoney.credential")
+        .iter()
+        .filter(|c| c.to_string().contains("Atk-H2-Tab"))
+        .count();
+    assert_eq!(reporting, 1, "{events:?}");
+    for e in of_dataset(&events, "rshoney.http") {
+        let e = e.to_string();
+        assert!(!e.contains(basic) && !e.contains("Atk-H2-Tab"), "{e}");
+    }
+}
+
 /// Runs curl (blocking) and returns (exit code, stdout, stderr).
 async fn curl(args: Vec<String>) -> Option<(i32, Vec<u8>, String)> {
     let bin = find_tool("curl")?;

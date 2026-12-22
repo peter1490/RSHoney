@@ -1375,6 +1375,19 @@ mod tests {
     }
 
     #[test]
+    fn a_persona_password_is_cut_from_an_excerpt_in_utf_16_too() {
+        let password = "Utf16-Persona-47";
+        register(password);
+        let wide: Vec<u8> = password.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let excerpt = [b"\x01\x02", wide.as_slice(), b"\x03"].concat();
+        for max in [excerpt.len(), 12] {
+            let shown = cut_hex(&excerpt, max);
+            assert!(!shown.contains(&hex::encode(&wide[..8])), "{shown}");
+            assert!(shown.starts_with("0102"), "{shown}");
+        }
+    }
+
+    #[test]
     fn an_engine_cut_is_trimmed() {
         register("Trim-Me-Too-18");
         let cut = [b"x".repeat(56), b"Trim-Me-".to_vec()].concat();
