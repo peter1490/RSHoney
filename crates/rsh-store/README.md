@@ -146,15 +146,20 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   volume needs a storage policy. `apply_retention` changes the TTL of existing tables and
   `retention_drift` reads them back (`system.tables`, the TTL clause parsed, since column
   comments may hold the word). `delete_events = false` keeps the events table without a delete
-  rule (a legal hold); `ensure_schema` puts the configuration's periods back.
+  rule (evidence of a case). The DDL sets no delete rule, and `ensure_schema` never adds one:
+  a new table deletes nothing until `apply_retention`, an existing one keeps what it has.
+  `remove_delete_rules` takes them off (move rules stay); `count_matching` counts what a delete
+  would remove, over any range.
 - **Parts keep their own expiry.** A stored part records when it expires, so a new TTL does not
   protect rows already written until `ALTER TABLE .. MATERIALIZE TTL` has recalculated them
   (`materialize_ttl_recalculate_only = 1`). `apply_retention` runs it when a rule changed or parts
   are stale. `retention_drift` answers a `RetentionDrift`: `rules` (the definition differs, or a
   TTL mutation fails) and `pending` (a mutation runs, or parts in `system.parts` still carry old
-  periods). Only an empty `pending` means the rows themselves are protected. Between the
-  `MODIFY TTL` and the end of the mutation, a background TTL merge could still drop rows under the
-  old period.
+  periods). Only an empty `pending` means the rows themselves are protected. A TTL change runs
+  between `SYSTEM STOP TTL MERGES` and `START` (the recalculation is waited for, 30 s at most),
+  so no background merge drops rows under the old period meanwhile; the merges are started
+  again after a failure too, and by `ensure_schema` and `resume_expiry`. The user needs the
+  `SYSTEM TTL MERGES` privilege.
 - **Ingest.** A bounded queue (back-pressure: `submit` waits, `try_submit` fails). Batches are
   cut by rows, bytes or linger time. Inserts are idempotent: each batch carries a token
   (`insert_deduplication_token`) and the key collapses duplicates. Transient errors retry with
@@ -255,17 +260,20 @@ These are the interpretations, and they are assumptions:
   older than the credential period.
 - `aggregates_days` defaults to 1825 days, because the document says "aggregated" without a
   period.
-- A case keeps its evidence while it is open, while it is on legal hold, and while its
-  `retain_until` is still to come ("life of the case plus the legal period"). The plan names no
-  legal period, so nothing sets `retain_until`: after closure only a hold keeps evidence.
+- One rule for every delete, in the `jobs` module header: older than the stored period,
+  retention applied, and referred to by no case that is open, on legal hold or inside its legal
+  period. A closed case is inside it until `retain_until`, or with none set until `closed_at` +
+  `case_legal_days` (default 395: an assumption, the plan names no legal period).
   `expire_credentials` and `downsample` spare the events such cases refer to (event ids, content
-  keys, session ids, the sessions of attached alerts, and events about an attached file digest)
-  and the credential rows of those sessions.
+  keys, session ids, the sessions of attached alerts and of alerts whose `case_id` is the case,
+  and events about an attached file digest) and the credential rows of those sessions.
+  `expiry_preview` counts what the three jobs would delete now.
 - Sessions, visits, findings, source links and alerts rows have no period and are not expired;
   the audit log is never deleted.
 - Captures are deleted after `captures_days` unless flagged, under a legal hold (state flag
-  or object lock), referenced by any case item (digest, object, session, or a session of an
-  attached alert) or above `low` severity.
+  or object lock), referenced by any case, however old (digest, object, session, or a session of
+  an alert of the case) or above `low` severity. `keep_case_objects` takes the expiry tag off
+  such files, since a bucket rule cannot see cases; `set_case_legal_hold` marks them.
 - Erasure deletes events whose source falls in the network, the `_source_daily` and
   `_session_daily` rows of the network (by address range in ClickHouse, else by the
   addresses found), objects (every version), records and honeytoken trips, the pipeline and
@@ -290,6 +298,9 @@ These are the interpretations, and they are assumptions:
 ## Verified against real systems (in throwaway containers, same images as compose.yaml)
 - **ClickHouse 26.8.**
   - The init SQL applies twice.
+  - `retention_holds_and_migrations`: a new table has no TTL; `ensure_schema` during a hold
+    leaves every row; `remove_delete_rules` protects rows that already carried a date; a TTL
+    change stops the merges and starts them again after a refused change.
   - Schema, health, and wrong credentials → `Forbidden`.
   - Retention changed on an existing schema, both ways, and lengthened on rows already stored
     (`retention_lengthened`: without the recalculation the parts keep the old date).
@@ -342,8 +353,8 @@ These are the interpretations, and they are assumptions:
   - Wrong secret → `Forbidden`.
 
 Not verified: AWS S3 itself (SSE-KMS, object-lock compliance mode, lifecycle transitions),
-ClickHouse cold-volume moves (they need a storage policy), and the ClickHouse TTL firing (the
-test window is shorter than the merge interval).
+ClickHouse cold-volume moves (they need a storage policy). The TTL firing by itself is seen
+only as a result of `MATERIALIZE TTL` (the test window is shorter than the merge interval).
 
 ## Known gaps
 - The ClickHouse test container is capped at 1 GB and uses a test-only memory ratio override
