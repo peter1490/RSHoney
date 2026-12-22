@@ -1496,6 +1496,51 @@ async fn a_route_with_forms_answers_those_forms_and_no_other() {
     }
 }
 
+// --- Persona facts in conditions ---------------------------------------------------------------
+
+#[tokio::test]
+async fn a_field_condition_compares_with_persona_facts() {
+    // The answer of an account the decoy has: whatever the decoy's name for it.
+    let route = replace_in(
+        "routes/webserver.yaml",
+        "routes:\n",
+        "routes:\n  - id: known-account\n    layer: webserver\n    match: { exact: { method: POST, target: /who } }\n    priority: 5\n    when: { field: { from: form, name: user, fact: [product.ssh_version, host.name] } }\n    response:\n      status: HTTP/1.1 200 OK\n      headers:\n        - [Content-Length, \"0\"]\n",
+    );
+    let bundle = load_edited(&[("routes/webserver.yaml", Some(&route))]);
+    let h = Harness::build(bundle.clone(), &[], 1);
+    let asked = |body: &'static str| {
+        let mut r = get("/who").with_header("Content-Type", "application/x-www-form-urlencoded");
+        r.method = Bytes::from_static(b"POST");
+        r.body = Bytes::from_static(body.as_bytes());
+        r
+    };
+    for known in ["user=gw-edge-01", "user=4.2", "user=gw%2Dedge%2D01&pwd=x"] {
+        let o = h.answer(&asked(known)).await;
+        assert_eq!(o.annotations.route_id, "known-account", "{known}");
+    }
+    for unknown in ["user=GW-EDGE-01", "user=root", "user=", "pwd=gw-edge-01"] {
+        let o = h.send(&asked(unknown)).await;
+        miss(&o);
+    }
+    // A decoy without the fact is refused, like for a template that reads it.
+    let env: Arc<dyn Env> = Arc::new(TestEnv::new(T0, 1));
+    let deps = RuntimeDeps::new(env.clone(), Arc::new(MemoryStateStore::new(env, 100)));
+    let mut f = facts();
+    f["host"] = serde_json::json!({ "boot_time": "2026-02-27T08:00:00Z" });
+    let cfg = DecoyConfig {
+        decoy_id: "d".into(),
+        facts: f,
+        enabled_packs: vec![],
+        state_ttls: Default::default(),
+    };
+    match Runtime::new(bundle, cfg, deps) {
+        Err(InstantiateError::MissingFacts(list)) => {
+            assert!(list.iter().any(|(p, _)| p == "host.name"), "{list:?}");
+        }
+        other => panic!("expected missing facts, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn the_degraded_answer_to_a_head_has_no_body() {
     let h = Harness::new(&[]);

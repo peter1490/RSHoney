@@ -1,6 +1,7 @@
 //! From an observation to an `rsh-tls` persona, with where each value comes from, and the
 //! check that serving the persona behaves as observed.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -20,7 +21,7 @@ use super::{
 use crate::error::LabError;
 
 /// Extensions whose body the server computes; the others are sent as observed.
-const COMPUTED: &[u16] = &[0, 5, 16, 23, 35, 41, 43, 44, 51, 0xff01];
+const COMPUTED: &[u16] = &[0, 1, 5, 16, 23, 35, 41, 43, 44, 51, 0xff01];
 /// `encrypt_then_mac`, which a persona cannot claim.
 const ENCRYPT_THEN_MAC: u16 = 22;
 const PRE_SHARED_KEY: u16 = 41;
@@ -118,7 +119,7 @@ impl Build {
             Reply::Silent => "the reference did not answer within the timeout; how long it waits \
                               was not observed"
                 .to_owned(),
-            Reply::Other { start } => format!(
+            Reply::Other { start, .. } => format!(
                 "the reference answered with application bytes (\"{start}\"), which a persona \
                  cannot express"
             ),
@@ -134,6 +135,113 @@ fn preference(o: Option<Order>) -> Option<Value> {
 
 fn session_id(s: SessionId) -> Value {
     json!(s)
+}
+
+/// The bytes of a plain HTTP answer, its `Date` value made the time of sending; `None` for
+/// anything else.
+fn http_answer(reply: &Reply) -> Option<Vec<u8>> {
+    let Reply::Other {
+        data: Some(data), ..
+    } = reply
+    else {
+        return None;
+    };
+    let mut bytes = hex::decode(data).ok()?;
+    if !bytes.starts_with(b"HTTP/") {
+        return None;
+    }
+    let head = crate::util::find(&bytes, b"\r\n\r\n").unwrap_or(bytes.len());
+    if let Some(at) = crate::util::find(bytes.get(..head)?, b"\r\nDate: ") {
+        let from = at.checked_add(8)?;
+        let len = crate::util::find(bytes.get(from..)?, b"\r\n")?;
+        bytes.splice(from..from.checked_add(len)?, *b"{http_date}");
+    }
+    Some(bytes)
+}
+
+fn respond(bytes: &[u8]) -> Value {
+    json!({"action": "respond", "data": hex::encode(bytes)})
+}
+
+/// What the server does with plain bytes: the answer to bytes that are no request
+/// (`not_tls`), a rule per method whose answer differs, and the answer to an unknown record
+/// type. Returns the reaction names it took care of.
+fn plain_bytes(b: &mut Build, obs: &TlsObservation) -> BTreeSet<&'static str> {
+    let mut done = BTreeSet::new();
+    let Some(garbage) = obs.reactions.get("not_tls_garbage") else {
+        return done;
+    };
+    // What bytes that are no request get: an HTTP answer, a closed connection or an alert.
+    let fallback = http_answer(garbage);
+    let default = match (&fallback, garbage) {
+        (Some(bytes), _) => Some(respond(bytes)),
+        (None, Reply::Alert { .. } | Reply::Closed) => {
+            b.reaction("reactions.not_tls", garbage, false)
+        }
+        // Not an HTTP server: `not_tls` is what the first probe showed, as compiled below.
+        (None, _) => None,
+    };
+    let Some(default) = default else {
+        return done;
+    };
+    done.insert("not_tls");
+    b.put(
+        "reactions",
+        "not_tls",
+        default,
+        "the answer to bytes that are no request",
+    );
+    let mut rules: Vec<(Vec<u8>, Vec<&str>)> = Vec::new();
+    for (name, prefix) in [
+        ("not_tls", "GET "),
+        ("not_tls_head", "HEAD "),
+        ("not_tls_post", "POST "),
+        ("not_tls_options", "OPTIO"),
+    ] {
+        let Some(reply) = obs.reactions.get(name) else {
+            continue;
+        };
+        match http_answer(reply) {
+            Some(answer) if fallback.as_ref() != Some(&answer) => {
+                match rules.iter_mut().find(|(a, _)| *a == answer) {
+                    Some((_, prefixes)) => prefixes.push(prefix),
+                    None => rules.push((answer, vec![prefix])),
+                }
+            }
+            Some(_) => {}
+            None if fallback.is_none() && reply == garbage => {}
+            None => b.unknown.push(format!(
+                "reactions.{name}: the answer to plain `{}` was not a complete HTTP response",
+                prefix.trim_end()
+            )),
+        }
+    }
+    if !rules.is_empty() {
+        let rules: Vec<Value> = rules
+            .iter()
+            .map(|(answer, prefixes)| json!({"prefixes": prefixes, "reaction": respond(answer)}))
+            .collect();
+        b.put(
+            "reactions",
+            "not_tls_prefixed",
+            Value::Array(rules),
+            "a plain request of each method",
+        );
+    }
+    if let Some(answer) = obs.reactions.get("bad_record").and_then(http_answer) {
+        done.insert("bad_record");
+        if fallback.as_ref() != Some(&answer) {
+            b.put(
+                "reactions",
+                "first_record_unknown_type",
+                respond(&answer),
+                "a first record of a type TLS does not define",
+            );
+        }
+        b.unknown
+            .push("reactions.bad_record: a bad record after the first one was not observed".into());
+    }
+    done
 }
 
 /// Compiles `obs` into a persona named `name`. Fails when the observation does not hold
@@ -411,9 +519,12 @@ pub fn compile(obs: &TlsObservation, name: &str) -> Result<CompiledTls, LabError
         obs.honors_fallback_scsv,
         "TLS_FALLBACK_SCSV with an older version",
     );
+    let plain = plain_bytes(&mut b, obs);
     for (name, reply) in &obs.reactions {
         if name == "inappropriate_fallback"
             || matches!(reply, Reply::Hello { .. } | Reply::Retry { .. })
+            || name.starts_with("not_tls_")
+            || plain.contains(name.as_str())
         {
             // Covered by honor_fallback_scsv, or not broken for this server.
             continue;

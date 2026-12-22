@@ -14,7 +14,7 @@ use crate::recognise::{
     year_of,
 };
 use crate::segment::UnitMeta;
-use crate::util::{ByteString, find};
+use crate::util::{ByteString, FORM_TYPE, find, form_fields};
 
 /// One observation of a field.
 #[derive(Clone, Debug)]
@@ -55,6 +55,7 @@ pub fn sources(run: &RunView, before_step: usize) -> Vec<(String, String)> {
         out.push((format!("placeholder:{}@{}", e.expr, n), e.value.clone()));
         *n += 1;
     }
+    form_sources(run, before_step, &mut out);
     out.push(("target.host".into(), run.run.target.vhost.clone()));
     if let Some(ip) = run.target_ip() {
         out.push(("target.addr".into(), ip));
@@ -67,6 +68,59 @@ pub fn sources(run: &RunView, before_step: usize) -> Vec<(String, String)> {
         out.push(("client.port".into(), p));
     }
     out
+}
+
+/// The fields of the forms sent before `before_step` that hold something the probe drew or
+/// read from the persona, as the server reads them: `form:<name>`. A field the probe writes
+/// literally is not a source: nothing tells its echo from what the page says anyway.
+fn form_sources(run: &RunView, before_step: usize, out: &mut Vec<(String, String)>) {
+    let mut named: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for step in run.run.steps.iter().filter(|s| s.index < before_step) {
+        let Some([from, to]) = step.tx else {
+            continue;
+        };
+        let range = usize::try_from(from).unwrap_or(usize::MAX)..usize::try_from(to).unwrap_or(0);
+        let Some(sent) = run.tx.get(range.clone()) else {
+            continue;
+        };
+        let Some(head) = find(sent, b"\r\n\r\n") else {
+            continue;
+        };
+        let is_form = sent[..head].split(|&b| b == b'\n').any(|line| {
+            let line = line.to_ascii_lowercase();
+            line.strip_prefix(b"content-type:")
+                .is_some_and(|v| v.trim_ascii().starts_with(FORM_TYPE))
+        });
+        if !is_form {
+            continue;
+        }
+        let body_at = head + 4;
+        for field in form_fields(sent.get(body_at..).unwrap_or_default()) {
+            if !named.insert(field.name.clone()) {
+                continue;
+            }
+            let at = range.start + body_at + field.raw.start;
+            let end = range.start + body_at + field.raw.end;
+            let drawn = run.run.expansions.iter().any(|e| {
+                let start = usize::try_from(e.off).unwrap_or(usize::MAX);
+                let stop = start.saturating_add(usize::try_from(e.len).unwrap_or(0));
+                start < end && at < stop
+            });
+            let (Ok(name), Ok(value)) = (
+                String::from_utf8(field.name),
+                String::from_utf8(field.value),
+            ) else {
+                continue;
+            };
+            let named_well = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+            if drawn && named_well && !value.is_empty() {
+                out.push((format!("form:{name}"), value));
+            }
+        }
+    }
 }
 
 fn distinct(values: &[&[u8]]) -> usize {

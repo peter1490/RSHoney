@@ -189,7 +189,9 @@ pub fn needles(
             }
         }
         for (k, vs) in &t.facts {
-            for v in vs {
+            // The length that counts is the value's, not that of its spelling: two letters in
+            // hexadecimal are four digits, which any number may hold.
+            for v in vs.iter().filter(|v| v.len() >= min_len) {
                 for tr in [
                     Transform::Identity,
                     Transform::Lower,
@@ -297,5 +299,18 @@ mod tests {
         assert_eq!(hits[0].file, "routes/a.yaml");
         assert!(hits[0].what.contains("Upper"));
         assert!(scan(&files, &n, &["WEB-A01".into()]).is_empty());
+    }
+
+    #[test]
+    fn a_value_too_short_to_search_is_not_searched_in_another_spelling() {
+        let t = TargetDef::from_yaml(
+            "ref: r\nservices:\n  http: \"127.0.0.1:80\"\nfacts:\n  country: GB\n",
+            "r",
+        )
+        .unwrap();
+        // `4742` is `GB` in hexadecimal, and a number any file may hold.
+        let mut files = BTreeMap::new();
+        files.insert("profile.yaml".to_owned(), b"samples_us: [4742]\n".to_vec());
+        assert!(scan(&files, &needles(&[&t], &[], 4), &[]).is_empty());
     }
 }

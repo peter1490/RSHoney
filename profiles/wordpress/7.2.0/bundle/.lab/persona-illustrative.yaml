@@ -1,11 +1,13 @@
 # ILLUSTRATIVE — the persona values of reference wordpress-7.2.0, extracted from its target
 # definition. For lab replays only: a deployed decoy must use its own persona.
 admin_login: nwt_admin
+canonical_host: www.northwind-trading.example
 categories:
 - News
 - Coffee
 - Tea
 - Logistics
+domain: northwind-trading.example
 page_slugs:
 - about
 - contact

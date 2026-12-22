@@ -20,6 +20,7 @@ fn field(class: FieldClass, examples: &[&str], len: (usize, usize)) -> Field {
             .iter()
             .map(|e| crate::util::ByteString::from(*e))
             .collect(),
+        same_as: None,
     }
 }
 
@@ -689,4 +690,23 @@ async fn explanations_map_to_instance_facts_and_unclassified_is_an_error() {
         (1, 1),
     );
     assert!(run_gen(&u, "x").await.unwrap_err().contains("no idea"));
+}
+
+#[test]
+fn form_fields_are_offered_as_the_runtime_reads_them() {
+    let form = |content_type: &'static str| {
+        HttpRequestView::new("POST", "/login")
+            .with_header("Content-Type", content_type)
+            .with_body("log=abc123&pwd=a+b&log=second&wp-submit=Log+In")
+    };
+    // The first value of a name, decoded as `req.form.<n>` gives it.
+    assert_eq!(
+        form_parts(&form("application/x-www-form-urlencoded; charset=UTF-8")),
+        [
+            ("req.form.log".to_owned(), b"abc123".to_vec()),
+            ("req.form.pwd".to_owned(), b"a b".to_vec()),
+            ("req.form.wp-submit".to_owned(), b"Log In".to_vec()),
+        ]
+    );
+    assert!(form_parts(&form("text/xml")).is_empty());
 }

@@ -19,6 +19,10 @@ product:
   deployment:
     compose: lab/refs/nginx-1.28.3/compose.yaml
     service: web-b
+    # fresh_server probes (corpus format 2): restart this service's container before each run.
+    # The socat gateway accepts at once, so the settle pause is what lets the server start.
+    restart: [docker, restart, rshlab-nginx-1-28-3-web-b-1]
+    restart_settle_ms: 3000
     network: rshlab-nginx-1-28-3_lab
     internal_http: web-b:80
     internal_https: web-b:443

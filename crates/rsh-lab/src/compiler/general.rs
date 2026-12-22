@@ -299,6 +299,15 @@ fn split(members: &[usize], labels: &[String], holdout: f64) -> (Vec<usize>, Vec
     (order, held)
 }
 
+/// Whether two class rules claim the same requests and answer them differently.
+fn contradicts(a: &RouteSpec, b: &RouteSpec) -> bool {
+    matches!(a.matcher, MatchSpec::Class(_))
+        && matches!(b.matcher, MatchSpec::Class(_))
+        && a.when == b.when
+        && (a.forms.is_empty() || b.forms.is_empty() || a.forms.iter().any(|f| b.forms.contains(f)))
+        && a.response != b.response
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_family(
     kind: &str,
@@ -378,6 +387,14 @@ async fn try_family(
         .collect();
     route.forms = forms::forms_of(&trained, probes, &cfg.forms);
     report.route = route.id.clone();
+    if let Some(other) = asm.routes.iter().find(|r| contradicts(r, &route)) {
+        report.reason = format!(
+            "{} has the same conditions and answers differently: the request features do not \
+             tell the two families apart",
+            other.id
+        );
+        return Ok(report);
+    }
     let route_interim = if asm.per_route_interim {
         match interim::route_interim(&route.id, &trained, probes) {
             Ok(i) => i,
@@ -673,7 +690,10 @@ async fn answering_route(rt: &rsh_profile::Runtime, p: &ProbeIr<'_>) -> Option<S
         transport: Transport::Tcp,
         decoy_id: "rsh-lab-exceptions".into(),
         session_id: "exceptions".into(),
-        tls: None,
+        tls: p
+            .runs
+            .first()
+            .and_then(|r| crate::compiler::plan::tls_of(&r.run)),
     };
     let view = p
         .exchanges
@@ -841,16 +861,32 @@ fn shared<T: PartialEq + Clone>(v: &[T]) -> Option<T> {
     v.iter().all(|x| x == f).then(|| f.clone())
 }
 
+/// A `%` that two hexadecimal digits do not follow.
+const BAD_ESCAPE: &str = r"(?-u)%(?:$|[^0-9A-Fa-f]|[0-9A-Fa-f](?:$|[^0-9A-Fa-f]))";
+
+fn has_bad_escape(path: &[u8]) -> bool {
+    path.iter().enumerate().any(|(i, &b)| {
+        b == b'%'
+            && !path
+                .get(i + 1..i + 3)
+                .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+    })
+}
+
 /// Conditions of a class rule: every request-line dimension (method, path, query, version) that
 /// all members share, and the absence of every anomaly none of them has (`observed`: the
 /// anomaly labels of every request in the compile; the parse anomalies `unparseable`,
-/// `bad-version` and `missing-host` too when every member is well formed). The rule
+/// `bad-version` and `missing-host` too when every member is well formed). A malformed escape in
+/// the path is treated like an anomaly (`bad_escape`: some request of the compile has one):
+/// members that all have it make a rule for such paths, members that never had it make a rule
+/// that leaves them alone. The rule
 /// generalises only over the dimensions its members vary in, the ones its held-out members
 /// test: six listings of `/downloads/?<sort>` support a rule for `/downloads/` with any query,
 /// not for every GET, and well-formed members support no rule for a malformed header.
 pub(crate) fn class_conditions(
     views: &[HttpRequestView],
     observed: &BTreeSet<String>,
+    bad_escape: bool,
 ) -> Vec<ConditionSpec> {
     let eq = |b: Vec<u8>| BytesMatchSpec {
         equals: Some(ByteLit(b)),
@@ -867,8 +903,16 @@ pub(crate) fn class_conditions(
             (path.to_vec(), query.map(<[u8]>::to_vec))
         })
         .collect();
+    let escape = || BytesMatchSpec {
+        regex: Some(BAD_ESCAPE.to_owned()),
+        ..BytesMatchSpec::default()
+    };
     if let Some(p) = shared(&targets.iter().map(|t| t.0.clone()).collect::<Vec<_>>()) {
         when.push(ConditionSpec::Path(eq(p)));
+    } else if !targets.is_empty() && targets.iter().all(|t| has_bad_escape(&t.0)) {
+        when.push(ConditionSpec::Path(escape()));
+    } else if bad_escape && !targets.iter().any(|t| has_bad_escape(&t.0)) {
+        when.push(ConditionSpec::Not(Box::new(ConditionSpec::Path(escape()))));
     }
     match shared(&targets.iter().map(|t| t.1.clone()).collect::<Vec<_>>()) {
         Some(Some(q)) => {
@@ -941,12 +985,17 @@ pub(crate) async fn generalise(
     let mut taken: HashSet<usize> = HashSet::new();
     // Probes held out by accepted proposals: every later trial must still predict them.
     let mut regress: Vec<usize> = Vec::new();
-    // Anomaly labels of every request in the compile.
+    // Anomaly labels of every request in the compile, and whether any of them has a
+    // malformed escape in its path.
     let observed: BTreeSet<String> = probes
         .iter()
         .flat_map(|p| p.exchanges.iter().flatten())
         .flat_map(|e| e.view.anomalies.iter().cloned())
         .collect();
+    let observed_bad_escape = probes
+        .iter()
+        .flat_map(|p| p.exchanges.iter().flatten())
+        .any(|e| has_bad_escape(split_target(&e.view.target).0));
     if cfg.generalise.class_rules {
         // A `class:` family is proposed per request method and version: a rule carries its
         // members' shared method and version, so a family that mixes them (a HEAD among GETs)
@@ -1003,6 +1052,9 @@ pub(crate) async fn generalise(
                 families.push(((src, name), ms));
             }
         }
+        // Larger families first: of two rules that claim the same requests and answer them
+        // differently, the one more probes support is the one kept.
+        families.sort_by_key(|(_, ms)| std::cmp::Reverse(ms.len()));
         // A family whose members are not answered alike is proposed again per request path
         // (`part`): one existing path among missing ones is its own class.
         let mut queue: VecDeque<(FamilyKey, FamilyMembers, Option<Vec<u8>>)> =
@@ -1034,7 +1086,7 @@ pub(crate) async fn generalise(
                         .map(|e| e.view.clone())
                 })
                 .collect();
-            let when = class_conditions(&views, &observed);
+            let when = class_conditions(&views, &observed, observed_bad_escape);
             let set = sources
                 .get(src)
                 .map_or("", |s| s.analysis.corpus.set.as_str())
@@ -1230,7 +1282,8 @@ pub(crate) async fn generalise(
             let method = match &cands[g[0].1].key {
                 KeyPlan::Exact { method, .. }
                 | KeyPlan::Rendered { method, .. }
-                | KeyPlan::Param { method, .. } => method.clone(),
+                | KeyPlan::Param { method, .. }
+                | KeyPlan::AnyQuery { method, .. } => method.clone(),
                 // Groups are formed from exact keys only.
                 KeyPlan::Limit { .. } | KeyPlan::TargetPattern { .. } => continue,
             };
@@ -1334,6 +1387,7 @@ mod tests {
                 view("/downloads/?V=1"),
             ],
             &none,
+            false,
         );
         assert!(listing.contains(&ConditionSpec::Path(eq("/downloads/"))));
         assert!(listing.contains(&ConditionSpec::Method(eq("GET"))));
@@ -1344,12 +1398,16 @@ mod tests {
                 .any(|c| matches!(c, ConditionSpec::Query(_) | ConditionSpec::QueryPresent(_)))
         );
         // Varying paths, none with a query: any path, no query.
-        let missing = class_conditions(&[view("/a1.html"), view("/b2/c.php"), view("/x")], &none);
+        let missing = class_conditions(
+            &[view("/a1.html"), view("/b2/c.php"), view("/x")],
+            &none,
+            false,
+        );
         assert!(!missing.iter().any(|c| matches!(c, ConditionSpec::Path(_))));
         assert!(missing.contains(&ConditionSpec::QueryPresent(false)));
         assert!(missing.iter().any(|c| matches!(c, ConditionSpec::Not(_))));
         // Varying paths, one query: that query, present.
-        let query = class_conditions(&[view("/a?x=1"), view("/b?x=1")], &none);
+        let query = class_conditions(&[view("/a?x=1"), view("/b?x=1")], &none, false);
         assert!(query.contains(&ConditionSpec::QueryPresent(true)));
         assert!(query.contains(&ConditionSpec::Query(eq("x=1"))));
         // An anomalous member: no well-formedness conditions; absolute form keys the path.
@@ -1359,10 +1417,11 @@ mod tests {
                 view("http://other.example/p"),
             ],
             &none,
+            false,
         );
         assert!(odd.contains(&ConditionSpec::Path(eq("/p"))));
         assert!(!odd.iter().any(|c| matches!(c, ConditionSpec::Not(_))));
-        assert!(class_conditions(&[], &none).is_empty());
+        assert!(class_conditions(&[], &none, false).is_empty());
     }
 
     #[test]
@@ -1379,6 +1438,7 @@ mod tests {
                 view("/c").with_anomaly("obs-fold"),
             ],
             &observed,
+            false,
         );
         assert!(when.contains(&not("header-no-colon")));
         assert!(when.contains(&not("bad-version")));
@@ -1387,12 +1447,46 @@ mod tests {
         // Not every member is well formed: no blanket well-formedness conditions.
         assert!(!when.contains(&not("missing-host")));
         // Clean members: the baseline labels once each, then the observed ones.
-        let clean = class_conditions(&[view("/a"), view("/b")], &observed);
+        let clean = class_conditions(&[view("/a"), view("/b")], &observed, false);
         let nots = clean
             .iter()
             .filter(|c| matches!(c, ConditionSpec::Not(_)))
             .count();
         assert_eq!(nots, 5, "{clean:?}");
+    }
+
+    /// Members with a malformed escape make a rule for such paths only: a rule for any path
+    /// would answer every unknown one with their refusal.
+    #[test]
+    fn a_malformed_escape_is_a_condition_of_its_own() {
+        let none = BTreeSet::new();
+        let escape = ConditionSpec::Path(BytesMatchSpec {
+            regex: Some(BAD_ESCAPE.to_owned()),
+            ..BytesMatchSpec::default()
+        });
+        let not = ConditionSpec::Not(Box::new(escape.clone()));
+        let bad = class_conditions(&[view("/%zz"), view("/%q1"), view("/a%2")], &none, true);
+        assert!(bad.contains(&escape), "{bad:?}");
+        let fine = class_conditions(&[view("/a%20b"), view("/x")], &none, true);
+        assert!(fine.contains(&not), "{fine:?}");
+        assert!(!fine.contains(&escape));
+        // Mixed members, or a compile that never saw one: no word about it.
+        let mixed = class_conditions(&[view("/%zz"), view("/x")], &none, true);
+        assert!(!mixed.contains(&not) && !mixed.contains(&escape));
+        let unseen = class_conditions(&[view("/a"), view("/b")], &none, false);
+        assert!(!unseen.contains(&not));
+        let regex = regex::bytes::Regex::new(BAD_ESCAPE).unwrap();
+        for (path, bad) in [
+            ("/%zz", true),
+            ("/a%2", true),
+            ("/%", true),
+            ("/a%2G", true),
+            ("/a%20", false),
+            ("/%2e%2E/", false),
+        ] {
+            assert_eq!(has_bad_escape(path.as_bytes()), bad, "{path}");
+            assert_eq!(regex.is_match(path.as_bytes()), bad, "{path}");
+        }
     }
 
     #[test]
@@ -1433,6 +1527,17 @@ mod tests {
         ]);
         assert!(specificity(&named) > specificity(&broad));
         assert_eq!(specificity(&broad), (false, 3));
+        // The same requests claimed with another answer: one of the two is wrong.
+        let mut refused = broad.clone();
+        refused.response = serde_yaml_ng::from_str("status: HTTP/1.1 400 Bad Request")
+            .unwrap_or_else(|e| {
+                panic!("{e}");
+            });
+        assert!(contradicts(&broad, &refused));
+        assert!(!contradicts(&broad, &broad.clone()));
+        let mut elsewhere = refused.clone();
+        elsewhere.when = named.when.clone();
+        assert!(!contradicts(&broad, &elsewhere));
     }
 
     #[test]

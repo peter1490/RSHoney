@@ -1,0 +1,14 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<html><head>
+<title>417 Expectation Failed</title>
+</head><body>
+<h1>Expectation Failed</h1>
+<p>The expectation given in the Expect request-header
+field could not be met by this server.
+The client sent<pre>
+    Expect: rshlab-test
+</pre>
+</p><p>Only the 100-continue expectation is supported.</p>
+<hr>
+<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at  Port 80</address>
+</body></html>

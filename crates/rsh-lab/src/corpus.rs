@@ -180,6 +180,112 @@ pub struct Probe {
     pub fresh_server: bool,
 }
 
+/// Request headers no server decides a status, a body or the connection on: two requests that
+/// differ only by them are the same request.
+const UNDECIDING_HEADERS: [&str; 6] = [
+    "accept",
+    "accept-language",
+    "cookie",
+    "referer",
+    "user-agent",
+    "x-forwarded-for",
+];
+
+/// What a probe asks of a server: what it sends, without the differences no server reads.
+/// Header names and the order of headers, the casing of `Host`, `Connection` and `Expect`,
+/// the default port of `Host` and the headers of [`UNDECIDING_HEADERS`] are left out; `hosts`
+/// are the host names of the targets, written out or as `{{target.host}}`. A held-out probe
+/// whose essence a compiled probe has measures what the compiler remembers.
+pub fn essence(probe: &Probe, hosts: &[String]) -> Vec<Vec<u8>> {
+    use crate::placeholder::TemplatePart;
+    probe
+        .steps
+        .iter()
+        .filter_map(|s| match s {
+            Step::Send(t) => {
+                let mut bytes = Vec::new();
+                for part in &t.parts {
+                    match part {
+                        TemplatePart::Lit(b) => bytes.extend_from_slice(b),
+                        TemplatePart::Ph { expr, .. } => {
+                            // A name ties occurrences together and changes nothing sent.
+                            let expr = expr.split('#').next().unwrap_or(expr);
+                            bytes.extend_from_slice(format!("{{{{{expr}}}}}").as_bytes());
+                        }
+                    }
+                }
+                Some(essence_of(&bytes, hosts))
+            }
+            Step::SendBytes(b) => Some(essence_of(b, hosts)),
+            Step::StartTls { .. } => Some(b"starttls".to_vec()),
+            Step::Shutdown => Some(b"shutdown".to_vec()),
+            Step::Recv(_) | Step::SleepMs(_) | Step::Close(_) => None,
+        })
+        .collect()
+}
+
+/// [`essence`] of the bytes of one send: of an HTTP/1 request head and its body, else as they
+/// are.
+fn essence_of(bytes: &[u8], hosts: &[String]) -> Vec<u8> {
+    let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return bytes.to_vec();
+    };
+    let (Some(head), Some(body)) = (bytes.get(..end), bytes.get(end + 4..)) else {
+        return bytes.to_vec();
+    };
+    let mut lines = head
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let Some(first) = lines.next().filter(|l| {
+        l.rsplit(|&b| b == b' ')
+            .next()
+            .is_some_and(|v| v.starts_with(b"HTTP/"))
+    }) else {
+        return bytes.to_vec();
+    };
+    let mut headers: Vec<Vec<u8>> = lines
+        .filter_map(|line| {
+            let Some(colon) = line.iter().position(|&b| b == b':') else {
+                return Some(line.to_vec());
+            };
+            let name = line.get(..colon)?.to_ascii_lowercase();
+            if UNDECIDING_HEADERS.iter().any(|u| u.as_bytes() == name) {
+                return None;
+            }
+            let mut value = line.get(colon + 1..)?.trim_ascii().to_vec();
+            match name.as_slice() {
+                b"connection" | b"expect" => value.make_ascii_lowercase(),
+                b"host" => {
+                    value.make_ascii_lowercase();
+                    for port in [&b":80"[..], b":443"] {
+                        if let Some(v) = value.strip_suffix(port) {
+                            value = v.to_vec();
+                        }
+                    }
+                    if value == b"{{target.host}}"
+                        || hosts
+                            .iter()
+                            .any(|h| h.as_bytes().eq_ignore_ascii_case(&value))
+                    {
+                        value = b"{host}".to_vec();
+                    }
+                }
+                _ => {}
+            }
+            Some([name, value].join(&b':'))
+        })
+        .collect();
+    headers.sort();
+    let mut out = first.to_vec();
+    for h in headers {
+        out.push(b'\n');
+        out.extend(h);
+    }
+    out.extend_from_slice(b"\n\n");
+    out.extend_from_slice(body);
+    out
+}
+
 impl Probe {
     /// Route class for timing and class rules: the first `class:<x>` tag, else the probe id.
     pub fn route_class(&self) -> String {

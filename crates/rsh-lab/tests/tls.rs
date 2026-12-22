@@ -360,3 +360,86 @@ fn a_cipher_preference_that_differs_by_version_is_the_earlier_one_and_said_to_be
         );
     }
 }
+
+/// A web server answers plain bytes on its TLS port with HTTP: each distinct answer becomes a
+/// `respond` reaction, with the `Date` of the moment of sending.
+#[test]
+fn plain_requests_on_the_tls_port_are_answered_as_the_reference_answered_them() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../profiles/tls/nginx/1.30.9/observation.json");
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut obs: TlsObservation = serde_json::from_str(&text).unwrap();
+    // UNVERIFIED — not captured from a reference system.
+    let answer = |body: &str| {
+        let bytes = format!(
+            "HTTP/1.1 400 Bad Request\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n{body}"
+        );
+        Reply::Other {
+            start: bytes.escape_default().to_string(),
+            data: Some(hex::encode(bytes)),
+        }
+    };
+    for (name, body) in [
+        ("not_tls", "plain request"),
+        ("not_tls_head", ""),
+        ("not_tls_post", "plain request"),
+        ("not_tls_options", "no request"),
+        ("not_tls_garbage", "no request"),
+        ("bad_record", "no request"),
+    ] {
+        obs.reactions.insert(name.to_owned(), answer(body));
+    }
+    let persona = compile::compile(&obs, "illustrative").unwrap().persona;
+    let value = serde_json::to_value(&persona).unwrap();
+    let reactions = &value["reactions"];
+    let text_of = |v: &serde_json::Value| {
+        let data = v["data"].as_str().unwrap();
+        String::from_utf8(hex::decode(data).unwrap()).unwrap()
+    };
+    assert_eq!(reactions["not_tls"]["action"], "respond");
+    let other = text_of(&reactions["not_tls"]);
+    assert!(other.ends_with("\r\n\r\nno request"), "{other:?}");
+    assert!(other.contains("\r\nDate: {http_date}\r\n"), "{other:?}");
+    let rules = reactions["not_tls_prefixed"].as_array().unwrap();
+    assert_eq!(rules.len(), 2, "{rules:?}");
+    assert_eq!(rules[0]["prefixes"], serde_json::json!(["GET ", "POST "]));
+    assert_eq!(rules[1]["prefixes"], serde_json::json!(["HEAD "]));
+    // The bad record is answered like other non-requests: no rule of its own.
+    assert!(
+        reactions
+            .get("first_record_unknown_type")
+            .is_none_or(serde_json::Value::is_null)
+    );
+}
+
+/// Apache closes on bytes that are no request and answers a plain request with HTTP: the
+/// methods get rules, and everything else the closed connection.
+#[test]
+fn a_server_that_closes_on_garbage_still_answers_plain_requests() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../profiles/tls/nginx/1.30.9/observation.json");
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut obs: TlsObservation = serde_json::from_str(&text).unwrap();
+    // UNVERIFIED — not captured from a reference system.
+    let bytes = "HTTP/1.1 400 Bad Request\r\n\r\nplain request";
+    let answer = Reply::Other {
+        start: bytes.escape_default().to_string(),
+        data: Some(hex::encode(bytes)),
+    };
+    for name in ["not_tls", "not_tls_head", "not_tls_post", "not_tls_options"] {
+        obs.reactions.insert(name.to_owned(), answer.clone());
+    }
+    obs.reactions
+        .insert("not_tls_garbage".to_owned(), Reply::Closed);
+    obs.reactions.insert("bad_record".to_owned(), Reply::Closed);
+    let persona = compile::compile(&obs, "illustrative").unwrap().persona;
+    let value = serde_json::to_value(&persona).unwrap();
+    let reactions = &value["reactions"];
+    assert_eq!(reactions["not_tls"]["action"], "close");
+    let rules = reactions["not_tls_prefixed"].as_array().unwrap();
+    assert_eq!(rules.len(), 1, "{rules:?}");
+    assert_eq!(
+        rules[0]["prefixes"],
+        serde_json::json!(["GET ", "HEAD ", "POST ", "OPTIO"])
+    );
+}
