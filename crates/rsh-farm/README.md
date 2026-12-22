@@ -553,7 +553,7 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
 ## Known gaps
 
 - Delivery: a delivered world is checked and held (`Catalog::world(id)`), but no service takes
-  content from it yet. A world generated again reaches the nodes with the next publication. A node without `node.state_dir` neither
+  content from it yet. A world generated again is published at a node's next pull. A node without `node.state_dir` neither
   pulls the node catalogue nor reports. The HTTPS routes are exercised end to end by
   `rsh-api`'s tests, not against a deployed control plane.
 - Kill switches: the list names sensors and groups, not addresses; a node resolves them with

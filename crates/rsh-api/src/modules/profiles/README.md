@@ -15,7 +15,7 @@ vuln packs of a decoy. Status: `complete`.
 | `listMisses` | `GET /api/v1/misses` | `data.read` | `ListSpec` over `miss_fields`, default sort `-last_seen`. Each row carries its `etag`. |
 | `replayMiss` | `POST /api/v1/misses/{id}/replay` | `deception.manage` | Body `{reference?}` (new). 202 with the queued `LabJob` and the miss. `conflict` when closed or a replay is queued/running; `policy_violation` when the raw request was not kept. |
 | `closeMiss` | `POST /api/v1/misses/{id}/close` | `deception.manage` | **`If-Match` (new).** `fixed` needs `fixed_in` (same profile, registered or in the registry, not the version that missed); `duplicate` needs `duplicate_of`. |
-| `promoteProfileVersion` | `POST /api/v1/profile-versions/{id}/promote` | `deception.manage` | **`If-Match` (new)** with the profile version's tag. 200 promoted, 202 override requested. See safety rules. |
+| `promoteProfileVersion` | `POST /api/v1/profile-versions/{id}/promote` | `deception.manage` | **`If-Match` (new)** with the profile version's tag. 200 promoted, 202 override requested. See safety rules. A promoted version that a deployed decoy uses goes to the farm nodes at their next pull. |
 | `uploadProfileBundle` | `PUT /api/v1/profile-versions/{id}/bundle` | `deception.manage` | The files of a registered version, for the farm nodes (see the `fleet` module). |
 | `setDecoyVulnPacks` | `PUT /api/v1/decoys/{id}/vuln-packs` | `deception.manage` | `If-Match` with the decoy's tag. Body `{profiles: [{profile, vuln_packs}], reason?}`; packs must exist in the registry's bundle. Returns `DecoyChange` (decoy + publication). |
 

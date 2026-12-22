@@ -9237,7 +9237,7 @@
             "description": "The signed desired state carrying the change (absent when the decoy is neither before\nnor after the change in the desired state: `draft` and `retired` decoys are not)."
           },
           "publication_error": {
-            "description": "Why the publication failed after the change was recorded (`publishDesiredState`\nretries it).",
+            "description": "Why the publication failed after the change was recorded. It is tried again at a\nnode's next pull, and `publishDesiredState` does it at once.",
             "type": [
               "string",
               "null"
@@ -9353,7 +9353,7 @@
             "description": "The signed desired state carrying the change (absent when the decoy is neither before\nnor after the change in the desired state: `draft` and `retired` decoys are not)."
           },
           "publication_error": {
-            "description": "Why the publication failed after the change was recorded (`publishDesiredState`\nretries it).",
+            "description": "Why the publication failed after the change was recorded. It is tried again at a\nnode's next pull, and `publishDesiredState` does it at once.",
             "type": [
               "string",
               "null"
@@ -9491,7 +9491,7 @@
             "description": "The signed desired state carrying the change (absent when the decoy is neither before\nnor after it in the desired state)."
           },
           "publication_error": {
-            "description": "Why the publication failed: nodes do not have the change yet. A kill switch reaches\nthem without it.",
+            "description": "Why the publication failed: nodes do not have the change yet. It is tried again at a\nnode's next pull; a kill switch reaches them without it.",
             "type": [
               "string",
               "null"
