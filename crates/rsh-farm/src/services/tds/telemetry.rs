@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret};
 use rsh_core::event::{CommandDetail, CommandExecution, DatabaseDetail, Event, Payload, Process};
+use rsh_proto_tds::codec::login7::{Feature, feature};
 use rsh_proto_tds::{
     AnswerInfo, BulkLoad, CallSummary, Fact, MissRequest, ResponseSource, TdsEvent, TdsEventKind,
     TlsOutcome, TokenSpec,
@@ -448,6 +449,17 @@ fn hex_capped(b: &[u8]) -> String {
     crate::shared::redact::cut_hex(b, 512)
 }
 
+/// What an event says of one login feature extension. A federated authentication feature
+/// carries the token its credential event reports: only its length and library are said.
+fn published_feature(f: &Feature) -> Value {
+    if f.id == feature::FEDAUTH {
+        let library = f.data.first().map(|b| b >> 1);
+        json!({"id": f.id, "len": f.data.len(), "library": library})
+    } else {
+        json!({"id": f.id, "len": f.data.len(), "data": hex_capped(&f.data)})
+    }
+}
+
 impl Bridge {
     /// Converts one engine event. Never blocks.
     pub fn on_event(&self, ev: &TdsEvent) {
@@ -525,9 +537,15 @@ impl Bridge {
             }
             TdsEventKind::FedAuth { request, token_len } => {
                 let mut d = self.db("FedAuth");
+                // The token is in its credential event and nowhere else.
                 d.extra.insert(
                     "request".into(),
-                    serde_json::to_value(request).unwrap_or(Value::Null),
+                    json!({
+                        "library": request.library,
+                        "echo": request.echo,
+                        "workflow": request.workflow,
+                        "nonce_len": request.nonce.len(),
+                    }),
                 );
                 d.extra.insert("token_len".into(), json!(token_len));
                 self.emit_db(d, false);
@@ -791,7 +809,7 @@ impl Bridge {
         put("change_password", json!(!login.change_password.is_empty()));
         put(
             "features",
-            serde_json::to_value(&login.features).unwrap_or(Value::Null),
+            login.features.iter().map(published_feature).collect(),
         );
         put(
             "issues",

@@ -344,6 +344,23 @@ fn secret_of(bytes: &[u8]) -> CapturedSecret {
     }
 }
 
+/// The credential a federated token is.
+fn fed_auth_credential(login: &Login7, token: &[u8], scheme: &str) -> CapturedCredential {
+    let value = token_text(token);
+    // A bearer token (an Entra ID access token) names its account in its claims.
+    let (username, domain) = jwt_identity(&value);
+    CapturedCredential {
+        mechanism: "fedauth".into(),
+        username,
+        domain,
+        workstation: non_empty(&login.hostname),
+        secret: CapturedSecret::Hash {
+            scheme: scheme.into(),
+            value,
+        },
+    }
+}
+
 fn token_text(token: &[u8]) -> String {
     match ucs2::decode_strict(token) {
         Some(s) if s.chars().all(|c| c.is_ascii_graphic()) && !s.is_empty() => s,
@@ -1563,9 +1580,15 @@ impl Session {
     ) -> Flow<Result<String, FailureReason>> {
         let Some(cfg) = self.persona.login.fedauth.clone() else {
             self.emit(TdsEventKind::FedAuth {
-                request: fa,
+                request: fa.clone(),
                 token_len: 0,
             });
+            // A token sent to a server that offers no federated authentication is a
+            // credential all the same: it is reported, and no policy is asked about it.
+            if fa.library == fedauth_library::SECURITY_TOKEN && !fa.token.is_empty() {
+                let cred = fed_auth_credential(login, &fa.token, "fedauth-security-token");
+                self.decide(cred, true).await;
+            }
             return Ok(Err(FailureReason::FedAuthUnavailable));
         };
         let (token, scheme) = match fa.library {
@@ -1601,19 +1624,7 @@ impl Session {
             request: fa,
             token_len: token.len(),
         });
-        let value = token_text(&token);
-        // A bearer token (an Entra ID access token) names its account in its claims.
-        let (username, domain) = jwt_identity(&value);
-        let cred = CapturedCredential {
-            mechanism: "fedauth".into(),
-            username,
-            domain,
-            workstation: non_empty(&login.hostname),
-            secret: CapturedSecret::Hash {
-                scheme: scheme.into(),
-                value,
-            },
-        };
+        let cred = fed_auth_credential(login, &token, scheme);
         Ok(match self.decide(cred, false).await {
             AuthDecision::Accept { principal } => Ok(principal),
             AuthDecision::Reject => Err(FailureReason::FedAuthRejected),

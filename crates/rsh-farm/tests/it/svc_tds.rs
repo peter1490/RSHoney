@@ -13,7 +13,7 @@ use rsh_farm::NodeConfig;
 use rsh_farm::frontend::channel::ChannelFrontend;
 use rsh_proto_ntlm::NegotiateFlags;
 use rsh_proto_ntlm::client::{ClientMode, NtlmClient};
-use rsh_proto_tds::codec::login7::{FLAG2_INTEGRATED_SECURITY, Login7Builder};
+use rsh_proto_tds::codec::login7::{FLAG2_INTEGRATED_SECURITY, Feature, Login7Builder, feature};
 use rsh_proto_tds::codec::packet::{frame, ptype};
 use rsh_proto_tds::codec::prelogin::encrypt;
 use rsh_proto_tds::codec::request::encode_sql_batch;
@@ -496,6 +496,45 @@ async fn a_batch_says_how_many_passwords_it_left_without_a_credential() {
     assert_eq!(str_at(second, "/rshoney/db/access"), Some("credential"));
     let text = str_at(second, "/rshoney/db/statement").unwrap_or_default();
     assert!(!text.contains("'Many-1000-x'"), "{text}");
+    farm.stop().await;
+}
+
+/// A federated token sent in the login record is in its credential event and in no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_federated_token_is_only_in_its_credential_event() {
+    let mut farm = tds_farm(ALPHA_SERVICE).await;
+    let mut c = connect(&farm).await;
+    let token = "eyJhbGciOiJub25lIn0.eyJ1cG4iOiJhQGV4YW1wbGUudGVzdCJ9.dGhlLXNpZ25hdHVyZQ";
+    let utf16: Vec<u8> = token.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    // The security-token library: options, length, token.
+    let mut data = vec![0x01 << 1];
+    data.extend_from_slice(&u32::try_from(utf16.len()).unwrap().to_le_bytes());
+    data.extend_from_slice(&utf16);
+    let mut login = login_as("", "");
+    login.features = vec![Feature {
+        id: feature::FEDAUTH,
+        data: data.clone(),
+    }];
+    let _ = c.prelogin(encrypt::NOT_SUP).await;
+    let _ = c.login(&login).await;
+    drop(c);
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let (credentials, others): (Vec<_>, Vec<_>) = events
+        .iter()
+        .map(serde_json::Value::to_string)
+        .partition(|e| e.contains("\"rshoney.credential\""));
+    assert!(
+        credentials.iter().any(|e| e.contains(token)),
+        "{credentials:?}"
+    );
+    for e in &others {
+        assert!(!e.contains(token), "{e}");
+        assert!(!e.contains(&hex::encode(&utf16[..24])), "{e}");
+    }
+    // Its identifier, length and library are still said.
+    let said = format!("{{\"id\":2,\"len\":{},\"library\":1}}", data.len());
+    assert!(others.iter().any(|e| e.contains(&said)), "{others:?}");
     farm.stop().await;
 }
 
