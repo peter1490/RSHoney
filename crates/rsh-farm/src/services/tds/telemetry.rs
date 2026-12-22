@@ -249,6 +249,7 @@ fn written_by_calls(texts: &[String], calls: &[CallSummary]) -> (Written, HashSe
         read.insert((k, i));
         calls.get(k)?.params.get(i)?.value.clone()
     });
+    written.forget_variable_names(|name| anywhere.contains_key(name));
     (written, read)
 }
 

@@ -613,8 +613,80 @@ fn value_of(text: &[u8], t: &[Token], at: usize, dialect: &Dialect) -> Decoded {
     unicode_escapes(&bytes, escape)
 }
 
+/// Whether PostgreSQL joins two strings with only `gap` between them: blanks and `--`
+/// comments, with a new line among them.
+fn joins_lines(mut gap: &[u8]) -> bool {
+    let mut line = false;
+    loop {
+        gap = match gap {
+            [] => return line,
+            [b'\n' | b'\r', rest @ ..] => {
+                line = true;
+                rest
+            }
+            [b' ' | b'\t' | 0x0b | 0x0c, rest @ ..] => rest,
+            [b'-', b'-', rest @ ..] => {
+                let end = rest.iter().position(|c| matches!(c, b'\n' | b'\r'));
+                rest.get(end.unwrap_or(rest.len())..).unwrap_or_default()
+            }
+            _ => return false,
+        };
+    }
+}
+
+/// Most tokens looked back for the `CONCAT` a string is an argument of.
+const MAX_ENCLOSING: usize = 32;
+
+/// Whether the string written from `first` to `last` is only a part of the value written
+/// there: joined to something by `||` or `+`, or an argument of `CONCAT`. The rest is not
+/// known here, so no password is read from it.
+fn partial(t: &[Token], first: usize, last: usize) -> bool {
+    let joins = |p: &Token| p.kind == TokenKind::Operator && (p.value == "||" || p.value == "+");
+    // After it, past the parentheses and casts around it.
+    let mut k = last.saturating_add(1);
+    for _ in 0..4 {
+        match t.get(k) {
+            Some(p) if p.is_punct(")") => k = k.saturating_add(1),
+            Some(p) if p.value == "::" => k = k.saturating_add(2),
+            Some(p) if joins(p) => return true,
+            _ => break,
+        }
+    }
+    // Before it, past the parentheses opened around it.
+    let mut k = first;
+    while first - k < 4
+        && k.checked_sub(1)
+            .and_then(|p| t.get(p))
+            .is_some_and(|p| p.is_punct("("))
+    {
+        k -= 1;
+    }
+    if k.checked_sub(1).and_then(|p| t.get(p)).is_some_and(joins) {
+        return true;
+    }
+    // A `CONCAT(` still open.
+    let mut closed = 0usize;
+    for k in (first.saturating_sub(MAX_ENCLOSING)..first).rev() {
+        let Some(p) = t.get(k) else { break };
+        if p.is_punct(")") {
+            closed += 1;
+        } else if p.is_punct("(") && closed > 0 {
+            closed -= 1;
+        } else if p.is_punct("(")
+            && k.checked_sub(1)
+                .and_then(|f| t.get(f))
+                .is_some_and(|f| f.is_word("concat") || f.is_word("concat_ws"))
+        {
+            return true;
+        } else if p.is_punct(";") {
+            break;
+        }
+    }
+    false
+}
+
 /// The strings written right after the one at `at`, which the server joins to it: any space
-/// between them in MySQL, a space with a new line in PostgreSQL. Returns their indexes.
+/// or comment between them in MySQL, [`joins_lines`] in PostgreSQL. Returns their indexes.
 fn continued(text: &[u8], t: &[Token], at: usize, dialect: &Dialect) -> Vec<usize> {
     let mut out = Vec::new();
     let needs_line = dialect.dollar_quoting;
@@ -627,8 +699,7 @@ fn continued(text: &[u8], t: &[Token], at: usize, dialect: &Dialect) -> Vec<usiz
         if a.kind != TokenKind::String
             || b.kind != TokenKind::String
             || between.is_empty()
-            || !between.iter().all(u8::is_ascii_whitespace)
-            || (needs_line && !between.iter().any(|c| matches!(c, b'\n' | b'\r')))
+            || (needs_line && !joins_lines(between))
         {
             break;
         }
@@ -1167,6 +1238,9 @@ fn find_at(text: &[u8], dialect: &Dialect, max_tokens: usize, depth: u8) -> Foun
                     }
                     joined_up_to = k + 1;
                 }
+                if partial(t, i, joined_up_to.saturating_sub(1)) {
+                    continue;
+                }
             }
             secrets.push(Secret {
                 span: tok.span.clone(),
@@ -1232,6 +1306,29 @@ mod tests {
     const PG: &Dialect = &Dialect::POSTGRES;
 
     const CASES: &[Case] = &[
+        // A string continued past a comment is one password.
+        (
+            "ALTER ROLE a PASSWORD 'Half-One' -- x\n 'Half-Two'",
+            PG,
+            &[(Some("a"), "Half-OneHalf-Two", None)],
+        ),
+        (
+            "SET PASSWORD = 'Half-One' /* x */ 'Half-Two'",
+            MY,
+            &[(None, "Half-OneHalf-Two", None)],
+        ),
+        // PostgreSQL does not join across a block comment.
+        (
+            "ALTER ROLE a PASSWORD 'Half-One' /* x */\n 'Half-Two'",
+            PG,
+            &[(Some("a"), "Half-One", None)],
+        ),
+        // Beside one, it is read whole.
+        (
+            "INSERT INTO t (user, bio, password) VALUES ('a', CONCAT('x','y') || 'z', 'whole')",
+            PG,
+            &[(Some("a"), "whole", None)],
+        ),
         (
             "CREATE USER 'bob'@'%' IDENTIFIED BY 's3cret'",
             MY,
@@ -1518,6 +1615,22 @@ mod tests {
         };
         assert_eq!(found(MAX_IN_ONE_STRING - 1), 1);
         assert_eq!(found(MAX_IN_ONE_STRING), 0);
+    }
+
+    #[test]
+    fn a_part_of_a_concatenation_is_no_password() {
+        for sql in [
+            "ALTER ROLE a PASSWORD 'Sec-' || '19'",
+            "ALTER ROLE a PASSWORD ('Sec-' :: text) || '19'",
+            "CREATE USER a IDENTIFIED BY ('Sec-' + '19')",
+            "UPDATE t SET password = x + ('19')",
+            "INSERT INTO t (user, password) VALUES ('a', CONCAT('Sec-','19'))",
+            "INSERT INTO t (user, password) VALUES ('a', concat_ws('-', upper(x), 'Sec'))",
+        ] {
+            for dialect in [MY, PG] {
+                assert_eq!(find(sql.as_bytes(), dialect, 10_000).secrets, [], "{sql}");
+            }
+        }
     }
 
     #[test]

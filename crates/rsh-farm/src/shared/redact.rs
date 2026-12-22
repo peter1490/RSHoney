@@ -349,6 +349,8 @@ pub(crate) fn trim_cut_values(v: &mut Value, limits: &[usize]) -> bool {
 pub const SQL_TOKENS: usize = 65_536;
 /// Most passwords kept for one request.
 const MAX_WRITTEN: usize = 256;
+/// Statements held in strings, one in the other, that are read for the variables they declare.
+const MAX_VARIABLE_DEPTH: u8 = 3;
 /// Most variables standing for a password that are given their value, per request.
 const MAX_VARIABLES: usize = 64;
 /// Most bytes of values given to such variables, past the first one.
@@ -531,6 +533,12 @@ impl Written {
         }
     }
 
+    /// [`forget_names`], for variables the request gives outside its texts (the parameters
+    /// of a procedure call).
+    pub fn forget_variable_names(&mut self, known: impl Fn(&str) -> bool) {
+        forget_names(&mut self.found.secrets, known);
+    }
+
     /// The statement itself (or the same text normalised or cut), with the reported
     /// passwords cut where it writes them.
     pub fn statement<'a>(&self, text: &'a str, reported: &Reported) -> Cow<'a, str> {
@@ -599,8 +607,54 @@ fn find_written(text: &[u8], dialect: &Dialect, tsql: bool, max_tokens: usize) -
     let mut found = secrets::find(text, dialect, max_tokens);
     if tsql {
         transact_sql(text, max_tokens, &mut found);
+        if found.secrets.iter().any(|s| s.variable.is_some()) {
+            let mut names = HashSet::new();
+            variable_names(text, max_tokens, MAX_VARIABLE_DEPTH, &mut names);
+            forget_names(&mut found.secrets, |name| names.contains(name));
+        }
     }
     found
+}
+
+/// The variables `text` declares, assigns or passes by name, in lower case, in the statements
+/// it holds as strings too (`depth` of them).
+fn variable_names(text: &[u8], max_tokens: usize, depth: u8, out: &mut HashSet<String>) {
+    let tokens = tokenize(text, &TSQL, max_tokens).tokens;
+    for (i, t) in tokens.iter().enumerate() {
+        match t.kind {
+            TokenKind::Variable => {
+                let assigned = tokens.get(i + 1).is_some_and(|p| p.value == "=");
+                let declared = i
+                    .checked_sub(1)
+                    .and_then(|i| tokens.get(i))
+                    .is_some_and(|p| p.is_word("declare"));
+                if assigned || declared {
+                    out.insert(t.value.to_ascii_lowercase());
+                }
+            }
+            TokenKind::String if t.value.contains('@') => {
+                out.extend(declared(&t.value).map(str::to_ascii_lowercase));
+                if depth > 0 {
+                    variable_names(t.value.as_bytes(), max_tokens, depth - 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A connection string that names a variable of the request (`password=@p`) holds no password
+/// of its own: the name read as one is dropped.
+fn forget_names(secrets: &mut [Secret], known: impl Fn(&str) -> bool) {
+    for s in secrets {
+        if let Some(name) = &s.variable
+            && s.value.eq_ignore_ascii_case(name.as_bytes())
+            && known(&name.to_ascii_lowercase())
+        {
+            s.value.clear();
+            s.at.clear();
+        }
+    }
 }
 
 /// The secret a string token holds: its content is between the quotes.
@@ -1413,6 +1467,43 @@ mod tests {
         assert!(password_argument("[sp_password]", "", 1));
         assert!(!password_argument("sp_password", "", 2));
         assert!(!password_argument("sp_who", "", 1));
+    }
+
+    #[test]
+    fn a_variable_name_is_not_read_as_a_password() {
+        let passwords = |sql: &str| {
+            Written::in_transact_sql(sql.as_bytes(), 1000)
+                .secrets()
+                .iter()
+                .filter(|s| s.is_written() && !s.value.is_empty())
+                .map(|s| String::from_utf8_lossy(&s.value).into_owned())
+                .collect::<Vec<_>>()
+        };
+        for (sql, want) in [
+            (
+                "EXEC sp_executesql N'EXEC sp_executesql N''CREATE LOGIN a WITH PASSWORD=@p'', N''@p nvarchar(9)'', @p', N'@p nvarchar(9)', 'secret9'",
+                &["secret9"][..],
+            ),
+            (
+                "EXEC sp_executesql N'x password=@p', N'@p nvarchar(20)', @p='secret9'",
+                &["secret9"],
+            ),
+            (
+                "EXEC sp_executesql N'EXEC sp_executesql N''x password=@q'', N''@q nvarchar(9)'', @q = @p', N'@p int', @p = @r",
+                &[],
+            ),
+            (
+                "DECLARE @p nvarchar(9); EXEC sp_executesql N'x password=@p'",
+                &[],
+            ),
+            // A password that starts like a variable, which the request has none of.
+            (
+                "SELECT * FROM OPENROWSET('SQLNCLI', 'Server=h;Uid=u;Pwd=@dm1n;', 'SELECT 1')",
+                &["@dm1n"],
+            ),
+        ] {
+            assert_eq!(passwords(sql), want, "{sql}");
+        }
     }
 
     #[test]
