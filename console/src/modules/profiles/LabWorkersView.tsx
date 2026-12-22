@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { isApiError } from '@/api';
+import { useEffect, useRef, useState } from 'react';
+import { isApiError, outcomeUnknown } from '@/api';
 import type * as S from '@/api/schemas';
 import { useNowTicking } from '@/app/time';
 import { usePermission } from '@/auth';
@@ -44,8 +44,17 @@ function fieldError(err: unknown, field: string): string | undefined {
 
 /** The new key, shown once: kept in this component's memory only, never cached or stored. */
 function NewToken({ created, onDone }: { created: S.CreatedLabWorker; onDone: () => void }) {
+  const panel = useRef<HTMLDivElement>(null);
+  // The form that held the focus is gone: the token is what to read and copy now.
+  useEffect(() => panel.current?.focus(), []);
   return (
-    <div className={styles.notice} role="status" aria-label="New lab worker key">
+    <div
+      ref={panel}
+      tabIndex={-1}
+      className={styles.notice}
+      role="status"
+      aria-label="New lab worker key"
+    >
       <p>
         <strong>Copy the token now: it is shown once.</strong> Give it to <code>rsh-lab serve</code>{' '}
         on the lab machine; the console does not keep it.
@@ -71,6 +80,14 @@ function CreateWorker() {
   const now = useNowTicking();
   const [name, setName] = useState('');
   const [days, setDays] = useState('');
+  const nameInput = useRef<HTMLInputElement>(null);
+  const stored = useRef(false);
+  // Back to the form after the token panel: the focus goes with it.
+  useEffect(() => {
+    if (create.result || !stored.current) return;
+    stored.current = false;
+    nameInput.current?.focus();
+  }, [create.result]);
   const n = Number(days);
   // Empty: the server applies its own default.
   const daysOk = days === '' || (Number.isInteger(n) && n >= 1 && n <= MAX_DAYS);
@@ -80,6 +97,7 @@ function CreateWorker() {
       <NewToken
         created={create.result.body}
         onDone={() => {
+          stored.current = true;
           create.clear();
           setName('');
         }}
@@ -101,7 +119,12 @@ function CreateWorker() {
       }}
     >
       <Field label="Lab machine" error={fieldError(create.error, 'name')}>
-        <TextInput value={name} onChange={(e) => setName(e.target.value)} maxLength={200} />
+        <TextInput
+          ref={nameInput}
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          maxLength={200}
+        />
       </Field>
       <Field
         label="Lifetime (days)"
@@ -120,6 +143,12 @@ function CreateWorker() {
         Create a worker key
       </Button>
       <ChangeError error={create.error} label="Key refused" />
+      {outcomeUnknown(create.error) && (
+        <p className={styles.muted}>
+          The table below is read again. A key it lists whose token you do not hold cannot be
+          recovered: revoke it.
+        </p>
+      )}
     </form>
   );
 }

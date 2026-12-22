@@ -2,6 +2,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '@/api/errors';
 import type * as S from '@/api/schemas';
 import { NOW_TICK_MS } from '@/app/time';
 import { renderApp, TEST_NOW, testRuntime, type TestRuntime } from '@/test/utils';
@@ -176,6 +177,46 @@ describe('Lab worker keys', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Revoke the key' }));
     await waitFor(() => expect(row).toHaveTextContent('Revoked'));
     expect(within(row).queryByRole('button', { name: /Revoke/ })).toBeNull();
+  });
+
+  it('reads the table again when the answer to a creation is cut off', async () => {
+    const user = userEvent.setup();
+    const rt = runtimeFor(['admin']);
+    const real = rt.transport.call.bind(rt.transport) as unknown as (
+      ...args: unknown[]
+    ) => Promise<unknown>;
+    // The server makes the key; the answer never arrives.
+    vi.spyOn(rt.transport, 'call').mockImplementation((async (...args: unknown[]) => {
+      const res = await real(...args);
+      if (args[0] !== 'createLabWorker') return res;
+      throw new ApiError({
+        status: 0,
+        code: 'network',
+        title: 'The API could not be reached',
+        detail: 'Check the connection.',
+        operationId: 'createLabWorker',
+      });
+    }) as unknown as typeof rt.transport.call);
+    renderApp({ path: '/profiles?view=workers', runtime: rt });
+    const table = await screen.findByRole('table', { name: 'Lab worker keys' });
+    await user.type(screen.getByRole('textbox', { name: 'Lab machine' }), 'bench-3.example');
+    await user.click(screen.getByRole('button', { name: 'Create a worker key' }));
+    const alert = await screen.findByRole('alert', { name: 'Outcome unknown' });
+    expect(alert).toHaveTextContent('It may have been done');
+    expect(await within(table).findByText('bench-3.example')).toBeInTheDocument();
+    expect(screen.getByText(/whose token you do not hold/)).toBeInTheDocument();
+  });
+
+  it('keeps the focus on what replaces the form, both ways', async () => {
+    const user = userEvent.setup();
+    renderApp({ path: '/profiles?view=workers', runtime: runtimeFor(['admin']) });
+    await screen.findByRole('table', { name: 'Lab worker keys' });
+    await user.type(screen.getByRole('textbox', { name: 'Lab machine' }), 'bench-4.example');
+    await user.click(screen.getByRole('button', { name: 'Create a worker key' }));
+    const shown = await screen.findByRole('status', { name: 'New lab worker key' });
+    await waitFor(() => expect(shown).toHaveFocus());
+    await user.click(within(shown).getByRole('button', { name: 'I stored it' }));
+    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Lab machine' })).toHaveFocus());
   });
 
   it('says that nothing can be asked of the lab when no key is valid', async () => {

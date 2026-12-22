@@ -15,6 +15,7 @@ import {
   useApiResource,
   useExport,
   useForgetNotConfigured,
+  outcomeUnknown,
   useInvalidateModules,
   useSecretMutation,
 } from '@/api';
@@ -244,11 +245,17 @@ export function useCreateLabWorker() {
   return {
     ...m,
     create: async (body: NewLabWorker) => {
-      const r = await m.reveal({ body });
-      // With a valid key the server takes lab jobs again: offer those actions again.
-      forget(NEEDS_A_WORKER);
-      void invalidate(['profiles']);
-      return r;
+      try {
+        const r = await m.reveal({ body });
+        // With a valid key the server takes lab jobs again: offer those actions again.
+        forget(NEEDS_A_WORKER);
+        void invalidate(['profiles']);
+        return r;
+      } catch (err) {
+        // The answer was lost, not necessarily the key: read the table again to see it.
+        if (outcomeUnknown(err)) void invalidate(['profiles']);
+        throw err;
+      }
     },
   };
 }
