@@ -199,7 +199,8 @@ impl Console {
 
     /// Runs the set `saved` again, before the engine's state is restored over it. What the
     /// store holds now is then looked at again, between two items as always: a set it takes
-    /// replaces this one, closing the alerts of the rules it no longer has.
+    /// replaces this one, closing the alerts of the rules it no longer has. With the console
+    /// switched off nothing of it is run, and so nothing of it is kept again.
     pub(super) fn restore(
         &mut self,
         saved: Saved,
@@ -207,6 +208,9 @@ impl Console {
         file_pack: Option<&Value>,
         config: &EngineConfig,
     ) {
+        if !self.feed.settings().enabled {
+            return;
+        }
         self.ever_routed.extend(saved.ever_routed);
         let set = Arc::new(saved.set);
         let snapshot = (*set).clone().into_snapshot();

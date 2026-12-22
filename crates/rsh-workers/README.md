@@ -106,7 +106,8 @@ destination that has a stored route**, since what the route asks is not known (`
 digest of theirs is dropped and counted `digests_held_back`). Two cases are not covered: a lane
 without a checkpoint (no state backend) forgets its set on restart, and a lane that starts with
 the store unreadable and nothing restored does not know which routes are stored, and serves the
-files' destinations as the files say.
+files' destinations as the files say. With `store.console.enabled` off, a restored lane runs
+nothing of what its checkpoint kept of the console, and its next checkpoint keeps none.
 
 The two lists (known scanners and allow-list) are applied apart from that set: a refused set does
 not stop a new allow entry from applying. Networks and names are read by the functions the API

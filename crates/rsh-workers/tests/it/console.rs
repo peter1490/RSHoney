@@ -895,6 +895,65 @@ async fn a_refused_set_stays_in_force_across_a_restart() {
     h.finish().await.expect("stopped");
 }
 
+/// Sends an internal decoy touch from `ip` and waits for the files' own alert of it, so that
+/// every rule has had its say on the event.
+async fn touched(h: &mut Harness, env: &TestEnv, all: &sp::Receiver, ip: &str, n: u64) {
+    let before = about(all, "Internal decoy");
+    let (sid, decoy) = (support::session_id(env), support::decoy_id(env));
+    let touch = sa::internal(sa::event(Dataset::Http, &sid, ip, &decoy, n as i64, n));
+    h.send_event(&touch, FARM).await.expect("sent");
+    h.settle().await.expect("settled");
+    until(h, env, || about(all, "Internal decoy") > before).await;
+    let mut rounds = 0;
+    until(h, env, || {
+        rounds += 1;
+        rounds > 10
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_console_switched_off_runs_nothing_it_had_before() {
+    let env = support::test_env(538);
+    let console = console(&env);
+    probe_rule(&console).await;
+    console.feed.refresh().await.expect("read");
+    let (hook, all) = (sp::Receiver::start().await, sp::Receiver::start().await);
+    let state = MemoryStateBackend::new();
+    let mut h = routed_on(&env, &console, &hook, &all, &state, json!({})).await;
+    touched(&mut h, &env, &all, "192.0.2.10", 1).await;
+    assert_eq!(about(&all, "console probe 192.0.2.10"), 1, "{}", all.text());
+    h.finish().await.expect("stopped");
+
+    // Switched off: the checkpoint's set is not run.
+    let off = Console {
+        state: console.state.clone(),
+        docs: console.docs.clone(),
+        feed: ConsoleFeed::new(
+            console.state.clone(),
+            console.docs.clone(),
+            env.clone(),
+            ConsoleSettings {
+                enabled: false,
+                ..ConsoleSettings::default()
+            },
+        ),
+    };
+    let mut h = routed_on(&env, &off, &hook, &all, &state, json!({})).await;
+    touched(&mut h, &env, &all, "192.0.2.11", 2).await;
+    assert_eq!(about(&all, "console probe 192.0.2.11"), 0, "{}", all.text());
+    h.finish().await.expect("stopped");
+
+    // Nor kept: on again, with the store's set refused, there is none from before.
+    unreadable_rule(&console).await;
+    let on = console_on(&env, console.state.clone(), console.docs.clone());
+    on.feed.refresh().await.expect("read");
+    let mut h = routed_on(&env, &on, &hook, &all, &state, json!({})).await;
+    touched(&mut h, &env, &all, "192.0.2.12", 3).await;
+    assert_eq!(about(&all, "console probe 192.0.2.12"), 0, "{}", all.text());
+    h.finish().await.expect("stopped");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn until_a_set_is_taken_nothing_goes_to_a_destination_with_a_stored_route() {
     let env = support::test_env(537);
