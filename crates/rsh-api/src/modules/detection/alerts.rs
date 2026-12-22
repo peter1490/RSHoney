@@ -549,24 +549,29 @@ mod tests {
 
     #[test]
     fn a_filter_becomes_the_engines_matcher() {
-        let got = matcher(
-            "rule:auth.* AND (severity:low OR source.ip:203.0.113.0/24) AND NOT actor:*",
-        )
-        .expect("compiles");
+        let got =
+            matcher("rule:auth.* AND (severity:low OR source.ip:203.0.113.0/24) AND NOT actor:*")
+                .expect("compiles");
         assert_eq!(
             got,
             Matcher::All(vec![
                 term(MatchField::Rule, MatchTest::Glob("auth.*".into())),
                 Matcher::Any(vec![
                     term(MatchField::Severity, MatchTest::Equals("low".into())),
-                    term(MatchField::SourceIp, MatchTest::Cidr("203.0.113.0/24".into())),
+                    term(
+                        MatchField::SourceIp,
+                        MatchTest::Cidr("203.0.113.0/24".into())
+                    ),
                 ]),
                 Matcher::Not(Box::new(term(MatchField::Actor, MatchTest::Exists))),
             ])
         );
         assert_eq!(
             matcher("source.ip:203.0.113.9").expect("an address"),
-            term(MatchField::SourceIp, MatchTest::Equals("203.0.113.9".into()))
+            term(
+                MatchField::SourceIp,
+                MatchTest::Equals("203.0.113.9".into())
+            )
         );
     }
 

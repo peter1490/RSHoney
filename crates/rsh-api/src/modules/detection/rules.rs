@@ -27,10 +27,10 @@ use crate::modules::shared::{Resource, Stored, load};
 use crate::store::{Repository, Versioned};
 
 use super::backtest::BacktestRun;
-use super::live::{LiveAlertConfig, refusal};
 use super::jobs::{
     BacktestRequest, JobKind, JobState, Progress, RuleTester, accepted, jobs, new_job, store_job,
 };
+use super::live::{LiveAlertConfig, refusal};
 use super::routing::{cidr_contains, parse_cidr};
 
 fn yes() -> bool {
@@ -1124,7 +1124,10 @@ mod tests {
         assert!(EngineRuleValidator.validate(&rule(v.clone())).is_empty());
         v["threshold"]["fire"] = "sometimes".into();
         let refused = EngineRuleValidator.validate(&rule(v.clone()));
-        assert!(refused.iter().any(|p| p.location == "threshold.fire"), "{refused:?}");
+        assert!(
+            refused.iter().any(|p| p.location == "threshold.fire"),
+            "{refused:?}"
+        );
         v["threshold"]["fire"] = "every_event".into();
         v["exclusive"] = serde_json::json!({"group": "brute", "per": []});
         let refused = EngineRuleValidator.validate(&rule(v));

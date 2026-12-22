@@ -409,11 +409,7 @@ fn register_content(r: &mut Registrar) {
         Permission::DetectionWrite,
         "-start",
     );
-    crud_served::<
-        routing::KnownScanner,
-        routing::KnownScanner,
-        LoadedView<routing::KnownScanner>,
-    >(
+    crud_served::<routing::KnownScanner, routing::KnownScanner, LoadedView<routing::KnownScanner>>(
         r,
         "/api/v1/detection/known-scanners",
         "/api/v1/detection/known-scanners/{id}",
