@@ -1506,6 +1506,7 @@ fn delivery_routes(r: &mut Registrar) {
     r.add(
         Op::post("/api/v1/nodes/report", "reportNodeContent", Access::Node)
             .may_record_nothing()
+            .counts_refusals()
             .summary("Node report: the releases a farm node runs and what it could not get")
             .describe(
                 "Farm nodes only. Codes, identifiers and hashes; no free text. A report that \
@@ -1754,6 +1755,13 @@ async fn pull_kill(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
             }
             None => state::note_node_report(&ctx, generation, status).await,
         }
+    }
+    // A node asks every few seconds: what its reports left to record is written then.
+    if leaving.is_none()
+        && let Some(NodeRef::FarmNode { name }) = &ctx.principal().node
+        && let Err(e) = delivery::record_overdue(&ctx, name).await
+    {
+        tracing::warn!(node = %name, error = %e, "report change not recorded yet");
     }
     let doc = state::kill_list_document(&ctx).await?;
     Ok(doc_response(&headers, &doc))

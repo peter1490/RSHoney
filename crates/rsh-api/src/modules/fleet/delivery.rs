@@ -392,35 +392,22 @@ pub async fn post_report(
     };
     let now = ctx.now();
     let unchanged = current.as_ref().is_some_and(|c| c.value.report == report);
-    let within = |since: Option<Timestamp>, long| {
-        since.is_some_and(|t| now.duration_since(t).is_some_and(|d| d < long))
-    };
     let mut recorded_at = current.as_ref().and_then(|c| c.value.recorded_at);
     let mut unrecorded = current.as_ref().map_or(0, |c| c.value.unrecorded);
-    if unchanged {
+    if unchanged && !overdue(recorded_at, unrecorded, now) {
         // It only says that the node is still there: its time is refreshed now and then, and
         // there is nothing to audit.
         ctx.nothing_to_audit();
-        if within(current.as_ref().map(|c| c.value.reported_at), REPORT_REFRESH) {
+        let reported = current.as_ref().map(|c| c.value.reported_at);
+        if within(reported, REPORT_REFRESH, now) {
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
-    } else if within(recorded_at, RECORD_EVERY) {
+    } else if !unchanged && within(recorded_at, RECORD_EVERY, now) {
         ctx.nothing_to_audit();
         unrecorded = unrecorded.saturating_add(1);
     } else {
-        ctx.audit_write(
-            AuditEvent::object("node_release_report", &node)
-                .action("nodes.content.report")
-                .detail(json!({
-                    "desired_generation": report.desired_generation,
-                    "catalogue_generation": report.catalogue_generation,
-                    "releases": report.releases.len(),
-                    "problems": report.problems.len(),
-                    "failed": report.failed.len(),
-                    "unrecorded_changes": unrecorded,
-                })),
-        )
-        .await?;
+        // Unchanged, it is the last of those that were not recorded.
+        record(&ctx, &node, &report, unrecorded.saturating_sub(u32::from(unchanged))).await?;
         recorded_at = Some(now);
         unrecorded = 0;
     }
@@ -440,6 +427,60 @@ pub async fn post_report(
         None => repo.insert(&node, next).await?,
     };
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+fn within(since: Option<Timestamp>, long: Duration, now: Timestamp) -> bool {
+    since.is_some_and(|t| now.duration_since(t).is_some_and(|d| d < long))
+}
+
+/// Whether changes are left unrecorded and the minute that held them back is over.
+fn overdue(recorded_at: Option<Timestamp>, unrecorded: u32, now: Timestamp) -> bool {
+    unrecorded > 0 && !within(recorded_at, RECORD_EVERY, now)
+}
+
+/// The record of a report, after `unrecorded` changes that have none.
+async fn record(
+    ctx: &Ctx,
+    node: &str,
+    report: &NodeReport,
+    unrecorded: u32,
+) -> Result<(), ApiError> {
+    ctx.audit_write(
+        AuditEvent::object("node_release_report", node)
+            .action("nodes.content.report")
+            .detail(json!({
+                "desired_generation": report.desired_generation,
+                "catalogue_generation": report.catalogue_generation,
+                "releases": report.releases.len(),
+                "problems": report.problems.len(),
+                "failed": report.failed.len(),
+                "unrecorded_changes": unrecorded,
+            })),
+    )
+    .await
+}
+
+/// Records what a node's reports left unrecorded, although it says nothing new: its last
+/// change, and how often it was refused.
+pub(super) async fn record_overdue(ctx: &Ctx, node: &str) -> Result<(), ApiError> {
+    ctx.record_counted_refusals(
+        AuditEvent::object("node_release_report", node).action("reportNodeContent"),
+    )
+    .await;
+    let repo = ctx.port::<dyn Repository<NodeContent>>()?;
+    let Some(current) = repo.get(node).await? else {
+        return Ok(());
+    };
+    let mut next = current.value;
+    let now = ctx.now();
+    if !overdue(next.recorded_at, next.unrecorded, now) {
+        return Ok(());
+    }
+    record(ctx, node, &next.report, next.unrecorded.saturating_sub(1)).await?;
+    next.recorded_at = Some(now);
+    next.unrecorded = 0;
+    repo.update(node, current.revision, next).await?;
+    Ok(())
 }
 
 /// What the farm nodes last reported, by node.

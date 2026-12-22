@@ -3030,3 +3030,76 @@ async fn a_node_that_misses_publications_is_behind_however_often_they_come() {
     // What was published 100 s ago is not due yet, nor is the newest.
     assert!(!says(held + 1).await);
 }
+
+/// The records of action `action`, each with its detail.
+fn audit_details(fx: &Fx, action: &str) -> Vec<Value> {
+    fx.h.audit
+        .records()
+        .into_iter()
+        .filter(|r| r.action == action)
+        .map(|r| serde_json::to_value(&r.detail).expect("detail"))
+        .collect()
+}
+
+/// A node that is refused over and over writes one record a minute, which counts the others,
+/// also when it then stops sending.
+#[tokio::test]
+async fn refused_reports_are_audited_once_a_minute() {
+    let fx = setup().await;
+    let send = || async {
+        let r =
+            fx.h.post("/api/v1/nodes/report", &fx.node, json!({"releases": "no"}))
+                .await;
+        assert!(r.status.is_client_error(), "{}", r.text());
+    };
+    for _ in 0..100 {
+        send().await;
+    }
+    assert_eq!(audit_details(&fx, "reportNodeContent").len(), 1);
+    fx.h.env.advance(Duration::from_secs(61));
+    send().await;
+    let records = audit_details(&fx, "reportNodeContent");
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["unrecorded_refusals"], 99, "{records:?}");
+
+    send().await;
+    send().await;
+    fx.h.env.advance(Duration::from_secs(61));
+    for _ in 0..2 {
+        fx.h.get("/api/v1/nodes/kill-switches", &fx.node).await;
+    }
+    let records = audit_details(&fx, "reportNodeContent");
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[2]["unrecorded_refusals"], 2, "{records:?}");
+}
+
+/// The last change within the minute is recorded once the minute is over, although the node
+/// says nothing new: at its next poll, or with its next report.
+#[tokio::test]
+async fn a_change_held_back_is_recorded_when_the_minute_is_over() {
+    let fx = setup().await;
+    let says = |generation: u64| says_it_stopped(&fx, &fx.node, generation);
+    let generations = || -> Vec<Value> {
+        audit_details(&fx, "nodes.content.report")
+            .iter()
+            .map(|d| d["desired_generation"].clone())
+            .collect()
+    };
+    says(1).await;
+    says(2).await;
+    fx.h.get("/api/v1/nodes/kill-switches", &fx.node).await;
+    assert_eq!(generations(), [json!(1)]);
+    fx.h.env.advance(Duration::from_secs(61));
+    for _ in 0..2 {
+        fx.h.get("/api/v1/nodes/kill-switches", &fx.node).await;
+    }
+    assert_eq!(generations(), [json!(1), json!(2)]);
+
+    fx.h.env.advance(Duration::from_secs(61));
+    says(3).await;
+    says(4).await;
+    fx.h.env.advance(Duration::from_secs(61));
+    says(4).await;
+    says(4).await;
+    assert_eq!(generations(), [1, 2, 3, 4].map(|g| json!(g)));
+}
