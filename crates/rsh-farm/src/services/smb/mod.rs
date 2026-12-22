@@ -23,6 +23,7 @@
 //! [`common`] also holds the building blocks of the RDP service.
 
 pub mod descriptor;
+mod scopes;
 mod shares;
 mod telemetry;
 
@@ -35,6 +36,7 @@ use rsh_proto_smb::{SmbHandler, SmbPersona};
 use rsh_vfs::Actor;
 
 use self::descriptor::{MANIFEST_KIND, PERSONA_KIND, ShareSpec, SmbDescriptor};
+use self::scopes::Scopes;
 use self::shares::{OpenFiles, Router, ShareWorld, TokenHits};
 use self::telemetry::{QUEUE, SessionHandler, Shares, Telemetry, TelemetryDeps, Work};
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
@@ -80,6 +82,7 @@ pub struct SmbInstance {
     ntlm: Arc<dyn TokenExchangeFactory>,
     deps: TelemetryDeps,
     router: Arc<Router>,
+    scopes: Scopes,
     warnings: Vec<String>,
 }
 
@@ -164,6 +167,7 @@ impl SmbInstance {
                     &ctx.decoy.id.to_string(),
                     &spec.config,
                 ))),
+                persona.files.path_limits.as_ref(),
             )
         };
         for s in persona.shares.iter().filter(|s| s.kind == ShareKind::Disk) {
@@ -244,7 +248,12 @@ impl SmbInstance {
             ));
         }
         let profile_ref = ctx.binding.profile.to_string();
+        let shared = !shares.is_empty()
+            && shares
+                .values()
+                .all(|w| w.vfs().config().world_mode == rsh_vfs::WorldMode::Shared);
         Ok(Self {
+            scopes: Scopes::new(shared),
             persona: Arc::new(persona),
             ntlm,
             deps: TelemetryDeps {
@@ -292,6 +301,7 @@ impl SmbInstance {
             hits,
             bridge: bridge.clone(),
             open_files: open_files.clone(),
+            scope: self.scopes.of(&actor.id),
         });
         let engine = rsh_proto_smb::serve_connection(
             io,

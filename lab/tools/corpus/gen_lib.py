@@ -16,8 +16,9 @@ import struct
 PH_RE = re.compile(
     r"\{\{(target\.(?:host|addr|port)|client\.(?:addr|port)"
     r"|rand\.(alnum|hex|digits):([0-9]+)(?:#[A-Za-z0-9_-]+)?"
-    # Format 2 (lab/corpus/FORMAT.md section 2.1): variables extracted from an earlier response.
-    r"|var\.[A-Za-z0-9_-]+)\}\}"
+    # Format 2 (lab/corpus/FORMAT.md section 2.1): variables extracted from an earlier response,
+    # persona facts of the target, and lengths computed when the probe runs.
+    r"|var\.[A-Za-z0-9_-]+|fact\.[A-Za-z0-9_.-]+|(?:begin|end|len):[A-Za-z0-9_-]+)\}\}"
 )
 
 HOST = "{{target.host}}"

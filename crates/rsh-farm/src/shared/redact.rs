@@ -157,20 +157,25 @@ impl Reported {
         secret_bytes(secret).is_some_and(|b| self.reports(b))
     }
 
-    /// The credential event that reported `secret` was dropped.
-    pub(crate) fn withdraw(&self, secret: &CapturedSecret) {
+    /// The credential event that reported `secret` was dropped. `true` when nothing reports
+    /// it any more.
+    pub(crate) fn withdraw(&self, secret: &CapturedSecret) -> bool {
         let Some(bytes) = secret_bytes(secret) else {
-            return;
+            return false;
         };
         let mut all = self.0.lock();
-        if let Some(i) = all.iter().position(|e| e.secret.as_ref() == bytes)
-            && let Some(entry) = all.get_mut(i)
-        {
-            entry.events = entry.events.saturating_sub(1);
-            if entry.events == 0 && entry.queued == 0 {
-                all.remove(i);
-            }
+        let Some(i) = all.iter().position(|e| e.secret.as_ref() == bytes) else {
+            return true;
+        };
+        let Some(entry) = all.get_mut(i) else {
+            return true;
+        };
+        entry.events = entry.events.saturating_sub(1);
+        if entry.events == 0 && entry.queued == 0 {
+            all.remove(i);
+            return true;
         }
+        false
     }
 }
 
@@ -193,6 +198,80 @@ impl Reported {
         }
         out
     }
+}
+
+/// Marks an event that still holds a password no credential event of the session reports
+/// (one past what a request reports, or dropped by a full queue): how many there are
+/// (`passwords_not_reported`; `passwords_uncounted` when there were more than are counted),
+/// and that reading it takes the right to read credentials (`access`). Every text of `extra`
+/// is looked at, and `statement` when the event carries one elsewhere; `read` reads a text
+/// of the event's dialect.
+#[cfg_attr(
+    not(any(feature = "svc-postgres", feature = "svc-mysql", feature = "svc-tds")),
+    allow(dead_code)
+)]
+pub(crate) fn mark_left_in(
+    extra: &mut serde_json::Map<String, Value>,
+    statement: &str,
+    read: impl Fn(&[u8]) -> Written,
+    reported: &Reported,
+) {
+    fn texts<'v>(value: &'v Value, out: &mut Vec<&'v str>) {
+        match value {
+            Value::String(s) => out.push(s),
+            Value::Array(a) => a.iter().for_each(|v| texts(v, out)),
+            Value::Object(o) => o.values().for_each(|v| texts(v, out)),
+            _ => {}
+        }
+    }
+    let mut all = vec![statement];
+    extra.values().for_each(|v| texts(v, &mut all));
+    let mut left: HashSet<Vec<u8>> = HashSet::new();
+    let mut more = false;
+    for text in all {
+        let written = read(text.as_bytes());
+        more |= written.holds_more();
+        // The text may also be a connection string (a target).
+        let strings = secrets::connection_passwords(text.as_bytes());
+        for s in written.secrets().iter().chain(&strings.secrets) {
+            if s.is_written()
+                && !s.value.is_empty()
+                // Not what is left of a password cut before, nor the start of a
+                // reported one where the text stops.
+                && !is_cut_mark(&s.value)
+                && !reported.reports(&s.value)
+                && !(s.span.end >= text.len() && reported.begins(&s.value))
+            {
+                left.insert(s.value.clone());
+            }
+        }
+    }
+    if !left.is_empty() {
+        extra.insert("passwords_not_reported".into(), left.len().into());
+    }
+    if more {
+        extra.insert("passwords_uncounted".into(), true.into());
+    }
+    if more || !left.is_empty() {
+        extra.insert("access".into(), "credential".into());
+    }
+}
+
+/// Whether a value read where a password stands is the mark that replaced one: whole, cut
+/// short by a length limit, or with the SQL that closes the string it stood in.
+#[cfg_attr(
+    not(any(feature = "svc-postgres", feature = "svc-mysql", feature = "svc-tds")),
+    allow(dead_code)
+)]
+fn is_cut_mark(value: &[u8]) -> bool {
+    [secrets::REDACTED.as_bytes(), REDACTED.as_bytes()]
+        .into_iter()
+        .any(|mark| {
+            mark.starts_with(value)
+                || value.strip_prefix(mark).is_some_and(|rest| {
+                    matches!(rest.first(), Some(b'\'' | b'"' | b')' | b',' | b';'))
+                })
+        })
 }
 
 impl Reports for Reported {
@@ -412,6 +491,8 @@ pub struct Written {
     dialect: Dialect,
     transact_sql: bool,
     max_tokens: usize,
+    /// Some password was read and not kept: there were more than a request keeps.
+    more: bool,
 }
 
 impl Written {
@@ -438,6 +519,7 @@ impl Written {
             dialect,
             transact_sql,
             max_tokens,
+            more: false,
         }
     }
 
@@ -483,9 +565,20 @@ impl Written {
         let known = self.found.secrets.iter().any(|s| {
             s.value == secret.value && s.account == secret.account && s.variable == secret.variable
         });
-        if !known && self.found.secrets.len() < MAX_WRITTEN {
-            self.found.secrets.push(secret);
+        if known {
+            return;
         }
+        if self.found.secrets.len() < MAX_WRITTEN {
+            self.found.secrets.push(secret);
+        } else {
+            self.more = true;
+        }
+    }
+
+    /// Whether the request holds passwords that [`Written::secrets`] does not list, past
+    /// what is kept or looked up for one request.
+    pub fn holds_more(&self) -> bool {
+        self.more
     }
 
     /// Whether `value` is exactly one of the passwords.
@@ -510,17 +603,23 @@ impl Written {
         let mut bytes = 0usize;
         for mut secret in std::mem::take(&mut self.found.secrets) {
             if self.found.secrets.len() >= MAX_WRITTEN {
+                self.more = true;
                 break;
             }
             if let Some(name) = &secret.variable {
-                if looked_up.len() >= MAX_VARIABLES
-                    || !looked_up.insert((name.clone(), secret.account.clone()))
-                {
+                let key = (name.clone(), secret.account.clone());
+                if looked_up.contains(&key) {
                     continue;
                 }
+                if looked_up.len() >= MAX_VARIABLES {
+                    self.more = true;
+                    continue;
+                }
+                looked_up.insert(key);
                 match lookup(name) {
                     Some(value) => {
                         if bytes > 0 && bytes.saturating_add(value.len()) > MAX_RESOLVED_BYTES {
+                            self.more = true;
                             continue;
                         }
                         bytes = bytes.saturating_add(value.len());
@@ -1099,7 +1198,11 @@ pub fn url_passwords(text: &str) -> Vec<(Range<usize>, Option<String>)> {
 
 /// `%XX` decoded (and `+` as a space in a form).
 pub(crate) fn percent_decode(s: &str, plus: bool) -> Vec<u8> {
-    let b = s.as_bytes();
+    percent_decode_bytes(s.as_bytes(), plus)
+}
+
+/// [`percent_decode`] of bytes that may not be text.
+pub(crate) fn percent_decode_bytes(b: &[u8], plus: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while let Some(&c) = b.get(i) {
@@ -1439,6 +1542,27 @@ mod tests {
                 "{taken} steps for {call}"
             );
         }
+    }
+
+    #[test]
+    fn a_request_says_when_it_holds_more_passwords_than_are_kept() {
+        let mut written = Written::in_transact_sql(b"", SQL_TOKENS);
+        for i in 0..MAX_WRITTEN {
+            written.add(&format!("Kept-{i}"));
+        }
+        written.add("Kept-0");
+        assert!(!written.holds_more(), "a password known already");
+        written.add("One-too-many");
+        assert!(written.holds_more());
+        assert_eq!(written.secrets().len(), MAX_WRITTEN);
+
+        // Variables past those that are looked up.
+        let sql: String = (0..=MAX_VARIABLES)
+            .map(|i| format!("x password = @p{i}; "))
+            .collect();
+        let mut written = Written::in_transact_sql(sql.as_bytes(), SQL_TOKENS);
+        written.resolve_variables(|name| Some(format!("value-of-{name}")));
+        assert!(written.holds_more());
     }
 
     #[test]

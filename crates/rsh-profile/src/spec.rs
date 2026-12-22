@@ -242,6 +242,16 @@ pub struct MeasuredReference {
     pub captured: Option<String>,
 }
 
+/// A TLS persona a measurement served the profile's TLS surfaces with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasuredTlsPersona {
+    /// The name `surfaces[].tls_persona` gives it, for example `nginx/1.30.9`.
+    pub name: String,
+    /// SHA-256 of the persona file that was served, in hexadecimal.
+    pub sha256: String,
+}
+
 /// A probe set a measurement replayed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -273,6 +283,10 @@ pub struct GateMeasurement {
     pub content_sha256: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<MeasuredReference>,
+    /// The TLS personas the replica served. What was measured over TLS holds for these
+    /// personas only: a host that configures others compares these digests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tls_personas: Vec<MeasuredTlsPersona>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corpus: Vec<MeasuredCorpus>,
     /// The held-out sets, which the compiler never saw (the `generalisation` check).
@@ -1291,6 +1305,11 @@ pub struct FieldCondSpec {
     pub present: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<BytesMatchSpec>,
+    /// Persona facts the value must be one of, byte for byte: each a dotted path to a scalar
+    /// or to a list of scalars (`users.logins`). What tells an account the decoy has from one
+    /// it has not, whatever the decoy is called.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fact: Vec<String>,
 }
 
 /// Flow-state condition.
@@ -1873,6 +1892,11 @@ pub struct ChunkedSpec {
     /// Size of each chunk after `sizes` (0: the rest in one chunk).
     #[serde(default)]
     pub rest: usize,
+    /// Sizes of the last chunks, in order, counted from the end of the body: what `sizes` and
+    /// `rest` split is what comes before them. A server flushes at a place in its output, not
+    /// at a byte count, so the chunk that holds an echoed value is the one that grows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tail: Vec<usize>,
     /// Upper-case hexadecimal chunk sizes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub upper: bool,

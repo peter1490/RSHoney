@@ -15,6 +15,7 @@ set to make the gate pass: write a new held-out request instead.
 
 from __future__ import annotations
 
+import sets_wordpress
 from gen_lib import HOST, UA, chunked, probe, recv, req, ri, send
 
 FORM_TYPE = "Content-Type: application/x-www-form-urlencoded"
@@ -172,16 +173,189 @@ def bodies(t: Targets, prefix: str, tags: list, kinds=("cl0", "nolength", "large
 
 
 def existing(t: Targets, prefix: str, tags: list):
-    """The common forms of every further resource that exists."""
+    """Every `Connection` form of every further resource that exists."""
     P = []
     for path in t.existing:
-        for method, cname, conn in (("GET", "absent", None), ("GET", "ka", "keep-alive"),
-                                    ("HEAD", "absent", None), ("HEAD", "close", "close")):
+        for method, (cname, conn) in ((m, c) for m in ("GET", "HEAD") for c in CONNS):
             cls = "class:dir-redirect" if path in (t.directory, "/downloads") else "class:static"
             # A trailing slash is part of the name: /downloads and /downloads/ differ.
             name = slug(path) + ("-slash" if path.endswith("/") else "")
             P.append(one(f"{prefix}{method.lower()}-{cname}-{name}", f"{method} {path}, Connection {cname}",
                          tags + [cls], **request(method, path, conn)))
+    return P
+
+
+#: Query strings no server has seen: the parameter names are drawn anew in every run.
+QUERIES = [("pair", "?{{rand.alnum:3}}={{rand.digits:4}}"), ("word", "?{{rand.hex:8}}")]
+
+
+def queried(paths: list, prefix: str, tags: list):
+    """A resource asked with a query string it has no use for, in two shapes. What the
+    captures show for both, the compiler may answer to any query."""
+    asked = [("pair", "GET", cname, conn) for cname, conn in CONNS]
+    asked += [("word", "GET", "close", "close"), ("pair", "HEAD", "absent", None),
+              ("word", "HEAD", "close", "close"), ("pair", "HEAD", "ka", "keep-alive")]
+    P = []
+    for path in paths:
+        for shape, method, cname, conn in asked:
+            P.append(one(f"{prefix}{method.lower()}-{cname}-{slug(path)}-query-{shape}",
+                         f"{method} {path} with a query nobody knows, Connection {cname}",
+                         tags + ["class:static"], **request(method, path + dict(QUERIES)[shape], conn)))
+    return P
+
+
+def spelled(spellings: list, prefix: str, tags: list):
+    """Spellings of a resource that `http-core` and `http-class` ask with `Connection: close`,
+    without that header and with keep-alive."""
+    P = []
+    for name, target in spellings:
+        for cname, conn in (CONNS[0], CONNS[2]):
+            P.append(one(f"{prefix}get-{cname}-spelled-{name}", f"GET {target}, Connection {cname}",
+                         tags + ["class:normalise"], **request("GET", target, conn)))
+    return P
+
+
+SPELLINGS = [
+    ("encoded-letter", "/%72obots.txt"), ("encoded-dot", "/robots%2etxt"), ("upper", "/ROBOTS.TXT"),
+    ("capital", "/Robots.txt"), ("dot-segment", "/./robots.txt"), ("double-slash", "//robots.txt"),
+    ("dot-dot", "/docs/../robots.txt"), ("encoded-dots", "/docs/%2e%2e/robots.txt"),
+    ("encoded-slash", "/docs%2Fgetting-started.html"), ("inner-slashes", "/docs//getting-started.html"),
+    ("directory-query", "/docs?x=1"), ("absolute", f"http://{HOST}/robots.txt"),
+    ("absolute-root", f"http://{HOST}/"),
+]
+
+
+def attacked(prefix: str, tags: list):
+    """What a credential attack on WordPress and its discovery ask, without `Connection` and
+    with keep-alive: the forms tools send (the `wordpress` set asks with `Connection: close`,
+    and a form nobody captured is answered 404)."""
+    cookie = "Cookie: wordpress_test_cookie=WP%20Cookie%20check"
+    login = "log={{rand.alnum:10}}&pwd={{rand.alnum:12}}&wp-submit=Log+In&testcookie=1"
+    call = ('<?xml version="1.0"?><methodCall><methodName>wp.getUsersBlogs</methodName><params>'
+            "<param><value><string>{{rand.alnum:10}}</string></value></param>"
+            "<param><value><string>{{rand.alnum:12}}</string></value></param>"
+            "</params></methodCall>")
+    P = []
+    for cname, conn in (("absent", None), ("ka", "keep-alive")):
+        for name, desc, headers in (("login", "Failed login", [cookie]),
+                                    ("login-nocookie", "Failed login without the test cookie", [])):
+            P.append(one(f"{prefix}post-{cname}-{name}", f"{desc}, Connection {cname}",
+                         tags + ["class:login"],
+                         **request("POST", "/wp-login.php", conn, headers=headers, body=login)))
+        xml = request("POST", "/xmlrpc.php", conn, body=call)
+        xml["headers"] = ["Content-Type: text/xml"]
+        P.append(one(f"{prefix}post-{cname}-xmlrpc-login", f"XML-RPC login, Connection {cname}",
+                     tags + ["class:xmlrpc"], **xml))
+        paths = ["/robots.txt", "/wp-cron.php", "/wp-content/uploads/", "/favicon.ico"]
+        # The keep-alive GET of the XML-RPC endpoint is a held-out request.
+        for path in paths + (["/xmlrpc.php"] if conn is None else []):
+            P.append(one(f"{prefix}get-{cname}-{slug(path)}", f"GET {path}, Connection {cname}",
+                         tags + ["class:static"], **request("GET", path, conn)))
+    return P
+
+
+def forms_of_wordpress(tags: list):
+    """Every page, file and API route the `wordpress` set asks, in each `Connection` form, by
+    GET and HEAD: a client that sends no `Connection` header must not get another answer than
+    the one that sends `close`, and a resource must be asked in clear and over TLS alike.
+    Derived from that set, so that a resource added there is asked in these forms too."""
+    # The home page, the directory without slash and the `existing` resources are asked in
+    # every form already.
+    seen = {WORDPRESS.hit, WORDPRESS.directory, *WORDPRESS.existing}
+    probes = [p for make in (sets_wordpress.discovery, sets_wordpress.users, sets_wordpress.rest,
+                             sets_wordpress.content, sets_wordpress.plugins, sets_wordpress.auth)
+              for p in make()]
+    P = []
+    for p in probes:
+        sent = [step[1] for step in p["steps"] if step[0] == "send"]
+        if len(sent) != 1:
+            continue
+        head, _, body = sent[0].partition("\r\n\r\n")
+        line, *headers = head.split("\r\n")
+        method, target, _ = line.split(" ", 2)
+        if method not in ("GET", "HEAD") or body or target in seen:
+            continue
+        if any(h.lower().startswith(("cookie:", "content-", "expect:")) for h in headers):
+            continue
+        seen.add(target)
+        for m, (cname, conn) in ((m, c) for m in ("GET", "HEAD") for c in CONNS):
+            P.append(one(f"{m.lower()}-{cname}-{p['id']}", f"{m} {target}, Connection {cname}",
+                         tags + [t for t in p["tags"] if t.startswith("class:")],
+                         **request(m, target, conn)))
+    return P
+
+
+#: Files the web server serves by itself: a query changes nothing to them.
+WORDPRESS_FILES = [
+    "/readme.html", "/license.txt", "/wp-includes/js/jquery/jquery.min.js",
+    "/wp-includes/css/dist/block-library/style.min.css", "/wp-content/themes/astra/style.css",
+]
+
+#: Paths discovery tools ask that the `wordpress` set did not.
+DISCOVERY = [
+    ("plugins-no-slash", "/wp-content/plugins"), ("themes-no-slash", "/wp-content/themes"),
+    ("uploads-no-slash", "/wp-content/uploads"),
+]
+
+
+def discovery(tags: list):
+    P = []
+    for name, path in DISCOVERY:
+        for method, (cname, conn) in ((m, c) for m in ("GET", "HEAD") for c in CONNS):
+            P.append(one(f"{method.lower()}-{cname}-{name}", f"{method} {path}, Connection {cname}",
+                         tags + ["class:dir-redirect"], **request(method, path, conn)))
+    listing = ('<?xml version="1.0"?><methodCall><methodName>system.listMethods</methodName>'
+               "<params></params></methodCall>")
+    for cname, conn in CONNS:
+        r = request("POST", "/xmlrpc.php", conn, body=listing)
+        r["headers"] = ["Content-Type: text/xml"]
+        P.append(one(f"post-{cname}-xmlrpc-list-methods", f"system.listMethods, Connection {cname}",
+                     tags + ["class:xmlrpc"], **r))
+    return P
+
+
+#: Who tries to log in: a name no site has, the accounts the site does have (persona facts,
+#: so that no name is written here), and empty fields.
+LOGINS = [
+    ("unknown", "{{rand.alnum:10}}"),
+    ("admin", "{{fact.admin_login}}"),
+    ("user-1", "{{fact.users.logins.0}}"),
+    ("user-2", "{{fact.users.logins.1}}"),
+    ("user-3", "{{fact.users.logins.2}}"),
+    ("email", "{{fact.users.emails.0}}"),
+    ("unknown-email", "{{rand.alnum:8}}%40example.com"),
+    ("empty", ""),
+]
+
+
+def posted(body: str) -> dict:
+    """A form whose length is known only when the probe runs (it may hold a persona fact)."""
+    return dict(headers=["Cookie: wordpress_test_cookie=WP%20Cookie%20check", "Content-Length: {{len:body}}"],
+                body="{{begin:body}}" + body + "{{end:body}}")
+
+
+def logins(tags: list):
+    """Failed logins with a wrong password: an existing account is told apart from a name the
+    site does not have, so both must be asked, in each `Connection` form."""
+    P = []
+    for i, (name, user) in enumerate(LOGINS):
+        for cname, conn in CONNS:
+            # The password and the return address are drawn anew, with differing lengths, so
+            # that no answer can be told apart by the size of the request.
+            body = (f"log={user}&pwd={{{{rand.alnum:{9 + i}}}}}&wp-submit=Log+In&testcookie=1")
+            P.append(one(f"post-{cname}-login-{name}", f"Wrong password for {name}, Connection {cname}",
+                         tags + ["class:login"],
+                         **request("POST", "/wp-login.php", conn, **posted(body))))
+        body = (f"log={user}&pwd={{{{rand.alnum:{20 - i}}}}}&wp-submit=Log+In"
+                f"&redirect_to=%2F{{{{rand.alnum:{5 + i}}}}}&testcookie=1")
+        P.append(one(f"post-close-login-{name}-redirect", f"Wrong password for {name} with a return address",
+                     tags + ["class:login"],
+                     **request("POST", "/wp-login.php", "close", **posted(body))))
+    for name, user in (("unknown", "{{rand.alnum:10}}"), ("admin", "{{fact.admin_login}}")):
+        body = f"log={user}&pwd=&wp-submit=Log+In&testcookie=1"
+        P.append(one(f"post-close-login-{name}-no-password", f"Login as {name} without a password",
+                     tags + ["class:login"],
+                     **request("POST", "/wp-login.php", "close", **posted(body))))
     return P
 
 
@@ -228,14 +402,16 @@ def holdout_site():
         "/shell.jsp", "/solr/admin/info/system",
     ])
     P += [
-        H("about-close-cased", "A page, Connection: Close as some clients write it", "GET", "/about.html", "Close",
-          ua="Mozilla/5.0 zgrab/0.x"),
-        H("robots-ka-cased", "robots.txt, Connection: Keep-Alive", "GET", "/robots.txt", "Keep-Alive",
-          ua="python-requests/2.32.5"),
-        H("docs-host-port", "A directory index, the Host with its port", "GET", "/docs/", None, host=HOST + ":80"),
-        H("root-host-upper", "The Host in capitals", "GET", "/", None, host="WWW.NORTHWIND-TRADING.EXAMPLE"),
-        H("contact-cookies", "A page with cookies and a forwarded address", "GET", "/contact.html", "keep-alive",
-          headers=["Cookie: session=0123456789abcdef", "X-Forwarded-For: 203.0.113.9"]),
+        H("about-10-keep-alive-cased", "A page, HTTP/1.0 with Connection: Keep-Alive as some clients write it",
+          "GET", "/about.html", "Keep-Alive", version="HTTP/1.0", ua="Mozilla/5.0 zgrab/0.x"),
+        H("js-10-keep-alive-cased", "A script, HTTP/1.0 with Connection: KEEP-ALIVE", "GET", "/assets/js/site.js",
+          "KEEP-ALIVE", version="HTTP/1.0", ua="python-requests/2.32.5"),
+        H("docs-host-dot", "A directory index, the Host with a trailing dot", "GET", "/docs/", None,
+          host="www.northwind-trading.example."),
+        H("index-query-host-upper", "The Host in capitals", "GET", "/index.html?lang=en", None,
+          host="WWW.NORTHWIND-TRADING.EXAMPLE"),
+        H("contact-query-cookies", "A page with cookies and a forwarded address", "GET", "/contact.html?ref=mail",
+          "keep-alive", headers=["Cookie: session=0123456789abcdef", "X-Forwarded-For: 203.0.113.9"]),
         H("css-head-10-ka", "HEAD of a stylesheet, HTTP/1.0 keep-alive", "HEAD", "/assets/css/site.css",
           "keep-alive", version="HTTP/1.0"),
         H("sitemap-get-10-close", "A file, HTTP/1.0 close", "GET", "/sitemap.xml", "close", version="HTTP/1.0",
@@ -263,7 +439,7 @@ def holdout_site():
             method="POST", target="/upload.php", headers=[FORM_TYPE, "Content-Length: 2097152"]),
         one("post-100g-announced", "POST announcing 100 GiB to /", ["held-out", "body-not-sent"],
             method="POST", target="/", conn=None, headers=[FORM_TYPE, "Content-Length: 107374182400"]),
-        H("expect-cased", "Expect: 100-Continue as some clients write it", "POST", "/", None,
+        H("expect-cased", "Expect: 100-Continue as some clients write it", "POST", "/submit", None,
           headers=["Expect: 100-Continue"]),
         H("expect-head", "HEAD with Expect: 100-continue", "HEAD", "/about.html", None,
           headers=["Expect: 100-continue"]),
@@ -281,30 +457,44 @@ def holdout_wordpress():
         "/api/v1/users", "/server-status", "/cgi-bin/luci", "/vendor/autoload.php",
     ])
     P += [
-        H("login-absent", "The login page without Connection", "GET", "/wp-login.php", None,
-          headers=["Accept-Language: en-GB"]),
-        H("readme-head", "HEAD of readme.html", "HEAD", "/readme.html", None, ua="WPScan v3 (https://wpscan.org)"),
-        H("license-get", "license.txt, a core file", "GET", "/license.txt", "keep-alive"),
-        H("content-dir", "The content directory", "GET", "/wp-content/", None),
+        H("login-return", "The login page with a return address, without Connection", "GET",
+          "/wp-login.php?redirect_to=%2Fwp-admin%2Fprofile.php", None, headers=["Accept-Language: en-GB"]),
+        H("readme-head-10", "HEAD of readme.html, HTTP/1.0", "HEAD", "/readme.html", None, version="HTTP/1.0",
+          ua="WPScan v3 (https://wpscan.org)"),
+        H("logo-get", "A core image, as a scanner hashes it", "GET", "/wp-includes/images/w-logo-blue.png",
+          "keep-alive"),
+        H("mu-plugins-dir", "A content directory without slash", "GET", "/wp-content/mu-plugins", None),
         H("xmlrpc-get", "GET of the XML-RPC endpoint", "GET", "/xmlrpc.php", "keep-alive"),
-        H("author-2", "User enumeration by number", "GET", "/?author=2", None),
+        H("author-8", "User enumeration by number", "GET", "/?author=8", None),
         H("includes-dir", "The includes directory without slash", "GET", "/wp-includes", None),
         H("root-iphost", "The home page by address", "HEAD", "/", "close", host="198.51.100.23"),
     ]
     return P
 
 
+#: The static files of the site, asked with a query as well.
+SITE_FILES = [p for p in SITE.existing if not p.endswith("/") and p not in ("/downloads",)]
+
+
 def sets():
     d = {"transport": "tcp", "service": "http"}
+    tls = {"transport": "tls", "service": "https"}
     site = [(n, f(SITE, "", ["form"])) for n, f in (
         ("matrix.yaml", matrix), ("host.yaml", hosts), ("expect.yaml", expects), ("body.yaml", bodies),
         ("existing.yaml", existing))]
+    site.append(("query.yaml", queried(["/", "/docs/"] + SITE_FILES, "", ["form"])))
+    site.append(("spelled.yaml", spelled(SPELLINGS, "", ["form"])))
     wordpress = [
         ("matrix.yaml", matrix(WORDPRESS, "", ["form"])),
         ("host.yaml", hosts(WORDPRESS, "", ["form"], [h for h in HOSTS if h[0] in ("nohost", "iphost")])),
         ("expect.yaml", expects(WORDPRESS, "", ["form"])),
         ("body.yaml", bodies(WORDPRESS, "", ["form"], ("cl0", "huge", "chunked"))),
         ("existing.yaml", existing(WORDPRESS, "", ["form"])),
+        ("attack.yaml", attacked("", ["form"])),
+        ("resources.yaml", forms_of_wordpress(["form"])),
+        ("query.yaml", queried(WORDPRESS_FILES, "", ["form"])),
+        ("discovery-paths.yaml", discovery(["form"])),
+        ("logins.yaml", logins(["form"])),
     ]
     about = {
         "matrix.yaml": "Method, Connection and HTTP version for an existing resource, missing paths, "
@@ -312,11 +502,24 @@ def sets():
         "host.yaml": "The forms of Host",
         "expect.yaml": "Expect: 100-continue and an expectation no server knows",
         "body.yaml": "How a request body is framed and how large it is announced",
-        "existing.yaml": "Further existing resources, in the common forms",
+        "existing.yaml": "Further existing resources, in every Connection form",
+        "attack.yaml": "Login and discovery requests, without Connection and with keep-alive",
+        "query.yaml": "Files asked with a query string they have no use for",
+        "spelled.yaml": "Spellings of a resource, without Connection and with keep-alive",
+        "resources.yaml": "Every resource of the wordpress set, without Connection and with keep-alive",
+        "discovery-paths.yaml": "Directories without their slash and the XML-RPC method list",
+        "logins.yaml": "Wrong passwords for existing accounts, unknown names and empty fields",
     }
     return {
         "http-forms": {n: (about[n], d, p) for n, p in site},
+        # The same probes over HTTPS: what a server answers there holds its own scheme (a
+        # redirect to a directory with its slash names `https://`), and no request asked only
+        # in clear shows it.
+        "http-forms-tls": {n: (about[n], tls, p) for n, p in site},
         "wordpress-forms": {n: (about[n], d, p) for n, p in wordpress},
+        # The same probes over HTTPS: without them a form asked only in clear is answered over
+        # TLS as it was in clear (the login page's redirect to HTTPS then points to itself).
+        "wordpress-forms-tls": {n: (about[n], tls, p) for n, p in wordpress},
         "http-holdout": {"requests.yaml": ("Requests no compiled set sends", d, holdout_site())},
         "wordpress-holdout": {"requests.yaml": ("Requests no compiled set sends", d, holdout_wordpress())},
     }

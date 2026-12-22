@@ -277,16 +277,48 @@ async fn lumen_logged_in_commands() {
 
 #[tokio::test(start_paused = true)]
 async fn lumen_discards_pipelined_input() {
-    let (svc, _probes) = services("lumen");
+    let (svc, probes) = services("lumen");
     let (mut c, task) = start(lumen(), svc, ConnInfo::for_test(), env());
     c.reply().await;
     c.send(b"USER bob\r\nPASS x\r\nSYST\r\n").await;
     assert_eq!(c.reply().await, "331 Lumen: password required\r\n");
-    // Nothing else is answered: the pipelined lines were dropped.
+    // Nothing else is answered: the pipelined lines were dropped. They are still recorded.
     assert_eq!(c.cmd("QUIT").await, "221 Lumen: goodbye\r\n");
     let summary = task.await.unwrap().unwrap();
-    assert_eq!(summary.commands, 2);
-    assert_eq!(summary.credentials, 0);
+    assert_eq!(summary.commands, 4);
+    assert_eq!(summary.credentials, 1);
+    let served: Vec<(String, bool)> = probes
+        .kinds()
+        .into_iter()
+        .filter_map(|k| match k {
+            FtpEventKind::Command { verb, served, .. } => Some((verb, served)),
+            _ => None,
+        })
+        .collect();
+    let served: Vec<(&str, bool)> = served.iter().map(|(v, s)| (v.as_str(), *s)).collect();
+    assert_eq!(
+        served,
+        [
+            ("USER", true),
+            ("PASS", false),
+            ("SYST", false),
+            ("QUIT", true)
+        ]
+    );
+}
+
+/// A `USER` line the server drops is recorded and changes nothing in the live session.
+#[tokio::test(start_paused = true)]
+async fn a_discarded_user_line_does_not_change_the_session() {
+    let (svc, _probes) = services("lumen");
+    let (mut c, task) = start(lumen(), svc, ConnInfo::for_test(), env());
+    c.reply().await;
+    c.send(b"USER alice\r\nUSER bob\r\n").await;
+    assert_eq!(c.reply().await, "331 Lumen: password required\r\n");
+    assert_eq!(c.cmd("QUIT").await, "221 Lumen: goodbye\r\n");
+    let summary = task.await.unwrap().unwrap();
+    assert_eq!(summary.commands, 3);
+    assert_eq!(summary.user.as_deref(), Some("alice"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -359,6 +391,7 @@ async fn anonymous_login_and_jail() {
                 credential,
                 decision,
                 username_raw,
+                ..
             } => Some((credential, decision, username_raw)),
             _ => None,
         })

@@ -811,6 +811,7 @@ impl<'a> Ctx<'a> {
                 FramingTemplate::Chunked {
                     sizes: c.sizes.clone(),
                     rest: c.rest,
+                    tail: c.tail.clone(),
                     upper: c.upper,
                     width: usize::from(c.width),
                     trailers,

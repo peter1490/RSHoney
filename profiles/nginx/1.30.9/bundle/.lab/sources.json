@@ -10,6 +10,7 @@
       "platform": "linux",
       "captured": null
     },
+    "tls_persona": "nginx/1.30.9",
     "allow_literals": [],
     "generalise": {
       "parametric": true,
@@ -48,20 +49,56 @@
   "sources": [
     {
       "set": "http-core",
-      "version": 1,
-      "sha256": "e9d00f8e0e516b20b534524bf859933f95af908299ccb4a59e207f114c40e624",
+      "version": 2,
+      "sha256": "729a5e54fdc888f787aed3dc850497d1ac5fef158b3500bb7e143dc78f61f305",
       "analysis": "lab/out/work/nginx-1.30.9/analysis-http-core.json",
       "captures": [
-        "lab/out/captures/nginx-1.30.9-A-immediate-20261222T043725Z-91cd"
+        "lab/out/captures/nginx-1.30.9-A-immediate-20261222T110916Z-f4ee"
+      ]
+    },
+    {
+      "set": "http-class",
+      "version": 1,
+      "sha256": "6392f0e0162e8574b67f326f61aeb07629964b92bcd72859df66f106ef47bc4a",
+      "analysis": "lab/out/work/nginx-1.30.9/analysis-http-class.json",
+      "captures": [
+        "lab/out/captures/nginx-1.30.9-A-immediate-20261222T112106Z-b41a"
       ]
     },
     {
       "set": "http-forms",
-      "version": 1,
-      "sha256": "89250795b0d3683cae2c4403fa6c2abc5adfbbbdcdfae64143fb0da1d01956cb",
+      "version": 2,
+      "sha256": "ebb152493a9fab87d96eb5f34041c1444b2e6c46eaf9ddf008ea83bf37a15167",
       "analysis": "lab/out/work/nginx-1.30.9/analysis-http-forms.json",
       "captures": [
-        "lab/out/captures/nginx-1.30.9-A-immediate-20261222T050107Z-0e03"
+        "lab/out/captures/nginx-1.30.9-A-immediate-20261222T202949Z-e5b6"
+      ]
+    },
+    {
+      "set": "http-forms-tls",
+      "version": 1,
+      "sha256": "b011248281a1a25d1c6bb9db65c84be17986f89b051da6144f3090c670fde7f8",
+      "analysis": "lab/out/work/nginx-1.30.9/analysis-http-forms-tls.json",
+      "captures": [
+        "lab/out/captures/nginx-1.30.9-A-immediate-20261222T204328Z-9341"
+      ]
+    },
+    {
+      "set": "http-state",
+      "version": 1,
+      "sha256": "227988e0db408faa10daa99f65e12fc120ded0989e9791a269b8596ecfd27de1",
+      "analysis": "lab/out/work/nginx-1.30.9/analysis-http-state.json",
+      "captures": [
+        "lab/out/captures/nginx-1.30.9-A-immediate-20261222T112939Z-659c"
+      ]
+    },
+    {
+      "set": "http-malformed",
+      "version": 2,
+      "sha256": "6ad3e14b56aa04c849a2bab67a846d4a7576fddd04ab4463aa1561c57218093f",
+      "analysis": "lab/out/work/nginx-1.30.9/analysis-http-malformed.json",
+      "captures": [
+        "lab/out/captures/nginx-1.30.9-A-immediate-20261222T113432Z-1607"
       ]
     }
   ]

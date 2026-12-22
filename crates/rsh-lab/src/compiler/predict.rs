@@ -222,7 +222,7 @@ pub async fn predict(
             transport: Transport::Tcp,
             decoy_id: "rsh-lab-predict".into(),
             session_id: format!("predict/{}", r.run.run),
-            tls: None,
+            tls: crate::compiler::plan::tls_of(&r.run),
         };
         let mut per_step: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
         let mut end: Option<ConnectionDisposition> = None;

@@ -10,6 +10,13 @@ profile:
   version: 7.2.0
   build: wordpress-7.2.tar.gz sha256 acacf7a3a824549863e0815ad0f6b2733af8e57483957d44144bf1ba0fa8fc40 on rshlab/wordpress-lamp:deb13-apache2.4.71-php8.4.28-mariadb11.8.9
   platform: linux
+# The TLS persona captured for this product (profiles/tls/), named in the https surface.
+tls_persona: wordpress/7.2.0
 # A request whose form no capture holds is answered like this captured one, and counted as a miss.
 miss:
   answer: wordpress/http-404
+# The persona's two page slugs are words WordPress and its plugins also write for their own
+# reasons (contact-form-7, wp-admin/about.php). Accepted as literals: a decoy with other page
+# slugs would still answer these paths and write some of these words (profiles/README.md,
+# "Known gaps"). The third entry is "about" as the compiled YAML writes it in hexadecimal.
+allow_literals: ["about", "contact", "61626f7574"]

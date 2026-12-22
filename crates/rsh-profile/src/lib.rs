@@ -83,6 +83,7 @@ pub use runtime::{
 };
 pub use spec::{
     CheckRecord, CheckState, GateCheck, GateMeasurement, MeasuredCorpus, MeasuredReference,
+    MeasuredTlsPersona,
 };
 pub use state::{FlowInstance, FlowValue, MemoryStateStore, ScopeKey, StateKey, StateStore};
 pub use template::escape_template;

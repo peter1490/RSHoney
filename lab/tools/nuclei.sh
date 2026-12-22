@@ -35,7 +35,7 @@ if [[ "$full" == 1 ]]; then
 elif [[ "$web" == 1 ]]; then
   sel=(-t /templates/http/technologies -t /templates/http/exposed-panels -t /templates/ssl
        -t /templates/http/honeypot -t /templates/network/honeypot)
-  [[ "$ref" == wordpress-* ]] && sel+=(-t /templates/http/misconfiguration/wordpress
+  [[ "$ref" == wordpress-* || "$ref" == cand-wordpress* ]] && sel+=(-t /templates/http/misconfiguration/wordpress
                                        -t /templates/http/vulnerabilities/wordpress)
 else
   sel=(-t /templates/network/detection -t /templates/network/honeypot -t /templates/ssl

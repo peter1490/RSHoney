@@ -20,6 +20,8 @@ use crate::error::LabError;
 
 /// Most bytes read from the server in one exchange.
 const MAX_EXCHANGE: usize = 256 << 10;
+/// Most bytes of a non-TLS answer kept whole (what a persona's `respond` reaction takes).
+const MAX_ANSWER: usize = 16_384;
 /// Most records and handshake messages looked at.
 const MAX_ITEMS: usize = 256;
 
@@ -43,8 +45,14 @@ pub enum Reply {
     Closed,
     /// Nothing arrived within the timeout and the connection stayed open.
     Silent,
-    /// Bytes that are not a TLS answer (for instance an HTTP response), first 64 kept.
-    Other { start: String },
+    /// Bytes that are not a TLS answer (for instance an HTTP response), first 64 kept in
+    /// `start`; `data` holds all of them, in hexadecimal, when the server closed after them
+    /// and they are at most [`rsh_tls`]'s largest `respond` answer.
+    Other {
+        start: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+    },
 }
 
 /// One ClientHello, field by field.
@@ -429,6 +437,92 @@ pub(crate) fn version_name(v: u16) -> String {
     }
 }
 
+/// What a server's first flight has in common between two handshakes of the same server:
+/// record types and versions, ServerHello fields except the random values, certificate
+/// shapes, key exchange parameters and alerts. `None` when `data` does not start like a TLS
+/// record. Used to compare the answer to a hand-built ClientHello, whose random values and
+/// certificate differ between any two servers.
+pub(crate) fn flight_shape(data: &[u8]) -> Option<String> {
+    use rsh_fingerprint::x509::{parse_certificate, x509_shape_fingerprint};
+
+    if !matches!(data, [ALERT | HANDSHAKE, 3, ..]) {
+        return None;
+    }
+    let f = flight(data);
+    let mut out = String::new();
+    for (kind, version, _) in &f.records {
+        out.push_str(&format!("record {kind} {version:04x};"));
+    }
+    for (level, description) in &f.alerts {
+        out.push_str(&format!("alert {level} {description};"));
+    }
+    for (kind, body) in &f.messages {
+        out.push_str(&format!("message {kind}"));
+        match *kind {
+            // ServerHello: everything but the random, the session id's value and the key
+            // share's public key.
+            2 => match ServerHelloSummary::parse(body) {
+                Some(sh) => {
+                    out.push_str(&format!(
+                        " version {:04x}/{:04x} suite {:04x} compression {} session_id {} \
+                         downgrade {:?} extensions",
+                        sh.legacy_version.0,
+                        sh.selected_version.0,
+                        sh.cipher_suite.0,
+                        sh.compression,
+                        sh.session_id.len(),
+                        sh.downgrade_sentinel,
+                    ));
+                    for e in &sh.extensions {
+                        if e.ext_type.0 == 51 {
+                            out.push_str(&format!(" 51:{}", e.data.len()));
+                        } else {
+                            out.push_str(&format!(" {}={}", e.ext_type.0, hex::encode(&e.data)));
+                        }
+                    }
+                }
+                None => out.push_str(" unreadable"),
+            },
+            // Certificate: the shape of each certificate.
+            11 => {
+                let mut list = body.get(3..).unwrap_or_default();
+                for _ in 0..MAX_ITEMS {
+                    let Some(&[a, b, c]) = list.get(..3) else {
+                        break;
+                    };
+                    let len = usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c);
+                    let Some(der) = list.get(3..3usize.saturating_add(len)) else {
+                        break;
+                    };
+                    match parse_certificate(der) {
+                        Ok(c) => out.push_str(&format!(" {}", x509_shape_fingerprint(&c).value)),
+                        Err(_) => out.push_str(" unreadable"),
+                    }
+                    list = list.get(3usize.saturating_add(len)..).unwrap_or_default();
+                }
+            }
+            // ServerKeyExchange (ECDHE): curve, point length, signature scheme and length.
+            12 => {
+                if let [curve_type, hi, lo, point_len, rest @ ..] = body.as_slice() {
+                    let after = rest.get(usize::from(*point_len)..).unwrap_or_default();
+                    out.push_str(&format!(" {curve_type} {hi:02x}{lo:02x} {point_len}"));
+                    if let [s0, s1, l0, l1, ..] = after {
+                        out.push_str(&format!(
+                            " {s0:02x}{s1:02x} {}",
+                            u16::from_be_bytes([*l0, *l1])
+                        ));
+                    }
+                } else {
+                    out.push_str(" unreadable");
+                }
+            }
+            _ => out.push_str(&format!(" {}", body.len())),
+        }
+        out.push(';');
+    }
+    Some(out)
+}
+
 /// What an exchange amounts to.
 pub(crate) fn reply(x: &Exchange) -> Reply {
     let f = flight(&x.data);
@@ -455,6 +549,7 @@ pub(crate) fn reply(x: &Exchange) -> Reply {
     let head = x.data.get(..x.data.len().min(64)).unwrap_or_default();
     Reply::Other {
         start: head.escape_ascii().to_string(),
+        data: (x.closed && x.data.len() <= MAX_ANSWER).then(|| hex::encode(&x.data)),
     }
 }
 
@@ -493,6 +588,8 @@ mod tests {
             let mut records_like = record(HANDSHAKE, 0x0303, &data);
             records_like.extend_from_slice(&data);
             let _ = flight(&records_like);
+            let _ = flight_shape(&records_like);
+            let _ = flight_shape(&data);
         }
     }
 }

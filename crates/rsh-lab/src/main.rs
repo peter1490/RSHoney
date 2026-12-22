@@ -74,6 +74,8 @@ enum Cmd {
     Compile(CompileArgs),
     /// Compile (optional), serve the bundle in-process over TCP, replay the corpus, gate.
     Build(BuildArgs),
+    /// Serve a compiled bundle on 127.0.0.1 until interrupted (for external tools).
+    ServeBundle(ServeBundleArgs),
     /// What the measurement recorded in a bundle amounts to, as a farm would judge it.
     Verdict(VerdictArgs),
     /// Where a byte of a compiled response comes from.
@@ -343,6 +345,13 @@ struct BuildArgs {
     /// reference: replayed by the gate alone, as the `generalisation` check.
     #[arg(long = "held-out", num_args = 1..)]
     held_out: Vec<PathBuf>,
+    /// TLS persona captured for the product (`profiles/tls/<product>/<version>/persona.yaml`):
+    /// the replica serves the reference's TLS services with it, under a certificate shaped
+    /// like the reference's, and the TLS fingerprints are compared. Without it, probes of TLS
+    /// services are not replayed. It must be the persona the bundle's surfaces name
+    /// (`surfaces[].tls_persona`); its name and digest are recorded with the measurement.
+    #[arg(long = "tls-persona")]
+    tls_persona: Option<PathBuf>,
     /// Exit 0 when these checks passed (bytes, tools, fingerprints, detectors, consistency,
     /// timing, generalisation) instead of requiring the whole gate. Not with --no-record.
     #[arg(long = "require", value_delimiter = ',', conflicts_with = "no_record")]
@@ -538,6 +547,20 @@ struct LearnArgs {
     /// Learn report (Markdown).
     #[arg(long)]
     report: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct ServeBundleArgs {
+    /// Compiled bundle (sources from its `.lab/sources.json`).
+    #[arg(long)]
+    bundle: PathBuf,
+    /// Persona facts (YAML/JSON); default: the bundle's illustrative persona.
+    #[arg(long)]
+    persona: Option<PathBuf>,
+    /// TLS persona of the product: also serve TLS, on a second port. It must be the persona
+    /// the bundle's surfaces name.
+    #[arg(long = "tls-persona")]
+    tls_persona: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -1285,6 +1308,31 @@ async fn main_inner(cli: Cli) -> Result<u8> {
                 }
             }
         }
+        Cmd::ServeBundle(a) => {
+            let env: Arc<dyn rsh_base::Env> = Arc::new(SystemEnv::new());
+            // The captures are only needed for the certificate of the TLS port.
+            let sources = match a.tls_persona {
+                Some(_) => SourcesFile::load(&a.bundle)?.sources()?,
+                None => Vec::new(),
+            };
+            let persona = a.persona.as_deref().map(load_persona).transpose()?;
+            let replica = rsh_lab::compiler::build::serve(
+                &a.bundle,
+                &sources,
+                persona,
+                a.tls_persona.as_deref(),
+                env,
+            )
+            .await?;
+            // One line, then nothing: scripts read the ports from it.
+            let tls = replica
+                .tls_addr()
+                .map_or_else(String::new, |a| format!(" https={}", a.port()));
+            println!("http={}{tls}", replica.addr().port());
+            std::io::Write::flush(&mut std::io::stdout())?;
+            tokio::signal::ctrl_c().await?;
+            Ok(0)
+        }
         Cmd::Build(a) => {
             let env: Arc<dyn rsh_base::Env> = Arc::new(SystemEnv::new());
             let sources = if a.src.analyses.is_empty() {
@@ -1307,6 +1355,7 @@ async fn main_inner(cli: Cli) -> Result<u8> {
             opts.timing = a.timing;
             opts.record = !a.no_record;
             opts.held_out = a.held_out.clone();
+            opts.tls_persona = a.tls_persona.clone();
             opts.class_floors = !a.global_floor;
             opts.class_floor_min_samples = a.class_floor_min_samples;
             if let Some(p) = &a.persona {

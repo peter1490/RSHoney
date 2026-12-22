@@ -24,7 +24,9 @@ pub mod plan;
 pub mod policy;
 pub mod predict;
 pub mod provenance;
+mod repeats;
 pub mod request;
+mod surface;
 pub mod timefmt;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -58,7 +60,7 @@ pub use config::CompilerConfig;
 use emit::BlobOut;
 use persona::{Facts, LeftoverHit, RequiredFact};
 pub use plan::ProbeError;
-use plan::{Cand, ProbeIr, SESSION_FLOW};
+use plan::{Cand, KeyPlan, ProbeIr, SESSION_FLOW};
 use predict::{ClockEnv, Layout};
 use provenance::{BlobProvenance, BlobSpan, Provenance, RouteProvenance, RunRef, WireSpan};
 
@@ -255,6 +257,21 @@ fn ident(s: &str) -> String {
     out
 }
 
+/// Adds the persona facts `cond` compares with.
+fn condition_facts(cond: Option<&rsh_profile::spec::ConditionSpec>, out: &mut BTreeSet<String>) {
+    use rsh_profile::spec::ConditionSpec;
+    match cond {
+        Some(ConditionSpec::All(v) | ConditionSpec::Any(v)) => {
+            for c in v {
+                condition_facts(Some(c), out);
+            }
+        }
+        Some(ConditionSpec::Not(c)) => condition_facts(Some(c), out),
+        Some(ConditionSpec::Field(f)) => out.extend(f.fact.iter().cloned()),
+        _ => {}
+    }
+}
+
 /// A flow name (state, event): `[A-Za-z_][A-Za-z0-9_-]*`, at most 128 bytes, no dots.
 pub(crate) fn flow_name(prefix: &str, id: &str) -> String {
     let mut out = String::from(prefix);
@@ -271,6 +288,51 @@ pub(crate) fn flow_name(prefix: &str, id: &str) -> String {
 
 fn yaml<T: Serialize>(v: &T) -> String {
     rsh_profile::spec::to_yaml(v).unwrap_or_default()
+}
+
+/// Largest route file written: under the 4 MiB the loader reads of one YAML file, with room
+/// to spare.
+const MAX_ROUTE_FILE: usize = 3 * 1024 * 1024;
+
+/// The route files of a bundle: `routes/compiled.yaml`, or numbered parts of it when it would
+/// be larger than `most` bytes. Files load in path order, so the routes keep their order.
+fn route_files(routes: &[RouteSpec], most: usize) -> Result<Vec<(String, String)>, CompileError> {
+    let written = |routes: &[RouteSpec]| {
+        let file = RouteFileSpec {
+            routes: routes.to_vec(),
+        };
+        rsh_profile::spec::to_yaml(&file).map_err(CompileError::Bundle)
+    };
+    if routes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let whole = written(routes)?;
+    if whole.len() <= most {
+        return Ok(vec![("routes/compiled.yaml".into(), whole)]);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut from = 0usize;
+    let mut size = 0usize;
+    for (i, route) in routes.iter().enumerate() {
+        let next = written(std::slice::from_ref(route))?.len();
+        if size > 0 && size.saturating_add(next) > most {
+            parts.push(written(routes.get(from..i).unwrap_or_default())?);
+            from = i;
+            size = 0;
+        }
+        size = size.saturating_add(next);
+    }
+    parts.push(written(routes.get(from..).unwrap_or_default())?);
+    Ok(parts
+        .into_iter()
+        .enumerate()
+        .map(|(n, text)| {
+            (
+                format!("routes/compiled-{:03}.yaml", n.saturating_add(1)),
+                text,
+            )
+        })
+        .collect())
 }
 
 /// Everything needed to assemble a bundle.
@@ -294,12 +356,8 @@ impl Assembly {
         let mut files: BTreeMap<String, Bytes> = BTreeMap::new();
         let profile = rsh_profile::spec::to_yaml(&self.profile).map_err(CompileError::Bundle)?;
         files.insert("profile.yaml".into(), Bytes::from(profile));
-        if !self.routes.is_empty() {
-            let rf = RouteFileSpec {
-                routes: self.routes.clone(),
-            };
-            let text = rsh_profile::spec::to_yaml(&rf).map_err(CompileError::Bundle)?;
-            files.insert("routes/compiled.yaml".into(), Bytes::from(text));
+        for (name, text) in route_files(&self.routes, MAX_ROUTE_FILE)? {
+            files.insert(name, Bytes::from(text));
         }
         let interim: Vec<InterimSpec> = self
             .interim
@@ -361,7 +419,9 @@ pub fn lab_runtime(
     .map_err(|e| CompileError::Bundle(format!("instantiation: {e}")))
 }
 
-/// The candidate target of replays: the reference definition with the persona's facts.
+/// The candidate target of replays: the reference definition, its facts overridden by the
+/// persona's. A fact the persona does not hold keeps the reference's value: a probe may send it
+/// (`{{fact.users.emails.0}}`) although no route reads it.
 pub fn candidate_target(
     reference: &TargetDef,
     persona: &serde_json::Value,
@@ -369,7 +429,7 @@ pub fn candidate_target(
 ) -> TargetDef {
     let mut t = reference.clone();
     t.variant = variant.to_owned();
-    t.facts = persona::flatten(persona);
+    t.facts.extend(persona::flatten(persona));
     t
 }
 
@@ -502,12 +562,9 @@ fn identity(
 
 /// Latency samples of a probe (µs): the reference's first-byte times as the capture rig saw
 /// them (they include the lab's round trip; the replica subtracts its own measured floor).
+/// Answers sent only when a timer of the reference expired are not among them.
 pub(crate) fn probe_samples(p: &ProbeIr<'_>) -> Vec<u64> {
-    p.model
-        .responses
-        .iter()
-        .flat_map(|rm| rm.response_us.iter().copied())
-        .collect()
+    p.samples.clone()
 }
 
 /// An empirical distribution from samples.
@@ -647,6 +704,67 @@ fn interim_policy(probes: &[ProbeIr<'_>]) -> InterimEvidence {
     serde_json::to_value(policy).map_or(InterimEvidence::None, InterimEvidence::Policy)
 }
 
+/// A path asked with query strings whose parameter names are drawn anew in every run, in two
+/// shapes at least, and answered every time as the bare path is: the reference has no use for a
+/// query there. Those exchanges share one key that takes any query; the exact keys of the
+/// queries that were captured still come first.
+fn any_query(cands: &mut [Cand]) {
+    let answer = |c: &Cand| {
+        format!(
+            "{}\n{}\n{}\n{:?}",
+            yaml(&c.emitted.response),
+            yaml(&c.vars),
+            yaml(&c.before_body),
+            c.sets
+        )
+    };
+    let bare: HashSet<(&[u8], &[u8], String)> = cands
+        .iter()
+        .filter_map(|c| match &c.key {
+            KeyPlan::Exact { method, target } => Some((&method[..], &target[..], answer(c))),
+            _ => None,
+        })
+        .collect();
+    // Per method and path: the query shapes asked, and whether each was answered as the bare
+    // path.
+    let mut asked: BTreeMap<(Vec<u8>, String), (BTreeSet<String>, bool)> = BTreeMap::new();
+    for c in cands.iter() {
+        if let KeyPlan::Param {
+            method,
+            path,
+            query: Some(query),
+            blind_query: true,
+            ..
+        } = &c.key
+        {
+            let same = bare.contains(&(&method[..], path.as_bytes(), answer(c)));
+            let seen = asked
+                .entry((method.clone(), path.clone()))
+                .or_insert((BTreeSet::new(), true));
+            seen.0.insert(query.clone());
+            seen.1 &= same;
+        }
+    }
+    for c in cands.iter_mut() {
+        let KeyPlan::Param {
+            method,
+            path,
+            blind_query: true,
+            ..
+        } = &c.key
+        else {
+            continue;
+        };
+        let (method, path) = (method.clone(), path.clone());
+        if asked
+            .get(&(method.clone(), path.clone()))
+            .is_some_and(|(shapes, same)| *same && shapes.len() >= 2)
+        {
+            c.key = KeyPlan::AnyQuery { method, path };
+        }
+    }
+}
+
 /// Compiles `sources` into a bundle.
 pub async fn compile(
     sources: &[Source],
@@ -717,7 +835,21 @@ pub async fn compile(
         .map(|s| plan::echo_sources(&s.analysis))
         .collect();
     let mut failed_probes: HashSet<usize> = HashSet::new();
+    for (pi, message) in repeats::repeated_literals(&probes) {
+        failed_probes.insert(pi);
+        if let Some(p) = probes.get(pi) {
+            errors.push(ProbeError {
+                set: p.set.clone(),
+                probe: p.model.probe.clone(),
+                field: None,
+                message,
+            });
+        }
+    }
     for (pi, p) in probes.iter().enumerate() {
+        if failed_probes.contains(&pi) {
+            continue;
+        }
         let an = &sources[p.src].analysis;
         match plan::cands_of(pi, p, an, &echo[p.src], cfg.inline_body_max, &mut globals).await {
             Ok(c) => cands.extend(c),
@@ -727,6 +859,7 @@ pub async fn compile(
             }
         }
     }
+    any_query(&mut cands);
     // Values computed from the request count, and the edits of the last request allowed.
     let counted = counted::apply(&mut cands, &probes, &mut derived.policy);
     if let Some(lr) = &counted.last_request {
@@ -1084,6 +1217,33 @@ pub async fn compile(
                 });
             }
         }
+        // Facts a condition compares a form value with (the accounts of the instance).
+        let mut asked: BTreeSet<String> = BTreeSet::new();
+        for r in &routes {
+            condition_facts(r.spec.when.as_ref(), &mut asked);
+        }
+        for path in asked {
+            let values = sources
+                .iter()
+                .flat_map(|s| s.captures.meta.iter())
+                .find_map(|m| m.target.facts.get(&path));
+            let value = match values.map(Vec::as_slice) {
+                Some([one]) => serde_json::Value::from(one.clone()),
+                Some(many) => serde_json::Value::from(many.to_vec()),
+                None => {
+                    fact_errors.push(format!("the reference target has no persona fact {path:?}"));
+                    continue;
+                }
+            };
+            let need = generate::FactNeed {
+                path,
+                value,
+                note: "values a form field was captured with".into(),
+            };
+            if let Err(e) = facts.add(&need) {
+                fact_errors.push(e);
+            }
+        }
         if !fact_errors.is_empty() {
             return Err(CompileError::Invalid(fact_errors.join("\n")));
         }
@@ -1150,23 +1310,37 @@ pub async fn compile(
             }
         }
         let head = head::evidence(&probes);
-        let ports: BTreeSet<u16> = probes
-            .iter()
-            .filter_map(|p| p.runs.first().map(|r| r.run.target.port))
+        // The ports the compiled requests went to, in the clear and over TLS.
+        let ports_of = |tls: bool| -> Vec<u16> {
+            probes
+                .iter()
+                .filter_map(|p| p.runs.first())
+                .filter(|r| r.run.tls.is_empty() != tls)
+                .map(|r| r.run.target.port)
+                .collect::<BTreeSet<u16>>()
+                .into_iter()
+                .collect()
+        };
+        let surfaces: Vec<SurfaceSpec> = [false, true]
+            .into_iter()
+            .filter_map(|tls| {
+                let ports = ports_of(tls);
+                (!ports.is_empty()).then(|| SurfaceSpec {
+                    proto: if tls { "https" } else { "http" }.into(),
+                    transport: TransportSpec::Tcp,
+                    ports,
+                    tls,
+                    tls_persona: tls.then(|| cfg.tls_persona.clone()).flatten(),
+                    options: serde_json::Value::Null,
+                })
+            })
             .collect();
         let profile = ProfileSpec {
             format: PROFILE_FORMAT.into(),
             id: profile_id.clone(),
             product: product.clone(),
             source: source_spec.clone(),
-            surfaces: vec![SurfaceSpec {
-                proto: "http".into(),
-                transport: TransportSpec::Tcp,
-                ports: ports.into_iter().collect(),
-                tls: false,
-                tls_persona: None,
-                options: serde_json::Value::Null,
-            }],
+            surfaces,
             connection_policy: connection_policy.clone(),
             fidelity_gate: FidelityGateSpec {
                 tool_parity: cfg.gate.tool_parity,
@@ -1284,6 +1458,7 @@ pub async fn compile(
             .await?;
             proposals = g;
         }
+        surface::keep_to_surface(&mut asm.routes, &route_members, &probes);
         for (_, members, tier) in &route_members {
             for m in members {
                 tiers.insert(*m, tier.clone());
@@ -1546,7 +1721,7 @@ pub async fn compile(
         let mut sidecar = BTreeMap::new();
         sidecar.insert(
             format!("{SIDECAR_DIR}/provenance.json"),
-            serde_json::to_vec_pretty(&prov).map_err(LabError::from)?,
+            serde_json::to_vec(&prov).map_err(LabError::from)?,
         );
         sidecar.insert(
             format!("{SIDECAR_DIR}/compile.json"),

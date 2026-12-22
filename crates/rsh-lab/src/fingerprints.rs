@@ -5,7 +5,8 @@
 //! order as they were on the wire), the X.509 shape of every certificate presented (leaf
 //! first), the negotiated TLS session (`version cipher alpn`), hasshServer over the SSH
 //! server's opening bytes, the HTTP response header order of every HTTP response and the
-//! HTTP/2 server fingerprint (settings, window update, frames) of an HTTP/2 answer. When a
+//! HTTP/2 server fingerprint (settings, window update, frames) of an HTTP/2 answer, and the
+//! JARM hash the capture scanned each TLS service with ([`crate::capture::JARM_FILE`]). When a
 //! capture directory holds the packets of its connections ([`PACKETS_FILE`]), the TCP
 //! fingerprint of every SYN-ACK whose SYN is there too is compared as well. A probe
 //! passes a kind when every value the candidate showed was shown by the reference too; a kind
@@ -28,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::capture::model::ProbeRun;
 use crate::capture::store::Capture;
+use crate::capture::{JARM_FILE, JarmFile};
 use crate::error::LabError;
 use crate::pcap;
 use crate::segment::Protocol;
@@ -46,6 +48,8 @@ pub const PACKETS_FILE: &str = "packets.pcap";
 
 /// The probe name under which the TCP fingerprints are listed.
 const TCP_PROBE: &str = "(tcp)";
+/// The probe name under which the JARM hashes are listed.
+const JARM_PROBE: &str = "(jarm)";
 
 /// One fingerprint kind of one probe on both sides.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,8 +166,32 @@ impl Observed {
                 out.add_run(&cap, run, &registry)?;
             }
             out.add_packets(&d.join(PACKETS_FILE))?;
+            out.add_jarm(&d.join(JARM_FILE))?;
         }
         Ok(out)
+    }
+
+    /// The JARM hash of every service of a capture, when it was scanned.
+    fn add_jarm(&mut self, path: &Path) -> Result<(), LabError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(LabError::io(path, e)),
+        };
+        let file: JarmFile = serde_json::from_str(&text)
+            .map_err(|e| LabError::Capture(format!("{}: {e}", path.display())))?;
+        for (service, hash) in file.services {
+            self.put(JARM_PROBE, format!("jarm:{service}"), hash);
+        }
+        Ok(())
+    }
+
+    /// Keeps what the probes of `ids` showed, and what is about the server rather than one
+    /// probe (TCP, JARM). Cross-service sources are kept: they are not per probe.
+    pub fn retain_probes(&mut self, ids: &BTreeSet<String>) {
+        self.prints.retain(|(probe, _), _| {
+            probe == TCP_PROBE || probe == JARM_PROBE || ids.contains(probe)
+        });
     }
 
     /// The SYN-ACK fingerprints of a packet capture, when there is one.

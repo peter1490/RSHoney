@@ -1,0 +1,89 @@
+===  Form 7 ===
+Contributors: rocklobsterinc, takayukister
+Donate link: https://contactform7.com/donate/
+Tags:  form, schema-woven validation
+Tested up to: 7.2
+Requires at least: 7.1
+Requires PHP: 8.3
+Stable tag: 6.2.6
+License: GPLv2 or later
+License URI: https://www.gnu.org/licenses/gpl-2.0.html
+
+Just another  form plugin. Simple but flexible.
+
+== Description ==
+
+ Form 7 is a plugin designed to be a practical tool for all WordPress users who embrace the philosophy of free and open source software. It employs sophisticatedly modularized architecture and its original [Schema-Woven Validation](https://contactform7.com/schema-woven-validation/) technology.
+
+= Docs and support =
+
+You can find [docs](https://contactform7.com/docs/), [FAQ](https://contactform7.com/faq/) and more detailed information   Form 7 on [contactform7.com](https://contactform7.com/). When you cannot find the answer to your question on the FAQ or in any of the documentation, check the [support forum](https://wordpress.org/support/plugin/-form-7/) on WordPress.org. If you cannot locate any topics that pertain to your particular issue, post a new topic for it.
+
+=  Form 7 needs your support =
+
+It is hard to continue to maintain this plugin without support from users like you. There are several ways for you to [contribute to the project](https://contactform7.com/contributing/): testing, coding, translating it into your local languages, helping other users, financial donations, etc, etc. We equally welcome you regardless of the way you contribute.
+
+= Privacy notices =
+
+See [Plugin privacy notices](https://contactform7.com/plugin-privacy-notices/).
+
+== Installation ==
+
+1. Upload the entire `-form-7` folder to the `/wp-content/plugins/` directory.
+1. Activate the plugin through the **Plugins** screen (**Plugins > Installed Plugins**).
+
+You will find **** menu in your WordPress admin screen.
+
+For basic usage, have a look at the [plugin's website](https://contactform7.com/).
+
+== Frequently Asked Questions ==
+
+Do you have questions or issues with  Form 7? Use these support channels appropriately.
+
+1. [Docs](https://contactform7.com/docs/)
+1. [FAQ](https://contactform7.com/faq/)
+1. [Support forum](https://wordpress.org/support/plugin/-form-7/)
+
+[Support](https://contactform7.com/support/)
+
+== Screenshots ==
+
+1. screenshot-1.png
+
+== Changelog ==
+
+= 6.2.6 =
+
+* [Release announcement](https://contactform7.com/2026/11/23/-form-7-626/)
+
+= 6.2.5 =
+
+* [Release announcement](https://contactform7.com/2026/11/10/-form-7-625/)
+
+= 6.2.4.1 =
+
+* FormDataTree-PHP: Upgraded to 2.0.10.
+
+= 6.2.4 =
+
+* [Release announcement](https://contactform7.com/2026/10/29/-form-7-624/)
+
+= 6.2.3 =
+
+* [Release announcement](https://contactform7.com/2026/10/21/-form-7-623/)
+
+= 6.2.2 =
+
+* [Release announcement](https://contactform7.com/2026/10/11/-form-7-622/)
+
+= 6.2.1 =
+
+* [Release announcement](https://contactform7.com/2026/10/08/-form-7-621/)
+
+= 6.2 =
+
+* [Release announcement](https://contactform7.com/2026/10/06/-form-7-620/)
+
+For more information, see [Releases](https://contactform7.com/category/releases/).
+
+== Upgrade Notice ==

@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use rsh_http::{
     ByteClass, ByteSet, ConnPolicy, HalfClosePolicy, HeaderTimerStart, LingerOnClose, LingerPolicy,
     OnHalfClose, OnTimeout, Parsed, RequestLineRules, ResponseContext, ResponseLimits,
-    ResponseParse, TimeoutRule, VersionSyntax, parse_request, parse_response,
+    ResponseParse, SignatureAction, TimeoutRule, VersionSyntax, parse_request, parse_response,
 };
 use serde::Serialize;
 
@@ -1250,6 +1250,69 @@ fn derive_timeouts(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec
     ));
 }
 
+/// How long after the first byte an answer or a close still counts as made on reading it.
+pub(crate) const AT_ONCE_US: u64 = 1_000_000;
+
+/// What one connection says about bytes that cannot start an HTTP request (a binary protocol,
+/// an SSH banner): `Some(true)`, the reference went on reading them; `Some(false)`, it answered
+/// or closed before a line had ended; `None`, nothing either way.
+fn junk_evidence(tx: &[u8], silent: bool, closed: bool, after_us: u64) -> Option<bool> {
+    let first = *tx.first()?;
+    let token = first.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&first);
+    let junk = tx.starts_with(b"SSH-") || !(token || b"\r\n \t".contains(&first));
+    if !junk {
+        None
+    } else if silent && !closed {
+        Some(true)
+    } else {
+        (!tx.contains(&b'\n') && after_us < AT_ONCE_US).then_some(false)
+    }
+}
+
+/// Whether the reference reads junk as the start of a request. The engine hands bytes with a
+/// foreign signature over at once; a server that only reads lines waits for one.
+fn derive_sniffing(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec<FlowReport>) {
+    let (mut waited, mut acted): (Vec<String>, Vec<String>) = Default::default();
+    for f in runs.iter().filter(|f| !f.client_ended_first()) {
+        let after = f
+            .run
+            .run
+            .outcome
+            .t_us
+            .saturating_sub(f.first_tx_us().unwrap_or(0));
+        let into = match junk_evidence(&f.run.tx, f.run.rx.is_empty(), f.server_closed, after) {
+            Some(true) => &mut waited,
+            Some(false) => &mut acted,
+            None => continue,
+        };
+        if !into.contains(&f.label) {
+            into.push(f.label.clone());
+        }
+    }
+    if waited.is_empty() {
+        return;
+    }
+    if !acted.is_empty() {
+        out.push(report(
+            NOT_DERIVED,
+            format!(
+                "non_http.on_signature: the reference went on reading {} and acted before a line ended on {}",
+                names(&waited),
+                names(&acted)
+            ),
+        ));
+        return;
+    }
+    policy.non_http.on_signature = SignatureAction::ParseAsHttp;
+    out.push(report(
+        DERIVED,
+        format!(
+            "non_http.on_signature = parse_as_http: bytes that cannot start a request were read on, without an answer or a close ({})",
+            names(&waited)
+        ),
+    ));
+}
+
 /// Lingering close: how the reference closes when the client's bytes were not all read.
 fn derive_linger(
     runs: &[RunFacts<'_>],
@@ -1612,6 +1675,7 @@ pub fn derive(sources: &[Source], idle_close_us: u64) -> Derived {
     derive_max_requests(&parsed, &mut policy, &mut reports);
     derive_half_close(&parsed, &mut policy, &mut reports);
     derive_eof(&parsed, &mut policy, &mut reports);
+    derive_sniffing(&parsed, &mut policy, &mut reports);
     let mut json = serde_json::Map::new();
     for (k, (new, old)) in [
         (
@@ -1698,5 +1762,38 @@ pub fn merge(base: &mut serde_json::Value, extra: serde_json::Map<String, serde_
                 obj.insert(k, v);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn junk_says_whether_the_reference_reads_on() {
+        // Bytes no request starts with, no answer, no close: read on.
+        assert_eq!(
+            junk_evidence(b"\x00\x00", true, false, 8_000_000),
+            Some(true)
+        );
+        assert_eq!(
+            junk_evidence(b"SSH-2.0-x\r\n", true, false, 8_000_000),
+            Some(true)
+        );
+        // Closed or answered at once, before a line ended: acted on the first bytes.
+        assert_eq!(
+            junk_evidence(b"\x16\x03\x01", false, true, 900),
+            Some(false)
+        );
+        // Answered after a line had ended, or closed by a timeout: says nothing.
+        assert_eq!(junk_evidence(b"\x00\n", false, true, 900), None);
+        assert_eq!(junk_evidence(b"\x00", true, true, 20_000_000), None);
+        // A request is not junk.
+        assert_eq!(
+            junk_evidence(b"GET / HTTP/1.1", true, false, 8_000_000),
+            None
+        );
+        assert_eq!(junk_evidence(b"\r\n", true, false, 8_000_000), None);
+        assert_eq!(junk_evidence(b"", true, false, 0), None);
     }
 }

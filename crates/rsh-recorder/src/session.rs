@@ -550,6 +550,19 @@ impl SessionShared {
         });
     }
 
+    /// Records why a body was not stored: a sink that declines it under its own limits is
+    /// a limit hit, anything else a storage failure.
+    fn body_not_stored(&self, error: &StorageError, stream: Option<StreamId>, index: u32) {
+        match error {
+            StorageError::Refused(why) => self.limit_hit(
+                LimitKind::Bodies,
+                stream,
+                format!("body-{index:04} declined by the object sink: {why}"),
+            ),
+            _ => self.storage_failure("store body", error),
+        }
+    }
+
     /// Records a storage failure and applies the failure policy.
     pub(crate) fn storage_failure(&self, operation: &str, error: &dyn fmt::Display) {
         let at = self.now().wall;
@@ -1004,7 +1017,14 @@ impl SessionHandle {
             .clone()
             .unwrap_or_else(|| "application/octet-stream".to_owned());
         let first = self.shared.now();
-        match ObjectWriter::begin(&*self.shared.rec.sink, &media, limits.max_object_bytes).await {
+        match ObjectWriter::begin_body(
+            &*self.shared.rec.sink,
+            &media,
+            self.shared.conn.peer.ip(),
+            limits.max_object_bytes,
+        )
+        .await
+        {
             Ok(writer) => {
                 let offered = Arc::new(AtomicU64::new(0));
                 self.shared.state.lock().open_bodies.insert(
@@ -1028,7 +1048,7 @@ impl SessionHandle {
                 })
             }
             Err(e) => {
-                self.shared.storage_failure("store body", &e);
+                self.shared.body_not_stored(&e, meta.stream, index);
                 Err(e.into())
             }
         }
@@ -1169,7 +1189,8 @@ impl BodyWriter {
             )));
         };
         if let Err(e) = w.write(data).await {
-            self.session.storage_failure("store body", &e);
+            self.session
+                .body_not_stored(&e, self.meta.stream, self.index);
             if let Some(w) = self.writer.take() {
                 w.abort().await;
             }
@@ -1212,7 +1233,8 @@ impl BodyWriter {
         let stored = match w.finish().await {
             Ok(s) => s,
             Err(e) => {
-                self.session.storage_failure("store body", &e);
+                self.session
+                    .body_not_stored(&e, self.meta.stream, self.index);
                 return Err(e.into());
             }
         };

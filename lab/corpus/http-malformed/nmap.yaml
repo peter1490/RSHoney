@@ -5,7 +5,8 @@
 # image instrumentisto/nmap:7.98@sha256:96f6ed194519b62421a1a1c57809e65a7f94d2aa1c8c25676f247e5e148c0827.
 # Nmap is distributed under the Nmap Public Source License; see lab/tools/README.md.
 set: http-malformed
-version: 1
+version: 2
+format: 2
 description: "nmap instrumentisto/nmap:7.98 service probes, rarity <= 7 (TCP)"
 defaults: { transport: "tcp", service: "http" }
 probes:
