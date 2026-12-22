@@ -212,6 +212,8 @@ pub enum LdapEvent {
         message_id: i64,
         user_identity: Option<Octets>,
         credential: CapturedCredential,
+        /// The password the server generated, or `*` for every byte of the one the client
+        /// sent: that one is in a [`LdapEvent::PasswordWrite`] of its own.
         new_password: Option<Octets>,
         outcome: Outcome,
     },
@@ -333,6 +335,13 @@ pub trait LdapHandler: Send + Sync + 'static {
     }
     /// Per-principal write overlay shared across connections (`None`: writes refused).
     fn overlay(&self) -> Option<&WriteOverlay>;
+    /// Who is on this connection, for what only its author may meet: a password written
+    /// through the overlay is accepted at that author's next bind, and the one it
+    /// replaced refused, for them alone. By default the source address; a caller that
+    /// knows the actor behind several addresses answers with that.
+    fn author(&self, conn: &ConnInfo) -> String {
+        conn.peer.ip().to_string()
+    }
     /// Enumeration-shape table (`None`: no recognition).
     fn shapes(&self) -> Option<&EnumerationShapes>;
 }

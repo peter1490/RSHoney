@@ -276,6 +276,8 @@ entries:
             max_chain_nodes: 64,
             unknown_object_class: unknown,
             attribute_options: AttributeOptions::Ignored,
+            known_options: None,
+            empty_assertion_undefined: false,
         };
         let none = |_: &str| false;
         let evaluator = Evaluator::new(dir, &policy, &none, SystemTime::UNIX_EPOCH, 1_000_000);

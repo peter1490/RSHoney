@@ -16,7 +16,8 @@ use rsh_base::SystemEnv;
 use rsh_farm::NodeConfig;
 use rsh_farm::frontend::Endpoint;
 use rsh_farm::frontend::channel::ChannelFrontend;
-use rsh_proto_ldap::msg::Control;
+use rsh_proto_ldap::filter::Ava;
+use rsh_proto_ldap::msg::{Change, CompareRequest, Control, ModifyRequest, PartialAttribute};
 use rsh_proto_ldap::{Octets, ProtocolOp};
 use rsh_proto_ntlm::NegotiateFlags;
 use rsh_proto_ntlm::client::{ClientMode, NtlmClient};
@@ -157,6 +158,95 @@ async fn ldap_binds_searches_and_reconnaissance_telemetry() {
                 .is_some_and(|p| p.contains("svc-backup") && p.contains("servicePrincipal"))),
         "{emitted:?}"
     );
+    assert_events_valid(&v);
+    d.farm.stop().await;
+}
+
+/// A password sent outside a bind is in one credential event, and in no other event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ldap_passwords_outside_a_bind_are_one_credential_each() {
+    const PASSWD: &str = "1.3.6.1.4.1.4203.1.11.1";
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag, u8::try_from(content.len()).unwrap()];
+        out.extend_from_slice(content);
+        out
+    }
+    let mut d = DirFarm::start(DirOpts::ldap()).await;
+    let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+    let me = people(ALICE.0);
+    assert_eq!(c.bind(&me, ALICE.1).await.code, 0);
+    let password = |value: &str| (Octets::from("userPassword"), Octets::from(value));
+
+    let (attribute, value) = password("Compared-4411");
+    c.send(ProtocolOp::CompareRequest(CompareRequest {
+        dn: Octets::from(me.as_str()),
+        ava: Ava { attribute, value },
+    }))
+    .await;
+    assert!(c.recv().await.is_some());
+    c.search(BASE_DN, 2, "(userPassword=Asserted-5522)", &["cn"])
+        .await;
+    let change = |operation, value: &str| {
+        let (name, value) = password(value);
+        Change {
+            operation,
+            modification: PartialAttribute {
+                name,
+                values: vec![value],
+            },
+        }
+    };
+    c.send(ProtocolOp::ModifyRequest(ModifyRequest {
+        dn: Octets::from(me.as_str()),
+        changes: vec![change(1, "Deleted-6633"), change(0, "Written-7744")],
+    }))
+    .await;
+    assert!(c.recv().await.is_some());
+    let modify = [tlv(0x80, me.as_bytes()), tlv(0x82, b"Changed-8855")].concat();
+    c.extended(PASSWD, Some(tlv(0x30, &modify))).await;
+    let generate = tlv(0x30, &tlv(0x80, me.as_bytes()));
+    let answered = c.extended(PASSWD, Some(generate)).await;
+    c.unbind().await;
+
+    let v = d.farm.wait_summaries(1).await;
+    let creds = credentials(&v, "ldap");
+    for (mechanism, secret) in [
+        ("ldap-password-compare", "Compared-4411"),
+        ("ldap-password-filter", "Asserted-5522"),
+        ("ldap-password-delete", "Deleted-6633"),
+        ("ldap-password-write", "Written-7744"),
+        ("ldap-password-write", "Changed-8855"),
+    ] {
+        let holding: Vec<&Value> = v
+            .iter()
+            .filter(|e| e.to_string().contains(secret))
+            .collect();
+        assert_eq!(holding.len(), 1, "{secret}: {holding:#?}");
+        assert!(creds.iter().any(|c| *c == holding[0]), "{}", holding[0]);
+        assert!(
+            holding[0].to_string().contains(mechanism),
+            "{mechanism}: {}",
+            holding[0]
+        );
+    }
+    let modifies = ldap_ops(&v, "password_modify");
+    let given: Vec<_> = modifies
+        .iter()
+        .map(|e| e.pointer("/rshoney/ldap/new_password_given"))
+        .collect();
+    assert_eq!(
+        given,
+        [Some(&Value::Bool(true)), Some(&Value::Bool(false))],
+        "{modifies:#?}"
+    );
+    // Only the password the server generated is on the operation's own credential.
+    let generated: Vec<_> = creds
+        .iter()
+        .filter_map(|c| str_at(c, "/rshoney/credential/new_password"))
+        .collect();
+    assert_eq!(answered.code, 0, "{answered:?}");
+    assert_eq!(generated.len(), 1, "{creds:#?}");
+    assert!(!generated[0].contains('*'), "{generated:?}");
     assert_events_valid(&v);
     d.farm.stop().await;
 }

@@ -7,6 +7,10 @@
 //! sensitive attributes, honeytokens). Every bind with a captured secret becomes an
 //! `rshoney.credential` event; honeytokens read become `emitted` honeytoken events, a bind
 //! naming a honeytoken entry a `tripped` one. Text copied from the client is capped.
+//!
+//! A password the client sends outside a bind (written, deleted, compared, asserted in a
+//! filter) comes from the engine as a password write of its own and becomes a credential
+//! event; the event of the operation carries `*` in its place.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -356,23 +360,6 @@ impl Telemetry {
                     put(&mut d, "value", json!(lossy(&value.0)));
                 }
                 out.push(emitter.event(Payload::Ldap(d)));
-                if password {
-                    // A compare on a password attribute is a password guess.
-                    let cred = CapturedCredential {
-                        mechanism: "ldap-compare".into(),
-                        username: Some(lossy(&dn.0)),
-                        domain: None,
-                        workstation: None,
-                        secret: CapturedSecret::PlaintextBytes {
-                            password: value
-                                .0
-                                .get(..value.0.len().min(1024))
-                                .unwrap_or_default()
-                                .to_vec(),
-                        },
-                    };
-                    out.push(self.credential(emitter, &cred, None));
-                }
             }
             LdapEvent::HoneytokenRead {
                 token,
@@ -417,10 +404,18 @@ impl Telemetry {
                 let mut d = ldap("password_modify", Some(*message_id));
                 d.base_dn = user_identity.as_ref().map(|u| lossy(&u.0));
                 put(&mut d, "outcome", json!(label(outcome)));
-                put(&mut d, "new_password_given", json!(new_password.is_some()));
+                // The engine hides the one the client sent, and reports it as a password write.
+                let generated = new_password
+                    .as_ref()
+                    .filter(|p| p.0.iter().any(|b| *b != b'*'));
+                put(
+                    &mut d,
+                    "new_password_given",
+                    json!(new_password.is_some() && generated.is_none()),
+                );
                 out.push(emitter.event(Payload::Ldap(d)));
                 let mut attempt = self.attempt(credential, None);
-                if let Some(np) = new_password {
+                if let Some(np) = generated {
                     attempt
                         .credential
                         .extra

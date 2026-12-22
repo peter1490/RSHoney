@@ -18,8 +18,9 @@ greeting:
       enhanced: "5.5.0"
       text: "Error: SMTP protocol synchronization"
       close: true
-  # Engine approximation of an instant pending-input check (PROVENANCE.md).
-  early_talker_window_ms: 10
+  # The reference checks for input already there, at once: data sent with the connection is
+  # refused, data sent 0.5 ms later is not. 1 ms is the timer's step (PROVENANCE.md).
+  early_talker_window_ms: 1
 
 helo:
   reply:
@@ -72,6 +73,9 @@ syntax:
   tab_separates: true
   allow_bare_local_part: true
   nested_brackets: true
+  # Addresses are read as RFC 822 tokens and parameters as words (`addr-*`, `params-*`).
+  envelope: tokens
+  refuse_leading_hyphen: true
 
 limits:
   command_line_max: 2048
@@ -277,6 +281,14 @@ mail:
       code: 501
       enhanced: "5.5.4"
       text: "Error: Bad NOTIFY parameter syntax"
+    ENVID:
+      code: 501
+      enhanced: "5.5.4"
+      text: "Bad ENVID parameter syntax"
+    ORCPT:
+      code: 501
+      enhanced: "5.5.4"
+      text: "Error: Bad ORCPT parameter syntax"
   size_overflow:
     code: 552
     enhanced: "5.3.4"
@@ -287,7 +299,8 @@ mail:
     text: "Message size exceeds fixed limit"
   params_without_extension: [AUTH]
   allow_duplicate_params: true
-  dsn_checks: [RET, NOTIFY]
+  dsn_checks: [RET, ENVID, NOTIFY, ORCPT]
+  dsn_syntax: relaxed
 
 rcpt:
   ok:
@@ -353,8 +366,9 @@ data:
     code: 552
     enhanced: "5.3.4"
     text: "Error: message file too big"
-  # A Postfix short queue id: the microseconds of the current second, then the inode.
-  queue_id: "{usec_HEX:5}{rand_HEX:5}"
+  # A Postfix short queue id: the microseconds of the current second, then the queue file's
+  # inode in hex, which has no leading zero.
+  queue_id: "{usec_HEX:5}{rand_HEX_nz:5}"
   end_of_data: crlf_only
   bare_lf:
     action: accept
@@ -377,8 +391,18 @@ data:
     enhanced: "5.3.4"
     text: "Chunk exceeds message size limit"
     close: true
-  # Bounded by evidence: 10240001 is read, 99999999999 is refused at once.
-  bdat_chunk_limit: 99999999998
+  # A chunk of 15360000 bytes (1.5 x message_size_limit) is read, one of 15360001 is refused
+  # at once (`bdat-limit-15360000`, `-15360001`).
+  bdat_chunk_limit: 15360000
+  # The limit covers the message so far plus the chunk, counted with normalised line ends:
+  # 6000000 + 9360000 is read, 6000000 + 9360001 is refused, and so is 6000000 bytes of
+  # bare-LF lines (6006000 normalised) + 9360000 (`bdat-limit-cumulative*`).
+  bdat_limit_includes_message: true
+  # `BDAT 0` without LAST (`bdat-null*`).
+  bdat_null:
+    code: 551
+    enhanced: "5.7.1"
+    text: "Null BDAT request"
   bdat_discarded:
     code: 551
     enhanced: "5.0.0"
@@ -386,6 +410,8 @@ data:
   size_count: normalised_lines
 
 recipients:
+  # `jsmith@[10.231.8.10]` and `jsmith@[127.0.0.1]` are local (`addr-literals`).
+  own_address_literals: true
   domains:
     - mail.northwind-trading.example
     - northwind-trading.example
@@ -566,12 +592,16 @@ xclient:
     code: 501
     enhanced: "5.5.4"
     text: "Error: attribute value too long"
+  # Values are C strings; a refused one is shown with `?` for unprintable bytes, and ADDR and
+  # DESTADDR mask more characters ("Authorised proxy" in PROVENANCE.md).
+  values_end_at_nul: true
+  value_mask: "?"
   values:
     NAME: {form: hostname, words: ["[UNAVAILABLE]", "[TEMPUNAVAIL]"]}
     REVERSE_NAME: {form: hostname, words: ["[UNAVAILABLE]", "[TEMPUNAVAIL]"]}
     # inet_protocols = ipv4 in the reference: an IPV6: address is refused.
-    ADDR: {form: ipv4, words: ["[UNAVAILABLE]"]}
-    DESTADDR: {form: ipv4, words: ["[UNAVAILABLE]"]}
+    ADDR: {form: ipv4, words: ["[UNAVAILABLE]"], echo_masked: " \"();<>@\\"}
+    DESTADDR: {form: ipv4, words: ["[UNAVAILABLE]"], echo_masked: " \"();<>@\\"}
     PORT: {form: number, max_length: 5, words: ["[UNAVAILABLE]"]}
     DESTPORT: {form: number, max_length: 5, words: ["[UNAVAILABLE]"]}
     PROTO: {words: [SMTP, ESMTP]}
@@ -615,9 +645,11 @@ xforward:
     code: 501
     enhanced: "5.5.4"
     text: "Error: attribute value too long"
+  values_end_at_nul: true
+  value_mask: "?"
   values:
-    NAME: {form: hostname, words: ["[UNAVAILABLE]"]}
-    ADDR: {form: ipv4, words: ["[UNAVAILABLE]"]}
+    NAME: {form: hostname, words: ["[UNAVAILABLE]"], echo_masked: " \"();<>@\\"}
+    ADDR: {form: ipv4, words: ["[UNAVAILABLE]"], echo_masked: " \"();<>@\\"}
     PORT: {form: number, max_length: 5, words: ["[UNAVAILABLE]"]}
     SOURCE: {words: [LOCAL, REMOTE, "[UNAVAILABLE]"]}
   bad_value:

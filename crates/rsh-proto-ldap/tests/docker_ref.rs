@@ -83,23 +83,19 @@ async fn available() -> bool {
 /// Starts the container and slapd inside it, loaded with the shared entries.
 async fn reference(port: u16) -> Container {
     let name = format!("rsh-proto-ldap-ref-{}", std::process::id());
-    let (code, _, err) = docker(&[
-        "run",
-        "-d",
-        "--rm",
-        "--name",
-        &name,
-        "--network",
-        "host",
-        "--memory",
-        "256m",
-        "--pids-limit",
-        "128",
-        IMAGE,
-        "sleep",
-        "600",
-    ])
-    .await;
+    // Where the host network is not shared, slapd's port is published for the raw requests.
+    let publish = format!("127.0.0.1:{port}:{port}");
+    let (listen, ports): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("0.0.0.0", &["-p", &publish])
+    } else {
+        ("127.0.0.1", &[])
+    };
+    let mut args = vec!["run", "-d", "--rm", "--name", &name];
+    args.extend(DOCKER_NET);
+    args.extend(ports);
+    args.extend(["--memory", "256m", "--pids-limit", "128"]);
+    args.extend([IMAGE, "sleep", "600"]);
+    let (code, _, err) = docker(&args).await;
     assert_eq!(code, 0, "docker run: {err}");
     let c = Container(name);
     let dir = env!("CARGO_MANIFEST_DIR");
@@ -114,9 +110,11 @@ async fn reference(port: u16) -> Container {
             docker(&["cp", &format!("{dir}/{from}"), &format!("{}:{to}", c.0)]).await;
         assert_eq!(code, 0, "docker cp: {err}");
     }
+    // slapd sizes its connection table by the descriptor limit: Docker's default does not fit
+    // the memory limit above.
     let start = format!(
         "mkdir -p /tmp/slapd-db && slapadd -f /tmp/slapd.conf -l /tmp/data.ldif && \
-         slapd -f /tmp/slapd.conf -h 'ldapi://%2Ftmp%2Fldapi ldap://127.0.0.1:{port}'"
+         ulimit -n 1024 && slapd -f /tmp/slapd.conf -h 'ldapi://%2Ftmp%2Fldapi ldap://{listen}:{port}'"
     );
     let (code, out, err) = docker(&["exec", &c.0, "sh", "-c", &start]).await;
     assert_eq!(code, 0, "slapd: {out}{err}");
@@ -142,7 +140,7 @@ fn engine() -> Setup {
         .map(|l| format!("  {l}\n"))
         .collect();
     let text = format!(
-        "{schema}\n  strict_dn_attribute_types: true\nnaming_contexts: [\"{BASE_DN}\"]\n\
+        "{schema}\nnaming_contexts: [\"{BASE_DN}\"]\n\
          indexes: [objectClass, uid, cn]\n\
          constructed:\n  - {{ kind: dn, attribute: entryDN, operational: true }}\n  \
          - {{ kind: value, attribute: subschemaSubentry, value: \"cn=Subschema\", \
@@ -178,10 +176,7 @@ fn result(p: &mut LdapPersona, o: Outcome, code: i64) {
 
 fn control(p: &mut LdapPersona, oid: &str, kind: ControlKind) {
     p.controls.retain(|c| c.oid != oid);
-    p.controls.push(ControlSpec {
-        oid: oid.into(),
-        kind,
-    });
+    p.controls.push(ControlSpec::new(oid, kind));
 }
 
 fn extend(p: &mut LdapPersona) {
@@ -196,6 +191,7 @@ fn extend(p: &mut LdapPersona) {
         target_attribute: "aliasedObjectName".into(),
         max_hops: 16,
         max_dereferenced: 100,
+        problem_matched: Default::default(),
     });
     for (o, code) in [
         (Outcome::ObjectClassViolation, 65),
@@ -263,6 +259,7 @@ fn extend(p: &mut LdapPersona) {
             }),
             other_users: None,
             with_old_password: None,
+            verify_old_password: false,
         },
         anonymous: false,
         response_name: false,
@@ -925,7 +922,7 @@ async fn the_engine_answers_as_slapd_does() {
         eprintln!("SKIP: Docker or the image {IMAGE} is not available");
         return;
     }
-    // A port that was free a moment ago, for slapd inside the host-network container.
+    // A port that was free a moment ago, for slapd inside its container.
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .expect("free port")
@@ -933,7 +930,7 @@ async fn the_engine_answers_as_slapd_does() {
     let container = reference(port).await;
     let s = engine();
     let (addr, server) = serve_tcp(&s).await;
-    let url = format!("ldap://{addr}");
+    let url = format!("ldap://{DOCKER_HOST}:{}", addr.port());
 
     let mut cases = search_cases();
     cases.extend(extended_cases());

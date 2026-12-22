@@ -354,6 +354,9 @@ struct SessionHandler {
     inst: Arc<LdapInstance>,
     pump: Arc<EventPump>,
     start_tls: Option<StartTls>,
+    /// The actor (or the source address): a password written to the directory is the new one
+    /// for them alone, whichever address they come back from.
+    author: String,
 }
 
 impl LdapHandler for SessionHandler {
@@ -383,6 +386,10 @@ impl LdapHandler for SessionHandler {
         self.inst.overlay.as_deref()
     }
 
+    fn author(&self, _conn: &rsh_base::ConnInfo) -> String {
+        self.author.clone()
+    }
+
     fn shapes(&self) -> Option<&EnumerationShapes> {
         Some(self.inst.shapes.as_ref())
     }
@@ -409,6 +416,10 @@ impl LdapInstance {
             inst: self.clone(),
             pump: pump.clone(),
             start_tls,
+            author: ctx
+                .actor
+                .clone()
+                .unwrap_or_else(|| ctx.conn.peer.ip().to_string()),
         });
         let result = tokio::select! {
             r = rsh_proto_ldap::serve_connection(

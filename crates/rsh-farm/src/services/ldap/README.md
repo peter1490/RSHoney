@@ -73,7 +73,13 @@ never reads them:
   - a DN resolves through the directory to the `dn_attribute` value;
   - `DOMAIN\user` and `user@domain` resolve through `accounts.domains`.
 - **NTLM**: the engine's token exchanges call `known_password` through the same mapping.
-- **Compare on a password attribute** is reported as a credential (`ldap-compare`).
+- **A password outside a bind** is a credential of its own, with `*` in its place in the
+  event of the operation: written or set by a password modify (`ldap-password-write`),
+  deleted (`ldap-password-delete`), compared (`ldap-password-compare`), asserted in a filter
+  or a control (`ldap-password-filter`). A password the server generated for a password
+  modify is `new_password` on that operation's credential.
+- **A password written to the directory** is the new one for its author alone: the actor, or
+  the source address when the node names no actor.
 
 ## Events emitted
 
@@ -84,7 +90,7 @@ never reads them:
   - `cldap` (outcome answered, refused or amplification_bounded).
 
   Responses are annotated with `rshoney.response.basis`.
-- `rshoney.credential` for every bind, NTLM exchange and password compare. It carries
+- `rshoney.credential` for every bind, NTLM exchange and password sent outside a bind. It carries
   `honey_account` and the mapped `account`.
 - `rshoney.honeytoken`:
   - `emitted` when a honeytoken value is returned (`planted_in` = `<via>/<dn>/<attr>`);

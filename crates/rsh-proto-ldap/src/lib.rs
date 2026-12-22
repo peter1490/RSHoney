@@ -33,6 +33,7 @@ pub mod octets;
 pub mod overlay;
 pub mod persona;
 pub mod schema;
+mod secrets;
 mod server;
 pub mod shapes;
 pub mod store;

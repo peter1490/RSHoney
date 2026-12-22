@@ -1,6 +1,6 @@
 //! Recipient decisions: what drives user enumeration and relay behaviour.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use rsh_base::{BoxFuture, ConnInfo};
 use serde::{Deserialize, Serialize};
@@ -84,20 +84,26 @@ impl PersonaRecipientPolicy {
                 RecipientDecision::RejectRelay
             }
         };
-        let (local, domain) = match query.address.rsplit_once('@') {
+        // Trailing `@`s name nothing.
+        let address = query.address.trim_end_matches('@');
+        let (local, domain) = match address.rsplit_once('@') {
             Some((l, d)) => (l, Some(d)),
-            None => (query.address, None),
+            None => (address, None),
+        };
+        let is_local = |domain: &str| {
+            is_local(dir, domain)
+                || (dir.own_address_literals && is_own_literal(domain, query.conn.local.ip()))
         };
         if dir.routing_is_relay && local.contains(['%', '!', '@']) {
             return relay();
         }
-        if local.eq_ignore_ascii_case("postmaster") && domain.is_none_or(|d| is_local(dir, d)) {
+        if local.eq_ignore_ascii_case("postmaster") && domain.is_none_or(is_local) {
             return RecipientDecision::Accept;
         }
         match domain {
             None if !dir.bare_local_is_local => return RecipientDecision::RejectUnknown,
             None => {}
-            Some(d) if !is_local(dir, d) => return relay(),
+            Some(d) if !is_local(d) => return relay(),
             Some(_) => {}
         }
         let user = match dir.delimiter.as_deref() {
@@ -123,6 +129,20 @@ fn is_local(dir: &crate::persona::RecipientDirectory, domain: &str) -> bool {
     dir.domains
         .iter()
         .any(|x| x.trim_end_matches('.').eq_ignore_ascii_case(d))
+}
+
+/// Whether `domain` is an address literal for the server's own address or `127.0.0.1`.
+fn is_own_literal(domain: &str, own: IpAddr) -> bool {
+    let Some(literal) = domain.strip_prefix('[').and_then(|d| d.strip_suffix(']')) else {
+        return false;
+    };
+    let literal = literal
+        .split_at_checked(5)
+        .filter(|(tag, _)| tag.eq_ignore_ascii_case("IPv6:"))
+        .map_or(literal, |(_, rest)| rest);
+    literal
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip == own || ip == IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
 impl RecipientPolicy for PersonaRecipientPolicy {

@@ -19625,6 +19625,1500 @@
    ]
   },
   {
+   "id": "bdat-limit-15360000",
+   "description": "BDAT LAST announcing 15 360 000 bytes (no data sent): read, not refused",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<probe@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "BDAT 15360000 LAST\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 3000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "bdat-limit-15360001",
+   "description": "BDAT LAST announcing 15 360 001 bytes: refused at once",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<probe@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "BDAT 15360001 LAST\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "bdat-limit-cumulative",
+   "description": "A 6 000 000-byte chunk, then BDAT announcing 9 360 001 more (no data sent)",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<probe@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "BDAT 6000000\r\n"
+    },
+    {
+     "send": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n",
+     "repeat": 6000
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "BDAT 9360001 LAST\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 3000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "bdat-limit-cumulative-exact",
+   "description": "A 6 000 000-byte chunk, then BDAT announcing 9 360 000 more (no data sent)",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<probe@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "BDAT 6000000\r\n"
+    },
+    {
+     "send": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n",
+     "repeat": 6000
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "BDAT 9360000 LAST\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 3000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "bdat-limit-cumulative-lf",
+   "description": "A 6 000 000-byte chunk of bare-LF lines, then BDAT announcing 9 360 000 more",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<probe@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "BDAT 6000000\r\n"
+    },
+    {
+     "send": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+     "repeat": 6000
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "BDAT 9360000 LAST\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 3000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "bdat-limit-after-chunk",
+   "description": "A 6 000 000-byte chunk, then BDAT announcing 15 360 001 bytes",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<probe@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "BDAT 6000000\r\n"
+    },
+    {
+     "send": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n",
+     "repeat": 6000
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "BDAT 15360001 LAST\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "long-line-straddle",
+   "description": "An over-long RSET line, then a NOOP line crossing the 4096th byte, in one write",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\r\nNOOP yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\r\n"
+    },
+    {
+     "read": 2
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "addr-mail-tokens",
+   "description": "Sender forms read as RFC 822 tokens",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a . b@c>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a(x)@b>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<\"a b\"@example.org>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<@x,@y:b@c>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<(a)>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@b>>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:< ab@example.org >\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<phrase <a@b> >\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@b.>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@[IPv6:::1]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@b@>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "addr-mail-refused",
+   "description": "Sender forms refused",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a b@example.org>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@-b>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@123>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@b,c@d>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<<a@b>c>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@b>x\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<-a@b>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "addr-mail-refused-2",
+   "description": "More refused sender forms",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@b..c>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@[1.2.3]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<<<a@b>>>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@b\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<\"a@b>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@b+c>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a\"x\"@b>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@b.org\\>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "addr-rcpt-forms",
+   "description": "Recipient forms: the address in the refusal is the tokens joined",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<a . b@c>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<a\\@b>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<\"a@b\"@c>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<ab@example.org,>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<a,>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<(c)jsmith(d)>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<J S Mith <jsmith>>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:jsmith(x)\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith>>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<ab@ex\\ample.org>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<a\u0001@b>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<a@b>x\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "addr-literals",
+   "description": "Address literals naming the server are local",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[10.231.8.10]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[127.0.0.1]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[10.231.8.2]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY jsmith@[10.231.8.10]\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@ northwind-trading.example >\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "addr-vrfy",
+   "description": "VRFY reads the same tokens",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY (x)root\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY <@a:root>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY \"root\"\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY a . b\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY a(x)@b\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY root@\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY -x\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY ,\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY a b\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY ro\\ot\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "addr-utf8-domain",
+   "description": "A non-ASCII domain needs SMTPUTF8",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@é.org>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<é@b.org>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@é.org> SMTPUTF8\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<b@é.org>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<b@é.org>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<é@b.org>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "params-words",
+   "description": "Parameters are words; unknown ones are named",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> =x\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> SIZE=1 =x\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> \"x y\"\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> <x y>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\tSIZE=1\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> SIZE\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> FOO=a=b\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> size=1 Size=2\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> SIZE=abc =x\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "params-dsn-mail",
+   "description": "DSN values on MAIL",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> ENVID=a=b\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> ENVID=+4a\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> ENVID=+20\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> ENVID=+00\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> ENVID=+7F\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> ENVID=a ENVID=b\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> RET=HDRS RET=HDRS\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> ENVID=a+\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> AUTH=\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "params-dsn-rcpt",
+   "description": "DSN values on RCPT",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith> ORCPT=rfc822;\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith> ORCPT=x;y ORCPT=x;y\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith> ORCPT=;a\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith> ORCPT=x\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith> NOTIFY=NEVER,\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith> NOTIFY=,success,delay\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith> NOTIFY=NEVER NOTIFY=NEVER\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith> ORCPT=rfc822;a+ZZ\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith> =x\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith> x\ry\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "bdat-null",
+   "description": "BDAT 0 without LAST",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "BDAT 0\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "BDAT 0\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "BDAT 00\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "BDAT 0\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "DATA\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "BDAT 0 LAST\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "bdat-null-discard",
+   "description": "Chunks after BDAT 0 are discarded",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "BDAT 0\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "BDAT 2\r\nab"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "BDAT 0 LAST\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "addr-routes",
+   "description": "A route is dropped when the path starts with it, bracketed or not",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:@x:jsmith@northwind-trading.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:@x:a@b\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<@x:@y:a@b>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<(c)@x:a@b>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:< @x:a@b>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<phrase <@x:a@b>>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY @x,@y:jsmith@northwind-trading.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY @x:jsmith\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY @x:\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY (c)@x:a@b\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
    "id": "timeout-command",
    "description": "Silence after the banner",
    "steps": [
