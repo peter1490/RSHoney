@@ -186,7 +186,9 @@ What the file system must do (the engine relies on it):
   `truncate` changed nothing, the modification time included.
 - `set_attributes` follows links (`lsetstat` too: the trait has no way to ask for the link).
 - New files and directories take the mode `sftp.created_mode` or the one the client asks for,
-  less whatever the account's umask removes: the umask is the file system's to apply.
+  less whatever the account's umask removes: the umask is the file system's to apply. The
+  persona states the reference's in `account_umask` (002 in the captured OpenSSH persona),
+  and the caller applies it to SFTP, SCP and the shell.
 - `names_by_id` answers `users-groups-by-id`. Without it `ls` in OpenSSH's `sftp` prints an
   error and numbers for owners.
 

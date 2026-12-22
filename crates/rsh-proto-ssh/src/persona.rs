@@ -72,6 +72,12 @@ pub struct SshPersona {
     /// system. `None` (or no file system): the command goes to the backend.
     #[serde(default)]
     pub scp: Option<ScpPersona>,
+    /// The umask of the accounts' sessions, as observed on the reference: the permission bits
+    /// a file or directory a session creates loses. The engine creates nothing itself; the
+    /// file system it is given (SFTP, SCP) and the shell apply it. `None`: not observed, and
+    /// they keep their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_umask: Option<u32>,
 }
 
 /// Line terminator of lines the server sends before the binary protocol.
@@ -2368,6 +2374,12 @@ impl SshPersona {
                 message,
             });
         };
+        if self.account_umask.is_some_and(|m| m > 0o777) {
+            issue(
+                "account_umask",
+                "must be permission bits (0 to 0o777)".to_owned(),
+            );
+        }
         let id = &self.identification.version;
         if !id.starts_with("SSH-") {
             issue(

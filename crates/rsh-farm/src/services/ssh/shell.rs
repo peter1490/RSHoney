@@ -344,6 +344,21 @@ impl CommandLine {
         self.world.as_ref().map(|w| w.max_bytes()).unwrap_or(0)
     }
 
+    /// The umask the protocol persona states for its accounts' sessions takes the place of
+    /// the descriptor's, for the shell and the file transfers. A warning when they differed.
+    pub fn apply_account_umask(&mut self, mask: u32) -> Option<String> {
+        match &mut self.engine {
+            Prepared::Shell { umask, .. } if *umask != mask => {
+                let was = std::mem::replace(umask, mask);
+                Some(format!(
+                    "command_line.umask {was:04o} is not used: the persona states the \
+                     accounts' umask {mask:04o}"
+                ))
+            }
+            _ => None,
+        }
+    }
+
     /// The file-creation mask of the shell engine.
     pub fn umask(&self) -> Option<u32> {
         match &self.engine {

@@ -434,6 +434,109 @@ fn status_of(answer: &(u8, Vec<u8>)) -> u32 {
     u32::from_be_bytes([answer.1[4], answer.1[5], answer.1[6], answer.1[7]])
 }
 
+/// The mode of an `SSH_FXP_ATTRS` answer.
+fn mode_of(answer: &(u8, Vec<u8>)) -> u32 {
+    assert_eq!(answer.0, 105, "not attributes: {answer:?}");
+    let word = |at: usize| {
+        u32::from_be_bytes([
+            answer.1[at],
+            answer.1[at + 1],
+            answer.1[at + 2],
+            answer.1[at + 3],
+        ])
+    };
+    let flags = word(4);
+    let size = if flags & 1 != 0 { 8 } else { 0 };
+    let owner = if flags & 2 != 0 { 8 } else { 0 };
+    assert!(flags & 4 != 0, "no permissions: {answer:?}");
+    word(8 + size + owner)
+}
+
+/// Files created over SFTP and by the shell lose what the captured account's umask (002)
+/// removes, not what the descriptor's (022) would.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_are_created_with_the_accounts_umask() {
+    let keys = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let Some(rsa) = rsa_host_key(keys.path()) else {
+        eprintln!("skipped: no ssh-keygen");
+        return;
+    };
+    let mut farm = farm(rsa).await;
+    let stream = TcpStream::connect(farm.addr(DECOY_IP, SSH_PORT))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let mut probe = Probe::new(Box::new(stream), "umask", ProbeConfig::default(), env);
+    probe.handshake().await.unwrap_or_else(|e| panic!("{e}"));
+    assert!(probe.userauth_service().await);
+    let login = build::auth_password("jsmith", "ssh-connection", "Northwind2026!");
+    let answer = probe.userauth(&login).await;
+    assert_eq!(
+        answer.as_ref().and_then(|a| a.first()),
+        Some(&msg::USERAUTH_SUCCESS)
+    );
+    let mut peers = Vec::new();
+    for channel in 0..2 {
+        let _ = probe
+            .send(&build::open_session(channel, 2_097_152, 32_768))
+            .await;
+        let open = probe
+            .recv_until(&[msg::CHANNEL_OPEN_CONFIRMATION], Duration::from_secs(10))
+            .await
+            .unwrap_or_else(|| panic!("no channel"));
+        peers.push(u32::from_be_bytes([open[5], open[6], open[7], open[8]]));
+    }
+    let peer = peers[0];
+    let _ = probe.send(&build::subsystem(peer, "sftp")).await;
+    probe
+        .recv_until(&[msg::CHANNEL_SUCCESS], Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|| panic!("no sftp subsystem"));
+    assert_eq!(sftp(&mut probe, peer, 1, &3u32.to_be_bytes()).await.0, 2);
+    let id = 7u32.to_be_bytes();
+    // A file opened for writing and a directory made, neither with a mode.
+    let mut body = [&id[..], &text(b"/tmp/sent"), &0x1Au32.to_be_bytes()].concat();
+    body.extend_from_slice(&[0; 4]);
+    let handle = sftp(&mut probe, peer, 3, &body).await;
+    assert_eq!(handle.0, 102, "{handle:?}");
+    let close = [&id[..], &handle.1[4..]].concat();
+    assert_eq!(status_of(&sftp(&mut probe, peer, 4, &close).await), 0);
+    let dir = [&id[..], &text(b"/tmp/made"), &[0; 4]].concat();
+    assert_eq!(status_of(&sftp(&mut probe, peer, 14, &dir).await), 0);
+    let stat = |path: &[u8]| [&id[..], &text(path)].concat();
+    let file = sftp(&mut probe, peer, 7, &stat(b"/tmp/sent")).await;
+    assert_eq!(mode_of(&file), 0o100_664);
+    let made = sftp(&mut probe, peer, 7, &stat(b"/tmp/made")).await;
+    assert_eq!(mode_of(&made), 0o040_775);
+
+    let command = "umask; echo x > /tmp/typed; mkdir /tmp/shelled; ls -ld /tmp/typed /tmp/shelled";
+    let _ = probe.send(&build::exec(peers[1], command)).await;
+    let mut out = Vec::new();
+    while let Some(packet) = probe
+        .recv_until(
+            &[msg::CHANNEL_DATA, msg::CHANNEL_CLOSE],
+            Duration::from_secs(10),
+        )
+        .await
+    {
+        // message, channel, then for data its length and bytes.
+        if packet[1..5] != 1u32.to_be_bytes() {
+            continue;
+        }
+        if packet[0] == msg::CHANNEL_CLOSE {
+            break;
+        }
+        out.extend_from_slice(&packet[9..]);
+    }
+    let out = String::from_utf8_lossy(&out).into_owned();
+    assert!(out.starts_with("0002\n"), "{out}");
+    assert!(out.contains("-rw-rw-r--"), "{out}");
+    assert!(out.contains("drwxrwxr-x"), "{out}");
+    drop(probe);
+    farm.wait_summaries(1).await;
+    farm.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sftp_makes_the_hard_link_the_persona_advertises() {
     let keys = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));

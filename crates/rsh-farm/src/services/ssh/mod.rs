@@ -156,8 +156,11 @@ impl SshInstance {
                 ));
             }
         }
-        let cmd = CommandLine::build(&desc, ctx)?;
+        let mut cmd = CommandLine::build(&desc, ctx)?;
         warnings.extend(cmd.warnings().iter().cloned());
+        if let Some(mask) = persona.account_umask {
+            warnings.extend(cmd.apply_account_umask(mask));
+        }
         if (persona.sftp.is_some() || persona.scp.is_some()) && !cmd.has_filesystem() {
             warnings.push(
                 "the persona serves SFTP or SCP but the command line has no filesystem: \

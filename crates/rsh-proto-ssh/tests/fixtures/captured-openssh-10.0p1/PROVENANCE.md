@@ -229,7 +229,9 @@ the script can be run against the engine too (`--port N --prepared`).
 | (engine, any persona) | SFTP: a create of `file/x/` is `ENOTDIR` (create below a file, slash). SCP with `shell_expansion`: a wildcard ending in `/` names directories only (source a wildcard ending in a slash) |
 
 `sftp.limits.max_handles` is 1019: `RLIMIT_NOFILE` 1024 less 5. `sftp.created_mode` is
-`0o100664`: the account's umask is 002.
+`0o100664`: the account's umask is 002. `account_umask` states it for what creates files for
+a session (SFTP, SCP, the shell). `umask` in an `exec` session of the image prints `0002` too
+(observed on 2026-12-22, with `mkdir` 0775 and a redirection 0664).
 
 `scp.expansion_limit_error` (`not_found`) is **not captured**: the reference has no bound on
 what a wildcard may expand to. It is the answer a shell leads to for a word it cannot expand.
