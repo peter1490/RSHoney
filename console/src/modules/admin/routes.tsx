@@ -79,6 +79,14 @@ const routes: ModuleRoutes = {
       path: 'sso',
       lazy: async () => ({ Component: (await import('./SsoPage')).SsoPage }),
     },
+    {
+      path: 'roles',
+      lazy: async () => ({ Component: (await import('./RoleMatrixPage')).RoleMatrixPage }),
+    },
+    {
+      path: 'maintenance',
+      lazy: async () => ({ Component: (await import('./MaintenancePage')).MaintenancePage }),
+    },
   ],
 };
 

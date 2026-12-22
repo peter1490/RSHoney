@@ -10,14 +10,15 @@ import {
   describeError,
   EmptyState,
   ErrorState,
+  LoadMore,
   SkeletonText,
   useToast,
 } from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
-import { useCaseEvidenceExport, usePackageFileDownload } from '../data';
+import { useCaseEvidenceExport, useCaseEvidenceExports, usePackageFileDownload } from '../data';
 import styles from '../cases.module.css';
 
-/** Evidence exports of a case, from its timeline (the API lists them nowhere else). */
+/** Evidence exports as the case's timeline records them: what every reader of the case sees. */
 export function exportsOf(c: CaseView): { id: string; at: string; by: string }[] {
   return (c.timeline ?? [])
     .filter((e) => e.action === 'evidence_exported' && e.detail)
@@ -178,8 +179,9 @@ function ExportView({ c, exportId }: { c: CaseView; exportId: string }) {
 }
 
 /**
- * Evidence exports of a case (`getCaseEvidenceExport`, an audited read): the package's files with
- * their SHA-256, the manifest hash and the custody record. Files are saved only through the API's
+ * Evidence exports of a case: every one with who asked and why (`listCaseEvidenceExports`), and
+ * one of them (`getCaseEvidenceExport`, an audited read) with the package's files and their
+ * SHA-256, the manifest hash and the custody record. Files are saved only through the API's
  * download operation (`downloadObject`), as attachments; nothing is opened in the console.
  */
 export function EvidencePanel({
@@ -192,9 +194,23 @@ export function EvidencePanel({
   onSelect: (id: string) => void;
 }) {
   const access = useOperationAccess('getCaseEvidenceExport');
-  const list = exportsOf(c);
-  const selected = exportId || list[0]?.id || '';
-  if (list.length === 0 && !exportId)
+  const listAccess = useOperationAccess('listCaseEvidenceExports');
+  const exports = useCaseEvidenceExports(c.id, listAccess.allowed);
+  const selected = exportId || exports.rows[0]?.id || '';
+  if (!listAccess.allowed)
+    return (
+      <div className={styles.panel}>
+        <Banner tone="warning">{listAccess.reason}: evidence exports are not shown.</Banner>
+      </div>
+    );
+  if (exports.isError)
+    return (
+      <div className={styles.panel}>
+        <ErrorState error={exports.error} onRetry={() => void exports.refetch()} />
+      </div>
+    );
+  if (exports.isPending) return <SkeletonText lines={6} lineHeight={16} />;
+  if (exports.rows.length === 0 && !exportId)
     return (
       <div className={styles.panel}>
         <EmptyState
@@ -216,10 +232,10 @@ export function EvidencePanel({
       <div className={styles.panel}>
         <Card title="Exports">
           <ul className={styles.timeline} aria-label="Evidence exports">
-            {list.map((e) => (
+            {exports.rows.map((e) => (
               <li key={e.id}>
                 <span className={styles.time}>
-                  {formatTimestamp(e.at)} · {e.by}
+                  {formatTimestamp(e.requested_at)} · {e.requested_by}
                 </span>
                 <Button
                   size="sm"
@@ -229,9 +245,21 @@ export function EvidencePanel({
                 >
                   <span className="mono">{e.id}</span>
                 </Button>
+                <div>
+                  {e.reason}{' '}
+                  <span className={styles.muted}>
+                    {e.redact_internals ? '(scrubbed)' : '(as recorded)'}
+                  </span>
+                </div>
               </li>
             ))}
           </ul>
+          <LoadMore
+            hasNext={exports.hasNextPage}
+            loading={exports.isFetchingNextPage}
+            onLoad={() => void exports.fetchNextPage()}
+            label="Load more exports"
+          />
         </Card>
       </div>
     </div>

@@ -69,6 +69,24 @@ export function useSchedules({ q, sort }: ListSearch) {
   );
 }
 
+export function useReplaceSchedule() {
+  const m = useApiMutation('replaceReportSchedule');
+  return {
+    ...m,
+    replace: (s: { id: string; etag: string }, body: NewReportSchedule) =>
+      m.mutateAsync({ path: { id: s.id }, body, ifMatch: s.etag }),
+  };
+}
+
+export function useDeleteSchedule() {
+  const m = useApiMutation('deleteReportSchedule');
+  return {
+    ...m,
+    remove: (s: { id: string; etag: string }) =>
+      m.mutateAsync({ path: { id: s.id }, ifMatch: s.etag }),
+  };
+}
+
 export function useCreateSchedule() {
   const m = useApiMutation('createReportSchedule');
   return { ...m, create: (body: NewReportSchedule) => m.mutateAsync({ body }) };

@@ -1,5 +1,5 @@
 import { Download } from 'lucide-react';
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { isApiError } from '@/api';
 import type { SessionSummary } from '@/api/schemas';
@@ -22,6 +22,7 @@ import { formatInt } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
 import { SESSION_COLUMNS } from './columns';
+import { SavedSearchDialog } from './SavedSearchDialog';
 import {
   useCreateSavedSearch,
   useDeleteSavedSearch,
@@ -59,6 +60,7 @@ export function SessionsSearchPage() {
   const fields = useListFields('searchSessions');
   const saved = useSavedSessionSearches();
   const createSaved = useCreateSavedSearch();
+  const [editing, setEditing] = useState<string | null>(null);
   const deleteSaved = useDeleteSavedSearch();
   const runExport = useSessionExport();
   const exportAllowed = usePermission('data.read');
@@ -135,6 +137,7 @@ export function SessionsSearchPage() {
           savedSearches={savedQueries}
           onSaveSearch={(name, q) => createSaved(name, q, search.sort)}
           onDeleteSavedSearch={removeSaved}
+          onEditSavedSearch={setEditing}
           busy={result.isFetching}
           label="Session query"
           placeholder="e.g. severity:high source.ip:203.0.113.0/24 -source_class:research_scanner"
@@ -145,6 +148,14 @@ export function SessionsSearchPage() {
               <li key={i}>{e.message}</li>
             ))}
           </ul>
+        )}
+        {editing && (
+          <SavedSearchDialog
+            key={editing}
+            id={editing}
+            currentQuery={query}
+            onClose={() => setEditing(null)}
+          />
         )}
       </div>
       {result.isError && result.rows.length === 0 && filterErrors.length === 0 ? (

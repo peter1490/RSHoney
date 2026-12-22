@@ -4,13 +4,26 @@
  */
 
 import { useMemo } from 'react';
-import { useApiInfiniteList, useApiMutation, useApiQuery, useDownload, useExport } from '@/api';
+import {
+  useApiInfiniteList,
+  useApiMutation,
+  useApiQuery,
+  useApiResource,
+  useDownload,
+  useExport,
+  useInvalidateModules,
+  useSecretMutation,
+} from '@/api';
 import type {
+  AllowPatch,
   Candidate,
+  EntryPatch,
+  FeedPatch,
   FieldCatalog,
   NewAllowEntry,
   NewDisclosure,
   NewFeed,
+  NewFeedKey,
   TwoPersonDecision,
 } from '@/api/schemas';
 import type { FieldDescriptor } from '@/lib/query';
@@ -102,6 +115,102 @@ export function useDecideFeed() {
     ...m,
     decide: (feed: { id: string; etag: string }, body: TwoPersonDecision) =>
       m.mutateAsync({ path: { id: feed.id }, body, ifMatch: feed.etag }),
+  };
+}
+
+/** Changes a feed with the tag read (`If-Match`). */
+export function useUpdateFeed() {
+  const m = useApiMutation('updateFeed');
+  return {
+    ...m,
+    save: (feed: { id: string; etag: string }, body: FeedPatch) =>
+      m.mutateAsync({ path: { id: feed.id }, body, ifMatch: feed.etag }),
+  };
+}
+
+export function useDeleteFeed() {
+  const m = useApiMutation('deleteFeed');
+  return {
+    ...m,
+    remove: (feed: { id: string; etag: string }) =>
+      m.mutateAsync({ path: { id: feed.id }, ifMatch: feed.etag }),
+  };
+}
+
+/** One entry as it is now, with the tag a change of it sends. */
+export function useFeedEntry(feedId: string, key: string | null) {
+  return useApiResource(
+    'getFeedEntry',
+    key === null ? null : { path: { id: feedId }, query: { key } },
+  );
+}
+
+export function useUpdateFeedEntry() {
+  const m = useApiMutation('updateFeedEntry');
+  return {
+    ...m,
+    save: (feedId: string, key: string, body: EntryPatch, etag: string) =>
+      m.mutateAsync({ path: { id: feedId }, query: { key }, body, ifMatch: etag }),
+  };
+}
+
+export function useWithdrawEntries() {
+  const m = useApiMutation('withdrawFeedEntries');
+  return {
+    ...m,
+    withdraw: (feedId: string, keys: string[], reason: string) =>
+      m.mutateAsync({ path: { id: feedId }, body: { keys, reason } }),
+  };
+}
+
+export function useFeedKeys(feedId: string, enabled: boolean) {
+  return useApiInfiniteList(
+    'listFeedKeys',
+    { path: { id: feedId } },
+    { limit: SHARING_PAGE_SIZE, enabled },
+  );
+}
+
+/**
+ * Creates a feed key. The token is shown once: it stays in the calling component's memory
+ * (`useSecretMutation`), never in the query cache.
+ */
+export function useCreateFeedKey() {
+  const m = useSecretMutation('createFeedKey');
+  const invalidate = useInvalidateModules();
+  return {
+    ...m,
+    create: async (feedId: string, body: NewFeedKey) => {
+      const r = await m.reveal({ path: { id: feedId }, body });
+      void invalidate(['sharing']);
+      return r;
+    },
+  };
+}
+
+export function useRevokeFeedKey() {
+  const m = useApiMutation('revokeFeedKey');
+  return {
+    ...m,
+    revoke: (feedId: string, key: string) => m.mutateAsync({ path: { id: feedId, key } }),
+  };
+}
+
+export function useUpdateAllowEntry() {
+  const m = useApiMutation('updateAllowEntry');
+  return {
+    ...m,
+    save: (entry: { id: string; etag: string }, body: AllowPatch) =>
+      m.mutateAsync({ path: { id: entry.id }, body, ifMatch: entry.etag }),
+  };
+}
+
+export function useDeleteAllowEntry() {
+  const m = useApiMutation('deleteAllowEntry');
+  return {
+    ...m,
+    remove: (entry: { id: string; etag: string }) =>
+      m.mutateAsync({ path: { id: entry.id }, ifMatch: entry.etag }),
   };
 }
 

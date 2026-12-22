@@ -20,6 +20,7 @@ import type {
   NewApproval,
   NewBackup,
   NewGrant,
+  RebuildRollups,
   RetentionSettings,
 } from '@/api/schemas';
 
@@ -295,4 +296,33 @@ export function useBackup(id: string) {
 export function useStartBackup() {
   const m = useApiMutation('startBackup');
   return { ...m, run: (body: NewBackup) => m.mutateAsync({ body }) };
+}
+
+// --- Role matrix and maintenance ---------------------------------------------------------------
+
+/** The role matrix as the server applies it. */
+export function useRoleMatrix() {
+  return useApiQuery('getRoleMatrix', {});
+}
+
+/** Quarantined events asked for in one page (the API answers no more pages). */
+export const QUARANTINE_SHOWN = 100;
+
+export function useQuarantines(code: string, enabled = true) {
+  return useApiQuery(
+    'listQuarantines',
+    enabled ? { query: { code: code || undefined, limit: QUARANTINE_SHOWN } } : null,
+    // Keeps the reason codes on screen while another reason loads.
+    { keepPrevious: true },
+  );
+}
+
+export function useRebuildRollups() {
+  const m = useApiMutation('rebuildRollups');
+  return { ...m, run: (body: RebuildRollups) => m.mutateAsync({ body }) };
+}
+
+export function useResealSecrets() {
+  const m = useApiMutation('resealSecrets');
+  return { ...m, run: () => m.mutateAsync({}) };
 }

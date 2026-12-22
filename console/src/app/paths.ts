@@ -341,6 +341,8 @@ export const paths = {
   backups: '/admin/backups',
   backup: (id: string) => `/admin/backups/${enc(id)}`,
   sso: '/admin/sso',
+  roleMatrix: '/admin/roles',
+  maintenance: '/admin/maintenance',
 } as const;
 
 // ---------------------------------------------------------------------------------------------
