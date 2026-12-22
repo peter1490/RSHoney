@@ -14,16 +14,20 @@ use bytes::Bytes;
 use common::Harness;
 use http::{Method, StatusCode};
 use rsh_api::ApiConfig;
+use rsh_api::backend::docs::DocRepository;
 use rsh_api::backend::lease::{Lease, LeaseRecord};
 use rsh_api::backend::objects::Buckets;
 use rsh_api::backend::retention::StoreRetention;
 use rsh_api::backend::{BackendLimits, StoreBackend};
+use rsh_api::ids::CaseItemId;
 use rsh_api::inventory::StandInPolicy;
 use rsh_api::modules::admin::settings::{
     CURRENT, RetentionApplier, RetentionCounts, RetentionGuard, RetentionPassView, RetentionRecord,
     RetentionSettings, Shield,
 };
-use rsh_api::modules::cases::model::Case as ApiCase;
+use rsh_api::modules::cases::model::{
+    Case as ApiCase, CaseItem as ApiItem, CaseItemKind as ApiItemKind,
+};
 use rsh_api::modules::detection::alerts::Alert;
 use rsh_api::store::Repository;
 use rsh_base::{Env, SystemEnv, TestEnv};
@@ -1665,4 +1669,34 @@ async fn a_file_named_by_an_event_is_attached_as_its_digest() {
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
         assert!(r.text().contains("SHA-256"), "{}", r.text());
     }
+}
+
+#[tokio::test]
+async fn a_trip_attached_before_trips_had_evidence_rows_is_evidence_at_the_next_pass() {
+    let w = world().await;
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(398, "tripped", session).await;
+    let trip = w.trip(session).await;
+    let case = case_with(&w, &[]).await;
+    // As an earlier server stored it: the item in the case document, no row the jobs read.
+    let shared = w.backend.shared().clone();
+    let plain = DocRepository::<ApiCase>::new(shared, "case", 100);
+    let found = plain.get(&case).await.unwrap().unwrap();
+    let mut doc = found.value;
+    doc.items.push(ApiItem {
+        id: CaseItemId::generate(w.env.as_ref()),
+        kind: ApiItemKind::TokenTrip,
+        ref_id: Some(trip),
+        note_id: None,
+        text: None,
+        added_by: "user:ana".to_owned(),
+        added_at: w.ago(1),
+    });
+    plain.update(&case, found.revision, doc).await.unwrap();
+
+    let lease = w.lease();
+    w.counted(&lease).await;
+    let record = w.pass(&lease).await.unwrap();
+    assert!(record.held, "{record:?}");
+    assert_eq!(w.events().await, 1, "{record:?}");
 }
