@@ -83,8 +83,31 @@ fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
-/// Whether `event` shows `text`, as it is or in hexadecimal.
+/// The byte strings of an event that are written as arrays of numbers.
+fn byte_arrays(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Array(a) => {
+            let bytes: Option<Vec<u8>> = a
+                .iter()
+                .map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect();
+            match bytes {
+                Some(b) if !b.is_empty() => out.push(String::from_utf8_lossy(&b).into_owned()),
+                _ => a.iter().for_each(|x| byte_arrays(x, out)),
+            }
+        }
+        Value::Object(o) => o.values().for_each(|x| byte_arrays(x, out)),
+        _ => {}
+    }
+}
+
+/// Whether `event` shows `text`, as it is, in hexadecimal or as a byte array.
 fn shows(event: &Value, text: &str) -> bool {
+    let mut bytes = Vec::new();
+    byte_arrays(event, &mut bytes);
+    if bytes.iter().any(|b| b.contains(text)) {
+        return true;
+    }
     let mut all = Vec::new();
     strings(event, &mut all);
     let hex = hex::encode(text);
@@ -277,10 +300,14 @@ async fn ftp_passwords_are_in_credential_events_and_payloads_stay_readable() {
 
 /// Sends `bytes` after the greeting of a mail service over TLS and reads until it is silent.
 #[cfg(feature = "svc-mail")]
-async fn mail_session(addr: std::net::SocketAddr, bytes: &[u8]) {
+async fn mail_session(addr: std::net::SocketAddr, tls: bool, bytes: &[u8]) {
     use crate::svc_mail_support::Conn;
 
-    let mut c = Conn::tls(addr).await;
+    let mut c = if tls {
+        Conn::tls(addr).await
+    } else {
+        Conn::tcp(addr).await
+    };
     let _ = c.line().await;
     let _ = c.send_raw(bytes).await;
     while let Ok(Some(_)) =
@@ -291,7 +318,7 @@ async fn mail_session(addr: std::net::SocketAddr, bytes: &[u8]) {
 #[cfg(feature = "svc-mail")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mail_passwords_are_in_credential_events_and_payloads_stay_readable() {
-    use crate::svc_mail_support::{IMAPS, POP3S, SMTPS, mail_farm};
+    use crate::svc_mail_support::{IMAPS, POP3S, SMTP, SMTPS, mail_farm};
 
     let mut farm = mail_farm().await;
     let plain = |password: &str| b64(&format!("\0mallory\0{password}"));
@@ -314,6 +341,34 @@ async fn mail_passwords_are_in_credential_events_and_payloads_stay_readable() {
                 b64("Tbl-Smtp-2")
             ),
             secret("SMTP AUTH LOGIN", "Tbl-Smtp-2").also_as(b64("Tbl-Smtp-2")),
+        ),
+        (
+            SMTPS,
+            format!(
+                "EHLO h.example\r\nAUTH LOGIN\r\n{}\r\n{}",
+                b64("mallory"),
+                b64("Tbl-Smtp-3")
+            ),
+            // A line never finished is reported as the bytes sent: base64 of `Tbl-Smtp-3`.
+            secret("SMTP password line cut short", "VGJsLVNtdHAtMw==").also_as("Tbl-Smtp-3"),
+        ),
+        (
+            SMTP,
+            format!(
+                "EHLO h.example\r\nAUTH LOGIN\r\n{}\r\n{}\r\nQUIT\r\n",
+                b64("mallory"),
+                b64("Tbl-Smtp-4")
+            ),
+            secret("SMTP AUTH LOGIN continued after a refusal", "Tbl-Smtp-4")
+                .also_as(b64("Tbl-Smtp-4")),
+        ),
+        (
+            SMTP,
+            format!(
+                "EHLO h.example\r\nAUTH PLAIN {}\r\nQUIT\r\n",
+                plain("Tbl-Smtp-5")
+            ),
+            secret("SMTP AUTH PLAIN without TLS", "Tbl-Smtp-5").also_as(plain("Tbl-Smtp-5")),
         ),
         (
             SMTPS,
@@ -370,7 +425,7 @@ async fn mail_passwords_are_in_credential_events_and_payloads_stay_readable() {
         ),
     ];
     for (port, bytes, _) in &table {
-        mail_session(farm.addr(DECOY_IP, *port), bytes.as_bytes()).await;
+        mail_session(farm.addr(DECOY_IP, *port), *port != SMTP, bytes.as_bytes()).await;
     }
     let events = farm.wait_summaries(table.len()).await;
     farm.stop().await;
