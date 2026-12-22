@@ -55,6 +55,12 @@ pub struct Limits {
     pub max_anomalies: usize,
     /// Most bytes asked of the stream per read.
     pub read_chunk: usize,
+    /// Longest time still spent reading from a client that can no longer be answered (a
+    /// write failed or a read error): what it had sent is read and recorded. 0 reads nothing
+    /// more.
+    pub close_grace_ms: u64,
+    /// Most bytes read from a client that can no longer be answered.
+    pub close_grace_bytes: usize,
     /// Whether `max_request_line` and `max_header_line` count the line terminator (CRLF or
     /// LF). When false they bound the line content only.
     pub count_terminator: bool,
@@ -78,6 +84,8 @@ impl Default for Limits {
             max_trailers: 16 * 1024,
             max_anomalies: 64,
             read_chunk: 8 * 1024,
+            close_grace_ms: 2_000,
+            close_grace_bytes: 256 * 1024,
             count_terminator: true,
             line_cutoff: LineCutoff::Exceeded,
             max_leading_empty_lines: None,

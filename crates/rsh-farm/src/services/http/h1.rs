@@ -12,7 +12,7 @@ use rsh_http::{
 use rsh_profile::spec::BodyFate;
 
 use super::plan;
-use super::session::{ExchangeIn, HeadReply, HttpSession, Reply};
+use super::session::{ExchangeIn, HeadReply, HttpSession, Reply, Unanswered};
 use super::view;
 use crate::services::{SessionCtx, SessionEnd};
 
@@ -51,6 +51,19 @@ fn raw_request(r: &Request) -> Bytes {
 
 struct H1Front {
     session: Arc<HttpSession>,
+    /// The request announced as not to be answered: its index and why.
+    unanswered: parking_lot::Mutex<Option<(u64, &'static str)>>,
+}
+
+impl H1Front {
+    /// The cause, when `index` is the request just announced as unanswered.
+    fn take_unanswered(&self, index: u64) -> Option<&'static str> {
+        self.unanswered
+            .lock()
+            .take()
+            .filter(|(i, _)| *i == index)
+            .map(|(_, cause)| cause)
+    }
 }
 
 #[async_trait::async_trait]
@@ -130,11 +143,38 @@ impl HttpHandler for H1Front {
     }
 
     fn on_event(&self, _conn: &ConnInfo, event: &HttpEvent) {
-        if let HttpEvent::Credential {
-            index, credential, ..
-        } = event
-        {
-            self.session.engine_credential(*index, credential.clone());
+        match event {
+            HttpEvent::Credential {
+                index, credential, ..
+            } => self.session.engine_credential(*index, credential.clone()),
+            HttpEvent::Unanswered { index, cause } => {
+                *self.unanswered.lock() = Some((*index, end_reason(cause)));
+            }
+            HttpEvent::RequestReceived { index, request } => {
+                if let Some(cause) = self.take_unanswered(*index) {
+                    self.session.unanswered(Unanswered {
+                        key: *index,
+                        view: view::from_h1(request),
+                        raw: raw_request(request),
+                        head_raw: Some(request.head.raw.bytes().clone()),
+                        cause,
+                        credentials: Vec::new(),
+                    });
+                }
+            }
+            HttpEvent::Unparseable { index, input } => {
+                if let Some(cause) = self.take_unanswered(*index) {
+                    self.session.unanswered(Unanswered {
+                        key: *index,
+                        view: view::from_unparseable(input),
+                        raw: input.raw.bytes().clone(),
+                        head_raw: None,
+                        cause,
+                        credentials: Vec::new(),
+                    });
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -147,7 +187,10 @@ pub async fn serve(
     session: Arc<HttpSession>,
     ctx: &SessionCtx,
 ) -> SessionEnd {
-    let handler = Arc::new(H1Front { session });
+    let handler = Arc::new(H1Front {
+        session,
+        unanswered: parking_lot::Mutex::new(None),
+    });
     let run = rsh_http::serve_connection_with_abort(io, conn, policy, handler, ctx.env.clone());
     tokio::select! {
         r = run => match r {

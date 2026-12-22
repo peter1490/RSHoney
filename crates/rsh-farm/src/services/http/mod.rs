@@ -100,6 +100,8 @@ pub struct HttpInstance {
     pub(crate) honeytokens: Arc<crate::shared::honeytokens::NodeHoneytokens>,
     /// Where the profile reads a password, besides the authorization.
     pub(crate) password_fields: Vec<PasswordField>,
+    /// Where the profile reads a login, for the requests it is never shown.
+    pub(crate) login_fields: Vec<session::LoginField>,
     /// Profile mechanisms that take the session's NTLM/Negotiate verdict.
     pub(crate) verdicts: verdict::VerdictMechanisms,
     /// Warnings found while building (reported by `--check`).
@@ -234,6 +236,20 @@ impl HttpInstance {
                 _ => None,
             })
             .collect();
+        let login_fields = bundle
+            .spec()
+            .credentials
+            .iter()
+            .filter_map(|c| {
+                Some(session::LoginField {
+                    mechanism: c.mechanism.clone(),
+                    username: c.username.clone(),
+                    password: c.password.clone()?,
+                    domain: c.domain.clone(),
+                    split_domain: c.split_domain,
+                })
+            })
+            .collect();
         for c in &bundle.spec().credentials {
             if let Some(rsh_profile::spec::AuthSchemeSpec::External(e)) = &c.scheme {
                 let m = e.mechanism.as_deref().unwrap_or(&c.mechanism);
@@ -315,6 +331,7 @@ impl HttpInstance {
             runtime_exchange,
             auth,
             password_fields,
+            login_fields,
             verdicts,
             twin: ctx.twin.clone(),
             twins: shared.twins.clone(),

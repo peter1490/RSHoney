@@ -27,6 +27,12 @@
 //! scheme and response for a challenge–response). For a request answered on its head, they
 //! arrive after the answer and are reported at the next request or at the end of the
 //! session.
+//!
+//! A request read from a client that could no longer be answered ([`HttpSession::unanswered`])
+//! is never shown to the profile or a twin: nothing is executed for it. At the end of the
+//! session it yields its `rshoney.http` event, marked `answered: false`, and its credential
+//! events, without a decision: those of its authorization and URL fields, and those in the
+//! fields where the profile reads a login, whatever route it was for.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -41,7 +47,9 @@ use rsh_core::event::{
 };
 use rsh_fingerprint::{FingerprintKind, Material, Registry};
 use rsh_http::RawBytes;
-use rsh_profile::spec::{AuthFailureSpec, OutcomeKindSpec, StageSpec};
+use rsh_profile::spec::{
+    AuthFailureSpec, FieldSourceSpec, OutcomeKindSpec, SplitDomainSpec, StageSpec,
+};
 use rsh_profile::{
     Annotations, AuthVerdict, CredentialAttempt, HeadCheck, HeadOutcome, HttpRequestView, Miss,
     Outcome, PlannedHeader, PlannedMessage, RequestContext, RequestExtras, ResponsePlan,
@@ -57,7 +65,7 @@ use crate::events::{Basis, annotate_response};
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::services::SessionCtx;
 use crate::shared::honeytokens::TokenRef;
-use crate::shared::redact::{Presented, percent_decode, url_passwords};
+use crate::shared::redact::{Presented, percent_decode, percent_decode_bytes, url_passwords};
 
 /// Largest NTLM/Negotiate token accepted from a header.
 const MAX_AUTH_TOKEN: usize = 64 * 1024;
@@ -72,6 +80,8 @@ const MAX_PENDING_CREDENTIALS: usize = 16;
 const MAX_PENDING_HEADS: usize = 128;
 /// Most requests answered on their head whose late credentials are still awaited.
 const MAX_EARLY: usize = 8;
+/// Most requests of a departed client reported; how many more there were is said.
+const MAX_UNANSWERED: usize = 256;
 
 static FINGERPRINTS: std::sync::LazyLock<Registry> = std::sync::LazyLock::new(Registry::default);
 
@@ -108,6 +118,31 @@ impl<'a> ExchangeIn<'a> {
             streamed_body: None,
         }
     }
+}
+
+/// Where a profile reads a login, for the requests it is never shown.
+#[derive(Clone, Debug)]
+pub(crate) struct LoginField {
+    pub mechanism: String,
+    pub username: Option<FieldSourceSpec>,
+    pub password: FieldSourceSpec,
+    pub domain: Option<FieldSourceSpec>,
+    pub split_domain: SplitDomainSpec,
+}
+
+/// A request read from a client that could no longer be answered.
+#[derive(Debug)]
+pub struct Unanswered {
+    /// The request's key on its connection.
+    pub key: u64,
+    pub view: HttpRequestView,
+    /// The request's bytes as they arrived.
+    pub raw: Bytes,
+    pub head_raw: Option<Bytes>,
+    /// Why it could not be answered.
+    pub cause: &'static str,
+    /// The credentials the wire engine found in it.
+    pub credentials: Vec<CapturedCredential>,
 }
 
 /// What to do with a request whose head is complete ([`HttpSession::before_body`]).
@@ -149,6 +184,10 @@ struct Pending {
     /// Requests answered on their head: their key and the credentials the profile reported,
     /// for the engine's credentials that arrive after the answer.
     early: VecDeque<(u64, Vec<CapturedCredential>)>,
+    /// Requests of a departed client, reported when the session ends.
+    unanswered: Vec<Unanswered>,
+    /// Those past [`MAX_UNANSWERED`].
+    unanswered_dropped: u64,
     h2_fingerprint: Option<String>,
 }
 
@@ -351,6 +390,95 @@ fn set_auth_header(plan: &mut ResponsePlan, scheme: &str, value: &str) -> bool {
     false
 }
 
+/// The value `source` reads in a request.
+fn field_value(view: &HttpRequestView, source: &FieldSourceSpec) -> Option<Vec<u8>> {
+    // `a=1&b=2`, decoded.
+    let pair = |text: &[u8], name: &str| {
+        text.split(|&b| b == b'&').find_map(|piece| {
+            let at = piece.iter().position(|&b| b == b'=')?;
+            let (key, value) = piece.split_at_checked(at)?;
+            (percent_decode_bytes(key, true) == name.as_bytes())
+                .then(|| percent_decode_bytes(value.get(1..).unwrap_or_default(), true))
+        })
+    };
+    match source {
+        FieldSourceSpec::Form(name) => {
+            let form = header(&view.headers, "content-type").is_none_or(|v| {
+                String::from_utf8_lossy(v)
+                    .to_ascii_lowercase()
+                    .contains("x-www-form-urlencoded")
+            });
+            form.then(|| pair(&view.body, name)).flatten()
+        }
+        FieldSourceSpec::Query(name) => {
+            let target: &[u8] = &view.target;
+            let query = target.splitn(2, |&b| b == b'?').nth(1)?;
+            pair(query.split(|&b| b == b'#').next().unwrap_or_default(), name)
+        }
+        FieldSourceSpec::Header(name) => header(&view.headers, name).map(|v| v.to_vec()),
+        FieldSourceSpec::Cookie(name) => header(&view.headers, "cookie")?
+            .split(|&b| b == b';')
+            .find_map(|piece| {
+                let piece = piece.trim_ascii();
+                let at = piece.iter().position(|&b| b == b'=')?;
+                let (key, value) = piece.split_at_checked(at)?;
+                (key == name.as_bytes()).then(|| value.get(1..).unwrap_or_default().to_vec())
+            }),
+        FieldSourceSpec::Json(name) => serde_json::from_slice::<serde_json::Value>(&view.body)
+            .ok()?
+            .get(name)?
+            .as_str()
+            .map(|v| v.as_bytes().to_vec()),
+        // The engine reads the `Basic` field.
+        FieldSourceSpec::BasicUsername | FieldSourceSpec::BasicPassword => None,
+    }
+}
+
+/// The logins in the fields where the profile reads one.
+fn login_credentials<'a>(
+    view: &'a HttpRequestView,
+    fields: &'a [LoginField],
+) -> impl Iterator<Item = CapturedCredential> + 'a {
+    fields.iter().filter_map(|f| {
+        let password = field_value(view, &f.password).filter(|p| !p.is_empty())?;
+        let mut username = f.username.as_ref().and_then(|s| field_value(view, s));
+        let mut domain = f.domain.as_ref().and_then(|s| field_value(view, s));
+        // As the profile runtime splits `DOMAIN\user` and `user@domain`.
+        if let Some(u) = &username {
+            let split = match f.split_domain {
+                SplitDomainSpec::None => None,
+                SplitDomainSpec::Backslash => u.iter().position(|&b| b == b'\\').map(|p| (p, true)),
+                SplitDomainSpec::At => u.iter().rposition(|&b| b == b'@').map(|p| (p, false)),
+            };
+            if let Some((at, domain_first)) = split {
+                let before = u.get(..at).unwrap_or_default().to_vec();
+                let after = u.get(at.saturating_add(1)..).unwrap_or_default().to_vec();
+                let (d, name) = if domain_first {
+                    (before, after)
+                } else {
+                    (after, before)
+                };
+                domain.get_or_insert(d);
+                username = Some(name);
+            }
+        }
+        let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+        let secret = match String::from_utf8(password) {
+            Ok(password) => CapturedSecret::Plaintext { password },
+            Err(e) => CapturedSecret::PlaintextBytes {
+                password: e.into_bytes(),
+            },
+        };
+        Some(CapturedCredential {
+            mechanism: f.mechanism.clone(),
+            username: username.map(text),
+            domain: domain.map(text),
+            workstation: None,
+            secret,
+        })
+    })
+}
+
 /// Most URL passwords of one request reported as credentials; past it they stay in the event.
 const MAX_URL_CREDENTIALS: usize = 16;
 
@@ -476,9 +604,106 @@ impl HttpSession {
     /// with key `key` (HTTP/1 exchange index, HTTP/2 stream id).
     pub fn engine_credential(&self, key: u64, credential: CapturedCredential) {
         let mut p = self.pending.lock();
-        if p.credentials.len() < MAX_PENDING_CREDENTIALS {
+        if let Some(r) = p.unanswered.iter_mut().rev().find(|r| r.key == key) {
+            if r.credentials.len() < MAX_PENDING_CREDENTIALS {
+                r.credentials.push(credential);
+            }
+        } else if p.credentials.len() < MAX_PENDING_CREDENTIALS {
             p.credentials.push((key, credential));
         }
+    }
+
+    /// Keeps a request that will not be answered until the session ends.
+    pub fn unanswered(&self, request: Unanswered) {
+        let mut p = self.pending.lock();
+        if p.unanswered.len() < MAX_UNANSWERED {
+            p.unanswered.push(request);
+        } else {
+            p.unanswered_dropped = p.unanswered_dropped.saturating_add(1);
+        }
+    }
+
+    /// The events of the requests a departed client had sent: nothing was executed.
+    async fn report_unanswered(&self, st: &mut State) {
+        let (requests, dropped) = {
+            let mut p = self.pending.lock();
+            (
+                std::mem::take(&mut p.unanswered),
+                std::mem::take(&mut p.unanswered_dropped),
+            )
+        };
+        for r in requests {
+            let ex = ExchangeIn {
+                key: r.key,
+                view: &r.view,
+                raw: r.raw,
+                head_raw: r.head_raw,
+                h2: false,
+                head_request: r.view.method.eq_ignore_ascii_case(b"HEAD"),
+                streamed_body: None,
+            };
+            Metrics::inc(&self.ctx.metrics.requests);
+            self.ctx
+                .metrics
+                .decoy(&self.ctx.conn.decoy_id, DecoyCounter::Request);
+            let body_ref = self.store_body(ex.view).await;
+            let presented = self.unjudged_credentials(st, r.credentials, ex.view).await;
+            let mut event = self.http_event(
+                &ex,
+                &presented,
+                None,
+                None,
+                None,
+                None,
+                None,
+                body_ref.as_deref(),
+            );
+            let extra = &mut event.response_mut().extra;
+            extra.insert("answered".into(), false.into());
+            extra.insert("cause".into(), r.cause.into());
+            self.ctx.emitter.emit(event).await;
+        }
+        if dropped > 0 {
+            self.anomaly(
+                "unanswered_requests_dropped",
+                format!("{dropped} more requests of a client that had left"),
+            )
+            .await;
+        }
+    }
+
+    /// The credential events of a request nothing judged.
+    async fn unjudged_credentials(
+        &self,
+        st: &mut State,
+        engine: Vec<CapturedCredential>,
+        view: &HttpRequestView,
+    ) -> Presented {
+        let mut all: Vec<CapturedCredential> = Vec::new();
+        let read = engine
+            .into_iter()
+            .chain(basic_fields(view))
+            .chain(login_credentials(view, &self.inst.login_fields))
+            .chain(url_credentials(view).take(MAX_URL_CREDENTIALS));
+        for c in read {
+            if !all.iter().any(|p| p.secret == c.secret) {
+                all.push(c);
+            }
+        }
+        for c in &all {
+            if self.inst.auth.is_honey_credential(c) {
+                st.honey_used = true;
+            }
+            let mut credential = CoreCredential::from_captured("http", c, None);
+            credential.credential.honey_account = Some(
+                c.username
+                    .as_deref()
+                    .is_some_and(|u| self.inst.auth.is_honey(u)),
+            );
+            let event = self.ctx.emitter.event(Payload::Credential(credential));
+            self.ctx.emitter.emit(event).await;
+        }
+        Presented::of(&all, &self.inst.password_fields)
     }
 
     /// The engine credentials of request `key`.
@@ -544,6 +769,7 @@ impl HttpSession {
     /// of requests never answered, detaches the twin, if any.
     pub async fn finish(&self) {
         let mut st = self.state.lock().await;
+        self.report_unanswered(&mut st).await;
         self.flush_late(&mut st, true).await;
         self.pending.lock().heads.clear();
         let attached = st.twin.take();

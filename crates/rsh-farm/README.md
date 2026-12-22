@@ -327,7 +327,14 @@ annotations (credentials removed), vuln CVEs and attack stage, miss reason, twin
 `rshoney.capture.request_body_sha256`. Credentials go only in `rshoney.credential` events
 (`honey_account`, `result`). TLS events carry JA3/JA4 and the stored ClientHello's hash.
 Honeytokens planted by a route produce `rshoney.honeytoken` (`emitted`, keyed value hash).
-An SMB path anomaly is reported once for a path, not once for each call on it. Every session
+**A client that leaves.** A request of an HTTP/1 client that could no longer be answered is
+never shown to the profile or a twin. When the session ends it yields its `rshoney.http`
+event with `answered: false` and the cause, and its credential events without a decision:
+those of its authorization and URL fields, and those in the fields where the profile reads a
+login (`credentials` of the bundle, whatever their `when` says). At most 256 such requests a
+connection; how many more there were is said in an anomaly. A Telnet client that leaves is
+handled alike: what was recorded but not served says `answered: false`, and commands say they
+were not executed. An SMB path anomaly is reported once for a path, not once for each call on it. Every session
 ends with a `rshoney.connection` `close` summary carrying byte counts, duration,
 close reason (`panic`, `max_duration`, …) and `rshoney.capture.manifest_sha256`. Datagrams
 beyond the per-source budget share an aggregate session closed by one summary
@@ -579,6 +586,8 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   (`rsh_core::fleet::kill`), the HTTPS pull is the desired state's client.
 - HTTP/HTTPS, SSH, Telnet, SMTP, IMAP, POP3, SNMP and IKE are attached; see `SERVICES.md`
   for the rest and what each engine needs.
+- HTTP/2: requests of a client that leaves are not recorded this way (the HTTP/2 engine is not
+  part of this work).
 - The S3 sink is tested against rsh-store's in-memory double only, not a real S3 or RustFS.
 - SFTP `hard_link` lets a user link a file they do not own. Linux with
   `fs.protected_hardlinks=1` refuses that. Not captured (the capture only links over an

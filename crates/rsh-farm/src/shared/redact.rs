@@ -1099,7 +1099,11 @@ pub fn url_passwords(text: &str) -> Vec<(Range<usize>, Option<String>)> {
 
 /// `%XX` decoded (and `+` as a space in a form).
 pub(crate) fn percent_decode(s: &str, plus: bool) -> Vec<u8> {
-    let b = s.as_bytes();
+    percent_decode_bytes(s.as_bytes(), plus)
+}
+
+/// [`percent_decode`] of bytes that may not be text.
+pub(crate) fn percent_decode_bytes(b: &[u8], plus: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while let Some(&c) = b.get(i) {
