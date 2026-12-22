@@ -5,6 +5,7 @@ import { isApiError } from '@/api';
 import type { CaseView } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import {
+  Badge,
   Banner,
   Button,
   Card,
@@ -28,6 +29,7 @@ import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchPa
 import { ExportDialog, SyncDialog } from './case/CaseDialogs';
 import { EditCaseDialog } from './case/EditCaseDialog';
 import { EvidencePanel, exportsOf } from './case/EvidencePanel';
+import { HoldPanel } from './case/HoldPanel';
 import { ItemsPanel, addBlocked } from './case/ItemsPanel';
 import { TimelinePanel } from './case/TimelinePanel';
 import { useAddCaseItem, useCase } from './data';
@@ -213,6 +215,7 @@ export function CasePage() {
         meta={
           <span className={styles.headerMeta}>
             <StatusBadge status={c.status} />
+            {c.legal_hold && <Badge tone="warning">Legal hold</Badge>}
             {c.severity && <SeverityBadge severity={c.severity} />}
             <span className="mono">{c.assignee ?? 'Unassigned'}</span>
             {c.external && <span className="mono">{c.external.key}</span>}
@@ -268,7 +271,17 @@ export function CasePage() {
             )}
           </TabPanel>
         </div>
-        <Details c={c} />
+        <div className={styles.side}>
+          <Details c={c} />
+          <HoldPanel
+            c={c}
+            reread={async () => {
+              const fresh = await q.refetch();
+              // A failed read keeps the old answer: that is not a fresh one.
+              return fresh.isError ? null : (fresh.data ?? null);
+            }}
+          />
+        </div>
       </div>
       {dialog === 'edit' && (
         <EditCaseDialog

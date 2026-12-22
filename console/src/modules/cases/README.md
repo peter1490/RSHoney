@@ -11,9 +11,23 @@ Investigation cases (docs/05 §2.13; W1, W3) on the `cases` API module.
 
 ## Operations
 
-All nine are used: `listCases`, `createCase`, `getCase`, `updateCase`, `addCaseItem`,
-`exportCaseEvidence`, `listCaseEvidenceExports`, `getCaseEvidenceExport`, `syncCase`. Package files are saved through
-`downloadObject` (attachment, never opened). None declares `approval_required`.
+All ten are used: `listCases`, `createCase`, `getCase`, `updateCase`, `addCaseItem`,
+`holdCase`, `exportCaseEvidence`, `listCaseEvidenceExports`, `getCaseEvidenceExport`,
+`syncCase`. Package files are saved through `downloadObject` (attachment, never opened). A
+release of a hold is filed as an admin change (`requestAdminChange`, kind
+`legal_hold_release`) and decided on `/admin/changes/:id`.
+
+## Legal hold and kept evidence
+
+- The case page shows the hold and, in words, how long the case keeps its evidence (open, on
+  hold, inside or past its `retain_until`, or closed before a date was recorded). The list
+  marks held cases.
+- A hold shows only when `getCase` says so. After a `holdCase` that did not confirm, the case
+  is read again and the dialog says what that read shows: a 503 may or may not have recorded
+  the hold, and a request with no answer may still be running.
+- A held case stays shown as held while a release waits, and if the release fails.
+- A change that may have been made although it failed (`updateCase`, `addCaseItem`) reads the
+  cases again.
 
 ## Links in and out
 
