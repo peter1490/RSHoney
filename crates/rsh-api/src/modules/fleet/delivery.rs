@@ -125,7 +125,6 @@ async fn worlds(ctx: &Ctx, slugs: &BTreeSet<String>) -> Result<Vec<WorldEntry>, 
     if slugs.is_empty() {
         return Ok(out);
     }
-    let objects = ctx.port::<BundleObjects>()?;
     for (key, definition) in repo_of::<WorldDefinition>(ctx)?.scan(SCAN).await? {
         let slug = &definition.value.spec.slug;
         if !slugs.contains(slug) || out.len() >= MAX_ENTRIES {
@@ -134,17 +133,11 @@ async fn worlds(ctx: &Ctx, slugs: &BTreeSet<String>) -> Result<Vec<WorldEntry>, 
         let Some(output) = generated.get(&key).await? else {
             continue;
         };
-        let sha256 = output.value.frozen_sha256;
-        let bytes = objects
-            .0
-            .get(&sha256)
-            .await
-            .map_err(|e| ApiError::unavailable().detail(e.to_string()))?;
-        let size = bytes.and_then(|b| u64::try_from(b.len()).ok());
-        match size {
+        // The size is the record's: a publication never reads the object store.
+        match output.value.frozen_bytes {
             Some(size) if size <= MAX_WORLD_BYTES => out.push(WorldEntry {
                 id: slug.clone(),
-                sha256,
+                sha256: output.value.frozen_sha256,
                 size,
             }),
             _ => tracing::warn!(world = %slug, "frozen world not kept; not delivered"),

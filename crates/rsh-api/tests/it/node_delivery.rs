@@ -6,16 +6,19 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use rsh_base::{Env, SystemEnv, TestEnv};
+use rsh_base::{BoxFuture, Env, SystemEnv, TestEnv};
 use rsh_core::fleet::FarmNode;
 use rsh_core::fleet::catalogue::{CATALOGUE_KIND, NodeCatalogue};
 use rsh_core::fleet::signing::{SignedDocument, TrustedKeys};
+use rsh_core::ports::memory::MemoryObjectStore;
+use rsh_core::ports::{ObjectStore, PortError, StoredObject};
 use rsh_core::{Sha256Digest, Timestamp};
 use rsh_farm::config::NodeConfig;
 use rsh_farm::frontend::Endpoint;
@@ -25,10 +28,13 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use rsh_api::app::ApiBuilder;
 use rsh_api::backend::StoreBackend;
+use rsh_api::modules::fleet::delivery::BundleObjects;
 use rsh_api::modules::fleet::model::{LocalSigner, Signer};
 use rsh_api::modules::shared::Stored;
-use rsh_api::store::Repository;
+use rsh_api::modules::world::model::GeneratedWorld;
+use rsh_api::store::{MemoryRepository, Repository};
 use rsh_api::modules::world::ports::WorldPolicy;
 
 use super::common::{self, Harness, Resp, relaxed};
@@ -105,8 +111,37 @@ async fn setup() -> Fx {
     setup_with(false).await
 }
 
+/// The bundle store, which can be made to fail.
+struct Flaky {
+    inner: MemoryObjectStore,
+    down: Arc<AtomicBool>,
+}
+
+impl ObjectStore for Flaky {
+    fn put<'a>(&'a self, data: Bytes) -> BoxFuture<'a, Result<StoredObject, PortError>> {
+        self.inner.put(data)
+    }
+    fn get<'a>(
+        &'a self,
+        sha256: &'a Sha256Digest,
+    ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
+        if self.down.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(PortError::Unavailable("bucket down".into())) });
+        }
+        self.inner.get(sha256)
+    }
+    fn exists<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, Result<bool, PortError>> {
+        self.inner.exists(sha256)
+    }
+}
+
 /// [`setup`]; with `worlds`, on the state store with the world builder.
 async fn setup_with(worlds: bool) -> Fx {
+    setup_on(worlds, |b| b).await
+}
+
+/// [`setup_with`], with ports replaced by `replace` (world deployments only).
+async fn setup_on(worlds: bool, replace: impl FnOnce(ApiBuilder) -> ApiBuilder) -> Fx {
     let signer = Arc::new(LocalSigner::generate(&TestEnv::new(common::START, 99)));
     let mut trusted = TrustedKeys::new();
     trusted.insert(signer.key_id(), signer.verifying_key());
@@ -118,13 +153,14 @@ async fn setup_with(worlds: bool) -> Fx {
         let env: Arc<dyn Env> = Arc::new(TestEnv::new(common::START, 5));
         let backend = Arc::new(StoreBackend::memory(env));
         Harness::build_on(backend.clone(), relaxed(), move |b| {
-            backend
+            let b = backend
                 .install_world_engine(
                     b.with_port::<dyn Signer>(signer),
                     rsh_world::Catalog::default(),
                     WorldPolicy::default(),
                 )
-                .expect("world engine")
+                .expect("world engine");
+            replace(b)
         })
         .await
     } else {
@@ -914,9 +950,9 @@ async fn a_farm_node_pulls_and_serves_what_the_console_wrote() {
 
 /// A world written and generated through the API, used by a persona through a content root,
 /// is in the node catalogue, and its bytes are the ones the digest names.
-#[tokio::test]
-async fn a_generated_world_a_persona_uses_reaches_the_nodes() {
-    let fx = setup_with(true).await;
+/// Generates a world, has the persona of the test take content from it and deploys the
+/// decoy; returns the decoy and the hash of the frozen world.
+async fn deploy_with_world(fx: &Fx) -> (String, String) {
     let definition = json!({
         "slug": "northwind", "organisation_name": "Northwind Trading Ltd", "sector": "retail",
         "country": "gb", "seed": 42, "people": 30, "sites": 1,
@@ -956,7 +992,13 @@ async fn a_generated_world_a_persona_uses_reaches_the_nodes() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    deploy(&fx).await;
+    (deploy(fx).await, generated)
+}
+
+#[tokio::test]
+async fn a_generated_world_a_persona_uses_reaches_the_nodes() {
+    let fx = setup_with(true).await;
+    let (_, generated) = deploy_with_world(&fx).await;
 
     let published = catalogue(&fx).await;
     let [entry] = published.worlds.as_slice() else {
@@ -968,4 +1010,92 @@ async fn a_generated_world_a_persona_uses_reaches_the_nodes() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(Sha256Digest::of(&r.bytes), entry.sha256);
     assert_eq!(r.bytes.len() as u64, entry.size);
+}
+
+#[tokio::test]
+async fn an_object_store_outage_does_not_keep_a_decoy_from_being_paused() {
+    let down = Arc::new(AtomicBool::new(false));
+    let flaky = Flaky {
+        inner: MemoryObjectStore::default(),
+        down: down.clone(),
+    };
+    let fx = setup_on(true, move |b| {
+        b.with_port::<BundleObjects>(Arc::new(BundleObjects(Arc::new(flaky))))
+    })
+    .await;
+    let (decoy, generated) = deploy_with_world(&fx).await;
+    let before = desired_generation(&fx).await;
+
+    down.store(true, Ordering::SeqCst);
+    let path = format!("/api/v1/decoys/{decoy}");
+    let tag = fx.h.get(&path, &fx.dee).await.etag();
+    let r =
+        fx.h.call_with(
+            Method::POST,
+            &format!("{path}/lifecycle"),
+            Some(&fx.dee),
+            Some(json!({"state": "paused"})),
+            &[("if-match", &tag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json.get("publication_error"), None, "{}", r.text());
+    assert!(desired_generation(&fx).await > before);
+    let published = catalogue(&fx).await;
+    assert_eq!(published.generation, desired_generation(&fx).await);
+    assert_eq!(
+        published.worlds.first().map(|w| w.sha256.to_hex()),
+        Some(generated)
+    );
+}
+
+#[tokio::test]
+async fn a_catalogue_that_cannot_be_built_does_not_keep_the_desired_state_back() {
+    let records = Arc::new(MemoryRepository::<GeneratedWorld>::new(16));
+    let port = records.clone();
+    let fx = setup_on(true, move |b| {
+        b.with_port::<dyn Repository<GeneratedWorld>>(port)
+    })
+    .await;
+    let definition = json!({
+        "slug": "northwind", "organisation_name": "Northwind Trading Ltd", "sector": "retail",
+        "country": "gb", "seed": 42, "people": 30, "sites": 1,
+        "reference_time": "2025-12-01T09:00:00Z"
+    });
+    created(&fx.h, "/api/v1/worlds", &fx.dee, definition).await;
+    let path = format!("/api/v1/personas/{}", fx.persona);
+    let tag = fx.h.get(&path, &fx.dee).await.etag();
+    let mut next = persona_body(PASSWORD);
+    next["id"] = json!(fx.persona);
+    next["content_roots"] = json!([{"name": "share", "source": "world:northwind/file_trees/all"}]);
+    let r =
+        fx.h.call_with(
+            Method::PUT,
+            &path,
+            Some(&fx.dee),
+            Some(next),
+            &[("if-match", &tag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let decoy = deploy(&fx).await;
+    let before = catalogue(&fx).await;
+
+    records.set_unavailable(true);
+    let path = format!("/api/v1/decoys/{decoy}");
+    let tag = fx.h.get(&path, &fx.dee).await.etag();
+    let r =
+        fx.h.call_with(
+            Method::POST,
+            &format!("{path}/lifecycle"),
+            Some(&fx.dee),
+            Some(json!({"state": "paused"})),
+            &[("if-match", &tag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json.get("publication_error"), None, "{}", r.text());
+    assert!(desired_generation(&fx).await > before.generation);
+    // The node keeps the catalogue it had.
+    assert_eq!(catalogue(&fx).await.generation, before.generation);
 }

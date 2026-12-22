@@ -232,18 +232,19 @@ impl Inner {
                 Ok(digest) => self
                     .keep(&key, frozen.canonical)
                     .await
-                    .map(|()| (counts, digest, findings)),
+                    .map(|size| (counts, digest, size, findings)),
                 Err(_) => Err("the frozen world has no digest".to_owned()),
             },
             Err(e) => Err(e),
         };
         match out {
-            Ok((counts, frozen_sha256, findings)) => {
+            Ok((counts, frozen_sha256, frozen_bytes, findings)) => {
                 let output = GeneratedWorld {
                     world: job.world,
                     world_revision: job.world_revision,
                     job: job.id,
                     frozen_sha256,
+                    frozen_bytes,
                     generated_at: now,
                     counts,
                     findings,
@@ -298,16 +299,17 @@ impl Inner {
 
     /// Keeps the frozen world for the farm nodes. One too large to deliver is not kept (the
     /// job still succeeds: it was generated and checked); a store that fails fails the job.
-    async fn keep(&self, job: &str, canonical: Vec<u8>) -> Result<(), String> {
-        if u64::try_from(canonical.len()).map_or(true, |n| n > MAX_WORLD_BYTES) {
-            tracing::warn!(job, bytes = canonical.len(), "world too large for farm nodes");
-            return Ok(());
+    async fn keep(&self, job: &str, canonical: Vec<u8>) -> Result<Option<u64>, String> {
+        let size = u64::try_from(canonical.len()).unwrap_or(u64::MAX);
+        if size > MAX_WORLD_BYTES {
+            tracing::warn!(job, bytes = size, "world too large for farm nodes");
+            return Ok(None);
         }
         self.stores
             .content
             .put(Bytes::from(canonical))
             .await
-            .map(|_| ())
+            .map(|_| Some(size))
             .map_err(|e| {
                 tracing::error!(error = %e, job, "generated world not kept");
                 "the generated world could not be kept".to_owned()

@@ -51,8 +51,12 @@ publishes too.
   `403`. A node still running then keeps what it holds, gets no later kill switch, and stops
   everything once its last list is `dark_after_ms` old (a day): set it `down` and let it stop
   before removing it.
+- A publication never reads the object store, and a catalogue that cannot be built never
+  keeps the desired state back: the node's previous catalogue stays (logged). A pause or a
+  withdrawal does not wait on content.
 - `worlds` lists the generated world of every `world:<id>/…` content root of a delivered
-  persona: the frozen bytes the world engine kept, at most 64 MiB. A world generated again
+  persona: the frozen bytes the world engine kept, at most 64 MiB, whose size the world engine
+  records. A world generated again
   after a publication goes out with the next one. A deployment without the world engine
   lists none.
 

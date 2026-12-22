@@ -355,16 +355,27 @@ pub fn for_farm_node(state: &DesiredState, node: &str) -> DesiredState {
     view
 }
 
-/// Signs what farm node `node` gets of `state`: its desired state and its node catalogue.
+/// What a farm node gets of a desired state: its own view of it, and the node catalogue of
+/// that view.
+struct FarmDocuments {
+    desired: SignedDocument,
+    /// `Err` when the catalogue could not be built: it never keeps the desired state back,
+    /// which is what pauses and withdraws.
+    catalogue: Result<SignedDocument, ApiError>,
+}
+
 async fn sign_for_farm_node(
     ctx: &Ctx,
     state: &DesiredState,
     node: &str,
-) -> Result<(SignedDocument, SignedDocument), ApiError> {
+) -> Result<FarmDocuments, ApiError> {
     let view = for_farm_node(state, node);
     let desired = sign(ctx, DESIRED_STATE_KIND, &view).await?;
-    let catalogue = delivery::catalogue(ctx, &view).await?;
-    Ok((desired, sign(ctx, CATALOGUE_KIND, &catalogue).await?))
+    let catalogue = match delivery::catalogue(ctx, &view).await {
+        Ok(catalogue) => sign(ctx, CATALOGUE_KIND, &catalogue).await,
+        Err(e) => Err(e),
+    };
+    Ok(FarmDocuments { desired, catalogue })
 }
 
 /// The audience of farm node `node`'s desired state.
@@ -393,9 +404,9 @@ pub async fn documents_for_new_node(ctx: &Ctx, node: &str) -> Result<(), ApiErro
         .get("farm")
         .and_then(|d| serde_json::from_str(&d.payload).ok())
         .ok_or_else(ApiError::internal)?;
-    let (desired, catalogue) = sign_for_farm_node(ctx, &state, node).await?;
-    next.documents.insert(farm_audience(node), desired);
-    next.catalogues.insert(node.to_owned(), catalogue);
+    let made = sign_for_farm_node(ctx, &state, node).await?;
+    next.documents.insert(farm_audience(node), made.desired);
+    next.catalogues.insert(node.to_owned(), made.catalogue?);
     match repo.update(DESIRED_KEY, current.revision, next).await {
         // Published meanwhile: that publication has the node.
         Ok(_) | Err(StoreError::Conflict { .. }) => Ok(()),
@@ -589,9 +600,19 @@ async fn publish_past(ctx: &Ctx, floor: u64) -> Result<Published, ApiError> {
     }
     let mut catalogues = BTreeMap::new();
     for node in &state.farm_nodes {
-        let (desired, catalogue) = sign_for_farm_node(ctx, &state, &node.name).await?;
-        documents.insert(farm_audience(&node.name), desired);
-        catalogues.insert(node.name.clone(), catalogue);
+        let made = sign_for_farm_node(ctx, &state, &node.name).await?;
+        documents.insert(farm_audience(&node.name), made.desired);
+        let catalogue = match made.catalogue {
+            Ok(catalogue) => Some(catalogue),
+            // The node keeps the catalogue it holds: the previous one, or none served.
+            Err(e) => {
+                tracing::error!(node = %node.name, error = %e, "node catalogue not published");
+                current
+                    .as_ref()
+                    .and_then(|c| c.value.catalogues.get(&node.name).cloned())
+            }
+        };
+        catalogues.extend(catalogue.map(|c| (node.name.clone(), c)));
     }
     let published = Published {
         generation: state.generation,
