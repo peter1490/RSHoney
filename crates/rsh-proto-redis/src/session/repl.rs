@@ -341,11 +341,12 @@ impl Session {
             keepalive.as_ref().is_some_and(|(_, _, at_ends)| *at_ends) && !total.is_zero();
         if at_ends && let Some((bytes, ..)) = &keepalive {
             self.out.extend_from_slice(bytes);
-            self.flush().await?;
+            self.flush().await;
         }
         loop {
             let now = Instant::now();
-            if now >= end {
+            // Nothing left to keep alive for a client that cannot be written to.
+            if now >= end || self.unwritable.is_some() {
                 return Ok(());
             }
             let left = end - now;
@@ -359,7 +360,7 @@ impl Session {
                 && (at_ends || Instant::now() < end)
             {
                 self.out.extend_from_slice(bytes);
-                self.flush().await?;
+                self.flush().await;
             }
         }
     }
@@ -448,7 +449,7 @@ impl Session {
             out.extend_from_slice(&payload);
         }
         self.out.extend_from_slice(&out);
-        self.flush().await?;
+        self.flush().await;
         if diskless.is_none() {
             // A disk-based payload is a save.
             self.count_save(false);
@@ -585,8 +586,9 @@ impl Session {
             if self.out.len() >= self.p.limits.max_output_buffer {
                 break Err(EndReason::OutputLimit);
             }
-            if let Err(e) = self.flush().await {
-                break Err(e);
+            self.flush().await;
+            if let Some(e) = &self.unwritable {
+                break Err(e.clone());
             }
         };
         self.link = Some(link);

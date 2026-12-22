@@ -199,26 +199,39 @@ pub struct WcCounts {
 
 /// `wc`.
 pub fn wc(input: &[u8]) -> WcCounts {
-    let mut c = WcCounts {
-        bytes: input.len() as u64,
-        ..Default::default()
-    };
-    let mut in_word = false;
-    for b in input {
-        if *b == b'\n' {
-            c.lines += 1;
-        }
-        if (*b & 0xc0) != 0x80 {
-            c.chars += 1;
-        }
-        if b.is_ascii_whitespace() {
-            in_word = false;
-        } else if !in_word {
-            in_word = true;
-            c.words += 1;
+    let mut counter = WcCounter::default();
+    counter.feed(input);
+    counter.counts
+}
+
+/// [`wc`] over an input that arrives in pieces.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WcCounter {
+    /// What has been counted.
+    pub counts: WcCounts,
+    in_word: bool,
+}
+
+impl WcCounter {
+    /// Counts the next piece.
+    pub fn feed(&mut self, input: &[u8]) {
+        let c = &mut self.counts;
+        c.bytes = c.bytes.saturating_add(input.len() as u64);
+        for b in input {
+            if *b == b'\n' {
+                c.lines = c.lines.saturating_add(1);
+            }
+            if (*b & 0xc0) != 0x80 {
+                c.chars = c.chars.saturating_add(1);
+            }
+            if b.is_ascii_whitespace() {
+                self.in_word = false;
+            } else if !self.in_word {
+                self.in_word = true;
+                c.words = c.words.saturating_add(1);
+            }
         }
     }
-    c
 }
 
 /// Converts a POSIX basic regular expression to the `regex` crate's syntax (approximation:

@@ -50,6 +50,8 @@ struct User {
     gid: u32,
     groups: Vec<u32>,
     home: String,
+    /// What the files and directories it creates lose.
+    umask: u32,
 }
 
 impl User {
@@ -85,7 +87,6 @@ struct Open {
 /// The engine's file system and upload sink for one connection.
 pub struct ActorFiles {
     rt: Arc<ConnRuntime>,
-    umask: u32,
     max_bytes: u64,
     users: Mutex<BTreeMap<String, Option<User>>>,
     names: Mutex<Option<Arc<Names>>>,
@@ -244,14 +245,13 @@ impl ActorFiles {
     /// The file system of one connection, when its command line works on a filesystem.
     pub fn new(rt: Arc<ConnRuntime>) -> Option<Self> {
         let cmd = rt.command_line();
-        if !cmd.has_filesystem() {
+        // Only the shell engine has a world with accounts and a umask.
+        if !cmd.has_filesystem() || cmd.umask_of("").is_none() {
             return None;
         }
-        let umask = cmd.umask()?;
         let max_bytes = cmd.max_file_bytes();
         Some(Self {
             rt,
-            umask,
             max_bytes,
             users: Mutex::new(BTreeMap::new()),
             names: Mutex::new(None),
@@ -268,7 +268,7 @@ impl ActorFiles {
         Creator {
             uid: user.uid,
             gid: user.gid,
-            mode: mode & 0o7777 & !self.umask,
+            mode: mode & 0o7777 & !user.umask,
             now: self.now(),
         }
     }
@@ -295,6 +295,7 @@ impl ActorFiles {
                     gid,
                     groups,
                     home: home.to_owned(),
+                    umask: self.rt.command_line().umask_of(&login)?,
                 });
             }
         }
@@ -437,7 +438,7 @@ impl ActorFiles {
         if open.created
             && let Some(m) = file.mode
         {
-            let _ = w.set_mode(&p, m & 0o7777 & !self.umask);
+            let _ = w.set_mode(&p, m & 0o7777 & !user.umask);
         }
         if let Some(t) = file.mtime {
             let _ = w.set_mtime(&p, i64::from(t));

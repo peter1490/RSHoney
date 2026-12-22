@@ -20,10 +20,10 @@ use crate::cmd::{CmdEngine, CmdPersona, CompiledCmd};
 use crate::engine::{FlushResult, InputLine, Interaction, OutputChunk, Response, SessionCtx};
 use crate::error::DialectError;
 use crate::event::{EndReason, EngineKind, ResponseSource, ShellEvent, SignalKind, TermSize};
-use crate::hooks::Hooks;
+use crate::hooks::{Hooks, InputAllowance};
 use crate::limits::Limits;
 use crate::raw::RawText;
-use crate::shell::{CompiledShell, ShellEngine, ShellFs, ShellPersona};
+use crate::shell::{CompiledShell, ShellEngine, ShellFs, ShellPersona, StdinKind};
 use crate::term::{
     CompletionResult, EditOutcome, LineAssist, LineEditor, Pager, PagerStep, TerminalSpec,
     translate_newlines,
@@ -137,6 +137,13 @@ impl Engine {
         }
     }
 
+    /// Only the Unix-like shell reads standard input.
+    fn set_stdin(&mut self, kind: StdinKind) {
+        if let Self::Shell(e) = self {
+            e.set_stdin(kind);
+        }
+    }
+
     fn cancel_pending(&mut self) {
         if let Self::Shell(e) = self {
             e.cancel_pending();
@@ -235,6 +242,7 @@ pub struct ShellSession {
     pty: Option<TermSize>,
     skip_delays: bool,
     window: Option<watch::Receiver<TermSize>>,
+    departed: Option<watch::Receiver<bool>>,
     size: TermSize,
     commands: u64,
     end: Option<EndReason>,
@@ -354,10 +362,29 @@ impl ShellSession {
             pty: options.pty,
             skip_delays: options.skip_delays,
             window: options.window,
+            departed: None,
             size,
             commands: 0,
             end: None,
             started: false,
+        }
+    }
+
+    /// Tells the session how it learns that its client has left, when its work is to go on
+    /// all the same: from the moment `departed` reads true, nothing is slept and nothing is
+    /// written any more. The work goes on until the input already received is used up and
+    /// its budgets allow; bounding the time is the caller's.
+    pub fn outlive(&mut self, departed: watch::Receiver<bool>) {
+        self.departed = Some(departed);
+    }
+
+    /// Accounts for the client's input the session holds: what `cat` gathers for a file, a
+    /// script read from standard input, lines typed for a command. A tool that only measures
+    /// its input, and one that passes it straight to the client, hold nothing. Only the
+    /// Unix-like shell reads input.
+    pub fn allow_input(&mut self, allowance: Box<dyn InputAllowance>) {
+        if let Engine::Shell(e) = &mut self.engine {
+            e.allow_input(allowance);
         }
     }
 
@@ -472,24 +499,80 @@ impl ShellSession {
         }
     }
 
-    /// Serves the session over a bidirectional stream.
-    pub async fn serve(&mut self, io: impl rsh_base::Io) -> SessionSummary {
-        let (r, w) = tokio::io::split(io);
-        self.run(r, w).await
-    }
-
-    /// Plays the session until logout, end of input, idle timeout or a limit.
-    pub async fn run<R, W>(&mut self, input: R, output: W) -> SessionSummary
+    /// Runs one command with its standard input (SSH `exec`), writing its output as it is
+    /// produced, delays slept. `input` is read only as commands ask for it, so what is left
+    /// in it afterwards was read by nothing. Only the Unix-like shell reads input.
+    ///
+    /// Without a pseudo-terminal the bytes are taken as they are, and `output` and `errors`
+    /// receive the two streams. With one ([`SessionOptions::pty`]), lines go through the
+    /// line discipline (echo, `^C`, `^D`), everything is written to `output`, and the end of
+    /// `input` is a hang-up: the command reading keeps what it got and nothing after it runs.
+    ///
+    /// A write that fails ends no work: the command runs to its end and the returned result
+    /// holds its whole output. Dropping the future does end it; a caller that wants the
+    /// command's effects when the client leaves ends `input`, signals
+    /// [`ShellSession::outlive`] and waits.
+    pub async fn exec_with_input<R, W, E>(
+        &mut self,
+        command: &[u8],
+        input: R,
+        output: W,
+        errors: E,
+    ) -> ExecResult
     where
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
+        E: AsyncWrite + Unpin + Send,
     {
         let pty = self.pty.is_some();
         self.start(pty);
         self.engine.set_tty(pty);
-        self.engine.set_interactive(true);
-        let limits = self.ctx.limits.clone();
-        let mut io = TermIo {
+        self.engine.set_interactive(false);
+        self.commands += 1;
+        self.ctx.next_seq();
+        let resp = if pty {
+            self.engine.set_stdin(StdinKind::Terminal);
+            let mut io = self.term_io(input, output);
+            let resp = self.engine.execute(command, &mut io).await;
+            self.report_output(&resp);
+            io.write_chunks(resp.unflushed()).await;
+            let _ = io.output.flush().await;
+            self.window = io.window.take();
+            resp
+        } else {
+            self.engine.set_stdin(StdinKind::Stream);
+            let mut io = StreamIo {
+                input,
+                output,
+                errors,
+                ended: false,
+                output_failed: false,
+                skip_delays: self.skip_delays,
+                max_delay_ms: self.ctx.limits.max_delay_ms,
+                departed: self.departed.clone(),
+            };
+            let resp = self.engine.execute(command, &mut io).await;
+            self.report_output(&resp);
+            io.write_chunks(resp.unflushed()).await;
+            let _ = io.output.flush().await;
+            let _ = io.errors.flush().await;
+            resp
+        };
+        self.engine.set_stdin(StdinKind::Closed);
+        self.finish(EndReason::ExecComplete);
+        ExecResult {
+            stdout: resp.stdout(),
+            stderr: resp.stderr(),
+            exit_status: resp.exit_status,
+            chunks: resp.chunks,
+            source: resp.source,
+        }
+    }
+
+    fn term_io<R, W>(&mut self, input: R, output: W) -> TermIo<R, W> {
+        let pty = self.pty.is_some();
+        let limits = &self.ctx.limits;
+        TermIo {
             input,
             output,
             inbuf: VecDeque::new(),
@@ -517,9 +600,30 @@ impl ShellSession {
             idle: limits.idle_timeout_secs.map(Duration::from_secs),
             timed_out: false,
             failed: false,
+            ended: false,
             window: self.window.take(),
             resized: None,
-        };
+            departed: self.departed.clone(),
+        }
+    }
+
+    /// Serves the session over a bidirectional stream.
+    pub async fn serve(&mut self, io: impl rsh_base::Io) -> SessionSummary {
+        let (r, w) = tokio::io::split(io);
+        self.run(r, w).await
+    }
+
+    /// Plays the session until logout, end of input, idle timeout or a limit.
+    pub async fn run<R, W>(&mut self, input: R, output: W) -> SessionSummary
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        let pty = self.pty.is_some();
+        self.start(pty);
+        self.engine.set_tty(pty);
+        self.engine.set_interactive(true);
+        let mut io = self.term_io(input, output);
         let reason = self.run_loop(&mut io).await;
         // A command still being typed when the session ends: at end of input the shell
         // reads it as it stands, else it is only reported.
@@ -675,6 +779,31 @@ impl ShellSession {
     }
 }
 
+/// Whether the client of a session that goes on without it has left.
+fn has_left(departed: &Option<watch::Receiver<bool>>) -> bool {
+    departed.as_ref().is_some_and(|d| *d.borrow())
+}
+
+/// Resolves when the client leaves; never for a session that does not outlive its client.
+async fn departure(departed: &mut Option<watch::Receiver<bool>>) {
+    let left = match departed {
+        Some(d) => d.wait_for(|gone| *gone).await.is_ok(),
+        None => false,
+    };
+    // A signal dropped without having been given says nothing.
+    if !left {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Sleeps `ms`, or until the client leaves.
+async fn pause(departed: &mut Option<watch::Receiver<bool>>, ms: u64) {
+    tokio::select! {
+        () = tokio::time::sleep(Duration::from_millis(ms)) => {}
+        () = departure(departed) => {}
+    }
+}
+
 /// Terminal I/O state of a running session.
 struct TermIo<R, W> {
     input: R,
@@ -697,8 +826,11 @@ struct TermIo<R, W> {
     idle: Option<Duration>,
     timed_out: bool,
     failed: bool,
+    /// The input stream is closed.
+    ended: bool,
     window: Option<watch::Receiver<TermSize>>,
     resized: Option<TermSize>,
+    departed: Option<watch::Receiver<bool>>,
 }
 
 impl<R, W> TermIo<R, W>
@@ -752,7 +884,10 @@ where
             None => read.await,
         };
         match n {
-            Ok(0) => None,
+            Ok(0) => {
+                self.ended = true;
+                None
+            }
             Ok(n) => {
                 self.inbuf.extend(buf.get(..n).unwrap_or_default());
                 self.inbuf.pop_front()
@@ -765,7 +900,7 @@ where
     }
 
     async fn write_raw(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() || self.failed {
+        if bytes.is_empty() || self.failed || has_left(&self.departed) {
             return;
         }
         if self.output.write_all(bytes).await.is_err() || self.output.flush().await.is_err() {
@@ -782,7 +917,7 @@ where
     async fn delay(&mut self, ms: u64) {
         let ms = ms.min(self.max_delay_ms);
         if ms > 0 && !self.skip_delays {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
+            pause(&mut self.departed, ms).await;
         }
     }
 
@@ -815,20 +950,30 @@ where
             return true;
         }
         let ms = ms.min(self.max_delay_ms);
-        if ms == 0 || self.skip_delays || self.failed {
+        if ms == 0 || self.skip_delays || self.failed || has_left(&self.departed) {
             return false;
         }
         let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
         let mut eof = false;
         loop {
             if eof {
-                tokio::time::sleep_until(deadline).await;
+                tokio::select! {
+                    () = tokio::time::sleep_until(deadline) => {}
+                    () = departure(&mut self.departed) => {}
+                }
                 return false;
             }
             let mut buf = [0u8; 256];
-            match tokio::time::timeout_at(deadline, self.input.read(&mut buf)).await {
+            let read = tokio::select! {
+                r = tokio::time::timeout_at(deadline, self.input.read(&mut buf)) => r,
+                () = departure(&mut self.departed) => return false,
+            };
+            match read {
                 Err(_) => return false,
-                Ok(Ok(0)) => eof = true,
+                Ok(Ok(0)) => {
+                    eof = true;
+                    self.ended = true;
+                }
                 Ok(Ok(n)) => {
                     let room = self.max_pending.saturating_sub(self.inbuf.len());
                     self.inbuf
@@ -920,11 +1065,111 @@ where
     }
 }
 
+/// The streams of an `exec` without a pseudo-terminal.
+struct StreamIo<R, W, E> {
+    input: R,
+    output: W,
+    errors: E,
+    ended: bool,
+    output_failed: bool,
+    skip_delays: bool,
+    departed: Option<watch::Receiver<bool>>,
+    max_delay_ms: u64,
+}
+
+/// Most bytes taken from the client's input at a time.
+const INPUT_BLOCK: usize = 32 * 1024;
+
+impl<R, W, E> StreamIo<R, W, E>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+    E: AsyncWrite + Unpin + Send,
+{
+    async fn write_chunks(&mut self, chunks: &[OutputChunk]) {
+        for c in chunks {
+            let ms = c.delay_ms.min(self.max_delay_ms);
+            if ms > 0 && !self.skip_delays {
+                pause(&mut self.departed, ms).await;
+            }
+            if c.bytes.is_empty() || self.output_failed || has_left(&self.departed) {
+                continue;
+            }
+            let wrote = match c.stream {
+                crate::engine::Stream::Stdout => {
+                    self.output.write_all(&c.bytes).await.is_ok()
+                        && self.output.flush().await.is_ok()
+                }
+                crate::engine::Stream::Stderr => {
+                    self.errors.write_all(&c.bytes).await.is_ok()
+                        && self.errors.flush().await.is_ok()
+                }
+            };
+            self.output_failed = !wrote;
+        }
+    }
+}
+
+impl<R, W, E> Interaction for StreamIo<R, W, E>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+    E: AsyncWrite + Unpin + Send,
+{
+    fn ask<'a>(
+        &'a mut self,
+        _before: Vec<OutputChunk>,
+        _prompt: Vec<u8>,
+        _echo: bool,
+    ) -> BoxFuture<'a, Option<Vec<u8>>> {
+        // No terminal to ask at.
+        Box::pin(async { None })
+    }
+
+    fn shows_prompts(&self) -> bool {
+        false
+    }
+
+    fn flush<'a>(&'a mut self, chunks: &'a [OutputChunk]) -> BoxFuture<'a, FlushResult> {
+        Box::pin(async move {
+            self.write_chunks(chunks).await;
+            FlushResult::Written
+        })
+    }
+
+    fn read_bytes<'a>(&'a mut self) -> BoxFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move {
+            if self.ended {
+                return None;
+            }
+            let mut block = vec![0; INPUT_BLOCK];
+            match self.input.read(&mut block).await {
+                Ok(n) if n > 0 => {
+                    block.truncate(n);
+                    Some(block)
+                }
+                _ => {
+                    self.ended = true;
+                    None
+                }
+            }
+        })
+    }
+
+    fn hung_up(&self) -> bool {
+        self.ended
+    }
+}
+
 impl<R, W> Interaction for TermIo<R, W>
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
+    fn hung_up(&self) -> bool {
+        self.ended || self.failed
+    }
+
     fn ask<'a>(
         &'a mut self,
         before: Vec<OutputChunk>,

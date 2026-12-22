@@ -10,10 +10,12 @@
 //! filesystem and telemetry modules from here. See `README.md` in this directory.
 
 pub(crate) mod actorfs;
+pub(crate) mod departed;
 pub(crate) mod descriptor;
 pub(crate) mod files;
 pub(crate) mod forward;
 pub(crate) mod hostkeys;
+pub(crate) mod input;
 pub(crate) mod refused;
 pub(crate) mod shell;
 pub(crate) mod telemetry;
@@ -28,16 +30,18 @@ use rsh_proto_ssh::backend::{
     SessionSignal,
 };
 use rsh_proto_ssh::{
-    EndReason, FileEvent, FileSink, ForwardPolicy, HostKeySet, SshEvent, SshFileSystem, SshHandler,
-    SshPersona,
+    DataStream, EndReason, FileEvent, FileSink, ForwardPolicy, HostKeySet, SshEvent, SshFileSystem,
+    SshHandler, SshPersona,
 };
 use tokio::sync::watch;
 
+use self::departed::Departed;
 use self::descriptor::{CaptureSpec, KIND_SSH_PERSONA, ServiceDescriptor};
 use self::files::ActorFiles;
 use self::forward::Forwarding;
+use self::input::{ExecInputs, Holding, Recorded};
 use self::refused::RefusedData;
-use self::shell::{CommandLine, ConnRuntime, RunEnd, on_own_task};
+use self::shell::{CommandLine, ConnRuntime, RunEnd};
 use self::telemetry::{Note, Pump, PumpConfig, Telemetry};
 use crate::services::{BoxedIo, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
@@ -110,6 +114,8 @@ pub struct SshInstance {
     auth: Arc<HoneyAuth>,
     capture: CaptureSpec,
     grace: Duration,
+    /// How long a command line may go on once its client has left.
+    gone_within: Duration,
     forwarding: Option<Arc<Forwarding>>,
     warnings: Vec<String>,
 }
@@ -154,8 +160,9 @@ impl SshInstance {
                 ));
             }
         }
-        let cmd = CommandLine::build(&desc, ctx)?;
+        let mut cmd = CommandLine::build(&desc, ctx)?;
         warnings.extend(cmd.warnings().iter().cloned());
+        cmd.set_account_umasks(persona.account_umasks.clone());
         if (persona.sftp.is_some() || persona.scp.is_some()) && !cmd.has_filesystem() {
             warnings.push(
                 "the persona serves SFTP or SCP but the command line has no filesystem: \
@@ -175,6 +182,7 @@ impl SshInstance {
             auth: Arc::new(ctx.auth.clone()),
             capture: desc.capture.clone(),
             grace: Duration::from_millis(desc.cancel_grace_ms),
+            gone_within: Duration::from_millis(desc.client_gone_ms),
             forwarding,
             warnings,
         })
@@ -207,11 +215,19 @@ impl SshInstance {
             None
         };
         let refused = Arc::new(RefusedData::new(self.capture.max_forward_bytes));
+        let inputs = Arc::new(ExecInputs::new(self.capture.max_file_bytes));
+        let left = Arc::new(Departed::default());
         let handler = Arc::new(Handler {
             refused: refused.clone(),
+            inputs: inputs.clone(),
             keys: self.keys.clone(),
             auth: self.auth.clone(),
-            backend: Backend { rt: rt.clone() },
+            backend: Backend {
+                rt: rt.clone(),
+                inputs: inputs.clone(),
+                left: left.clone(),
+                gone_within: self.gone_within,
+            },
             telemetry: telemetry.clone(),
             files,
             forward: self
@@ -250,6 +266,10 @@ impl SshInstance {
                 }
             };
             drop(engine);
+            // Those whose client left still work: what they do belongs to the connection.
+            left.finish(self.gone_within.saturating_add(self.grace))
+                .await;
+            inputs.report(&refused, rt.telemetry()).await;
             refused.report(rt.telemetry()).await;
             rt.finish().await;
             rt.telemetry().close().await;
@@ -298,6 +318,8 @@ struct Handler {
     forward: Option<Arc<dyn ForwardPolicy>>,
     /// What the client sent and no program was given.
     refused: Arc<RefusedData>,
+    /// What the client sent to the standard input of commands.
+    inputs: Arc<ExecInputs>,
 }
 
 impl SshHandler for Handler {
@@ -314,17 +336,26 @@ impl SshHandler for Handler {
     }
 
     fn event(&self, _conn: &ConnInfo, event: SshEvent) {
-        // Nothing else records what no program was given; the rest of the channel data is in
-        // the command events. Window changes and key-exchange completion carry nothing the
-        // events need.
-        if let SshEvent::ChannelData {
-            channel,
-            data,
-            refused: true,
-            ..
-        } = &event
-        {
-            self.refused.add(*channel, data);
+        // Nothing else records what no program was given, or what a command read of its
+        // standard input; the rest of the channel data is in the command events. Window
+        // changes and key-exchange completion carry nothing the events need.
+        match &event {
+            SshEvent::ChannelOpen {
+                server_channel: Some(channel),
+                ..
+            } => self.inputs.retire(*channel),
+            SshEvent::ChannelData {
+                channel,
+                stream: DataStream::Stdin,
+                data,
+                refused,
+            } => {
+                let input = self.inputs.add(*channel, data, *refused);
+                if !input && *refused {
+                    self.refused.add(*channel, data);
+                }
+            }
+            _ => {}
         }
         if matches!(
             event,
@@ -357,6 +388,10 @@ impl SshHandler for Handler {
 /// Runs the channels of one connection.
 struct Backend {
     rt: Arc<ConnRuntime>,
+    inputs: Arc<ExecInputs>,
+    /// The command lines that go on after their channel.
+    left: Arc<Departed>,
+    gone_within: Duration,
 }
 
 fn clamp16(v: u32) -> u16 {
@@ -403,57 +438,83 @@ impl SessionBackend for Backend {
             SessionKind::Subsystem { name } => {
                 Err(BackendRefusal(format!("subsystem {name:?} is not served")))
             }
-            SessionKind::Exec { command } => Ok(Box::pin(async move {
-                let task_rt = rt.clone();
-                let end = on_own_task(async move {
-                    let SessionIo {
-                        mut stdout,
-                        mut stderr,
-                        ..
-                    } = io;
-                    let pty = request.pty.is_some();
-                    task_rt
-                        .exec(channel, &user, &command, pty, &mut stdout, &mut stderr)
-                        .await
-                })
-                .await;
-                exit_status(end.and_then(|r| r), &rt)
-            })),
-            SessionKind::Shell => Ok(Box::pin(async move {
-                let task_rt = rt.clone();
-                let end = on_own_task(async move {
-                    let pty = request.pty.as_ref().map(|p| TermSize {
-                        cols: clamp16(p.cols),
-                        rows: clamp16(p.rows),
-                    });
-                    let SessionIo {
-                        stdin,
-                        stdout,
-                        mut signals,
-                        ..
-                    } = io;
-                    let (wtx, wrx) =
-                        watch::channel(pty.unwrap_or(TermSize { cols: 80, rows: 24 }));
-                    let window = pty.map(|_| wrx);
-                    let follow = async move {
-                        while let Some(s) = signals.recv().await {
-                            if let SessionSignal::WindowChange { cols, rows, .. } = s {
-                                let _ = wtx.send(TermSize {
-                                    cols: clamp16(cols),
-                                    rows: clamp16(rows),
-                                });
-                            }
-                        }
-                        std::future::pending::<()>().await;
+            SessionKind::Exec { command } => {
+                // Before the engine hands the channel any data.
+                let input = self.inputs.open(channel, &io.uploads);
+                let left = self.left.clone();
+                // A terminal's command is hung up with its client; another goes on.
+                let within = request.pty.is_none().then_some(self.gone_within);
+                Ok(Box::pin(async move {
+                    let task_rt = rt.clone();
+                    let line = |gone| async move {
+                        let SessionIo {
+                            stdin,
+                            mut stdout,
+                            mut stderr,
+                            uploads,
+                            ..
+                        } = io;
+                        let pty = request.pty.as_ref().map(|p| TermSize {
+                            cols: clamp16(p.cols),
+                            rows: clamp16(p.rows),
+                        });
+                        let stdin = Recorded::new(stdin, input);
+                        task_rt
+                            .exec(
+                                channel,
+                                &user,
+                                &command,
+                                pty,
+                                gone,
+                                Holding::new(&uploads),
+                                stdin,
+                                &mut stdout,
+                                &mut stderr,
+                            )
+                            .await
                     };
-                    tokio::select! {
-                        end = task_rt.interactive(channel, &user, pty, window, stdin, stdout) => end,
-                        () = follow => Ok(RunEnd::Done(None)),
-                    }
-                })
-                .await;
-                exit_status(end.and_then(|r| r), &rt)
-            })),
+                    exit_status(left.run(within, line).await, &rt)
+                }))
+            }
+            SessionKind::Shell => {
+                let left = self.left.clone();
+                let within = request.pty.is_none().then_some(self.gone_within);
+                Ok(Box::pin(async move {
+                    let task_rt = rt.clone();
+                    let line = |gone| async move {
+                        let pty = request.pty.as_ref().map(|p| TermSize {
+                            cols: clamp16(p.cols),
+                            rows: clamp16(p.rows),
+                        });
+                        let SessionIo {
+                            stdin,
+                            stdout,
+                            mut signals,
+                            uploads,
+                            ..
+                        } = io;
+                        let (wtx, wrx) =
+                            watch::channel(pty.unwrap_or(TermSize { cols: 80, rows: 24 }));
+                        let window = pty.map(|_| wrx);
+                        let follow = async move {
+                            while let Some(s) = signals.recv().await {
+                                if let SessionSignal::WindowChange { cols, rows, .. } = s {
+                                    let _ = wtx.send(TermSize {
+                                        cols: clamp16(cols),
+                                        rows: clamp16(rows),
+                                    });
+                                }
+                            }
+                            std::future::pending::<()>().await;
+                        };
+                        tokio::select! {
+                            end = task_rt.interactive_outliving(channel, &user, pty, window, gone, Some(Holding::new(&uploads)), stdin, stdout) => end,
+                            () = follow => Ok(RunEnd::Done(None)),
+                        }
+                    };
+                    exit_status(left.run(within, line).await, &rt)
+                }))
+            }
         }
     }
 }

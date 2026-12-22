@@ -511,6 +511,9 @@ pub(crate) struct Session {
     buf: BytesMut,
     rbuf: Vec<u8>,
     out: Vec<u8>,
+    /// Why replies can no longer be written (the client has gone, or does not read them).
+    /// What it already sent is still run and recorded.
+    unwritable: Option<EndReason>,
     started: Duration,
     deadline: Instant,
     seq: u64,
@@ -605,6 +608,7 @@ impl Session {
             buf: BytesMut::new(),
             rbuf: vec![0; 16 * 1024],
             out: Vec::new(),
+            unwritable: None,
             started,
             deadline,
             seq: 0,
@@ -1485,7 +1489,8 @@ impl Session {
             let mut out = Vec::new();
             self.encode(&r, &mut out);
             self.out = out;
-            if let Err(e) = self.flush().await {
+            self.flush().await;
+            if let Some(e) = self.unwritable.clone() {
                 return e;
             }
             if pm.close {
@@ -1494,25 +1499,27 @@ impl Session {
         }
         loop {
             if let Some(end) = self.process_buffer().await {
-                let _ = self.flush().await;
+                self.flush().await;
                 return end;
             }
-            if let Err(e) = self.flush().await {
-                return e;
-            }
+            self.flush().await;
             if let Some(req) = self.sync.take() {
                 if let Err(e) = self.replicate(req).await {
-                    let _ = self.flush().await;
+                    self.flush().await;
                     return e;
                 }
                 continue;
             }
             if self.blocked.is_some() {
                 if let Err(e) = self.wait_blocked().await {
-                    let _ = self.flush().await;
+                    self.flush().await;
                     return e;
                 }
                 continue;
+            }
+            // A client that does not read its replies is not read from again.
+            if self.unwritable == Some(EndReason::WriteTimeout) {
+                return EndReason::WriteTimeout;
             }
             if self.buf.len() > self.p.limits.max_query_buffer {
                 if let Some(spec) = self.p.errors.protocol.query_buffer_exceeded.clone() {
@@ -1520,13 +1527,14 @@ impl Session {
                     let mut out = Vec::new();
                     self.encode(&r, &mut out);
                     self.out = out;
-                    let _ = self.flush().await;
+                    self.flush().await;
                 }
                 return EndReason::QueryBufferLimit;
             }
             match self.read_more().await {
                 Ok(()) => {}
-                Err(e) => return e,
+                Err(EndReason::ServerShutdown) => return EndReason::ServerShutdown,
+                Err(e) => return self.unwritable.clone().unwrap_or(e),
             }
         }
     }
@@ -1582,11 +1590,13 @@ impl Session {
         Ok(())
     }
 
-    async fn flush(&mut self) -> Result<(), EndReason> {
-        if self.out.is_empty() {
-            return Ok(());
-        }
+    /// Writes what is answered. A write that fails ends no work: it is noted, and this and
+    /// every later answer is dropped.
+    async fn flush(&mut self) {
         let out = std::mem::take(&mut self.out);
+        if out.is_empty() || self.unwritable.is_some() {
+            return;
+        }
         let d = Duration::from_secs(self.p.timeouts.write_secs);
         match tokio::time::timeout(d, async {
             self.io.write_all(&out).await?;
@@ -1594,14 +1604,13 @@ impl Session {
         })
         .await
         {
-            Err(_) => Err(EndReason::WriteTimeout),
-            Ok(Err(e)) => Err(io_reason(&e)),
+            Err(_) => self.unwritable = Some(EndReason::WriteTimeout),
+            Ok(Err(e)) => self.unwritable = Some(io_reason(&e)),
             Ok(Ok(())) => {
                 self.st.bytes_out = self
                     .st
                     .bytes_out
                     .saturating_add(u64::try_from(out.len()).unwrap_or(u64::MAX));
-                Ok(())
             }
         }
     }
@@ -1630,9 +1639,7 @@ impl Session {
                         self.pipe_cnt = self.pipe_cnt.saturating_add(1);
                     } else if index.is_multiple_of(self.p.limits.max_pipeline.max(1)) {
                         // Pipeline depth bound: write what is answered, let others run.
-                        if let Err(e) = self.flush().await {
-                            return Some(e);
-                        }
+                        self.flush().await;
                         tokio::task::yield_now().await;
                     }
                     self.cur_raw_len = req.raw_len;
@@ -1656,18 +1663,14 @@ impl Session {
                         // waits for it.
                         return None;
                     }
-                    if self.out.len() >= self.p.limits.max_output_buffer
-                        && let Err(e) = self.flush().await
-                    {
-                        return Some(e);
+                    if self.out.len() >= self.p.limits.max_output_buffer {
+                        self.flush().await;
                     }
                     // Short commands on a long value copy it each time: a pipeline of
                     // them must not hold the thread for the whole of it.
                     if self.worked.load(Ordering::Relaxed) >= self.p.limits.max_turn_bytes {
                         self.worked.store(0, Ordering::Relaxed);
-                        if let Err(e) = self.flush().await {
-                            return Some(e);
-                        }
+                        self.flush().await;
                         tokio::task::yield_now().await;
                     }
                 }

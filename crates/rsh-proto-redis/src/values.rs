@@ -114,11 +114,13 @@ impl ZSet {
     }
 }
 
-/// A stream entry identifier.
+/// A stream entry identifier, `ms-seq`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct StreamId {
-    pub(crate) ms: u64,
-    pub(crate) seq: u64,
+pub struct StreamId {
+    /// Milliseconds.
+    pub ms: u64,
+    /// Sequence within the millisecond.
+    pub seq: u64,
 }
 
 impl StreamId {

@@ -20,7 +20,7 @@ use super::octets;
 use super::syntax::{self, Assign, AssignValue, ParseLimits, SimpleCmd, valid_name};
 use super::vars::{Key, Saved, VarError, Vars};
 use crate::engine::{Interaction, Response, Stream};
-use crate::event::{MissReason, ShellEvent, WriteCause};
+use crate::event::{MissReason, ShellEvent};
 
 /// Process substitutions open at once.
 const MAX_PROC_SUBS: usize = 16;
@@ -501,7 +501,7 @@ impl ShellEngine {
             return;
         }
         self.flush_escaped(out);
-        let max = self.ctx.limits.max_output_bytes;
+        let max = self.output_bound();
         match dest {
             Dest::Stdout => {
                 out.push(Stream::Stdout, bytes, 0, max);
@@ -520,7 +520,7 @@ impl ShellEngine {
                 if let Some(path) = path
                     && !bytes.is_empty()
                 {
-                    let _ = self.write_file(&path, bytes, true, WriteCause::Redirect);
+                    let _ = self.write_redirected(&path, bytes);
                 }
             }
         }
