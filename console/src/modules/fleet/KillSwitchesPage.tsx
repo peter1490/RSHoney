@@ -21,6 +21,7 @@ import {
   useNowTicking,
   useOutOfDate,
   Verdict,
+  type Age,
   type ColumnDef,
   type SortState,
 } from '@/investigation';
@@ -72,7 +73,7 @@ function SwitchList({
 }: {
   items: readonly KillSwitch[];
   label: string;
-  asOf: number | null;
+  asOf: Age;
 }) {
   const location = useLocation();
   return (
@@ -103,7 +104,7 @@ function InForce() {
   const recent = (sessions.data?.items ?? []).filter((k) => !isOver(k, now));
   const asOf = useOutOfDate(q, engagedInterval(items, now));
   const sessionsAsOf = useOutOfDate(sessions, engagedInterval(recent, now));
-  const staleAt = asOf ?? sessionsAsOf;
+  const staleAt = [asOf, sessionsAsOf].find((a) => typeof a === 'number');
   const failed = q.error ?? sessions.error;
   const sessionsCut =
     sessions.data !== undefined &&
@@ -122,7 +123,7 @@ function InForce() {
         />
       ) : (
         <div className={styles.stack}>
-          {staleAt && <StaleWarning at={staleAt} reason={failed?.message} />}
+          {staleAt !== undefined && <StaleWarning at={staleAt} reason={failed?.message} />}
           {isCut(q.data) && (
             <Banner tone="warning" label="List cut">
               <span>

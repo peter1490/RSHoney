@@ -37,7 +37,8 @@ The page is read under stress, so it never says more than the nodes said
   calls applied, and no publication failed. `engaged` on the record says nothing about the nodes.
 - A verdict holds only while the reading is current. Switches are read again every 30 s, or
   every 5 s while not confirmed. After three intervals (at least 20 s) without a new reading,
-  the page says that what the nodes apply now is not known.
+  the page says that what the nodes apply now is not known. A page opened again on such a
+  reading says "Reading again…" while the first read is under way.
 - A session switch is shown as over after 24 hours: the server no longer sends it to any node,
   and never releases it. Session switches are listed apart from the others, so that they cannot
   push them out of the list, the banners or the release preview. A cut list says so.
@@ -51,6 +52,9 @@ The page is read under stress, so it never says more than the nodes said
 - A switch can be engaged for a session, decoy, sensor, sensor group, twin farm or globally.
 - A network error, a time-out, an unreadable success, a server error or a 409 from `engage` can
   come after the switch was recorded: the dialog says that the outcome is unknown.
+- Engage sends once, however often Enter is pressed. While it waits, the dialog says that the
+  request was sent and may still take effect, and its button reads "Close": nothing cancels it.
+  After 35 s it says that no answer came and asks to check the list first.
 - Decoy and sensor pages say "covered by an engaged switch", with the switch's verdict, or that
   this is not known when the switches cannot be read.
 

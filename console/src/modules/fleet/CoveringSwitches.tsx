@@ -9,7 +9,7 @@ import type { KillSwitch } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
 import { covers, type Lookups } from '@/domain/killStanding';
-import { useNowTicking, useOutOfDate, Verdict } from '@/investigation';
+import { useNowTicking, useOutOfDate, Verdict, type Age } from '@/investigation';
 import { formatTimestamp } from '@/lib/format';
 import { engagedInterval, isCut, useEngagedKillSwitches } from './data';
 import { styles } from './ui';
@@ -20,8 +20,8 @@ export interface Covering {
   covering: readonly KillSwitch[];
   /** Why it cannot be said that no other switch covers it. */
   unknown: string | null;
-  /** When the switches were read, once that is out of date. */
-  asOf: number | null;
+  /** How old the reading of the switches is, once it is not current. */
+  asOf: Age;
 }
 
 /** `loading`: what tells whether a switch covers the object is still being read. */
@@ -40,6 +40,7 @@ export function useCovering(
   const why = () => {
     if (!q.data)
       return q.isError ? `the engaged switches could not be read (${q.error.message})` : null;
+    if (asOf === 'rereading') return 'the engaged switches are being read again';
     if (asOf) return `the engaged switches were last read at ${formatTimestamp(asOf)}`;
     if (isCut(q.data)) return 'not every engaged switch was read';
     if (!loading && answers.some((a) => a.covers === 'unsure'))

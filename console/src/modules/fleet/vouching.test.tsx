@@ -3,16 +3,19 @@
  * list it could not read or that holds switches long over, and a change whose outcome is unknown.
  */
 
+import { focusManager } from '@tanstack/react-query';
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, type ApiErrorCode } from '@/api/errors';
 import type { KillSwitch } from '@/api/schemas';
+import { createQueryClient } from '@/app/AppProviders';
 import { paths } from '@/app/paths';
 import { renderApp, testRuntime, TEST_NOW, type TestRuntime } from '@/test/utils';
 
 afterEach(() => {
   vi.useRealTimers();
+  focusManager.setFocused(undefined);
 });
 
 const viewer = () => testRuntime({ roles: ['viewer'] });
@@ -89,6 +92,65 @@ describe('a reading that grew old', () => {
     expect(screen.getByRole('alert', { name: 'Not up to date' })).toHaveTextContent(
       'No newer reading has arrived',
     );
+  });
+});
+
+describe('a page opened again', () => {
+  it('reads again without calling what it had kept out of date', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const runtime = viewer();
+    const k = await seeded(runtime);
+    const call = runtime.transport.call.bind(runtime.transport) as unknown as Untyped;
+    let gate = Promise.resolve();
+    let open: () => void = () => undefined;
+    const held: Untyped = async (...args) => {
+      await gate;
+      return eachSwitch(applied)(args[0] as string, await call(...args));
+    };
+    vi.spyOn(runtime.transport, 'call').mockImplementation(
+      held as unknown as typeof runtime.transport.call,
+    );
+    const { router } = renderApp({ path: paths.killSwitch(k.id), runtime });
+    const verdict = () => screen.findByRole('status', { name: 'Node standing' });
+    expect(await verdict()).toHaveAttribute('data-tone', 'success');
+    await act(() => router.navigate(paths.fleet));
+    await act(() => vi.advanceTimersByTimeAsync(120_000));
+    gate = new Promise((resolve) => (open = () => resolve()));
+    await act(() => router.navigate(paths.killSwitch(k.id)));
+    const first = await verdict();
+    expect(first).toHaveTextContent('Reading again…');
+    expect(first).not.toHaveAttribute('data-tone', 'success');
+    expect(screen.queryByRole('alert', { name: 'Not up to date' })).toBeNull();
+    await act(async () => open());
+    await waitFor(async () => expect(await verdict()).toHaveAttribute('data-tone', 'success'));
+  });
+});
+
+describe('a tab looked at again', () => {
+  it.each([
+    ['the engaged switches', 'listKillSwitches', 'list', 'Engaged switches'],
+    ['a switch', 'getKillSwitch', 'status', 'Node standing'],
+  ] as const)('reads %s again at once', async (_, op, role, name) => {
+    const runtime = viewer();
+    const k = await seeded(runtime);
+    const call = vi.spyOn(runtime.transport, 'call');
+    const reads = () =>
+      call.mock.calls.filter(([id, args]) => {
+        const q = (args as { query?: { q?: string } } | undefined)?.query?.q;
+        return id === op && (op === 'getKillSwitch' || q === 'state:engaged -scope:session');
+      }).length;
+    renderApp({
+      path: op === 'getKillSwitch' ? paths.killSwitch(k.id) : paths.killSwitches,
+      runtime,
+      // The application's: it reads nothing again on focus unless the query asks to.
+      queryClient: createQueryClient(),
+    });
+    await screen.findByRole(role, { name });
+    expect(reads()).toBe(1);
+    act(() => focusManager.setFocused(false));
+    act(() => focusManager.setFocused(true));
+    // Well before the next poll, five seconds at the soonest.
+    await waitFor(() => expect(reads()).toBe(2), { timeout: 1_000 });
   });
 });
 
@@ -204,6 +266,27 @@ describe('a switch no node has', () => {
   );
 });
 
+describe('what a release would put back', () => {
+  it('is not certain while a sensor that could carry the decoy was not read', async () => {
+    const runtime = testRuntime({ roles: ['deception'] });
+    const k = await seeded(runtime);
+    answering(runtime, (id, result) => {
+      const body = result.body as { items: unknown[] };
+      // More sensors than one page holds.
+      if (id === 'listSensors')
+        return { ...result, body: { ...body, total: body.items.length + 5 } };
+      if (id !== 'listKillSwitches') return result;
+      // A second switch, on a sensor group none of the sensors read belongs to.
+      const other = { ...k, id: 'ksw_other', scope: 'sensor_group', target: 'not-among-them' };
+      return { ...result, body: { ...body, items: [...body.items, other] } };
+    });
+    renderApp({ path: paths.killSwitch(k.id), runtime });
+    const unsure = await screen.findByRole('list', { name: 'Not certain' });
+    expect(unsure).toHaveTextContent(k.target ?? 'no target');
+    expect(screen.queryByRole('list', { name: 'Comes back' })).toBeNull();
+  });
+});
+
 describe('engaging', () => {
   async function engage(runtime: TestRuntime) {
     const user = userEvent.setup();
@@ -246,6 +329,54 @@ describe('engaging', () => {
       await within(dialog).findByRole('alert', { name: 'Kill switch refused' }),
     ).toBeInTheDocument();
     expect(within(dialog).queryByRole('alert', { name: 'Outcome unknown' })).toBeNull();
+  });
+
+  /** Leaves every later call without an answer; returns the engagements sent. */
+  function neverAnswer(runtime: TestRuntime) {
+    const call = vi
+      .spyOn(runtime.transport, 'call')
+      .mockImplementation(() => new Promise<never>(() => undefined));
+    return () => call.mock.calls.filter(([op]) => op === 'engageKillSwitch');
+  }
+
+  it('says that a request without an answer may still take effect', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const runtime = testRuntime({ roles: ['analyst'] });
+    const { user, dialog } = await engage(runtime);
+    const sent = neverAnswer(runtime);
+    const button = within(dialog).getByRole('button', { name: 'Engage' });
+    await user.click(button);
+    // Focus stays on the button, which does nothing more.
+    expect(button).not.toBeDisabled();
+    expect(button).toHaveAttribute('aria-disabled', 'true');
+    expect(button).toHaveFocus();
+    await user.click(button);
+    expect(sent()).toHaveLength(1);
+    // Nothing offers to cancel what was sent: the dialog can only be closed.
+    expect(within(dialog).queryByRole('button', { name: 'Cancel' })).toBeNull();
+    expect(within(dialog).getAllByRole('button', { name: 'Close' })).toHaveLength(2);
+    expect(dialog).toHaveTextContent(
+      'The request was sent and may still take effect: closing this does not cancel it.',
+    );
+    expect(within(dialog).queryByRole('alert', { name: 'No answer yet' })).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(36_000));
+    expect(within(dialog).getByRole('alert', { name: 'No answer yet' })).toHaveTextContent(
+      'No answer after 35 seconds. The request was sent and may still take effect.',
+    );
+  });
+
+  it('sends one request however often Enter is pressed', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime({ roles: ['analyst'] });
+    renderApp({ path: paths.engageKillSwitch('session', `ses_0${'1'.repeat(25)}`), runtime });
+    const dialog = await screen.findByRole('dialog', { name: 'Engage a kill switch' });
+    await user.type(within(dialog).getByRole('textbox', { name: /Reason/ }), 'Stop');
+    const sent = neverAnswer(runtime);
+    await user.type(
+      within(dialog).getByRole('textbox', { name: /Session identifier/ }),
+      '{Enter}{Enter}{Enter}',
+    );
+    expect(sent()).toHaveLength(1);
   });
 
   it('says that the standing shown is old when it cannot be read again', async () => {

@@ -25,6 +25,7 @@ import {
   Stepper,
   Textarea,
   TextInput,
+  failureTitle,
 } from '@/components';
 import { formatInt } from '@/lib/format';
 import {
@@ -468,7 +469,12 @@ export function DecoyCreatePage() {
               <ChangeError error={create.error} label="Creation refused" />
               {created && internet && !filed && (
                 <p className={styles.notice} style={{ margin: 0 }}>
-                  The draft {created.id} was created; the exposure request was not filed.
+                  The draft {created.id} was created;{' '}
+                  {failureTitle(
+                    approval.error,
+                    'the exposure request was not filed.',
+                    'whether the exposure request was filed is not known.',
+                  )}
                 </p>
               )}
               <ChangeError error={approval.error} label="Approval request refused" />

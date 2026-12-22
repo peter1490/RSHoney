@@ -78,5 +78,8 @@ describe('offline', () => {
       await new Promise((r) => setTimeout(r, 50));
     });
     expect(sent('listKillSwitches')).toBeGreaterThan(before);
+    // Read again twice, a moment apart, before the failure is shown.
+    const alert = await screen.findByRole('alert', { name: 'Not up to date' }, { timeout: 5_000 });
+    expect(alert).toHaveTextContent('The last refresh failed');
   });
 });

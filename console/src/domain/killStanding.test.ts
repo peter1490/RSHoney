@@ -7,7 +7,6 @@ import {
   problems,
   refreshInterval,
   releaseEffect,
-  SESSION_KILL_TTL_MS,
   staleAfter,
   standing,
 } from './killStanding';
@@ -96,10 +95,17 @@ describe('standing of a kill switch', () => {
         target: 'ses_1',
         engaged_at: new Date(NOW - age).toISOString(),
       });
-    expect(standing(at(SESSION_KILL_TTL_MS), NOW)).toMatchObject({ verdict: 'confirmed' });
-    const over = at(SESSION_KILL_TTL_MS + 1000);
-    expect(standing(over, NOW)).toMatchObject({ verdict: 'over', tone: 'neutral', short: 'Over' });
-    expect(refreshInterval(over, NOW)).toBe(30_000);
+    // The server's `SESSION_KILL_TTL` is 24 hours: written out, so that another figure fails.
+    const hour = 3_600_000;
+    for (const age of [23 * hour, 24 * hour])
+      expect(standing(at(age), NOW)).toMatchObject({ verdict: 'confirmed' });
+    for (const age of [24 * hour + 1000, 25 * hour])
+      expect(standing(at(age), NOW)).toMatchObject({
+        verdict: 'over',
+        tone: 'neutral',
+        short: 'Over',
+      });
+    expect(refreshInterval(at(25 * hour), NOW)).toBe(30_000);
     // Only session switches end by themselves.
     expect(standing(engaged({ engaged_at: '2026-01-01T00:00:00Z' }), NOW).verdict).toBe(
       'confirmed',

@@ -66,7 +66,7 @@ export function KillSwitchPage() {
         meta={<KillSwitchStateBadge k={s} />}
       />
       <FleetNav />
-      {asOf && <StaleWarning at={asOf} reason={k.error?.message} />}
+      {typeof asOf === 'number' && <StaleWarning at={asOf} reason={k.error?.message} />}
       <Verdict k={s} asOf={asOf} />
       <SwitchProblems k={s} />
       {hasAheadNodes(s) && <Restored />}

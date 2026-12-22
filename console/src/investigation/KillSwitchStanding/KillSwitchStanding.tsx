@@ -30,24 +30,43 @@ export function useNowTicking(): number {
 }
 
 /**
- * When the reading was taken, once it can no longer vouch for the present: its last refresh
- * failed, or nothing newer arrived for a few intervals (a request that never answers says
- * nothing). `null` while it is current, and before there is one.
+ * How far a reading can vouch for the present: `null` while it is current (and before there is
+ * one), when it was taken once it no longer can, or `rereading` when it dates from before the
+ * page was opened and the first read since is under way.
+ */
+export type Age = number | 'rereading' | null;
+
+/**
+ * A reading stops vouching for the present when its last refresh failed, or nothing newer arrived
+ * for a few intervals (a request that never answers says nothing).
  */
 export function useOutOfDate(
-  reading: { dataUpdatedAt: number; isError: boolean },
+  reading: {
+    dataUpdatedAt: number;
+    isError: boolean;
+    isFetching?: boolean;
+    isFetchedAfterMount?: boolean;
+  },
   intervalMs: number,
-): number | null {
+): Age {
   // The cache dates a reading with `Date.now`, whatever the app's clock says.
   const now = useEvery(5_000, Date.now);
-  const { dataUpdatedAt: at, isError } = reading;
-  if (!at) return null;
-  return isError || now - at > staleAfter(intervalMs) ? at : null;
+  const { dataUpdatedAt: at, isError, isFetching, isFetchedAfterMount } = reading;
+  if (!at || (!isError && now - at <= staleAfter(intervalMs))) return null;
+  return isFetching && isFetchedAfterMount === false ? 'rereading' : at;
 }
 
 /** What an out-of-date reading still allows to be said. A switch that is over stays over. */
-function asShown(s: Standing, asOf: number | null | undefined): Standing {
+function asShown(s: Standing, asOf: Age | undefined): Standing {
   if (!asOf || s.verdict === 'over') return s;
+  if (asOf === 'rereading')
+    return {
+      ...s,
+      verdict: 'unknown',
+      tone: 'neutral',
+      headline: 'Reading again…',
+      detail: `When last read, it said “${s.headline}”.`,
+    };
   return {
     ...s,
     verdict: 'unknown',
@@ -79,8 +98,8 @@ export function Verdict({
 }: {
   k: KillSwitch;
   label?: string;
-  /** When the reading was taken, once it is out of date (`useOutOfDate`). */
-  asOf?: number | null;
+  /** How old the reading is, once it is not current (`useOutOfDate`). */
+  asOf?: Age;
 }) {
   const s = asShown(standing(k, useNowTicking()), asOf);
   return (

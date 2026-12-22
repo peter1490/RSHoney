@@ -86,11 +86,14 @@ export function ReleasePanel({ k }: { k: KillSwitch }) {
 
   const now = useNowTicking();
   const engagedAsOf = useOutOfDate(engaged, engagedInterval(engaged.data?.items ?? [], now));
-  const incomplete = engagedAsOf
-    ? `the engaged switches were last read at ${formatTimestamp(engagedAsOf)}`
-    : engaged.data && isCut(engaged.data)
-      ? 'not every engaged switch was read: one may cover it'
-      : null;
+  const incomplete =
+    engagedAsOf === 'rereading'
+      ? 'the engaged switches are being read again'
+      : engagedAsOf
+        ? `the engaged switches were last read at ${formatTimestamp(engagedAsOf)}`
+        : engaged.data && isCut(engaged.data)
+          ? 'not every engaged switch was read: one may cover it'
+          : null;
   const read = engaged.data && decoys.data && sensors.data;
   const effect = read
     ? releaseEffect(

@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router';
-import { mayHaveBeenDone, useInvalidateModules } from '@/api';
+import { ANSWER_TIMEOUT_MS, mayHaveBeenDone, useInvalidateModules } from '@/api';
 import type { KillSwitch, KillSwitchScope } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useOperationAccess } from '@/auth';
@@ -24,6 +24,7 @@ import {
   Verdict,
 } from '@/investigation';
 import { formatInt } from '@/lib/format';
+import { useOverdue } from '@/lib/hooks/useOverdue';
 import {
   useDecoyLookup,
   useEngageKillSwitch,
@@ -104,9 +105,14 @@ export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDia
     engage.error !== null && (mayHaveBeenDone(engage.error) || engage.error.status === 409);
   const needsTarget = scopeNeedsTarget(scope);
   const ready = access.allowed && reason.trim().length > 0 && (!needsTarget || !!target.trim());
+  // Sent and not answered: closing the dialog takes nothing back.
+  const overdue = useOverdue(engage.isPending, ANSWER_TIMEOUT_MS);
+  // Held here because `isPending` follows a moment later, after a second Enter.
+  const sending = useRef(false);
 
   const submit = async () => {
-    if (!ready) return;
+    if (!ready || sending.current) return;
+    sending.current = true;
     try {
       const res = await engage.mutateAsync({
         body: {
@@ -119,6 +125,8 @@ export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDia
     } catch (error) {
       // Shown from the mutation's error. It may be engaged: read the switches again.
       if (mayHaveBeenDone(error)) void invalidate(['fleet']);
+    } finally {
+      sending.current = false;
     }
   };
 
@@ -182,13 +190,14 @@ export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDia
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {engage.isPending ? 'Close' : 'Cancel'}
           </Button>
           <Button
             variant="danger"
             disabled={!ready}
             title={access.allowed ? undefined : access.reason}
             loading={engage.isPending}
+            keepFocus
             onClick={() => void submit()}
           >
             Engage
@@ -231,6 +240,20 @@ export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDia
             maxLength={1000}
           />
         </Field>
+        {engage.isPending &&
+          (overdue ? (
+            <Banner tone="danger" label="No answer yet">
+              <span>
+                <strong>No answer after {ANSWER_TIMEOUT_MS / 1000} seconds.</strong> The request was
+                sent and may still take effect. Check the list of kill switches before engaging
+                again.
+              </span>
+            </Banner>
+          ) : (
+            <p className={styles.notice} style={{ margin: 0 }} role="status">
+              The request was sent and may still take effect: closing this does not cancel it.
+            </p>
+          ))}
         {unsure ? (
           <Banner tone="danger" label="Outcome unknown">
             <span>
@@ -321,7 +344,7 @@ function Engaged({
       }
     >
       <div className={styles.stack} role="group" aria-label="Kill switch state">
-        {asOf && <StaleWarning at={asOf} reason={q.error?.message} />}
+        {typeof asOf === 'number' && <StaleWarning at={asOf} reason={q.error?.message} />}
         <Verdict k={k} asOf={asOf} />
         <SwitchProblems k={k} />
         <KeyValues
