@@ -29,7 +29,9 @@ use std::time::Duration;
 
 use rsh_base::{BoxedIo, Env, SystemEnv};
 use rsh_farm::NodeConfig;
-use rsh_proto_ssh::probe::{ScenarioParams, run_scenario, scenarios};
+use rsh_proto_ssh::probe::{
+    Probe, ProbeConfig, ScenarioParams, build, msg, run_scenario, scenarios,
+};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -412,6 +414,107 @@ async fn replay_corpus(addr: SocketAddr, failures: &mut Vec<String>) {
     while let Some(done) = runs.join_next().await {
         failures.extend(done.unwrap_or_else(|e| panic!("{e}")));
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// SFTP
+// ---------------------------------------------------------------------------------------------
+
+/// An SFTP string.
+fn text(s: &[u8]) -> Vec<u8> {
+    let mut out = u32::try_from(s.len()).unwrap_or(0).to_be_bytes().to_vec();
+    out.extend_from_slice(s);
+    out
+}
+
+/// Sends one SFTP packet on the channel `peer` and returns the answer: type and body.
+async fn sftp(probe: &mut Probe, peer: u32, kind: u8, body: &[u8]) -> (u8, Vec<u8>) {
+    let mut packet = vec![kind];
+    packet.extend_from_slice(body);
+    probe
+        .send(&build::data(peer, &text(&packet)))
+        .await
+        .unwrap_or_else(|e| panic!("send: {e}"));
+    let data = probe
+        .recv_until(&[msg::CHANNEL_DATA], Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|| panic!("no SFTP answer to {kind}"));
+    // message, channel, string length, packet length, type, body.
+    (data[13], data[14..].to_vec())
+}
+
+/// The code of an `SSH_FXP_STATUS` answer.
+fn status_of(answer: &(u8, Vec<u8>)) -> u32 {
+    assert_eq!(answer.0, 101, "not a status: {answer:?}");
+    u32::from_be_bytes([answer.1[4], answer.1[5], answer.1[6], answer.1[7]])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sftp_makes_the_hard_link_the_persona_advertises() {
+    let keys = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let Some(rsa) = rsa_host_key(keys.path()) else {
+        eprintln!("skipped: no ssh-keygen");
+        return;
+    };
+    let mut farm = farm(rsa).await;
+    let stream = TcpStream::connect(farm.addr(DECOY_IP, SSH_PORT))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let mut probe = Probe::new(Box::new(stream), "sftp", ProbeConfig::default(), env);
+    probe.handshake().await.unwrap_or_else(|e| panic!("{e}"));
+    assert!(probe.userauth_service().await);
+    let login = build::auth_password("jsmith", "ssh-connection", "Northwind2026!");
+    let answer = probe.userauth(&login).await;
+    assert_eq!(
+        answer.as_ref().and_then(|a| a.first()),
+        Some(&msg::USERAUTH_SUCCESS)
+    );
+    let _ = probe.send(&build::open_session(0, 2_097_152, 32_768)).await;
+    let open = probe
+        .recv_until(&[msg::CHANNEL_OPEN_CONFIRMATION], Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|| panic!("no channel"));
+    let peer = u32::from_be_bytes([open[5], open[6], open[7], open[8]]);
+    let _ = probe.send(&build::subsystem(peer, "sftp")).await;
+    probe
+        .recv_until(&[msg::CHANNEL_SUCCESS], Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|| panic!("no sftp subsystem"));
+    assert_eq!(sftp(&mut probe, peer, 1, &3u32.to_be_bytes()).await.0, 2);
+
+    let id = 7u32.to_be_bytes();
+    // OPEN for writing, creating: pflags WRITE | CREAT | TRUNC, no attributes.
+    let mut body = [&id[..], &text(b"/tmp/first"), &0x1Au32.to_be_bytes()].concat();
+    body.extend_from_slice(&[0; 4]);
+    let handle = sftp(&mut probe, peer, 3, &body).await;
+    assert_eq!(handle.0, 102, "{handle:?}");
+    let handle = handle.1[4..].to_vec();
+    let close = [&id[..], &handle].concat();
+    assert_eq!(status_of(&sftp(&mut probe, peer, 4, &close).await), 0);
+
+    let link = |from: &str, to: &str| {
+        [
+            &id[..],
+            &text(b"hardlink@openssh.com"),
+            &text(from.as_bytes()),
+            &text(to.as_bytes()),
+        ]
+        .concat()
+    };
+    let made = sftp(&mut probe, peer, 200, &link("/tmp/first", "/tmp/second")).await;
+    assert_eq!(status_of(&made), 0);
+    // LSTAT of the new name: it is there.
+    let second = [&id[..], &text(b"/tmp/second")].concat();
+    assert_eq!(sftp(&mut probe, peer, 7, &second).await.0, 105);
+    // The name is taken, and a directory takes no second name.
+    let again = sftp(&mut probe, peer, 200, &link("/tmp/first", "/tmp/second")).await;
+    assert_ne!(status_of(&again), 0);
+    let dir = sftp(&mut probe, peer, 200, &link("/tmp", "/tmp/third")).await;
+    assert_eq!(status_of(&dir), 3, "permission denied");
+    drop(probe);
+    farm.wait_summaries(1).await;
+    farm.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

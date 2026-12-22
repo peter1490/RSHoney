@@ -1117,6 +1117,35 @@ load: { max_nodes: 1000, max_bytes: 1048576 }
     }
 
     #[tokio::test]
+    async fn hard_links_persist_as_one_file() {
+        let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+        let state: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new(env, 10_000));
+        let w = world(state.clone());
+        let a = Workspace::new(w, "actor-a", "s1");
+        let mut fs = a.fs().await.expect("load");
+        assert!(fs.supports_links());
+        fs.write(&p("/tmp/a"), b"one", false, creator())
+            .expect("write");
+        fs.link(&p("/tmp/a"), &p("/tmp/b")).expect("ln");
+        let r = a.persist().await.expect("persisted");
+        assert_eq!(r.skipped, 0, "{r:?}");
+
+        // Saved and loaded again, the two names are still one file.
+        let w2 = world(state.clone());
+        let a2 = Workspace::new(w2, "actor-a", "s2");
+        let mut fs2 = a2.fs().await.expect("load");
+        let (first, second) = (
+            fs2.stat(&p("/tmp/a")).expect("a"),
+            fs2.stat(&p("/tmp/b")).expect("b"),
+        );
+        assert_eq!((first.nlink, second.nlink), (2, 2));
+        assert_eq!(first.inode, second.inode);
+        fs2.write(&p("/tmp/b"), b" two", true, creator())
+            .expect("append");
+        assert_eq!(fs2.read(&p("/tmp/a"), 16).expect("a"), b"one two");
+    }
+
+    #[tokio::test]
     async fn the_copy_is_bounded() {
         let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
         let state: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new(env.clone(), 1000));

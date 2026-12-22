@@ -571,8 +571,6 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
 - SMB alternate data streams (`shares.*.alternate_streams`, default false) reach the share's
   world only: `rsh-proto-smb` refuses named streams and answers stream queries from its
   persona, with no filesystem hook to ask `Vfs::list_streams`.
-- Shell hard links: the farm forwards `ln` and saves link groups with `Vfs::link`, but
-  rsh-clishell's `MemFs` does not implement links yet, so they stay off until it does.
 - Windows `cmd` (`command_line.engine: cmd`, SSH and Telnet): runs only with a
   `cmd-dialect/<name>` the catalogue maps; no dialect ships with the farm.
 - Recorder: with a durable sink the chain checkpoint is required (`recorder.checkpoint_file`,

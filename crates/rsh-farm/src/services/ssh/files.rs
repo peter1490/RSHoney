@@ -742,6 +742,31 @@ impl SshFileSystem for ActorFiles {
         })
     }
 
+    fn hard_link<'a>(
+        &'a self,
+        ctx: &'a FileContext,
+        link: &'a str,
+        target: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            let (fs, user, existing) = self.enter(ctx, target).await?;
+            let new = vpath(link)?;
+            search(&fs, &new, &user)?;
+            if new.is_root() {
+                return Err(FsError::InvalidPath);
+            }
+            // A directory takes no second name (link(2): EPERM).
+            if fs.lstat(&existing).map_err(conv)?.kind == FileKind::Dir {
+                return Err(FsError::PermissionDenied);
+            }
+            may_change_entry(&fs, &new, &user)?;
+            let mut w = fs.clone();
+            w.link(&existing, &new).map_err(conv)?;
+            self.invalidate();
+            Ok(())
+        })
+    }
+
     fn set_attributes<'a>(
         &'a self,
         ctx: &'a FileContext,

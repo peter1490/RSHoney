@@ -191,17 +191,15 @@ shell prints for real commands is not verified here.
   not capture the payload (the raw stream holds it encrypted only). OpenSSH waits for the client's
   end of file. An interactive shell session does read input.
 - No twin hand-over. `ctx.twin` relays HTTP requests and has no way to hand over a stream session.
-- SFTP `statvfs` and hard links are not supported (the engine's defaults answer). Uploads of
-  unknown users are refused. SFTP over a world without a filesystem is refused (build warning).
+- SFTP `statvfs` is not supported (the engine's default answers), although the captured OpenSSH
+  persona advertises it: the numbers would be invented. Uploads of unknown users are refused. SFTP over a world without a filesystem is refused (build warning).
 - rsh-core has no Telnet section. The negotiation fingerprint is sent as `Payload::Line` with verb
   `negotiation` and a `client_fingerprint` extra.
 - The state store cannot list keys, so `OverlayStore::list` returns nothing. Superseded chunks are
   overwritten with a 1-second TTL instead of being deleted.
 - A rename is saved as a delete followed by a create. Inode numbers are not kept across sessions.
-- Hard links in the shell need rsh-clishell's `MemFs` to implement `ShellFs::link` and
-  `supports_links`; today it keeps the trait defaults (no links), so `ln` without `-s` stays a miss
-  and linked world files load and save as separate files. The farm side (forwarding, link-aware load
-  and save) is in place. A broken link group is saved by rewriting its names as separate files.
+- Hard links persist through the shell (`ln`) and SFTP (`hardlink@openssh.com`); a broken link
+  group is saved by rewriting its names as separate files.
 - The `cmd` engine reports POSIX paths of the world copy (`/c/...`) in its file events, and no `cmd`
   dialect exists in the repository other than rsh-clishell's illustrative test fixture, which the
   farm never loads.
