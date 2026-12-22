@@ -1,6 +1,7 @@
 //! Desired state (assemble, validate, version, sign, publish), node pull, kill switches and the
 //! two-person executors of the fleet.
 
+use tokio::sync::Semaphore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,6 +57,9 @@ const RESIGN_DESIRED_AFTER: Duration = Duration::from_secs(60);
 /// Furthest a stored signing time may be ahead of this instance's clock and still be followed:
 /// what nodes tolerate. One further ahead never counted for a node as a sign of life.
 const SIGNING_LEAD: Duration = Duration::from_secs(3600);
+/// Publications that may wait or run at once. Each goes on when its request is cut off, so a
+/// signer that hangs would pile them up without end: one more is flagged and left to a retry.
+const MAX_PUBLICATIONS: usize = 16;
 /// How long one signature may take.
 const SIGN_TIMEOUT: Duration = Duration::from_secs(10);
 /// A session switch stays in the list this long (no session lasts as long).
@@ -73,12 +77,25 @@ const GENERATION_SLACK: u64 = 1_000_000;
 
 /// Orders the changes of switches and the publications within this process. Across processes
 /// the stores' compare-and-swap refuses a stale write.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FleetLocks {
     /// Held while switches and the states they change are read and written.
     pub switches: tokio::sync::Mutex<()>,
     desired_state: tokio::sync::Mutex<()>,
     kill_list: tokio::sync::Mutex<()>,
+    /// Desired-state publications under way or waiting for the lock.
+    publications: Arc<Semaphore>,
+}
+
+impl Default for FleetLocks {
+    fn default() -> Self {
+        Self {
+            switches: Default::default(),
+            desired_state: Default::default(),
+            kill_list: Default::default(),
+            publications: Arc::new(Semaphore::new(MAX_PUBLICATIONS)),
+        }
+    }
 }
 
 async fn scan<R: Resource>(ctx: &Ctx) -> Result<Vec<(String, Versioned<Stored<R>>)>, ApiError> {
@@ -827,8 +844,19 @@ fn serving_first(state: &mut DesiredState, published: &Published) {
 /// caller).
 async fn publish_past(ctx: &Ctx, floor: u64, by: Option<&str>) -> Result<Published, ApiError> {
     let by = by.map_or_else(|| ctx.principal().id.clone(), str::to_owned);
+    let room = ctx.port::<FleetLocks>()?.publications.clone();
+    let Ok(permit) = room.try_acquire_owned() else {
+        // Not started: flagged, as tried now, for a node's pull to publish.
+        flag(ctx, "too many publications are waiting", Some(ctx.now())).await;
+        return Err(ApiError::unavailable()
+            .detail("too many publications are waiting; this change is published later"));
+    };
     let ctx = ctx.clone();
-    outlive(async move { publish_flagged(&ctx, floor, &by).await }).await?
+    outlive(async move {
+        let _permit = permit;
+        publish_flagged(&ctx, floor, &by).await
+    })
+    .await?
 }
 
 async fn publish_flagged(ctx: &Ctx, floor: u64, by: &str) -> Result<Published, ApiError> {

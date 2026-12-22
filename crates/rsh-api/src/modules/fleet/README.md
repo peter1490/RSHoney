@@ -60,6 +60,9 @@ publishes too.
   when it succeeds, and runs in a task of its own: a request that is cut off, a client that
   goes away or a crash leaves it flagged. A node's next desired-state pull publishes it, at
   most once in 30 s, for whoever made the change. A world generated again is flagged too.
+  Persona, sensor and farm-node changes are flagged before they are written. At most 16
+  publications run or wait at once: one more answers `503`, stays flagged and is published
+  at a node's pull.
 - When only catalogues could not be built (`stale_catalogues`), they alone are built again,
   for the same generation: after 30 s, then twice as long each time, up to an hour. One audit
   record (`fleet.catalogue.publish`) says when one is built.

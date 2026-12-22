@@ -3103,3 +3103,148 @@ async fn a_change_held_back_is_recorded_when_the_minute_is_over() {
     says(4).await;
     assert_eq!(generations(), [1, 2, 3, 4].map(|g| json!(g)));
 }
+
+// ---------------------------------------------------------------------------------------------
+// What a removal and a publication must keep doing.
+
+#[tokio::test]
+async fn a_change_flagged_during_a_publication_stays_flagged() {
+    let (fx, _) = running(|b| b).await;
+    let before = desired_generation(&fx).await;
+    fx.signing_held.store(true, Ordering::SeqCst);
+    let publish =
+        fx.h.post("/api/v1/desired-state/publish", &fx.dee, json!({}));
+    let cut = tokio::time::timeout(Duration::from_millis(300), publish).await;
+    assert!(cut.is_err(), "the request was not cut off");
+    // Flagged without a publication of its own, while the first one waits for the signer.
+    let labelled = farm_1(json!({"rsh.development-releases": "CHG-1"}));
+    let r = set_farm_node(&fx, Method::PUT, Some(labelled)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    fx.signing_held.store(false, Ordering::SeqCst);
+    for _ in 0..400 {
+        if desired_generation(&fx).await > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(desired_generation(&fx).await > before);
+    assert!(pending(&fx).await.is_some_and(|p| !p.done));
+}
+
+/// A leaving node, and the generation that told it to stop.
+async fn told(fx: &Fx) -> u64 {
+    let r = set_farm_node(fx, Method::DELETE, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let given = state_of(fx, &fx.node).await;
+    assert!(told_to_stop(&given), "{given}");
+    given["generation"].as_u64().expect("generation")
+}
+
+async fn still_holds_its_token(fx: &Fx, token: &str) -> bool {
+    let status = fx.h.get("/api/v1/nodes/desired-state", token).await.status;
+    assert!(
+        status == StatusCode::OK || status == StatusCode::UNAUTHORIZED,
+        "{status}"
+    );
+    status == StatusCode::OK
+}
+
+#[tokio::test]
+async fn a_report_of_an_older_generation_does_not_revoke() {
+    let (fx, _) = running(|b| b).await;
+    let generation = told(&fx).await;
+    assert_eq!(
+        says_its_list_is_applied(&fx, &fx.node).await,
+        StatusCode::OK
+    );
+    says_it_stopped(&fx, &fx.node, generation - 1).await;
+    assert!(still_holds_its_token(&fx, &fx.node).await);
+    says_it_stopped(&fx, &fx.node, generation).await;
+    assert!(!still_holds_its_token(&fx, &fx.node).await);
+}
+
+/// What the node said before it was removed proves nothing about the removal: neither its
+/// report nor its kill list.
+#[tokio::test]
+async fn what_was_said_before_the_removal_does_not_revoke() {
+    for after in ["kill list", "report"] {
+        let (fx, _) = running(|b| b).await;
+        let ahead = desired_generation(&fx).await + 100;
+        says_it_stopped(&fx, &fx.node, ahead).await;
+        says_its_list_is_applied(&fx, &fx.node).await;
+        fx.h.env.advance(Duration::from_secs(20));
+        let generation = told(&fx).await;
+        if after == "report" {
+            says_it_stopped(&fx, &fx.node, generation).await;
+        } else {
+            says_its_list_is_applied(&fx, &fx.node).await;
+        }
+        assert!(still_holds_its_token(&fx, &fx.node).await, "{after}");
+    }
+}
+
+/// The same name removed twice: the first machine's token stays with the first removal.
+#[tokio::test]
+async fn a_name_removed_twice_keeps_its_two_machines_apart() {
+    let (fx, _) = running(|b| b).await;
+    told(&fx).await;
+    created(&fx.h, "/api/v1/farm-nodes", &fx.dee, farm_1(json!({}))).await;
+    let new = farm_node_token(&fx).await;
+    state_of(&fx, &new).await;
+    let r = set_farm_node(&fx, Method::DELETE, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+
+    let given = state_of(&fx, &new).await;
+    let generation = given["generation"].as_u64().expect("generation");
+    says_it_stopped(&fx, &new, generation).await;
+    says_its_list_is_applied(&fx, &new).await;
+    assert!(!still_holds_its_token(&fx, &new).await);
+    assert!(still_holds_its_token(&fx, &fx.node).await);
+}
+
+#[tokio::test]
+async fn an_undone_retirement_leaves_no_record() {
+    let (fx, _) = running(|b| b).await;
+    let records =
+        fx.h.app
+            .port::<dyn Repository<FarmLeaving>>()
+            .expect("leaving records");
+    let retired = json!({"name": "farm-1", "max_sessions": 8, "state": "retired"});
+    let r = set_farm_node(&fx, Method::PUT, Some(retired)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(records.scan(10).await.expect("scan").len(), 1);
+    let active = json!({"name": "farm-1", "max_sessions": 8, "state": "active"});
+    let r = set_farm_node(&fx, Method::PUT, Some(active)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(records.scan(10).await.expect("scan").is_empty());
+}
+
+/// Publications go on when their request is cut off: a signer that hangs does not let them
+/// pile up without end.
+#[tokio::test]
+async fn publications_waiting_for_a_signer_are_bounded() {
+    let (fx, _) = running(|b| b).await;
+    let before = desired_generation(&fx).await;
+    fx.signing_held.store(true, Ordering::SeqCst);
+    let publish = || {
+        fx.h.post("/api/v1/desired-state/publish", &fx.dee, json!({}))
+    };
+    for _ in 0..16 {
+        let cut = tokio::time::timeout(Duration::from_millis(50), publish()).await;
+        assert!(cut.is_err(), "the request was not cut off");
+    }
+    let r = tokio::time::timeout(Duration::from_secs(2), publish())
+        .await
+        .expect("answered at once");
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert!(pending(&fx).await.is_some_and(|p| !p.done));
+    fx.signing_held.store(false, Ordering::SeqCst);
+    for _ in 0..400 {
+        if desired_generation(&fx).await >= before + 16 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(desired_generation(&fx).await >= before + 16);
+}
