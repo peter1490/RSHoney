@@ -2476,7 +2476,10 @@ impl Session {
                 let db = cut(db, MAX_IDENTIFIER);
                 match self.database_refusal(&db) {
                     None => {
-                        self.apply_effects(&[Effect::Use(db)]);
+                        // Nothing takes effect for a client that is gone.
+                        if self.gone.is_none() {
+                            self.apply_effects(&[Effect::Use(db)]);
+                        }
                         self.put_command_ok();
                     }
                     Some(key) => {

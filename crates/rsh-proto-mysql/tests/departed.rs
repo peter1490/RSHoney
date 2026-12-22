@@ -94,6 +94,14 @@ async fn every_command_of_a_client_that_left_is_recorded_and_not_run() {
         1
     );
     assert_eq!(count(&events, |e| matches!(e, MyEventKind::Miss { .. })), 0);
+    // `COM_INIT_DB` is recorded and takes no effect.
+    assert_eq!(
+        count(&events, |e| matches!(
+            e,
+            MyEventKind::DatabaseChanged { .. }
+        )),
+        0
+    );
     assert_eq!(
         count(&events, |e| matches!(
             e,
