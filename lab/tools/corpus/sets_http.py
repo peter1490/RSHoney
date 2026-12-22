@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from gen_lib import (
     ACCEPT_HTML, HOST, RC, RI, UA, b, chunked, close, form, probe, rc, recv, req, ri, send,
-    send_hex, simple, sleep, starttls,
+    send_hex, shutdown, simple, sleep, starttls,
 )
 
 CURL_UA = "curl/8.17.0"
@@ -250,8 +250,8 @@ def core_connection():
         G("te-trailers", "TE: trailers request header", T, "/robots.txt", headers=["TE: trailers"]),
         probe("keepalive-timeout", "Keep-alive connection left idle: when and how the server closes it",
               T + ["class:timeout"], send(ka), recv(ri()), recv(rc(90000))),
-        probe("half-close-after-request", "Client half-closes right after the request; response read during linger",
-              T, send(req(target="/robots.txt", conn="keep-alive")), close("fin", linger_ms=5000)),
+        probe("half-close-after-request", "Client half-closes right after the request, then reads the answer",
+              T, send(req(target="/robots.txt", conn="keep-alive")), shutdown(), recv(rc(10000))),
     ]
     return P
 
@@ -556,8 +556,8 @@ def mal_timing():
         probe("byte-split", "Request written in four pieces 200 ms apart", ["malformed", "class:request-line"],
               send("GE"), sleep(200), send("T / HTTP/1.1\r\nHo"), sleep(200), send(f"st: {HOST}\r\nConnection: cl"),
               sleep(200), send("ose\r\n\r\n"), recv(RC)),
-        probe("half-close-partial", "Half a request, then client FIN", ["malformed", "class:request-line"],
-              send("GET / HTTP/1.1\r\nHost: "), close("fin", linger_ms=5000)),
+        probe("half-close-partial", "Half a request, then client FIN, then read", ["malformed", "class:request-line"],
+              send("GET / HTTP/1.1\r\nHost: "), shutdown(), recv(rc(10000))),
         probe("rst-after-partial", "Half a request, then client RST (server-side logging only)",
               ["malformed", "class:request-line"], send("GET / HTTP/1.1\r\n"), recv(ri(500, 1000)), close("rst")),
     ]

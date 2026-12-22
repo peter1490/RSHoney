@@ -243,6 +243,7 @@ impl TdsInstance {
                 self.rules.max_extract_chars,
             ],
             held_misses: Default::default(),
+            unanswered: Default::default(),
         };
         let tls = self
             .tls

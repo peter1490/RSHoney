@@ -232,6 +232,10 @@ struct Drops {
     reported: u64,
     queue: Option<String>,
     last_report: Option<std::time::Duration>,
+    /// Credential events the sink refused whose password nothing else reports, and how many
+    /// of them an event has said so for.
+    refused_credentials: u64,
+    refused_said: u64,
 }
 
 /// Minimum interval between two `events_dropped` events of one emitter (the count keeps
@@ -305,10 +309,9 @@ impl Emitter {
     }
 
     /// `event` will not be published: what it alone reports is not reported after all.
-    pub(crate) fn withdraw(&self, event: &Event) {
-        if let Some(secret) = reported_by(event) {
-            self.reported.withdraw(secret);
-        }
+    /// `true` when that leaves a password without a credential event.
+    pub(crate) fn withdraw(&self, event: &Event) -> bool {
+        reported_by(event).is_some_and(|secret| self.reported.withdraw(secret))
     }
 
     /// The redaction policy, when set.
@@ -443,6 +446,7 @@ impl Emitter {
         if let Some(e) = self.drop_report(true) {
             self.publish(Box::new(e)).await;
         }
+        self.say_refused_credentials().await;
     }
 
     /// Emits the `events_dropped` event for drops not reported yet, unless one was emitted
@@ -547,6 +551,14 @@ impl Emitter {
     }
 
     async fn publish_inner(&self, event: Box<Event>) {
+        // What the event reports is read before `scrub`, which takes a decoy's password out
+        // of it: a refused event of such a login is said too.
+        let reported = reported_by(&event).cloned();
+        let redacted = event
+            .rshoney
+            .credential
+            .as_ref()
+            .is_some_and(|c| matches!(c.secret, Some(SecretField::Redacted)));
         let Some(event) = self.scrub(event) else {
             return;
         };
@@ -562,8 +574,48 @@ impl Emitter {
             }
         }
         self.emitted.fetch_add(1, Ordering::Relaxed);
-        if self.sink.publish(&event).await.is_err() {
-            self.withdraw(&event);
+        if self.sink.publish(&event).await.is_ok() {
+            self.say_refused_credentials().await;
+        } else if reported.map_or(redacted, |secret| self.reported.withdraw(&secret)) {
+            // Events built while it was queued may already have the password cut.
+            let mut d = self.drops.lock();
+            d.refused_credentials = d.refused_credentials.saturating_add(1);
+        }
+    }
+
+    /// Emits the `credentials_refused` anomaly event for refusals not said yet. Called when
+    /// the sink has just taken an event, and when the session ends; refused in turn, it is
+    /// tried again.
+    async fn say_refused_credentials(&self) {
+        let count = {
+            let mut d = self.drops.lock();
+            let count = d.refused_credentials.saturating_sub(d.refused_said);
+            d.refused_said = d.refused_credentials;
+            count
+        };
+        if count == 0 {
+            return;
+        }
+        let mut a = AnomalyDetail {
+            protocol: Some("farm".into()),
+            code: Some("credentials_refused".into()),
+            detail: Some(format!(
+                "the event sink refused the credential events of {count} passwords: they may be \
+                 cut from other events of the session, and are then only in its recording"
+            )),
+            ..AnomalyDetail::default()
+        };
+        a.extra
+            .insert("credentials".into(), serde_json::Value::from(count));
+        let said = match self.scrub(Box::new(self.event(Payload::Anomaly(a)))) {
+            Some(e) => self.sink.publish(&e).await.is_ok(),
+            None => false,
+        };
+        if said {
+            self.emitted.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let mut d = self.drops.lock();
+            d.refused_said = d.refused_said.saturating_sub(count);
         }
     }
 
@@ -586,6 +638,7 @@ pub(crate) mod tests {
     use super::*;
     use rsh_core::event::{Endpoint, OutboundAttempt, OutboundDetail, OutboundVerdict};
     use rsh_core::ports::memory::MemoryEventSink;
+    use serde_json::Value;
 
     pub(crate) fn emitter() -> Emitter {
         Emitter::new(
@@ -643,6 +696,121 @@ accounts:
         assert!(em.reported().holds(&secret));
         em.emit(event).await;
         assert!(!em.reported().holds(&secret));
+    }
+
+    /// Refuses the first `refusals` events, then keeps what it is given.
+    struct Refusing {
+        refusals: AtomicU64,
+        kept: Mutex<Vec<Event>>,
+    }
+
+    impl EventSink for Refusing {
+        fn publish<'a>(&'a self, event: &'a Event) -> BoxFuture<'a, Result<(), PortError>> {
+            let left = self.refusals.load(Ordering::SeqCst);
+            let result = if left > 0 {
+                self.refusals.store(left - 1, Ordering::SeqCst);
+                Err(PortError::Unavailable("full".into()))
+            } else {
+                self.kept.lock().push(event.clone());
+                Ok(())
+            };
+            Box::pin(async move { result })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_credential_is_said_in_an_event() {
+        use rsh_base::{CapturedCredential, CapturedSecret};
+        use rsh_core::event::CredentialAttempt;
+        let codes = |sink: &Refusing| -> Vec<(Option<String>, Option<Value>)> {
+            sink.kept
+                .lock()
+                .iter()
+                .map(|e| {
+                    let a = e.rshoney.anomaly.as_ref();
+                    (
+                        a.and_then(|a| a.code.clone()),
+                        a.and_then(|a| a.extra.get("credentials").cloned()),
+                    )
+                })
+                .collect()
+        };
+        let credential = |em: &Emitter| {
+            let captured = CapturedCredential {
+                mechanism: "password".into(),
+                username: None,
+                domain: None,
+                workstation: None,
+                secret: CapturedSecret::Plaintext {
+                    password: "Refused-19".to_owned(),
+                },
+            };
+            em.event(Payload::Credential(CredentialAttempt::from_captured(
+                "redis", &captured, None,
+            )))
+        };
+        let ordinary = |em: &Emitter| em.event(Payload::Anomaly(AnomalyDetail::default()));
+        let said = Some("credentials_refused".to_owned());
+
+        // The credential and the report of it are refused; the next event taken brings it.
+        let sink = Arc::new(Refusing {
+            refusals: AtomicU64::new(2),
+            kept: Mutex::new(Vec::new()),
+        });
+        let mut em = emitter();
+        em.sink = sink.clone();
+        em.emit(credential(&em)).await;
+        em.flush_dropped().await;
+        assert!(codes(&sink).is_empty());
+        em.emit(ordinary(&em)).await;
+        em.emit(ordinary(&em)).await;
+        em.flush_dropped().await;
+        assert_eq!(
+            codes(&sink),
+            vec![(None, None), (said, Some(Value::from(1))), (None, None)],
+            "said once"
+        );
+
+        // A password another event reports is not lost.
+        let sink = Arc::new(Refusing {
+            refusals: AtomicU64::new(1),
+            kept: Mutex::new(Vec::new()),
+        });
+        let mut em = emitter();
+        em.sink = sink.clone();
+        let (first, second) = (credential(&em), credential(&em));
+        em.emit(first).await;
+        em.emit(second).await;
+        em.flush_dropped().await;
+        assert_eq!(codes(&sink), vec![(None, None)]);
+
+        // A decoy's own password, which the event does not show: said all the same.
+        let sink = Arc::new(Refusing {
+            refusals: AtomicU64::new(1),
+            kept: Mutex::new(Vec::new()),
+        });
+        let mut em = emitter().with_redactor(honey());
+        em.sink = sink.clone();
+        let captured = CapturedCredential {
+            mechanism: "password".into(),
+            username: Some("admin".into()),
+            domain: None,
+            workstation: None,
+            secret: CapturedSecret::Plaintext {
+                password: "Emit-Canary-31".into(),
+            },
+        };
+        let attempt = CredentialAttempt::from_captured("redis", &captured, None);
+        em.emit(em.event(Payload::Credential(attempt))).await;
+        em.emit(ordinary(&em)).await;
+        em.flush_dropped().await;
+        assert_eq!(
+            codes(&sink),
+            vec![
+                (None, None),
+                (Some("credentials_refused".to_owned()), Some(Value::from(1)))
+            ]
+        );
     }
 
     #[tokio::test]

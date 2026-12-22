@@ -230,6 +230,7 @@ status:
   lock_not_granted: 0xC0000055
   invalid_oplock_protocol: 0xC00000E3
   unexpected_io_error: 0xC00000E9
+  sharing_violation: 0xC0000043
 
 limits:
   max_frame_bytes: 8392704

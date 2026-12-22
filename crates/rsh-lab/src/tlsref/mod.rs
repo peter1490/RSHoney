@@ -6,6 +6,7 @@
 //!
 //! What is not observed is listed in `unknown` with the reason, never filled in.
 
+pub mod certificate;
 pub mod compile;
 mod full;
 mod wire;
@@ -26,6 +27,7 @@ use serde_json::Value;
 use crate::error::LabError;
 use full::{Client, Handshake};
 pub use wire::Reply;
+pub(crate) use wire::flight_shape;
 use wire::{Exchange, Flight, Hello, Waits, alpn_body, list16, sni_body, vec16};
 
 /// Schema of [`TlsObservation`].
@@ -44,8 +46,10 @@ const LEGACY_SUITES: &[u16] = &[
     0xc024, 0xc028, 0xc008, 0xc012, 0xc007, 0xc011, 0xc0ac, 0xc0ad, 0xc0ae, 0xc0af, 0x009e, 0x009f,
     0xccaa, 0x0033, 0x0039, 0x0067, 0x006b, 0x0016, 0xc09e, 0xc09f, 0x009c, 0x009d, 0x002f, 0x0035,
     0x003c, 0x003d, 0x000a, 0x0005, 0x0004, 0xc09c, 0xc09d, 0x0041, 0x0084, 0x0096, 0xc050, 0xc051,
-    0xc05c, 0xc05d, 0xc060, 0xc061, 0xc072, 0xc073, 0xc076, 0xc077,
+    0xc05c, 0xc05d, 0xc060, 0xc061, 0xc072, 0xc073, 0xc076, 0xc077, 0x0045, 0x0088, 0x00ba, 0x00be,
+    0x00c0, 0x00c4, 0xc052, 0xc053, 0xc0a0, 0xc0a1, 0xc0a2, 0xc0a3,
 ];
+const MAX_FRAGMENT_LENGTH: u16 = 1;
 const GROUPS: &[u16] = &[
     0x001d, 0x0017, 0x0018, 0x0019, 0x001e, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104, 0x11ec, 0x11eb,
     0x11ed,
@@ -102,7 +106,9 @@ impl ObserveOptions {
             lifetime_wait: Duration::ZERO,
             starttls: None,
             alpn: vec!["h2".into(), "http/1.1".into()],
-            alpn_asked: vec!["h2".into(), "http/1.1".into(), "http/1.0".into()],
+            alpn_asked: ["h2", "http/1.1", "http/1.0", "http/0.9"]
+                .map(Into::into)
+                .to_vec(),
         }
     }
 
@@ -475,10 +481,11 @@ fn kept(sh: &ServerHelloSummary) -> Vec<Extension> {
         .iter()
         .map(|e| Extension {
             ext_type: e.ext_type.0,
-            // key_share, pre_shared_key, cookie, renegotiation_info, SCT and supported
-            // versions are computed by whoever serves them.
-            data: (!matches!(e.ext_type.0, 41 | 43 | 44 | 51 | 0xff01 | 18) && !e.data.is_empty())
-                .then(|| hex::encode(&e.data)),
+            // max_fragment_length, key_share, pre_shared_key, cookie, renegotiation_info,
+            // SCT and supported versions are computed by whoever serves them.
+            data: (!matches!(e.ext_type.0, 1 | 41 | 43 | 44 | 51 | 0xff01 | 18)
+                && !e.data.is_empty())
+            .then(|| hex::encode(&e.data)),
         })
         .collect()
 }
@@ -815,6 +822,21 @@ pub async fn observe(
                 }
             }
         }
+        // max_fragment_length, by itself: a server that accepts it limits its records, which
+        // would change what the other hellos measure.
+        let mut h = p.legacy(code, LEGACY_SUITES);
+        h.extensions
+            .insert(1.min(h.extensions.len()), (MAX_FRAGMENT_LENGTH, vec![1]));
+        let a = p.send(&h).await?;
+        if let Some(sh) = a.hello(name)
+            && sh
+                .extensions
+                .iter()
+                .any(|e| e.ext_type.0 == MAX_FRAGMENT_LENGTH)
+        {
+            // The same extensions, with the echo at the place the server gives it.
+            legacy_hello.extensions = kept(sh);
+        }
         let mut h = p.legacy(code, LEGACY_SUITES);
         h.remove(35);
         let message = h.message(env.as_ref());
@@ -835,6 +857,10 @@ pub async fn observe(
             .hello(name)
             .filter(|sh| sh.extensions.is_empty())
             .map(|sh| sh.has_extension_block);
+    }
+
+    if has13 {
+        unknown.push("encrypted_extensions: max_fragment_length is not probed over TLS 1.3".into());
     }
 
     // TLS 1.3 ServerHello and the change-cipher-spec around it.
@@ -926,7 +952,18 @@ pub async fn observe(
     // Broken input.
     let code = legacy.map_or(0x0303, |l| l.0);
     let env_ref = env.as_ref();
-    let mut probes: Vec<(&str, Vec<u8>)> = vec![("not_tls", b"GET / HTTP/1.0\r\n\r\n".to_vec())];
+    // Plain bytes: a request per method, and bytes that are no request at all. Web servers
+    // answer them differently.
+    let mut probes: Vec<(&str, Vec<u8>)> = vec![
+        ("not_tls", b"GET / HTTP/1.0\r\n\r\n".to_vec()),
+        ("not_tls_head", b"HEAD / HTTP/1.0\r\n\r\n".to_vec()),
+        (
+            "not_tls_post",
+            b"POST / HTTP/1.0\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ),
+        ("not_tls_options", b"OPTIONS / HTTP/1.0\r\n\r\n".to_vec()),
+        ("not_tls_garbage", (0u8..64).collect()),
+    ];
     let mut sslv2 = vec![0x80, 0x2e, 1, 3, 1, 0, 0x15, 0, 0, 0, 0x10];
     for suite in [
         [0u8, 0, 0x2f],
@@ -1272,6 +1309,16 @@ fn shapes(o: &TlsObservation) -> Vec<String> {
 /// `unknown` too.
 pub fn compare(reference: &TlsObservation, candidate: &TlsObservation) -> Vec<Difference> {
     let value = |o: &TlsObservation| {
+        let mut o = o.clone();
+        for reply in o.reactions.values_mut() {
+            // A plain HTTP answer carries the time it was given: compare what precedes it.
+            if let Reply::Other { start, data } = reply {
+                if let Some(at) = start.find("Date: ") {
+                    start.truncate(at);
+                }
+                *data = None;
+            }
+        }
         let mut v = serde_json::to_value(o).unwrap_or(Value::Null);
         if let Value::Object(m) = &mut v {
             // How the connection got to TLS is not TLS behaviour.

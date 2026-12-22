@@ -1125,6 +1125,21 @@ pub struct Limits {
     pub max_event_bytes: usize,
     /// Authentication round trips.
     pub max_auth_rounds: usize,
+    /// Once a reply cannot be written, how long, in milliseconds, what the client had already
+    /// sent is still read and recorded. Zero reads nothing more.
+    #[serde(default = "default_close_grace_ms")]
+    pub close_grace_ms: u64,
+    /// Bytes read at most from such a client.
+    #[serde(default = "default_close_grace_bytes")]
+    pub close_grace_bytes: u64,
+}
+
+fn default_close_grace_ms() -> u64 {
+    2000
+}
+
+fn default_close_grace_bytes() -> u64 {
+    256 * 1024
 }
 
 /// A timeout with an optional error sent on expiry.
@@ -1574,6 +1589,12 @@ impl MyPersona {
                 "limits",
                 "statement, token, event and auth limits must be positive",
             ));
+        }
+        if l.close_grace_ms > 60_000 {
+            return Err(perr("limits.close_grace_ms", "must be at most 60000"));
+        }
+        if l.close_grace_bytes > 1 << 24 {
+            return Err(perr("limits.close_grace_bytes", "must be at most 16 MiB"));
         }
         // Timeouts.
         for (path, t) in [

@@ -2,7 +2,8 @@
 # (python3 lab/tools/gen-corpus.py); hand edits are overwritten.
 # Set http-core, file tls.yaml: HTTPS port behaviour.
 set: http-core
-version: 1
+version: 2
+format: 2
 description: "HTTPS port behaviour"
 defaults: { transport: "tls", service: "https" }
 probes:

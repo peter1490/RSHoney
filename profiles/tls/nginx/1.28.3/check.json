@@ -1,0 +1,46 @@
+[
+  {
+    "field": "legacy_hello.bare_hello.description",
+    "reference": 40,
+    "candidate": null
+  },
+  {
+    "field": "legacy_hello.bare_hello.kind",
+    "reference": "alert",
+    "candidate": "hello"
+  },
+  {
+    "field": "legacy_hello.bare_hello.level",
+    "reference": 2,
+    "candidate": null
+  },
+  {
+    "field": "legacy_hello.bare_hello.version",
+    "reference": null,
+    "candidate": "tls1.2"
+  },
+  {
+    "field": "legacy_hello.empty_extensions_block",
+    "reference": null,
+    "candidate": false
+  },
+  {
+    "field": "legacy_hello.unoffered_extensions",
+    "reference": null,
+    "candidate": []
+  },
+  {
+    "field": "sessions.tls12_ticket_len",
+    "reference": 224,
+    "candidate": 256
+  },
+  {
+    "field": "certificates",
+    "reference": [
+      "ecb7dcc83b8b572fc280238e78a03cd9ccdae058a51e39cc785f03d53015a0c3"
+    ],
+    "candidate": [
+      "fb4beefd4c429dc09627723d79c03e08a1f5ec707cdfaeb7b586f53d6fd3b9bf"
+    ]
+  }
+]

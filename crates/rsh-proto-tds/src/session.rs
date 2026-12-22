@@ -57,6 +57,16 @@ enum Phase {
     Idle,
 }
 
+/// The client can no longer be answered.
+struct Gone {
+    /// Why, which ends the connection.
+    end: EndReason,
+    /// Until when what it had sent is still read.
+    until: Instant,
+    /// Whether the events have said so.
+    announced: bool,
+}
+
 /// Most `SET` options remembered.
 const MAX_OPTIONS: usize = 64;
 /// Bytes of raw material kept in events.
@@ -105,6 +115,7 @@ pub(crate) struct Session {
     mars: Option<Mars>,
     /// SMP session of the message being answered.
     mars_sid: Option<u16>,
+    gone: Option<Gone>,
 }
 
 /// One SMP session.
@@ -333,6 +344,23 @@ fn secret_of(bytes: &[u8]) -> CapturedSecret {
     }
 }
 
+/// The credential a federated token is.
+fn fed_auth_credential(login: &Login7, token: &[u8], scheme: &str) -> CapturedCredential {
+    let value = token_text(token);
+    // A bearer token (an Entra ID access token) names its account in its claims.
+    let (username, domain) = jwt_identity(&value);
+    CapturedCredential {
+        mechanism: "fedauth".into(),
+        username,
+        domain,
+        workstation: non_empty(&login.hostname),
+        secret: CapturedSecret::Hash {
+            scheme: scheme.into(),
+            value,
+        },
+    }
+}
+
 fn token_text(token: &[u8]) -> String {
     match ucs2::decode_strict(token) {
         Some(s) if s.chars().all(|c| c.is_ascii_graphic()) && !s.is_empty() => s,
@@ -465,6 +493,7 @@ impl Session {
             mars_offered: false,
             mars: None,
             mars_sid: None,
+            gone: None,
             wire,
             shared,
             persona,
@@ -474,6 +503,23 @@ impl Session {
     }
 
     fn emit(&mut self, kind: TdsEventKind) {
+        // The first record of something sent by a client that is gone says so first.
+        if matches!(
+            kind,
+            TdsEventKind::PreLogin { .. }
+                | TdsEventKind::Login { .. }
+                | TdsEventKind::Credential { .. }
+                | TdsEventKind::Batch { .. }
+                | TdsEventKind::Rpc { .. }
+                | TdsEventKind::TransactionManager { .. }
+                | TdsEventKind::Attention
+        ) && let Some(g) = &mut self.gone
+            && !g.announced
+        {
+            g.announced = true;
+            let reason = g.end.clone();
+            self.emit(TdsEventKind::Unanswered { reason });
+        }
         let elapsed = self.env.monotonic().saturating_sub(self.started);
         let ev = TdsEvent {
             seq: self.seq,
@@ -491,6 +537,49 @@ impl Session {
         });
     }
 
+    /// From now on nothing is answered or executed; what was sent is still read and
+    /// recorded, within the grace.
+    fn lose(&mut self, end: EndReason) {
+        if self.gone.is_some() {
+            return;
+        }
+        let l = &self.persona.limits;
+        let more = if l.close_grace_ms == 0 {
+            0
+        } else {
+            l.close_grace_bytes
+        };
+        self.wire.allow_only(more);
+        let now = Instant::now();
+        let grace = Duration::from_millis(l.close_grace_ms);
+        self.gone = Some(Gone {
+            end,
+            until: now.checked_add(grace).unwrap_or(now),
+            announced: false,
+        });
+    }
+
+    /// A delay a client would see: none for a client that is gone.
+    fn wait(&self, d: Duration) -> impl Future<Output = ()> + use<> {
+        let gone = self.gone.is_some();
+        async move {
+            if !gone {
+                pause(d).await;
+            }
+        }
+    }
+
+    /// Writes to the client. A failed write means it is gone.
+    async fn transmit(&mut self, bytes: &[u8]) {
+        if self.gone.is_some() {
+            return;
+        }
+        if let Err(e) = self.wire.write_all(bytes).await {
+            let end = self.wire_end(e, "write");
+            self.lose(end);
+        }
+    }
+
     fn shutdown_fn(&self) -> impl Fn() -> BoxFuture<'static, ()> + use<> {
         let h = self.handler.clone();
         move || {
@@ -506,6 +595,18 @@ impl Session {
         let reason = match self.serve().await {
             Ok(()) => EndReason::ClientClosed,
             Err(r) => r,
+        };
+        if matches!(reason, EndReason::LoginFailed | EndReason::PolicyClose) && self.gone.is_none()
+        {
+            self.record_buffered(reason.clone()).await;
+        }
+        if !matches!(reason, EndReason::Shutdown) {
+            self.record_partial(&reason);
+        }
+        // What the client was lost to is why the connection ends.
+        let reason = match self.gone.as_ref() {
+            Some(g) if !matches!(reason, EndReason::Shutdown) => g.end.clone(),
+            _ => reason,
         };
         self.emit(TdsEventKind::SessionEnd {
             reason: reason.clone(),
@@ -534,10 +635,91 @@ impl Session {
         }
     }
 
+    /// Records what has arrived from a client the server closes on: nothing is waited for,
+    /// answered or run.
+    async fn record_buffered(&mut self, end: EndReason) {
+        let refused = end == EndReason::LoginFailed;
+        self.lose(end);
+        // A read that would wait ends it; `close_grace_bytes` still bounds what is read.
+        if let Some(g) = &mut self.gone {
+            g.until = Instant::now();
+        }
+        let _ = if refused || self.logged_in {
+            self.command_loop().await
+        } else {
+            self.login_phase(None).await
+        };
+    }
+
+    /// What the client had begun to send when its stream ended: said, and for a SQL batch
+    /// recorded as far as it goes.
+    fn record_partial(&mut self, end: &EndReason) {
+        if !matches!(
+            end,
+            EndReason::ClientClosed | EndReason::Io { .. } | EndReason::Timeout { .. }
+        ) && self.gone.is_none()
+        {
+            return;
+        }
+        let buffered = self.wire.take_buffered();
+        let partial = self.assembler.take_partial();
+        // A packet cut short: its header says what it belongs to.
+        let cut = PacketHeader::parse(&buffered)
+            .map(|h| (h.ptype, buffered.get(HEADER_LEN..).unwrap_or_default()));
+        let (ptype, mut payload) = match (partial, cut) {
+            (Some(m), Some((_, rest))) => (m.ptype, [&m.payload, rest].concat()),
+            (Some(m), None) => (m.ptype, m.payload),
+            (None, Some((t, rest))) => (t, rest.to_vec()),
+            (None, None) => return,
+        };
+        self.anomaly(
+            AnomalyKind::Framing,
+            format!(
+                "the stream ended inside a message of type {ptype:#04x}, {} bytes of it read",
+                payload.len()
+            ),
+        );
+        if ptype != ptype::SQL_BATCH || !self.logged_in {
+            return;
+        }
+        payload.truncate(self.persona.limits.max_message_bytes);
+        let lim = self.persona.limits.max_headers;
+        let Ok(batch) = parse_sql_batch(&payload, is_wide(self.tds_version), lim) else {
+            return;
+        };
+        if batch.text.is_empty() {
+            return;
+        }
+        let max = self.persona.limits.max_event_text;
+        let lexed = lex(&batch.text, self.handler.classifier().max_tokens);
+        let facts = classify(
+            self.handler.classifier(),
+            &Input {
+                text: Some(&batch.text),
+                calls: Vec::new(),
+            },
+        );
+        let (text, _) = cap_chars(&batch.text, max);
+        let (normalized, _) = cap_chars(&normalize(&lexed.tokens), max);
+        self.emit(TdsEventKind::Batch {
+            text,
+            truncated: true,
+            normalized,
+            raw_len: batch.text_raw.len(),
+            headers: batch.headers,
+            facts,
+            answer: unanswered(),
+            reset_connection: false,
+        });
+    }
+
     // ---------------------------------------------------------------------------------------
     // I/O helpers
 
     fn deadline(&self, phase: Phase) -> (Instant, &'static str) {
+        if let Some(g) = &self.gone {
+            return (g.until.min(self.session_deadline), "grace");
+        }
         let (d, what) = match phase {
             Phase::Login => (self.login_deadline, "login"),
             Phase::Idle => {
@@ -658,10 +840,7 @@ impl Session {
             self.anomaly(AnomalyKind::Framing, a);
         }
         if !o.send.is_empty() {
-            self.wire
-                .write_all(&o.send)
-                .await
-                .map_err(|e| self.wire_end(e, "write"))?;
+            self.transmit(&o.send).await;
         }
         match o.end {
             Some(r) => Err(r),
@@ -704,18 +883,28 @@ impl Session {
                 }
                 if !out.is_empty() {
                     let b = std::mem::take(&mut out);
-                    self.wire
-                        .write_all(&b)
-                        .await
-                        .map_err(|e| self.wire_end(e, "write"))?;
+                    self.transmit(&b).await;
                 }
-                self.mars_step(wait_until, "write").await?;
+                if self.gone.is_some() {
+                    return Ok(());
+                }
+                match self.mars_step(wait_until, "write").await {
+                    Ok(()) => {}
+                    // No window will come from a client that is gone.
+                    Err(
+                        end @ (EndReason::ClientClosed
+                        | EndReason::Io { .. }
+                        | EndReason::Timeout { .. }),
+                    ) => {
+                        self.lose(end);
+                        return Ok(());
+                    }
+                    Err(end) => return Err(end),
+                }
             }
         }
-        self.wire
-            .write_all(&out)
-            .await
-            .map_err(|e| self.wire_end(e, "write"))
+        self.transmit(&out).await;
+        Ok(())
     }
 
     async fn framing_violation(&mut self) -> Flow<()> {
@@ -763,15 +952,16 @@ impl Session {
             first,
         );
         self.next_packet_id = next;
+        if self.gone.is_some() {
+            return Ok(());
+        }
         if let Some(sid) = self.mars_sid
             && self.mars.is_some()
         {
             return self.send_smp(sid, &bytes).await;
         }
-        self.wire
-            .write_all(&bytes)
-            .await
-            .map_err(|e| self.wire_end(e, "write"))
+        self.transmit(&bytes).await;
+        Ok(())
     }
 
     fn render(&mut self, specs: &[TokenSpec]) -> Flow<Vec<u8>> {
@@ -804,12 +994,13 @@ impl Session {
     /// Applies a reaction; `Err(PolicyClose)` when it closes.
     async fn react(&mut self, r: &Reaction, stage: Stage) -> Flow<()> {
         let d = r.delay.draw(self.env.as_ref());
-        pause(d).await;
+        self.wait(d).await;
         if !r.tokens.is_empty() {
             let b = self.render(&r.tokens)?;
             self.send(&b, stage).await?;
         }
-        if r.close {
+        // What a client that is gone had sent is recorded to the end.
+        if r.close && self.gone.is_none() {
             Err(EndReason::PolicyClose)
         } else {
             Ok(())
@@ -880,9 +1071,17 @@ impl Session {
 
         // In-protocol TLS.
         if matches!(self.enc_mode, Some(EncMode::LoginOnly | EncMode::Full)) && self.tls.is_none() {
+            if let Some(g) = &self.gone {
+                return Err(g.end.clone());
+            }
             self.in_band_upgrade().await?;
         }
 
+        self.login_phase(pending_login).await
+    }
+
+    /// The login, then the requests of the session.
+    async fn login_phase(&mut self, mut pending_login: Option<Message>) -> Flow<()> {
         // Login.
         loop {
             let msg = match pending_login.take() {
@@ -891,7 +1090,9 @@ impl Session {
             };
             match msg.ptype {
                 ptype::LOGIN7 => {
-                    if self.handle_login(&msg).await? {
+                    // After a refused login a client that is gone has no second try: the
+                    // rest of what it sent is recorded as it is.
+                    if self.handle_login(&msg).await? || self.gone.is_some() {
                         break;
                     }
                 }
@@ -1180,7 +1381,7 @@ impl Session {
         }
         bytes.extend(self.render(&success)?);
         let d = self.persona.pacing.login.draw(self.env.as_ref());
-        pause(d).await;
+        self.wait(d).await;
         self.send(&bytes, Stage::Login).await?;
         self.packet_size = negotiated;
         self.logged_in = true;
@@ -1227,12 +1428,12 @@ impl Session {
             database,
         });
         let d = f.delay.draw(self.env.as_ref());
-        pause(d).await;
+        self.wait(d).await;
         if !f.tokens.is_empty() {
             let b = self.render(&f.tokens)?;
             self.send(&b, Stage::Login).await?;
         }
-        if f.close {
+        if f.close && self.gone.is_none() {
             Err(EndReason::LoginFailed)
         } else {
             Ok(false)
@@ -1404,9 +1605,15 @@ impl Session {
     ) -> Flow<Result<String, FailureReason>> {
         let Some(cfg) = self.persona.login.fedauth.clone() else {
             self.emit(TdsEventKind::FedAuth {
-                request: fa,
+                request: fa.clone(),
                 token_len: 0,
             });
+            // A token sent to a server that offers no federated authentication is a
+            // credential all the same: it is reported, and no policy is asked about it.
+            if fa.library == fedauth_library::SECURITY_TOKEN && !fa.token.is_empty() {
+                let cred = fed_auth_credential(login, &fa.token, "fedauth-security-token");
+                self.decide(cred, true).await;
+            }
             return Ok(Err(FailureReason::FedAuthUnavailable));
         };
         let (token, scheme) = match fa.library {
@@ -1442,19 +1649,7 @@ impl Session {
             request: fa,
             token_len: token.len(),
         });
-        let value = token_text(&token);
-        // A bearer token (an Entra ID access token) names its account in its claims.
-        let (username, domain) = jwt_identity(&value);
-        let cred = CapturedCredential {
-            mechanism: "fedauth".into(),
-            username,
-            domain,
-            workstation: non_empty(&login.hostname),
-            secret: CapturedSecret::Hash {
-                scheme: scheme.into(),
-                value,
-            },
-        };
+        let cred = fed_auth_credential(login, &token, scheme);
         Ok(match self.decide(cred, false).await {
             AuthDecision::Accept { principal } => Ok(principal),
             AuthDecision::Reject => Err(FailureReason::FedAuthRejected),
@@ -1517,6 +1712,10 @@ impl Session {
                 prefix = self.render(&specs)?;
             }
             match msg.ptype {
+                // A further try sent behind a refused one: a credential like the first.
+                ptype::LOGIN7 if !self.logged_in && self.gone.is_some() => {
+                    self.handle_login(&msg).await?;
+                }
                 ptype::SQL_BATCH => self.handle_batch(&msg, prefix, reset).await?,
                 ptype::RPC => self.handle_rpc(&msg, prefix, reset).await?,
                 ptype::ATTENTION => {
@@ -1554,6 +1753,9 @@ impl Session {
             self.anomaly(AnomalyKind::MalformedRequest, format!("bulk load: {e}"));
         }
         self.handler.on_bulk_load(&self.conn, &load);
+        if self.gone.is_some() {
+            return Ok(());
+        }
         let mut b = prefix;
         match cfg {
             Some(c) => {
@@ -1565,7 +1767,8 @@ impl Session {
                 let r = self.render(&specs);
                 self.vars.rows.clear();
                 b.extend(r?);
-                pause(self.pace(false)).await;
+                let d = self.pace(false);
+                self.wait(d).await;
             }
             None => {
                 self.misses = self.misses.saturating_add(1);
@@ -1717,6 +1920,8 @@ impl Session {
             },
         );
         let (bytes, answer) = match builtin(&lexed.tokens) {
+            // Nothing is run or looked up for a client that is gone.
+            _ if self.gone.is_some() => (Vec::new(), unanswered()),
             Some(b) => {
                 let (bytes, rule) = self.builtin_answer(b)?;
                 (
@@ -1800,7 +2005,8 @@ impl Session {
                 raw: cap_bytes(&batch.text_raw),
             }));
         }
-        pause(self.pace(is_miss)).await;
+        let d = self.pace(is_miss);
+        self.wait(d).await;
         let mut out = prefix;
         out.extend(bytes);
         self.send(&out, Stage::Session).await
@@ -1845,7 +2051,11 @@ impl Session {
         };
         let mut summaries = Vec::new();
         let mode = self.persona.relay;
-        let relayed_first = if mode == RelayMode::First {
+        let gone = self.gone.is_some();
+        if gone {
+            answer = unanswered();
+        }
+        let relayed_first = if mode == RelayMode::First && !gone {
             self.relay(msg).await
         } else {
             None
@@ -1905,7 +2115,7 @@ impl Session {
                     .collect(),
                 complete: call.complete,
             });
-            if relayed_first.is_some() || full {
+            if relayed_first.is_some() || full || gone {
                 continue;
             }
             if out.len() >= self.persona.limits.max_answer_bytes {
@@ -1979,7 +2189,8 @@ impl Session {
             answer,
             reset_connection: reset,
         });
-        pause(self.pace(is_miss)).await;
+        let d = self.pace(is_miss);
+        self.wait(d).await;
         self.send(&out, Stage::Session).await
     }
 
@@ -1994,6 +2205,13 @@ impl Session {
             }
         };
         self.check_descriptor(req.headers.as_ref());
+        if self.gone.is_some() {
+            self.emit(TdsEventKind::TransactionManager {
+                request_type: req.request_type,
+                answer: unanswered(),
+            });
+            return Ok(());
+        }
         let s = self.persona.session.clone();
         let (bytes, answer) = match req.request_type {
             tm::BEGIN_XACT => {
@@ -2032,6 +2250,14 @@ impl Session {
         let mut out = prefix;
         out.extend(bytes);
         self.send(&out, Stage::Session).await
+    }
+}
+
+/// The answer of a request nothing was done for.
+fn unanswered() -> AnswerInfo {
+    AnswerInfo {
+        source: ResponseSource::Unanswered,
+        rule: None,
     }
 }
 

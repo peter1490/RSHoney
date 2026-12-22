@@ -1,0 +1,3411 @@
+{
+  "schema": "rsh-lab/capture@1",
+  "capture_id": "wordpress-7.2.0-A-immediate-20261222T174029Z-86c4",
+  "created_at": "2026-12-22T17:40:29Z",
+  "tool": "rsh-lab 0.1.0",
+  "condition": {
+    "kind": "immediate",
+    "label": "immediate"
+  },
+  "target": {
+    "ref": "wordpress-7.2.0",
+    "variant": "A",
+    "description": "WordPress 7.2.0 on Debian 13 Apache/mod_php/MariaDB, persona northwind (https://www.northwind-trading.example)",
+    "product": {
+      "apt_snapshot": "snapshot.debian.org 20261123T000000Z",
+      "base_image": "debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
+      "core_archive": "wordpress-7.2.tar.gz (sha256 in lab/refs/_shared/wordpress/artifacts.lock)",
+      "deployment": {
+        "certificate_file": "lab/out/certs/northwind/www/cert.pem",
+        "compose": "lab/refs/wordpress-7.2.0/compose.yaml",
+        "internal_http": "wp-a:80",
+        "internal_https": "wp-a:443",
+        "network": "rshlab-wordpress-7-2-0_lab",
+        "persona_file": "lab/refs/_shared/wordpress/personas/northwind.sh",
+        "published_via": "socat gateway; the server sees every client as the gateway address",
+        "restart": [
+          "docker",
+          "restart",
+          "rshlab-wordpress-7-2-0-wp-a-1"
+        ],
+        "restart_settle_ms": 3000,
+        "service": "wp-a"
+      },
+      "image": "rshlab/wordpress-lamp:deb13-apache2.4.71-php8.4.28-mariadb11.8.9 (local build, lab/refs/_shared/wordpress/Dockerfile)",
+      "name": "wordpress",
+      "permalinks": "/%year%/%monthnum%/%postname%/",
+      "plugins_active": [
+        "contact-form-7 6.2.6",
+        "wordpress-seo (Yoast SEO) 29.1",
+        "classic-editor 1.7.0"
+      ],
+      "plugins_inactive": [
+        "akismet (bundled)",
+        "hello-dolly (bundled)"
+      ],
+      "server_header": "Apache/2.4.71 (Debian)",
+      "stack": "Apache 2.4.71 (Debian) + mod_php 8.4.28 + MariaDB 11.8.9, Debian 13",
+      "theme": "astra 4.14.4 (active); twenty* themes bundled with core",
+      "version": "7.2.0"
+    },
+    "host": "www.northwind-trading.example",
+    "services": {
+      "http": {
+        "host": "127.0.0.1",
+        "port": 18080
+      },
+      "https": {
+        "host": "127.0.0.1",
+        "port": 18081,
+        "sni": "www.northwind-trading.example"
+      }
+    },
+    "facts": {
+      "addresses.client_seen_by_server": [
+        "10.231.5.2"
+      ],
+      "addresses.server": [
+        "10.231.5.10"
+      ],
+      "admin_display_name": [
+        "Northwind Web Team"
+      ],
+      "admin_email": [
+        "webmaster@northwind-trading.example"
+      ],
+      "admin_login": [
+        "nwt_admin"
+      ],
+      "categories": [
+        "News",
+        "Coffee",
+        "Tea",
+        "Logistics"
+      ],
+      "category_slugs": [
+        "news",
+        "coffee",
+        "tea",
+        "logistics"
+      ],
+      "domain": [
+        "northwind-trading.example"
+      ],
+      "fqdn": [
+        "nwt-wp01.northwind-trading.example"
+      ],
+      "hostname": [
+        "nwt-wp01"
+      ],
+      "organisation": [
+        "Northwind Trading Ltd"
+      ],
+      "page_slugs": [
+        "about",
+        "contact"
+      ],
+      "page_titles": [
+        "About us",
+        "Contact"
+      ],
+      "post_dates": [
+        "2019-04-02 10:15:00",
+        "2020-11-17 14:40:00",
+        "2021-06-08 09:05:00",
+        "2022-09-21 16:20:00",
+        "2023-03-14 08:50:00",
+        "2024-01-30 12:00:00",
+        "2025-07-07 07:45:00",
+        "2026-02-24 11:30:00"
+      ],
+      "post_slugs": [
+        "welcome-to-our-new-website",
+        "brazilian-harvest-update",
+        "first-flush-teas-now-in-stock",
+        "our-new-warehouse-in-tilbury",
+        "spring-price-list",
+        "meet-us-at-the-london-coffee-festival",
+        "next-day-delivery-across-the-uk",
+        "sencha-from-shizuoka"
+      ],
+      "post_titles": [
+        "Welcome to our new website",
+        "Brazilian harvest update",
+        "First flush teas now in stock",
+        "Our new warehouse in Tilbury",
+        "Spring price list",
+        "Meet us at the London Coffee Festival",
+        "Next-day delivery across the UK",
+        "Sencha from Shizuoka"
+      ],
+      "server_name": [
+        "www.northwind-trading.example"
+      ],
+      "site_title": [
+        "Northwind Trading"
+      ],
+      "site_url": [
+        "https://www.northwind-trading.example"
+      ],
+      "tagline": [
+        "Wholesale coffee, tea and dry goods since 1998"
+      ],
+      "timezone": [
+        "Europe/London"
+      ],
+      "tls.c": [
+        "GB"
+      ],
+      "tls.cn": [
+        "www.northwind-trading.example"
+      ],
+      "tls.l": [
+        "London"
+      ],
+      "tls.o": [
+        "Northwind Trading Ltd"
+      ],
+      "tls.san": [
+        "www.northwind-trading.example",
+        "northwind-trading.example"
+      ],
+      "users.display_names": [
+        "John Smith",
+        "Maria Lopez",
+        "Dev Patel",
+        "Emma Wright",
+        "Newsletter"
+      ],
+      "users.emails": [
+        "john.smith@northwind-trading.example",
+        "maria.lopez@northwind-trading.example",
+        "dev.patel@northwind-trading.example",
+        "emma.wright@northwind-trading.example",
+        "newsletter@northwind-trading.example"
+      ],
+      "users.logins": [
+        "jsmith",
+        "mlopez",
+        "dpatel",
+        "ewright",
+        "newsletter"
+      ]
+    }
+  },
+  "running": {
+    "name": "rshlab/wordpress-lamp:deb13-apache2.4.71-php8.4.28-mariadb11.8.9",
+    "id": "sha256:cd49f57b0883742f4a67aee585fc025fdabcd17f4f6030e096184396fcfa7f56",
+    "repo_digests": [
+      "rshlab/wordpress-lamp@sha256:cd49f57b0883742f4a67aee585fc025fdabcd17f4f6030e096184396fcfa7f56"
+    ]
+  },
+  "corpus": {
+    "set": "wordpress",
+    "version": 1,
+    "sha256": "995ca4eb4f389785c6fee61c4fcceb11553978884903fe9946c4172d0873d8f5"
+  },
+  "reps": 5,
+  "interval_ms": 0,
+  "client": {
+    "tls": {
+      "versions": [],
+      "cipher_suites": [],
+      "alpn": [],
+      "sni": null,
+      "no_sni": false
+    }
+  },
+  "probes": [
+    {
+      "id": "login-get",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-head",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-fail-admin",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-fail-rand",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-fail-email",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-fail-administrator",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-empty",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-no-cookie",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-lostpassword",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-lostpassword-unknown",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-register",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-logout",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-rp-invalid",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-interim",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-redirect-external",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-checkemail",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "login-rand-action",
+      "tags": [
+        "wordpress",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ajax-get",
+      "tags": [
+        "wordpress",
+        "class:ajax"
+      ],
+      "route_class": "ajax",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ajax-heartbeat",
+      "tags": [
+        "wordpress",
+        "class:ajax"
+      ],
+      "route_class": "ajax",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ajax-rand",
+      "tags": [
+        "wordpress",
+        "class:ajax"
+      ],
+      "route_class": "ajax",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "admin-profile",
+      "tags": [
+        "wordpress",
+        "class:admin"
+      ],
+      "route_class": "admin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "admin-users",
+      "tags": [
+        "wordpress",
+        "class:admin"
+      ],
+      "route_class": "admin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "admin-plugins",
+      "tags": [
+        "wordpress",
+        "class:admin"
+      ],
+      "route_class": "admin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "admin-options",
+      "tags": [
+        "wordpress",
+        "class:admin"
+      ],
+      "route_class": "admin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "admin-authorize-app",
+      "tags": [
+        "wordpress",
+        "class:admin"
+      ],
+      "route_class": "admin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "admin-post-unauth",
+      "tags": [
+        "wordpress",
+        "class:admin"
+      ],
+      "route_class": "admin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-id-1",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-id-2",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-id-4",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-id-5",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-id-8",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-id-10",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-id-12",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-id-15",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-id-999",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "page-id-2",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "page-id-999",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "attachment-id-1",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "cat-1",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "cat-999",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "tag-rand",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "year-2024",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "year-2026",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "year-1999",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "month-2026-01",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "day-archive",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "paged-2",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "paged-query",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "page-about",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "page-contact",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "page-about-embed",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "page-about-feed",
+      "tags": [
+        "wordpress",
+        "content",
+        "class:feed"
+      ],
+      "route_class": "feed",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "page-about-no-slash",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "category-rand",
+      "tags": [
+        "wordpress",
+        "content",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-type-page",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-type-rand",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "preview-1",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "index-php-path-info",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "index-php-p",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "comments-post-get",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "comments-post-empty",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "replytocom",
+      "tags": [
+        "wordpress",
+        "class:content"
+      ],
+      "route_class": "content",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-root",
+      "tags": [
+        "wordpress",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-root-head",
+      "tags": [
+        "wordpress",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-root-curl",
+      "tags": [
+        "wordpress",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-readme",
+      "tags": [
+        "wordpress",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-license",
+      "tags": [
+        "wordpress",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-version-php",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-config",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-config-bak",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-config-tilde",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-config-swp",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-content-dir",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-uploads-dir",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-plugins-dir",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-themes-dir",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-includes-dir",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-mu-plugins-dir",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-languages-dir",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-upgrade-dir",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-debug-log",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-admin",
+      "tags": [
+        "wordpress",
+        "class:admin"
+      ],
+      "route_class": "admin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-admin-no-slash",
+      "tags": [
+        "wordpress",
+        "class:admin"
+      ],
+      "route_class": "admin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-admin-install",
+      "tags": [
+        "wordpress",
+        "class:admin"
+      ],
+      "route_class": "admin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-admin-setup-config",
+      "tags": [
+        "wordpress",
+        "class:admin"
+      ],
+      "route_class": "admin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-admin-upgrade",
+      "tags": [
+        "wordpress",
+        "class:admin"
+      ],
+      "route_class": "admin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-admin-login-css",
+      "tags": [
+        "wordpress",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-admin-load-scripts",
+      "tags": [
+        "wordpress",
+        "class:admin"
+      ],
+      "route_class": "admin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-admin-load-styles",
+      "tags": [
+        "wordpress",
+        "class:admin"
+      ],
+      "route_class": "admin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-cron",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-trackback",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-links-opml",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-signup",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-activate",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-mail",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-load",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-blog-header",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-settings",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-jquery",
+      "tags": [
+        "wordpress",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-block-css",
+      "tags": [
+        "wordpress",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-wlwmanifest",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-rsd",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-robots",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-favicon",
+      "tags": [
+        "wordpress",
+        "class:discovery"
+      ],
+      "route_class": "discovery",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-theme-style",
+      "tags": [
+        "wordpress",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-theme-readme",
+      "tags": [
+        "wordpress",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-theme-bundled",
+      "tags": [
+        "wordpress",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-theme-rand",
+      "tags": [
+        "wordpress",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-404-dir",
+      "tags": [
+        "wordpress",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-404-php",
+      "tags": [
+        "wordpress",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-404-png",
+      "tags": [
+        "wordpress",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-404-head",
+      "tags": [
+        "wordpress",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-search",
+      "tags": [
+        "wordpress",
+        "class:search"
+      ],
+      "route_class": "search",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-search-rand",
+      "tags": [
+        "wordpress",
+        "class:search"
+      ],
+      "route_class": "search",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-search-reflect",
+      "tags": [
+        "wordpress",
+        "class:search"
+      ],
+      "route_class": "search",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-feed",
+      "tags": [
+        "wordpress",
+        "class:feed"
+      ],
+      "route_class": "feed",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-comments-feed",
+      "tags": [
+        "wordpress",
+        "class:feed"
+      ],
+      "route_class": "feed",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-feed-atom",
+      "tags": [
+        "wordpress",
+        "class:feed"
+      ],
+      "route_class": "feed",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-feed-rdf",
+      "tags": [
+        "wordpress",
+        "class:feed"
+      ],
+      "route_class": "feed",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-feed-query",
+      "tags": [
+        "wordpress",
+        "class:feed"
+      ],
+      "route_class": "feed",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-sitemap-xml",
+      "tags": [
+        "wordpress",
+        "class:sitemap"
+      ],
+      "route_class": "sitemap",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-sitemap-index",
+      "tags": [
+        "wordpress",
+        "class:sitemap"
+      ],
+      "route_class": "sitemap",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-core-sitemap",
+      "tags": [
+        "wordpress",
+        "class:sitemap"
+      ],
+      "route_class": "sitemap",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-post-sitemap",
+      "tags": [
+        "wordpress",
+        "class:sitemap"
+      ],
+      "route_class": "sitemap",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-page-sitemap",
+      "tags": [
+        "wordpress",
+        "class:sitemap"
+      ],
+      "route_class": "sitemap",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-author-sitemap",
+      "tags": [
+        "wordpress",
+        "class:sitemap"
+      ],
+      "route_class": "sitemap",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-category-sitemap",
+      "tags": [
+        "wordpress",
+        "class:sitemap"
+      ],
+      "route_class": "sitemap",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "wp-sitemap-xsl",
+      "tags": [
+        "wordpress",
+        "class:sitemap"
+      ],
+      "route_class": "sitemap",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "http-root",
+      "tags": [
+        "wordpress",
+        "plain-http",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "http-login",
+      "tags": [
+        "wordpress",
+        "plain-http",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "http-readme",
+      "tags": [
+        "wordpress",
+        "plain-http"
+      ],
+      "route_class": "http-readme",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "http-rest-index",
+      "tags": [
+        "wordpress",
+        "plain-http",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "http-rest-users",
+      "tags": [
+        "wordpress",
+        "plain-http",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "http-feed",
+      "tags": [
+        "wordpress",
+        "plain-http",
+        "class:feed"
+      ],
+      "route_class": "feed",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "http-author-1",
+      "tags": [
+        "wordpress",
+        "plain-http",
+        "class:user-enum"
+      ],
+      "route_class": "user-enum",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "http-404",
+      "tags": [
+        "wordpress",
+        "plain-http",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "http-wp-admin",
+      "tags": [
+        "wordpress",
+        "plain-http",
+        "class:admin"
+      ],
+      "route_class": "admin",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "http-xmlrpc-list",
+      "tags": [
+        "wordpress",
+        "plain-http",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "http-host-addr",
+      "tags": [
+        "wordpress",
+        "plain-http"
+      ],
+      "route_class": "http-host-addr",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "http-host-unknown",
+      "tags": [
+        "wordpress",
+        "plain-http"
+      ],
+      "route_class": "http-host-unknown",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "http-keepalive-two",
+      "tags": [
+        "wordpress",
+        "plain-http"
+      ],
+      "route_class": "http-keepalive-two",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "plugin-cf7-readme",
+      "tags": [
+        "wordpress",
+        "class:plugin"
+      ],
+      "route_class": "plugin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-yoast-readme",
+      "tags": [
+        "wordpress",
+        "class:plugin"
+      ],
+      "route_class": "plugin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-classic-editor-readme",
+      "tags": [
+        "wordpress",
+        "class:plugin"
+      ],
+      "route_class": "plugin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-akismet-readme",
+      "tags": [
+        "wordpress",
+        "class:plugin"
+      ],
+      "route_class": "plugin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-akismet-php",
+      "tags": [
+        "wordpress",
+        "class:plugin"
+      ],
+      "route_class": "plugin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-hello-php",
+      "tags": [
+        "wordpress",
+        "class:plugin"
+      ],
+      "route_class": "plugin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-cf7-main",
+      "tags": [
+        "wordpress",
+        "class:plugin"
+      ],
+      "route_class": "plugin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-cf7-dir",
+      "tags": [
+        "wordpress",
+        "class:plugin"
+      ],
+      "route_class": "plugin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-yoast-dir",
+      "tags": [
+        "wordpress",
+        "class:plugin"
+      ],
+      "route_class": "plugin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-cf7-js",
+      "tags": [
+        "wordpress",
+        "class:plugin"
+      ],
+      "route_class": "plugin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-cf7-css",
+      "tags": [
+        "wordpress",
+        "class:plugin"
+      ],
+      "route_class": "plugin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-cf7-license",
+      "tags": [
+        "wordpress",
+        "class:plugin"
+      ],
+      "route_class": "plugin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-yoast-license",
+      "tags": [
+        "wordpress",
+        "class:plugin"
+      ],
+      "route_class": "plugin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-absent-revslider",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-absent-wp-file-manager",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-absent-elementor",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-absent-woocommerce",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-absent-wpforms-lite",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-absent-all-in-one-wp-migration",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-absent-litespeed-cache",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-absent-really-simple-ssl",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-absent-duplicator",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-absent-wp-super-cache",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-absent-jetpack",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-absent-updraftplus",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-rand-readme",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-rand-dir",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plugin-rand-php",
+      "tags": [
+        "wordpress",
+        "plugin",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "uploads-year",
+      "tags": [
+        "wordpress",
+        "class:plugin"
+      ],
+      "route_class": "plugin",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-index",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-index-no-slash",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-index-route",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-wp-v2",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-posts",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-posts-1",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-posts-fields",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-pages",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-media",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-categories",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-tags",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-comments",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-types",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-statuses",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-taxonomies",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-settings",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-plugins",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-themes",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-search",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-rand-route",
+      "tags": [
+        "wordpress",
+        "rest",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-rand-endpoint",
+      "tags": [
+        "wordpress",
+        "rest",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-options",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-post-unauth",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-comment-unauth",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-cf7-forms",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-yoast-head",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-jsonp",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-envelope",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-batch",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-oembed-xml",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-bad-json",
+      "tags": [
+        "wordpress",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "author-1",
+      "tags": [
+        "wordpress",
+        "class:user-enum"
+      ],
+      "route_class": "user-enum",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "author-2",
+      "tags": [
+        "wordpress",
+        "class:user-enum"
+      ],
+      "route_class": "user-enum",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "author-3",
+      "tags": [
+        "wordpress",
+        "class:user-enum"
+      ],
+      "route_class": "user-enum",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "author-4",
+      "tags": [
+        "wordpress",
+        "class:user-enum"
+      ],
+      "route_class": "user-enum",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "author-5",
+      "tags": [
+        "wordpress",
+        "class:user-enum"
+      ],
+      "route_class": "user-enum",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "author-6",
+      "tags": [
+        "wordpress",
+        "class:user-enum"
+      ],
+      "route_class": "user-enum",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "author-7",
+      "tags": [
+        "wordpress",
+        "class:user-enum"
+      ],
+      "route_class": "user-enum",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "author-99",
+      "tags": [
+        "wordpress",
+        "class:user-enum"
+      ],
+      "route_class": "user-enum",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "author-zero",
+      "tags": [
+        "wordpress",
+        "class:user-enum"
+      ],
+      "route_class": "user-enum",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "author-non-numeric",
+      "tags": [
+        "wordpress",
+        "class:user-enum"
+      ],
+      "route_class": "user-enum",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "author-rand-slug",
+      "tags": [
+        "wordpress",
+        "class:user-enum"
+      ],
+      "route_class": "user-enum",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-users",
+      "tags": [
+        "wordpress",
+        "user-enum",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-users-1",
+      "tags": [
+        "wordpress",
+        "user-enum",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-users-per-page",
+      "tags": [
+        "wordpress",
+        "user-enum",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-users-route-param",
+      "tags": [
+        "wordpress",
+        "user-enum",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-users-999",
+      "tags": [
+        "wordpress",
+        "user-enum",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-users-me",
+      "tags": [
+        "wordpress",
+        "user-enum",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-users-search",
+      "tags": [
+        "wordpress",
+        "user-enum",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rest-users-context-edit",
+      "tags": [
+        "wordpress",
+        "user-enum",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "oembed-author",
+      "tags": [
+        "wordpress",
+        "user-enum",
+        "class:rest"
+      ],
+      "route_class": "rest",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-get",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-head",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-list-methods",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-capabilities",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-say-hello",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-add",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-users-blogs-admin",
+      "tags": [
+        "wordpress",
+        "xmlrpc",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-users-blogs-rand",
+      "tags": [
+        "wordpress",
+        "xmlrpc",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-multicall",
+      "tags": [
+        "wordpress",
+        "xmlrpc",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-get-options",
+      "tags": [
+        "wordpress",
+        "xmlrpc",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-blogger",
+      "tags": [
+        "wordpress",
+        "xmlrpc",
+        "class:login"
+      ],
+      "route_class": "login",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-mt-methods",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-pingback-invalid",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-pingbacks-get",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-unknown",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-no-params",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-empty-array",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-malformed",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-not-xml",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-internal-entity",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "xmlrpc-empty-post",
+      "tags": [
+        "wordpress",
+        "class:xmlrpc"
+      ],
+      "route_class": "xmlrpc",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    }
+  ],
+  "skipped": [],
+  "runs": 1210
+}

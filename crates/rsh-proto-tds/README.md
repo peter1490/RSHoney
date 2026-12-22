@@ -112,6 +112,22 @@ The `codec` module is public for tools and tests:
    - Also handled: the reset-connection bit (with `reset_ack`), the ignore bit, attention, and
      unexpected packet types (`session.unexpected`).
 
+## A client that leaves
+
+A failed write or a broken transport means the client is gone. What it had sent is read within
+`limits.close_grace_*` and recorded: an `unanswered` event, then the `login`, `credential`,
+`batch`, `rpc`, `transaction_manager` and `attention` events as usual, with the answer source
+`unanswered`. No responder, relay or builtin is asked, nothing is written and no close reaction
+is applied, so what follows a refused login is recorded too. A message the stream ended inside
+is said in an anomaly, and a SQL batch is recorded as far as it goes (`truncated`). A login
+behind in-protocol TLS cannot be read once the client is gone: the handshake needs it. The end
+reason is what the client was lost to.
+
+The same holds when the server closes on a client that is still there (a refused login, a
+reaction that closes): what has already arrived behind the message it closes on is recorded in
+the same way, a further login among it as a credential, and nothing is waited for. The end
+reason is the close (`login_failed`, `policy_close`). What arrives afterwards is in no event.
+
 ## Persona reference
 
 `tests/fixtures/illustrative-alpha.yaml` and `illustrative-beta.yaml` are complete examples.
@@ -126,7 +142,7 @@ Unknown fields are rejected, and `validate()` checks consistency. Sections:
 | `tls` | `handshake_packet_type`, `handshake_packet_size`, `strict` (`disabled`/`accept`/`require`), `strict_violation`, `accept_raw_records` (optional, default `false`) |
 | `login` | `malformed`, version rules, `login_ack`, `success` token list, databases, language, `packet_size` rule, `feature_acks`, `failures.*` `{tokens, delay, close, logged_state}`, `lockout`, `sspi`, `fedauth` |
 | `session` | token lists for `use_database`, `use_unknown_database`, `set_batch`, begin/commit/rollback, `tm_*`, `attention`, `reset_ack`, `miss`; reactions `malformed`, `unexpected` |
-| `limits` | packet length, message bytes, messages, input bytes, RPC calls, params, value bytes, headers, features, event text, `max_answer_bytes` (16 MiB): once an RPC message's answer is this long its further calls are recorded, not answered (anomaly `limit_reached`) |
+| `limits` | packet length, message bytes, messages, input bytes, RPC calls, params, value bytes, headers, features, event text, `close_grace_ms` (2,000) and `close_grace_bytes` (256 KiB): how long and how much is still read from a client that can no longer be answered; `max_answer_bytes` (16 MiB): once an RPC message's answer is this long its further calls are recorded, not answered (anomaly `limit_reached`) |
 | `timeouts` | `login_secs`, `idle_secs` (0 = none), `session_secs`, `write_secs`, `tls_handshake_secs` |
 | `pacing` | `prelogin`, `login`, `batch`, `miss` delays `{min_ms, max_ms}` |
 | `mars` (optional) | `window`, `answer_fin`, `max_sessions` (16), `max_backlog` (64). Absent: no SMP |
@@ -189,8 +205,8 @@ is followed to `max_depth`.
 `session_start`, `pre_login` (raw options), `encryption_negotiated`, `tls`, `login` (parsed
 record and redacted raw bytes; the password is never included), `credential`, `sspi_leg`,
 `fed_auth`, `login_result` (true reason and logged state), `batch`/`rpc` (text, normalised text,
-headers, facts, answer source), `miss`, `attention`, `transaction_manager`, `anomaly`,
-`session_end`.
+headers, facts, answer source), `miss`, `attention`, `transaction_manager`, `unanswered`,
+`anomaly`, `session_end`.
 
 ## Evidence: verified vs assumed
 
@@ -238,6 +254,11 @@ headers, facts, answer source), `miss`, `attention`, `transaction_manager`, `ano
 
 ## Known gaps
 
+- A client that stays but never reads may see the connection close up to 2 s later (the
+  grace runs before the close). Not compared with a capture.
+- A client that leaves: input not delivered when a reset arrives is lost, and a partial RPC or
+  login is only said in an anomaly (the recording has its bytes). No real server was compared:
+  the grace bounds the honeypot and changes nothing a client sees.
 - MARS follows [MC-SMP] and works with two open clients, but no capture of a real server's SMP
   behaviour (window value, FIN answer, ACK timing, whether SMP may start before login) exists
   yet; the

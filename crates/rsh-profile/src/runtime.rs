@@ -323,9 +323,15 @@ const MAX_CHUNKS: usize = 1 << 16;
 /// Name of the request counters.
 const REQUEST_COUNT: &str = "count/requests";
 
-fn chunk_sizes(len: usize, sizes: &[usize], rest: usize) -> Vec<usize> {
+/// The chunks of a body of `len` bytes: `sizes`, then pieces of `rest` bytes, then `tail`,
+/// which keeps the end of the body however long what comes before it is.
+fn chunk_sizes(len: usize, sizes: &[usize], rest: usize, tail: &[usize]) -> Vec<usize> {
     let mut out = Vec::new();
-    let mut remaining = len;
+    let held = tail
+        .iter()
+        .fold(0usize, |n, &s| n.saturating_add(s))
+        .min(len);
+    let mut remaining = len - held;
     for &s in sizes {
         if remaining == 0 || out.len() + 1 >= MAX_CHUNKS {
             break;
@@ -340,6 +346,15 @@ fn chunk_sizes(len: usize, sizes: &[usize], rest: usize) -> Vec<usize> {
         } else {
             rest.min(remaining)
         };
+        out.push(n);
+        remaining -= n;
+    }
+    let mut remaining = held;
+    for &s in tail {
+        if remaining == 0 || out.len() >= MAX_CHUNKS {
+            break;
+        }
+        let n = s.min(remaining);
         out.push(n);
         remaining -= n;
     }
@@ -498,6 +513,26 @@ impl Runtime {
                 && p.lookup(&config.facts).and_then(fact_time_nanos).is_none()
             {
                 missing.push((format!("{} (as a time)", p.dotted), v.location.clone()));
+            }
+        }
+        // The facts conditions compare fields with: scalars or lists of scalars.
+        for r in c.routes.iter().filter(|r| enabled(r.pack)) {
+            let mut paths = Vec::new();
+            if let Some(when) = &r.when {
+                when.fact_paths(&mut paths);
+            }
+            for p in paths {
+                let known = match p.lookup(&config.facts) {
+                    Some(serde_json::Value::Array(all)) => all
+                        .iter()
+                        .all(|v| crate::template::scalar_bytes(v).is_some()),
+                    Some(v) => crate::template::scalar_bytes(v).is_some(),
+                    None => false,
+                };
+                if !known {
+                    let at = crate::error::Location::new("", format!("route {}", r.id));
+                    missing.push((p.dotted.clone(), at));
+                }
             }
         }
         if !missing.is_empty() {
@@ -966,6 +1001,7 @@ impl Runtime {
             params: &[],
             flows,
             auth: &[],
+            facts: &self.facts,
             counts,
         };
         for (i, x) in c.credentials.iter().enumerate() {
@@ -1592,6 +1628,7 @@ impl Runtime {
             params: &[],
             flows: &loaded.inst,
             auth: &[],
+            facts: &self.facts,
             counts,
         };
         let Selection::Found {
@@ -1714,6 +1751,7 @@ impl Runtime {
                 params: &[],
                 flows: &loaded.inst,
                 auth: &extracted.records,
+                facts: &self.facts,
                 counts,
             };
             self.select(&input)
@@ -1883,6 +1921,7 @@ impl Runtime {
                 params: &[],
                 flows: &loaded.inst,
                 auth: &extracted.records,
+                facts: &self.facts,
                 counts,
             };
             self.select(&input)
@@ -2433,6 +2472,7 @@ impl Runtime {
                 params: &params,
                 flows: &[],
                 auth: &extracted.records,
+                facts: &self.facts,
                 counts,
             };
             let mut rctx = RenderCtx::new(self.render_env(), ids);
@@ -2765,6 +2805,7 @@ impl Runtime {
             params,
             flows: &loaded.inst,
             auth: &extracted.records,
+            facts: &self.facts,
             counts,
         };
         let mut rctx = RenderCtx::new(self.render_env(), ids);
@@ -2919,11 +2960,12 @@ impl Runtime {
                 FramingTemplate::Chunked {
                     sizes,
                     rest,
+                    tail,
                     upper,
                     width,
                     trailers,
                 } => Framing::Chunked(ChunkPlan {
-                    sizes: chunk_sizes(body.len(), sizes, *rest),
+                    sizes: chunk_sizes(body.len(), sizes, *rest, tail),
                     upper: *upper,
                     width: *width,
                     trailers: trailers
@@ -3208,11 +3250,16 @@ mod tests {
 
     #[test]
     fn chunking() {
-        assert_eq!(chunk_sizes(10, &[3, 3], 2), vec![3, 3, 2, 2]);
-        assert_eq!(chunk_sizes(10, &[3], 0), vec![3, 7]);
-        assert_eq!(chunk_sizes(2, &[3, 3], 0), vec![2]);
-        assert_eq!(chunk_sizes(0, &[3], 0), Vec::<usize>::new());
-        let many = chunk_sizes(1 << 20, &[], 1);
+        assert_eq!(chunk_sizes(10, &[3, 3], 2, &[]), vec![3, 3, 2, 2]);
+        assert_eq!(chunk_sizes(10, &[3], 0, &[]), vec![3, 7]);
+        assert_eq!(chunk_sizes(2, &[3, 3], 0, &[]), vec![2]);
+        assert_eq!(chunk_sizes(0, &[3], 0, &[]), Vec::<usize>::new());
+        // The end of the body keeps its chunks; the one before them takes the difference.
+        assert_eq!(chunk_sizes(10, &[], 0, &[3]), vec![7, 3]);
+        assert_eq!(chunk_sizes(13, &[2], 0, &[3, 1]), vec![2, 7, 3, 1]);
+        assert_eq!(chunk_sizes(2, &[4], 0, &[3]), vec![2]);
+        assert_eq!(chunk_sizes(4, &[], 0, &[usize::MAX, usize::MAX]), vec![4]);
+        let many = chunk_sizes(1 << 20, &[], 1, &[]);
         assert_eq!(many.len(), MAX_CHUNKS);
         assert_eq!(many.iter().sum::<usize>(), 1 << 20);
     }

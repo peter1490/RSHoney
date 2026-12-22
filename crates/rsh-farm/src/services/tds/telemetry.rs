@@ -18,10 +18,12 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret};
 use rsh_core::event::{CommandDetail, CommandExecution, DatabaseDetail, Event, Payload, Process};
+use rsh_proto_tds::codec::login7::{Feature, feature};
 use rsh_proto_tds::{
     AnswerInfo, BulkLoad, CallSummary, Fact, MissRequest, ResponseSource, TdsEvent, TdsEventKind,
     TlsOutcome, TokenSpec,
@@ -35,8 +37,9 @@ use super::dbcommon::{
 use super::descriptor::HOST_CATEGORIES;
 use crate::events::{Basis, annotate_response};
 use crate::services::SessionCtx;
+use crate::shared::access;
 use crate::shared::redact::{
-    Reported, SQL_TOKENS, Written, cut_bytes, declared, password_argument, trim_cut,
+    Reported, SQL_TOKENS, Written, cut_bytes, declared, mark_left_in, password_argument, trim_cut,
 };
 use rsh_proto_mysql::secrets::Reports as _;
 
@@ -53,7 +56,7 @@ const MAX_CANDIDATES: usize = 512;
 /// Most outbound targets reported for one request.
 const MAX_TARGETS: usize = 16;
 /// Most passwords of one request reported as credentials.
-const MAX_WRITTEN_CREDENTIALS: usize = 16;
+const MAX_WRITTEN_CREDENTIALS: usize = 256;
 /// Longest account name kept in such a credential.
 const MAX_WRITTEN_BYTES: usize = 1024;
 /// Longest written password kept in such a credential. A longer one is reported cut, and so
@@ -432,6 +435,8 @@ pub struct Bridge {
     pub cuts: [usize; 2],
     /// Misses of the request being answered.
     pub held_misses: Mutex<Vec<MissRequest>>,
+    /// The client is gone: what is recorded from here on was not answered.
+    pub unanswered: AtomicBool,
 }
 
 impl std::fmt::Debug for Bridge {
@@ -444,11 +449,23 @@ fn hex_capped(b: &[u8]) -> String {
     crate::shared::redact::cut_hex(b, 512)
 }
 
+/// What an event says of one login feature extension. A federated authentication feature
+/// carries the token its credential event reports: only its length and library are said.
+fn published_feature(f: &Feature) -> Value {
+    if f.id == feature::FEDAUTH {
+        let library = f.data.first().map(|b| b >> 1);
+        json!({"id": f.id, "len": f.data.len(), "library": library})
+    } else {
+        json!({"id": f.id, "len": f.data.len(), "data": hex_capped(&f.data)})
+    }
+}
+
 impl Bridge {
     /// Converts one engine event. Never blocks.
     pub fn on_event(&self, ev: &TdsEvent) {
         match &ev.kind {
             TdsEventKind::SessionStart { .. } | TdsEventKind::SessionEnd { .. } => {}
+            TdsEventKind::Unanswered { .. } => self.unanswered.store(true, Ordering::Relaxed),
             TdsEventKind::PreLogin {
                 prelogin,
                 version,
@@ -497,7 +514,16 @@ impl Bridge {
                 credential,
                 decision,
             } => {
-                let e = self.guard.event(&self.ctx, credential, Some(decision));
+                // A login that was not served was not judged either.
+                let gone = self.unanswered.load(Ordering::Relaxed);
+                let mut extra = serde_json::Map::new();
+                if gone {
+                    extra.insert("answered".into(), Value::Bool(false));
+                }
+                let decision = (!gone).then_some(decision);
+                let e = self
+                    .guard
+                    .event_with(&self.ctx, credential, decision, extra);
                 self.pump.push(e);
             }
             TdsEventKind::SspiLeg {
@@ -520,9 +546,15 @@ impl Bridge {
             }
             TdsEventKind::FedAuth { request, token_len } => {
                 let mut d = self.db("FedAuth");
+                // The token is in its credential event and nowhere else.
                 d.extra.insert(
                     "request".into(),
-                    serde_json::to_value(request).unwrap_or(Value::Null),
+                    json!({
+                        "library": request.library,
+                        "echo": request.echo,
+                        "workflow": request.workflow,
+                        "nonce_len": request.nonce.len(),
+                    }),
                 );
                 d.extra.insert("token_len".into(), json!(token_len));
                 self.emit_db(d, false);
@@ -543,7 +575,9 @@ impl Bridge {
                 let mut d = self.db("LoginResult");
                 d.database = Some(capped(database));
                 d.error_code = reason.as_ref().map(|r| label(r, "reason"));
-                d.extra.insert("accepted".into(), json!(accepted));
+                if !self.unanswered.load(Ordering::Relaxed) {
+                    d.extra.insert("accepted".into(), json!(accepted));
+                }
                 d.extra
                     .insert("principal".into(), json!(principal.as_deref().map(capped)));
                 d.extra.insert("logged_state".into(), json!(logged_state));
@@ -572,8 +606,9 @@ impl Bridge {
                     full.as_deref().unwrap_or(text).as_bytes(),
                     SQL_TOKENS,
                 );
-                self.report_written(&written);
+                let left_out = self.report_written(&written);
                 let mut d = self.db("SQLBatch");
+                mark_left_out(&mut d, left_out, &written);
                 let text = self.whole(text);
                 let reported = self.ctx.emitter.reported();
                 let cut = written.statement(&text, reported);
@@ -602,9 +637,10 @@ impl Bridge {
             } => {
                 let full = self.stash.take();
                 let (written, read) = written_by_calls(&full, calls);
-                self.report_written(&written);
+                let left_out = self.report_written(&written);
                 self.release_misses();
                 let mut d = self.db("RPC");
+                mark_left_out(&mut d, left_out, &written);
                 let (calls, honey, wrote) = self.redact_calls(calls, &written, &read);
                 d.statement = Some(capped(
                     &calls
@@ -682,6 +718,12 @@ impl Bridge {
             }
         }
         d.extra.insert("request".into(), v);
+        mark_left_in(
+            &mut d.extra,
+            "",
+            |text| Written::in_transact_sql(text, SQL_TOKENS),
+            self.ctx.emitter.reported(),
+        );
         if let Some((code, message)) = &self.miss_error {
             d.error_code = Some(code.clone());
             d.error_message = Some(capped(message));
@@ -706,7 +748,14 @@ impl Bridge {
         }
     }
 
-    fn emit_db(&self, d: DatabaseDetail, transaction: bool) {
+    fn mark_unanswered(&self, d: &mut DatabaseDetail) {
+        if self.unanswered.load(Ordering::Relaxed) {
+            d.extra.insert("answered".into(), Value::Bool(false));
+        }
+    }
+
+    fn emit_db(&self, mut d: DatabaseDetail, transaction: bool) {
+        self.mark_unanswered(&mut d);
         let p = Payload::Database(d);
         let e = if transaction {
             self.ctx.emitter.transaction_event(p)
@@ -771,23 +820,26 @@ impl Bridge {
         put("change_password", json!(!login.change_password.is_empty()));
         put(
             "features",
-            serde_json::to_value(&login.features).unwrap_or(Value::Null),
+            login.features.iter().map(published_feature).collect(),
         );
         put(
             "issues",
             serde_json::to_value(&login.issues).unwrap_or(Value::Null),
         );
         let ctx = self.ctx.clone();
+        // The record's passwords are zeroed; a federated token in it is not.
+        let holds = login.features.iter().any(|f| f.fed_auth().is_some())
+            || self.guard.auth().contains_password(raw);
         self.pump.store(
-            body_meta("tds-login7", "application/octet-stream"),
+            body_meta(
+                &access::label("tds-login7", holds),
+                "application/octet-stream",
+            ),
             raw.to_vec(),
             Box::new(move |stored: Option<StoredObject>| {
                 let mut d = d;
                 if let Some(s) = stored {
-                    d.extra.insert(
-                        "record".into(),
-                        serde_json::to_value(s.object_ref()).unwrap_or(Value::Null),
-                    );
+                    d.extra.insert("record".into(), marked_object(&s, holds));
                 }
                 vec![ctx.emitter.event(Payload::Database(d))]
             }),
@@ -828,8 +880,13 @@ impl Bridge {
             extra,
         };
         let ctx = self.ctx.clone();
+        let holds = self.guard.auth().contains_password(&bytes);
+        let mut info = info;
+        if holds {
+            info.extra.push(("access".to_owned(), json!("credential")));
+        }
         self.pump.store(
-            body_meta("tds-bulk-load", "application/json"),
+            body_meta(&access::label("tds-bulk-load", holds), "application/json"),
             bytes,
             Box::new(move |stored: Option<StoredObject>| {
                 vec![file_event(&ctx, &info, stored.as_ref())]
@@ -838,7 +895,8 @@ impl Bridge {
     }
 
     /// One credential per password a request writes, as the SQL engines report theirs.
-    fn report_written(&self, written: &Written) {
+    /// Returns how many were left without one, past [`MAX_WRITTEN_CREDENTIALS`].
+    fn report_written(&self, written: &Written) -> usize {
         let all = written.secrets();
         // One credential per password and account; a password read both with and without its
         // account is reported once, with it.
@@ -853,8 +911,9 @@ impl Bridge {
             .filter(|s| s.is_written() && !s.value.is_empty())
             .filter(|s| s.account.is_some() || !with_account.contains(s.value.as_slice()))
             .filter(|s| seen.insert((s.value.as_slice(), s.account.as_deref())))
-            .take(MAX_WRITTEN_CREDENTIALS);
-        for s in secrets {
+            .collect::<Vec<_>>();
+        let left_out = secrets.len().saturating_sub(MAX_WRITTEN_CREDENTIALS);
+        for s in secrets.into_iter().take(MAX_WRITTEN_CREDENTIALS) {
             let mut value = s.value.clone();
             value.truncate(MAX_PASSWORD_BYTES);
             let secret = match (&s.scheme, String::from_utf8(value)) {
@@ -884,6 +943,7 @@ impl Bridge {
                 .event(&self.ctx, &credential, Some(&AuthDecision::Reject));
             self.pump.push(e);
         }
+        left_out
     }
 
     /// The calls with their passwords cut (`read`: the arguments one was read from); whether
@@ -965,13 +1025,18 @@ impl Bridge {
                 .collect();
             d.extra.insert("facts".into(), Value::Array(facts));
         }
+        self.mark_unanswered(&mut d);
         let mut e = self.ctx.emitter.transaction_event(Payload::Database(d));
+        // Nothing was sent for a request that was not answered.
         let basis = match answer.source {
-            ResponseSource::Miss | ResponseSource::Degraded => Basis::Degraded,
-            ResponseSource::Real => Basis::Twin,
-            ResponseSource::Exact => self.basis,
+            ResponseSource::Miss | ResponseSource::Degraded => Some(Basis::Degraded),
+            ResponseSource::Real => Some(Basis::Twin),
+            ResponseSource::Exact => Some(self.basis),
+            ResponseSource::Unanswered => None,
         };
-        annotate_response(&mut e, basis, answer.rule.as_deref());
+        if let Some(basis) = basis {
+            annotate_response(&mut e, basis, answer.rule.as_deref());
+        }
         crate::metrics::Metrics::inc(&self.ctx.metrics.requests);
         self.ctx.metrics.decoy(
             &self.ctx.conn.decoy_id,
@@ -1008,15 +1073,19 @@ impl Bridge {
         }
         let ctx = self.ctx.clone();
         let guard = self.guard.clone();
+        // A statement that writes a password, or holds one of the decoy's, is marked.
+        let holds =
+            !written.secrets().is_empty() || self.guard.auth().contains_password(text.as_bytes());
         let request = HostRequest {
             via: via.to_owned(),
             written,
             facts: host,
             targets,
             answer: answer.clone(),
+            holds,
         };
         self.pump.store(
-            body_meta("tds-statement", "application/sql"),
+            body_meta(&access::label("tds-statement", holds), "application/sql"),
             text.into_bytes(),
             Box::new(move |stored: Option<StoredObject>| {
                 host_events(&ctx, &guard, &request, stored.as_ref())
@@ -1025,7 +1094,32 @@ impl Bridge {
     }
 }
 
+/// The reference of a stored object, saying so when it holds a credential.
+fn marked_object(stored: &StoredObject, holds: bool) -> Value {
+    let mut object = serde_json::to_value(stored.object_ref()).unwrap_or(Value::Null);
+    if holds && let Some(o) = object.as_object_mut() {
+        o.insert("access".into(), "credential".into());
+    }
+    object
+}
+
 /// Says in the event that a password was cut from it, and which kind.
+fn mark_left_out(d: &mut DatabaseDetail, left_out: usize, written: &Written) {
+    // Those without a credential event are not cut: they stay in the statement.
+    if left_out > 0 {
+        d.extra
+            .insert("passwords_not_reported".into(), json!(left_out));
+    }
+    // There were more than were even counted.
+    if written.holds_more() {
+        d.extra.insert("passwords_uncounted".into(), json!(true));
+    }
+    // It holds what no credential event does.
+    if left_out > 0 || written.holds_more() {
+        d.extra.insert("access".into(), json!("credential"));
+    }
+}
+
 fn mark_redacted(d: &mut DatabaseDetail, honey: bool, wrote: bool) {
     let what = if honey {
         "account_password"
@@ -1045,6 +1139,8 @@ struct HostRequest {
     facts: Vec<Fact>,
     targets: Vec<Target>,
     answer: AnswerInfo,
+    /// The stored statement holds a credential.
+    holds: bool,
 }
 
 fn host_events(
@@ -1059,9 +1155,10 @@ fn host_events(
         facts,
         targets,
         answer,
+        holds,
     } = request;
     let mut out = Vec::new();
-    let object = stored.map(|s| serde_json::to_value(s.object_ref()).unwrap_or(Value::Null));
+    let object = stored.map(|s| marked_object(s, *holds));
     let reported = ctx.emitter.reported();
     let categories: Vec<String> = facts.iter().map(|f| label(&f.category, "")).collect();
     for f in facts {

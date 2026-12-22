@@ -181,6 +181,7 @@ pub mod status {
     pub const BAD_NETWORK_NAME: u32 = 0xC000_00CC;
     pub const NAME_NOT_FOUND: u32 = 0xC000_0034;
     pub const DISK_FULL: u32 = 0xC000_007F;
+    pub const SHARING_VIOLATION: u32 = 0xC000_0043;
 }
 
 pub const FSCTL_PIPE_TRANSCEIVE: u32 = 0x0011_C017;
@@ -194,6 +195,7 @@ pub const DIRECTORY_FILE: u32 = 0x0000_0001;
 pub const NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 pub const FILE_OPEN: u32 = 1;
 pub const FILE_CREATE: u32 = 2;
+pub const FILE_OPEN_IF: u32 = 3;
 
 pub fn le16(b: &[u8], o: usize) -> u16 {
     match b.get(o..o + 2) {

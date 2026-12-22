@@ -1,0 +1,6742 @@
+{
+  "schema": "rsh-lab/capture@1",
+  "capture_id": "nginx-1.28.3-A-immediate-20261222T205934Z-9225",
+  "created_at": "2026-12-22T20:59:34Z",
+  "tool": "rsh-lab 0.1.0",
+  "condition": {
+    "kind": "immediate",
+    "label": "immediate"
+  },
+  "target": {
+    "ref": "nginx-1.28.3",
+    "variant": "A",
+    "description": "nginx 1.28.3, persona northwind (www.northwind-trading.example)",
+    "product": {
+      "alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "config": "image nginx.conf + lab/refs/nginx-1.28.3/conf/default.conf.template (server_tokens on, http2 on 443, autoindex on /downloads/)",
+      "deployment": {
+        "certificate_file": "lab/out/certs/northwind/www/cert.pem",
+        "compose": "lab/refs/nginx-1.28.3/compose.yaml",
+        "content_dir": "lab/refs/_shared/personas/northwind/site",
+        "internal_http": "web-a:80",
+        "internal_https": "web-a:443",
+        "network": "rshlab-nginx-1-28-3_lab",
+        "published_via": "socat gateway; the server sees every client as the gateway address",
+        "restart": [
+          "docker",
+          "restart",
+          "rshlab-nginx-1-28-3-web-a-1"
+        ],
+        "restart_settle_ms": 3000,
+        "service": "web-a"
+      },
+      "image": "nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236",
+      "name": "nginx",
+      "os": "Alpine Linux 3.23.3, container",
+      "server_header": "nginx/1.28.3",
+      "tls_library": "OpenSSL 3.5.5",
+      "version": "1.28.3",
+      "version_env": "NGINX_VERSION"
+    },
+    "host": "www.northwind-trading.example",
+    "services": {
+      "http": {
+        "host": "127.0.0.1",
+        "port": 18020
+      },
+      "https": {
+        "host": "127.0.0.1",
+        "port": 18021,
+        "sni": "www.northwind-trading.example"
+      }
+    },
+    "facts": {
+      "addresses.client_seen_by_server": [
+        "10.231.2.2"
+      ],
+      "addresses.server": [
+        "10.231.2.10"
+      ],
+      "admin_email": [
+        "webmaster@northwind-trading.example"
+      ],
+      "city": [
+        "London"
+      ],
+      "content_mtime.apache_autoindex": [
+        "2026-03-14 09:26"
+      ],
+      "content_mtime.epoch": [
+        "1773480413"
+      ],
+      "content_mtime.epoch_hex": [
+        "69b529dd"
+      ],
+      "content_mtime.epoch_us_hex": [
+        "64cf896087140"
+      ],
+      "content_mtime.http_date": [
+        "Sat, 14 Mar 2026 09:26:53 GMT"
+      ],
+      "content_mtime.iso": [
+        "2026-03-14T09:26:53Z"
+      ],
+      "content_mtime.nginx_autoindex": [
+        "14-Mar-2026 09:26"
+      ],
+      "domain": [
+        "northwind-trading.example"
+      ],
+      "fqdn": [
+        "nwt-web01.northwind-trading.example"
+      ],
+      "hostname": [
+        "nwt-web01"
+      ],
+      "organisation": [
+        "Northwind Trading Ltd"
+      ],
+      "phone": [
+        "+44 20 7946 0321"
+      ],
+      "server_names": [
+        "www.northwind-trading.example",
+        "northwind-trading.example"
+      ],
+      "site_title": [
+        "Northwind Trading"
+      ],
+      "tagline": [
+        "Wholesale coffee, tea and dry goods since 1998"
+      ],
+      "tls.c": [
+        "GB"
+      ],
+      "tls.cn": [
+        "www.northwind-trading.example"
+      ],
+      "tls.l": [
+        "London"
+      ],
+      "tls.o": [
+        "Northwind Trading Ltd"
+      ],
+      "tls.san": [
+        "www.northwind-trading.example",
+        "northwind-trading.example"
+      ]
+    }
+  },
+  "running": {
+    "name": "nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236",
+    "id": "sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236",
+    "repo_digests": [
+      "nginx@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236"
+    ],
+    "version": "1.28.3"
+  },
+  "corpus": {
+    "set": "http-forms",
+    "version": 2,
+    "sha256": "ebb152493a9fab87d96eb5f34041c1444b2e6c46eaf9ddf008ea83bf37a15167"
+  },
+  "reps": 5,
+  "interval_ms": 0,
+  "client": {
+    "tls": {
+      "versions": [],
+      "cipher_suites": [],
+      "alpn": [],
+      "sni": null,
+      "no_sni": false
+    }
+  },
+  "probes": [
+    {
+      "id": "post-absent-cl0-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-cl0-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-cl0-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-cl0-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-cl0-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-cl0-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-cl0-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-cl0-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-nolength-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-nolength-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-nolength-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-nolength-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-nolength-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-nolength-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-nolength-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-nolength-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-large-hit",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-large-miss1",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-large-miss2",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-large-miss3",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-large-hit",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-large-miss1",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-large-miss2",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-large-miss3",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-huge-hit",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-huge-miss1",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-huge-miss2",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-huge-miss3",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-huge-hit",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-huge-miss1",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-huge-miss2",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-huge-miss3",
+      "tags": [
+        "form",
+        "body-not-sent",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-chunked-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-chunked-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-chunked-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-chunked-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-chunked-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-chunked-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-chunked-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-chunked-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-index-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-index-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-index-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-index-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-index-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-index-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-about-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-about-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-about-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-about-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-about-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-about-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-contact-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-contact-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-contact-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-contact-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-contact-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-contact-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-robots-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-robots-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-robots-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-robots-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-robots-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-robots-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-favicon-ico",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-favicon-ico",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-favicon-ico",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-favicon-ico",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-favicon-ico",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-favicon-ico",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-sitemap-xml",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-sitemap-xml",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-sitemap-xml",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-sitemap-xml",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-sitemap-xml",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-sitemap-xml",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-well-known-security-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-well-known-security-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-well-known-security-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-well-known-security-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-well-known-security-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-well-known-security-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-assets-css-site-css",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-assets-css-site-css",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-assets-css-site-css",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-assets-css-site-css",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-assets-css-site-css",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-assets-css-site-css",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-assets-js-site-js",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-assets-js-site-js",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-assets-js-site-js",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-assets-js-site-js",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-assets-js-site-js",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-assets-js-site-js",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-assets-img-logo-svg",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-assets-img-logo-svg",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-assets-img-logo-svg",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-assets-img-logo-svg",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-assets-img-logo-svg",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-assets-img-logo-svg",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-downloads-price-list-2026-csv",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-downloads-price-list-2026-csv",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-downloads-price-list-2026-csv",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-downloads-price-list-2026-csv",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-downloads-price-list-2026-csv",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-downloads-price-list-2026-csv",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-downloads-terms-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-downloads-terms-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-downloads-terms-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-downloads-terms-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-downloads-terms-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-downloads-terms-txt",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-docs-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-docs-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-docs-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-docs-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-docs-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-docs-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-docs-getting-started-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-docs-getting-started-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-docs-getting-started-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-docs-getting-started-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-docs-getting-started-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-docs-getting-started-html",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-downloads",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-downloads",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-downloads",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-downloads",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-downloads",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-downloads",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-downloads-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-downloads-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-downloads-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-downloads-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-downloads-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-downloads-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-downloads-archive-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-downloads-archive-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-downloads-archive-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-downloads-archive-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-downloads-archive-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-downloads-archive-slash",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-expect-continue-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-expect-continue-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-expect-continue-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-expect-continue-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-expect-continue-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-expect-continue-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-expect-continue-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-expect-continue-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-expect-continue-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-expect-continue-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-expect-continue-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-expect-continue-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-expect-continue-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-expect-continue-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-expect-continue-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-expect-continue-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-expect-continue-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-expect-continue-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-expect-continue-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-expect-continue-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-expect-unknown-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-expect-unknown-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-expect-unknown-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-expect-unknown-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-expect-unknown-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-expect-unknown-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-expect-unknown-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-expect-unknown-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-expect-unknown-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-expect-unknown-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-expect-unknown-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-expect-unknown-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-expect-unknown-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-expect-unknown-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-expect-unknown-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-expect-unknown-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-expect-unknown-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-expect-unknown-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-expect-unknown-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-expect-unknown-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-nohost-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-nohost-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-nohost-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-nohost-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-nohost-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-nohost-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-nohost-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-nohost-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-nohost-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-nohost-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-nohost-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-nohost-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-emptyhost-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-emptyhost-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-emptyhost-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-emptyhost-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-emptyhost-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-emptyhost-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-emptyhost-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-emptyhost-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-emptyhost-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-emptyhost-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-emptyhost-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-emptyhost-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-otherhost-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-otherhost-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-otherhost-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-otherhost-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-otherhost-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-otherhost-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-otherhost-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-otherhost-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-otherhost-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-otherhost-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-otherhost-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-otherhost-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-iphost-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-iphost-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-iphost-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-iphost-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-iphost-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-iphost-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-iphost-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-iphost-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-iphost-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-iphost-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-iphost-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-iphost-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-nohost-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-nohost-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-nohost-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-nohost-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-iphost-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-iphost-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-iphost-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-iphost-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-nohost-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-nohost-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-nohost-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-nohost-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-nohost-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-nohost-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-nohost-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-nohost-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-10-nohost-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-10-nohost-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-10-nohost-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-10-nohost-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-10-nohost-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-10-nohost-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-10-nohost-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-10-nohost-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-11-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-11-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-11-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-11-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-11-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-11-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-11-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-11-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-11-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-11-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-11-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-11-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-10-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-10-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-10-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-10-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-10-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-10-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-11-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-11-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-11-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-11-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-11-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-11-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-11-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-11-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-11-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-11-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-11-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-11-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-10-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-10-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-10-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-10-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-10-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-10-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-11-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-11-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-11-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-11-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-11-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-11-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-10-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-10-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-10-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-10-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-10-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-10-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-11-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-11-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-11-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-11-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-11-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-11-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-10-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-10-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-10-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-10-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-10-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-10-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-11-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-11-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-11-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-11-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-11-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-11-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-10-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-10-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-10-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-10-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-10-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-absent-10-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-11-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-11-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-11-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-11-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-11-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-11-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-10-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-10-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-10-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-10-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-10-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-close-10-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-ka-11-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-ka-11-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-ka-11-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-ka-11-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-ka-11-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-ka-11-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-ka-10-hit",
+      "tags": [
+        "form",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-ka-10-miss1",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-ka-10-miss2",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-ka-10-miss3",
+      "tags": [
+        "form",
+        "class:notfound"
+      ],
+      "route_class": "notfound",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-ka-10-dir",
+      "tags": [
+        "form",
+        "class:dir-redirect"
+      ],
+      "route_class": "dir-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-ka-10-err",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-11-err2",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-11-err3",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-err2",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-err3",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-11-err2",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-11-err3",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-10-err2",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-10-err3",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-11-err2",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-11-err3",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-err2",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-err3",
+      "tags": [
+        "form",
+        "class:bad-uri"
+      ],
+      "route_class": "bad-uri",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-root-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-root-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-root-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-root-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-root-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-root-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-root-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-docs-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-docs-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-docs-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-docs-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-docs-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-docs-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-docs-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-index-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-index-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-index-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-index-html-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-index-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-index-html-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-index-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-about-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-about-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-about-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-about-html-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-about-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-about-html-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-about-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-contact-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-contact-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-contact-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-contact-html-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-contact-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-contact-html-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-contact-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-robots-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-robots-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-robots-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-robots-txt-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-robots-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-robots-txt-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-robots-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-favicon-ico-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-favicon-ico-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-favicon-ico-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-favicon-ico-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-favicon-ico-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-favicon-ico-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-favicon-ico-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-sitemap-xml-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-sitemap-xml-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-sitemap-xml-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-sitemap-xml-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-sitemap-xml-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-sitemap-xml-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-sitemap-xml-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-well-known-security-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-well-known-security-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-well-known-security-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-well-known-security-txt-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-well-known-security-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-well-known-security-txt-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-well-known-security-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-assets-css-site-css-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-assets-css-site-css-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-assets-css-site-css-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-assets-css-site-css-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-assets-css-site-css-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-assets-css-site-css-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-assets-css-site-css-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-assets-js-site-js-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-assets-js-site-js-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-assets-js-site-js-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-assets-js-site-js-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-assets-js-site-js-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-assets-js-site-js-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-assets-js-site-js-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-assets-img-logo-svg-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-assets-img-logo-svg-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-assets-img-logo-svg-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-assets-img-logo-svg-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-assets-img-logo-svg-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-assets-img-logo-svg-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-assets-img-logo-svg-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-downloads-price-list-2026-csv-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-downloads-price-list-2026-csv-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-downloads-price-list-2026-csv-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-downloads-price-list-2026-csv-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-downloads-price-list-2026-csv-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-downloads-price-list-2026-csv-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-downloads-price-list-2026-csv-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-downloads-terms-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-downloads-terms-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-downloads-terms-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-downloads-terms-txt-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-downloads-terms-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-downloads-terms-txt-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-downloads-terms-txt-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-docs-getting-started-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-docs-getting-started-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-docs-getting-started-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-docs-getting-started-html-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-docs-getting-started-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-docs-getting-started-html-query-word",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-ka-docs-getting-started-html-query-pair",
+      "tags": [
+        "form",
+        "class:static"
+      ],
+      "route_class": "static",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-spelled-encoded-letter",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-spelled-encoded-letter",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-spelled-encoded-dot",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-spelled-encoded-dot",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-spelled-upper",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-spelled-upper",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-spelled-capital",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-spelled-capital",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-spelled-dot-segment",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-spelled-dot-segment",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-spelled-double-slash",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-spelled-double-slash",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-spelled-dot-dot",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-spelled-dot-dot",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-spelled-encoded-dots",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-spelled-encoded-dots",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-spelled-encoded-slash",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-spelled-encoded-slash",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-spelled-inner-slashes",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-spelled-inner-slashes",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-spelled-directory-query",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-spelled-directory-query",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-spelled-absolute",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-spelled-absolute",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-spelled-absolute-root",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-spelled-absolute-root",
+      "tags": [
+        "form",
+        "class:normalise"
+      ],
+      "route_class": "normalise",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    }
+  ],
+  "skipped": [],
+  "runs": 2525
+}

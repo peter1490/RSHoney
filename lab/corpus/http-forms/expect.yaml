@@ -2,7 +2,7 @@
 # (python3 lab/tools/gen-corpus.py); hand edits are overwritten.
 # Set http-forms, file expect.yaml: Expect: 100-continue and an expectation no server knows.
 set: http-forms
-version: 1
+version: 2
 description: "Expect: 100-continue and an expectation no server knows"
 defaults: { transport: "tcp", service: "http" }
 probes:

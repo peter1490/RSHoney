@@ -57,13 +57,15 @@ pub struct FormSpec {
     /// Version token, as sent.
     #[serde(with = "crate::lit::bytes_serde")]
     pub version: Bytes,
-    /// Tokens of every `Connection` header, lower case, sorted, joined by `,`. Absent: the
-    /// request has no such header.
+    /// What the `Connection` headers ask of the connection: `close` when one of their tokens
+    /// says so, else `keep-alive` when one does, else absent (no such header, or only other
+    /// options). A header naming `te` beside `keep-alive` is the same form as `keep-alive`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
     #[serde(default)]
     pub host: HostForm,
-    /// Like `connection`, for `Expect`.
+    /// Tokens of every `Expect` header, lower case, sorted, joined by `,`. Absent: the request
+    /// has no such header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<String>,
     #[serde(default)]
@@ -120,6 +122,20 @@ fn tokens(headers: &[(Bytes, Bytes)], name: &str) -> Option<String> {
     all.sort();
     all.dedup();
     seen.then(|| all.join(","))
+}
+
+/// The persistence the `Connection` tokens ask for (RFC 9110 §7.6.1): `close` wins over
+/// `keep-alive`, and every other option says nothing about it.
+fn persistence(tokens: Option<String>) -> Option<String> {
+    let all = tokens?;
+    // Too long to be read: of no captured form.
+    if all == "\0" {
+        return Some(all);
+    }
+    ["close", "keep-alive"]
+        .into_iter()
+        .find(|want| all.split(',').any(|t| t == *want))
+        .map(str::to_owned)
 }
 
 fn port(p: &[u8]) -> bool {
@@ -197,7 +213,7 @@ impl RequestShape {
             (Some(_), Some(_)) => HostForm::Repeated,
         };
         Self {
-            connection: tokens(headers, "connection"),
+            connection: persistence(tokens(headers, "connection")),
             host,
             expect: tokens(headers, "expect"),
             body: declared(headers),
@@ -305,14 +321,30 @@ mod tests {
             b"HTTP/1.0",
             &RequestShape::of(&headers(&[("Host", "a.test")]))
         ));
-        // Token order, case and repetition do not matter.
-        let close = form(&[("Connection", "TE, Keep-Alive")]);
-        assert_eq!(close.connection.as_deref(), Some("keep-alive,te"));
-        assert!(holds(
-            &close,
-            &[("connection", "keep-alive"), ("Connection", "te")]
+        // Only what is asked of the connection is part of the form: order, case, repetition
+        // and other options do not matter.
+        let kept = form(&[("Host", "a.test"), ("Connection", "TE, Keep-Alive")]);
+        assert_eq!(kept.connection.as_deref(), Some("keep-alive"));
+        for same in [
+            &[("Host", "a.test"), ("connection", "keep-alive")][..],
+            &[
+                ("Host", "a.test"),
+                ("Connection", "keep-alive"),
+                ("Connection", "te"),
+            ],
+        ] {
+            assert!(holds(&kept, same), "{same:?}");
+        }
+        assert!(!holds(&kept, &[("Host", "a.test")]));
+        assert!(!holds(
+            &kept,
+            &[("Host", "a.test"), ("Connection", "keep-alive, close")]
         ));
-        assert!(!holds(&close, &[("Connection", "keep-alive")]));
+        let plain = form(&[("Host", "a.test")]);
+        assert!(holds(
+            &plain,
+            &[("Host", "a.test"), ("Connection", "upgrade")]
+        ));
     }
 
     #[test]

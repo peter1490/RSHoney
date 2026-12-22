@@ -42,7 +42,7 @@ use crate::{PgSummary, SERVICE};
 
 const D: Dialect = Dialect::POSTGRES;
 /// Most passwords reported from one query. Only what is reported is cut out of its events.
-const MAX_STATEMENT_SECRETS: usize = 32;
+const MAX_STATEMENT_SECRETS: usize = 256;
 
 /// A statement as events show it.
 struct Shown {
@@ -122,7 +122,24 @@ enum Wait {
     Command,
 }
 
+/// The client takes no more replies: what it had sent is still read and recorded.
+struct Gone {
+    /// What it was lost to.
+    end: EndReason,
+    /// Nothing is read after this.
+    until: Instant,
+    /// Bytes still read at most.
+    left: u64,
+    /// The `Unanswered` event was sent.
+    announced: bool,
+}
+
 pub(crate) struct Session {
+    gone: Option<Gone>,
+    /// A startup message was read: what follows can be read as commands.
+    responded: bool,
+    /// `COPY` data sent by a client that is gone, kept as one upload.
+    unserved_copy: Vec<u8>,
     io: Option<BoxedIo>,
     rbuf: BytesMut,
     out: Out,
@@ -141,6 +158,10 @@ pub(crate) struct Session {
     pid: u32,
     secret: Vec<u8>,
     prepared: HashMap<Vec<u8>, Prepared>,
+    /// Statements a client that is gone parsed and has not executed, by address, with the
+    /// order they came in: an `Execute` records its statement, the end records the others.
+    unexecuted: HashMap<usize, (usize, Arc<Statement>)>,
+    parsed_unserved: usize,
     portals: HashMap<Vec<u8>, Portal>,
     ignore_till_sync: bool,
     /// The passwords credential events reported: the only ones cut out of other events.
@@ -211,6 +232,8 @@ impl Session {
             pid: 0,
             secret: Vec::new(),
             prepared: HashMap::new(),
+            unexecuted: HashMap::new(),
+            parsed_unserved: 0,
             portals: HashMap::new(),
             ignore_till_sync: false,
             passwords: secrets::Reported::default(),
@@ -225,6 +248,9 @@ impl Session {
             copy_table: String::new(),
             copy_csv: false,
             cursors: HashMap::new(),
+            gone: None,
+            responded: false,
+            unserved_copy: Vec::new(),
             binary_result: false,
             cancel_pending: false,
             tx: TxChanges::default(),
@@ -255,6 +281,23 @@ impl Session {
     }
 
     fn emit(&mut self, kind: PgEventKind) {
+        // The first record of something sent by a client that is gone says so first.
+        let sent = matches!(
+            kind,
+            PgEventKind::Statement { .. }
+                | PgEventKind::Credential { .. }
+                | PgEventKind::Bound { .. }
+                | PgEventKind::FunctionCall { .. }
+                | PgEventKind::UploadStart { .. }
+        );
+        if sent
+            && let Some(g) = &mut self.gone
+            && !std::mem::replace(&mut g.announced, true)
+        {
+            let reason = g.end.clone();
+            let ev = self.event(PgEventKind::Unanswered { reason });
+            self.handler.on_event(&self.conn, &ev);
+        }
         let ev = self.event(kind);
         self.handler.on_event(&self.conn, &ev);
     }
@@ -274,11 +317,16 @@ impl Session {
         u64::from_le_bytes(rsh_base::random_array::<8>(self.env.as_ref()))
     }
 
+    /// Writes what is queued. A failed write does not end the session here: the client is then
+    /// gone, and what it had sent is still recorded.
     async fn flush(&mut self) -> Flow {
         if self.out.buf.is_empty() {
             return Ok(());
         }
         let data = self.out.buf.split().freeze();
+        if self.gone.is_some() {
+            return Ok(());
+        }
         let Some(io) = self.io.as_mut() else {
             return Ok(());
         };
@@ -291,15 +339,30 @@ impl Session {
         match res {
             Ok(Ok(())) => {
                 self.stats.bytes_out = self.stats.bytes_out.saturating_add(data.len() as u64);
-                Ok(())
             }
-            Ok(Err(e)) => Err(EndReason::Io {
+            Ok(Err(e)) => self.lose(EndReason::Io {
                 error: e.to_string(),
             }),
-            Err(_) => Err(EndReason::Timeout {
+            Err(_) => self.lose(EndReason::Timeout {
                 state: "session".into(),
             }),
         }
+        Ok(())
+    }
+
+    /// The client is gone for `end`: from now on nothing is written or run, and reading stops
+    /// after the grace of the persona.
+    fn lose(&mut self, end: EndReason) {
+        if self.gone.is_some() {
+            return;
+        }
+        let l = &self.persona.limits;
+        self.gone = Some(Gone {
+            end,
+            until: Instant::now() + Duration::from_millis(l.close_grace_ms),
+            left: l.close_grace_bytes,
+            announced: false,
+        });
     }
 
     async fn sleep_ms(ms: u64) {
@@ -356,7 +419,15 @@ impl Session {
     /// Reads until at least `n` bytes are buffered.
     async fn fill(&mut self, n: usize, wait: Wait) -> Flow {
         while self.rbuf.len() < n {
-            let (deadline, state) = self.deadline(wait);
+            let (deadline, state) = match &self.gone {
+                Some(g) => {
+                    if g.left == 0 || Instant::now() >= g.until {
+                        return Err(EndReason::ClientClosed);
+                    }
+                    (g.until, "gone")
+                }
+                None => self.deadline(wait),
+            };
             let handler = self.handler.clone();
             let shutdown = handler.shutdown_signal();
             let Some(io) = self.io.as_mut() else {
@@ -376,10 +447,14 @@ impl Session {
                 }
             };
             match res {
+                None if state == "gone" => return Err(EndReason::ClientClosed),
                 None => return Err(self.on_timeout(state).await),
                 Some(Ok(0)) => return Err(EndReason::ClientClosed),
                 Some(Ok(k)) => {
                     self.stats.bytes_in = self.stats.bytes_in.saturating_add(k as u64);
+                    if let Some(g) = &mut self.gone {
+                        g.left = g.left.saturating_sub(k as u64);
+                    }
                     self.stats.peak_buffered = self.stats.peak_buffered.max(self.rbuf.len());
                     if self.stats.bytes_in > self.persona.limits.max_input_bytes {
                         return Err(EndReason::InputLimit);
@@ -603,6 +678,10 @@ impl Session {
             Err(r) => r,
         };
         let _ = self.flush().await;
+        self.record_rest(&reason).await;
+        self.record_unexecuted();
+        // What the client was lost to, not how reading it ended.
+        let reason = self.gone.as_ref().map_or(reason, |g| g.end.clone());
         if let Some(io) = self.io.as_mut() {
             let _ = tokio::time::timeout(Duration::from_millis(100), io.shutdown()).await;
         }
@@ -898,6 +977,7 @@ impl Session {
         params: Vec<(Vec<u8>, Vec<u8>)>,
         raw: Vec<u8>,
     ) -> Flow {
+        self.responded = true;
         let persona = self.persona.clone();
         self.startup_params = params
             .iter()
@@ -1183,6 +1263,14 @@ impl Session {
     /// Reads one authentication message. Anything but `p` is a protocol violation, reported
     /// with the SASL or password variant of the error.
     async fn read_auth(&mut self, sasl: bool) -> Flow<Vec<u8>> {
+        if self.gone.is_some() {
+            // No reply to this round can come: another message is a command sent behind the
+            // login, not the answer.
+            self.fill(1, Wait::Auth).await?;
+            if self.rbuf.first() != Some(&b'p') {
+                return Err(EndReason::ClientClosed);
+            }
+        }
         let (tag, body) = self.read_message(Wait::Auth).await?;
         if tag != b'p' {
             self.anomaly(AnomalyKind::UnexpectedMessage {
@@ -1823,142 +1911,173 @@ impl Session {
     async fn command_loop(&mut self) -> Flow<EndReason> {
         loop {
             let (tag, body) = self.read_message(Wait::Command).await?;
-            if self.ignore_till_sync && !matches!(tag, b'S' | b'X') {
-                self.report_skipped(tag, &body);
-                continue;
-            }
-            let max_fields = self.persona.limits.max_fields;
-            let msg = match parse_frontend(tag, &body, max_fields) {
-                Ok(m) => m,
-                Err(e) => {
-                    self.anomaly(AnomalyKind::Malformed { tag, error: e });
-                    let key = match e {
-                        CodecError::InsufficientData => self.pick(&[
-                            "insufficient_data",
-                            "invalid_message_format",
-                            "protocol_violation",
-                        ]),
-                        CodecError::InvalidString => self.pick(&[
-                            "invalid_string",
-                            "invalid_message_format",
-                            "protocol_violation",
-                        ]),
-                        _ => self.pick(&["invalid_message_format", "protocol_violation"]),
-                    };
-                    let fatal = self.put_error(key, &[]);
-                    if fatal {
-                        let _ = self.flush().await;
-                        return Ok(EndReason::FatalError { error: key.into() });
+            // For a client that is gone only the end of the input ends the reading: there is
+            // nobody left to close on.
+            match self.one_message(tag, body).await {
+                Ok(None) => {}
+                Ok(Some(reason)) | Err(reason) => {
+                    if self.gone.is_none() {
+                        return Ok(reason);
                     }
-                    if matches!(tag, b'P' | b'B' | b'D' | b'E' | b'C' | b'H') {
-                        self.ignore_till_sync = true;
-                        self.flush().await?;
-                    } else {
-                        self.ready().await?;
-                    }
-                    continue;
-                }
-            };
-            if self.state.connection != ConnectionKind::Normal
-                && let Some(rc) = &self.persona.startup.replication
-            {
-                let key = match tag {
-                    b'P' | b'B' | b'D' | b'E' | b'C' => rc.extended_query_error.clone(),
-                    b'F' => rc.function_call_error.clone(),
-                    _ => None,
-                };
-                if let Some(k) = key {
-                    self.anomaly(AnomalyKind::UnexpectedMessage {
-                        tag,
-                        state: "replication".into(),
-                    });
-                    let fatal = self.put_error(&k, &[]);
-                    self.on_error();
-                    if fatal {
-                        let _ = self.flush().await;
-                        return Ok(EndReason::FatalError { error: k });
-                    }
-                    if tag == b'F' {
-                        self.ready().await?;
-                    } else {
-                        self.ignore_till_sync = true;
-                        self.flush().await?;
-                    }
-                    continue;
-                }
-            }
-            match msg {
-                Frontend::Query(q) => {
-                    self.simple_query(q).await?;
-                    self.ready().await?;
-                }
-                Frontend::Sync => {
-                    self.ignore_till_sync = false;
-                    self.ready().await?;
-                }
-                Frontend::Flush => self.flush().await?,
-                Frontend::Terminate => return Ok(EndReason::Terminate),
-                Frontend::Parse {
-                    name,
-                    query,
-                    param_types,
-                } => self.parse(name, query, param_types).await?,
-                Frontend::Bind {
-                    portal,
-                    statement,
-                    param_formats,
-                    params,
-                    result_formats,
-                } => {
-                    self.bind(portal, statement, param_formats, params, result_formats)
-                        .await?
-                }
-                Frontend::Describe { kind, name } => self.describe(kind, name).await?,
-                Frontend::Execute { portal, max_rows } => self.execute(portal, max_rows).await?,
-                Frontend::Close { kind, name } => {
-                    if kind == b'S' {
-                        if let Some(p) = self.prepared.remove(&name) {
-                            drop(p);
-                        }
-                        self.state
-                            .prepared
-                            .remove(&String::from_utf8_lossy(&name).into_owned());
-                    } else {
-                        let sname = String::from_utf8_lossy(&name).into_owned();
-                        if self.portals.remove(&name).is_some() {
-                            self.state.portals.remove(&sname);
-                        } else if self.cursors.remove(&sname).is_some() {
-                            // A cursor is a portal too.
-                            self.state.cursors.remove(&sname);
-                        }
-                    }
-                    self.out.empty(b'3');
-                }
-                Frontend::FunctionCall {
-                    oid,
-                    arg_formats,
-                    args,
-                    result_format: _,
-                } => {
-                    self.function_call(oid, arg_formats, args).await?;
-                    self.ready().await?;
-                }
-                Frontend::CopyData(_) | Frontend::CopyDone | Frontend::CopyFail(_) => {
-                    self.anomaly(AnomalyKind::CopyMessageOutsideCopy);
-                }
-                Frontend::AuthData(_) | Frontend::Unknown { .. } => {
-                    self.anomaly(AnomalyKind::UnexpectedMessage {
-                        tag,
-                        state: "ready".into(),
-                    });
-                    self.put_error("protocol_violation", &[("type", tag.to_string())]);
-                    let _ = self.flush().await;
-                    return Ok(EndReason::FatalError {
-                        error: "protocol_violation".into(),
-                    });
                 }
             }
         }
+    }
+
+    /// Serves one message; `Some`: the session ends.
+    async fn one_message(&mut self, tag: u8, body: Vec<u8>) -> Flow<Option<EndReason>> {
+        if self.gone.is_some() {
+            // Nothing is skipped: every message is recorded.
+            self.ignore_till_sync = false;
+            match tag {
+                b'd' => {
+                    self.unserved_copy.extend_from_slice(&body);
+                    return Ok(None);
+                }
+                b'c' | b'f' => {
+                    self.end_unserved_copy().await;
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+        if self.ignore_till_sync && !matches!(tag, b'S' | b'X') {
+            self.report_skipped(tag, &body);
+            return Ok(None);
+        }
+        let max_fields = self.persona.limits.max_fields;
+        let msg = match parse_frontend(tag, &body, max_fields) {
+            Ok(m) => m,
+            Err(e) => {
+                self.anomaly(AnomalyKind::Malformed { tag, error: e });
+                let key = match e {
+                    CodecError::InsufficientData => self.pick(&[
+                        "insufficient_data",
+                        "invalid_message_format",
+                        "protocol_violation",
+                    ]),
+                    CodecError::InvalidString => self.pick(&[
+                        "invalid_string",
+                        "invalid_message_format",
+                        "protocol_violation",
+                    ]),
+                    _ => self.pick(&["invalid_message_format", "protocol_violation"]),
+                };
+                let fatal = self.put_error(key, &[]);
+                if fatal {
+                    let _ = self.flush().await;
+                    return Ok(Some(EndReason::FatalError { error: key.into() }));
+                }
+                if matches!(tag, b'P' | b'B' | b'D' | b'E' | b'C' | b'H') {
+                    self.ignore_till_sync = true;
+                    self.flush().await?;
+                } else {
+                    self.ready().await?;
+                }
+                return Ok(None);
+            }
+        };
+        if self.state.connection != ConnectionKind::Normal
+            && let Some(rc) = &self.persona.startup.replication
+        {
+            let key = match tag {
+                b'P' | b'B' | b'D' | b'E' | b'C' => rc.extended_query_error.clone(),
+                b'F' => rc.function_call_error.clone(),
+                _ => None,
+            };
+            if let Some(k) = key {
+                self.anomaly(AnomalyKind::UnexpectedMessage {
+                    tag,
+                    state: "replication".into(),
+                });
+                let fatal = self.put_error(&k, &[]);
+                self.on_error();
+                if fatal {
+                    let _ = self.flush().await;
+                    return Ok(Some(EndReason::FatalError { error: k }));
+                }
+                if tag == b'F' {
+                    self.ready().await?;
+                } else {
+                    self.ignore_till_sync = true;
+                    self.flush().await?;
+                }
+                return Ok(None);
+            }
+        }
+        match msg {
+            Frontend::Query(q) => {
+                self.simple_query(q).await?;
+                self.ready().await?;
+            }
+            Frontend::Sync => {
+                self.ignore_till_sync = false;
+                self.ready().await?;
+            }
+            Frontend::Flush => self.flush().await?,
+            Frontend::Terminate => return Ok(Some(EndReason::Terminate)),
+            Frontend::Parse {
+                name,
+                query,
+                param_types,
+            } => self.parse(name, query, param_types).await?,
+            Frontend::Bind {
+                portal,
+                statement,
+                param_formats,
+                params,
+                result_formats,
+            } => {
+                self.bind(portal, statement, param_formats, params, result_formats)
+                    .await?
+            }
+            Frontend::Describe { kind, name } => self.describe(kind, name).await?,
+            Frontend::Execute { portal, max_rows } => self.execute(portal, max_rows).await?,
+            Frontend::Close { kind, name } => {
+                if kind == b'S' {
+                    if let Some(p) = self.prepared.remove(&name) {
+                        drop(p);
+                    }
+                    self.state
+                        .prepared
+                        .remove(&String::from_utf8_lossy(&name).into_owned());
+                } else {
+                    let sname = String::from_utf8_lossy(&name).into_owned();
+                    if self.portals.remove(&name).is_some() {
+                        self.state.portals.remove(&sname);
+                    } else if self.cursors.remove(&sname).is_some() {
+                        // A cursor is a portal too.
+                        self.state.cursors.remove(&sname);
+                    }
+                }
+                self.out.empty(b'3');
+            }
+            Frontend::FunctionCall {
+                oid,
+                arg_formats,
+                args,
+                result_format: _,
+            } => {
+                self.function_call(oid, arg_formats, args).await?;
+                self.ready().await?;
+            }
+            Frontend::CopyData(_) | Frontend::CopyDone | Frontend::CopyFail(_) => {
+                self.anomaly(AnomalyKind::CopyMessageOutsideCopy);
+            }
+            Frontend::AuthData(_) | Frontend::Unknown { .. } => {
+                self.anomaly(AnomalyKind::UnexpectedMessage {
+                    tag,
+                    state: "ready".into(),
+                });
+                self.put_error("protocol_violation", &[("type", tag.to_string())]);
+                let _ = self.flush().await;
+                return Ok(Some(EndReason::FatalError {
+                    error: "protocol_violation".into(),
+                }));
+            }
+        }
+
+        Ok(None)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2002,13 +2121,17 @@ impl Session {
     /// Reports the passwords written in a query's text.
     fn report_secrets(&mut self, text: &[u8]) {
         let found = self.secrets_in(text);
-        for s in found
-            .secrets
-            .iter()
-            .filter(|s| s.is_written())
-            .take(MAX_STATEMENT_SECRETS)
-        {
+        let written = found.secrets.iter().filter(|s| s.is_written());
+        for s in written.clone().take(MAX_STATEMENT_SECRETS) {
             self.report_secret(s, &s.value);
+        }
+        self.not_reported(written.count().saturating_sub(MAX_STATEMENT_SECRETS));
+    }
+
+    fn not_reported(&mut self, count: usize) {
+        if count > 0 {
+            let count = u32::try_from(count).unwrap_or(u32::MAX);
+            self.anomaly(AnomalyKind::PasswordsNotReported { count });
         }
     }
 
@@ -2049,9 +2172,13 @@ impl Session {
     /// carries are still reported.
     fn report_skipped(&mut self, tag: u8, body: &[u8]) {
         match parse_frontend(tag, body, self.persona.limits.max_fields) {
-            Ok(Frontend::Query(q)) => self.report_secrets(&q),
+            Ok(Frontend::Query(q)) => {
+                self.report_secrets(&q);
+                self.record_not_run(QueryPath::Simple, &q);
+            }
             Ok(Frontend::Parse { name, query, .. }) => {
                 self.report_secrets(&query);
+                self.record_not_run(QueryPath::Parse, &query);
                 self.last_parse = Some((name, query));
             }
             Ok(Frontend::Bind {
@@ -2068,6 +2195,99 @@ impl Session {
             }
             _ => {}
         }
+    }
+
+    /// Each statement of `query`, recorded as received and not run.
+    fn record_not_run(&mut self, path: QueryPath, query: &[u8]) {
+        let toks = tokenize(query, &D, self.persona.limits.max_tokens);
+        let spans = split_statements(query, &toks, &D);
+        for span in spans.into_iter().take(self.persona.limits.max_statements) {
+            let (st, _) = self.statement(query.get(span.text).unwrap_or_default());
+            let c = self.classify(&st);
+            self.record_statement(path, &st, c, StatementOutcome::NotRun);
+        }
+    }
+
+    /// The session is over. What the client had sent behind its startup and the server does
+    /// not serve is recorded: the messages already received, and, when the client is gone,
+    /// those that arrive within the grace.
+    async fn record_rest(&mut self, reason: &EndReason) {
+        if !self.responded {
+            return;
+        }
+        match reason {
+            // The framing is broken, or the connection carries nothing else.
+            EndReason::Oversized
+            | EndReason::InputLimit
+            | EndReason::TlsFailed { .. }
+            | EndReason::CancelRequest => return,
+            EndReason::ClientClosed | EndReason::Io { .. } => self.lose(reason.clone()),
+            // The server ends the session: nothing more is read, so that the close is the
+            // same.
+            _ => {
+                if self.gone.is_none() {
+                    self.gone = Some(Gone {
+                        end: reason.clone(),
+                        until: Instant::now(),
+                        left: 0,
+                        announced: false,
+                    });
+                }
+            }
+        }
+        let _ = self.command_loop().await;
+        self.record_partial();
+        self.end_unserved_copy().await;
+    }
+
+    /// The statements a client that is gone parsed and never executed.
+    fn record_unexecuted(&mut self) {
+        let mut rest: Vec<_> = self.unexecuted.drain().map(|(_, v)| v).collect();
+        rest.sort_unstable_by_key(|(order, _)| *order);
+        for (_, st) in rest {
+            let c = self.classify(&st);
+            self.record_statement(QueryPath::Parse, &st, c, StatementOutcome::NotRun);
+        }
+    }
+
+    /// The message a client that is gone did not finish.
+    fn record_partial(&mut self) {
+        let rest = std::mem::take(&mut self.rbuf);
+        let Some(&tag) = rest.first() else {
+            return;
+        };
+        self.anomaly(AnomalyKind::Malformed {
+            tag,
+            error: CodecError::InsufficientData,
+        });
+        let body = rest.get(5..).unwrap_or_default();
+        let cstring = |b: &[u8]| b.iter().position(|&x| x == 0).unwrap_or(b.len());
+        let (path, text) = match tag {
+            b'Q' => (QueryPath::Simple, body.get(..cstring(body))),
+            b'P' => {
+                let query = body.get(cstring(body) + 1..);
+                (QueryPath::Parse, query.and_then(|q| q.get(..cstring(q))))
+            }
+            b'd' => {
+                self.unserved_copy.extend_from_slice(body);
+                return;
+            }
+            _ => return,
+        };
+        if let Some(text) = text.filter(|t| !t.is_empty()) {
+            self.report_secrets(text);
+            self.record_not_run(path, text);
+        }
+    }
+
+    /// Keeps the `COPY` data of a client that is gone.
+    async fn end_unserved_copy(&mut self) {
+        if self.unserved_copy.is_empty() {
+            return;
+        }
+        let data = std::mem::take(&mut self.unserved_copy);
+        self.upload_bytes(UploadOrigin::CopyIn, None, None, &data)
+            .await;
     }
 
     fn report_secret(&mut self, s: &secrets::Secret, value: &[u8]) {
@@ -2767,7 +2987,7 @@ impl Session {
 
     async fn pace(&mut self) {
         let (lo, hi) = self.persona.pacing.query_ms;
-        if hi == 0 {
+        if hi == 0 || self.gone.is_some() {
             return;
         }
         let span = hi.saturating_sub(lo).saturating_add(1);
@@ -2827,7 +3047,7 @@ impl Session {
             spans.truncate(self.persona.limits.max_statements);
         }
         self.multi_statement = spans.len() > 1;
-        if spans.len() > 1 {
+        if spans.len() > 1 && self.gone.is_none() {
             let (whole, _) = self.statement(&q);
             if let Answer::Results(rs) = self.ask(QueryPath::Simple, &whole, true, None).await {
                 let c = self.classify(&whole);
@@ -2843,6 +3063,9 @@ impl Session {
                 return fatal.map_or(Ok(()), Err);
             }
         }
+        // Set once a statement stops the query: those behind it are recorded, not run.
+        let mut stopped = false;
+        let mut end = None;
         for span in spans {
             let text = q.get(span.text.clone()).unwrap_or_default();
             let (st, partial) = self.statement(text);
@@ -2851,13 +3074,17 @@ impl Session {
             }
             let c = self.classify(&st);
             self.embedded_uploads(&st).await;
+            if stopped || self.gone.is_some() {
+                self.record_statement(QueryPath::Simple, &st, c, StatementOutcome::NotRun);
+                continue;
+            }
             self.pace().await;
             match self.ask(QueryPath::Simple, &st, false, None).await {
                 Answer::Miss => {
                     self.record_miss(QueryPath::Simple, &st, Vec::new());
                     self.record_statement(QueryPath::Simple, &st, c, StatementOutcome::Miss);
                     self.miss_error(Some(&st));
-                    return Ok(());
+                    stopped = true;
                 }
                 Answer::Results(rs) => {
                     let source = rs.first().map(|r| r.source.clone()).unwrap_or_default();
@@ -2869,16 +3096,12 @@ impl Session {
                         c,
                         StatementOutcome::Answered { source, error },
                     );
-                    if let Some(e) = fatal {
-                        return Err(e);
-                    }
-                    if error {
-                        return Ok(());
-                    }
+                    stopped = error || fatal.is_some();
+                    end = fatal;
                 }
             }
         }
-        Ok(())
+        end.map_or(Ok(()), Err)
     }
 
     /// Sends the results of one statement on the simple path. Returns whether one ended in
@@ -3491,6 +3714,10 @@ impl Session {
         // Before anything may refuse it.
         self.report_secrets(&query);
         self.last_parse = Some((name.clone(), query.clone()));
+        if self.gone.is_some() {
+            self.parse_unserved(name, &query, client_types).await;
+            return Ok(());
+        }
         if !name.is_empty() && self.prepared.contains_key(&name) {
             return self.ext_error("prepared_exists", &[("name", sname)]).await;
         }
@@ -3612,6 +3839,43 @@ impl Session {
         );
         self.out.empty(b'1');
         Ok(())
+    }
+
+    /// `Parse` of a client that is gone: recorded, and kept so that the values it binds to it
+    /// can be.
+    async fn parse_unserved(&mut self, name: Vec<u8>, query: &[u8], client_types: Vec<u32>) {
+        let (st, _) = self.statement(query);
+        self.embedded_uploads(&st).await;
+        let st = Arc::new(st);
+        let max = self.persona.limits.max_prepared;
+        // Recorded once: when executed, or at the end. One that cannot be kept for that is
+        // recorded now.
+        if self.prepared.len() < max && self.unexecuted.len() < max {
+            self.parsed_unserved = self.parsed_unserved.saturating_add(1);
+            self.unexecuted
+                .insert(Arc::as_ptr(&st).addr(), (self.parsed_unserved, st.clone()));
+        } else {
+            let c = self.classify(&st);
+            self.record_statement(QueryPath::Parse, &st, c, StatementOutcome::NotRun);
+        }
+        if self.prepared.len() < max {
+            let default = self.persona.protocol.default_param_type;
+            let n = client_types.len().max(st.param_count());
+            let param_types = (0..n)
+                .map(|i| match client_types.get(i).copied() {
+                    Some(t) if t != 0 => t,
+                    _ => default,
+                })
+                .collect();
+            self.prepared.insert(
+                name,
+                Prepared {
+                    stmt: st,
+                    param_types,
+                    columns: None,
+                },
+            );
+        }
     }
 
     async fn bind(
@@ -3756,6 +4020,14 @@ impl Session {
 
     async fn execute(&mut self, portal: Vec<u8>, max_rows: i32) -> Flow {
         let pname = String::from_utf8_lossy(&portal).into_owned();
+        if self.gone.is_some() {
+            if let Some(stmt) = self.portals.get(&portal).map(|p| p.stmt.clone()) {
+                self.unexecuted.remove(&Arc::as_ptr(&stmt).addr());
+                let c = self.classify(&stmt);
+                self.record_statement(QueryPath::Execute, &stmt, c, StatementOutcome::NotRun);
+            }
+            return Ok(());
+        }
         let Some(p) = self.portals.get_mut(&portal) else {
             if self.cursors.contains_key(&pname) {
                 return self.execute_cursor(pname, max_rows).await;
@@ -3897,6 +4169,14 @@ impl Session {
                 )
                 .await;
             }
+        }
+        if self.gone.is_some() {
+            self.emit(PgEventKind::FunctionCall {
+                oid,
+                args: values,
+                answered: false,
+            });
+            return Ok(());
         }
         let h = self.handler.clone();
         let facts = self.persona.facts.clone();

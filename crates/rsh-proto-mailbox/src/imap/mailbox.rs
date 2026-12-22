@@ -2870,6 +2870,12 @@ impl Session {
                 message: Bytes::from(bytes),
             });
         }
+        // A client that could not be told to go on gets nothing stored.
+        if self.stream.lost().is_some() {
+            self.unanswered();
+            self.not_stored(&folder, &received);
+            return Ok(());
+        }
         // A message that did not fit the budget was not kept: then none is stored.
         let outcome = if messages.len() < received.len() {
             Err(StoreError::OverQuota)
@@ -2920,6 +2926,48 @@ impl Session {
             _ if self.has_cap("UIDPLUS") => self.send(&p.append.ok_uidplus, tag, v).await,
             _ => self.send(&p.append.ok, tag, v).await,
         }
+    }
+
+    /// Reads the messages of an APPEND that is not served: the append sink gets them, the
+    /// store does not.
+    pub(super) async fn capture_append(&mut self, s: &AppendStart, tag: &str) -> R {
+        let p = Arc::clone(&self.p);
+        let folder = self
+            .decode_name(&s.mailbox)
+            .unwrap_or_else(|| lossy(&s.mailbox));
+        let mut part = parser::AppendPart {
+            flags: s.flags.clone(),
+            date: s.date.clone(),
+            size: s.size,
+            nonsync: s.nonsync,
+            literal8: s.literal8,
+            utf8: s.utf8,
+        };
+        for _ in 0..p.limits.literals_per_command.max(1) {
+            if part.size > p.limits.append_max {
+                self.anomaly(
+                    AnomalyKind::OversizedLiteral,
+                    format!("APPEND of {} bytes", part.size),
+                    None,
+                );
+                return self.drain(part.size).await;
+            }
+            let (_, sha256, got) = self.receive_append(&folder, &part, tag, 0).await?;
+            self.event(Self::appended_event(&folder, &part, got, &sha256, false));
+            let secs = self.command_secs();
+            let rest = self
+                .read_line_timed(p.limits.line_max, secs, "append")
+                .await?;
+            let mut tail: &[u8] = &rest.content;
+            if part.utf8 {
+                tail = tail.strip_prefix(b")").unwrap_or(tail);
+            }
+            match parser::parse_append_more(tail, &self.limits) {
+                Some(next) if !rest.too_long => part = next,
+                _ => break,
+            }
+        }
+        Ok(())
     }
 
     /// Applies the persona's policy to a non-synchronising literal that was not advertised.

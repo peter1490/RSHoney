@@ -14,8 +14,8 @@ use rsh_proto_postgres::responder::{
     Answer, Completion, QueryRequest, QueryResponder, StatementResult,
 };
 use rsh_proto_postgres::{
-    EventLog, MemoryUploadSink, PgEvent, PgEventKind, PgHandler, PgServices, UploadSink,
-    serve_connection,
+    AnomalyKind, EventLog, MemoryUploadSink, PgEvent, PgEventKind, PgHandler, PgServices,
+    UploadSink, serve_connection,
 };
 use serde_json::Value;
 
@@ -235,22 +235,33 @@ async fn a_connection_string_bound_to_a_parameter_gives_its_password() {
 
 #[tokio::test]
 async fn a_password_past_the_cap_is_shown_because_nothing_reports_it() {
-    let mut h = start(accepting());
+    let mut opts = accepting();
+    // Room for the whole query in one event.
+    opts.persona.limits.max_event_bytes = 64 * 1024;
+    let mut h = start(opts);
     login_clear(&mut h, "appdb").await;
-    let sql: String = (0..40)
-        .map(|i| format!("ALTER ROLE r{i} PASSWORD 'Pw-many-{i:02}';"))
+    let sql: String = (0..260)
+        .map(|i| format!("ALTER ROLE r{i} PASSWORD 'Pw-many-{i:03}';"))
         .collect();
     send(&mut h.client, &query(&sql)).await;
     until_ready(&mut h.client).await;
     let (_, events) = finish(h).await;
     let reported = captured(&events);
-    assert_eq!(reported.len(), 32);
-    for i in 0..40 {
-        let password = format!("Pw-many-{i:02}");
+    assert_eq!(reported.len(), 256);
+    for i in 0..260 {
+        let password = format!("Pw-many-{i:03}");
         let credential = reported.iter().any(|(_, p)| *p == password);
         // Each is in a credential event or in the statement, never in neither.
         assert_eq!(credential, !shown(&events, &password), "{password}");
     }
+    // What is left in the statement is counted.
+    assert!(events.iter().any(|e| matches!(
+        e.kind,
+        PgEventKind::Anomaly {
+            kind: AnomalyKind::PasswordsNotReported { count: 4 },
+            ..
+        }
+    )));
 }
 
 #[tokio::test]

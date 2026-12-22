@@ -2,7 +2,8 @@
 # (python3 lab/tools/gen-corpus.py); hand edits are overwritten.
 # Set http-malformed, file framing.yaml: Bad body framing: Content-Length, chunked, smuggling shapes.
 set: http-malformed
-version: 1
+version: 2
+format: 2
 description: "Bad body framing: Content-Length, chunked, smuggling shapes"
 defaults: { transport: "tcp", service: "http" }
 probes:

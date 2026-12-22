@@ -11,6 +11,10 @@ are valid UTF-8, otherwise as `{"b64": "<standard base64>"}`. The corpus format 
 lab/captures/<capture_id>/
   manifest.json        what was captured, against what, under which condition
   runs.jsonl           one ProbeRun per line, in execution order
+  jarm.json            `rsh-lab/jarm@1`, only when a probe of the set used TLS:
+                       {schema, services: {<service>: <JARM fingerprint>}}, one scan per TLS
+                       service after the runs (never for a service of an `untrusted` probe).
+                       A scan stops at the first timeout: all zeros
   blobs/<aa>/<sha256>  every byte stream, content-addressed (aa = first two hex digits)
 ```
 
@@ -145,12 +149,21 @@ with checks `structure`, `status-line`, `header-names`, `header-values`, `body`,
 `outcome`, `variables`. `Finding` = `{check, step?, run?, segment?, field?, message, expected?, actual?}`;
 `expected`/`actual` are escaped excerpts from the first differing byte (`\r`, `\n`, `\xNN`).
 
+A probe that sends plain bytes to a TLS port and is answered with TLS records is compared by
+the shape of those records (`DiffOptions::tls_flights`, filled by `build`): type and version,
+alerts, the ServerHello without its random, session id value and key share bytes, the shape of
+the certificates, the ECDHE curve, scheme and signature length. Randoms and keys differ between
+any two handshakes, and the replica's certificate is its own.
+
 `TimingClass` = `{class, reference_n, candidate_n, reference_median_us, candidate_median_us, ks_d?, p_value?, passed?, test, p_adjusted?, min_p?, critical_d?}`.
 
 **Timing procedure** (`timing_procedure` = `{method: "holm", alpha, family, classes_tested,
 classes_untested, min_samples, class_level, omnibus?}`). Response times (first byte) are
 grouped by route class; the gate is one family of tests with a family-wise false-alarm rate of
-at most `alpha` (`--timing-alpha`, default 0.05), whatever the dependence between tests:
+at most `alpha` (`--timing-alpha`, default 0.05), whatever the dependence between tests. A class
+compares like with like: when the candidate ran some of its probes, the reference samples of the
+probes it did not run (a TLS probe a TCP-only replay skips) are left out; a class none of whose
+probes ran keeps the reference samples and is reported untested.
 
 1. **Per class**: a two-sample Kolmogorov–Smirnov test, exact (lattice-path count, ties
    handled by the step function; `test: ks-exact`) when `n·m ≤ 4·10⁶`, asymptotic otherwise
@@ -252,13 +265,14 @@ weights: { bytes: 0.6, tools: 0.3, timing: 0.1 }
 
 ## 6. Profile compiler
 
-`rsh-lab compile` writes an rsh-profile bundle (`profile.yaml`, `routes/compiled.yaml`,
+`rsh-lab compile` writes an rsh-profile bundle (`profile.yaml`, `routes/compiled.yaml` or,
+past 3 MiB, its parts `routes/compiled-001.yaml`…, read in that order,
 `flows/session.yaml` when needed, `blobs/<sha256>`, `coverage.yaml`, `manifest.yaml`) plus a
 hidden sidecar `.lab/` that the runtime does not load:
 
 | File | Schema | Content |
 |---|---|---|
-| `.lab/provenance.json` | `rsh-lab/provenance@1` | origin of every byte of every route and blob |
+| `.lab/provenance.json` | `rsh-lab/provenance@2` | origin of every byte of every route and blob |
 | `.lab/compile.json` | `rsh-lab/compile@1` | per-probe tier, proposals, flows, required facts, errors |
 | `.lab/coverage.json` | `rsh-lab/coverage@1` | coverage report (also summarised in `coverage.yaml`) |
 | `.lab/sources.json` | `rsh-lab/sources@1` | analyses, capture directories and configuration used (paths under the working directory of the compile are recorded relative to it, so a bundle compiled at the checkout root names no machine path) |
@@ -280,6 +294,7 @@ profile:                 # identity written to profile.yaml; empty fields come f
   build: docker
   platform: linux
   captured: 2026-12-15   # default: date of the first reference run
+tls_persona: nginx/1.30.9 # `tls_persona` of the `https` surface, when a compiled probe used TLS
 allow_literals: []       # strings the leftover-literal check accepts
 generalise:
   parametric: true       # propose `/a/{x}/c` routes for probes differing in one path segment
@@ -335,8 +350,11 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
   puts first a route whose every member has a conjunction of request features, held in every
   run of the member and in no run of the remaining routes (version, anomaly present or
   absent, header present or absent, header value, header value pattern, body, header count;
-  greedy, simplest first).
-  The last route is the key's default and gets no condition. A header value that holds a
+  greedy, simplest first). Routes are looked for in three passes: by what their requests have
+  (no absence, no header count), then also by what they lack, then also by the header count.
+  The last route is the key's default and gets no condition. The plainest request of a key so
+  stays the default: a header count or a list of absences is true of the captured requests
+  only, and would send any other request to the answer of a conditional or partial one. A header value that holds a
   placeholder expansion becomes a pattern of its literal bytes (`Host: {{target.host}}:abc`
   → `(?-u)^.*\x3Aabc$`). Whether a header-value condition holds for a request of another
   route is decided on that request's value, as the runtime decides it (a pattern holds for
@@ -372,7 +390,7 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
 | `counter` | `counter` (decoy scope) starting at the exemplar value, observed step, base 10 or 16, width and case (zero-padded decimal tokens of any width, such as a 20-digit multipart boundary, are read as numbers) |
 | `random` | `random` characters with the observed alphabet and length; GUIDs and padded base64 as such; fixed characters kept as literals. A variable length: `random.integer` when the values are integers (below), else `chars_range` (`bytes` for binary) over the observed lengths, uniform, at most 4096; with fixed characters or base64 padding it is an error |
 | `persona` | `fact: <path>` with the observed transform as a filter (`lower`, `upper`, hex, base64, URL encoding); first-label transforms read a derived `<fact>_first_label` fact; list facts read the matching index; the fact is listed under `required_facts` |
-| `client` | an expression on the request (`req.peer_ip`, `req.local_port`, the located header, target, path or query part) with its transform; a `target.host` that cannot be located in the request reads the `canonical_host` fact |
+| `client` | an expression on the request (`req.peer_ip`, `req.local_port`, the located header, target, path, query part or form field of an urlencoded body) with its transform; a `target.host` that cannot be located in the request reads the `canonical_host` fact. A value that is only part of a request part (inside an XML element, say) has no form and fails the probe |
 | `length` (body, decimal, in the head) | `${body.length}` |
 | `length` (chunk, hex) | the chunk size line of the compiled chunked framing |
 | `state` (echo) | the issuing route sets `flow.session.vars.<v>` on its event; the echoing route reads it |
@@ -472,27 +490,47 @@ query. Header lines are not conditions: a class rule's evidence about headers is
 members' headers were (a family that varies headers tests that). Rejected proposals keep their
 exact routes and are reported with the counter-example.
 
-### Provenance — `rsh-lab/provenance@1`
+A `%` not followed by two hexadecimal digits in the path counts like an anomaly, when some
+request of the compile has one: a family whose members all have it gives a rule for such paths
+(`path: {regex: …}`, placed before the rules for any path), and a family none of whose members
+has it gives a rule that leaves them alone. Larger families are proposed first, and a proposal
+with the same conditions (and overlapping request forms) as an accepted rule that answers
+differently is rejected: two rules cannot both be right about a request.
+
+### Provenance — `rsh-lab/provenance@2`
+
+Written on one line.
 
 ```json
-{"schema": "rsh-lab/provenance@1", "bundle_digest": "<sha256 of manifest.yaml>",
+{"schema": "rsh-lab/provenance@2", "bundle_digest": "<sha256 of manifest.yaml>",
+ "runs": [{"source": 0, "capture": "<capture id>", "run": "<capture id>/<seq>"}],
+ "names": ["status line", "line ending", "header 0", "time HttpDate", "v1"],
  "routes": [{"route": "http-core.get-root.0", "tier": "exact|parametric|class",
-             "members": ["http-core/get-root#0"],
-             "exemplar": {"source": 0, "capture": "<capture id>", "run": "<capture id>/<seq>"},
-             "wire": [{"off": 0, "len": 17, "rx": [0, 17], "kind": "literal", "at": "status"},
-                      {"off": 23, "len": 29, "rx": [23, 52], "kind": "field",
-                       "field": "f3", "class": "time", "expr": "${now | strftime:'…'}"},
-                      {"off": 52, "len": 2, "rx": [52, 54], "kind": "computed", "what": "CRLF"}],
+             "members": ["http-core/get-root#0"], "exemplar": 0, "rx": 0,
+             "wire": [["l", 17, 0], ["c", 2, 1], ["l", 6, 2], [29, "f3", 3, 4]],
              "generators": {"v1": "f7 random"}}],
- "blobs": [{"sha256": "…", "len": 612, "spans": [{"off": 0, "len": 612, "run": {…}, "rx": [240, 852]}]}]}
+ "blobs": [{"sha256": "…", "len": 612, "spans": [[0, 612, 0, 240]]}]}
 ```
 
-`wire` spans cover the exemplar response in order and without a gap; `rx` is the byte range
-in the exemplar run's received stream, contiguous from span to span. Compile fails when a route
-or blob has no provenance, a span leaves a gap or overlaps, the concatenated literal spans of
-the capture differ from the route's literal template content, a route has more field spans
-than template expressions, or a blob byte is not covered by equal capture bytes. `rsh-lab explain --bundle <dir>
---route <id> --offset <n>` prints the span holding byte `n` with its capture, run and range.
+A run is named once, in `runs`; `exemplar` and the third number of a blob span are positions
+in it. `names` holds what spans share.
+
+`wire` covers the exemplar response in order and without a gap. `["l", len, at]` are `len`
+bytes copied from the capture into the bundle (`names[at]`: where), `["c", len, what]` bytes
+the runtime computes (`names[what]`), `[len, field, class, expr]` a generated field
+(`names[class]`, `names[expr]`). A span's offset in the response is the sum of the lengths
+before it; its bytes are the same number of bytes of the exemplar's received stream from `rx`
+on. Neighbouring literal (or computed) spans of one name are one span.
+
+A blob span `[off, len, run, rx]` says that the `len` bytes of the blob from `off` are the
+bytes of `runs[run]`'s received stream from `rx`.
+
+Compile fails when a route or blob has no provenance, a span leaves a gap or overlaps, the
+concatenated literal spans of the capture differ from the route's literal template content, a
+route has more field spans than template expressions, or a blob byte is not covered by equal
+capture bytes. A sidecar of another schema is refused: compile the bundle again. `rsh-lab
+explain --bundle <dir> --route <id> --offset <n>` prints the span holding byte `n` with its
+capture, run and range.
 
 ### Compile report — `rsh-lab/compile@1`
 
@@ -543,7 +581,8 @@ finding. Each repetition is a capture of its own (`rep_captures`), preceded by a
 calibration through the capture rig itself: 32 runs of a one-request probe against the replica
 in calibration mode (a fixed reply padded to 2 ms, runtime bypassed); the floor is their median
 first-byte time minus 2 ms, i.e. the overhead the rig sees on top of a padded fixed answer.
-`floors_us` lists them; `floor_us` is their median. The calibration captures are deleted once
+`floors_us` lists them; `floor_us` is their median. (The calibration uses a plain TCP service
+of the corpus.) The calibration captures are deleted once
 read. Real answers carry an overhead of their own (a longer request to parse, a rendered
 response to write), and 32 fixed exchanges are a noisy estimate under a fluctuating host load,
 so the floor actually used is measured on the real answers: the replica notes the target delay
@@ -559,8 +598,12 @@ uses only the replica's own targets and measurements, never the reference's.
 By default the floor is per timing class (`floor_mode: per-class`, `class_floors_us: {<class>:
 [samples, correction µs]}`): a class with at least `--class-floor-min-samples` (8) in-situ
 samples uses its own median correction, the others the global one; `--global-floor` keeps one
-floor for every class. Non-TCP probes are listed in `skipped`. `tools`,
-`fingerprints`, `detectors` and `consistency` are `not_measured` and waived for this gate.
+floor for every class. With `--tls-persona`, the services reached over TLS are replayed on the
+replica's TLS port. `skipped` lists the probes left out, and the gate's details say why: over
+UDP, on a TLS service without `--tls-persona`, without a receive step, not compiled. `tools` and
+`detectors` are `not_measured`; `consistency` is compared only with two services in the
+captures. `fingerprints` is measured when TLS probes were replayed (a difference fails it) and
+is `not_measured` otherwise. A check that was not measured is waived for this gate.
 A check over part of a set is `incomplete`, not `passed`; `answers` and `misses` count the
 compiled sets, the held-out replay is not counted in them.
 
@@ -596,7 +639,10 @@ built. The output is a corpus set (`corpus/misses/probes.yaml`, probes tagged `c
 ### TLS observation — `rsh-lab/tls-observation@1`
 
 Written by `rsh-lab tls`; the fields are those of `tlsref::TlsObservation` (serde). Lists are
-in the server's order where `preference` is `server`, and certificates are base64 DER.
+in the server's order where `preference` is `server`, and certificates are base64 DER. An
+answer that was not TLS (`Reply::Other`) keeps how it starts and, when the server closed and it
+was at most 16 KiB, all of it in hex (`data`): the persona's plain-HTTP reactions are built from
+it, with `Date` replaced by `{http_date}`.
 `provenance.json` maps each persona key to where its value comes from; `check.json` is
 `[{field, reference, candidate}]`.
 

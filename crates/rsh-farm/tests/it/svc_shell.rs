@@ -475,6 +475,11 @@ async fn openssh_input_that_a_command_reads_becomes_the_file_it_writes() {
         inputs[0].pointer("/rshoney/ssh/input_bytes"),
         Some(&serde_json::json!(content.len()))
     );
+    // The same bytes are the file's object, which is not marked: neither is this name of it.
+    assert_eq!(str_at(inputs[0], "/rshoney/ssh/access"), None);
+    for (sha, label) in artifact_labels(&farm, &events) {
+        assert!(sha != digest || !label.contains("access="), "{label}");
+    }
     let refused = ssh_events_with(&events, "refused_bytes");
     assert!(refused.is_empty(), "{}", dump(&refused));
     farm.stop().await;
@@ -501,6 +506,16 @@ async fn openssh_a_script_on_standard_input_runs() {
         dump(&inputs)
     );
     assert_eq!(farm.object(&digest).as_deref(), Some(&script[..]));
+    // A command can take a password from its input: only who may read those reads it.
+    assert_eq!(str_at(inputs[0], "/rshoney/ssh/access"), Some("credential"));
+    let labels = artifact_labels(&farm, &events);
+    assert!(
+        labels.contains(&(
+            digest.clone(),
+            "ssh-exec-input;access=credential".to_owned()
+        )),
+        "{labels:?}"
+    );
     let commands = of_dataset(&events, "rshoney.command");
     assert!(
         commands.iter().any(

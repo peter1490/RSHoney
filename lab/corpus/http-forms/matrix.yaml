@@ -2,7 +2,7 @@
 # (python3 lab/tools/gen-corpus.py); hand edits are overwritten.
 # Set http-forms, file matrix.yaml: Method, Connection and HTTP version for an existing resource, missing paths, a directory and a malformed target.
 set: http-forms
-version: 1
+version: 2
 description: "Method, Connection and HTTP version for an existing resource, missing paths, a directory and a malformed target"
 defaults: { transport: "tcp", service: "http" }
 probes:

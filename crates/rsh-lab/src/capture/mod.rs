@@ -43,6 +43,9 @@ pub struct CaptureOptions {
     /// A reference without network, started for this run. Probes tagged `untrusted`
     /// (attacker requests) are sent through it and in no other way.
     pub isolated: Option<crate::isolation::Route>,
+    /// After the probes, scan each service that a probe reached over TLS from the first byte
+    /// with JARM (ten handshakes each) and keep the result in [`JARM_FILE`].
+    pub jarm: bool,
 }
 
 /// A server in this process that can start again from nothing.
@@ -64,7 +67,67 @@ impl CaptureOptions {
             capture_id: None,
             fresh: None,
             isolated: None,
+            jarm: true,
         }
+    }
+}
+
+/// The JARM results of a capture directory.
+pub const JARM_FILE: &str = "jarm.json";
+/// Schema of [`JarmFile`].
+pub const JARM_SCHEMA: &str = "rsh-lab/jarm@1";
+
+/// [`JARM_FILE`]: one JARM hash per service.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct JarmFile {
+    pub schema: String,
+    pub services: std::collections::BTreeMap<String, String>,
+}
+
+/// Longest [`scan_jarm`] waits for a name to resolve.
+const JARM_RESOLVE: Duration = Duration::from_secs(5);
+
+/// JARM of every service of `probes` that is TLS from the first byte. A service that cannot be
+/// reached is left out.
+async fn scan_jarm(
+    probes: &[&crate::corpus::Probe],
+    target: &TargetDef,
+    env: &dyn Env,
+) -> JarmFile {
+    let names: std::collections::BTreeSet<&str> = probes
+        .iter()
+        .filter(|p| !untrusted(p) && p.transport == crate::corpus::TransportKind::Tls)
+        .map(|p| p.service.as_str())
+        .collect();
+    let mut services = std::collections::BTreeMap::new();
+    for name in names {
+        let Some(svc) = target.service(name) else {
+            continue;
+        };
+        let lookup = tokio::net::lookup_host((svc.host.as_str(), svc.port));
+        let addr = tokio::time::timeout(JARM_RESOLVE, lookup)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|mut a| a.next());
+        let Some(addr) = addr else {
+            tracing::warn!(service = name, "JARM: the service address does not resolve");
+            continue;
+        };
+        let scan = rsh_fingerprint::jarm::scan(
+            &rsh_fingerprint::jarm::JarmTarget {
+                addr,
+                sni: target.sni_for(svc),
+            },
+            &rsh_fingerprint::jarm::JarmScanOptions::default(),
+            env,
+        )
+        .await;
+        services.insert(name.to_owned(), scan.fingerprint().value);
+    }
+    JarmFile {
+        schema: JARM_SCHEMA.to_owned(),
+        services,
     }
 }
 
@@ -377,5 +440,13 @@ pub async fn capture(
         }
     }
     w.set_probes(runnable.iter().map(|p| probe_info(p)).collect());
+    if opts.jarm {
+        let jarm = scan_jarm(&runnable, target, env.as_ref()).await;
+        if !jarm.services.is_empty() {
+            let path = w.dir().join(JARM_FILE);
+            let text = serde_json::to_string_pretty(&jarm)?;
+            std::fs::write(&path, text).map_err(|e| LabError::io(&path, e))?;
+        }
+    }
     w.finish()
 }

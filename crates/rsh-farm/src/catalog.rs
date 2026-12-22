@@ -595,6 +595,11 @@ impl Catalog {
         Ok(())
     }
 
+    /// Whether this node serves only profiles whose fidelity gate passed.
+    pub fn requires_gate(&self) -> bool {
+        self.cfg.require_gate_pass
+    }
+
     /// The release `r` from delivered `files`, under the node's own policy: the pinned digest
     /// of `catalog.bundles`, the signature under `catalog.bundle_keys`, the gate.
     pub(crate) fn delivered_bundle(
