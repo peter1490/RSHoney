@@ -5,11 +5,15 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
+use rsh_base::ConnInfo;
 use rsh_proto_tds::codec::packet::{frame, ptype};
 use rsh_proto_tds::codec::prelogin::encrypt;
 use rsh_proto_tds::codec::request::encode_sql_batch;
-use rsh_proto_tds::{EndReason, ResponseSource, TdsEventKind, TdsPersona, TdsSummary};
+use rsh_proto_tds::{
+    EndReason, ResponseSource, TdsEventKind, TdsPersona, TdsSummary, serve_connection,
+};
 use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
 
 /// The login and `batches` in one write, after the pre-login exchange; `cut` bytes short.
 async fn leave(
@@ -96,6 +100,57 @@ async fn batches_behind_a_refused_login_are_recorded() {
         batches(&events),
         [("SELECT 'one'".to_owned(), false, false)]
     );
+}
+
+/// Over a real socket the refusal is written without an error, so the client is not found
+/// gone by it: what stands behind the refused login is recorded all the same.
+#[tokio::test]
+async fn batches_behind_a_refused_login_are_recorded_over_tcp() {
+    enum End {
+        Close,
+        HalfClose,
+        Stay,
+    }
+    let sql = ["SELECT 'one'", "SELECT 'two'", "SELECT 'three'"];
+    for end in [End::Close, End::HalfClose, End::Stay] {
+        let (services, log) = services();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap());
+        let (client, accepted) = tokio::join!(client, listener.accept());
+        let task = tokio::spawn(serve_connection(
+            accepted.unwrap().0,
+            ConnInfo::for_test(),
+            alpha(),
+            Arc::new(services),
+            env(),
+        ));
+        let mut c = Client::new(client.unwrap());
+        c.send(ptype::PRELOGIN, &prelogin_payload(encrypt::NOT_SUP, false))
+            .await;
+        let _ = c.read().await;
+        let login = login_as("sa", "wrong", "").encode();
+        let (mut all, mut id) = frame(ptype::LOGIN7, 0, &login, 4096, 0, 2);
+        for sql in sql {
+            let batch = encode_sql_batch(Some(&[]), sql);
+            let (bytes, next) = frame(ptype::SQL_BATCH, 0, &batch, 4096, 0, id);
+            all.extend(bytes);
+            id = next;
+        }
+        c.send_raw(&all).await;
+        let held = match end {
+            End::Close => None,
+            End::HalfClose => {
+                c.io.shutdown().await.unwrap();
+                Some(c)
+            }
+            End::Stay => Some(c),
+        };
+        let summary = task.await.unwrap().unwrap();
+        drop(held);
+        let kinds: Vec<_> = log.events().into_iter().map(|e| e.kind).collect();
+        assert_eq!(batches(&kinds), sql.map(|s| (s.to_owned(), false, false)));
+        assert_eq!(summary.end_reason, EndReason::LoginFailed);
+    }
 }
 
 #[tokio::test]

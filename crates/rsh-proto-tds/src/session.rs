@@ -596,6 +596,10 @@ impl Session {
             Ok(()) => EndReason::ClientClosed,
             Err(r) => r,
         };
+        if matches!(reason, EndReason::LoginFailed | EndReason::PolicyClose) && self.gone.is_none()
+        {
+            self.record_buffered(reason.clone()).await;
+        }
         if !matches!(reason, EndReason::Shutdown) {
             self.record_partial(&reason);
         }
@@ -629,6 +633,22 @@ impl Session {
             peak_buffered: self.wire.peak,
             duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         }
+    }
+
+    /// Records what has arrived from a client the server closes on: nothing is waited for,
+    /// answered or run.
+    async fn record_buffered(&mut self, end: EndReason) {
+        let refused = end == EndReason::LoginFailed;
+        self.lose(end);
+        // A read that would wait ends it; `close_grace_bytes` still bounds what is read.
+        if let Some(g) = &mut self.gone {
+            g.until = Instant::now();
+        }
+        let _ = if refused || self.logged_in {
+            self.command_loop().await
+        } else {
+            self.login_phase(None).await
+        };
     }
 
     /// What the client had begun to send when its stream ended: said, and for a SQL batch
@@ -1057,6 +1077,11 @@ impl Session {
             self.in_band_upgrade().await?;
         }
 
+        self.login_phase(pending_login).await
+    }
+
+    /// The login, then the requests of the session.
+    async fn login_phase(&mut self, mut pending_login: Option<Message>) -> Flow<()> {
         // Login.
         loop {
             let msg = match pending_login.take() {
@@ -1687,6 +1712,10 @@ impl Session {
                 prefix = self.render(&specs)?;
             }
             match msg.ptype {
+                // A further try sent behind a refused one: a credential like the first.
+                ptype::LOGIN7 if !self.logged_in && self.gone.is_some() => {
+                    self.handle_login(&msg).await?;
+                }
                 ptype::SQL_BATCH => self.handle_batch(&msg, prefix, reset).await?,
                 ptype::RPC => self.handle_rpc(&msg, prefix, reset).await?,
                 ptype::ATTENTION => {

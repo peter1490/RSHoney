@@ -123,6 +123,11 @@ is said in an anomaly, and a SQL batch is recorded as far as it goes (`truncated
 behind in-protocol TLS cannot be read once the client is gone: the handshake needs it. The end
 reason is what the client was lost to.
 
+The same holds when the server closes on a client that is still there (a refused login, a
+reaction that closes): what has already arrived behind the message it closes on is recorded in
+the same way, a further login among it as a credential, and nothing is waited for. The end
+reason is the close (`login_failed`, `policy_close`). What arrives afterwards is in no event.
+
 ## Persona reference
 
 `tests/fixtures/illustrative-alpha.yaml` and `illustrative-beta.yaml` are complete examples.
