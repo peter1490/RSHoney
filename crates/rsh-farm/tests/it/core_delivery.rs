@@ -27,7 +27,7 @@ use rsh_farm::catalog::Catalog;
 use rsh_farm::catalog::delivery::{
     CatalogueSource, Delivery, DiskStorage, FetchError, Storage, Wanted,
 };
-use rsh_farm::config::NodeConfig;
+use rsh_farm::config::{BundleLocation, NodeConfig};
 use rsh_farm::desired::StateSource;
 use rsh_farm::frontend::Endpoint;
 use rsh_farm::node::{Node, NodeHandle, NodeOptions};
@@ -522,6 +522,82 @@ async fn a_release_larger_than_one_round_can_fetch_is_completed_over_several() {
     asked.dedup();
     assert_eq!(asked.len(), all, "an object was fetched twice");
     node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_node_s_own_limits_and_policy_refuse_a_delivered_release() {
+    let v1 = release("1", &Test::new().signer);
+    let other = release("2", &Test::new().signer);
+    let persona_len = persona(Fleet::new().persona, "a").len() as u64;
+    let head = v1.files["manifest.yaml"].len() as u64 + v1.files["signature.yaml"].len() as u64;
+    let total: u64 = v1.files.values().map(|f| f.len() as u64).sum();
+    let files = v1.files.len() - 2;
+    type Change = Box<dyn Fn(&mut NodeConfig)>;
+    // What the node's configuration says, the code the release is refused with, and how many
+    // objects of the release were asked for (none of the files of one refused beforehand).
+    let cases: Vec<(&str, Change, ContentFailure, usize)> = vec![
+        (
+            "pinned to another manifest",
+            Box::new(move |c| {
+                c.catalog.bundles.insert(
+                    PROFILE.into(),
+                    BundleLocation::Pinned {
+                        path: bundle_dir(),
+                        sha256: other.digest().to_hex(),
+                    },
+                );
+            }),
+            ContentFailure::Mismatch,
+            files + 2,
+        ),
+        (
+            "the fidelity gate required",
+            Box::new(|c| c.catalog.require_gate_pass = true),
+            ContentFailure::Invalid,
+            files + 2,
+        ),
+        (
+            "more files than allowed",
+            Box::new(move |c| c.catalog.delivery.max_files = files - 1),
+            ContentFailure::TooLarge,
+            2,
+        ),
+        (
+            "more bytes than a release may be",
+            Box::new(move |c| c.catalog.delivery.max_release_bytes = total - 1),
+            ContentFailure::TooLarge,
+            2,
+        ),
+        (
+            "no room in the store",
+            Box::new(move |c| {
+                c.catalog.delivery.max_store_bytes = persona_len + head + 10;
+            }),
+            ContentFailure::Storage,
+            2,
+        ),
+    ];
+    for (case, change, code, asked) in cases {
+        let test = Test::new();
+        test.publish(
+            1,
+            vec![test.decoy()],
+            &[(test.fleet.persona, persona(test.fleet.persona, "a"))],
+            std::slice::from_ref(&v1),
+        );
+        let mut config = test.config();
+        change(&mut config);
+        let node = test.start(config).await;
+        assert_eq!(favicon(&node, DECOY_IP).await, None, "{case}");
+        assert_eq!(
+            problem(&test.report(), CatalogueItemKind::Release),
+            Some(code),
+            "{case}"
+        );
+        // The persona is the other request.
+        assert_eq!(test.cp.0.lock().asked.len(), asked + 1, "{case}");
+        node.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
