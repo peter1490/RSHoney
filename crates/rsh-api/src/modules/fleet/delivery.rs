@@ -345,39 +345,42 @@ pub async fn post_report(
     report
         .check()
         .map_err(|e| ApiError::invalid_field("report", e.to_string()))?;
-    // A node sends a report when it changes (and rarely otherwise), so each one is recorded.
-    ctx.audit_write(
-        AuditEvent::object("node_release_report", &node)
-            .action("nodes.content.report")
-            .detail(json!({
-                "desired_generation": report.desired_generation,
-                "catalogue_generation": report.catalogue_generation,
-                "releases": report.releases.len(),
-                "problems": report.problems.len(),
-                "failed": report.failed.len(),
-            })),
-    )
-    .await?;
     let repo = ctx.port::<dyn Repository<NodeContent>>()?;
     let current = repo.get(&node).await?;
     let now = ctx.now();
-    let same = current.as_ref().is_some_and(|c| {
-        c.value.report == report
-            && now
-                .duration_since(c.value.reported_at)
-                .is_some_and(|d| d < REPORT_REFRESH)
+    let unchanged = current.as_ref().is_some_and(|c| c.value.report == report);
+    // An unchanged report only says that the node is still there: its time is refreshed now
+    // and then, and there is nothing to audit.
+    let fresh = current.as_ref().is_some_and(|c| {
+        now.duration_since(c.value.reported_at)
+            .is_some_and(|d| d < REPORT_REFRESH)
     });
-    if !same {
-        let next = NodeContent {
-            node: node.clone(),
-            reported_at: now,
-            report,
-        };
-        match current {
-            Some(c) => repo.update(&node, c.revision, next).await?,
-            None => repo.insert(&node, next).await?,
-        };
+    if unchanged && fresh {
+        return Ok(StatusCode::NO_CONTENT.into_response());
     }
+    if !unchanged {
+        ctx.audit_write(
+            AuditEvent::object("node_release_report", &node)
+                .action("nodes.content.report")
+                .detail(json!({
+                    "desired_generation": report.desired_generation,
+                    "catalogue_generation": report.catalogue_generation,
+                    "releases": report.releases.len(),
+                    "problems": report.problems.len(),
+                    "failed": report.failed.len(),
+                })),
+        )
+        .await?;
+    }
+    let next = NodeContent {
+        node: node.clone(),
+        reported_at: now,
+        report,
+    };
+    match current {
+        Some(c) => repo.update(&node, c.revision, next).await?,
+        None => repo.insert(&node, next).await?,
+    };
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

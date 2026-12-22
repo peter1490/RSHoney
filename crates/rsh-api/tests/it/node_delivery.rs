@@ -1546,3 +1546,36 @@ async fn health_compares_a_node_report_with_what_the_node_was_published() {
     assert_eq!(row["content_age_seconds"], 25 * 60, "{row}");
     assert!(reasons(&row).contains("25 minutes old"), "{row}");
 }
+
+#[tokio::test]
+async fn a_node_report_is_audited_only_when_it_changes() {
+    let fx = setup().await;
+    let report = |generation: u64| json!({"desired_generation": generation, "releases": [], "problems": [], "failed": []});
+    let post = |generation: u64| {
+        let fx = &fx;
+        async move {
+            let r =
+                fx.h.post("/api/v1/nodes/report", &fx.node, report(generation))
+                    .await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+            farm_health(fx).await["content"]["reported_at"].clone()
+        }
+    };
+    let audited = || {
+        fx.h.audit
+            .records()
+            .iter()
+            .filter(|r| r.action == "nodes.content.report")
+            .count()
+    };
+    let first = post(1).await;
+    assert_eq!(audited(), 1);
+    fx.h.env.advance(Duration::from_secs(5));
+    assert_eq!(post(1).await, first);
+    fx.h.env.advance(Duration::from_secs(120));
+    // Seen again: the time moves, nothing changed to record.
+    assert_ne!(post(1).await, first);
+    assert_eq!(audited(), 1);
+    post(2).await;
+    assert_eq!(audited(), 2);
+}

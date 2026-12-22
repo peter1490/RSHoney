@@ -1467,9 +1467,15 @@ fn delivery_routes(r: &mut Registrar) {
     r.add(
         Op::post("/api/v1/nodes/report", "reportNodeContent", Access::Node)
             .summary("Node report: the releases a farm node runs and what it could not get")
-            .describe("Farm nodes only. Codes, identifiers and hashes; no free text.")
+            .describe(
+                "Farm nodes only. Codes, identifiers and hashes; no free text. A report that \
+                 differs from the node's last one is audited (`nodes.content.report`).",
+            )
             .body::<NodeReport>()
-            .no_content("Recorded."),
+            .no_content("Recorded.")
+            // Like the node pulls: a node that only says it is still there changes nothing
+            // to record. The handler audits what did change.
+            .no_audit(),
         delivery::post_report,
     );
     r.add(

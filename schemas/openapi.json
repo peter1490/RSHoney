@@ -77183,7 +77183,7 @@
     },
     "/api/v1/nodes/report": {
       "post": {
-        "description": "Farm nodes only. Codes, identifiers and hashes; no free text.\n\nNode credential (`rshn_…`) only.",
+        "description": "Farm nodes only. Codes, identifiers and hashes; no free text. A report that differs from the node's last one is audited (`nodes.content.report`).\n\nNode credential (`rshn_…`) only.",
         "operationId": "reportNodeContent",
         "requestBody": {
           "content": {
@@ -77305,7 +77305,7 @@
                 }
               }
             },
-            "description": "Internal error: `internal`, `audit_missing`."
+            "description": "Internal error: `internal`."
           },
           "503": {
             "content": {
@@ -77315,7 +77315,7 @@
                 }
               }
             },
-            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "description": "Unavailable: `unavailable`, `overloaded`, `timeout`.",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying.",
@@ -77339,7 +77339,7 @@
           "kind": "node",
           "permissions": []
         },
-        "x-rsh-audit": "write",
+        "x-rsh-audit": "none",
         "x-rsh-error-codes": [
           "invalid_json",
           "validation_failed",
@@ -77353,9 +77353,7 @@
           "forbidden",
           "rate_limited",
           "internal",
-          "audit_missing",
           "unavailable",
-          "audit_unavailable",
           "overloaded",
           "timeout"
         ],
