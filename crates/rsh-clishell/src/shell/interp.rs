@@ -736,7 +736,7 @@ impl ShellEngine {
             // As it arrives, a block at a time.
             while let Some(block) = self.next_block(io).await {
                 // Past the output budget nothing more is read.
-                let max = self.ctx.limits.max_output_bytes;
+                let max = self.output_bound();
                 let room = out.push(Stream::Stdout, &block, 0, max);
                 if self.flush_out(out, io).await {
                     return Err(());
@@ -760,15 +760,18 @@ impl ShellEngine {
                 InputLine::Line(mut l) => {
                     l.push(b'\n');
                     if stream {
-                        out.push(Stream::Stdout, &l, 0, self.ctx.limits.max_output_bytes);
+                        let max = self.output_bound();
+                        out.push(Stream::Stdout, &l, 0, max);
                         if self.flush_out(out, io).await {
                             return Err(());
                         }
                     }
-                    if data.len().saturating_add(l.len()) > max {
+                    let room = max.saturating_add(1).saturating_sub(data.len());
+                    data.extend_from_slice(l.get(..l.len().min(room)).unwrap_or_default());
+                    // One byte over says that this is not all there was.
+                    if data.len() > max {
                         break;
                     }
-                    data.extend_from_slice(&l);
                 }
                 InputLine::Eof => {
                     self.after_terminal_end(io);
@@ -1659,7 +1662,7 @@ impl ShellEngine {
         } else {
             0
         };
-        let max = self.ctx.limits.max_output_bytes;
+        let max = self.output_bound();
         let mut cur = first;
         let mut text = Vec::new();
         let mut any = false;

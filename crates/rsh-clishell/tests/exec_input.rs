@@ -149,6 +149,21 @@ fn file(s: ShellSession, path: &str) -> Option<Vec<u8>> {
     fs.read(&p, 1 << 20).ok()
 }
 
+fn file_of_any_size(s: ShellSession, path: &str) -> Option<Vec<u8>> {
+    let fs = s.into_fs().expect("a shell");
+    let p = rsh_clishell::shell::VPath::resolve(&rsh_clishell::shell::VPath::root(), path, 64, 255)
+        .expect("path");
+    fs.read(&p, 1 << 26).ok()
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 #[tokio::test]
 async fn cat_writes_what_it_reads() {
     let r = run("cat", &[b"rsh-stdin\n", b"a\0b\r\n"]).await;
@@ -437,7 +452,9 @@ async fn a_file_over_the_limit_is_not_reported_written() {
     let r = run_in(&mut s, "cat > /tmp/big", &[&[b'a'; 4000], &[b'b'; 4000]]).await;
     assert_ne!(r.result.exit_status, 0, "{}", r.err());
     assert!(!r.err.is_empty());
-    assert_ne!(file(s, "/tmp/big").map(|f| f.len()), Some(4096));
+    assert!(r.err().contains("No space left on device"), "{}", r.err());
+    // As on a full disk, what fitted is there.
+    assert_eq!(file(s, "/tmp/big").map(|f| f.len()), Some(4096));
 }
 
 #[tokio::test]
@@ -519,4 +536,133 @@ async fn work_goes_on_without_delays_once_the_client_has_left() {
     assert_eq!(start.elapsed(), std::time::Duration::ZERO);
     assert!(out.is_empty(), "{out:?}");
     assert_eq!(file(s, "/tmp/late").as_deref(), Some(&b"x\n"[..]));
+}
+
+/// The bytes of `n` mebibytes, in blocks as SSH packets bring them.
+fn mebibytes(n: usize) -> Blocks {
+    Blocks(
+        (0..n * 32)
+            .map(|i| vec![b'a' + (i % 26) as u8; 32 * 1024])
+            .collect(),
+    )
+}
+
+/// What goes to a file, a pipe or a substitution is held up to the file limit, not cut at
+/// the output limit of what goes to the client.
+#[tokio::test]
+async fn a_file_longer_than_the_output_limit_is_written_whole() {
+    const SIZE: usize = 3 << 20;
+    assert!(SIZE > Limits::default().max_output_bytes);
+    for command in [
+        "cat > /tmp/x",
+        "cat | cat > /tmp/x",
+        "(cat) > /tmp/x",
+        "{ cat; } > /tmp/x",
+        "sh -c 'cat > /tmp/x'",
+        "tee /tmp/x > /dev/null",
+    ] {
+        let mut s = session();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let r = s
+            .exec_with_input(command.as_bytes(), mebibytes(3), &mut out, &mut err)
+            .await;
+        assert_eq!(
+            r.exit_status,
+            0,
+            "{command}: {}",
+            String::from_utf8_lossy(&err)
+        );
+        assert_eq!(
+            file_of_any_size(s, "/tmp/x").map(|f| f.len()),
+            Some(SIZE),
+            "{command}"
+        );
+    }
+}
+
+/// Past the file limit the write fails as on a full disk and what fits is in the file.
+#[tokio::test]
+async fn a_file_past_the_file_limit_fails_like_a_full_disk() {
+    let limit = Limits::default().max_file_bytes;
+    let more = (limit >> 20) + 2;
+    for command in [
+        "cat > /tmp/x",
+        "cat | cat > /tmp/x",
+        "(cat) > /tmp/x",
+        "sh -c 'cat > /tmp/x'",
+        "tee /tmp/x > /dev/null",
+    ] {
+        let mut s = session();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let r = s
+            .exec_with_input(command.as_bytes(), mebibytes(more), &mut out, &mut err)
+            .await;
+        let err = String::from_utf8_lossy(&err).into_owned();
+        assert_ne!(r.exit_status, 0, "{command}: {err}");
+        assert!(err.contains("No space left on device"), "{command}: {err}");
+        assert_eq!(
+            file_of_any_size(s, "/tmp/x").map(|f| f.len()),
+            Some(limit),
+            "{command}"
+        );
+    }
+}
+
+/// A count or a checksum of the client's bytes is of all of them, whatever their number;
+/// where that cannot be, the command ends as killed. A wrong result is never printed.
+#[tokio::test]
+async fn counts_and_checksums_are_of_everything_or_not_given() {
+    let limit = Limits::default().max_file_bytes;
+    let over = (limit >> 20) + 2;
+    let mut s = session();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let r = s
+        .exec_with_input(b"wc -c", mebibytes(over), &mut out, &mut err)
+        .await;
+    assert_eq!(r.exit_status, 0, "{}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        String::from_utf8_lossy(&out).trim(),
+        (over << 20).to_string()
+    );
+
+    let mut all = Vec::new();
+    mebibytes(over).read_to_end(&mut all).await.expect("read");
+    let mut s = session();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    s.exec_with_input(b"sha256sum", mebibytes(over), &mut out, &mut err)
+        .await;
+    let digest = sha256_hex(&all);
+    assert!(
+        String::from_utf8_lossy(&out).starts_with(&digest),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+
+    // Through a pipe the count is right below the file limit, and not given above it.
+    let mut s = session();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    s.exec_with_input(b"cat | wc -c", mebibytes(3), &mut out, &mut err)
+        .await;
+    assert_eq!(
+        String::from_utf8_lossy(&out).trim(),
+        (3usize << 20).to_string()
+    );
+    for command in ["cat | wc -c", "cat | md5sum", "grep -c a", "sort | wc -l"] {
+        let mut s = session();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let r = s
+            .exec_with_input(command.as_bytes(), mebibytes(over), &mut out, &mut err)
+            .await;
+        assert_eq!(
+            r.exit_status,
+            137,
+            "{command}: {}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(
+            out.is_empty(),
+            "{command}: {}",
+            String::from_utf8_lossy(&out)
+        );
+    }
 }

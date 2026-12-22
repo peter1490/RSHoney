@@ -569,7 +569,7 @@ impl ShellEngine {
         if let Some(s) = o.source {
             out.degrade_to(s);
         }
-        let max = self.ctx.limits.max_output_bytes;
+        let max = self.output_bound();
         self.emit_err(out, &o.stderr);
         out.push(Stream::Stdout, &o.stdout, 0, max);
         self.status = o.status;

@@ -14,6 +14,7 @@ use super::dialect::{CommandSpec, CompiledShell, ScriptMode};
 use super::expand::ENTRY_COST;
 use super::fds::{Fd, FdChanges, Fds};
 use super::fs::{Appended, Creator, FileKind, FileMeta, FsError, PathError, ShellFs, VPath};
+use super::input::Measured;
 use super::input::{Stdin, StdinKind};
 use super::octets;
 use super::scope::{ProcSub, Scope};
@@ -281,6 +282,12 @@ pub struct ShellEngine {
     /// The command being started writes straight to the session, not to a pipe, a file or
     /// a capture.
     pub(super) stdout_through: bool,
+    /// Set while a command runs whose output does not go straight to the session.
+    gathered: bool,
+    /// The command that wrote what is being routed, for the text of a failed write.
+    writer: String,
+    /// What `wc` or a checksum took from the client's stream as it arrived.
+    pub(super) measured: Option<Measured>,
     /// The pipeline element being started is the last one.
     last_element: bool,
     pub(super) pending: Vec<u8>,
@@ -414,6 +421,9 @@ impl ShellEngine {
             interactive: false,
             stdin: Stdin::default(),
             stdout_through: false,
+            gathered: false,
+            writer: String::new(),
+            measured: None,
             last_element: true,
             pending: Vec::new(),
             pending_doc: None,
@@ -1905,17 +1915,41 @@ impl ShellEngine {
                 Dest::Null => {}
                 Dest::File(i) => {
                     if let Some((path, _)) = r.files.get(i).cloned()
-                        && let Err(e) = self.write_file(&path, &data, true, WriteCause::Redirect)
+                        && let Err(e) = self.write_redirected(&path, &data)
                     {
                         failed = true;
                         let mut eo = Outcome::default();
-                        self.fail_path(&mut eo, "redirect", e.key(), &path, 1);
+                        let writer = self.writer.clone();
+                        // A command says itself that the disk is full, where the dialect
+                        // has its text; the shell's own complaint is about opening.
+                        if e == FsError::NoSpace && self.d.text(&writer, "write_error").is_some() {
+                            self.fail(&mut eo, &writer, "write_error", BTreeMap::new(), 1);
+                        } else {
+                            self.fail_path(&mut eo, "redirect", e.key(), &path, 1);
+                        }
                         self.emit_err(out, &eo.stderr);
                     }
                 }
             }
         }
         (pipe_out, failed)
+    }
+
+    /// Appends what a redirection took. What does not fit within `max_file_bytes` is left
+    /// out and the write fails as on a full disk: the file is not reported as whole.
+    pub(super) fn write_redirected(&mut self, path: &str, data: &[u8]) -> Result<(), FsError> {
+        let size = self
+            .path(path)
+            .ok()
+            .and_then(|p| self.fs.stat(&p).ok())
+            .map_or(0, |m| usize::try_from(m.size).unwrap_or(usize::MAX));
+        let room = self.ctx.limits.max_file_bytes.saturating_sub(size);
+        let part = data.get(..room).unwrap_or(data);
+        self.write_file(path, part, true, WriteCause::Redirect)?;
+        if part.len() < data.len() {
+            return Err(FsError::NoSpace);
+        }
+        Ok(())
     }
 
     async fn run_simple(
@@ -2057,9 +2091,12 @@ impl ShellEngine {
             && self.redirect.is_none()
             && routing.d1 == Dest::Stdout
             && routing.d2 == Dest::Stderr;
+        let gathered = std::mem::replace(&mut self.gathered, !self.stdout_through);
         let mut o = self
             .dispatch(argv.clone(), routing.stdin.clone(), tty_out, out, io)
             .await;
+        self.gathered = gathered;
+        self.writer = argv.first().map(|a| octets::decode(a)).unwrap_or_default();
         if let Some(n) = reading {
             self.pop_fd_input(n, depth);
         }
@@ -2761,10 +2798,23 @@ impl ShellEngine {
                     o
                 }
             };
-            self.output_cut |= o.stdout.len() > self.ctx.limits.max_output_bytes;
-            o.stdout.truncate(self.ctx.limits.max_output_bytes);
+            let max = self.output_bound();
+            self.output_cut |= o.stdout.len() > max;
+            o.stdout.truncate(max);
             o
         })
+    }
+
+    /// How much of what a command writes is held. What goes to the client is cut at
+    /// `max_output_bytes`. What is gathered for a file, a pipe or a substitution is held up
+    /// to one byte over `max_file_bytes`, so that what cannot be kept whole is seen to be
+    /// too long rather than taken for all there was.
+    pub(super) fn output_bound(&self) -> usize {
+        let max = self.ctx.limits.max_output_bytes;
+        if self.capture == 0 && !self.gathered {
+            return max;
+        }
+        max.max(self.ctx.limits.max_file_bytes.saturating_add(1))
     }
 
     /// Remembers that output gathered on the side was cut at the limit.

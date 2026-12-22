@@ -187,6 +187,11 @@ impl Meter {
         !self.session_spent()
     }
 
+    /// Ends the line over something too long to be held, whatever is left of its budgets.
+    pub fn overrun(&self) {
+        self.trip(Exhausted::Memory);
+    }
+
     /// Appends `bytes` to `out` if the line can still afford them.
     pub fn append(&self, out: &mut Vec<u8>, bytes: &[u8]) -> bool {
         if !self.build(bytes.len()) {

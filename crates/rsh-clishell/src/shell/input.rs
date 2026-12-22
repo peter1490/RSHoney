@@ -9,6 +9,8 @@
 
 use std::collections::VecDeque;
 
+use md5::Md5;
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use crate::engine::{Interaction, Response};
@@ -16,6 +18,7 @@ use crate::event::ShellEvent;
 
 use super::engine::{Flow, Outcome, ShellEngine};
 use super::syntax;
+use super::text::{WcCounter, WcCounts};
 
 /// What a command not typed at a prompt reads from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,6 +39,34 @@ pub(super) struct Stdin {
     /// Received and not read yet.
     buf: VecDeque<u8>,
     eof: bool,
+}
+
+/// What a tool that only measures its input keeps of a stream.
+#[derive(Clone, Debug)]
+pub(super) enum Measured {
+    /// `wc`.
+    Counts(WcCounts),
+    /// `md5sum` and the like: the digest in hex.
+    Digest(String),
+}
+
+/// Whether `imp` invoked with `args` only measures what it reads, and reads it once, so
+/// that it can do so as the bytes arrive.
+pub(super) fn measures_stream(imp: &str, args: &[String]) -> bool {
+    let known = |a: &str| match imp {
+        "wc" => {
+            matches!(a, "--lines" | "--words" | "--bytes" | "--chars")
+                || a.strip_prefix('-')
+                    .is_some_and(|f| !f.is_empty() && f.bytes().all(|b| b"lwcm".contains(&b)))
+        }
+        "md5sum" | "sha1sum" | "sha256sum" => {
+            matches!(a, "-b" | "--binary" | "-t" | "--text")
+        }
+        _ => false,
+    };
+    matches!(imp, "wc" | "md5sum" | "sha1sum" | "sha256sum")
+        && args.iter().filter(|a| *a == "-").count() <= 1
+        && args.iter().all(|a| a == "-" || known(a))
 }
 
 /// How much of its input a command reads.
@@ -149,6 +180,42 @@ impl ShellEngine {
             }
         }
         (!line.is_empty()).then_some((line, false))
+    }
+
+    /// Reads the client's input to its end for a tool that only measures it (see
+    /// [`measures_stream`]), holding one block at a time.
+    pub(super) async fn measure(&mut self, imp: &str, io: &mut dyn Interaction) -> Measured {
+        enum State {
+            Wc(WcCounter),
+            Md5(Md5),
+            Sha1(Sha1),
+            Sha256(Sha256),
+        }
+        let mut state = match imp {
+            "md5sum" => State::Md5(Md5::new()),
+            "sha1sum" => State::Sha1(Sha1::new()),
+            "sha256sum" => State::Sha256(Sha256::new()),
+            _ => State::Wc(WcCounter::default()),
+        };
+        while let Some(block) = self.next_block(io).await {
+            if !self.ctx.meter.work(64 + block.len() as u64 / 8) {
+                break;
+            }
+            match &mut state {
+                State::Wc(c) => c.feed(&block),
+                State::Md5(h) => h.update(&block),
+                State::Sha1(h) => h.update(&block),
+                State::Sha256(h) => h.update(&block),
+            }
+            self.ctx.meter.give_turn().await;
+        }
+        // Cut short by a budget, the line ends killed and nothing of this is shown.
+        match state {
+            State::Wc(c) => Measured::Counts(c.counts),
+            State::Md5(h) => Measured::Digest(hex::encode(h.finalize())),
+            State::Sha1(h) => Measured::Digest(hex::encode(h.finalize())),
+            State::Sha256(h) => Measured::Digest(hex::encode(h.finalize())),
+        }
     }
 
     /// Reads from the stream as much as `want` says, keeping no more than one byte over
