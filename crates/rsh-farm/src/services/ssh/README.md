@@ -15,6 +15,7 @@ The code that both services share lives here, in `services/ssh/`. `services/teln
 | `descriptor.rs` | The service descriptor (serde, `deny_unknown_fields`) and the catalogue kinds it names |
 | `hostkeys.rs` | SSH host keys: supplied keys (OpenSSH format) or keys generated once per decoy and kept with `catalog.persistent` |
 | `shell.rs` | `CommandLine` (dialect, facts, world, honeytoken hook, capture observer), `ConnRuntime` (interactive and exec runs, cancellation, save at the end) |
+| `input.rs`, `refused.rs` | What the client sent to `exec` commands: what they read, and what nobody read |
 | `actorfs.rs` | The per-actor world: rsh-vfs over `shared::overlay::StateOverlayStore` (the node's `StateStore`, shared with FTP and SMB), rsh-clishell's `ShellFs` over a session copy, and the save step that writes changes back |
 | `telemetry.rs` | A bounded queue of notes from the engines and the command line, and the pump that turns them into `rsh_core` events and stored bodies |
 
@@ -131,6 +132,14 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
   the terminal with the dialect's line endings. Exit codes are clamped to 0..=255. A command line that fails
   internally gives exit status 1 and a `command_line_unavailable` anomaly. A cancelled run gives no
   exit status.
+- **Standard input of `exec`.** The command reads it as it arrives (`cat > x`, `sh < script`,
+  see `rsh-clishell`), with a terminal's line discipline when the client asked for one. What
+  the command read is one `rshoney.ssh` event a channel when the connection ends:
+  `input_bytes`, `input_truncated`, and the raw bytes (the first `capture.max_file_bytes` over
+  all channels) as the object `input_data`. What it did not read is the refused data above:
+  every byte is in one of the two, once. The object is not cut: a password typed to a CLI
+  dialect that asks for one is in it, as it is in the recording. A file the command wrote has
+  its own `rshoney.file` event, and the same bytes are stored once (objects are kept by hash).
 - **Per-actor world.** The world is keyed by `ctx.actor` and falls back to `session:<id>`. It is
   saved through the node's `StateStore` (profile `rsh-farm/vfs`, decoy scope) as a JSON snapshot cut
   into 45 000-byte base64 chunks. A corrupt or oversized saved world is ignored and the base tree is
@@ -143,9 +152,9 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
   Each file a command creates or changes produces one `rshoney.file` event per path, carrying the
   final content and its stored body. SSH identification, the raw KEXINIT (stored), the negotiated
   algorithms, HASSH, channel, forwarding, global and channel requests go to `rshoney.ssh`. Input
-  that no command reads (`ssh host 'cat > x' < payload`, data for a channel that is not open) is
-  one `rshoney.ssh` event a channel when the connection ends: `refused_bytes`,
-  `refused_messages`, and the first `capture.max_forward_bytes` as the object `refused_data`. Telnet
+  that no program reads (`ssh host true < payload`, data for a channel that is not open) is one
+  `rshoney.ssh` event a channel when the connection ends: `refused_bytes`, `refused_messages`,
+  and the first `capture.max_forward_bytes` as the object `refused_data`. Telnet
   login-stage lines and the negotiation fingerprint go to `rshoney.line`. Engine anomalies go to
   `rshoney.anomaly`. A read of a honeytoken path or a served honeytoken goes to `rshoney.honeytoken`.
   Download attempts go to `rshoney.outbound`, as denied or simulated (nothing is fetched). The
@@ -167,6 +176,8 @@ Verified with the system OpenSSH client (OpenSSH_10.5p1, LibreSSL 3.3.6) in `tes
 
 - password login with a honey account, and a refused wrong password;
 - `exec` output that comes from the dialect;
+- `cat > file < payload` (binary bytes kept, the file there in the next session), a script
+  piped to `sh`, and input no command reads;
 - a file written with a redirection, captured as an event and a stored body;
 - a strict host-key check that passes after a node restart (private `known_hosts`, `-F /dev/null`);
 - an interactive `-tt` session that ends when the decoy is killed.
@@ -182,18 +193,13 @@ from a reference device.
 `tests/it/svc_ssh_captured.rs` serves the captured persona of `rsh-proto-ssh`
 (`captured-openssh-10.0p1`) through the farm and replays the reference's recordings over TCP: the
 engine's scripted client (42 scenarios: authentication, channels, sessions, transport) and 59 raw
-identification and key-exchange probes. All match but `exec-stdin`, `exec-window` and
-`trailing-signal`, see below.
+identification and key-exchange probes. All match.
 The two probes that wait out the 120 s login grace time run only in the engine's own test. The
 host keys, command line and filesystem are the test's, not the reference's: what the reference's
 shell prints for real commands is not verified here.
 
 ## Known gaps
 
-- **`exec` takes no input.** `rsh_clishell::ShellSession::exec` has no way to give a command its
-  standard input, so `ssh host 'cat > file' < payload` ends at once, writes an empty file and does
-  not capture the payload (the raw stream holds it encrypted only). OpenSSH waits for the client's
-  end of file. An interactive shell session does read input.
 - No twin hand-over. `ctx.twin` relays HTTP requests and has no way to hand over a stream session.
 - SFTP `statvfs` is not supported (the engine's default answers), although the captured OpenSSH
   persona advertises it: the numbers would be invented. Uploads of unknown users are refused. SFTP over a world without a filesystem is refused (build warning).

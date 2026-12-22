@@ -1,6 +1,7 @@
-//! Channel data the engine took from a client and gave to no program: for a channel that is not
-//! open, past a window, or on a session with nothing to read it. No command and no file records
-//! it, so it is gathered here and reported once, when the connection ends: a client chooses how
+//! Channel data the engine took from a client and no program read: for a channel that is not
+//! open, past a window, on a session with nothing to read it, or left on a command's input
+//! (see `input`). No command and no file records it, so it is gathered here and reported
+//! once, when the connection ends: a client chooses how
 //! many pieces it sends, and one event a piece would crowd everything else out of the queue.
 
 use std::collections::BTreeMap;
@@ -39,6 +40,16 @@ impl RefusedData {
 
     /// `data` came for `channel` and nobody read it.
     pub fn add(&self, channel: u32, data: &[u8]) {
+        self.add_counted(
+            channel,
+            data,
+            u64::try_from(data.len()).unwrap_or(u64::MAX),
+            1,
+        );
+    }
+
+    /// The same for `bytes` bytes in `messages` messages, of which `data` is what was kept.
+    pub fn add_counted(&self, channel: u32, data: &[u8], bytes: u64, messages: u64) {
         let mut channels = self.channels.lock();
         let held: usize = channels.values().map(|k| k.data.len()).sum();
         let known = channels.contains_key(&Some(channel));
@@ -47,10 +58,8 @@ impl RefusedData {
         let room = self.limit.saturating_sub(held).min(data.len());
         kept.data
             .extend_from_slice(data.get(..room).unwrap_or_default());
-        kept.bytes = kept
-            .bytes
-            .saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
-        kept.messages = kept.messages.saturating_add(1);
+        kept.bytes = kept.bytes.saturating_add(bytes);
+        kept.messages = kept.messages.saturating_add(messages);
     }
 
     /// Reports what was gathered, one note a channel, and forgets it. Waits for room in the

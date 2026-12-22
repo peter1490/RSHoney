@@ -7,28 +7,24 @@
 //! configuration, the telemetry queue, the running sessions); [`ConnRuntime::interactive`]
 //! and [`ConnRuntime::exec`] run one channel.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use parking_lot::Mutex;
 use rsh_base::{ConnInfo, Env};
 use rsh_clishell::cli::{CliDialect, CliPersona, CompiledCli};
 use rsh_clishell::cmd::{CmdDialect, CmdPersona, CompiledCmd};
-use rsh_clishell::engine::Stream;
 use rsh_clishell::event::TermSize;
 use rsh_clishell::hooks::{DenyFetch, FetchOutcome, HoneytokenHook, NoHoneytokens, SecretRequest};
 use rsh_clishell::shell::{CompiledShell, ShellDialect, ShellPersona};
-use rsh_clishell::term::translate_newlines;
 use rsh_clishell::{
     EventRecord, Hooks, Limits, SessionOptions, SessionParams, ShellEvent, ShellObserver,
     ShellSession,
 };
 use rsh_profile::{ScopeKey, StateKey, StateStore};
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -382,15 +378,6 @@ impl CommandLine {
                     .unwrap_or_else(|| username.to_owned()),
             ],
             Prepared::Cli { .. } => Vec::new(),
-        }
-    }
-
-    /// The line ending the dialect's terminal sends.
-    fn newline(&self) -> &str {
-        match &self.engine {
-            Prepared::Shell { dialect, .. } => &dialect.dialect.terminal.newline,
-            Prepared::Cli { dialect, .. } => &dialect.dialect.terminal.newline,
-            Prepared::Cmd { dialect, .. } => &dialect.dialect.terminal.newline,
         }
     }
 
@@ -810,19 +797,23 @@ impl ConnRuntime {
         Ok(end)
     }
 
-    /// Runs one command and writes its output (with the dialect's delays) to `stdout` and
-    /// `stderr`. With `pty` (`ssh -t host command`) both streams go to `stdout`, the
-    /// terminal, with the dialect's line endings.
-    pub async fn exec<W1, W2>(
+    /// Runs one command with `input` as its standard input, writing its output (with the
+    /// dialect's delays) to `stdout` and `stderr`. With `pty` (`ssh -t host command`) the
+    /// input goes through the terminal and both streams go to `stdout`, the terminal, with
+    /// the dialect's line endings.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec<R, W1, W2>(
         &self,
         channel: u32,
         username: &str,
         command: &[u8],
-        pty: bool,
+        pty: Option<TermSize>,
+        input: R,
         stdout: &mut W1,
         stderr: &mut W2,
     ) -> Result<RunEnd, String>
     where
+        R: AsyncRead + Unpin + Send,
         W1: AsyncWrite + Unpin + Send,
         W2: AsyncWrite + Unpin + Send,
     {
@@ -830,34 +821,11 @@ impl ConnRuntime {
             return Ok(RunEnd::Cancelled);
         }
         let _guard = self.active.enter();
-        let mut session = Box::pin(self.open(channel, username, None, None)).await?;
-        let max_delay = self.cmd.limits.max_delay_ms;
-        let tty = pty.then(|| self.cmd.newline().as_bytes());
-        let work = async {
-            let result = Box::pin(session.exec(command)).await;
-            for chunk in &result.chunks {
-                let delay = chunk.delay_ms.min(max_delay);
-                if delay > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                }
-                let w: &mut (dyn AsyncWrite + Unpin + Send) = match chunk.stream {
-                    Stream::Stderr if tty.is_none() => stderr,
-                    _ => stdout,
-                };
-                let bytes = match tty {
-                    Some(newline) => Cow::Owned(translate_newlines(&chunk.bytes, newline)),
-                    None => Cow::Borrowed(chunk.bytes.as_slice()),
-                };
-                if w.write_all(&bytes).await.is_err() {
-                    break;
-                }
-            }
-            let _ = stdout.flush().await;
-            let _ = stderr.flush().await;
-            result.exit_status
-        };
+        let mut session = Box::pin(self.open(channel, username, pty, None)).await?;
         let end = tokio::select! {
-            code = Box::pin(work) => RunEnd::Done(Some(code)),
+            r = Box::pin(session.exec_with_input(command, input, stdout, stderr)) => {
+                RunEnd::Done(Some(r.exit_status))
+            }
             () = self.cancel.cancelled() => RunEnd::Cancelled,
         };
         self.keep_config(&session);

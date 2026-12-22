@@ -66,6 +66,15 @@ pub enum Note {
         /// Content beyond the capture limit was not kept.
         truncated: bool,
     },
+    /// What the command of an `exec` channel read of its standard input.
+    ExecInput {
+        /// Channel.
+        channel: u32,
+        /// Its first bytes.
+        data: Vec<u8>,
+        /// Bytes read in all.
+        bytes: u64,
+    },
     /// SSH channel data that no program was given, over the whole connection.
     RefusedData {
         /// Channel it was sent to (`None`: several, past those told apart).
@@ -483,6 +492,11 @@ impl Pump {
                 telemetry.release(u64::try_from(data.len()).unwrap_or(u64::MAX));
                 self.written(path, data, truncated).await
             }
+            Note::ExecInput {
+                channel,
+                data,
+                bytes,
+            } => self.exec_input(channel, &data, bytes).await,
             Note::RefusedData {
                 channel,
                 data,
@@ -506,6 +520,25 @@ impl Pump {
 
     fn ssh_event(&self, detail: SshDetail) -> BoxFuture<'_, ()> {
         self.emit_payload(Payload::Ssh(detail))
+    }
+
+    /// The standard input a command read, raw: what was kept of it as an object, and how much
+    /// there was.
+    async fn exec_input(&mut self, channel: u32, data: &[u8], bytes: u64) {
+        let object = self.store(BodyRole::Upload, "ssh-exec-input", data).await;
+        let mut d = ssh_detail();
+        d.channel = Some(SshChannel {
+            id: Some(channel),
+            ..SshChannel::default()
+        });
+        d.extra.insert("input_bytes".into(), json!(bytes));
+        if u64::try_from(data.len()).unwrap_or(u64::MAX) < bytes {
+            d.extra.insert("input_truncated".into(), json!(true));
+        }
+        if let Some(o) = object.and_then(|o| serde_json::to_value(o).ok()) {
+            d.extra.insert("input_data".into(), o);
+        }
+        self.ssh_event(d).await;
     }
 
     /// Data no program was given: what was kept of it as an object, and how much there was.

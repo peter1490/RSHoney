@@ -14,6 +14,7 @@ pub(crate) mod descriptor;
 pub(crate) mod files;
 pub(crate) mod forward;
 pub(crate) mod hostkeys;
+pub(crate) mod input;
 pub(crate) mod refused;
 pub(crate) mod shell;
 pub(crate) mod telemetry;
@@ -28,14 +29,15 @@ use rsh_proto_ssh::backend::{
     SessionSignal,
 };
 use rsh_proto_ssh::{
-    EndReason, FileEvent, FileSink, ForwardPolicy, HostKeySet, SshEvent, SshFileSystem, SshHandler,
-    SshPersona,
+    DataStream, EndReason, FileEvent, FileSink, ForwardPolicy, HostKeySet, SshEvent, SshFileSystem,
+    SshHandler, SshPersona,
 };
 use tokio::sync::watch;
 
 use self::descriptor::{CaptureSpec, KIND_SSH_PERSONA, ServiceDescriptor};
 use self::files::ActorFiles;
 use self::forward::Forwarding;
+use self::input::{ExecInputs, Recorded};
 use self::refused::RefusedData;
 use self::shell::{CommandLine, ConnRuntime, RunEnd, on_own_task};
 use self::telemetry::{Note, Pump, PumpConfig, Telemetry};
@@ -207,11 +209,19 @@ impl SshInstance {
             None
         };
         let refused = Arc::new(RefusedData::new(self.capture.max_forward_bytes));
+        let inputs = Arc::new(ExecInputs::new(
+            self.capture.max_file_bytes,
+            self.capture.max_forward_bytes,
+        ));
         let handler = Arc::new(Handler {
             refused: refused.clone(),
+            inputs: inputs.clone(),
             keys: self.keys.clone(),
             auth: self.auth.clone(),
-            backend: Backend { rt: rt.clone() },
+            backend: Backend {
+                rt: rt.clone(),
+                inputs: inputs.clone(),
+            },
             telemetry: telemetry.clone(),
             files,
             forward: self
@@ -250,6 +260,7 @@ impl SshInstance {
                 }
             };
             drop(engine);
+            inputs.report(&refused, rt.telemetry()).await;
             refused.report(rt.telemetry()).await;
             rt.finish().await;
             rt.telemetry().close().await;
@@ -298,6 +309,8 @@ struct Handler {
     forward: Option<Arc<dyn ForwardPolicy>>,
     /// What the client sent and no program was given.
     refused: Arc<RefusedData>,
+    /// What the client sent to the standard input of commands.
+    inputs: Arc<ExecInputs>,
 }
 
 impl SshHandler for Handler {
@@ -314,17 +327,26 @@ impl SshHandler for Handler {
     }
 
     fn event(&self, _conn: &ConnInfo, event: SshEvent) {
-        // Nothing else records what no program was given; the rest of the channel data is in
-        // the command events. Window changes and key-exchange completion carry nothing the
-        // events need.
-        if let SshEvent::ChannelData {
-            channel,
-            data,
-            refused: true,
-            ..
-        } = &event
-        {
-            self.refused.add(*channel, data);
+        // Nothing else records what no program was given, or what a command read of its
+        // standard input; the rest of the channel data is in the command events. Window
+        // changes and key-exchange completion carry nothing the events need.
+        match &event {
+            SshEvent::ChannelOpen {
+                server_channel: Some(channel),
+                ..
+            } => self.inputs.retire(*channel),
+            SshEvent::ChannelData {
+                channel,
+                stream: DataStream::Stdin,
+                data,
+                refused,
+            } => {
+                let input = self.inputs.add(*channel, data, *refused);
+                if !input && *refused {
+                    self.refused.add(*channel, data);
+                }
+            }
+            _ => {}
         }
         if matches!(
             event,
@@ -357,6 +379,7 @@ impl SshHandler for Handler {
 /// Runs the channels of one connection.
 struct Backend {
     rt: Arc<ConnRuntime>,
+    inputs: Arc<ExecInputs>,
 }
 
 fn clamp16(v: u32) -> u16 {
@@ -403,22 +426,39 @@ impl SessionBackend for Backend {
             SessionKind::Subsystem { name } => {
                 Err(BackendRefusal(format!("subsystem {name:?} is not served")))
             }
-            SessionKind::Exec { command } => Ok(Box::pin(async move {
-                let task_rt = rt.clone();
-                let end = on_own_task(async move {
-                    let SessionIo {
-                        mut stdout,
-                        mut stderr,
-                        ..
-                    } = io;
-                    let pty = request.pty.is_some();
-                    task_rt
-                        .exec(channel, &user, &command, pty, &mut stdout, &mut stderr)
-                        .await
-                })
-                .await;
-                exit_status(end.and_then(|r| r), &rt)
-            })),
+            SessionKind::Exec { command } => {
+                // Before the engine hands the channel any data.
+                let input = self.inputs.open(channel);
+                Ok(Box::pin(async move {
+                    let task_rt = rt.clone();
+                    let end = on_own_task(async move {
+                        let SessionIo {
+                            stdin,
+                            mut stdout,
+                            mut stderr,
+                            ..
+                        } = io;
+                        let pty = request.pty.as_ref().map(|p| TermSize {
+                            cols: clamp16(p.cols),
+                            rows: clamp16(p.rows),
+                        });
+                        let stdin = Recorded::new(stdin, input);
+                        task_rt
+                            .exec(
+                                channel,
+                                &user,
+                                &command,
+                                pty,
+                                stdin,
+                                &mut stdout,
+                                &mut stderr,
+                            )
+                            .await
+                    })
+                    .await;
+                    exit_status(end.and_then(|r| r), &rt)
+                }))
+            }
             SessionKind::Shell => Ok(Box::pin(async move {
                 let task_rt = rt.clone();
                 let end = on_own_task(async move {

@@ -383,10 +383,136 @@ async fn openssh_forward_to_a_socket_path_is_recorded() {
     farm.stop().await;
 }
 
-/// `ssh host command < payload`, the usual way to drop a file without `scp`: what the command
-/// did not read is kept as an object, in one event.
+/// A farm with the shell decoy and `payload` sent as the standard input of `command` over
+/// the system OpenSSH client; the answer, or `None` without a client.
+async fn send_as_input(command: &str, payload: &[u8]) -> Option<(Farm, OpenSsh, SshRun)> {
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("skipped: no OpenSSH client on PATH");
+        return None;
+    };
+    let farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut NodeConfig, _| shell_catalog(c))),
+        decoys_from: Some(Box::new(|f: &Fleet| vec![shell_decoy(f)])),
+        ..FarmOpts::default()
+    })
+    .await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+    let path = ssh.dir.path().join("payload");
+    std::fs::write(&path, payload).unwrap_or_else(|e| panic!("{e}"));
+    let input = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{e}"));
+    let mut c = ssh.command(port, USER, PASSWORD, false, &[]);
+    c.arg(command).stdin(std::process::Stdio::from(input));
+    let run = tokio::time::timeout(Duration::from_secs(60), c.output()).await;
+    let out = run
+        .unwrap_or_else(|_| panic!("ssh did not end"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let run = SshRun {
+        status: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    };
+    Some((farm, ssh, run))
+}
+
+/// The `rshoney.ssh` events that carry `field` under `rshoney.ssh`.
+fn ssh_events_with<'a>(events: &'a [serde_json::Value], field: &str) -> Vec<&'a serde_json::Value> {
+    of_dataset(events, "rshoney.ssh")
+        .into_iter()
+        .filter(|e| e.pointer(&format!("/rshoney/ssh/{field}")).is_some())
+        .collect()
+}
+
+/// `ssh host 'cat > x' < payload`, the usual way to drop a file without `scp`: the file is
+/// written in the actor's world and stored, the input is recorded once, and nothing of it
+/// counts as refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn openssh_input_that_no_command_reads_is_kept() {
+async fn openssh_input_that_a_command_reads_becomes_the_file_it_writes() {
+    let content = b"#!/bin/sh\necho dropped over stdin\n\x00\xff\r\n";
+    let Some((mut farm, ssh, run)) = send_as_input("cat > /tmp/dropper.sh", content).await else {
+        return;
+    };
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stdout, "", "{run:?}");
+    // The same actor, a later session: the file is there.
+    farm.wait_summaries(1).await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+    let listed = ssh
+        .exec(port, USER, PASSWORD, false, "wc -c /tmp/dropper.sh")
+        .await;
+    assert_eq!(listed.status, Some(0), "{listed:?}");
+    assert!(
+        listed
+            .stdout
+            .trim_start()
+            .starts_with(&content.len().to_string()),
+        "{listed:?}"
+    );
+    let events = farm.wait_summaries(2).await;
+    assert_events_valid(&events);
+    let digest = sha_hex(content);
+    let files = of_dataset(&events, "rshoney.file");
+    assert!(
+        files
+            .iter()
+            .any(|f| str_at(f, "/file/path") == Some("/tmp/dropper.sh")
+                && str_at(f, "/file/hash/sha256") == Some(digest.as_str())),
+        "{}",
+        dump(&files)
+    );
+    assert_eq!(farm.object(&digest).as_deref(), Some(&content[..]));
+    let inputs = ssh_events_with(&events, "input_bytes");
+    assert_eq!(inputs.len(), 1, "{}", dump(&inputs));
+    assert_eq!(
+        str_at(inputs[0], "/rshoney/ssh/input_data/sha256"),
+        Some(digest.as_str()),
+        "{}",
+        dump(&inputs)
+    );
+    assert_eq!(
+        inputs[0].pointer("/rshoney/ssh/input_bytes"),
+        Some(&serde_json::json!(content.len()))
+    );
+    let refused = ssh_events_with(&events, "refused_bytes");
+    assert!(refused.is_empty(), "{}", dump(&refused));
+    farm.stop().await;
+}
+
+/// A script piped to `sh` runs as it arrives and is recorded as the input it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openssh_a_script_on_standard_input_runs() {
+    let script = b"echo from-the-script > /tmp/s\ncat /tmp/s\nexit 3\necho never\n";
+    let Some((mut farm, _ssh, run)) = send_as_input("sh", script).await else {
+        return;
+    };
+    assert_eq!(run.status, Some(3), "{run:?}");
+    assert_eq!(run.stdout, "from-the-script\n", "{run:?}");
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let inputs = ssh_events_with(&events, "input_bytes");
+    assert_eq!(inputs.len(), 1, "{}", dump(&inputs));
+    let digest = sha_hex(script);
+    assert_eq!(
+        str_at(inputs[0], "/rshoney/ssh/input_data/sha256"),
+        Some(digest.as_str()),
+        "{}",
+        dump(&inputs)
+    );
+    assert_eq!(farm.object(&digest).as_deref(), Some(&script[..]));
+    let commands = of_dataset(&events, "rshoney.command");
+    assert!(
+        commands.iter().any(
+            |c| str_at(c, "/rshoney/command/execution_attempt/sha256") == Some(digest.as_str())
+        ),
+        "{}",
+        dump(&commands)
+    );
+    farm.stop().await;
+}
+
+/// A client that is killed while `cat > x` reads: the file keeps what had arrived, as the
+/// reference's does, and the input is on record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openssh_input_cut_short_is_still_a_file_and_a_record() {
     let Some(ssh) = OpenSsh::find() else {
         eprintln!("skipped: no OpenSSH client on PATH");
         return;
@@ -398,31 +524,72 @@ async fn openssh_input_that_no_command_reads_is_kept() {
     })
     .await;
     let port = farm.addr(DECOY_IP, SSH_PORT).port();
-    let payload = ssh.dir.path().join("payload");
-    let content = b"#!/bin/sh\necho dropped over stdin\n";
-    std::fs::write(&payload, content).unwrap_or_else(|e| panic!("{e}"));
-    let input = std::fs::File::open(&payload).unwrap_or_else(|e| panic!("{e}"));
     let mut c = ssh.command(port, USER, PASSWORD, false, &[]);
-    c.arg("cat > /tmp/dropper.sh")
-        .stdin(std::process::Stdio::from(input));
-    let run = tokio::time::timeout(Duration::from_secs(60), c.output()).await;
-    assert!(run.is_ok_and(|r| r.is_ok()), "ssh did not end");
+    c.arg("echo started; cat > /tmp/partial")
+        .stdin(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap_or_else(|e| panic!("{e}"));
+    let mut stdout = child.stdout.take().unwrap_or_else(|| panic!("no stdout"));
+    let mut started = [0u8; 8];
+    tokio::time::timeout(Duration::from_secs(30), stdout.read_exact(&mut started))
+        .await
+        .unwrap_or_else(|_| panic!("no answer"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut stdin = child.stdin.take().unwrap_or_else(|| panic!("no stdin"));
+    let content = b"half a payload";
+    stdin
+        .write_all(content)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    stdin.flush().await.unwrap_or_else(|e| panic!("{e}"));
+    // The client has had time to send it; then it is gone without an end of file.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    child.kill().await.unwrap_or_else(|e| panic!("{e}"));
+    drop(stdin);
     let events = farm.wait_summaries(1).await;
     assert_events_valid(&events);
-    let ssh_events = of_dataset(&events, "rshoney.ssh");
     let digest = sha_hex(content);
-    let refused: Vec<_> = ssh_events
-        .iter()
-        .filter(|e| e.pointer("/rshoney/ssh/refused_bytes").is_some())
-        .collect();
-    assert_eq!(refused.len(), 1, "{}", dump(&ssh_events));
+    let files = of_dataset(&events, "rshoney.file");
+    assert!(
+        files
+            .iter()
+            .any(|f| str_at(f, "/file/path") == Some("/tmp/partial")
+                && str_at(f, "/file/hash/sha256") == Some(digest.as_str())),
+        "{}",
+        dump(&files)
+    );
+    let inputs = ssh_events_with(&events, "input_bytes");
+    assert_eq!(inputs.len(), 1, "{}", dump(&inputs));
+    assert_eq!(
+        str_at(inputs[0], "/rshoney/ssh/input_data/sha256"),
+        Some(digest.as_str()),
+        "{}",
+        dump(&inputs)
+    );
+    farm.stop().await;
+}
+
+/// What a command does not read is kept as an object, in one event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openssh_input_that_no_command_reads_is_kept() {
+    let content = b"#!/bin/sh\necho dropped over stdin\n";
+    let Some((mut farm, _ssh, run)) = send_as_input("true", content).await else {
+        return;
+    };
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let digest = sha_hex(content);
+    let refused = ssh_events_with(&events, "refused_bytes");
+    assert_eq!(refused.len(), 1, "{}", dump(&refused));
     assert_eq!(
         str_at(refused[0], "/rshoney/ssh/refused_data/sha256"),
         Some(digest.as_str()),
         "{}",
-        dump(&ssh_events)
+        dump(&refused)
     );
     assert_eq!(farm.object(&digest).as_deref(), Some(&content[..]));
+    let inputs = ssh_events_with(&events, "input_bytes");
+    assert!(inputs.is_empty(), "{}", dump(&inputs));
     farm.stop().await;
 }
 
