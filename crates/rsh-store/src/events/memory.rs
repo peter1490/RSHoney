@@ -32,6 +32,7 @@ use crate::events::{
 };
 use crate::health::{HealthReport, SchemaVersion};
 use crate::observer::Backend;
+use crate::retention::RetentionPolicy;
 
 /// Batch tokens remembered (ClickHouse `non_replicated_deduplication_window`).
 const TOKEN_WINDOW: usize = 1000;
@@ -61,6 +62,8 @@ pub struct MemoryEventStore {
     limits: QueryLimits,
     max_rows: usize,
     inner: RwLock<Inner>,
+    /// The retention rules last applied, and whether they delete event rows.
+    retention: RwLock<Option<(RetentionPolicy, bool)>>,
 }
 
 impl std::fmt::Debug for MemoryEventStore {
@@ -80,6 +83,7 @@ impl MemoryEventStore {
             limits,
             max_rows,
             inner: RwLock::new(Inner::default()),
+            retention: RwLock::new(None),
         }
     }
 
@@ -537,6 +541,32 @@ impl MemoryEventStore {
 }
 
 impl EventStore for MemoryEventStore {
+    fn apply_retention<'a>(
+        &'a self,
+        policy: &'a RetentionPolicy,
+        delete_events: bool,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            policy.validate().map_err(StoreError::invalid)?;
+            *self.retention.write() = Some((policy.clone(), delete_events));
+            Ok(())
+        })
+    }
+
+    fn retention_drift<'a>(
+        &'a self,
+        policy: &'a RetentionPolicy,
+        delete_events: bool,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(async move {
+            Ok(match &*self.retention.read() {
+                Some((p, d)) if p == policy && *d == delete_events => Vec::new(),
+                Some(_) => vec!["events: the store holds other retention rules".to_owned()],
+                None => vec!["events: no retention rules were applied".to_owned()],
+            })
+        })
+    }
+
     fn insert<'a>(&'a self, batch: &'a EventBatch) -> BoxFuture<'a, StoreResult<InsertReport>> {
         Box::pin(async move {
             let inserted_at = Timestamp::now(&*self.env);

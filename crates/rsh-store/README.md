@@ -74,6 +74,12 @@ trait CasActorStateStore: ActorStateStore { get_entry, compare_and_set, compare_
 let jobs = Jobs { events: events.as_ref(), state: &state, objects: Buckets::new().with(ObjectKind::Capture, &captures),
                   policy: &cfg.retention, actor: "system:retention" };
 jobs.expire_credentials().await?; jobs.downsample(2).await?; jobs.expire_captures().await?;
+jobs.holds_events().await?;                  // is a case on legal hold holding events?
+// Retention on stores that exist already (EventStore, ObjectStoreExt)
+events.apply_retention(&policy, delete_events).await?;   // false: no delete rule, moves only
+events.retention_drift(&policy, delete_events).await?;   // [] when the tables read as that
+captures.apply_retention(&policy).await?;                // the bucket's lifecycle rules
+captures.retention_drift(&policy).await?;                // [] when the bucket reads as that
 jobs.erase_source(request_id).await?; jobs.set_case_legal_hold(case_id, true).await?;
 
 // Conformance suites for other crates' doubles and backends
@@ -137,7 +143,10 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   (such as `_session_daily`), but its view only sees new events: rebuild the days before.
 - **Retention as TTL**, with periods from `RetentionPolicy`: credential events expire after
   90 days, all events after 395, roll-ups after their own period. An optional move to a cold
-  volume needs a storage policy.
+  volume needs a storage policy. `apply_retention` changes the TTL of existing tables and
+  `retention_drift` reads them back (`system.tables`, the TTL clause parsed, since column
+  comments may hold the word). `delete_events = false` keeps the events table without a delete
+  rule (a legal hold); `ensure_schema` puts the configuration's periods back.
 - **Ingest.** A bounded queue (back-pressure: `submit` waits, `try_submit` fails). Batches are
   cut by rows, bytes or linger time. Inserts are idempotent: each batch carries a token
   (`insert_deduplication_token`) and the key collapses duplicates. Transient errors retry with
@@ -235,6 +244,11 @@ These are the interpretations, and they are assumptions:
   older than the credential period.
 - `aggregates_days` defaults to 1825 days, because the document says "aggregated" without a
   period.
+- While a case is on legal hold, `expire_credentials` and `downsample` spare the events that
+  held cases refer to (event ids, session ids, content keys) and the credential rows of held
+  sessions.
+- Sessions, visits, findings, source links and alerts rows have no period and are not expired;
+  the audit log is never deleted.
 - Captures are deleted after `captures_days` unless flagged, under a legal hold (state flag
   or object lock), referenced by any case item (digest, object or session) or above `low`
   severity.
@@ -263,6 +277,9 @@ These are the interpretations, and they are assumptions:
   - The init SQL applies twice.
   - Schema, health, and wrong credentials → `Forbidden`.
   - Retention changed on an existing schema, both ways.
+  - `apply_retention` with and without the delete rule, `retention_drift` reading it back as
+    the server writes it (`toDateTime(timestamp) + toIntervalDay(N) [WHERE ...]`), and a
+    hand-made change to a TTL reported as drift.
   - A table without the client SYN columns gains them; old rows read as null, new ones read
     and filter as in the double.
   - Byte-for-value round trip of every dataset's sample event.
@@ -304,7 +321,8 @@ These are the interpretations, and they are assumptions:
     marker, and refuses under a legal hold or a governance retention.
   - Hash mismatch detected after tampering behind the store's back (single and multipart
     objects).
-  - Lifecycle applies and reads back.
+  - Lifecycle applies and reads back (`retention_drift` reports a changed policy and is empty
+    again once applied).
   - Wrong secret → `Forbidden`.
 
 Not verified: AWS S3 itself (SSE-KMS, object-lock compliance mode, lifecycle transitions),

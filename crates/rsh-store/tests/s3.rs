@@ -352,6 +352,39 @@ async fn lifecycle(port: u16) -> R<()> {
     s.apply_lifecycle(&RetentionPolicy::default())
         .await
         .map_err(err("apply again"))?;
+    // What the server gives back reads as what was applied, and a changed period as drift.
+    let drift = s
+        .retention_drift(&RetentionPolicy::default())
+        .await
+        .map_err(err("drift"))?;
+    if !drift.is_empty() {
+        let xml = s.lifecycle_xml().await.map_err(err("read"))?;
+        return Err(format!("applied rules read as drift {drift:?}: {xml:?}"));
+    }
+    let other = RetentionPolicy {
+        captures_days: 45,
+        staging_days: 2,
+        objects_transition: None,
+        ..RetentionPolicy::default()
+    };
+    if s.retention_drift(&other)
+        .await
+        .map_err(err("drift other"))?
+        .len()
+        != 4
+    {
+        return Err("a changed period is not told".into());
+    }
+    s.apply_retention(&other)
+        .await
+        .map_err(err("apply other"))?;
+    let drift = s
+        .retention_drift(&other)
+        .await
+        .map_err(err("drift after"))?;
+    if !drift.is_empty() {
+        return Err(format!("{drift:?}"));
+    }
     Ok(())
 }
 

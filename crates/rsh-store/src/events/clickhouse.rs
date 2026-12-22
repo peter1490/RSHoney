@@ -272,25 +272,7 @@ impl ClickHouseEventStore {
             .await
             .map_err(|e| schema_error(&st.label, e))?;
         }
-        for st in schema::ttl_statements(&o) {
-            // A roll-up kept indefinitely: `REMOVE TTL` fails on a table that has none (a new
-            // one, or one this already ran on).
-            if let Some(table) = schema::removed_ttl_table(&o, &st)
-                && !self.has_table_ttl(&table).await?
-            {
-                continue;
-            }
-            self.execute(
-                &Sql {
-                    text: st.sql.clone(),
-                    params: Vec::new(),
-                },
-                vec![("materialize_ttl_after_modify", "0".into())],
-                "ddl",
-            )
-            .await
-            .map_err(|e| schema_error(&st.label, e))?;
-        }
+        self.run_ttl(&o, schema::ttl_statements(&o)).await?;
         self.execute(
             &Sql {
                 text: schema::version_insert(self.table(), &checksum),
@@ -307,20 +289,126 @@ impl ClickHouseEventStore {
         })
     }
 
+    async fn run_ttl(
+        &self,
+        o: &EventsSchemaOptions,
+        statements: Vec<schema::DdlStatement>,
+    ) -> StoreResult<()> {
+        for st in statements {
+            // A roll-up kept indefinitely: `REMOVE TTL` fails on a table that has none (a new
+            // one, or one this already ran on).
+            if let Some(table) = schema::removed_ttl_table(o, &st)
+                && !self.has_table_ttl(&table).await?
+            {
+                continue;
+            }
+            self.alter_ttl(&st).await?;
+        }
+        Ok(())
+    }
+
+    async fn alter_ttl(&self, st: &schema::DdlStatement) -> StoreResult<()> {
+        self.execute(
+            &Sql {
+                text: st.sql.clone(),
+                params: Vec::new(),
+            },
+            vec![("materialize_ttl_after_modify", "0".into())],
+            "ddl",
+        )
+        .await
+        .map(drop)
+        .map_err(|e| schema_error(&st.label, e))
+    }
+
+    async fn apply_ttl(&self, policy: &RetentionPolicy, delete_events: bool) -> StoreResult<()> {
+        policy.validate().map_err(StoreError::invalid)?;
+        let mut o = self.schema_options();
+        o.retention = policy.clone();
+        match schema::events_ttl_statement(&o, delete_events) {
+            Some(st) => self.alter_ttl(&st).await?,
+            None => {
+                if self.has_table_ttl(&o.table).await? {
+                    self.alter_ttl(&schema::DdlStatement {
+                        label: "events.ttl".into(),
+                        sql: format!("ALTER TABLE {} REMOVE TTL", ident(&o.table)),
+                    })
+                    .await?;
+                }
+            }
+        }
+        let rollups = schema::rollup_ttl_statements(&o);
+        self.run_ttl(&o, rollups).await
+    }
+
+    async fn ttl_drift(
+        &self,
+        policy: &RetentionPolicy,
+        delete_events: bool,
+    ) -> StoreResult<Vec<String>> {
+        let table = self.table().to_owned();
+        let mut expected = vec![(
+            table.clone(),
+            schema::events_ttl_rules(policy, delete_events),
+        )];
+        for r in Rollup::ALL {
+            let spec = r.spec();
+            let rules = spec
+                .retention
+                .days(policy)
+                .map(|days| {
+                    vec![schema::TtlRule {
+                        days,
+                        action: schema::TtlAction::Delete,
+                        only: None,
+                    }]
+                })
+                .unwrap_or_default();
+            expected.push((spec.table(&table), rules));
+        }
+        let mut b = Builder::new();
+        let names: Vec<String> = expected.iter().map(|(t, _)| b.string(t)).collect();
+        let sql = b.finish(format!(
+            "SELECT `name`, `create_table_query` FROM system.tables \
+             WHERE `database` = currentDatabase() AND `name` IN ({})",
+            names.join(", ")
+        ));
+        let rows = self
+            .select(&sql, &self.cfg.limits, expected.len(), "table_ttl")
+            .await?;
+        let mut out = Vec::new();
+        for (name, rules) in expected {
+            let found = rows
+                .iter()
+                .find(|r| r.first().and_then(Json::as_str) == Some(name.as_str()))
+                .and_then(|r| r.get(1))
+                .and_then(Json::as_str);
+            match found.map(schema::parse_table_ttl) {
+                None => out.push(format!("{name}: the table is missing")),
+                Some(Err(e)) => out.push(format!("{name}: {e}")),
+                Some(Ok(found)) => out.extend(schema::ttl_differences(&name, &rules, &found)),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the table has a TTL. Read with the TTL reader, not by looking for the word:
+    /// column comments of the events table hold it too.
     async fn has_table_ttl(&self, table: &str) -> StoreResult<bool> {
         let mut b = Builder::new();
         let name = b.string(table);
         let sql = b.finish(format!(
-            "SELECT count() FROM system.tables WHERE `database` = currentDatabase() \
-             AND `name` = {name} AND match(`create_table_query`, '\\\\sTTL\\\\s')"
+            "SELECT `create_table_query` FROM system.tables WHERE `database` = currentDatabase() \
+             AND `name` = {name}"
         ));
         let rows = self.select(&sql, &self.cfg.limits, 1, "table_ttl").await?;
-        // A 64-bit count comes back as a number or as a string, depending on the settings.
-        let count = rows.first().and_then(|r| r.first()).and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        });
-        Ok(count.is_some_and(|n| n > 0))
+        Ok(rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(Json::as_str)
+            .is_some_and(|create| {
+                schema::parse_table_ttl(create).map_or(true, |rules| !rules.is_empty())
+            }))
     }
 
     /// The recorded schema version, if any.
@@ -627,6 +715,22 @@ fn metric_value(kind: MetricKind, v: Option<&Json>) -> StoreResult<MetricValue> 
 }
 
 impl EventStore for ClickHouseEventStore {
+    fn apply_retention<'a>(
+        &'a self,
+        policy: &'a RetentionPolicy,
+        delete_events: bool,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.apply_ttl(policy, delete_events))
+    }
+
+    fn retention_drift<'a>(
+        &'a self,
+        policy: &'a RetentionPolicy,
+        delete_events: bool,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(self.ttl_drift(policy, delete_events))
+    }
+
     fn insert<'a>(&'a self, batch: &'a EventBatch) -> BoxFuture<'a, StoreResult<InsertReport>> {
         Box::pin(async move {
             let rows = u64::try_from(batch.len()).unwrap_or(u64::MAX);

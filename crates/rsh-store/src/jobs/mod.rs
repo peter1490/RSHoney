@@ -246,6 +246,32 @@ struct Held {
     shas: BTreeSet<String>,
 }
 
+/// Most values in one exclusion list (the events store refuses longer ones).
+const HELD_PER_LIST: usize = 1_000;
+
+impl Held {
+    /// Whether any event is evidence: by id, by store key or by session.
+    fn holds_events(&self) -> bool {
+        !(self.event_ids.is_empty() && self.content_keys.is_empty() && self.sessions.is_empty())
+    }
+
+    /// Conditions an event must meet to be none of the held ones.
+    fn spared(&self) -> Vec<Filter> {
+        let mut out = Vec::new();
+        for (column, values) in [
+            ("event_id", &self.event_ids),
+            (crate::events::columns::KEY_COLUMN, &self.content_keys),
+            ("rshoney_session_id", &self.sessions),
+        ] {
+            let values: Vec<&str> = values.iter().map(String::as_str).collect();
+            for chunk in values.chunks(HELD_PER_LIST) {
+                out.push(Filter::negate(Filter::is_in(column, chunk.iter().copied())));
+            }
+        }
+        out
+    }
+}
+
 fn days(n: u32) -> Duration {
     Duration::from_secs(RetentionPolicy::days_secs(n))
 }
@@ -306,14 +332,23 @@ impl Jobs<'_> {
             .await
     }
 
+    /// Whether a case under legal hold names events (by id, store key or session). While it
+    /// does, an age rule of the events store would delete evidence: the retention rules then
+    /// leave deletion to [`Jobs::expire_credentials`] and [`Jobs::downsample`], which spare it.
+    pub async fn holds_events(&self) -> StoreResult<bool> {
+        Ok(self.held().await?.holds_events())
+    }
+
     /// Deletes credential-attempt events and per-secret roll-up rows older than
-    /// `credentials_days`. The user-name roll-up is not touched: user names stay in aggregate.
+    /// `credentials_days`, except the evidence of cases under legal hold. The user-name
+    /// roll-up is not touched: user names stay in aggregate.
     pub async fn expire_credentials(&self) -> StoreResult<CredentialExpiryReport> {
         let now = self.state.now();
         let cutoff = before(now, days(self.policy.credentials_days));
-        let events_deleted = self
-            .delete_events(cutoff, Filter::eq("event_dataset", "rshoney.credential"))
-            .await?;
+        let held = self.held().await?;
+        let mut filters = vec![Filter::eq("event_dataset", "rshoney.credential")];
+        filters.extend(held.spared());
+        let events_deleted = self.delete_events(cutoff, Filter::and(filters)).await?;
         self.events
             .delete_rollup_rows(Rollup::CredentialDaily, Some(cutoff), None)
             .await?;
@@ -322,7 +357,11 @@ impl Jobs<'_> {
             .erase_rows::<CredentialRow>(
                 vec![Cond::Lt("observed_at".into(), SqlValue::Timestamp(cutoff))],
                 ("expire", "EventStore", "credentials"),
-                &|_| false,
+                &|r| {
+                    r.session_id
+                        .as_ref()
+                        .is_some_and(|s| held.sessions.contains(s))
+                },
                 &|_| None,
                 &mut ignored,
                 (&mut erasure::RowPosition::default(), MAX_RECORDS_PER_RUN),
@@ -361,17 +400,29 @@ impl Jobs<'_> {
         } else {
             None
         };
+        let held = self.held().await?;
+        let spare_and = |mut filters: Vec<Filter>| {
+            filters.extend(held.spared());
+            if filters.is_empty() {
+                Filter::All
+            } else {
+                Filter::and(filters)
+            }
+        };
         let events_expired = self
-            .delete_events(before(now, days(p.events_total_days)), Filter::All)
+            .delete_events(
+                before(now, days(p.events_total_days)),
+                spare_and(Vec::new()),
+            )
             .await?;
         let internal_events_expired = match p.internal_events_days {
             Some(d) => {
                 self.delete_events(
                     before(now, days(d)),
-                    Filter::eq(
+                    spare_and(vec![Filter::eq(
                         "rshoney_decoy_exposure",
                         rsh_core::ExposureClass::Internal.as_str(),
-                    ),
+                    )]),
                 )
                 .await?
             }

@@ -688,6 +688,51 @@ async fn erasure_finds_addresses_written_in_other_notations() {
 }
 
 #[tokio::test]
+async fn expiry_spares_the_evidence_of_cases_on_legal_hold() {
+    let w = World::new();
+    let session = |mut e: Event, id: &str| {
+        e.rshoney.session = Some(SessionBlock {
+            id: Some(id.into()),
+            ..Default::default()
+        });
+        e
+    };
+    w.insert(&[
+        session(credential(w.ago(100), "held-cred", "root"), "held-session"),
+        credential(w.ago(100), "free-cred", "root"),
+        session(
+            event(w.ago(400), Dataset::Http, "in-session", "203.0.113.1"),
+            "held-session",
+        ),
+        event(w.ago(400), Dataset::Http, "named", "203.0.113.2"),
+        event(w.ago(400), Dataset::Http, "gone", "203.0.113.3"),
+    ])
+    .await;
+    assert!(!w.jobs().holds_events().await.unwrap());
+    // A case that is not on hold holds nothing.
+    w.case(false, &[(CaseItemKind::Event, "free-cred".into())])
+        .await;
+    assert!(!w.jobs().holds_events().await.unwrap());
+    w.case(
+        true,
+        &[
+            (CaseItemKind::Session, "held-session".into()),
+            (CaseItemKind::Event, "named".into()),
+        ],
+    )
+    .await;
+    assert!(w.jobs().holds_events().await.unwrap());
+
+    let window = TimeRange::new(w.ago(401), w.ago(2));
+    let report = w.jobs().expire_credentials().await.unwrap();
+    assert_eq!(report.events_deleted, 1, "only the attempt nobody holds");
+    let report = w.jobs().downsample(0).await.unwrap();
+    assert_eq!(report.events_expired, 1, "only the event nobody holds");
+    let left = w.count(window, Filter::All).await;
+    assert_eq!(left, 3, "the held session and the named event stay");
+}
+
+#[tokio::test]
 async fn legal_hold_propagates_to_objects() {
     let w = World::new();
     let obj = w.object(ObjectKind::Capture, b"evidence", |_| {}).await;

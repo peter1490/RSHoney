@@ -172,32 +172,252 @@ pub const SKIP_INDEXES: &[(&str, &str, &str)] = &[
     ("idx_text", TEXT_COLUMN, "ngrambf_v1(4, 32768, 3, 0)"),
 ];
 
-fn ttl_clause(table_retention: &RetentionPolicy) -> String {
-    let r = table_retention;
-    let ts = "toDateTime(`timestamp`)";
-    let mut rules = vec![format!(
-        "{ts} + INTERVAL {} DAY DELETE WHERE `event_dataset` = {}",
-        r.credentials_days,
-        sql_string("rshoney.credential")
-    )];
-    if let Some(d) = r.internal_events_days {
-        rules.push(format!(
-            "{ts} + INTERVAL {d} DAY DELETE WHERE `rshoney_decoy_exposure` = {}",
-            sql_string("internal")
-        ));
+/// What one rule of a table's TTL does once its age is reached.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TtlAction {
+    /// The rows are deleted.
+    Delete,
+    /// The rows move to a volume.
+    Move(String),
+}
+
+/// One rule of a table's TTL, as generated or as read back from the server.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TtlRule {
+    /// Age in days.
+    pub days: u32,
+    /// What happens.
+    pub action: TtlAction,
+    /// Restricted to the rows where this column has this value.
+    pub only: Option<(String, String)>,
+}
+
+impl std::fmt::Display for TtlRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.action {
+            TtlAction::Delete => write!(f, "delete after {} days", self.days)?,
+            TtlAction::Move(v) => write!(f, "move to volume {v} after {} days", self.days)?,
+        }
+        if let Some((c, v)) = &self.only {
+            write!(f, " where {c} = {v}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The events table's TTL rules of `r`. Without `delete_events`, no rule deletes event rows.
+pub fn events_ttl_rules(r: &RetentionPolicy, delete_events: bool) -> Vec<TtlRule> {
+    let mut rules = Vec::new();
+    if delete_events {
+        rules.push(TtlRule {
+            days: r.credentials_days,
+            action: TtlAction::Delete,
+            only: Some(("event_dataset".into(), "rshoney.credential".into())),
+        });
+        if let Some(d) = r.internal_events_days {
+            rules.push(TtlRule {
+                days: d,
+                action: TtlAction::Delete,
+                only: Some(("rshoney_decoy_exposure".into(), "internal".into())),
+            });
+        }
     }
     if let Some(v) = &r.events_cold_volume {
-        rules.push(format!(
-            "{ts} + INTERVAL {} DAY TO VOLUME {}",
-            r.events_hot_days,
-            sql_string(v)
+        rules.push(TtlRule {
+            days: r.events_hot_days,
+            action: TtlAction::Move(v.clone()),
+            only: None,
+        });
+    }
+    if delete_events {
+        rules.push(TtlRule {
+            days: r.events_total_days,
+            action: TtlAction::Delete,
+            only: None,
+        });
+    }
+    rules
+}
+
+fn rule_sql(age_of: &str, rule: &TtlRule) -> String {
+    let mut s = format!("{age_of} + INTERVAL {} DAY", rule.days);
+    match &rule.action {
+        TtlAction::Delete => s.push_str(" DELETE"),
+        TtlAction::Move(v) => {
+            let _ = write!(s, " TO VOLUME {}", sql_string(v));
+        }
+    }
+    if let Some((column, value)) = &rule.only {
+        let _ = write!(s, " WHERE `{column}` = {}", sql_string(value));
+    }
+    s
+}
+
+fn ttl_clause(table_retention: &RetentionPolicy) -> String {
+    let rules = events_ttl_rules(table_retention, true);
+    let ts = "toDateTime(`timestamp`)";
+    let rendered: Vec<String> = rules.iter().map(|r| rule_sql(ts, r)).collect();
+    rendered.join(",\n    ")
+}
+
+/// The `ALTER TABLE` that puts the events table's TTL of `o` in place, `None` when there is no
+/// rule left and the table's TTL is to be removed.
+pub(crate) fn events_ttl_statement(
+    o: &EventsSchemaOptions,
+    delete_events: bool,
+) -> Option<DdlStatement> {
+    let ts = "toDateTime(`timestamp`)";
+    let rules: Vec<String> = events_ttl_rules(&o.retention, delete_events)
+        .iter()
+        .map(|r| rule_sql(ts, r))
+        .collect();
+    (!rules.is_empty()).then(|| DdlStatement {
+        label: "events.ttl".into(),
+        sql: format!(
+            "ALTER TABLE {} MODIFY TTL {}",
+            ident(&o.table),
+            rules.join(", ")
+        ),
+    })
+}
+
+/// The position of `needle` in `s` outside quoted text (`'…'` and `` `…` ``).
+fn find_unquoted(s: &str, needle: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if s.get(i..).is_some_and(|rest| rest.starts_with(needle)) {
+                    return Some(i);
+                }
+                if c == '\'' || c == '`' {
+                    quote = Some(c);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Splits at the commas that are outside brackets and quotes.
+fn top_level_parts(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut from) = (0u32, 0usize);
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '\'' | '`' => quote = Some(c),
+                '(' => depth = depth.saturating_add(1),
+                ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    parts.push(s.get(from..i).unwrap_or_default());
+                    from = i.saturating_add(1);
+                }
+                _ => {}
+            },
+        }
+    }
+    parts.push(s.get(from..).unwrap_or_default());
+    parts
+}
+
+fn leading_number(s: &str) -> Option<u32> {
+    let digits: String = s.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// The text between the first pair of single quotes of `s`.
+fn quoted(s: &str) -> Option<String> {
+    let rest = s.split_once('\'')?.1;
+    Some(rest.split_once('\'')?.0.to_owned())
+}
+
+fn parse_rule(text: &str) -> Option<TtlRule> {
+    let days = match text.split_once("toIntervalDay(") {
+        Some((_, rest)) => leading_number(rest)?,
+        None => {
+            let rest = text.split_once("INTERVAL ")?.1;
+            let n = leading_number(rest)?;
+            if !rest
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .starts_with(" DAY")
+            {
+                return None;
+            }
+            n
+        }
+    };
+    let (head, only) = match find_unquoted(text, " WHERE ") {
+        Some(i) => {
+            let condition = text.get(i.saturating_add(7)..)?;
+            let (column, value) = condition.split_once('=')?;
+            let column = column.trim_matches(|c: char| c.is_whitespace() || "`()".contains(c));
+            (text.get(..i)?, Some((column.to_owned(), quoted(value)?)))
+        }
+        None => (text, None),
+    };
+    let action = match find_unquoted(head, " TO VOLUME ") {
+        Some(i) => TtlAction::Move(quoted(head.get(i..)?)?),
+        None if find_unquoted(head, " TO DISK ").is_some() => return None,
+        None => TtlAction::Delete,
+    };
+    Some(TtlRule { days, action, only })
+}
+
+/// The TTL rules of a table's `create_table_query`, as ClickHouse gives it back; empty when the
+/// table has none.
+pub fn parse_table_ttl(create_query: &str) -> Result<Vec<TtlRule>, String> {
+    let flat = create_query.replace(['\n', '\r', '\t'], " ");
+    let Some(at) = find_unquoted(&flat, " TTL ") else {
+        return Ok(Vec::new());
+    };
+    let mut section = flat.get(at.saturating_add(5)..).unwrap_or_default();
+    for end in [" SETTINGS ", " COMMENT "] {
+        if let Some(i) = find_unquoted(section, end) {
+            section = section.get(..i).unwrap_or_default();
+        }
+    }
+    top_level_parts(section)
+        .into_iter()
+        .map(|rule| {
+            parse_rule(rule).ok_or_else(|| format!("unreadable TTL rule `{}`", rule.trim()))
+        })
+        .collect()
+}
+
+/// How `found` differs from `expected`, as sentences about `table`.
+pub(crate) fn ttl_differences(table: &str, expected: &[TtlRule], found: &[TtlRule]) -> Vec<String> {
+    let mut out = Vec::new();
+    for rule in expected.iter().filter(|r| !found.contains(r)) {
+        out.push(format!("{table}: the store has no rule to {rule}"));
+    }
+    for rule in found.iter().filter(|r| !expected.contains(r)) {
+        out.push(format!(
+            "{table}: the store would {rule}, which the settings do not say"
         ));
     }
-    rules.push(format!(
-        "{ts} + INTERVAL {} DAY DELETE",
-        r.events_total_days
-    ));
-    rules.join(",\n    ")
+    out
 }
 
 /// Memory-related table settings that `ALTER TABLE … MODIFY SETTING` can change on an existing
@@ -474,14 +694,14 @@ pub fn events_ddl(o: &EventsSchemaOptions) -> Vec<DdlStatement> {
 /// [`crate::events::ClickHouseEventStore::ensure_schema`] with `materialize_ttl_after_modify
 /// = 0`, so existing parts are not rewritten at once).
 pub fn ttl_statements(o: &EventsSchemaOptions) -> Vec<DdlStatement> {
-    let mut out = vec![DdlStatement {
-        label: "events.ttl".into(),
-        sql: format!(
-            "ALTER TABLE {} MODIFY TTL {}",
-            ident(&o.table),
-            ttl_clause(&o.retention).replace("\n    ", " ")
-        ),
-    }];
+    let mut out: Vec<DdlStatement> = events_ttl_statement(o, true).into_iter().collect();
+    out.extend(rollup_ttl_statements(o));
+    out
+}
+
+/// The roll-up part of [`ttl_statements`].
+pub(crate) fn rollup_ttl_statements(o: &EventsSchemaOptions) -> Vec<DdlStatement> {
+    let mut out = Vec::new();
     for r in Rollup::ALL {
         let spec = r.spec();
         let sql = match spec.retention.days(&o.retention) {
@@ -624,6 +844,51 @@ mod tests {
         assert!(sql.contains("INTERVAL 90 DAY TO VOLUME 'cold'"));
         assert!(sql.contains("INTERVAL 30 DAY DELETE WHERE `rshoney_decoy_exposure` = 'internal'"));
         assert!(sql.contains("storage_policy = 'tiered'"));
+    }
+
+    #[test]
+    fn a_table_ttl_is_read_as_the_server_writes_it() {
+        // The shape ClickHouse 26.8 gives back: intervals as functions, `DELETE` left out,
+        // and the word TTL in a column comment (with an escaped quote) before the clause.
+        let create = "CREATE TABLE rsh.e (`a` UInt16 COMMENT 'Client SYN: TTL or hop limit, don\\'t.') \
+            ENGINE = ReplacingMergeTree ORDER BY a TTL toDateTime(timestamp) + toIntervalDay(60) \
+            WHERE event_dataset = 'rshoney.credential', toDateTime(timestamp) + toIntervalDay(90) \
+            TO VOLUME 'cold', toDateTime(timestamp) + toIntervalDay(395) SETTINGS index_granularity = 8192";
+        let policy = RetentionPolicy {
+            credentials_days: 60,
+            events_cold_volume: Some("cold".into()),
+            ..RetentionPolicy::default()
+        };
+        let read = parse_table_ttl(create).unwrap();
+        assert_eq!(read, events_ttl_rules(&policy, true));
+        assert!(ttl_differences("e", &events_ttl_rules(&policy, true), &read).is_empty());
+        assert_eq!(
+            ttl_differences("e", &events_ttl_rules(&policy, false), &read).len(),
+            2,
+            "both delete rules are beyond what a hold allows"
+        );
+        assert!(
+            parse_table_ttl("CREATE TABLE t (`a` UInt8 COMMENT ' TTL ') ENGINE = Log")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_table_ttl("CREATE TABLE t TTL a + toIntervalMonth(1)").is_err());
+        // What this module writes reads back.
+        let rendered = format!("x TTL {} SETTINGS y = 1", ttl_clause(&policy));
+        assert_eq!(
+            parse_table_ttl(&rendered).unwrap(),
+            events_ttl_rules(&policy, true)
+        );
+        for hostile in [
+            "",
+            " TTL ",
+            " TTL ,",
+            " TTL '",
+            " TTL (((",
+            "é TTL é WHERE =",
+        ] {
+            let _ = parse_table_ttl(hostile);
+        }
     }
 
     #[test]

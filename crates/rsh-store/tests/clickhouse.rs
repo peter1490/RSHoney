@@ -492,6 +492,7 @@ async fn clickhouse_backend() {
     step!("init_sql_file_applies_twice", init_sql_file(&container));
     step!("schema_and_health", schema_and_health(port));
     step!("retention_changes", retention_changes(&container));
+    step!("retention_read_back", retention_read_back(&container));
     step!("client_syn_columns", client_syn_columns(&container));
     step!("round_trip_every_dataset", round_trip(port));
     step!("idempotent_reinsert_and_rollups", idempotent(port));
@@ -761,6 +762,85 @@ async fn retention_changes(c: &Container) -> R<()> {
         if create.is_empty() || create.contains(" TTL ") != expires {
             return Err(format!("{what}: expected TTL {expires}: {create}"));
         }
+    }
+    Ok(())
+}
+
+/// Retention applied to a running store is read back from the server's own table definitions,
+/// with and without the rules that delete event rows (a legal hold), with a tier move and an
+/// internal-decoy period, and drift is told when the server holds something else.
+async fn retention_read_back(c: &Container) -> R<()> {
+    let store = ClickHouseEventStore::new(
+        config(c.host_port, "events_apply"),
+        RetentionPolicy::default(),
+        Arc::new(TestEnv::default()),
+    )
+    .map_err(err("new"))?;
+    store.ensure_schema().await.map_err(err("ensure_schema"))?;
+    let policy = RetentionPolicy {
+        internal_events_days: Some(40),
+        aggregates_days: None,
+        credentials_days: 60,
+        ..RetentionPolicy::default()
+    };
+    let drift = store
+        .retention_drift(&policy, true)
+        .await
+        .map_err(err("drift before"))?;
+    if drift.is_empty() {
+        return Err("the default rules read as the new ones".into());
+    }
+    for delete_events in [true, false, true] {
+        for round in 0..2 {
+            store
+                .apply_retention(&policy, delete_events)
+                .await
+                .map_err(|e| format!("apply {delete_events}, round {round}: {e}"))?;
+        }
+        let drift = store
+            .retention_drift(&policy, delete_events)
+            .await
+            .map_err(err("drift"))?;
+        if !drift.is_empty() {
+            return Err(format!("drift after applying {delete_events}: {drift:?}"));
+        }
+        // The table's own clause (column comments hold the word TTL too, so only what
+        // follows the sorting key is looked at).
+        let clause = client(
+            c,
+            "SELECT substring(create_table_query, position(create_table_query, ' ORDER BY ')) \
+             FROM system.tables WHERE database = 'rsh' AND name = 'events_apply'",
+        )?;
+        let clause = clause
+            .split(" SETTINGS ")
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        eprintln!("table clause (delete_events={delete_events}): {clause}");
+        if clause.contains(" TTL ") != delete_events {
+            return Err(format!("delete rules {delete_events}: {clause}"));
+        }
+        // The other mode is not what the server holds.
+        if store
+            .retention_drift(&policy, !delete_events)
+            .await
+            .map_err(err("drift other"))?
+            .is_empty()
+        {
+            return Err("the other mode reads as in place".into());
+        }
+    }
+    // A change made behind the store's back is told.
+    client(
+        c,
+        "ALTER TABLE rsh.events_apply MODIFY TTL toDateTime(timestamp) + INTERVAL 7 DAY",
+    )?;
+    let drift = store
+        .retention_drift(&policy, true)
+        .await
+        .map_err(err("drift tampered"))?;
+    if !drift.iter().any(|d| d.contains("after 7 days")) {
+        return Err(format!("{drift:?}"));
     }
     Ok(())
 }

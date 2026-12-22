@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{StoreError, StoreResult};
 use crate::health::HealthReport;
+use crate::retention::RetentionPolicy;
 
 pub mod lifecycle;
 mod memory;
@@ -33,7 +34,8 @@ mod s3;
 
 pub use crate::state::model::ObjectKind;
 pub use lifecycle::{
-    EXPIRE_VALUE, LifecycleRule, RETENTION_TAG, RuleAction, lifecycle_rules, render_lifecycle_xml,
+    EXPIRE_VALUE, LifecycleRule, RETENTION_TAG, RuleAction, lifecycle_rules, parse_lifecycle_xml,
+    render_lifecycle_xml,
 };
 pub use memory::MemoryObjects;
 pub use s3::S3ObjectStore;
@@ -163,6 +165,32 @@ pub trait ObjectStoreExt: ObjectStore {
 
     /// Reachability of the backend and existence of the bucket.
     fn health(&self) -> BoxFuture<'_, HealthReport>;
+
+    /// Puts the retention periods of `policy` on the bucket as its lifecycle rules. A store
+    /// with no lifecycle of its own refuses.
+    fn apply_retention<'a>(
+        &'a self,
+        _policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async {
+            Err(StoreError::invalid(
+                "this object store applies no retention",
+            ))
+        })
+    }
+
+    /// Reads the lifecycle rules back and says how they differ from those of `policy`; empty
+    /// when the bucket holds exactly them.
+    fn retention_drift<'a>(
+        &'a self,
+        _policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(async {
+            Err(StoreError::invalid(
+                "this object store applies no retention",
+            ))
+        })
+    }
 
     /// Every stored version of an object, newest first, delete markers included (at most
     /// [`MAX_VERSIONS`]). A backend without versioning reports the current object as its only

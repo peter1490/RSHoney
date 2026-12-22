@@ -169,6 +169,101 @@ pub fn render_lifecycle_xml(rules: &[LifecycleRule]) -> String {
     x
 }
 
+/// The text of an XML element's content, with the five predefined entities read back.
+fn xml_text(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// The content of the first `<name>` element of `xml`; empty for `<name/>`.
+fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    if let Some((_, rest)) = xml.split_once(&open) {
+        return rest
+            .split_once(&format!("</{name}>"))
+            .map(|(inner, _)| inner);
+    }
+    [format!("<{name}/>"), format!("<{name} />")]
+        .iter()
+        .any(|e| xml.contains(e.as_str()))
+        .then_some("")
+}
+
+fn number(xml: &str, outer: &str, inner: &str) -> Option<u32> {
+    element(element(xml, outer)?, inner)?.trim().parse().ok()
+}
+
+/// The enabled rules of a `GetBucketLifecycleConfiguration` document, for comparison with what
+/// was applied. A rule whose action this module does not write is returned as no rule.
+pub fn parse_lifecycle_xml(xml: &str) -> Vec<LifecycleRule> {
+    let mut rules = Vec::new();
+    for rule in xml.split("<Rule>").skip(1) {
+        let rule = rule.split_once("</Rule>").map_or(rule, |(inner, _)| inner);
+        if element(rule, "Status").map(str::trim) != Some("Enabled") {
+            continue;
+        }
+        let action = if let Some(days) = number(rule, "Expiration", "Days") {
+            RuleAction::Expire { days }
+        } else if let Some(days) = number(
+            rule,
+            "AbortIncompleteMultipartUpload",
+            "DaysAfterInitiation",
+        ) {
+            RuleAction::AbortIncompleteMultipart { days }
+        } else if let Some(days) = number(rule, "NoncurrentVersionExpiration", "NoncurrentDays") {
+            RuleAction::ExpireNoncurrent { days }
+        } else if let (Some(days), Some(class)) = (
+            number(rule, "Transition", "Days"),
+            element(rule, "Transition").and_then(|t| element(t, "StorageClass")),
+        ) {
+            RuleAction::Transition {
+                days,
+                storage_class: xml_text(class.trim()),
+            }
+        } else {
+            continue;
+        };
+        let filter = element(rule, "Filter").unwrap_or(rule);
+        let tag = element(filter, "Tag")
+            .and_then(|t| Some((xml_text(element(t, "Key")?), xml_text(element(t, "Value")?))));
+        rules.push(LifecycleRule {
+            id: element(rule, "ID").map(xml_text).unwrap_or_default(),
+            prefix: element(filter, "Prefix").map(xml_text).unwrap_or_default(),
+            tag,
+            action,
+        });
+    }
+    rules
+}
+
+/// How `found` differs from `expected`, as sentences about `bucket`.
+pub(crate) fn lifecycle_differences(
+    bucket: &str,
+    expected: &[LifecycleRule],
+    found: &[LifecycleRule],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in expected.iter().filter(|r| !found.contains(r)) {
+        out.push(format!(
+            "{bucket}: the lifecycle rule {} is not in place",
+            r.id
+        ));
+    }
+    for r in found
+        .iter()
+        .filter(|r| !expected.iter().any(|e| e.id == r.id))
+    {
+        out.push(format!(
+            "{bucket}: the bucket has a lifecycle rule {} the settings do not say",
+            r.id
+        ));
+    }
+    out
+}
+
 /// Escapes text for an XML element.
 pub(crate) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -207,6 +302,53 @@ mod tests {
         let samples = lifecycle_rules(&p, ObjectKind::Sample, "");
         assert!(samples.iter().all(|r| r.id != "rsh-captures-expirable"));
         assert!(samples.iter().any(|r| r.prefix == "staging/"));
+    }
+
+    #[test]
+    fn rendered_rules_read_back_as_they_were_written() {
+        let p = RetentionPolicy {
+            objects_transition: Some(Transition {
+                days: 60,
+                storage_class: "STANDARD_IA".into(),
+            }),
+            ..RetentionPolicy::default()
+        };
+        for prefix in ["", "rsh/", "a&b<'\"/"] {
+            let rules = lifecycle_rules(&p, ObjectKind::Capture, prefix);
+            let read = parse_lifecycle_xml(&render_lifecycle_xml(&rules));
+            assert_eq!(read, rules, "{prefix}");
+            assert!(lifecycle_differences("captures", &rules, &read).is_empty());
+        }
+        let rules = lifecycle_rules(&p, ObjectKind::Capture, "");
+        // A changed period, a disabled rule and a foreign rule are all differences.
+        let xml = render_lifecycle_xml(&rules);
+        let changed = xml.replace("<Days>30</Days>", "<Days>31</Days>");
+        assert_eq!(
+            lifecycle_differences("c", &rules, &parse_lifecycle_xml(&changed)).len(),
+            1
+        );
+        let disabled = xml.replacen("Enabled", "Disabled", 1);
+        assert_eq!(
+            lifecycle_differences("c", &rules, &parse_lifecycle_xml(&disabled)).len(),
+            1
+        );
+        let mut foreign = rules.clone();
+        foreign.push(LifecycleRule {
+            id: "hand-made".into(),
+            prefix: String::new(),
+            tag: None,
+            action: RuleAction::Expire { days: 1 },
+        });
+        assert_eq!(lifecycle_differences("c", &rules, &foreign).len(), 1);
+        // Nothing hostile makes the reader fail.
+        for text in [
+            "<Rule>",
+            "<Rule><ID>x</ID>",
+            "<Rule><Status>Enabled</Status></Rule>",
+            "\u{0}<Rule/>",
+        ] {
+            let _ = parse_lifecycle_xml(text);
+        }
     }
 
     #[test]

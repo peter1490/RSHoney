@@ -24,7 +24,10 @@ use rusty_s3::{Bucket, Method, UrlStyle};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use super::lifecycle::{EXPIRE_VALUE, RETENTION_TAG, lifecycle_rules, render_lifecycle_xml};
+use super::lifecycle::{
+    EXPIRE_VALUE, RETENTION_TAG, lifecycle_differences, lifecycle_rules, parse_lifecycle_xml,
+    render_lifecycle_xml,
+};
 use super::{
     ByteStream, MAX_VERSIONS, OBJECTS_DIR, ObjectInfo, ObjectKind, ObjectStoreExt, ObjectVersion,
     PutOptions, STAGING_DIR, collect_bounded, digest_from_key, len_u64, object_key, verifying,
@@ -1020,6 +1023,34 @@ impl ObjectStore for S3ObjectStore {
 }
 
 impl ObjectStoreExt for S3ObjectStore {
+    fn apply_retention<'a>(
+        &'a self,
+        policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            policy.validate().map_err(StoreError::invalid)?;
+            self.apply_lifecycle(policy).await
+        })
+    }
+
+    fn retention_drift<'a>(
+        &'a self,
+        policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(async move {
+            let expected = lifecycle_rules(policy, self.kind, &self.shared.cfg.key_prefix);
+            Ok(match self.lifecycle_xml().await? {
+                Some(xml) => {
+                    lifecycle_differences(self.bucket_name(), &expected, &parse_lifecycle_xml(&xml))
+                }
+                None => vec![format!(
+                    "{}: the bucket has no lifecycle configuration",
+                    self.bucket_name()
+                )],
+            })
+        })
+    }
+
     fn put_with<'a>(
         &'a self,
         data: Bytes,

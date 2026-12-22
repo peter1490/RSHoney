@@ -19,6 +19,7 @@ use super::{
 use crate::error::{StoreError, StoreResult};
 use crate::health::HealthReport;
 use crate::observer::Backend;
+use crate::retention::RetentionPolicy;
 
 /// Size of the chunks `get_stream` yields.
 const CHUNK: usize = 64 << 10;
@@ -43,6 +44,8 @@ pub struct MemoryObjects {
     inner: Mutex<Inner>,
     limits: ObjectStoreLimits,
     env: Arc<dyn Env>,
+    /// The retention last applied (the double has no rules of its own).
+    retention: Mutex<Option<RetentionPolicy>>,
 }
 
 impl std::fmt::Debug for MemoryObjects {
@@ -68,6 +71,7 @@ impl MemoryObjects {
             inner: Mutex::new(Inner::default()),
             limits,
             env,
+            retention: Mutex::new(None),
         }
     }
 
@@ -189,6 +193,30 @@ impl ObjectStore for MemoryObjects {
 }
 
 impl ObjectStoreExt for MemoryObjects {
+    fn apply_retention<'a>(
+        &'a self,
+        policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            policy.validate().map_err(StoreError::invalid)?;
+            *self.retention.lock() = Some(policy.clone());
+            Ok(())
+        })
+    }
+
+    fn retention_drift<'a>(
+        &'a self,
+        policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(async move {
+            Ok(match &*self.retention.lock() {
+                Some(p) if p == policy => Vec::new(),
+                Some(_) => vec!["the store holds other retention rules".to_owned()],
+                None => vec!["no retention rules were applied".to_owned()],
+            })
+        })
+    }
+
     fn put_with<'a>(
         &'a self,
         data: Bytes,

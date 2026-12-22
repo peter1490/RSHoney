@@ -24,8 +24,9 @@ use rsh_core::event::{FlatRow, FlatValue, columns as core_columns};
 use rsh_core::{Event, Timestamp};
 use sha2::{Digest, Sha256};
 
-use crate::error::StoreResult;
+use crate::error::{StoreError, StoreResult};
 use crate::health::HealthReport;
+use crate::retention::RetentionPolicy;
 
 pub use clickhouse::ClickHouseEventStore;
 pub use columns::{ColumnInfo, ColumnOrigin, ColumnRef};
@@ -304,6 +305,37 @@ pub trait EventStore: Send + Sync + 'static {
                 .await?;
             }
             Ok(())
+        })
+    }
+
+    /// Puts the retention periods of `policy` on the store as its own rules (ClickHouse TTL).
+    /// With `delete_events` false the event rows get no delete rule, so that a job which spares
+    /// held evidence is what deletes them (aggregates and the tier move stay). Applying is
+    /// idempotent. A store with no retention of its own refuses.
+    fn apply_retention<'a>(
+        &'a self,
+        _policy: &'a RetentionPolicy,
+        _delete_events: bool,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async {
+            Err(StoreError::invalid(
+                "this events store applies no retention",
+            ))
+        })
+    }
+
+    /// Reads the rules back and says how they differ from what
+    /// [`apply_retention`](Self::apply_retention) with the same arguments would set; empty
+    /// when the store holds exactly that. A store with no retention of its own refuses.
+    fn retention_drift<'a>(
+        &'a self,
+        _policy: &'a RetentionPolicy,
+        _delete_events: bool,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(async {
+            Err(StoreError::invalid(
+                "this events store applies no retention",
+            ))
         })
     }
 
