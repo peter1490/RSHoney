@@ -58,7 +58,7 @@ use outbox::{Delivery, Entry, Gate, GatedSink, Indicator, OutboxState, Tracker};
 use policy::{Global, Proposal};
 
 use bounded::Bounded;
-use console::{Screen, Verdict};
+pub use console::{Screen, Verdict};
 
 use crate::console::ConsoleFeed;
 use crate::error::WorkerError;
@@ -657,8 +657,10 @@ impl Publish {
                 out.extend(self.refusal(origin, Some(name), &subject, "indicator", "tlp_exceeds"));
                 continue;
             }
-            let compiler = match self.screen.compiler(name) {
-                Ok(with_lists) => with_lists,
+            // One view of the lists for both questions asked of it below.
+            let lists = self.screen.view();
+            let compiler = match lists.compiler(name) {
+                Ok(with_lists) => with_lists.clone(),
                 Err(code) => {
                     cx.count(&reason_counter(code), 1);
                     out.extend(self.refusal(origin, Some(name), &subject, "indicator", code));
@@ -686,7 +688,7 @@ impl Publish {
                     out.extend(self.refusal(origin, Some(name), &subject, "indicator", &code));
                     continue;
                 }
-                (None, Some(_)) if self.screen.holds_back(&e.value) => {
+                (None, Some(_)) if lists.holds_back(&e.value, now_ms) => {
                     let code = console::UNAVAILABLE;
                     cx.count(&reason_counter(code), 1);
                     out.extend(self.refusal(origin, Some(name), &subject, "indicator", code));

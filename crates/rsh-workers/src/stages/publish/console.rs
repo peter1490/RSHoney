@@ -15,7 +15,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
+use rsh_alert::console::values;
 use rsh_base::Env;
 use rsh_publish::compiler::RejectionReason;
 use rsh_publish::indicator::{IndicatorValue, SourceClass};
@@ -28,7 +29,7 @@ pub(super) const UNAVAILABLE: &str = "console_lists_unavailable";
 
 /// What the lists in force say of a pending indicator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Verdict {
+pub enum Verdict {
     /// Nothing forbids it.
     Clear,
     /// The lists forbid it.
@@ -38,18 +39,20 @@ pub(super) enum Verdict {
 }
 
 /// The lists every indicator is held against.
-pub(super) struct Screen {
+pub struct Screen {
     /// The console's feed; `None` when the console is off (the files alone apply).
     feed: Option<ConsoleFeed>,
     /// The compiler of each indicator destination, with the file's lists only.
     bases: BTreeMap<String, Arc<FeedCompiler>>,
     env: Arc<dyn Env>,
-    compiled: Mutex<Compiled>,
+    current: Mutex<Arc<View>>,
 }
 
-/// The compilers in force.
+/// The lists as one reading of the console left them. The compilers and what is held back come
+/// from the same records, so whoever judges a value takes one view and asks it everything: it
+/// does not change under them.
 #[derive(Default)]
-struct Compiled {
+pub(super) struct View {
     /// Raised each time the compilers are rebuilt (0: never built).
     version: u64,
     /// The console snapshot they were built from.
@@ -60,8 +63,23 @@ struct Compiled {
     holds: Holds,
 }
 
+impl View {
+    /// The compiler of destination `name` with the lists of this view, `Err` while they cannot
+    /// be applied at all. [`View::holds_back`] says what else waits.
+    pub(super) fn compiler(&self, name: &str) -> Result<&Arc<FeedCompiler>, &'static str> {
+        self.compilers.get(name).ok_or(UNAVAILABLE)
+    }
+
+    /// Whether `value` is held back at `now_ms` for what could not be read of the lists.
+    pub(super) fn holds_back(&self, value: &IndicatorValue, now_ms: i64) -> bool {
+        self.holds.covers(value, now_ms)
+    }
+}
+
 impl Screen {
-    pub(super) fn new(
+    /// Over the compilers `bases`, one for each indicator destination, with the lists of the
+    /// files; `feed` adds the console's.
+    pub fn new(
         feed: Option<ConsoleFeed>,
         bases: BTreeMap<String, Arc<FeedCompiler>>,
         env: Arc<dyn Env>,
@@ -70,7 +88,7 @@ impl Screen {
             feed: feed.filter(|f| f.settings().enabled),
             bases,
             env,
-            compiled: Mutex::new(Compiled::default()),
+            current: Mutex::new(Arc::default()),
         }
     }
 
@@ -78,15 +96,15 @@ impl Screen {
         Timestamp::now(self.env.as_ref())
     }
 
-    /// The compilers, rebuilt first when the lists changed.
-    fn current(&self) -> MutexGuard<'_, Compiled> {
-        let mut c = self.compiled.lock();
+    /// The view in force, rebuilt first when the lists changed.
+    pub(super) fn view(&self) -> Arc<View> {
+        let mut current = self.current.lock();
         let now = self.now().unix_millis();
         let snapshot = self.feed.as_ref().map(|f| f.current().0);
         let generation = snapshot.as_ref().map_or(0, |s| s.generation);
-        let expired = c.expires_at_ms.is_some_and(|e| e <= now);
-        if c.version > 0 && generation == c.generation && !expired {
-            return c;
+        let expired = current.expires_at_ms.is_some_and(|e| e <= now);
+        if current.version > 0 && generation == current.generation && !expired {
+            return current.clone();
         }
         // Never read: which addresses are allowed is not known, and nothing may be
         // published.
@@ -123,15 +141,17 @@ impl Screen {
                 ),
             }
         }
-        c.compilers = compilers;
-        c.holds = snapshot
-            .as_ref()
-            .map(|s| s.lists.holds.clone())
-            .unwrap_or_default();
-        c.generation = generation;
-        c.expires_at_ms = snapshot.and_then(|s| s.lists.next_expiry(now));
-        c.version = c.version.saturating_add(1);
-        c
+        *current = Arc::new(View {
+            version: current.version.saturating_add(1),
+            generation,
+            holds: snapshot
+                .as_ref()
+                .map(|s| s.lists.holds.clone())
+                .unwrap_or_default(),
+            expires_at_ms: snapshot.and_then(|s| s.lists.next_expiry(now)),
+            compilers,
+        });
+        current.clone()
     }
 
     /// Whether something is not published because the console's lists cannot be applied.
@@ -143,33 +163,28 @@ impl Screen {
         })
     }
 
-    /// Whether `value` is held back for what could not be read of the lists.
-    pub(super) fn holds_back(&self, value: &IndicatorValue) -> bool {
-        let now = self.now().unix_millis();
-        self.current().holds.covers(value, now)
-    }
-
     /// Changes when the lists do: what waits to be sent must then be judged again.
     pub(super) fn version(&self) -> u64 {
-        self.current().version
-    }
-
-    /// The compiler of destination `name` with the lists in force, `Err` while they cannot
-    /// be applied at all. [`Screen::holds_back`] says what else waits.
-    pub(super) fn compiler(&self, name: &str) -> Result<Arc<FeedCompiler>, &'static str> {
-        self.current()
-            .compilers
-            .get(name)
-            .cloned()
-            .ok_or(UNAVAILABLE)
+        self.view().version
     }
 
     /// What the lists in force say of `value` on the destination `name`.
-    pub(super) fn verdict(&self, name: &str, value: &IndicatorValue) -> Verdict {
-        let Ok(compiler) = self.compiler(name) else {
+    pub fn verdict(&self, name: &str, value: &IndicatorValue) -> Verdict {
+        let view = self.view();
+        let Ok(compiler) = view.compiler(name) else {
             return Verdict::Unknown;
         };
         let now = self.now();
+        // A fingerprint is compared in the form the lists keep it in.
+        let value = match value {
+            IndicatorValue::ClientFingerprint { method, value } => {
+                IndicatorValue::ClientFingerprint {
+                    method: method.clone(),
+                    value: values::fingerprint(value),
+                }
+            }
+            other => other.clone(),
+        };
         let candidate = IndicatorCandidate {
             indicator: value.clone(),
             confidence: 100,
@@ -189,10 +204,101 @@ impl Screen {
             .any(|r| matches!(r.reason, RejectionReason::AllowListed { .. }));
         if listed {
             Verdict::Forbidden
-        } else if self.holds_back(value) {
+        } else if view.holds_back(&value, now.unix_millis()) {
             Verdict::Unknown
         } else {
             Verdict::Clear
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime};
+
+    use rsh_base::TestEnv;
+    use rsh_store::actor_state::MemoryCasActorStateStore;
+    use rsh_store::state::MemoryStateStore;
+    use serde_json::json;
+
+    use super::*;
+    use crate::console::{ConsoleSettings, ConsoleSnapshot, Lists};
+
+    /// A clock that runs something at one of its readings, to change the lists in the middle
+    /// of what reads it.
+    struct Clock {
+        inner: TestEnv,
+        at: usize,
+        reads: AtomicUsize,
+        then: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl Env for Clock {
+        fn now(&self) -> SystemTime {
+            if self.reads.fetch_add(1, Ordering::Relaxed) + 1 == self.at {
+                (self.then)();
+            }
+            self.inner.now()
+        }
+
+        fn monotonic(&self) -> Duration {
+            self.inner.monotonic()
+        }
+
+        fn fill_random(&self, buf: &mut [u8]) {
+            self.inner.fill_random(buf);
+        }
+    }
+
+    /// A snapshot whose allow-list is the one entry for `network`.
+    fn allowing(generation: u64, network: &str) -> ConsoleSnapshot {
+        let mut lists = Lists::default();
+        let _ = lists.add_allow(&json!({"category": "partner", "kind": "network",
+                                        "value": network}));
+        ConsoleSnapshot {
+            generation,
+            lists: Arc::new(lists),
+            ..ConsoleSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn a_verdict_is_given_by_one_reading_of_the_lists() {
+        let policy = serde_json::from_value(json!({
+            "feed_id": "feed", "name": "feed", "purpose": "indicator_set",
+            "kinds": ["address"], "max_ttl_secs": 3600
+        }))
+        .expect("policy");
+        let compiler = Arc::new(FeedCompiler::new(policy).expect("compiler"));
+        let value = IndicatorValue::Address {
+            value: "198.18.7.1".parse().expect("address"),
+        };
+        // Whenever the record is corrected while the verdict is being given, the address is
+        // either held back (the record as it was) or forbidden (as it is now), never clear.
+        for at in 1..=12 {
+            let clock = Arc::new(TestEnv::new(1_700_000_000, 1));
+            let feed = ConsoleFeed::new(
+                Arc::new(MemoryStateStore::new(clock.clone())),
+                Arc::new(MemoryCasActorStateStore::new(clock.clone())),
+                clock,
+                ConsoleSettings::default(),
+            );
+            feed.put(allowing(1, "nope"));
+            let corrected = feed.clone();
+            let env = Arc::new(Clock {
+                inner: TestEnv::new(1_700_000_000, 1),
+                at,
+                reads: AtomicUsize::new(0),
+                then: Box::new(move || corrected.put(allowing(2, "198.18.7.0/24"))),
+            });
+            let screen = Screen::new(
+                Some(feed),
+                BTreeMap::from([("feed".to_owned(), compiler.clone())]),
+                env,
+            );
+            let verdict = screen.verdict("feed", &value);
+            assert_ne!(verdict, Verdict::Clear, "corrected at reading {at}");
         }
     }
 }

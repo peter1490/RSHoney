@@ -352,6 +352,12 @@ impl ConsoleFeed {
         self.0.current.read().snapshot.generation > 0
     }
 
+    /// Puts `snapshot` in force, as a read of the store would.
+    #[cfg(test)]
+    pub(crate) fn put(&self, snapshot: ConsoleSnapshot) {
+        self.0.current.write().snapshot = Arc::new(snapshot);
+    }
+
     /// Reads the store. `true` when something changed (a new generation).
     pub async fn refresh(&self) -> Result<bool, String> {
         let _one = self.0.refreshing.lock().await;
