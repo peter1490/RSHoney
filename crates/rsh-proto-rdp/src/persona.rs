@@ -493,6 +493,21 @@ pub struct LimitsPersona {
     /// Largest field of an RDSTLS Authentication Request, in bytes.
     #[serde(default = "default_max_rdstls_field_len")]
     pub max_rdstls_field_len: u16,
+    /// Milliseconds spent reading what a client that can no longer be answered had sent.
+    /// Zero reads nothing more.
+    #[serde(default = "default_close_grace_ms")]
+    pub close_grace_ms: u64,
+    /// Bytes read then, at most.
+    #[serde(default = "default_close_grace_bytes")]
+    pub close_grace_bytes: u64,
+}
+
+fn default_close_grace_ms() -> u64 {
+    2_000
+}
+
+fn default_close_grace_bytes() -> u64 {
+    256 * 1024
 }
 
 fn default_max_rdstls_field_len() -> u16 {
@@ -712,6 +727,9 @@ impl RdpPersona {
         let l = &self.limits;
         if l.max_credssp_message_len < 16 || l.max_credssp_rounds == 0 || l.max_mcs_pdus == 0 {
             return err("limits too small".to_owned());
+        }
+        if l.close_grace_ms > 60_000 || l.close_grace_bytes > 1 << 24 {
+            return err("close grace too large".to_owned());
         }
         if self.may_select(SecurityProtocol::Rdp) && !m.block_order.contains(&ServerBlock::Security)
         {

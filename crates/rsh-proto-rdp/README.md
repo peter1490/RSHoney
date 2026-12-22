@@ -91,11 +91,24 @@ Three illustrative fixtures live under `tests/fixtures/`: `illustrative-windows-
 | `licensing` | `{mode: error_alert, security_flags, security_flags_hi, preamble_flags, error_code, state_transition, blob_type}` or `{mode: skip}`. |
 | `endings` | `accepted` and `rejected`, each `{error_info?, disconnect_reason?}`. |
 | `timeouts` | In milliseconds: `connection_request_ms`, `tls_handshake_ms`, `credssp_message_ms`, `mcs_message_ms`, `session_total_ms`, `hang_ms`, `shutdown_ms`. |
-| `limits` | `max_credssp_message_len`, `max_credssp_rounds`, `max_mcs_pdus`, `max_rdstls_field_len` (default 4096). |
+| `limits` | `max_credssp_message_len`, `max_credssp_rounds`, `max_mcs_pdus`, `max_rdstls_field_len` (default 4096), `close_grace_ms` (default 2000) and `close_grace_bytes` (default 262144), for [a client that leaves](#a-client-that-leaves). |
 | `standard_security` | Optional, required when a rule selects `rdp`: `method_preference` (`[2, 8, 1]`-style list of `0x01`/`0x02`/`0x08`, or `[0x10]`), `encryption_level` (0–3; 4 is FIPS and goes with `0x10` only), `use_ext_encryption_methods`, `server_certificate` (hex, sent verbatim: proprietary or X.509 chain), `private_key: {modulus, private_exponent}` (big-endian hex; checked against a proprietary certificate), `secure_checksum`, `low_level_server_header` (flags or null), `license_encryption` (`never`, `always`, `when_client_requests`). |
 | `rdstls` | Optional, required when a rule selects `rdstls`: `version`, `supported_versions`, `accepted_result`, `rejected_result`, `close_after_rejection`. |
 | `activation` | Optional: `only_when_accepted`, `share_id`, `pdu_source`, `source_descriptor` (hex), `pad2_octets`, `capability_sets: [{capability_type, data (hex)}]`, `session_id`, `finalisation: [{after, send}]` where `after` is `confirm_active`, `synchronize`, `control_cooperate`, `control_request_control`, `persistent_key_list` or `font_list` and `send` is `{pdu: synchronize, message_type, target_user}`, `{pdu: control, action, grant_id, control_id}`, `{pdu: font_map, ...}`, `{pdu: auto_reconnect_cookie, first_logon_id}` (sent only to an accepted session, and only with a store) or `{pdu: raw, pdu_type2, payload}` (ids are `{mode: fixed, value}`, `user_channel`, `server_initiator` or `io_channel`); `complete_after`, `max_client_pdus`. |
 | `violations` | One action per kind: `not_tpkt`, `bad_tpkt_length`, `bad_connection_request`, `bad_negotiation_request`, `unexpected_tpdu`, `bad_credssp_message`, `bad_mcs_connect_initial`, `selected_protocol_mismatch`, `bad_mcs_domain_pdu`, `unexpected_mcs_pdu`, `bad_client_info`, `limit_exceeded`, and (default `close`) `no_common_encryption_method`, `bad_security_exchange`, `bad_encrypted_pdu`, `bad_rdstls_message`, `bad_activation_pdu`. Each action is `{action: close}`, `{action: hang}`, `{action: x224_disconnect, reason}` or `{action: mcs_disconnect, reason}`. |
+
+## A client that leaves
+
+A failed write, or a reset, loses the client, not what it had sent. An `Unanswered` event
+says so; the engine then writes nothing and reads on within `close_grace_ms` and
+`close_grace_bytes` (zero: it stops at once). What the client sent is parsed and reported as
+usual, with one difference: a password in a Client Info PDU or an RDSTLS request is not put
+to the policy (`decision` is `None`), no auto-reconnect cookie is flushed, and no one is
+authenticated. A PDU cut off by the close is a `truncated_pdu` anomaly. The session ends
+with the transport error.
+
+CredSSP answers a challenge of the server: a client that never got it cannot have sent its
+answer.
 
 ## Hostile input
 

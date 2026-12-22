@@ -336,7 +336,8 @@ connection; how many more there were is said in an anomaly. A Telnet client that
 handled alike: what was recorded but not served says `answered: false`, and commands say they
 were not executed. So do SQL Server batches, FTP commands, and MySQL and PostgreSQL
 statements (outcome `not_run`); a login among them has no decision. IMAP and POP3 commands
-are alike; a message such a client appends is kept and not stored. An SMB path anomaly is reported once for a path, not once for each call on it. Every session
+are alike; a message such a client appends is kept and not stored. An RDP password sent by
+a client that had left has no decision. An SMB path anomaly is reported once for a path, not once for each call on it. Every session
 ends with a `rshoney.connection` `close` summary carrying byte counts, duration,
 close reason (`panic`, `max_duration`, …) and `rshoney.capture.manifest_sha256`. Datagrams
 beyond the per-source budget share an aggregate session closed by one summary

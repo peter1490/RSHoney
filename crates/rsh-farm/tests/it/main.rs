@@ -22,6 +22,7 @@ mod core_reload;
 mod core_tunnel;
 mod core_visibility;
 mod e2e_http;
+mod ends_table;
 mod kill_switches;
 mod proptests;
 mod reconcile;
