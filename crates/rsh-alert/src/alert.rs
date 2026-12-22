@@ -456,6 +456,10 @@ pub struct Alert {
     /// whatever covered the latest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notify_pending: bool,
+    /// Processing time of the latest firing no silent mute covered. While it is recent the
+    /// alert speaks for its activity in an exclusive group, whatever covered the latest one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmuted_at: Option<Timestamp>,
     /// The previous alert with the same key, when this one re-opened a closed problem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_alert: Option<String>,

@@ -1360,6 +1360,12 @@ impl Engine {
                 }
             }
         }
+        // The alerts this event fires, and whether mutes cover all of each one's firings: an
+        // alert of a group is judged as this event leaves it, whatever the order of the rules.
+        let mut fired: BTreeMap<String, bool> = BTreeMap::new();
+        for (_, key, _, silenced) in &survivors {
+            *fired.entry(key.clone()).or_insert(true) &= *silenced;
+        }
         for (f, key, parts, silenced) in survivors {
             let Some(rule) = self.pack.rules.get(f.rule) else {
                 continue;
@@ -1388,9 +1394,10 @@ impl Engine {
                         continue;
                     }
                     if let Some(a) = self.open.peek(k) {
-                        if a.severity > severity && (silenced || !a.silenced) {
+                        let muted = fired.get(k).copied().unwrap_or(a.silenced);
+                        if a.severity > severity && (silenced || self.still_heard(a, muted, now)) {
                             superseded = true;
-                        } else if a.severity < severity && (!silenced || a.silenced) {
+                        } else if a.severity < severity && (!silenced || muted) {
                             lower.push(k.clone());
                         }
                     }
@@ -1418,6 +1425,27 @@ impl Engine {
             }
         }
         actions
+    }
+
+    /// Whether `alert` still speaks for its activity to those who are told: its latest
+    /// firing is one no silent mute covers (`muted` is false), or such a firing is recent,
+    /// within the interval after which the alert is notified again (always, for one that
+    /// never is). With a mute on some sources only, the latest firing alone would change the
+    /// answer at each event.
+    fn still_heard(&self, alert: &Alert, muted: bool, now: Timestamp) -> bool {
+        if !muted {
+            return true;
+        }
+        let Some(heard) = alert.unmuted_at else {
+            return false;
+        };
+        let intervals = self
+            .rule_index
+            .get(&alert.rule_id)
+            .and_then(|i| self.pack.rules.get(*i))
+            .and_then(|r| r.renotify.as_deref())
+            .unwrap_or(&self.config.renotify);
+        renotify_due(intervals, alert.notifications).is_none_or(|d| now.since(heard) < d)
     }
 
     fn new_id(&self) -> String {
@@ -1453,6 +1481,9 @@ impl Engine {
             alert.updated_at = now;
             alert.pending_firings = alert.pending_firings.saturating_add(1);
             alert.notify_pending |= !silenced;
+            if !silenced {
+                alert.unmuted_at = Some(now);
+            }
             let vars = RenderVars {
                 rule,
                 vars: &f.vars,
@@ -1539,6 +1570,7 @@ impl Engine {
             last_notified_at: now,
             pending_firings: 0,
             notify_pending: false,
+            unmuted_at: (!silenced).then_some(now),
             previous_alert: self.closed_index.peek(&key).cloned(),
             exclusive_group: activity.as_ref().and(rule.exclusive.clone()),
             activity,

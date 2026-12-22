@@ -249,10 +249,12 @@ only what it matches (exclusive groups included, below):
 
 ## The console's records (`console`)
 
-`console::values` reads the networks and names of the known-scanner and allow lists, for the API
-that stores them and the workers that apply them: one function each, one stored form
-(`network` → `address/prefix`, `name` → lower case), and `MAX_LIST_ENTRIES`. `covered` gives
-both readings of an IPv4-mapped network stored before it was refused.
+`console::values` reads the values of the known-scanner and allow lists, for the API that
+stores them and the workers that apply them: one function each, one stored form (`network` →
+`address/prefix`, `name` → lower case, `digest` and a hexadecimal `fingerprint` → lower case),
+and `MAX_LIST_ENTRIES`. `covered` says what a stored network may have meant: both readings of
+an IPv4-mapped value, and nothing known for a network at `::` with a prefix of 1 to 95, which
+is what `::ffff:192.0.2.0/24` was once stored as. Such a value is refused on a new write.
 
 rsh-api stores what analysts configure and rsh-workers gives it to the engine; both use the
 same conversion, so what the API accepts is what the engine is given.
@@ -283,7 +285,11 @@ superseded (counted, dropped). When it opens or updates an alert, the less sever
 alerts of the group for that activity close with reason `superseded` and
 `superseded_by: <alert id>`. A silently muted alert or firing supersedes and closes muted ones
 only, within one event and across events: the unmuted rule of a group is raised and told
-although a more severe one is muted. The default `exploit` group shares its deduplication key
+although a more severe one is muted. An open alert whose latest firing is muted still
+supersedes while an unmuted one of it is recent (`unmuted_at`), within its re-notification
+interval, or always if it is never re-notified: a mute on one source of two does not make the
+lower alert open and close at each event. Each alert is judged as the current event leaves it,
+so the order of the rules in the pack changes nothing. The default `exploit` group shares its deduplication key
 (the vulnerability), so a medium "product we run" alert closes when the high "exposed
 assets" alert opens for the same vulnerability.
 

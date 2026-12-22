@@ -565,3 +565,70 @@ fn once_the_mute_is_over_the_severe_rule_supersedes_again() {
         "{a:?}"
     );
 }
+
+/// Two rules of one exclusive group, one alert per vulnerability, in either order.
+fn one_activity(severe_first: bool) -> String {
+    let rule = |id: &str, severity: &str| {
+        format!(
+            "  - {{id: {id}, version: 1, severity: {severity}, exclusive: g, title: t, \
+             dedup: {{by: [vuln]}}, when: {{field: vuln, exists: true}}}}\n"
+        )
+    };
+    let (high, low) = (rule("x.high", "high"), rule("x.low", "low"));
+    if severe_first {
+        format!("{high}{low}")
+    } else {
+        format!("{low}{high}")
+    }
+}
+
+/// How often the alerts of `rule` were opened and closed.
+fn opened_and_closed(actions: &[AlertAction], rule: &str) -> (usize, usize) {
+    let mut n = (0, 0);
+    for a in actions {
+        match a {
+            AlertAction::Opened { alert, .. } if alert.rule_id == rule => n.0 += 1,
+            AlertAction::Closed { alert, .. } if alert.rule_id == rule => n.1 += 1,
+            _ => {}
+        }
+    }
+    n
+}
+
+#[test]
+fn a_severe_rule_muted_for_one_source_does_not_make_the_lower_one_flap() {
+    for (severe_first, muted_first) in [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let case = format!("severe first {severe_first}, muted first {muted_first}");
+        let env = env();
+        let mut e = engine(pack(&one_activity(severe_first)), env.clone());
+        let mut m = quiet_rule("x.high", &env);
+        m.when = Some(json!({"field": "source.ip", "eq": "192.0.2.1"}));
+        e.add_mute(m).unwrap();
+        let from = |env: &rsh_base::TestEnv, muted: bool| {
+            let ip = if muted { "192.0.2.1" } else { "192.0.2.2" };
+            ev(env, json!({"vuln": "v1", "source": {"ip": ip}}))
+        };
+
+        let mut actions = Vec::new();
+        for n in 0..20 {
+            actions.extend(e.process(&from(&env, (n % 2 == 0) == muted_first)));
+            advance(&env, 1);
+        }
+        // Told of the lower rule once, before anybody was told of the severe one.
+        let low = usize::from(muted_first);
+        assert_eq!(opened_and_closed(&actions, "x.low"), (low, low), "{case}");
+        assert_eq!(opened_and_closed(&actions, "x.high"), (1, 0), "{case}");
+
+        // Nothing unmuted for longer than the re-notification interval: the mute hides what
+        // it matches and no more, so the lower rule speaks for the muted source.
+        advance(&env, 16 * 60);
+        let a = e.process(&from(&env, true));
+        assert_eq!(opened_and_closed(&a, "x.low"), (1, 0), "{case}: {a:?}");
+        // The severe one is heard again, and supersedes it.
+        let a = e.process(&from(&env, false));
+        assert_eq!(opened_and_closed(&a, "x.low"), (0, 1), "{case}: {a:?}");
+        let a = e.process(&from(&env, true));
+        assert_eq!(opened_and_closed(&a, "x.low"), (0, 0), "{case}: {a:?}");
+    }
+}

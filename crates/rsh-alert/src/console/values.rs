@@ -4,7 +4,7 @@
 //! organisation allowed be blocked.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 /// Most allow-list entries, and most known scanners, that the console takes.
 pub const MAX_LIST_ENTRIES: usize = 10_000;
@@ -59,6 +59,14 @@ pub enum NetworkError {
         /// The IPv4 network it looks like, when the prefix is at most 32.
         looks_like: Option<Network>,
     },
+    /// An IPv6 network at `::` with a prefix of 1 to 95: it is also what an IPv4-mapped value
+    /// becomes once its host bits are cleared (`::ffff:192.0.2.0/24` is `::/24`), so which
+    /// IPv4 network was meant, if one was, is not known.
+    #[error(
+        "a network at :: with a prefix under 96 may be an IPv4 network written mapped: \
+         write the IPv4 network"
+    )]
+    Ambiguous,
 }
 
 /// Reads a network: `192.0.2.0/24`, `2001:db8::/32` or a bare address (a host network),
@@ -98,7 +106,11 @@ pub fn network(value: &str) -> Result<Network, NetworkError> {
             }),
         };
     }
-    Ok(Network::masked(addr, prefix))
+    let read = Network::masked(addr, prefix);
+    if read.addr == IpAddr::V6(Ipv6Addr::UNSPECIFIED) && (1..96).contains(&read.prefix) {
+        return Err(NetworkError::Ambiguous);
+    }
+    Ok(read)
 }
 
 /// Every network a stored value may have been meant as: one, or both readings of an
@@ -113,6 +125,26 @@ pub fn covered(value: &str) -> Option<Vec<Network>> {
             looks_like: Some(v4),
         }) => Some(vec![v4, written]),
         Err(_) => None,
+    }
+}
+
+/// A file digest of `hex_len` hexadecimal digits, in lower case, white space around it
+/// ignored; `None` when the value is not one.
+#[must_use]
+pub fn digest(value: &str, hex_len: usize) -> Option<String> {
+    let value = value.trim();
+    (value.len() == hex_len && value.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_lowercase())
+}
+
+/// A client fingerprint as it is stored and compared: one made of hexadecimal digits only
+/// (JA3, HASSH and the like) in lower case, any other as written.
+#[must_use]
+pub fn fingerprint(value: &str) -> String {
+    if value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        value.to_ascii_lowercase()
+    } else {
+        value.to_owned()
     }
 }
 
@@ -204,6 +236,29 @@ mod tests {
         assert!(network("::ffff:192.0.2.0/24").is_err());
         // Nothing it could look like.
         assert_eq!(covered("::ffff:192.0.2.0/64"), None);
+    }
+
+    #[test]
+    fn a_network_at_zero_may_have_been_one_of_ipv4() {
+        for bad in ["::/24", "::/1", "::/95", "::1/24", "0:0::/64"] {
+            assert_eq!(network(bad), Err(NetworkError::Ambiguous), "{bad}");
+            assert_eq!(covered(bad), None, "{bad}");
+        }
+        for fine in ["::/0", "::/96", "::/128", "::1", "100::/8", "0.0.0.0/8"] {
+            assert!(network(fine).is_ok(), "{fine}");
+        }
+    }
+
+    #[test]
+    fn digests_and_hexadecimal_fingerprints_have_one_form() {
+        assert_eq!(digest(" AbCd ", 4).as_deref(), Some("abcd"));
+        for bad in ["abc", "abcde", "abcg", ""] {
+            assert_eq!(digest(bad, 4), None, "{bad:?}");
+        }
+        assert_eq!(fingerprint("E7D705A3286E"), "e7d705a3286e");
+        for kept in ["t13d1516h2_8daaf6152771", "SSH-2.0-OpenSSH_9.6"] {
+            assert_eq!(fingerprint(kept), kept);
+        }
     }
 
     #[test]
