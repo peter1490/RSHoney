@@ -166,7 +166,9 @@ pub fn credential_event(
 // Events
 // ---------------------------------------------------------------------------------------------
 
-/// The anomaly event of a protocol anomaly. `code` is the engine's anomaly kind.
+/// The anomaly event of a protocol anomaly. `code` is the engine's anomaly kind. Its excerpt
+/// is `raw` as it is: hold the event in [`crate::shared::redact::Held`], which cuts the
+/// passwords the command reports out of it.
 pub fn anomaly_event(
     ctx: &SessionCtx,
     protocol: &str,
@@ -181,12 +183,8 @@ pub fn anomaly_event(
         ..AnomalyDetail::default()
     };
     if let Some(raw) = raw {
-        // The excerpt can be a password line, or hold one.
-        let cut = crate::shared::redact::auth_lines(raw);
-        a.extra.insert(
-            "excerpt".into(),
-            Value::String(lossy_capped(cut.as_deref().unwrap_or(raw))),
-        );
+        a.extra
+            .insert("excerpt".into(), Value::String(lossy_capped(raw)));
     }
     ctx.emitter.event(Payload::Anomaly(a))
 }

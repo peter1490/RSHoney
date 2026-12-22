@@ -662,7 +662,8 @@ impl Bridge {
 
     /// Publishes the held anomalies; `secret`: their command carried a password.
     fn release(&self, secret: bool) {
-        let held = self.state.lock().held.release(secret);
+        let reported = self.ctx.emitter.reported();
+        let held = self.state.lock().held.release(secret, reported);
         held.into_iter().for_each(|e| self.pump.push(e));
     }
 
@@ -688,18 +689,16 @@ impl Bridge {
             ..AnomalyDetail::default()
         };
         if let Some(raw) = raw {
-            // The excerpt can be a password line, or hold one.
-            let cut = crate::shared::redact::auth_lines(raw);
-            a.extra.insert(
-                "excerpt".into(),
-                Value::String(lossy_capped(cut.as_deref().unwrap_or(raw))),
-            );
+            // Held until its command is known: what that command reports is cut out.
+            a.extra
+                .insert("excerpt".into(), Value::String(lossy_capped(raw)));
         }
         for (k, v) in extra {
             a.extra.insert(k.into(), v);
         }
         let event = self.ctx.emitter.event(Payload::Anomaly(a));
-        let now = self.state.lock().held.hold(event);
+        let reported = self.ctx.emitter.reported();
+        let now = self.state.lock().held.hold(event, raw, reported);
         if let Some(e) = now {
             self.pump.push(e);
         }

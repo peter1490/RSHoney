@@ -8,18 +8,21 @@
 //! `rshoney.credential` event; honeytokens read become `emitted` honeytoken events, a bind
 //! naming a honeytoken entry a `tripped` one. Text copied from the client is capped.
 //!
-//! A password is in credential events only: the values written to (or deleted from) a password
-//! attribute are cut from the write event, the new password of a password-modify operation is a
-//! credential of its own, and an anomaly shows the bytes of a message only when its kind never
-//! carries a password.
+//! A password a credential event reports is cut from the other events, and nothing else is
+//! ([`crate::shared::redact`]): a value written to (or deleted from) a password attribute in the
+//! write event, and the element that holds it in the bytes an anomaly shows. The new password of
+//! a password-modify operation is a credential of its own.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret};
 use rsh_core::event::{CredentialAttempt, Event, LdapDetail, Payload};
 use rsh_proto_ldap::schema::PasswordEncoding;
 use rsh_proto_ldap::{BindEvent, DirectoryStore, Filter, LdapEvent, Octets, SearchEvent};
+use rsh_proto_mysql::secrets::Reports as _;
 use serde_json::{Value, json};
 
 use crate::events::anomaly_payload;
@@ -29,6 +32,7 @@ use crate::shared::auth::REDACTED;
 use crate::shared::boxed;
 use crate::shared::honeytokens::NodeHoneytokens;
 use crate::shared::honeytokens::TokenPlace;
+use crate::shared::redact::Reported;
 use crate::shared::text::{
     EVENT_ITEMS as MAX_EVENT_ITEMS, EVENT_TEXT as MAX_EVENT_TEXT, capped, label_any as label,
     lossy_capped as lossy,
@@ -82,41 +86,51 @@ fn hex_capped(b: &[u8]) -> String {
 
 /// Standard password attributes, for a directory whose schema does not mark them.
 const PASSWORD_ATTRIBUTES: [&str; 3] = ["userpassword", "unicodepwd", "authpassword"];
-/// Most deleted password values of one write reported as credentials.
-const MAX_DELETED_PASSWORDS: usize = 8;
+/// Most deleted password values of one write reported as credentials; past it they stay in the
+/// write event.
+const MAX_DELETED_PASSWORDS: usize = MAX_EVENT_ITEMS;
+/// Deepest BER nesting looked into for a password.
+const MAX_DEPTH: u8 = 16;
+/// Shortest start of a password looked for in an element that is cut short.
+const CUT_PASSWORD: usize = 4;
 
 /// A password value as written: the UTF-16LE quoted form of Active Directory, or itself.
 fn written_password(utf16_quoted: bool, v: &[u8]) -> CapturedSecret {
-    if utf16_quoted && v.len().is_multiple_of(2) {
-        let units: Vec<u16> = v
-            .chunks_exact(2)
-            .map(|c| {
-                u16::from_le_bytes([
-                    c.first().copied().unwrap_or(0),
-                    c.get(1).copied().unwrap_or(0),
-                ])
-            })
-            .collect();
-        if let Ok(s) = String::from_utf16(&units) {
-            let t = s.strip_prefix('"').and_then(|x| x.strip_suffix('"'));
-            return CapturedSecret::Plaintext {
-                password: capped(t.unwrap_or(&s)),
-            };
-        }
+    if utf16_quoted && let Some(password) = utf16_password(v) {
+        return CapturedSecret::Plaintext { password };
     }
     match std::str::from_utf8(v) {
         Ok(s) => CapturedSecret::Plaintext {
-            password: capped(s),
+            password: s.to_owned(),
         },
         Err(_) => CapturedSecret::PlaintextBytes {
-            password: v.iter().take(MAX_EVENT_TEXT).copied().collect(),
+            password: v.to_vec(),
         },
     }
 }
 
-/// The first BER element of `b`: its tag, its content (cut short when `b` ends first) and what
-/// follows it.
-fn element(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+/// `v` read as UTF-16LE, without the quotes Active Directory puts around a password.
+fn utf16_password(v: &[u8]) -> Option<String> {
+    if !v.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = v
+        .chunks_exact(2)
+        .map(|c| {
+            u16::from_le_bytes([
+                c.first().copied().unwrap_or(0),
+                c.get(1).copied().unwrap_or(0),
+            ])
+        })
+        .collect();
+    let s = String::from_utf16(&units).ok()?;
+    let t = s.strip_prefix('"').and_then(|x| x.strip_suffix('"'));
+    Some(t.map_or_else(|| s.clone(), str::to_owned))
+}
+
+/// The first BER element of `b`: its tag, its content (cut short when `b` ends first), what
+/// follows it, and whether the content is whole.
+fn element(b: &[u8]) -> Option<(u8, &[u8], &[u8], bool)> {
     let (&tag, rest) = b.split_first()?;
     let (&first, rest) = rest.split_first()?;
     let (len, rest) = match first {
@@ -131,26 +145,71 @@ fn element(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
         _ => return None,
     };
     let (content, after) = rest.split_at(len.min(rest.len()));
-    Some((tag, content, after))
+    Some((tag, content, after, content.len() == len))
 }
 
-/// Whether the bytes of an anomaly may hold a password: they read as LDAP messages and one of
-/// them is not a search, an unbind, an abandon, a delete or a rename.
-fn may_hold_password(mut raw: &[u8]) -> bool {
-    const WITHOUT: [u8; 5] = [0x63, 0x42, 0x50, 0x4a, 0x6c];
-    while raw.first() == Some(&0x30) {
-        let Some((_, message, after)) = element(raw) else {
-            return raw.len() > 6;
-        };
-        let operation = element(message)
-            .filter(|(tag, ..)| *tag == 0x02)
-            .and_then(|(.., rest)| rest.first().copied());
-        if !operation.is_some_and(|op| WITHOUT.contains(&op)) {
-            return !message.is_empty();
-        }
-        raw = after;
+/// Where the reported password of one element's content stands in it.
+fn password_of(content: &[u8], whole: bool, reported: &Reported) -> Option<Range<usize>> {
+    if reported.reports(content)
+        || utf16_password(content).is_some_and(|p| reported.reports(p.as_bytes()))
+        || (!whole && content.len() >= CUT_PASSWORD && reported.begins(content))
+    {
+        return Some(0..content.len());
     }
-    false
+    // A SASL `PLAIN` response: `authorization NUL name NUL password`.
+    let at = content.iter().rposition(|&b| b == 0)?.saturating_add(1);
+    let password = content.get(at..).filter(|p| !p.is_empty())?;
+    reported.reports(password).then_some(at..content.len())
+}
+
+/// Where the reported passwords stand in the BER elements of `raw[at..end]`.
+fn password_elements(
+    raw: &[u8],
+    mut at: usize,
+    end: usize,
+    depth: u8,
+    reported: &Reported,
+    out: &mut Vec<Range<usize>>,
+) {
+    while out.len() < MAX_EVENT_ITEMS {
+        let Some(rest) = raw.get(at..end).filter(|r| !r.is_empty()) else {
+            return;
+        };
+        let Some((tag, content, after, whole)) = element(rest) else {
+            return;
+        };
+        let from = end.saturating_sub(after.len().saturating_add(content.len()));
+        let to = from.saturating_add(content.len());
+        if tag & 0x20 != 0 {
+            if depth < MAX_DEPTH {
+                password_elements(raw, from, to, depth.saturating_add(1), reported, out);
+            }
+        } else if !content.is_empty()
+            && let Some(found) = password_of(content, whole, reported)
+        {
+            out.push(from.saturating_add(found.start)..from.saturating_add(found.end));
+        }
+        at = to;
+    }
+}
+
+/// `raw`, the bytes of LDAP messages, with the reported passwords cut out of the elements that
+/// hold them.
+fn without_passwords<'a>(raw: &'a [u8], reported: &Reported) -> Cow<'a, [u8]> {
+    let mut cuts = Vec::new();
+    password_elements(raw, 0, raw.len(), 0, reported, &mut cuts);
+    if cuts.is_empty() {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut done = 0;
+    for cut in cuts {
+        out.extend_from_slice(raw.get(done..cut.start).unwrap_or_default());
+        out.extend_from_slice(REDACTED.as_bytes());
+        done = cut.end;
+    }
+    out.extend_from_slice(raw.get(done..).unwrap_or_default());
+    Cow::Owned(out)
 }
 
 fn ldap(operation: &str, message_id: Option<i64>) -> LdapDetail {
@@ -556,46 +615,61 @@ impl Telemetry {
                     json!(w.new_superior.as_ref().map(|o| lossy(&o.0))),
                 );
                 let schema = self.directory.schema();
+                let attribute = |name: &str| {
+                    let encoding = schema.attr(name).and_then(|d| d.password);
+                    let base = name.split(';').next().unwrap_or_default();
+                    let secret = encoding.is_some()
+                        || PASSWORD_ATTRIBUTES
+                            .iter()
+                            .any(|p| base.eq_ignore_ascii_case(p));
+                    let utf16 = encoding == Some(PasswordEncoding::Utf16leQuoted);
+                    (secret, encoding, utf16)
+                };
+                // The engine reports a password that is written; one deleted (the old password
+                // of a change) is reported here, first: the write event then cuts both.
                 let mut deleted = Vec::new();
+                for (op, a) in w.changes.iter().take(MAX_EVENT_ITEMS) {
+                    let (secret, encoding, utf16) = attribute(&lossy(&a.name.0));
+                    if secret && (*op == 1 || encoding.is_none()) {
+                        let room = MAX_DELETED_PASSWORDS.saturating_sub(deleted.len());
+                        for v in a.values.iter().take(room) {
+                            let cred = CapturedCredential {
+                                mechanism: "ldap-password-write".into(),
+                                username: Some(lossy(&w.dn.0)),
+                                domain: None,
+                                workstation: None,
+                                secret: written_password(utf16, &v.0),
+                            };
+                            deleted.push(self.credential(emitter, &cred, None));
+                        }
+                    }
+                }
+                let reported = emitter.reported();
                 let changes: Vec<Value> = w
                     .changes
                     .iter()
                     .take(MAX_EVENT_ITEMS)
                     .map(|(op, a)| {
                         let name = lossy(&a.name.0);
-                        let encoding = schema.attr(&name).and_then(|d| d.password);
-                        let base = name.split(';').next().unwrap_or_default();
-                        let secret = encoding.is_some()
-                            || PASSWORD_ATTRIBUTES
-                                .iter()
-                                .any(|p| base.eq_ignore_ascii_case(p));
-                        let values = if secret {
-                            // A value written or added is reported by the engine; one deleted
-                            // (the old password of a change) only here.
-                            if *op == 1 || encoding.is_none() {
-                                let utf16 = encoding == Some(PasswordEncoding::Utf16leQuoted);
-                                deleted
-                                    .extend(a.values.iter().map(|v| written_password(utf16, &v.0)));
-                            }
-                            vec![REDACTED.to_owned(); a.values.len().min(MAX_EVENT_ITEMS)]
-                        } else {
-                            texts(&a.values)
-                        };
+                        let (secret, _, utf16) = attribute(&name);
+                        let values: Vec<String> = a
+                            .values
+                            .iter()
+                            .take(MAX_EVENT_ITEMS)
+                            .map(|v| {
+                                if secret && reported.holds(&written_password(utf16, &v.0)) {
+                                    REDACTED.to_owned()
+                                } else {
+                                    lossy(&v.0)
+                                }
+                            })
+                            .collect();
                         json!({ "op": op, "attribute": name, "values": values })
                     })
                     .collect();
                 put(&mut d, "changes", Value::Array(changes));
                 out.push(boxed::event(emitter, Payload::Ldap(d)));
-                for secret in deleted.into_iter().take(MAX_DELETED_PASSWORDS) {
-                    let cred = CapturedCredential {
-                        mechanism: "ldap-password-write".into(),
-                        username: Some(lossy(&w.dn.0)),
-                        domain: None,
-                        workstation: None,
-                        secret,
-                    };
-                    out.push(self.credential(emitter, &cred, None));
-                }
+                out.append(&mut deleted);
             }
             LdapEvent::Abandon {
                 message_id,
@@ -656,9 +730,8 @@ impl Telemetry {
                     if !devs.is_empty() {
                         a.extra.insert("deviations".into(), Value::Array(devs));
                     }
-                    if !may_hold_password(&raw.0) {
-                        a.extra.insert("raw_hex".into(), json!(hex_capped(&raw.0)));
-                    }
+                    let raw = without_passwords(&raw.0, emitter.reported());
+                    a.extra.insert("raw_hex".into(), json!(hex_capped(&raw)));
                 }
                 out.push(boxed::event(emitter, p));
             }

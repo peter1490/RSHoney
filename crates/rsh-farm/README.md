@@ -338,23 +338,35 @@ per source and window, plus a window summary) and `events_dropped` (a service qu
 events; a few events per session, never one per drop).
 
 **Redaction.** Passwords belong in `rshoney.credential` events, where they are sealed or
-redacted downstream. Services cut them from everything else at the source
-(`shared::redact`): passwords a SQL statement writes (from the statement, the targets and file
-names taken from it, the statement of a fatal answer, TDS batches and RPC parameters; the
-secrets are found by the database engines' `secrets` modules), passwords an HTTP request
-presents (headers, referrer, user agent, URL, annotations), the authentication lines an
-anomaly excerpt would repeat (SMTP, IMAP, POP3, FTP), LDAP written and changed values and the
-bytes of anomalies, RDP excerpts of the fields a password is read from, and the start of a
-persona password that a length limit would keep. The `Emitter` then redacts every event: any
-honey password of the decoy's persona accounts (enabled or not) is replaced by `[redacted]`
-wherever it occurs as a substring of a string field, whichever service built the event
-(`shared::auth::HoneyAuth::redact_json`). Counters: `events_redacted`,
-`events_redaction_failed` (an event that could not be re-read is dropped, not published). The
-persona's fact tree given to documents and placeholders has no `accounts[].password` and no
-`certificates[].reference`. Kept as evidence, and so possibly holding a password an attacker
-typed: shell command lines, stored statements, uploaded content, session recordings, fetch
-URLs with user information, LDAP search filters and CredSSP token excerpts (NTLM hash
-material).
+redacted downstream. One rule (`shared::redact`): **only bytes that a credential event of the
+same session reports are cut, and nothing else is.** The emitter notes what each credential
+event reports (`Emitter::reported`), takes it back when that event is dropped, and every
+function that cuts takes that record as its input. A password is cut where it stands: the rest
+of the statement, header or line stays readable. What no event reports (a line cut short, a
+`Basic` value that is not base64, a payload in the place of a password, anything past a limit)
+stays as sent: it is evidence.
+
+Where a reported password is cut: a SQL statement that writes it, and the targets, names and
+command lines taken from it (TDS also the parameter that stands for `@p`); the fields of an
+HTTP request that repeat it, including the password of a `user:password@` URL, which is
+reported as a `url_userinfo` credential first; the authentication lines of an anomaly excerpt
+(SMTP, IMAP, POP3, FTP), held until the command reports; the LDAP written and deleted values
+and the BER element of an anomaly that holds it; RDP excerpt bytes, as text or UTF-16LE.
+
+Apart from that rule, the `Emitter` redacts every event: any honey password of the decoy's
+persona accounts (enabled or not) is replaced by `[redacted]` wherever it occurs as a
+substring of a string field (`shared::auth::HoneyAuth::redact_json`), and no length limit
+keeps the start of one. Counters: `events_redacted`, `events_redaction_failed` (an event that
+could not be re-read is dropped, not published). The persona's fact tree given to documents
+and placeholders has no `accounts[].password` and no `certificates[].reference`. Possibly
+holding a password an attacker typed: shell command lines, stored statements, uploaded
+content, session recordings, LDAP search filters and CredSSP token excerpts (NTLM hash
+material). Not covered: in a PostgreSQL query of several statements, the text of those after a
+failing one is in no event (only the passwords they write are reported).
+
+**Event budget (SMB, RDP).** A session publishes at most `max_events` events. A quarter of them
+is kept for credentials, commands, files, honeytokens and outbound attempts, so that anomalies
+cannot crowd those out.
 
 **Contract with the pipeline.** Every bus message carries `Content-Type`,
 `Rsh-Schema-Version: 1`, `Rsh-Producer-Id: <producer id>` and `Nats-Msg-Id: <event id>`

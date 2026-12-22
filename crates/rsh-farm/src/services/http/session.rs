@@ -40,6 +40,7 @@ use rsh_core::event::{
     TwinState, Url, UserAgent,
 };
 use rsh_fingerprint::{FingerprintKind, Material, Registry};
+use rsh_http::RawBytes;
 use rsh_profile::spec::{AuthFailureSpec, OutcomeKindSpec, StageSpec};
 use rsh_profile::{
     Annotations, AuthVerdict, CredentialAttempt, HeadCheck, HeadOutcome, HttpRequestView, Miss,
@@ -56,7 +57,7 @@ use crate::events::{Basis, annotate_response};
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::services::SessionCtx;
 use crate::shared::honeytokens::TokenRef;
-use crate::shared::redact::Presented;
+use crate::shared::redact::{Presented, url_passwords};
 
 /// Largest NTLM/Negotiate token accepted from a header.
 const MAX_AUTH_TOKEN: usize = 64 * 1024;
@@ -353,6 +354,54 @@ fn set_auth_header(plan: &mut ResponsePlan, scheme: &str, value: &str) -> bool {
 /// Whether two captures are the same proof: same user and secret, or for a challenge–response
 /// the same scheme and response (the profile's Digest extractor and the engine's write the
 /// challenge inputs in different orders).
+/// Most URL passwords of one request reported as credentials; past it they stay in the event.
+const MAX_URL_CREDENTIALS: usize = 16;
+
+/// The `Basic` credentials with a password that the request's fields hold.
+fn basic_fields(view: &HttpRequestView) -> impl Iterator<Item = CapturedCredential> + '_ {
+    view.headers
+        .iter()
+        .filter(|(name, _)| {
+            name.eq_ignore_ascii_case(b"authorization")
+                || name.eq_ignore_ascii_case(b"proxy-authorization")
+        })
+        .filter_map(|(_, value)| {
+            let value = value.trim_ascii();
+            let at = value.iter().position(|&b| b == b' ' || b == b'\t')?;
+            let credentials = value.get(at..)?.trim_ascii_start();
+            let field = rsh_http::Authorization {
+                header: 0,
+                proxy: false,
+                scheme: RawBytes(Bytes::copy_from_slice(value.get(..at)?)),
+                credentials: RawBytes(Bytes::copy_from_slice(credentials)),
+            };
+            rsh_http::basic_credential(&field).filter(|c| c.secret != CapturedSecret::None)
+        })
+}
+
+/// The passwords of the URLs in the request's target and fields.
+fn url_credentials(view: &HttpRequestView) -> impl Iterator<Item = CapturedCredential> + '_ {
+    std::iter::once(&view.target)
+        .chain(view.headers.iter().map(|(_, value)| value))
+        .flat_map(|text| {
+            let text = String::from_utf8_lossy(text);
+            url_passwords(&text)
+                .into_iter()
+                .filter_map(|(at, user)| {
+                    Some(CapturedCredential {
+                        mechanism: "url_userinfo".into(),
+                        username: user,
+                        domain: None,
+                        workstation: None,
+                        secret: CapturedSecret::Plaintext {
+                            password: text.get(at)?.to_owned(),
+                        },
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+}
+
 fn same_credential(a: &CapturedCredential, b: &CapturedCredential) -> bool {
     if a.username != b.username {
         return false;
@@ -466,7 +515,7 @@ impl HttpSession {
             self.pending.lock().early.clear();
         }
         if !late.is_empty() {
-            self.credential_events(st, &[], late, None).await;
+            self.credential_events(st, &[], late, None, None).await;
         }
     }
 
@@ -785,14 +834,16 @@ impl HttpSession {
         }
     }
 
-    /// Credential events: the profile's attempts, the engine's not already covered, and the
-    /// NTLM exchange's. Returns what was reported, for the request's event to leave out.
+    /// Credential events: the profile's attempts, the engine's not already covered, the NTLM
+    /// exchange's, and those the request's own fields hold (`view`). Returns what was
+    /// reported: the only passwords the request's event leaves out.
     async fn credential_events(
         &self,
         st: &mut State,
         profile: &[CredentialAttempt],
         engine: Vec<CapturedCredential>,
         ntlm: Option<(CapturedCredential, AuthDecision)>,
+        view: Option<&HttpRequestView>,
     ) -> Presented {
         // An extractor that took the farm exchange's verdict records the exchange's own
         // credential, which is reported once (below).
@@ -810,9 +861,27 @@ impl HttpSession {
         if let Some(n) = ntlm {
             all.push(n);
         }
+        // A `Basic` field no engine reported (a tab after the scheme over HTTP/2).
+        for c in view.into_iter().flat_map(basic_fields) {
+            if !all.iter().any(|(p, _)| p.secret == c.secret) {
+                let d = self.inst.auth.decide("http", &account_identity(&c));
+                all.push((c, d));
+            }
+        }
+        // The passwords of URLs: nothing is decided on them.
+        let mut urls: Vec<CapturedCredential> = Vec::new();
+        for c in view.into_iter().flat_map(url_credentials) {
+            if urls.len() < MAX_URL_CREDENTIALS
+                && !all.iter().any(|(p, _)| p.secret == c.secret)
+                && !urls.iter().any(|p| p.secret == c.secret)
+            {
+                urls.push(c);
+            }
+        }
         self.note_credentials(st, all.iter().map(|(c, d)| (c, d)));
-        for (c, d) in &all {
-            let mut credential = CoreCredential::from_captured("http", c, Some(d));
+        let decided = all.iter().map(|(c, d)| (c, Some(d)));
+        for (c, d) in decided.chain(urls.iter().map(|c| (c, None))) {
+            let mut credential = CoreCredential::from_captured("http", c, d);
             credential.credential.honey_account = Some(
                 c.username
                     .as_deref()
@@ -821,7 +890,7 @@ impl HttpSession {
             let event = self.ctx.emitter.event(Payload::Credential(credential));
             self.ctx.emitter.emit(event).await;
         }
-        Presented::of(all.iter().map(|(c, _)| c))
+        Presented::of(all.iter().map(|(c, _)| c).chain(&urls))
     }
 
     fn session_facts(&self, st: &State) -> SessionFacts {
@@ -974,7 +1043,13 @@ impl HttpSession {
         }
         self.note_stage(&mut st, &plan.annotations);
         let presented = self
-            .credential_events(&mut st, &plan.annotations.credentials, engine_creds, None)
+            .credential_events(
+                &mut st,
+                &plan.annotations.credentials,
+                engine_creds,
+                None,
+                Some(ex.view),
+            )
             .await;
         let info = info_from_plan(&plan);
         let mut event = self.http_event(
@@ -1024,7 +1099,7 @@ impl HttpSession {
             match relay::relay(attached, manager, &self.ctx, &ex.raw, ex.head_request).await {
                 Ok(answer) => {
                     let presented = self
-                        .credential_events(&mut st, &[], engine_creds, None)
+                        .credential_events(&mut st, &[], engine_creds, None, Some(ex.view))
                         .await;
                     let info = info_from_twin(&answer);
                     let event = self.http_event(
@@ -1096,6 +1171,7 @@ impl HttpSession {
                         &plan.annotations.credentials,
                         engine_creds,
                         ntlm_cred,
+                        Some(ex.view),
                     )
                     .await;
                 if let Some((scheme, value)) = &ntlm_reply
@@ -1127,7 +1203,13 @@ impl HttpSession {
                 Metrics::inc(&metrics.misses);
                 metrics.decoy(&self.ctx.conn.decoy_id, DecoyCounter::Miss);
                 let presented = self
-                    .credential_events(&mut st, &miss.credentials, engine_creds, ntlm_cred)
+                    .credential_events(
+                        &mut st,
+                        &miss.credentials,
+                        engine_creds,
+                        ntlm_cred,
+                        Some(ex.view),
+                    )
                     .await;
                 match self.try_twin(&mut st, &ex).await {
                     Some(Ok(answer)) => {

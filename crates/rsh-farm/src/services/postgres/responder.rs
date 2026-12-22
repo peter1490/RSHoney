@@ -158,6 +158,7 @@ impl SessionResponder {
         .await;
         // A target may be a connection string or a URL that holds a password.
         let written = Written::in_statement(&Dialect::POSTGRES, bytes, SQL_TOKENS);
+        let reported = self.ctx.emitter.reported();
         let mut extra = Map::new();
         extra.insert("classes".into(), json!(classes));
         extra.insert("rules".into(), json!(c.rules));
@@ -167,7 +168,7 @@ impl SessionResponder {
                 c.targets
                     .iter()
                     .take(super::sqlcommon::MAX_EVENT_ITEMS)
-                    .map(|t| Value::String(cap(&written.value(t), 1024)))
+                    .map(|t| Value::String(cap(&written.value(t, reported), 1024)))
                     .collect(),
             ),
         );
@@ -179,7 +180,10 @@ impl SessionResponder {
             "postgresql",
             ArtifactOrigin::Upload,
             FileFacts {
-                name: c.targets.first().map(|t| cap(&written.value(t), 1024)),
+                name: c
+                    .targets
+                    .first()
+                    .map(|t| cap(&written.value(t, reported), 1024)),
                 stored,
                 sha256: Some(digest),
                 size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
@@ -319,13 +323,15 @@ impl SessionResponder {
         let mut classification =
             self.classifier
                 .classify(&st.tokens, &st.normalized, &req.session.history);
-        // The engine cuts the passwords out of the statements it reports itself.
+        // The engine cuts the passwords out of the statements it reports itself; those it
+        // reported in a credential are cut here.
         let written = Written::in_statement(&Dialect::POSTGRES, st.raw.as_bytes(), SQL_TOKENS);
+        let reported = self.ctx.emitter.reported();
         for target in &mut classification.targets {
-            *target = written.value(target).into_owned();
+            *target = written.value(target, reported).into_owned();
         }
         let raw = cap(
-            &written.statement(&st.raw),
+            &written.statement(&st.raw, reported),
             super::sqlcommon::MAX_EVENT_TEXT,
         );
         self.engine_events.push(PgEvent {
@@ -335,7 +341,7 @@ impl SessionResponder {
                 path: req.path,
                 raw: raw.into_bytes(),
                 normalized: cap(
-                    &written.statement(&st.normalized),
+                    &written.statement(&st.normalized, reported),
                     super::sqlcommon::MAX_EVENT_TEXT,
                 ),
                 classification,

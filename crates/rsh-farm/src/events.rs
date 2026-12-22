@@ -23,6 +23,7 @@ use rsh_core::{ExposureClass, Fidelity, ResponseSource, Timestamp};
 use crate::metrics::Metrics;
 use crate::sequence::EventSequencer;
 use crate::shared::auth::HoneyAuth;
+use crate::shared::redact::{Reported, reported_by};
 
 /// Content type of event payloads.
 pub const CONTENT_TYPE: &str = "application/json";
@@ -221,6 +222,7 @@ pub struct Emitter {
     drops: Mutex<Drops>,
     redactor: Option<Arc<HoneyAuth>>,
     engine_cuts: OnceLock<Box<[usize]>>,
+    reported: Reported,
 }
 
 /// Events a service dropped through this emitter, and what was reported of them.
@@ -273,6 +275,7 @@ impl Emitter {
             drops: Mutex::new(Drops::default()),
             redactor: None,
             engine_cuts: OnceLock::new(),
+            reported: Reported::default(),
         }
     }
 
@@ -293,6 +296,19 @@ impl Emitter {
     /// ([`crate::shared::redact::trim_cut`]). Said once, by the service.
     pub fn engine_cuts(&self, limits: &[usize]) {
         let _ = self.engine_cuts.set(limits.into());
+    }
+
+    /// The passwords the session's credential events report: the only ones a service may cut
+    /// out of its other events ([`crate::shared::redact`]).
+    pub fn reported(&self) -> &Reported {
+        &self.reported
+    }
+
+    /// `event` will not be published: what it alone reports is not reported after all.
+    pub(crate) fn withdraw(&self, event: &Event) {
+        if let Some(secret) = reported_by(event) {
+            self.reported.withdraw(secret);
+        }
     }
 
     /// The redaction policy, when set.
@@ -495,6 +511,10 @@ impl Emitter {
                 .insert("key".to_owned(), serde_json::Value::String(a.clone()));
             e.rshoney.actor = Some(block);
         }
+        // What this credential event reports may be cut out of the session's other events.
+        if let Some(secret) = reported_by(&e) {
+            self.reported.note(secret);
+        }
         e
     }
 
@@ -542,7 +562,9 @@ impl Emitter {
             }
         }
         self.emitted.fetch_add(1, Ordering::Relaxed);
-        let _ = self.sink.publish(&event).await;
+        if self.sink.publish(&event).await.is_err() {
+            self.withdraw(&event);
+        }
     }
 
     /// The connection-open event.

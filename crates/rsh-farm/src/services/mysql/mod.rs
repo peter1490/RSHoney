@@ -33,8 +33,8 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use rsh_base::{AuthPolicy, BoxFuture, BoxedIo, CapturedCredential, ConnInfo, Transport};
 use rsh_proto_mysql::{
-    Classifier, Heuristics, MyEvent, MyHandler, MyPersona, QueryResponder, RecordedResponder,
-    UploadSink, auth,
+    Classifier, Heuristics, MyEvent, MyEventKind, MyHandler, MyPersona, QueryResponder,
+    RecordedResponder, UploadSink, auth,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -390,7 +390,13 @@ struct MySession {
 
 impl MyHandler for MySession {
     fn on_event(&self, _conn: &ConnInfo, event: &MyEvent) {
-        self.queue.push(event.clone());
+        // A credential is noted at once, before the responder is asked about the statement
+        // that writes it: what the responder reports of that statement is cut by it.
+        if self.queue.push(event.clone())
+            && let MyEventKind::Credential { credential, .. } = &event.kind
+        {
+            self.queue.emitter().reported().note(&credential.secret);
+        }
     }
 
     fn tls_upgrader(&self) -> Option<&dyn rsh_base::TlsUpgrader> {

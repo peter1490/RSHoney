@@ -68,10 +68,9 @@ time come from the persona's `limits` and `timeouts`; keys and bytes per actor f
   Any other password on a command line (`MIGRATE … AUTH`, `CONFIG SET requirepass`,
   `ACL SETUSER`, an `AUTH` that was not carried out) is reported by the engine as a credential
   too: refused (nothing was checked), `via` naming where it was. It is in that event only.
-* **Commands.** Every command is a `rshoney.db` transaction event: name as sent, arguments
-  with secrets redacted (AUTH, HELLO AUTH, MIGRATE AUTH/AUTH2, CONFIG SET requirepass /
-  masterauth, ACL `>password`, and any argument equal to an account password), outcome and
-  the reply's error.
+* **Commands.** Every command is a `rshoney.db` transaction event: name as sent, arguments,
+  outcome and the reply's error. The engine cuts the secrets it reports in credential events,
+  where they stand; the farm cuts only the persona's account passwords.
 * **Keyspace.** One principal key per actor (the source address unless the node names the
   actor); overlapping sessions of one actor share live state; at each session end the
   difference with the seed is saved to the state store, chunked and digested; the overlay

@@ -169,54 +169,12 @@ fn is(a: Option<&Arg>, word: &str) -> bool {
         .is_some_and(|t| t.eq_ignore_ascii_case(word))
 }
 
-/// Indexes (in `args`, after the command name) of arguments that carry a secret.
-fn secret_positions(name: &str, args: &[Arg]) -> Vec<usize> {
-    let mut out = Vec::new();
-    let upper = name.to_ascii_uppercase();
-    match upper.as_str() {
-        "AUTH" => out.extend(0..args.len()),
-        "HELLO" | "MIGRATE" => {
-            let mut i = 0usize;
-            while i < args.len() {
-                if is(args.get(i), "AUTH") {
-                    // HELLO … AUTH user pass; MIGRATE … AUTH pass.
-                    let skip = usize::from(upper == "HELLO");
-                    out.push(i.saturating_add(1).saturating_add(skip));
-                } else if is(args.get(i), "AUTH2") {
-                    out.push(i.saturating_add(2));
-                }
-                i = i.saturating_add(1);
-            }
-        }
-        "CONFIG" if is(args.first(), "SET") => {
-            let mut i = 1usize;
-            while i < args.len() {
-                if is(args.get(i), "requirepass") || is(args.get(i), "masterauth") {
-                    out.push(i.saturating_add(1));
-                }
-                i = i.saturating_add(2);
-            }
-        }
-        "ACL" => {
-            for (i, a) in args.iter().enumerate() {
-                if a.text.as_deref().is_some_and(|t| t.starts_with('>')) {
-                    out.push(i);
-                }
-            }
-        }
-        _ => {}
-    }
-    out
-}
-
 impl Bridge {
-    /// The arguments with secrets replaced: those the command syntax marks as secret, and any
-    /// argument that is an account's password.
-    pub fn redact(&self, name: &str, args: &[Arg]) -> Vec<Arg> {
-        let marked = secret_positions(name, args);
+    /// The arguments without the decoy's own passwords. The engine has already cut those it
+    /// reports in credential events, where they stand; nothing else is cut.
+    pub fn redact(&self, args: &[Arg]) -> Vec<Arg> {
         args.iter()
-            .enumerate()
-            .map(|(i, a)| {
+            .map(|a| {
                 let reveals = a.sha256.is_none()
                     && a.text
                         .as_deref()
@@ -227,7 +185,7 @@ impl Bridge {
                         .as_deref()
                         .and_then(|h| hex::decode(h).ok())
                         .is_some_and(|b| self.guard.auth().contains_password(&b));
-                if marked.contains(&i) || reveals {
+                if reveals {
                     redacted(a)
                 } else {
                     trimmed(a).into_owned()
@@ -281,7 +239,7 @@ impl Bridge {
             return;
         };
         let name_text = arg_text(name);
-        let args = self.redact(&name_text, args);
+        let args = self.redact(args);
         let mut statement = name_text.clone();
         for a in &args {
             statement.push(' ');
@@ -402,7 +360,7 @@ impl Bridge {
             return;
         };
         let mut argv: Vec<String> = keys.iter().map(arg_text).collect();
-        argv.extend(self.redact("", args).iter().map(arg_text));
+        argv.extend(self.redact(args).iter().map(arg_text));
         let mut detail = CommandDetail {
             interface: Some("lua".into()),
             synthetic: Some(true),
@@ -434,7 +392,7 @@ impl Bridge {
     }
 
     fn admin(&self, command: &str, args: &[Arg]) {
-        let args = self.redact(command, args);
+        let args = self.redact(args);
         self.anomaly(
             "admin_command",
             &format!("{command} captured; not carried out"),
@@ -538,17 +496,10 @@ impl Bridge {
                 accepted,
             } => {
                 let p = arg_text(param);
-                let secret = matches!(
-                    p.to_ascii_lowercase().as_str(),
-                    "requirepass" | "masterauth"
-                ) || value
-                    .text
-                    .as_deref()
-                    .is_some_and(|t| self.guard.reveals_text(t));
-                let value = if secret {
-                    redacted(value)
-                } else {
-                    value.clone()
+                // A password the engine reports is already cut from the value.
+                let value = match self.redact(std::slice::from_ref(value)).pop() {
+                    Some(shown) => shown,
+                    None => redacted(value),
                 };
                 self.anomaly(
                     "config_set",
@@ -608,65 +559,5 @@ impl Bridge {
     /// An anomaly of the service itself (keyspace load or save).
     pub fn service_anomaly(&self, code: &str, detail: &str) {
         self.anomaly(code, detail, &[]);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn a(t: &str) -> Arg {
-        Arg::new(t.as_bytes(), 256)
-    }
-
-    #[test]
-    fn secret_arguments_are_located() {
-        assert_eq!(secret_positions("auth", &[a("u"), a("p")]), vec![0, 1]);
-        assert_eq!(
-            secret_positions(
-                "HELLO",
-                &[a("3"), a("AUTH"), a("u"), a("p"), a("SETNAME"), a("n")]
-            ),
-            vec![3]
-        );
-        assert_eq!(
-            secret_positions(
-                "migrate",
-                &[
-                    a("h"),
-                    a("1"),
-                    a(""),
-                    a("0"),
-                    a("5"),
-                    a("AUTH2"),
-                    a("u"),
-                    a("p")
-                ]
-            ),
-            vec![7]
-        );
-        assert_eq!(
-            secret_positions(
-                "config",
-                &[a("SET"), a("requirepass"), a("x"), a("dir"), a("/")]
-            ),
-            vec![2]
-        );
-        assert_eq!(
-            secret_positions("acl", &[a("SETUSER"), a("bob"), a(">pw"), a("on")]),
-            vec![2]
-        );
-        assert!(secret_positions("get", &[a("k")]).is_empty());
-        assert!(secret_positions("HELLO", &[a("AUTH")]).len() == 1);
-    }
-
-    proptest::proptest! {
-        #[test]
-        fn locating_secrets_never_panics(words in proptest::collection::vec(".{0,8}", 0..12), name in ".{0,8}") {
-            let args: Vec<Arg> = words.iter().map(|w| a(w)).collect();
-            for i in secret_positions(&name, &args) {
-                proptest::prop_assert!(i <= args.len().saturating_add(2));
-            }
-        }
     }
 }

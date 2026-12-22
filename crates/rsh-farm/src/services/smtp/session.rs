@@ -328,7 +328,8 @@ impl SmtpSession {
 
     /// Publishes the held anomalies; `secret`: their command carried a password.
     fn release(&self, secret: bool) {
-        let held = self.state.lock().held.release(secret);
+        let reported = self.ctx.emitter.reported();
+        let held = self.state.lock().held.release(secret, reported);
         held.into_iter().for_each(|e| self.pump.push(e));
     }
 
@@ -592,7 +593,8 @@ impl SmtpSession {
                 let now = {
                     let mut st = self.state.lock();
                     push_distinct(&mut st.profile.anomalies, code);
-                    st.held.hold(event)
+                    st.held
+                        .hold(event, raw.as_deref(), self.ctx.emitter.reported())
                 };
                 if let Some(e) = now {
                     self.pump.push(e);

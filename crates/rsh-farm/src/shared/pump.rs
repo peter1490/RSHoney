@@ -97,6 +97,11 @@ impl<W: Send + 'static> Bridge<W> {
 
     /// Queues `item` without waiting; a full or closed queue drops it.
     pub fn push(&self, item: W) {
+        self.offer(item);
+    }
+
+    /// [`Bridge::push`]; `false` when the item was dropped.
+    fn offer(&self, item: W) -> bool {
         let sent = match self.tx.lock().as_ref() {
             Some(tx) => tx.try_send(item).is_ok(),
             None => false,
@@ -104,6 +109,7 @@ impl<W: Send + 'static> Bridge<W> {
         if !sent {
             self.emitter.event_dropped(self.queue);
         }
+        sent
     }
 
     /// Queues `item`, waiting for room; a closed queue drops it.
@@ -243,7 +249,10 @@ impl EventPump {
 
     /// Queues `event` without waiting; a full queue drops it and the node counts the drop.
     pub fn push(&self, event: Event) {
-        if self.try_push(Job::Event(Box::new(event))).is_err() {
+        if let Err(job) = self.try_push(Job::Event(Box::new(event))) {
+            if let Job::Event(dropped) = job {
+                self.bridge.emitter.withdraw(&dropped);
+            }
             self.bridge.emitter.event_dropped(self.bridge.queue);
         }
     }
@@ -331,9 +340,14 @@ impl<T: Send + 'static> EventQueue<T> {
         (Arc::new(Self { bridge }), rx)
     }
 
-    /// Queues an engine event without waiting; a full queue drops it.
-    pub fn push(&self, event: T) {
-        self.bridge.push(Item::Engine(event));
+    /// Queues an engine event without waiting; a full queue drops it. `false` when it was.
+    pub fn push(&self, event: T) -> bool {
+        self.bridge.offer(Item::Engine(event))
+    }
+
+    /// The session's emitter.
+    pub fn emitter(&self) -> &Arc<Emitter> {
+        self.bridge.emitter()
     }
 
     /// Starts the task that hands every item to `run`.

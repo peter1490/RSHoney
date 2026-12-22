@@ -6,6 +6,7 @@
 //! Nothing here is visible to the client: every byte a client sees comes from an engine
 //! persona or an NTLM or TLS persona named by a descriptor (rule R1).
 
+use rsh_core::Dataset;
 use rsh_core::event::{AnomalyDetail, Event, ObjectRef, Payload};
 use rsh_recorder::BodyRole;
 use serde::de::DeserializeOwned;
@@ -30,26 +31,55 @@ pub fn parse_descriptor<T: DeserializeOwned>(text: &str) -> Result<T, String> {
     serde_yaml_ng::from_str(text).map_err(|e| e.to_string())
 }
 
-/// The events one session may still publish.
+/// The events one session may still publish. A quarter of them is kept for what the client
+/// did (credentials, files, commands), so that anomalies and other protocol events cannot
+/// crowd those out.
 #[derive(Debug)]
 pub struct Budget {
     left: u64,
+    kept: u64,
     queue: &'static str,
+}
+
+/// Whether `event` may use the part of the budget that is kept.
+fn is_kept(event: &Event) -> bool {
+    matches!(
+        event.dataset(),
+        Dataset::Credential
+            | Dataset::Command
+            | Dataset::File
+            | Dataset::Honeytoken
+            | Dataset::Outbound
+    )
 }
 
 impl Budget {
     /// A budget of `max` events; drops are reported as queue `queue`.
     pub fn new(max: u64, queue: &'static str) -> Self {
-        Self { left: max, queue }
+        Self {
+            left: max,
+            kept: max / 4,
+            queue,
+        }
+    }
+
+    /// Takes `event`'s place in the budget; `false` when it has none left for it.
+    fn take(&mut self, event: &Event) -> bool {
+        let floor = if is_kept(event) { 0 } else { self.kept };
+        let room = self.left > floor;
+        if room {
+            self.left = self.left.saturating_sub(1);
+        }
+        room
     }
 
     /// Publishes `event` while the budget lasts.
     pub async fn emit(&mut self, ctx: &SessionCtx, event: Box<Event>) {
-        if self.left == 0 {
+        if !self.take(&event) {
+            ctx.emitter.withdraw(&event);
             ctx.emitter.event_dropped(self.queue);
             return;
         }
-        self.left = self.left.saturating_sub(1);
         crate::shared::boxed::emit(&ctx.emitter, event).await;
     }
 }

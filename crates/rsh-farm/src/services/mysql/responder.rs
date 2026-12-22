@@ -146,6 +146,7 @@ impl SessionResponder {
         .await;
         // A target may be a connection string or a URL that holds a password.
         let written = Written::in_statement(&Dialect::MYSQL, bytes, SQL_TOKENS);
+        let reported = self.ctx.emitter.reported();
         let mut extra = Map::new();
         extra.insert("classes".into(), json!(classes));
         extra.insert("rules".into(), json!(c.rules));
@@ -155,7 +156,7 @@ impl SessionResponder {
                 c.targets
                     .iter()
                     .take(MAX_EVENT_ITEMS)
-                    .map(|t| Value::String(cap(&written.value(t), 1024)))
+                    .map(|t| Value::String(cap(&written.value(t, reported), 1024)))
                     .collect(),
             ),
         );
@@ -165,7 +166,7 @@ impl SessionResponder {
                 c.paths
                     .iter()
                     .take(MAX_EVENT_ITEMS)
-                    .map(|p| Value::String(cap(&written.value(p), 1024)))
+                    .map(|p| Value::String(cap(&written.value(p, reported), 1024)))
                     .collect(),
             ),
         );
@@ -177,7 +178,7 @@ impl SessionResponder {
             SYSTEM,
             ArtifactOrigin::Upload,
             FileFacts {
-                name: first_name(c).map(|t| cap(&written.value(t), 1024)),
+                name: first_name(c).map(|t| cap(&written.value(t, reported), 1024)),
                 stored,
                 sha256: Some(digest),
                 size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),

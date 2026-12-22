@@ -36,8 +36,8 @@ use rsh_base::{
 use rsh_core::event::DatabaseDetail;
 use rsh_profile::{ScopeKey, StateKey, StateStore};
 use rsh_proto_postgres::{
-    CancelRegistry, Classifier, GssEncAnswer, Heuristics, Method, PgEvent, PgHandler, PgPersona,
-    PrefixedIo, QueryResponder, RecordedResponder, TlsAnswer, UploadSink, scram,
+    CancelRegistry, Classifier, GssEncAnswer, Heuristics, Method, PgEvent, PgEventKind, PgHandler,
+    PgPersona, PrefixedIo, QueryResponder, RecordedResponder, TlsAnswer, UploadSink, scram,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -613,7 +613,13 @@ struct PgSession {
 
 impl PgHandler for PgSession {
     fn on_event(&self, _conn: &ConnInfo, event: &PgEvent) {
-        self.queue.push(event.clone());
+        // A credential is noted at once, before the responder is asked about the statement
+        // that writes it: what the responder reports of that statement is cut by it.
+        if self.queue.push(event.clone())
+            && let PgEventKind::Credential { credential, .. } = &event.kind
+        {
+            self.queue.emitter().reported().note(&credential.secret);
+        }
     }
 
     fn tls_upgrader(&self) -> Option<&dyn rsh_base::TlsUpgrader> {
