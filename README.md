@@ -22,8 +22,8 @@ Development build. Everything binds to loopback in development; read [Safety](#s
 | Farm | Desired state from the API, listeners, session pipeline, replica and twin hand-over, kill switches, tunnel front end for edge sensors, default-deny egress |
 | Data pipeline | Farm → NATS JetStream → workers → ClickHouse, PostgreSQL and S3 → API. Proven end to end on real back ends by an integration test |
 | Back office | REST API ([contract](schemas/openapi.json)), console, `rsh` command line, MCP server |
-| End to end | `deploy/dev/demo`: the stack, API, pipeline and farm on loopback with seven decoy services, a scripted attack and 26 checks through the API ([how to run](deploy/dev/README.md)) |
-| Deployment | `deploy/compose`: the whole platform on one Docker host for a pilot or a lab, with the farm contained ([limits](deploy/compose/README.md)); tested on Docker Desktop (arm64) only. `deploy/dev`: development stack. Kubernetes, OpenTofu and Ansible material for the zoned deployment is written and linted, not yet run against real infrastructure |
+| End to end | `deploy/dev/demo`: the stack, API, pipeline and farm on loopback with seven decoy services, a scripted attack and checks through the API: 29 pass, 2 known gaps, 1 needs the console's dependencies ([how to run](deploy/dev/README.md)) |
+| Deployment | `deploy/compose`: the whole platform on one Docker host for a pilot or a lab, with the farm contained and only signed profiles served; `check.py` proves sign-in, capture, kill switch and containment on the running stack ([limits](deploy/compose/README.md)); tested on Docker Desktop (arm64) only. `deploy/dev`: development stack. Kubernetes, OpenTofu and Ansible material for the zoned deployment is written and linted, not yet run against real infrastructure |
 | CI | GitHub Actions on every push: rustfmt, clippy, tests on x86_64 and aarch64, console, dependency audit and licences, SBOM, images |
 
 ## Layout

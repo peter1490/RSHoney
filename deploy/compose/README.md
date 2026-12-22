@@ -362,10 +362,10 @@ $c down -v                     # stop and DELETE every volume (data, keys)
 On 2026-12-23, on macOS arm64 with Docker Desktop (Engine 29.10.2, 8 GB VM),
 images built from the tree of that day:
 
-- `setup.sh`, then `up -d --wait` from empty volumes: healthy in 14 s with the
-  images built. `init`, `migrate`, `storage` and `seed` exit 0; 5 decoys run.
-  With the volumes kept: 13 s. `down` takes 4 to 6 s and every container exits
-  0, except Dex, which exits 2 on its stop signal.
+- `setup.sh`, then `up -d --wait` from empty volumes: healthy in under 20 s
+  with the images built. `init`, `migrate`, `storage` and `seed` exit 0; 5
+  decoys run. With the volumes kept: 13 s. `down` takes 4 to 6 s and every
+  container exits 0, except Dex, which exits 2 on its stop signal.
 - `check.py` passes all its steps on that stack. An HTTP request and a refused
   SSH login appear in the API as sessions, credential attempts and alerts. A
   kill switch on the web decoy is acknowledged by the farm in 3 s, the decoy

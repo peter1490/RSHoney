@@ -250,7 +250,9 @@ services:
         hard: 262144
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8123/ping"]
+      # By the service's name: at a first start the image runs a temporary server on
+      # loopback only while it creates the database, and that one must not count.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://clickhouse:8123/ping"]
       interval: 10s
       timeout: 3s
       retries: 10
