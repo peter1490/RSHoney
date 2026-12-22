@@ -44,12 +44,14 @@ mod svc_mail;
 #[cfg(feature = "svc-mail")]
 mod svc_mail_support;
 mod svc_mysql;
+mod svc_mysql_captured;
 #[cfg(feature = "svc-mysql")]
 mod svc_mysql_support;
 mod svc_postgres;
 #[cfg(feature = "svc-postgres")]
 mod svc_postgres_support;
 mod svc_redis;
+mod svc_redis_captured;
 #[cfg(feature = "svc-redis")]
 mod svc_redis_support;
 mod svc_shell;
