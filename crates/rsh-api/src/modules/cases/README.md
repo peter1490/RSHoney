@@ -21,7 +21,8 @@ record; two-way synchronisation with the organisation's case tool. Status: `comp
 Every write is audited with the case before and after (`head`: the case without its items and
 timeline, which only grow). Attaching an item audits the item (`cases.item.add`), a hold
 `cases.hold.set`. A hold is lifted only by two administrators: an admin change of kind
-`legal_hold_release` (`admin` module), approval kind `admin.legal_hold_release`.
+`legal_hold_release` (`admin` module), approval kind `admin.legal_hold_release`. While a case
+is held, its alerts cannot be linked to another case (`linkAlertToCase`, 409).
 
 ## Evidence and retention
 

@@ -43390,6 +43390,16 @@
             },
             "description": "Not found: `not_found`."
           },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
           "412": {
             "content": {
               "application/problem+json": {
@@ -43536,6 +43546,7 @@
           "token_expired",
           "forbidden",
           "not_found",
+          "conflict",
           "precondition_failed",
           "precondition_required",
           "rate_limited",
@@ -50587,7 +50598,7 @@
     },
     "/api/v1/cases/{id}/items": {
       "post": {
-        "description": "Alerts and sessions must exist; artifacts are named by their SHA-256, token trips by `trp_…`. The same object is attached once. A closed case takes no item.\n\nRequires `cases.write` (analyst, intel, detection, admin).",
+        "description": "Alerts and sessions must exist; artifacts are named by their SHA-256 (or the `art_` id of a stored file event, kept as its SHA-256), token trips by `trp_…`. The same object is attached once. A closed case takes no item.\n\nRequires `cases.write` (analyst, intel, detection, admin).",
         "operationId": "addCaseItem",
         "parameters": [
           {

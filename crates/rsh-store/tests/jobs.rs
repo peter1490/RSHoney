@@ -949,9 +949,10 @@ async fn legal_hold_propagates_to_objects() {
     );
 }
 
-/// An alert with its details, linked to `case` the way the alert page links it: the alert
-/// names the case, the case names nothing.
-async fn linked_alert(w: &World, case: &Case, sessions: &[&str]) {
+/// An alert with its details, linked to `case` by one of them only: the alert names the
+/// case, the case names nothing. The alert page writes the details; the row has a column for
+/// other writers.
+async fn linked_alert(w: &World, case: &Case, sessions: &[&str], on_row: bool) {
     let id = Id::generate(w.env.as_ref());
     let now = w.state.now();
     let alert = Alert {
@@ -964,7 +965,7 @@ async fn linked_alert(w: &World, case: &Case, sessions: &[&str]) {
         source_ip: None,
         session_id: sessions.first().map(|s| (*s).to_owned()),
         actor_id: None,
-        case_id: Some(case.id),
+        case_id: on_row.then_some(case.id),
         first_seen: now,
         last_seen: now,
         occurrences: 1,
@@ -1002,7 +1003,7 @@ async fn linked_alert(w: &World, case: &Case, sessions: &[&str]) {
                 closed_at: None,
                 close_reason: None,
                 close_comment: None,
-                case_id: None,
+                case_id: (!on_row).then(|| case.id.to_string()),
                 suppressed_by: None,
             },
         )
@@ -1016,6 +1017,7 @@ async fn an_alert_linked_from_the_alert_page_is_evidence_of_its_case() {
     w.insert(&[
         in_session(event(w.ago(400), Dataset::Ssh, "a", "203.0.113.1"), "ses-a"),
         in_session(event(w.ago(400), Dataset::Ssh, "b", "203.0.113.2"), "ses-b"),
+        in_session(event(w.ago(400), Dataset::Ssh, "c", "203.0.113.4"), "ses-c"),
         event(w.ago(400), Dataset::Http, "gone", "203.0.113.3"),
     ])
     .await;
@@ -1026,7 +1028,8 @@ async fn an_alert_linked_from_the_alert_page_is_evidence_of_its_case() {
         .await;
     // On legal hold, with no item of its own.
     let case = w.case(true, &[]).await;
-    linked_alert(&w, &case, &["ses-a", "ses-b"]).await;
+    linked_alert(&w, &case, &["ses-a", "ses-b"], false).await;
+    linked_alert(&w, &case, &["ses-c"], true).await;
 
     assert!(w.jobs().holds_events().await.unwrap());
     let report = w.jobs().downsample(0).await.unwrap();

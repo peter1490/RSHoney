@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
-use crate::modules::cases::{cover, shield};
+use crate::modules::cases::{cover, hold_revision, shield};
 use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::SuppressionId;
@@ -356,6 +356,17 @@ pub(super) async fn link_case(
     }
     // The alert's sessions become the case's evidence: before the link is stored.
     let shielded = shield(&ctx).await?;
+    // The link is what a case knows its alert by. One person moving it would take evidence
+    // out of a hold that needs two to lift. Read under the shield, as holds are set.
+    if let Some(from) = load(&ctx, id).await?.value.case_id
+        && from != body.case_id
+        && hold_revision(&ctx, from).await?.is_some()
+    {
+        return Err(ApiError::new(ErrorCode::Conflict).detail(
+            "the alert is evidence of a case on legal hold and stays linked to it; attach it to \
+             the other case as an item",
+        ));
+    }
     let linked = change(&ctx, id, &if_match, "detection.alert.link_case", |a| {
         a.case_id = Some(body.case_id);
         Ok(())

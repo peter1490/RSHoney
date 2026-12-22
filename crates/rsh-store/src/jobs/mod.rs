@@ -12,8 +12,9 @@
 //! its legal period refers to it, by any link.**
 //!
 //! 1. One place says what a case refers to: its items (events, sessions, files, alerts, and
-//!    token trips through their evidence) and the alerts that name it (`alerts.case_id`),
-//!    with the sessions of all those alerts.
+//!    token trips through their evidence) and the alerts that name it, on their row
+//!    (`alerts.case_id`) or their details (`alert_details.case_id`, where linking an alert
+//!    from the alert page writes it), with the sessions of all those alerts.
 //! 2. A store's own rule cannot spare a row. It exists only while it can reach nothing a case
 //!    refers to. Otherwise the jobs, which can spare, do the deleting.
 //! 3. Protection starts before the call that asks for it answers: no rule reaches the data
@@ -785,10 +786,11 @@ impl Jobs<'_> {
 
     /// What `cases` refer to.
     async fn refs_of(&self, cases: BTreeSet<Id<rsh_core::ids::kind::Case>>) -> StoreResult<Held> {
-        let cases: Vec<SqlValue> = cases.into_iter().map(|c| c.to_sql()).collect();
+        let cases: Vec<Id<rsh_core::ids::kind::Case>> = cases.into_iter().collect();
         let mut held = Held::default();
         for chunk in cases.chunks(CASES_PER_QUERY) {
-            let of_cases = vec![Cond::In("case_id".into(), chunk.to_vec())];
+            let ids = chunk.iter().map(|c| c.to_sql()).collect();
+            let of_cases = vec![Cond::In("case_id".into(), ids)];
             let items = self
                 .state
                 .list_all::<CaseItem>(of_cases.clone(), MAX_RECORDS_PER_RUN)
@@ -819,14 +821,30 @@ impl Jobs<'_> {
                     CaseItemKind::Actor | CaseItemKind::Indicator | CaseItemKind::Note => {}
                 }
             }
-            // Alerts linked from the alert: they name the case, no item does.
+            // Alerts linked from the alert: they name the case, no item does. The details
+            // keep the identifier as text, and that is where the alert page puts it.
             let linked = self
                 .state
                 .list_all::<Alert>(of_cases, MAX_RECORDS_PER_RUN)
                 .await?;
-            for a in linked {
-                held.sessions
-                    .extend(self.alert_sessions(a.record.id).await?);
+            let names = chunk
+                .iter()
+                .map(|c| SqlValue::Text(c.to_string()))
+                .collect();
+            let described = self
+                .state
+                .list_all::<AlertDetails>(
+                    vec![Cond::In("case_id".into(), names)],
+                    MAX_RECORDS_PER_RUN,
+                )
+                .await?;
+            let linked: BTreeSet<_> = linked
+                .into_iter()
+                .map(|a| a.record.id)
+                .chain(described.into_iter().map(|d| d.record.id))
+                .collect();
+            for alert in linked {
+                held.sessions.extend(self.alert_sessions(alert).await?);
             }
         }
         Ok(held)

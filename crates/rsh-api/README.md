@@ -275,6 +275,10 @@ deletes data; turn it on in one deployment only.
   sessions of every alert linked to it (from the case or from the alert page). While one of them
   names events, the events table gets no delete rule (a TTL cannot spare a row) and the jobs
   delete what is not evidence.
+- **An alert of a held case stays with it.** `linkAlertToCase` answers 409 when the alert's
+  case is on legal hold and the request names another one: the link is what that case knows
+  the alert by, and a hold takes two people to lift. Attach it to the other case as an item.
+  An alert of a case that is not held can be moved; it then stops being that case's evidence.
 - **The legal period.** Closing a case sets `retain_until` = `closed_at` + `case_legal_days`
   (a retention setting; default and floor 395 days, an assumption: the plan names none). Closing
   releases nothing at once. A closed case without a date (closed before this) is kept the legal
@@ -660,9 +664,8 @@ cluster descriptor (fixtures written from memory) in the proof.
   shorter period deletes nothing until it is stored (`RSH_API_DOCKER_CLICKHOUSE=1`). The answer
   does not say why it is not enforced (add `not_enforced` to the contract when the console and
   CLI copies are regenerated). The events a shorter period deletes go with the next pass, which
-  a change asks for at once. Moving an alert from a held case to another leaves the object
-  holds of the first until it is released. The rules lock is a lease of 600 s: a single step of
-  a pass that runs longer could overlap a change.
+  a change asks for at once. The rules lock is a lease of 600 s: a single step of a pass that
+  runs longer could overlap a change.
 - The console's alert rules, routes, windows and suppressions do not reach the alert engine
   (see "Nothing succeeds on a stand-in").
 - A kill switch says whether its notification was queued, not whether it arrived: a receiver

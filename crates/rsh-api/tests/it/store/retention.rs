@@ -693,6 +693,55 @@ async fn an_open_case_keeps_the_events_of_its_alerts_and_trips_and_a_closed_one_
 }
 
 #[tokio::test]
+async fn an_alert_of_a_held_case_is_not_moved_to_another_one() {
+    let w = world().await;
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(398, "evidence", session).await;
+    let alert = w.alert(session).await;
+    let (held, other) = (case_with(&w, &[]).await, case_with(&w, &[]).await);
+    let ana = w.h.token("ana", &["analyst"]);
+    let link = async |case: &str| {
+        let path = format!("/api/v1/alerts/{alert}");
+        let etag = w.h.get(&path, &ana).await.etag();
+        w.h.call_with(
+            Method::POST,
+            &format!("{path}/case"),
+            Some(&ana),
+            Some(json!({ "case_id": case })),
+            &[("if-match", &etag)],
+        )
+        .await
+    };
+    let r = link(&held).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // The link alone, made on the alert's page, makes the open case's evidence.
+    let lease = w.lease();
+    w.counted(&lease).await;
+    let record = w.pass(&lease).await.unwrap();
+    assert_eq!(w.events().await, 1, "{record:?}");
+    let ada = w.h.token("ada", &["admin"]);
+    let hold = format!("/api/v1/cases/{held}/legal-hold");
+    let r = w.h.post(&hold, &ada, json!({"reason": "complaint"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let r = link(&other).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    w.h.contract().check("linkAlertToCase", &r);
+    let r = link(&held).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // The evidence is still the held case's: past every period, it stays.
+    close(&w, &held).await;
+    w.env.advance(Duration::from_secs(396 * 86_400));
+    w.pass(&lease).await.unwrap();
+    assert_eq!(w.events().await, 1);
+
+    let r = release(&w, &held).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = link(&other).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+#[tokio::test]
 async fn a_legal_hold_is_set_by_one_administrator_and_lifted_by_two() {
     let w = world().await;
     let session: SessionId = Id::generate(w.env.as_ref());

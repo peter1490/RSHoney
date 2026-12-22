@@ -265,8 +265,9 @@ These are the interpretations, and they are assumptions:
   period. A closed case is inside it until `retain_until`, or with none set until `closed_at` +
   `case_legal_days` (default 395: an assumption, the plan names no legal period).
   `expire_credentials` and `downsample` spare the events such cases refer to (event ids, content
-  keys, session ids, the sessions of attached alerts and of alerts whose `case_id` is the case,
-  and events about an attached file digest) and the credential rows of those sessions.
+  keys, session ids, the sessions of attached alerts and of alerts that name the case in
+  `alerts.case_id` or `alert_details.case_id`, and events about an attached file digest) and the
+  credential rows of those sessions.
   `expiry_preview` counts what the three jobs would delete now.
 - Sessions, visits, findings, source links and alerts rows have no period and are not expired;
   the audit log is never deleted.

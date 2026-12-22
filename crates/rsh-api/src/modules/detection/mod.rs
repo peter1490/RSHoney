@@ -134,7 +134,8 @@ pub fn register(r: &mut Registrar) {
             .if_match()
             .body::<LinkCase>()
             .ok::<AlertView>(200, "The alert.")
-            .etag(),
+            .etag()
+            .error(ErrorCode::Conflict),
         alerts::link_case,
     );
     crud::<Suppression, Suppression>(
