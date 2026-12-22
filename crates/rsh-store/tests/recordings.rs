@@ -673,3 +673,69 @@ async fn objects_that_nothing_names_are_counted_and_kept() {
     assert!(w.has(lost).await && w.has(a.objects[0]).await);
     assert!(walk.bytes > 0);
 }
+
+#[tokio::test]
+async fn what_the_caller_keeps_in_the_bucket_stays() {
+    let w = World::new().await;
+    let a = w
+        .record(&["archive the platform built", "mine"], "203.0.113.1")
+        .await;
+    w.advance(40);
+    w.list().await;
+    let jobs = w.jobs();
+    let mut walk = jobs.recording_walk();
+    walk.keep(BTreeSet::from([a.objects[0].to_hex()]));
+    while !walk.done() {
+        jobs.expire_recordings_step(&mut walk, false, &BTreeSet::new(), None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(walk.report.deleted, 1, "{:?}", walk.report);
+    assert!(w.has(a.objects[0]).await);
+    assert!(!w.has(a.objects[1]).await);
+}
+
+/// The pipeline lists every file of a session; only the recording holds it until something
+/// copies it to the artifacts bucket.
+#[tokio::test]
+async fn a_listed_file_goes_only_when_a_bucket_of_files_has_its_own_copy() {
+    let w = World::new().await;
+    let artifacts = MemoryObjects::new(w.env.clone());
+    let a = w
+        .record(&["copied", "not copied", "malicious"], "203.0.113.1")
+        .await;
+    for (i, object) in a.objects.iter().enumerate() {
+        let record = ObjectRecord {
+            id: Id::generate(w.env.as_ref()),
+            kind: ObjectKind::Artifact,
+            sha256: object.to_hex(),
+            size: 1,
+            session_id: None,
+            severity: (i == 2).then_some(Severity::High),
+            flagged: false,
+            legal_hold: false,
+            source_ip: None,
+        };
+        w.state.create(ACTOR, &record).await.unwrap();
+    }
+    artifacts.put(Bytes::from_static(b"copied")).await.unwrap();
+    artifacts
+        .put(Bytes::from_static(b"malicious"))
+        .await
+        .unwrap();
+    w.advance(40);
+    w.list().await;
+    let mut jobs = w.jobs();
+    jobs.objects = jobs.objects.with(ObjectKind::Artifact, &artifacts);
+    let mut walk = jobs.recording_walk();
+    while !walk.done() {
+        jobs.expire_recordings_step(&mut walk, false, &BTreeSet::new(), None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(walk.report.deleted, 1, "{:?}", walk.report);
+    assert!(!w.has(a.objects[0]).await, "the artifacts bucket has it");
+    assert!(w.has(a.objects[1]).await, "the only copy");
+    assert!(w.has(a.objects[2]).await, "a file that matters");
+    assert!(!w.has(a.manifest).await);
+}

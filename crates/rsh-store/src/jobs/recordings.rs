@@ -68,6 +68,8 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(3600);
 const KEPT_AGAIN: Duration = Duration::from_secs(86_400);
 /// Sessions named by alerts above low severity that a walk holds; more and it deletes nothing.
 const MAX_ALERT_NAMED: usize = 500_000;
+/// Stored-file records of one digest looked at; more and the object is kept.
+const ROWS_PER_DIGEST: u32 = 8;
 /// Listing steps an erasure takes before it removes anything.
 const MAX_ERASURE_LISTINGS: usize = 100;
 /// Alerts changed this long before the last look are read again (clocks differ).
@@ -315,6 +317,7 @@ pub struct RecordingWalk {
     since: Option<Timestamp>,
     started: bool,
     alerts: AlertNames,
+    kept: BTreeSet<String>,
     /// What it did so far.
     pub report: RecordingExpiryReport,
 }
@@ -323,6 +326,12 @@ impl RecordingWalk {
     /// Whether no step is left.
     pub fn done(&self) -> bool {
         self.done
+    }
+
+    /// Objects no recording may take with it: what the caller keeps in the same bucket, such
+    /// as the archives it built (a session may have recorded the same bytes).
+    pub fn keep(&mut self, objects: BTreeSet<String>) {
+        self.kept = objects;
     }
 
     fn failed(&mut self, what: &str, why: &dyn std::fmt::Display) {
@@ -360,6 +369,8 @@ struct Kept {
 struct Removal<'r> {
     /// What the cases that stop this removal refer to.
     held: &'r Held,
+    /// Objects the caller keeps for itself.
+    kept: &'r BTreeSet<String>,
     since: Timestamp,
     /// Expiry by age keeps what was written lately; an erasure only what was offered again.
     age_grace: bool,
@@ -801,6 +812,7 @@ impl Jobs<'_> {
             } else {
                 let removal = Removal {
                     held: &held,
+                    kept: &walk.kept,
                     since: walk.since.unwrap_or(now),
                     age_grace: true,
                     purge: false,
@@ -1059,13 +1071,41 @@ impl Jobs<'_> {
         {
             return Ok(true);
         }
-        // A stored-file record, deleted or not: the other expiry looks after it.
-        let registered = [Cond::Eq("sha256".into(), SqlValue::Text(sha.to_owned()))];
-        Ok(self
-            .state
-            .count_rows(ObjectRecord::TABLE, &registered, true)
-            .await?
-            > 0)
+        self.listed_file_needs(sha, held).await
+    }
+
+    /// Whether a stored-file record needs the recording's copy of `sha`. The pipeline writes
+    /// one for every file of a session, and only the recording holds the bytes until the file
+    /// is read (and so copied to the artifacts bucket).
+    async fn listed_file_needs(&self, sha: &str, held: &Held) -> StoreResult<bool> {
+        let mut query = ListQuery::new(ROWS_PER_DIGEST)
+            .when(Cond::Eq("sha256".into(), SqlValue::Text(sha.to_owned())));
+        query.include_deleted = true;
+        let page = self.state.list::<ObjectRecord>(&query).await?;
+        if page.next.is_some() {
+            return Ok(true);
+        }
+        for row in page.items {
+            let r = row.record;
+            let matters = r.flagged
+                || r.legal_hold
+                || r.severity.is_some_and(|s| s > Severity::Low)
+                || r.kind == ObjectKind::Capture
+                || r.session_id
+                    .as_ref()
+                    .is_some_and(|s| held.references.sessions.contains(s));
+            if matters {
+                return Ok(true);
+            }
+            let (Ok(digest), Some(files)) = (Sha256Digest::parse(sha), self.objects.get(r.kind))
+            else {
+                return Ok(true);
+            };
+            if files.head(&digest).await?.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Deletes the objects of `r` that nothing else needs, then its rows. What may still be
@@ -1089,7 +1129,7 @@ impl Jobs<'_> {
             let Ok(digest) = Sha256Digest::parse(sha) else {
                 continue;
             };
-            if self.named_elsewhere(sha, &id, removal.held).await? {
+            if removal.kept.contains(sha) || self.named_elsewhere(sha, &id, removal.held).await? {
                 counted.shared += 1;
                 continue;
             }
@@ -1345,9 +1385,11 @@ impl Jobs<'_> {
             out.more |= !listed.is_empty();
             return Ok(out);
         }
+        let kept = BTreeSet::new();
         for r in listed {
             let removal = Removal {
                 held,
+                kept: &kept,
                 since,
                 age_grace: false,
                 purge: true,
