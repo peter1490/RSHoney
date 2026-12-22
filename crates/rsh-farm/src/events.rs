@@ -5,8 +5,8 @@
 //! is unreachable and replays it in order. Only when both the queue and the spool are full is
 //! an event refused, and that is counted.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use rsh_base::{BoxFuture, CapturedSecret, ConnInfo, Env};
@@ -220,6 +220,7 @@ pub struct Emitter {
     emitted: AtomicU64,
     drops: Mutex<Drops>,
     redactor: Option<Arc<HoneyAuth>>,
+    engine_cuts: OnceLock<Box<[usize]>>,
 }
 
 /// Events a service dropped through this emitter, and what was reported of them.
@@ -271,6 +272,7 @@ impl Emitter {
             emitted: AtomicU64::new(0),
             drops: Mutex::new(Drops::default()),
             redactor: None,
+            engine_cuts: OnceLock::new(),
         }
     }
 
@@ -284,6 +286,13 @@ impl Emitter {
     pub fn with_redactor(mut self, auth: Arc<HoneyAuth>) -> Self {
         self.redactor = Some(auth);
         self
+    }
+
+    /// Says at which lengths (in bytes) the session's engine cuts the client text it
+    /// reports: a value cut there loses the start of a persona password it ends with
+    /// ([`crate::shared::redact::trim_cut`]). Said once, by the service.
+    pub fn engine_cuts(&self, limits: &[usize]) {
+        let _ = self.engine_cuts.set(limits.into());
     }
 
     /// The redaction policy, when set.
@@ -327,7 +336,12 @@ impl Emitter {
                 return None;
             }
         };
-        if auth.redact_json(&mut value) {
+        let trimmed = self
+            .engine_cuts
+            .get()
+            .is_some_and(|limits| crate::shared::redact::trim_cut_values(&mut value, limits));
+        // `|`, not `||`: whole passwords are replaced whether or not a cut one was.
+        if auth.redact_json(&mut value) | trimmed {
             match serde_json::from_value::<Event>(value) {
                 Ok(e) => {
                     event = Box::new(e);

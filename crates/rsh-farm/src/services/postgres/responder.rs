@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 use rsh_base::BoxFuture;
 use rsh_core::event::ArtifactOrigin;
+use rsh_proto_mysql::sqltok::Dialect;
 use rsh_proto_postgres::codec::FieldDesc;
 use rsh_proto_postgres::responder::{Cell, Completion, ErrorOut, StatementResult};
 use rsh_proto_postgres::{
@@ -37,6 +38,8 @@ use super::descriptor::{CapturedAnswer, CapturedSpec, SessionLimits};
 use super::sqlcommon::{EventPush, EventQueue, FileFacts, cap, file_event, store_bytes};
 use super::tables::{ActorTables, TableAnswer, parse as parse_table};
 use crate::services::SessionCtx;
+use crate::shared::redact::{SQL_TOKENS, Written};
+use crate::shared::text::wire_cap;
 
 /// Source prefix of answers to captured statements.
 pub const SOURCE_CAPTURED: &str = "captured:";
@@ -153,6 +156,8 @@ impl SessionResponder {
             bytes.get(..keep).unwrap_or_default(),
         )
         .await;
+        // A target may be a connection string or a URL that holds a password.
+        let written = Written::in_statement(&Dialect::POSTGRES, bytes, SQL_TOKENS);
         let mut extra = Map::new();
         extra.insert("classes".into(), json!(classes));
         extra.insert("rules".into(), json!(c.rules));
@@ -162,7 +167,7 @@ impl SessionResponder {
                 c.targets
                     .iter()
                     .take(super::sqlcommon::MAX_EVENT_ITEMS)
-                    .map(|t| Value::String(cap(t, 1024)))
+                    .map(|t| Value::String(cap(&written.value(t), 1024)))
                     .collect(),
             ),
         );
@@ -174,7 +179,7 @@ impl SessionResponder {
             "postgresql",
             ArtifactOrigin::Upload,
             FileFacts {
-                name: c.targets.first().map(|t| cap(t, 1024)),
+                name: c.targets.first().map(|t| cap(&written.value(t), 1024)),
                 stored,
                 sha256: Some(digest),
                 size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
@@ -251,13 +256,14 @@ impl SessionResponder {
             let source = format!("{SOURCE_CAPTURED}{}", rule.id);
             match &rule.answer {
                 CapturedAnswer::Error { key } => {
-                    let name = c.targets.first().map(|t| cap(t, 256)).unwrap_or_default();
+                    let name = c.targets.first().map(|t| wire_cap(t, 256));
+                    let name = name.unwrap_or_default();
                     return error_result(
                         source,
                         key,
                         vec![
                             ("name".to_owned(), name),
-                            ("query".to_owned(), cap(&st.raw, 1024)),
+                            ("query".to_owned(), wire_cap(&st.raw, 1024)),
                         ],
                     );
                 }
@@ -310,17 +316,28 @@ impl SessionResponder {
     /// last thing the session does, so the farm reports it.
     fn report_fatal(&self, req: &QueryRequest<'_>, source: String) {
         let st = req.statement;
-        let classification =
+        let mut classification =
             self.classifier
                 .classify(&st.tokens, &st.normalized, &req.session.history);
-        let raw = cap(&st.raw, super::sqlcommon::MAX_EVENT_TEXT);
+        // The engine cuts the passwords out of the statements it reports itself.
+        let written = Written::in_statement(&Dialect::POSTGRES, st.raw.as_bytes(), SQL_TOKENS);
+        for target in &mut classification.targets {
+            *target = written.value(target).into_owned();
+        }
+        let raw = cap(
+            &written.statement(&st.raw),
+            super::sqlcommon::MAX_EVENT_TEXT,
+        );
         self.engine_events.push(PgEvent {
             seq: 0,
             elapsed_ms: 0,
             kind: PgEventKind::Statement {
                 path: req.path,
                 raw: raw.into_bytes(),
-                normalized: cap(&st.normalized, super::sqlcommon::MAX_EVENT_TEXT),
+                normalized: cap(
+                    &written.statement(&st.normalized),
+                    super::sqlcommon::MAX_EVENT_TEXT,
+                ),
                 classification,
                 outcome: StatementOutcome::Answered {
                     source,

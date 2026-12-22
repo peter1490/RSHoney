@@ -43,11 +43,11 @@ const MAX_PENDING_UPLOADS: usize = 4;
 
 /// Lossy UTF-8 of attacker bytes, capped.
 pub fn lossy_capped(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).chars().take(MAX_TEXT).collect()
+    crate::shared::text::lossy(b, MAX_TEXT)
 }
 
 fn capped(s: &str) -> String {
-    s.chars().take(MAX_TEXT).collect()
+    crate::shared::text::cap(s, MAX_TEXT)
 }
 
 /// The snake-case label of a serde unit enum value.

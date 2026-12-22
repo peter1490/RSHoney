@@ -69,7 +69,7 @@ fn scope_name(scope: i64) -> String {
 }
 
 fn hex_capped(b: &[u8]) -> String {
-    hex::encode(b.get(..b.len().min(MAX_EVENT_TEXT / 2)).unwrap_or_default())
+    crate::shared::redact::cut_hex(b, MAX_EVENT_TEXT / 2)
 }
 
 fn ldap(operation: &str, message_id: Option<i64>) -> LdapDetail {

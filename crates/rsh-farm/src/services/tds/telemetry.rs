@@ -9,14 +9,17 @@
 //! | `SspiLeg`, `FedAuth` | `rshoney.db` `SSPI` / `FedAuth` |
 //! | `LoginResult` | `rshoney.db` `LoginResult` |
 //! | `Batch`, `Rpc` (every request) | `rshoney.db` (transaction) `SQLBatch` / `RPC`: text (passwords redacted), facts, answer |
+//! | a password written by a request | `rshoney.credential` `tds_statement`; it is cut from every other text of the request |
 //! | facts of host categories | the statement stored; `rshoney.command` (interface `sql`, never run) and `rshoney.anomaly` `host_statement` |
 //! | `outbound_connection` facts | `rshoney.anomaly` `outbound_target` and `rshoney.outbound` (denied) per target |
 //! | `Miss`, `Attention`, `TransactionManager` | `rshoney.db` |
 //! | `Anomaly`, `Tls` failures | `rshoney.anomaly` |
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret};
 use rsh_core::event::{CommandDetail, CommandExecution, DatabaseDetail, Event, Payload, Process};
 use rsh_proto_tds::{
     AnswerInfo, BulkLoad, CallSummary, Fact, ResponseSource, TdsEvent, TdsEventKind, TlsOutcome,
@@ -31,6 +34,7 @@ use super::dbcommon::{
 use super::descriptor::HOST_CATEGORIES;
 use crate::events::{Basis, annotate_response};
 use crate::services::SessionCtx;
+use crate::shared::redact::{SQL_TOKENS, Written, cut_bytes, password_argument, trim_cut};
 
 /// Protocol name in anomaly events.
 pub const PROTOCOL: &str = "tds";
@@ -44,6 +48,10 @@ const MAX_STASHED: usize = 64;
 const MAX_CANDIDATES: usize = 512;
 /// Most outbound targets reported for one request.
 const MAX_TARGETS: usize = 16;
+/// Most passwords of one request reported as credentials.
+const MAX_WRITTEN_CREDENTIALS: usize = 16;
+/// Longest written password, or account name, kept in such a credential.
+const MAX_WRITTEN_BYTES: usize = 1024;
 
 // ---------------------------------------------------------------------------------------------
 // Request texts
@@ -59,13 +67,9 @@ pub struct Stash {
 impl Stash {
     /// Remembers one request text, cut at `max` bytes.
     pub fn push(&self, text: &str, max: usize) {
-        let mut cut = max.min(text.len());
-        while cut > 0 && !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
         let mut g = self.inner.lock();
         if g.len() < MAX_STASHED {
-            g.push(text.get(..cut).unwrap_or("").to_owned());
+            g.push(crate::shared::redact::cut_bytes(text, max));
         }
     }
 
@@ -171,6 +175,30 @@ pub fn redact_text(guard: &CredentialGuard, text: &str) -> (String, bool) {
         Some(shown) => (shown, true),
         None => (out, hit),
     }
+}
+
+/// A text the engine took from a request (a command line, an indicator), without the
+/// passwords the request writes or the decoy holds.
+fn taken(guard: &CredentialGuard, written: &Written, text: &str) -> String {
+    redact_text(guard, &written.value(text)).0
+}
+
+/// The passwords the procedure calls of one request write: in the statements they carry and in
+/// the arguments that are passwords by their place. `texts` are the calls as the responder saw
+/// them, uncut.
+fn written_by_calls(texts: &[String], calls: &[CallSummary]) -> Written {
+    let mut written = Written::in_transact_sql(texts.join(";\n").as_bytes(), SQL_TOKENS);
+    for c in calls {
+        for (i, p) in c.params.iter().enumerate() {
+            let Some(v) = &p.value else { continue };
+            if password_argument(&c.proc, &p.name, i) {
+                written.add(v);
+            } else {
+                written.also_in(v.as_bytes());
+            }
+        }
+    }
+    written
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -345,6 +373,11 @@ pub struct Bridge {
     pub stash: Stash,
     /// Error the persona sends for a miss (number, message template).
     pub miss_error: Option<(String, String)>,
+    /// Account and database of the session, once logged in.
+    pub session: Mutex<(Option<String>, Option<String>)>,
+    /// Lengths, in characters, at which the engine cuts the texts and the extracts of a
+    /// request.
+    pub cuts: [usize; 2],
 }
 
 impl std::fmt::Debug for Bridge {
@@ -354,7 +387,7 @@ impl std::fmt::Debug for Bridge {
 }
 
 fn hex_capped(b: &[u8]) -> String {
-    hex::encode(b.get(..512.min(b.len())).unwrap_or(&[]))
+    crate::shared::redact::cut_hex(b, 512)
 }
 
 impl Bridge {
@@ -449,6 +482,10 @@ impl Bridge {
                 packet_size,
                 database,
             } => {
+                if *accepted {
+                    *self.session.lock() =
+                        (principal.as_deref().map(capped), Some(capped(database)));
+                }
                 let mut d = self.db("LoginResult");
                 d.database = Some(capped(database));
                 d.error_code = reason.as_ref().map(|r| label(r, "reason"));
@@ -477,24 +514,29 @@ impl Bridge {
                     .into_iter()
                     .next_back()
                     .filter(|f| f.starts_with(text.as_str()) || text.starts_with(f.as_str()));
+                let written = Written::in_transact_sql(
+                    full.as_deref().unwrap_or(text).as_bytes(),
+                    SQL_TOKENS,
+                );
+                self.report_written(&written);
                 let mut d = self.db("SQLBatch");
-                let (shown, redacted) = redact_text(&self.guard, text);
-                let (norm, _) = redact_text(&self.guard, normalized);
+                let text = self.whole(text);
+                let cut = written.statement(&text);
+                let (shown, honey) = redact_text(&self.guard, &cut);
+                let normalized = self.whole(normalized);
+                let (norm, _) = redact_text(&self.guard, &written.statement(&normalized));
+                let honey = honey || self.guard.reveals_text(&text);
+                let wrote = cut != *text;
                 d.statement = Some(shown);
                 d.statement_truncated = Some(*truncated);
                 d.extra.insert("normalized".into(), Value::String(norm));
                 d.extra.insert("raw_len".into(), json!(raw_len));
                 d.extra
                     .insert("reset_connection".into(), json!(reset_connection));
-                if redacted {
-                    d.extra.insert(
-                        "secret_redacted".into(),
-                        Value::String("account_password".into()),
-                    );
-                }
-                self.request(d, facts, answer);
-                let stored = full.unwrap_or_else(|| text.clone());
-                self.host_statement("SQLBatch", facts, stored, answer);
+                mark_redacted(&mut d, honey, wrote);
+                self.request(d, &written, facts, answer);
+                let stored = full.unwrap_or_else(|| text.into_owned());
+                self.host_statement("SQLBatch", written, facts, stored, answer);
             }
             TdsEventKind::Rpc {
                 calls,
@@ -504,8 +546,10 @@ impl Bridge {
                 reset_connection,
             } => {
                 let full = self.stash.take();
+                let written = written_by_calls(&full, calls);
+                self.report_written(&written);
                 let mut d = self.db("RPC");
-                let (calls, redacted) = self.redact_calls(calls);
+                let (calls, honey, wrote) = self.redact_calls(calls, &written);
                 d.statement = Some(capped(
                     &calls
                         .iter()
@@ -520,19 +564,14 @@ impl Bridge {
                 d.extra.insert("unparsed_len".into(), json!(unparsed_len));
                 d.extra
                     .insert("reset_connection".into(), json!(reset_connection));
-                if redacted {
-                    d.extra.insert(
-                        "secret_redacted".into(),
-                        Value::String("account_password".into()),
-                    );
-                }
-                self.request(d, facts, answer);
+                mark_redacted(&mut d, honey, wrote);
+                self.request(d, &written, facts, answer);
                 let stored = if full.is_empty() {
                     serde_json::to_string(&calls).unwrap_or_default()
                 } else {
                     full.join("\n")
                 };
-                self.host_statement("RPC", facts, stored, answer);
+                self.host_statement("RPC", written, facts, stored, answer);
             }
             TdsEventKind::Miss(m) => {
                 let mut d = self.db("Miss");
@@ -542,7 +581,9 @@ impl Bridge {
                     o.remove("raw");
                     for k in ["text", "normalized", "statement"] {
                         if let Some(s) = o.get(k).and_then(Value::as_str) {
-                            let (r, _) = redact_text(&self.guard, s);
+                            let s = self.whole(s);
+                            let written = Written::in_transact_sql(s.as_bytes(), SQL_TOKENS);
+                            let (r, _) = redact_text(&self.guard, &written.statement(&s));
                             o.insert(k.into(), Value::String(r));
                         }
                     }
@@ -561,11 +602,21 @@ impl Bridge {
             } => {
                 let mut d = self.db("TransactionManager");
                 d.extra.insert("request_type".into(), json!(request_type));
-                self.request(d, &[], answer);
+                let none = Written::in_transact_sql(&[], SQL_TOKENS);
+                self.request(d, &none, &[], answer);
             }
             TdsEventKind::Anomaly { kind, detail } => {
                 self.anomaly(&label(kind, "kind"), detail, &[]);
             }
+        }
+    }
+
+    /// A text as the engine cut it, without the start of a decoy password at its end.
+    fn whole<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let cut = self.cuts.contains(&text.chars().count());
+        match cut.then(|| trim_cut(text.as_bytes(), 0)).flatten() {
+            Some(t) => Cow::Owned(String::from_utf8_lossy(&t).into_owned()),
+            None => Cow::Borrowed(text),
         }
     }
 
@@ -708,33 +759,90 @@ impl Bridge {
         );
     }
 
-    fn redact_calls(&self, calls: &[CallSummary]) -> (Vec<CallSummary>, bool) {
-        let mut any = false;
+    /// One credential per password a request writes, as the SQL engines report theirs.
+    fn report_written(&self, written: &Written) {
+        let secrets = written
+            .secrets()
+            .iter()
+            .filter(|s| s.param.is_none() && !s.value.is_empty())
+            .take(MAX_WRITTEN_CREDENTIALS);
+        for s in secrets {
+            let mut value = s.value.clone();
+            value.truncate(MAX_WRITTEN_BYTES);
+            let secret = match (&s.scheme, String::from_utf8(value)) {
+                (Some(scheme), v) => CapturedSecret::Hash {
+                    scheme: scheme.clone(),
+                    value: v.unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+                },
+                (None, Ok(password)) => CapturedSecret::Plaintext { password },
+                (None, Err(e)) => CapturedSecret::PlaintextBytes {
+                    password: e.into_bytes(),
+                },
+            };
+            let (user, database) = self.session.lock().clone();
+            let credential = CapturedCredential {
+                mechanism: "tds_statement".into(),
+                username: s
+                    .account
+                    .as_deref()
+                    .map(|a| cut_bytes(a, MAX_WRITTEN_BYTES))
+                    .or(user),
+                domain: database,
+                workstation: None,
+                secret,
+            };
+            let e = self
+                .guard
+                .event(&self.ctx, &credential, Some(&AuthDecision::Reject));
+            self.pump.push(e);
+        }
+    }
+
+    /// The calls with their passwords cut; whether one of the decoy's was among them, and
+    /// whether one the request writes was.
+    fn redact_calls(
+        &self,
+        calls: &[CallSummary],
+        written: &Written,
+    ) -> (Vec<CallSummary>, bool, bool) {
+        let (mut honey, mut wrote) = (false, false);
         let out = calls
             .iter()
             .map(|c| {
                 let mut c = c.clone();
-                for p in &mut c.params {
-                    if let Some(v) = &p.value {
-                        let (r, hit) = if self.guard.reveals_text(v) {
-                            (REDACTED.to_owned(), true)
-                        } else {
-                            redact_text(&self.guard, v)
-                        };
-                        if hit {
-                            any = true;
-                            p.value = Some(r);
+                for (i, p) in c.params.iter_mut().enumerate() {
+                    let Some(v) = &p.value else { continue };
+                    let whole = self.whole(v);
+                    let shown = if self.guard.reveals_text(&whole) {
+                        honey = true;
+                        redact_text(&self.guard, &written.statement(&whole)).0
+                    } else if password_argument(&c.proc, &p.name, i) || written.is_password(v) {
+                        wrote = true;
+                        REDACTED.to_owned()
+                    } else {
+                        let cut = written.statement(&whole);
+                        if cut == v.as_str() {
+                            continue;
                         }
-                    }
+                        wrote |= cut != whole;
+                        cut.into_owned()
+                    };
+                    p.value = Some(shown);
                 }
                 c
             })
             .collect();
-        (out, any)
+        (out, honey, wrote)
     }
 
     /// The `rshoney.db` transaction event of a request.
-    fn request(&self, mut d: DatabaseDetail, facts: &[Fact], answer: &AnswerInfo) {
+    fn request(
+        &self,
+        mut d: DatabaseDetail,
+        written: &Written,
+        facts: &[Fact],
+        answer: &AnswerInfo,
+    ) {
         if answer.source == ResponseSource::Miss
             && let Some((code, message)) = &self.miss_error
         {
@@ -752,9 +860,9 @@ impl Bridge {
                     json!({
                         "rule": f.rule,
                         "category": label(&f.category, ""),
-                        "matched": redact_text(&self.guard, &f.matched).0,
-                        "command_lines": f.command_lines.iter().map(|c| redact_text(&self.guard, c).0).collect::<Vec<_>>(),
-                        "indicators": f.indicators.iter().map(|c| redact_text(&self.guard, c).0).collect::<Vec<_>>(),
+                        "matched": taken(&self.guard, written, &self.whole(&f.matched)),
+                        "command_lines": f.command_lines.iter().map(|c| taken(&self.guard, written, &self.whole(c))).collect::<Vec<_>>(),
+                        "indicators": f.indicators.iter().map(|c| taken(&self.guard, written, &self.whole(c))).collect::<Vec<_>>(),
                     })
                 })
                 .collect();
@@ -777,8 +885,15 @@ impl Bridge {
 
     /// Statements of host categories: stored as sent, then one command event per fact, an
     /// anomaly, and the denied outbound connections. Nothing is run or contacted.
-    fn host_statement(&self, via: &str, facts: &[Fact], text: String, answer: &AnswerInfo) {
-        let host: Vec<Fact> = facts
+    fn host_statement(
+        &self,
+        via: &str,
+        written: Written,
+        facts: &[Fact],
+        text: String,
+        answer: &AnswerInfo,
+    ) {
+        let mut host: Vec<Fact> = facts
             .iter()
             .filter(|f| HOST_CATEGORIES.contains(&f.category))
             .cloned()
@@ -787,37 +902,67 @@ impl Bridge {
             return;
         }
         let targets = targets(&host);
+        for f in &mut host {
+            for text in f.command_lines.iter_mut().chain(f.indicators.iter_mut()) {
+                if let Cow::Owned(cut) = self.whole(text) {
+                    *text = cut;
+                }
+            }
+        }
         let ctx = self.ctx.clone();
         let guard = self.guard.clone();
-        let via = via.to_owned();
-        let answer = answer.clone();
+        let request = HostRequest {
+            via: via.to_owned(),
+            written,
+            facts: host,
+            targets,
+            answer: answer.clone(),
+        };
         self.pump.store(
             body_meta("tds-statement", "application/sql"),
             text.into_bytes(),
             Box::new(move |stored: Option<StoredObject>| {
-                host_events(
-                    &ctx,
-                    &guard,
-                    &via,
-                    &host,
-                    &targets,
-                    &answer,
-                    stored.as_ref(),
-                )
+                host_events(&ctx, &guard, &request, stored.as_ref())
             }),
         );
     }
 }
 
+/// Says in the event that a password was cut from it, and which kind.
+fn mark_redacted(d: &mut DatabaseDetail, honey: bool, wrote: bool) {
+    let what = if honey {
+        "account_password"
+    } else if wrote {
+        "written_password"
+    } else {
+        return;
+    };
+    d.extra
+        .insert("secret_redacted".into(), Value::String(what.into()));
+}
+
+/// A request of host categories, waiting for its statement to be stored.
+struct HostRequest {
+    via: String,
+    written: Written,
+    facts: Vec<Fact>,
+    targets: Vec<Target>,
+    answer: AnswerInfo,
+}
+
 fn host_events(
     ctx: &SessionCtx,
     guard: &CredentialGuard,
-    via: &str,
-    facts: &[Fact],
-    targets: &[Target],
-    answer: &AnswerInfo,
+    request: &HostRequest,
     stored: Option<&StoredObject>,
 ) -> Vec<Event> {
+    let HostRequest {
+        via,
+        written,
+        facts,
+        targets,
+        answer,
+    } = request;
     let mut out = Vec::new();
     let object = stored.map(|s| serde_json::to_value(s.object_ref()).unwrap_or(Value::Null));
     let categories: Vec<String> = facts.iter().map(|f| label(&f.category, "")).collect();
@@ -825,9 +970,9 @@ fn host_events(
         let lines: Vec<String> = f
             .command_lines
             .iter()
-            .map(|c| redact_text(guard, c).0)
+            .map(|c| taken(guard, written, c))
             .collect();
-        let matched = redact_text(guard, &f.matched).0;
+        let matched = taken(guard, written, &f.matched);
         let mut detail = CommandDetail {
             interface: Some("sql".into()),
             synthetic: Some(true),
@@ -847,7 +992,7 @@ fn host_events(
             json!(
                 f.indicators
                     .iter()
-                    .map(|c| redact_text(guard, c).0)
+                    .map(|c| taken(guard, written, c))
                     .collect::<Vec<_>>()
             ),
         );

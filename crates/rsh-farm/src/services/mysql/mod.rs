@@ -278,6 +278,9 @@ impl MyInstance {
     }
 
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
+        // Statements and parameters, uploads and classification targets are cut at these.
+        ctx.emitter
+            .engine_cuts(&[self.persona.limits.max_event_bytes, 1024, 512]);
         let (queue, rx) = EventQueue::<MyEvent>::new(
             &ctx,
             self.bridge.event_queue.max(16),

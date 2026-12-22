@@ -237,6 +237,11 @@ impl TdsInstance {
             basis: self.basis,
             stash: stash.clone(),
             miss_error: self.miss_error.clone(),
+            session: Default::default(),
+            cuts: [
+                self.persona.limits.max_event_text,
+                self.rules.max_extract_chars,
+            ],
         };
         let tls = self
             .tls

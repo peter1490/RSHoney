@@ -195,12 +195,7 @@ fn lossy(b: &[u8]) -> String {
 }
 
 fn capped(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b);
-    if s.chars().count() <= MAX_EVENT_VALUE {
-        s.into_owned()
-    } else {
-        s.chars().take(MAX_EVENT_VALUE).collect()
-    }
+    crate::shared::text::cap(&String::from_utf8_lossy(b), MAX_EVENT_VALUE)
 }
 
 fn header<'a>(headers: &'a [(Bytes, Bytes)], name: &str) -> Option<&'a Bytes> {

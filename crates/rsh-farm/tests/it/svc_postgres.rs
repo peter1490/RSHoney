@@ -876,6 +876,103 @@ fn account_passwords_never_reach_an_event_or_a_log_line() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Passwords stay in credential events
+// ---------------------------------------------------------------------------------------------
+
+/// Every published payload that is not a credential event.
+fn outside_credentials(farm: &Farm) -> Vec<String> {
+    raw_payloads(farm)
+        .into_iter()
+        .filter(|p| !p.contains("\"rshoney.credential\""))
+        .collect()
+}
+
+/// A password the attacker writes in a statement is in its credential event only: not in the
+/// file event of the captured statement (its targets and name are connection strings), and not
+/// in the command event of the statement whose answer ends the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attackers_password_is_in_its_credential_event_only() {
+    let mut farm = pg_farm(Variant::A).await;
+    let mut c = PgConn::tcp(farm.addr(DECOY_IP, PG)).await;
+    assert!(c.login(LEGACY.0, LEGACY.1, "appdb").await.ok);
+    for sql in [
+        "SELECT dblink_connect('host=203.0.113.9 user=x password=Attacker-pw-71')",
+        "SELECT dblink('postgresql://u:Attacker-pw-72@203.0.113.9/db', 'select 1')",
+        "CREATE SUBSCRIPTION s CONNECTION 'host=h user=r password=Attacker-pw-73' PUBLICATION p",
+        "CREATE USER MAPPING FOR bob SERVER s OPTIONS (user 'far', password 'Attacker-pw-74')",
+    ] {
+        let _ = c.query(sql).await;
+    }
+    c.terminate().await;
+    drop(c);
+    let v = farm.wait_summaries(1).await;
+    assert_events_valid(&v);
+    let files = of_dataset(&v, "rshoney.file");
+    assert!(
+        files.iter().any(|f| f.to_string().contains("<redacted>")),
+        "no captured target was cut: {}",
+        dump(&files)
+    );
+    for p in outside_credentials(&farm) {
+        assert!(!p.contains("Attacker-pw-7"), "{p}");
+    }
+    farm.stop().await;
+
+    // The statement that passes the budget over the extended protocol, on `Execute`.
+    let mut farm = pg_farm(Variant::B).await;
+    let mut c = PgConn::tcp(farm.addr(DECOY_IP, PG)).await;
+    assert!(c.login(LEGACY.0, LEGACY.1, "postgres").await.ok);
+    let parse = framed(b'P', b"\0SET password = 'Attacker-pw-75'\0\0\0");
+    let sync = framed(b'S', b"");
+    c.send(&[parse, sync.clone()].concat()).await;
+    let _ = c.read_results().await;
+    let again = [
+        framed(b'B', b"\0\0\0\0\0\0\0\0"),
+        framed(b'E', b"\0\0\0\0\0"),
+        sync,
+    ]
+    .concat();
+    for _ in 0..3 {
+        c.send(&again).await;
+        let _ = c.read_results().await;
+    }
+    assert!(c.closed_within(Duration::from_secs(10)).await);
+    let v = farm.wait_summaries(1).await;
+    let limited: Vec<&Value> = of_dataset(&v, "rshoney.command")
+        .into_iter()
+        .filter(|e| str_at(e, "/rshoney/response/route") == "limit:statements")
+        .collect();
+    assert_eq!(limited.len(), 1, "{v:?}");
+    assert_eq!(str_at(limited[0], "/rshoney/command/path"), "execute");
+    for p in outside_credentials(&farm) {
+        assert!(!p.contains("Attacker-pw-7"), "{p}");
+    }
+    farm.stop().await;
+}
+
+/// A length limit keeps no start of a honey password: neither the engine's (256 bytes in this
+/// persona) nor the farm's (1024 characters).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_statement_keeps_no_start_of_a_honey_password() {
+    for (variant, database, limit) in [(Variant::B, "postgres", 256), (Variant::A, "appdb", 1024)] {
+        let mut farm = pg_farm(variant).await;
+        let mut c = PgConn::tcp(farm.addr(DECOY_IP, PG)).await;
+        assert!(c.login(LEGACY.0, LEGACY.1, database).await.ok);
+        // Eight bytes of the password are within the limit.
+        let filler = "x".repeat(limit - "SELECT '".len() - 8);
+        let _ = c.query(&format!("SELECT '{filler}{}'", DBADMIN.1)).await;
+        c.terminate().await;
+        drop(c);
+        let v = farm.wait_summaries(1).await;
+        assert!(!commands(&v, "SELECT '").is_empty(), "{limit}: {v:?}");
+        for p in raw_payloads(&farm) {
+            assert!(!p.contains(&DBADMIN.1[..6]), "{limit}: {p}");
+        }
+        farm.stop().await;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The service touches nothing on the host
 // ---------------------------------------------------------------------------------------------
 

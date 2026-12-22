@@ -258,14 +258,7 @@ pub struct Pump {
 }
 
 fn cut(s: &str) -> String {
-    if s.len() <= MAX_FIELD {
-        return s.to_owned();
-    }
-    let mut end = MAX_FIELD;
-    while !s.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    s.get(..end).unwrap_or_default().to_owned()
+    crate::shared::redact::cut_bytes(s, MAX_FIELD)
 }
 
 fn hex_sha256(data: &[u8]) -> String {

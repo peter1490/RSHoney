@@ -191,6 +191,9 @@ impl RedisInstance {
     }
 
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
+        // Arguments and previews are cut at this.
+        ctx.emitter
+            .engine_cuts(&[self.persona.limits.max_recorded_arg]);
         let (pump, task) = EventPump::start_storing(
             &ctx,
             self.capture.event_queue,

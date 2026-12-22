@@ -12,6 +12,7 @@
 //! | `Script` | `rshoney.command` (interface `lua`; never run) |
 //! | `ProtocolError`, `Anomaly`, `ProtectedModeRefusal` | `rshoney.anomaly` |
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -28,6 +29,7 @@ use super::dbcommon::{
 };
 use crate::events::{Basis, annotate_response};
 use crate::services::SessionCtx;
+use crate::shared::redact::trim_cut;
 
 /// Engine name in events.
 pub const PROTOCOL: &str = "redis";
@@ -121,7 +123,27 @@ impl std::fmt::Debug for Bridge {
     }
 }
 
+/// `a`, without the start of a persona password that the engine's cut left at its end (a
+/// digest is set when, and only when, the engine kept a prefix).
+fn trimmed(a: &Arg) -> Cow<'_, Arg> {
+    if a.sha256.is_none() {
+        return Cow::Borrowed(a);
+    }
+    let cut = |b: &[u8]| trim_cut(b, b.len());
+    let mut out = a.clone();
+    if let Some(t) = a.text.as_deref().and_then(|t| cut(t.as_bytes())) {
+        out.text = Some(String::from_utf8_lossy(&t).into_owned());
+    }
+    if let Some(h) = a.hex.as_deref().and_then(|h| hex::decode(h).ok())
+        && let Some(h) = cut(&h)
+    {
+        out.hex = Some(hex::encode(h));
+    }
+    Cow::Owned(out)
+}
+
 fn arg_text(a: &Arg) -> String {
+    let a = trimmed(a);
     match (&a.text, &a.hex) {
         (Some(t), _) => t.clone(),
         (None, Some(h)) => format!("0x{h}"),
@@ -130,7 +152,7 @@ fn arg_text(a: &Arg) -> String {
 }
 
 fn arg_json(a: &Arg) -> Value {
-    serde_json::to_value(a).unwrap_or(Value::Null)
+    serde_json::to_value(trimmed(a).as_ref()).unwrap_or(Value::Null)
 }
 
 fn redacted(a: &Arg) -> Arg {
@@ -199,10 +221,16 @@ impl Bridge {
                     && a.text
                         .as_deref()
                         .is_some_and(|t| self.guard.reveals_text(t));
+                // The emitter cannot see inside hexadecimal.
+                let reveals = reveals
+                    || a.hex
+                        .as_deref()
+                        .and_then(|h| hex::decode(h).ok())
+                        .is_some_and(|b| self.guard.auth().contains_password(&b));
                 if marked.contains(&i) || reveals {
                     redacted(a)
                 } else {
-                    a.clone()
+                    trimmed(a).into_owned()
                 }
             })
             .collect()

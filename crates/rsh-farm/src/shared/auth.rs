@@ -231,6 +231,8 @@ impl HoneyAuth {
             .collect();
         secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
         secrets.dedup();
+        // So that no length limit keeps the start of one.
+        secrets.iter().for_each(|p| super::redact::register(p));
         Self {
             accounts: Arc::new(accounts),
             secrets: Arc::new(
