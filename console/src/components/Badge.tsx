@@ -29,7 +29,7 @@ export interface BadgeProps {
 
 export function Badge({ tone = 'neutral', icon, title, className, children }: BadgeProps) {
   return (
-    <span className={cx(styles.badge, styles[tone], className)} title={title}>
+    <span className={cx(styles.badge, styles[tone], className)} title={title} data-tone={tone}>
       {icon}
       {children}
     </span>

@@ -25,7 +25,7 @@ import {
   failureTitle,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { formatCompact, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
@@ -100,6 +100,7 @@ export function BackupsPage() {
       <AdminNav />
       <Gate operation="listBackups">
         <div className={styles.stack}>
+          <NotConfiguredNotice operation="startBackup" />
           <div className={styles.toolbar}>
             <Field label="State">
               <Select
@@ -241,7 +242,7 @@ export function BackupPage() {
 }
 
 function BackupBody({ id }: { id: string }) {
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const q = useBackup(id);
   const b = q.data;
   if (q.isError) return <ErrorState error={q.error} onRetry={() => void q.refetch()} />;

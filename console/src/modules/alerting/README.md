@@ -30,13 +30,35 @@ Links (`src/app/paths.ts`): `paths.alerting`, `alertsQuery(q)`, `alert(id)`, `al
 `ruleDraftFromSession(sessionId)`, `case(id)`, `casesWithItem('alert', id)` (the cases module's
 `attach=` link).
 
-A rule whose revision the engine has not reported running (`enforced` false) reads "Revision not
-running" in the list and on its page: an earlier revision may still run. `report.ready` is one of the
-webhook events.
+A rule whose revision the engine has not reported running (`enforced` false) reads "Enabled, not
+running" (state) and "Revision not running" (engine) in the list and on its page: an earlier
+revision may still run. `report.ready` is one of the webhook events.
+
+When the engines refuse the console's configuration (`refused`, the same on every record), one
+banner says why on the rules and routing pages, whatever the query shows: they keep the last
+configuration they took, so what was added or enabled since may not run, and what was disabled or
+deleted since may still act. A write accepted meanwhile says it is not in force. A row reads
+"Enabled (stored)" or "Disabled (stored)", except a rule whose revision the engine reports it runs.
+
+An enabled route names a destination the workers deliver to, of a kind that carries it; anything
+else is refused, as is a name another route has. A disabled route reads "Disabled: destination
+silenced". A saved route that silences every destination shows the server's warning until it is
+closed.
 
 Access: reads need `data.read`; triage needs `cases.write`; rules, routes, suppressions, scanners,
 windows and drafts need `detection.write`; webhooks need `admin.manage`. A control the caller cannot
 use is disabled with the reason. None of these is a two-person change, so no approval is filed.
+
+## Alerts as evidence of a case
+
+- An alert with `sessions_cut` says how many sessions are listed of `sessions_total` (a lower
+  bound), and that a case keeps them all only when the alert is grouped by source address or
+  decoy.
+- After linking, `evidence_sessions` says how many the case keeps, and warns when that is not
+  all of them.
+- Moving an alert out of a case that is on hold, or closed inside its legal period, answers
+  409: the server's text is shown. A link that failed although it may have been stored reads
+  the alert again.
 
 ## Operations used
 

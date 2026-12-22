@@ -16,7 +16,7 @@ import {
   Textarea,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { formatRelative, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
@@ -63,7 +63,7 @@ function columns(now: number): ColumnDef<AdminChangeView>[] {
  */
 export function AdminChangesPage() {
   const navigate = useNavigate();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const [status] = useSearchParamState('status', '');
   const [kind] = useSearchParamState('kind', '');
   const set = useSetSearchParams();

@@ -3,7 +3,6 @@ import { useMemo, useState } from 'react';
 import type { ExposureClass, Decoy } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
-import { useTimeRange } from '@/app/time';
 import {
   Badge,
   Card,
@@ -57,8 +56,7 @@ export function DecoyPage() {
   const sensors = useSensorLookup();
   const ranges = useInternalRanges();
   const approvals = useApprovalsFor(id, !!resource.data);
-  const { now } = useTimeRange();
-  const lastDegraded = useLastDegradedSession(id, now, !!resource.data);
+  const lastDegraded = useLastDegradedSession(id, !!resource.data);
   const suspect = lastDegraded.data?.items[0];
   const decoy = resource.data?.body ?? null;
   const etag = resource.data?.etag ?? decoy?.meta.etag ?? '';

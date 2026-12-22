@@ -21,6 +21,7 @@ import {
   TextInput,
   Textarea,
   describeError,
+  NotConfiguredNotice,
 } from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
@@ -198,6 +199,7 @@ function ContentTab({ world }: { world: WorldDetail }) {
   return (
     <div className={styles.panel}>
       <Card title="Generate content">
+        <NotConfiguredNotice operation="generateWorldContent" />
         <form
           className={styles.form}
           onSubmit={(e) => {
