@@ -73,7 +73,7 @@ function Uploaded({ result }: { result: BundleUploaded }) {
             'Signature',
             result.signature_key_id
               ? `signature.yaml names key ${result.signature_key_id}. The upload does not check it: the nodes do.`
-              : 'No signature.yaml in the upload.',
+              : 'No signature.yaml in the upload: farm nodes refuse an unsigned release unless they are configured otherwise (require_bundle_signature).',
           ],
         ]}
       />

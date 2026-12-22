@@ -64,7 +64,9 @@ describe('Uploading a release bundle', () => {
     expect(within(card).queryByRole('alert')).toBeNull();
     await user.click(within(card).getByRole('button', { name: 'Upload bundle' }));
     const result = await within(card).findByRole('status', { name: 'Upload result' });
-    expect(result).toHaveTextContent('No signature.yaml in the upload.');
+    expect(result).toHaveTextContent(
+      'No signature.yaml in the upload: farm nodes refuse an unsigned release unless they are configured otherwise',
+    );
     expect(result).toHaveTextContent('nothing was published');
   });
 
