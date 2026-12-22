@@ -35,6 +35,8 @@ struct Entry {
 #[derive(Debug, Default)]
 struct Inner {
     objects: BTreeMap<Sha256Digest, Entry>,
+    /// When an object was offered again while it was stored.
+    seen: BTreeMap<Sha256Digest, Timestamp>,
     total: u64,
 }
 
@@ -138,7 +140,9 @@ impl MemoryObjects {
         }
         let now = Timestamp::now(self.env.as_ref());
         let mut inner = self.inner.lock();
-        if !inner.objects.contains_key(&sha256) {
+        if inner.objects.contains_key(&sha256) {
+            inner.seen.insert(sha256, now);
+        } else {
             let total = inner.total.saturating_add(size);
             if total > self.limits.max_total_bytes {
                 return Err(StoreError::LimitExceeded {
@@ -325,6 +329,13 @@ impl ObjectStoreExt for MemoryObjects {
         })
     }
 
+    fn seen_again<'a>(
+        &'a self,
+        sha256: &'a Sha256Digest,
+    ) -> BoxFuture<'a, StoreResult<Option<Timestamp>>> {
+        Box::pin(async move { Ok(self.inner.lock().seen.get(sha256).copied()) })
+    }
+
     fn delete<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, StoreResult<bool>> {
         Box::pin(async move {
             if self.broken.lock().contains(sha256) {
@@ -341,6 +352,7 @@ impl ObjectStoreExt for MemoryObjects {
                 Some(e) => {
                     let size = len_u64(&e.data);
                     inner.objects.remove(sha256);
+                    inner.seen.remove(sha256);
                     inner.total = inner.total.saturating_sub(size);
                     Ok(true)
                 }
