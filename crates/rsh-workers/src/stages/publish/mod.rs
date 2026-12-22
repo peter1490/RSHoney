@@ -58,7 +58,7 @@ use outbox::{Delivery, Entry, Gate, GatedSink, Indicator, OutboxState, Tracker};
 use policy::{Global, Proposal};
 
 use bounded::Bounded;
-use console::Gates;
+use console::{Screen, Verdict};
 
 use crate::console::ConsoleFeed;
 use crate::error::WorkerError;
@@ -369,8 +369,10 @@ struct Publish {
     /// Restored publications wait for the delivery records that outlive a checkpoint (the
     /// durable ledger, the delivery log on disk) before any is submitted.
     ledger_check: bool,
-    /// The console's lists, applied to what is published.
-    gates: Option<Gates>,
+    /// The allow-list every indicator is held against.
+    screen: Arc<Screen>,
+    /// The version of the lists the outbox was last judged by.
+    judged: u64,
 }
 
 fn hash_id(parts: &[&str]) -> String {
@@ -440,31 +442,31 @@ impl Publish {
             clock_ms: 0,
             delivery: None,
             ledger_check: false,
-            gates: shared.console.clone().map(Gates::new),
+            screen: Arc::new(Screen::new(
+                shared.console.clone(),
+                shared
+                    .dests
+                    .iter()
+                    .filter_map(|d| Some((d.name.clone(), d.compiler.clone()?)))
+                    .collect(),
+                shared.env.clone(),
+            )),
+            judged: 0,
             shared,
         }
     }
 
-    /// Takes the console's lists up when they changed, and withdraws what they now forbid.
+    /// Takes the lists up when they changed, and withdraws what they now forbid.
     fn sync_console(&mut self, cx: &StageContext<'_>) -> Vec<Decision> {
-        let shared = self.shared.clone();
-        let Some(gates) = self.gates.as_mut() else {
-            return Vec::new();
-        };
-        let changed = gates.refresh(
-            shared
-                .dests
-                .iter()
-                .filter_map(|d| Some((d.name.as_str(), d.compiler.as_deref()?))),
-        );
-        if !changed {
+        let version = self.screen.version();
+        if version == self.judged {
             return Vec::new();
         }
-        let gates = &*gates;
+        self.judged = version;
+        let screen = self.screen.clone();
         let taken = self.outbox.withdraw(|e| {
-            e.indicator
-                .as_ref()
-                .is_some_and(|i| gates.forbids(&e.dest, &i.value))
+            e.value()
+                .is_some_and(|v| screen.verdict(&e.dest, &v) == Verdict::Forbidden)
         });
         if !taken.is_empty() {
             cx.count("withdrawn_allow_listed", taken.len() as u64);
@@ -474,7 +476,7 @@ impl Publish {
 
     /// The record of an accepted publication taken back because the lists now forbid it.
     fn withdrawal(&self, e: &Entry) -> Option<Decision> {
-        let value = e.indicator.as_ref()?.value.value_string();
+        let value = e.value()?.value_string();
         self.refusal(
             &format!("withdrawn:{}", e.id),
             Some(&e.dest),
@@ -503,7 +505,12 @@ impl Publish {
                 continue;
             };
             let spec = DestinationSpec {
-                sink: Arc::new(GatedSink::new(sink.clone(), gate.clone())),
+                sink: Arc::new(GatedSink::new(
+                    sink.clone(),
+                    gate.clone(),
+                    self.screen.clone(),
+                    tracker.clone(),
+                )),
                 opsec: d.opsec.clone(),
                 policy: d.cfg.lane.clone(),
                 min_severity: None,
@@ -521,6 +528,7 @@ impl Publish {
             engines,
             gate,
             tracker,
+            self.screen.clone(),
             self.shared.env.clone(),
             self.shared.cfg.delivery.clone(),
         ));
@@ -640,23 +648,22 @@ impl Publish {
             if !dest.cfg.items.contains(&ItemClass::Indicators) {
                 continue;
             }
-            let Some(compiler) = dest.compiler.as_ref() else {
+            if dest.compiler.is_none() {
                 continue;
-            };
+            }
             let name = dest.name.as_str();
             if e.tlp > dest.cfg.max_tlp {
                 cx.count("refused_tlp_exceeds", 1);
                 out.extend(self.refusal(origin, Some(name), &subject, "indicator", "tlp_exceeds"));
                 continue;
             }
-            let compiler = match self.gates.as_ref().map(|g| g.compiler(name)) {
-                Some(Ok(Some(with_lists))) => with_lists,
-                Some(Err(code)) => {
+            let compiler = match self.screen.compiler(name) {
+                Ok(with_lists) => with_lists,
+                Err(code) => {
                     cx.count(&reason_counter(code), 1);
                     out.extend(self.refusal(origin, Some(name), &subject, "indicator", code));
                     continue;
                 }
-                Some(Ok(None)) | None => compiler.clone(),
             };
             let cand = IndicatorCandidate {
                 indicator: e.value.clone(),

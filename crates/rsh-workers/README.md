@@ -108,9 +108,13 @@ live instances.
 .known_scanner`) and marked in the alert stage's view (`rshoney.source.known_scanner`,
 `allow_listed`), so the file's `known-scanners` suppression list applies to it. The publish stage
 adds both lists to every feed destination's allow-list. An address on either is not published
-to a blocking feed, whoever proposed it; one still waiting for delivery when the entry is read
-is taken back (`withdrawn_allow_listed`). Until the lists have been read once, no indicator is
-published (`console_lists_unavailable`). What was already delivered is not retracted.
+to a blocking feed, whoever proposed it. An indicator is held against the lists when it is
+accepted, again while it waits, and before every delivery attempt, so a retry, a queue restored
+after a restart and the submission that follows a checkpoint are judged alike. One that is
+listed by then is taken back (`withdrawn_allow_listed`) and left out of the batch it was in.
+Until the lists have been read once, no indicator is submitted: a new one is refused
+(`console_lists_unavailable`) and a restored one waits. A send that already succeeded is not
+retracted, and an entry is applied only once it has been read (up to `poll_interval_ms`).
 
 **Routes.** The workers deliver through their own `stages.publish.destinations` (at-least-once,
 one dead-letter place). A destination that has a console route gets each notification the engine

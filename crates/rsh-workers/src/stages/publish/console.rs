@@ -1,14 +1,21 @@
-//! The console's allow-list and known scanners at the publish stage.
+//! The allow-list at the publish stage.
 //!
 //! Each indicator destination gets a feed compiler whose allow-list holds the file's entries
-//! and the console's, so both are judged by rsh-publish's own rules. It is rebuilt when the
-//! console's records change and when a scanner entry expires. Publications accepted before and
-//! not yet handed to their destination are judged again then: one that is now allow-listed is
-//! withdrawn. One already handed over is not recalled.
+//! and, when the console is on, the console's and its known scanners, so all are judged by
+//! rsh-publish's own rules. The compilers are rebuilt when the console's records change and
+//! when a scanner entry expires.
+//!
+//! An indicator is held against them when it is accepted, again while it waits, and before
+//! every delivery attempt (see `GatedSink`), so a retry, a restored queue and the submission
+//! after a checkpoint are all judged by the same lists. One that is allow-listed is
+//! withdrawn; while the console's lists were never read none is sent. A send that already
+//! succeeded is not recalled.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use parking_lot::{Mutex, MutexGuard};
+use rsh_base::Env;
 use rsh_publish::compiler::RejectionReason;
 use rsh_publish::indicator::{IndicatorValue, SourceClass};
 use rsh_publish::{FeedCompiler, IndicatorCandidate, Timestamp};
@@ -18,85 +25,129 @@ use crate::console::ConsoleFeed;
 /// The reason an indicator is refused while the console's lists were never read.
 pub(super) const UNAVAILABLE: &str = "console_lists_unavailable";
 
+/// What the lists in force say of a pending indicator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Verdict {
+    /// Nothing forbids it.
+    Clear,
+    /// The lists forbid it.
+    Forbidden,
+    /// The lists cannot be applied: it is not sent until they can.
+    Unknown,
+}
+
+/// The lists every indicator is held against.
+pub(super) struct Screen {
+    /// The console's feed; `None` when the console is off (the files alone apply).
+    feed: Option<ConsoleFeed>,
+    /// The compiler of each indicator destination, with the file's lists only.
+    bases: BTreeMap<String, Arc<FeedCompiler>>,
+    env: Arc<dyn Env>,
+    compiled: Mutex<Compiled>,
+}
+
 /// The compilers in force.
-pub(super) struct Gates {
-    feed: ConsoleFeed,
+#[derive(Default)]
+struct Compiled {
+    /// Raised each time the compilers are rebuilt (0: never built).
+    version: u64,
+    /// The console snapshot they were built from.
     generation: u64,
     expires_at_ms: Option<i64>,
     compilers: BTreeMap<String, Arc<FeedCompiler>>,
 }
 
-impl Gates {
-    pub(super) fn new(feed: ConsoleFeed) -> Self {
+impl Screen {
+    pub(super) fn new(
+        feed: Option<ConsoleFeed>,
+        bases: BTreeMap<String, Arc<FeedCompiler>>,
+        env: Arc<dyn Env>,
+    ) -> Self {
         Self {
-            feed,
-            generation: 0,
-            expires_at_ms: None,
-            compilers: BTreeMap::new(),
+            feed: feed.filter(|f| f.settings().enabled),
+            bases,
+            env,
+            compiled: Mutex::new(Compiled::default()),
         }
     }
 
-    /// Rebuilds the compilers when the lists changed. `true` when they did: what waits to be
-    /// sent must be judged again.
-    pub(super) fn refresh<'a>(
-        &mut self,
-        dests: impl Iterator<Item = (&'a str, &'a FeedCompiler)>,
-    ) -> bool {
-        let (snapshot, _) = self.feed.current();
-        let now = self.feed.now_ms();
-        let expired = self.expires_at_ms.is_some_and(|e| e <= now);
-        if snapshot.generation == self.generation && !expired {
-            return false;
+    fn now(&self) -> Timestamp {
+        Timestamp::now(self.env.as_ref())
+    }
+
+    /// The compilers, rebuilt first when the lists changed.
+    fn current(&self) -> MutexGuard<'_, Compiled> {
+        let mut c = self.compiled.lock();
+        let now = self.now().unix_millis();
+        let snapshot = self.feed.as_ref().map(|f| f.current().0);
+        let generation = snapshot.as_ref().map_or(0, |s| s.generation);
+        let expired = c.expires_at_ms.is_some_and(|e| e <= now);
+        if c.version > 0 && generation == c.generation && !expired {
+            return c;
         }
-        let entries = snapshot.lists.never_blocked(now);
+        // Never read: there is no list to add, and nothing may be published with the files'
+        // lists alone.
+        let loaded = self.feed.is_none() || generation > 0;
+        let entries = match &snapshot {
+            Some(s) => s.lists.never_blocked(now),
+            None => Vec::new(),
+        };
         let mut compilers = BTreeMap::new();
-        for (name, base) in dests {
+        for (name, base) in self.bases.iter().filter(|_| loaded) {
+            if entries.is_empty() {
+                compilers.insert(name.clone(), base.clone());
+                continue;
+            }
             let mut policy = base.policy().clone();
             policy.allow_list.extend(entries.iter().cloned());
             // The list file was read once, by the base compiler.
             let suffixes = base.public_suffix_list().cloned();
             policy.public_suffix = None;
             match FeedCompiler::new(policy) {
-                Ok(c) => {
-                    let c = match suffixes {
-                        Some(l) => c.with_public_suffix_list(l),
-                        None => c,
+                Ok(compiler) => {
+                    let compiler = match suffixes {
+                        Some(l) => compiler.with_public_suffix_list(l),
+                        None => compiler,
                     };
-                    compilers.insert(name.to_owned(), Arc::new(c));
+                    compilers.insert(name.clone(), Arc::new(compiler));
                 }
                 // Each entry was checked when it was read: this cannot happen, and if it
                 // did, nothing must be published without the lists.
                 Err(e) => tracing::error!(
-                    destination = name,
+                    destination = %name,
                     error = %e,
                     "the console's lists cannot be applied: nothing is published there"
                 ),
             }
         }
-        self.compilers = compilers;
-        self.generation = snapshot.generation;
-        self.expires_at_ms = snapshot.lists.next_expiry(now);
-        true
+        c.compilers = compilers;
+        c.generation = generation;
+        c.expires_at_ms = snapshot.and_then(|s| s.lists.next_expiry(now));
+        c.version = c.version.saturating_add(1);
+        c
     }
 
-    /// The compiler of destination `name` with the console's lists; `None` when the console
-    /// is off (the files alone apply), `Err` while its lists cannot be applied.
-    pub(super) fn compiler(&self, name: &str) -> Result<Option<Arc<FeedCompiler>>, &'static str> {
-        if !self.feed.settings().enabled {
-            return Ok(None);
-        }
-        match self.compilers.get(name) {
-            Some(c) if self.generation > 0 => Ok(Some(c.clone())),
-            _ => Err(UNAVAILABLE),
-        }
+    /// Changes when the lists do: what waits to be sent must then be judged again.
+    pub(super) fn version(&self) -> u64 {
+        self.current().version
     }
 
-    /// Whether the lists in force forbid `value` on the destination `name`.
-    pub(super) fn forbids(&self, name: &str, value: &IndicatorValue) -> bool {
-        let Ok(Some(compiler)) = self.compiler(name) else {
-            return false;
+    /// The compiler of destination `name` with the lists in force, `Err` while they cannot
+    /// be applied.
+    pub(super) fn compiler(&self, name: &str) -> Result<Arc<FeedCompiler>, &'static str> {
+        self.current()
+            .compilers
+            .get(name)
+            .cloned()
+            .ok_or(UNAVAILABLE)
+    }
+
+    /// What the lists in force say of `value` on the destination `name`.
+    pub(super) fn verdict(&self, name: &str, value: &IndicatorValue) -> Verdict {
+        let Ok(compiler) = self.compiler(name) else {
+            return Verdict::Unknown;
         };
-        let now = Timestamp::from_unix_millis(self.feed.now_ms());
+        let now = self.now();
         let candidate = IndicatorCandidate {
             indicator: value.clone(),
             confidence: 100,
@@ -109,10 +160,15 @@ impl Gates {
         };
         // The compiler judges the lists before everything else it may find wrong with a
         // bare value.
-        compiler
+        let listed = compiler
             .compile_at(&[candidate], now)
             .rejected
             .iter()
-            .any(|r| matches!(r.reason, RejectionReason::AllowListed { .. }))
+            .any(|r| matches!(r.reason, RejectionReason::AllowListed { .. }));
+        if listed {
+            Verdict::Forbidden
+        } else {
+            Verdict::Clear
+        }
     }
 }

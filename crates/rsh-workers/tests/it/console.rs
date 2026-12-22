@@ -23,6 +23,7 @@ use rsh_workers::console::{ConsoleFeed, ConsoleSettings};
 use rsh_workers::harness::Harness;
 use rsh_workers::records::DerivedRecord;
 use rsh_workers::stage::Services;
+use rsh_workers::state::MemoryStateBackend;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -295,6 +296,166 @@ async fn nothing_is_published_while_the_console_cannot_be_read() {
         decisions(&h)
     );
     assert!(published(&rx).is_empty());
+    h.finish().await.expect("stopped");
+}
+
+/// A pipeline publishing indicators to the webhook destination `dest`.
+async fn publishing(
+    env: &Arc<TestEnv>,
+    console: &Console,
+    script: &sp::Script,
+    state: &MemoryStateBackend,
+    dest: Value,
+    checkpoint_interval_ms: u64,
+) -> Harness {
+    Harness::builder()
+        .env(env.clone())
+        .registry(sp::registry(script.clone()))
+        .services(console.services())
+        .state(state.clone())
+        .stage_config("publish", sp::config(vec![dest], json!({})))
+        .configure(|c| {
+            c.checkpoint_interval_ms = checkpoint_interval_ms;
+            c.tick_interval_ms = 0;
+        })
+        .start()
+        .await
+        .expect("pipeline")
+}
+
+fn refused_as_listed(h: &Harness) -> usize {
+    decisions(h)
+        .iter()
+        .filter(|(_, r)| r == "feed_allow_listed")
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_listed_between_two_attempts_is_not_retried() {
+    let env = support::test_env(526);
+    let console = console(&env);
+    console.feed.refresh().await.expect("read");
+    let rx = sp::Receiver::start().await;
+    let script = sp::script();
+    let (sid, decoy) = (support::session_id(&env), support::decoy_id(&env));
+    script.lock().insert(
+        sp::event_id(1),
+        vec![sp::indicator("ipv4", "198.18.12.1", 0.9, &[&sid])],
+    );
+    // The default lane: the delivery engine retries the same batch by itself, 8 times over
+    // about two minutes.
+    let mut dest = sp::webhook("feed", &rx.url(), &["indicators"], "green");
+    dest.as_object_mut().expect("object").remove("lane");
+    let state = MemoryStateBackend::new();
+    let mut h = publishing(&env, &console, &script, &state, dest, 50).await;
+    rx.set_up(false);
+    h.send_event(&http(&sid, "198.18.12.1", &decoy, 1, 1), FARM)
+        .await
+        .expect("sent");
+    h.settle().await.expect("settled");
+    until(&h, &env, || rx.attempts() >= 1).await;
+    console.allow(1, "198.18.12.0/24").await;
+    console.feed.refresh().await.expect("reload");
+    rx.set_up(true);
+    until(&h, &env, || {
+        refused_as_listed(&h) > 0 || !published(&rx).is_empty()
+    })
+    .await;
+    assert!(published(&rx).is_empty(), "{:?}", published(&rx));
+    assert_eq!(rx.attempts(), 1);
+    h.finish().await.expect("stopped");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_restored_is_sent_before_the_lists_are_read() {
+    let env = support::test_env(527);
+    let console = console(&env);
+    console.feed.refresh().await.expect("read");
+    // Killing a run does not take back a request already on the wire: the run that is killed
+    // gets its own receiver, which stays down.
+    let (down, rx) = (sp::Receiver::start().await, sp::Receiver::start().await);
+    down.set_up(false);
+    let script = sp::script();
+    let (sid, decoy) = (support::session_id(&env), support::decoy_id(&env));
+    for (n, ip) in [(1, "198.18.13.1"), (2, "198.18.14.1")] {
+        script.lock().insert(
+            sp::event_id(n),
+            vec![sp::indicator("ipv4", ip, 0.9, &[&sid])],
+        );
+    }
+    let state = MemoryStateBackend::new();
+    let dest = |url: String| sp::webhook("feed", &url, &["indicators"], "green");
+    let mut h = publishing(&env, &console, &script, &state, dest(down.url()), 50).await;
+    for (n, ip) in [(1, "198.18.13.1"), (2, "198.18.14.1")] {
+        h.send_event(&http(&sid, ip, &decoy, n as i64, n), FARM)
+            .await
+            .expect("sent");
+    }
+    h.settle().await.expect("settled");
+    until(&h, &env, || down.attempts() >= 2).await;
+    h.kill().await;
+
+    // One of the two is listed while the worker is down, and the next run cannot read the
+    // console yet.
+    console.allow(1, "198.18.13.0/24").await;
+    let unread = console_on(&env, console.state.clone(), console.docs.clone());
+    let h = publishing(&env, &unread, &script, &state, dest(rx.url()), 50).await;
+    let mut rounds = 0;
+    until(&h, &env, || {
+        rounds += 1;
+        rounds > 30
+    })
+    .await;
+    assert!(published(&rx).is_empty(), "{:?}", published(&rx));
+
+    unread.feed.refresh().await.expect("read at last");
+    until(&h, &env, || {
+        !published(&rx).is_empty() && refused_as_listed(&h) > 0
+    })
+    .await;
+    let mut rounds = 0;
+    until(&h, &env, || {
+        rounds += 1;
+        rounds > 10
+    })
+    .await;
+    assert_eq!(published(&rx), ["198.18.14.1"]);
+    h.finish().await.expect("stopped");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_queue_is_judged_again_when_a_checkpoint_commits() {
+    let env = support::test_env(528);
+    let console = console(&env);
+    console.feed.refresh().await.expect("read");
+    let rx = sp::Receiver::start().await;
+    let script = sp::script();
+    let (sid, decoy) = (support::session_id(&env), support::decoy_id(&env));
+    script.lock().insert(
+        sp::event_id(1),
+        vec![sp::indicator("ipv4", "198.18.15.1", 0.9, &[&sid])],
+    );
+    let state = MemoryStateBackend::new();
+    let dest = sp::webhook("feed", &rx.url(), &["indicators"], "green");
+    // No checkpoint and no tick until the test asks: what is accepted stays staged.
+    let mut h = publishing(&env, &console, &script, &state, dest, 600_000).await;
+    h.send_event(&http(&sid, "198.18.15.1", &decoy, 1, 1), FARM)
+        .await
+        .expect("sent");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !decisions(&h).iter().any(|(d, _)| d == "accepted") {
+        assert!(Instant::now() < deadline, "{:?}", decisions(&h));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    console.allow(1, "198.18.15.0/24").await;
+    console.feed.refresh().await.expect("reload");
+    // The checkpoint alone, with no item or tick before it to take the new lists up.
+    h.checkpoint().await.expect("checkpoint");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(published(&rx).is_empty(), "{:?}", published(&rx));
+    assert_eq!(rx.attempts(), 0);
+    until(&h, &env, || refused_as_listed(&h) > 0).await;
+    assert_eq!(rx.attempts(), 0);
     h.finish().await.expect("stopped");
 }
 
