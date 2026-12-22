@@ -38,6 +38,7 @@ use rsh_profile::{Bundle, DecoyConfig, Runtime, RuntimeDeps, StateTtls};
 use rsh_tls::{PersonaUpgrader, ServerIdentity, TlsPersona};
 use serde_json::Value;
 
+use crate::catalog::DocRef;
 use crate::config::HttpSection;
 use crate::metrics::Metrics;
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
@@ -164,6 +165,24 @@ fn h2_persona_name(bundle: &Bundle, ctx: &DecoyContext<'_>) -> Option<String> {
                 .or_else(|| by.get(profile.name()))
                 .cloned()
         })
+}
+
+/// Why the measurement of a profile does not speak for the TLS persona a surface serves; `None`
+/// when it does, or when the profile was never measured (its gate says that already).
+fn tls_not_measured(
+    measured: Option<&rsh_profile::spec::GateMeasurement>,
+    name: &str,
+    served: &str,
+) -> Option<String> {
+    match measured?.tls_personas.iter().find(|p| p.name == name) {
+        Some(p) if p.sha256.eq_ignore_ascii_case(served) => None,
+        Some(_) => Some(format!(
+            "TLS persona {name} is not the document its fidelity gate was measured with"
+        )),
+        None => Some(format!(
+            "its fidelity gate was not measured with the TLS persona {name}"
+        )),
+    }
 }
 
 impl HttpInstance {
@@ -293,6 +312,16 @@ impl HttpInstance {
                     .catalog
                     .tls_persona(&t.tls_persona)
                     .map_err(|e| e.to_string())?;
+                let served = ctx
+                    .catalog
+                    .document_digest(&DocRef::TlsPersona(t.tls_persona.clone()));
+                let measured = bundle.spec().fidelity_gate.measured.as_ref();
+                if let Some(why) = tls_not_measured(measured, &t.tls_persona, &served) {
+                    if ctx.catalog.requires_gate() {
+                        return Err(format!("profile {profile}: {why}"));
+                    }
+                    warnings.push(format!("profile {profile}: {why}"));
+                }
                 let identity = ctx
                     .catalog
                     .identity(&ctx.decoy.id, &ctx.persona.persona, &t.certificate)
@@ -428,5 +457,28 @@ impl ServiceInstance for HttpInstance {
 
     fn serve(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> BoxFuture<'static, SessionEnd> {
         Box::pin(self.serve_session(io, ctx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_measurement_speaks_for_the_tls_persona_it_was_made_with() {
+        let m: rsh_profile::spec::GateMeasurement = serde_json::from_value(serde_json::json!({
+            "at": "2026-12-23T00:00:00Z",
+            "by": "test",
+            "content_sha256": "00",
+            "tls_personas": [{"name": "nginx/1", "sha256": "AB"}]
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(tls_not_measured(None, "nginx/1", "ab"), None);
+        assert_eq!(tls_not_measured(Some(&m), "nginx/1", "ab"), None);
+        assert!(
+            tls_not_measured(Some(&m), "nginx/1", "cd")
+                .is_some_and(|w| w.contains("not the document"))
+        );
+        assert!(tls_not_measured(Some(&m), "other/1", "ab").is_some());
     }
 }

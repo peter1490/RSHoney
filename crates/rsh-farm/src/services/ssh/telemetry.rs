@@ -33,6 +33,7 @@ use tokio::sync::mpsc;
 use super::descriptor::CaptureSpec;
 use crate::events::{Basis, annotate_response};
 use crate::services::SessionCtx;
+use crate::shared::access;
 use crate::shared::auth::HoneyAuth;
 use crate::shared::honeytokens::{NodeHoneytokens, TokenRef};
 
@@ -438,8 +439,15 @@ impl Pump {
         .await;
     }
 
-    /// Stores `data` within the session budget; `None` when over budget or on failure.
-    async fn store(&mut self, role: BodyRole, label: &str, data: &[u8]) -> Option<ObjectRef> {
+    /// Stores `data` within the session budget; `None` when over budget or on failure. `holds`:
+    /// it may hold a password, and is marked so.
+    async fn store(
+        &mut self,
+        role: BodyRole,
+        label: &str,
+        data: &[u8],
+        holds: bool,
+    ) -> Option<ObjectRef> {
         if data.is_empty() {
             return None;
         }
@@ -449,7 +457,7 @@ impl Pump {
         }
         self.stored_bytes = self.stored_bytes.saturating_add(size);
         let mut meta = BodyMeta::new(role);
-        meta.label = Some(cut(label));
+        meta.label = Some(access::label(label, holds));
         meta.media_type = Some("application/octet-stream".into());
         match self.ctx.recorder.store_body(meta, data).await {
             Ok(entry) => Some(ObjectRef {
@@ -523,9 +531,18 @@ impl Pump {
     }
 
     /// The standard input a command read, raw: what was kept of it as an object, and how much
-    /// there was.
+    /// there was. It is where `sudo -S`, `passwd` and the like take a password from, so the
+    /// object is marked, unless the same bytes were stored as a file (`cat > file`): those are
+    /// one object, and a file is not marked.
     async fn exec_input(&mut self, channel: u32, data: &[u8], bytes: u64) {
-        let object = self.store(BodyRole::Upload, "ssh-exec-input", data).await;
+        let sha256 = hex_sha256(data);
+        let filed = self
+            .bodies
+            .values()
+            .any(|b| b.sha256 == sha256 && b.object.is_some());
+        let object = self
+            .store(BodyRole::Upload, "ssh-exec-input", data, !filed)
+            .await;
         let mut d = ssh_detail();
         d.channel = Some(SshChannel {
             id: Some(channel),
@@ -540,13 +557,18 @@ impl Pump {
         }
         if let Some(o) = object.and_then(|o| serde_json::to_value(o).ok()) {
             d.extra.insert("input_data".into(), o);
+            if !filed {
+                d.extra.insert("access".into(), json!("credential"));
+            }
         }
         self.ssh_event(d).await;
     }
 
     /// Data no program was given: what was kept of it as an object, and how much there was.
     async fn refused_data(&mut self, channel: Option<u32>, data: &[u8], bytes: u64, messages: u64) {
-        let object = self.store(BodyRole::Other, "ssh-refused-data", data).await;
+        let object = self
+            .store(BodyRole::Other, "ssh-refused-data", data, true)
+            .await;
         let mut d = ssh_detail();
         d.channel = Some(SshChannel {
             id: channel,
@@ -560,6 +582,7 @@ impl Pump {
         }
         if let Some(o) = object.and_then(|o| serde_json::to_value(o).ok()) {
             d.extra.insert("refused_data".into(), o);
+            d.extra.insert("access".into(), json!("credential"));
         }
         self.ssh_event(d).await;
     }
@@ -595,7 +618,7 @@ impl Pump {
                 trailing_bytes,
             } => {
                 let object = self
-                    .store(BodyRole::Other, "ssh-client-kexinit", &raw)
+                    .store(BodyRole::Other, "ssh-client-kexinit", &raw, false)
                     .await;
                 let mut d = ssh_detail();
                 d.hassh = Some(hassh);
@@ -749,6 +772,7 @@ impl Pump {
                         BodyRole::Other,
                         "ssh-forward-data",
                         data.get(..keep).unwrap_or_default(),
+                        false,
                     )
                     .await;
                 let mut d = ssh_detail();
@@ -1526,7 +1550,7 @@ impl Pump {
             return;
         }
         let label = format!("file:{path}");
-        let object = self.store(BodyRole::Upload, &label, &data).await;
+        let object = self.store(BodyRole::Upload, &label, &data, false).await;
         let pending = self.pending.values().any(|p| p.files.contains_key(&path));
         if let Some(prev) = self.bodies.get(&path)
             && !prev.referenced
@@ -1616,7 +1640,8 @@ impl Pump {
         let files = std::mem::take(&mut p.files);
         let output = if self.cfg.capture.store_command_output {
             let label = format!("command-output:{}", p.seq);
-            self.store(BodyRole::Response, &label, &p.output).await
+            self.store(BodyRole::Response, &label, &p.output, false)
+                .await
         } else {
             None
         };

@@ -394,8 +394,10 @@ when it changes, and every 10 minutes.
 Nothing fingerprintable is a constant in this crate. Banners, bytes, headers, delays, TLS
 behaviour, HTTP/2 settings and NTLM challenges come from: the persona (fact tree, accounts,
 certificates), the profile bundle (routes, flows, packs, connection policy), the TLS persona,
-the certificate template, the HTTP/2 persona and the NTLM persona named in the catalogue. The
-test persona `tests/fixtures/illustrative-persona-gw-edge-01.yaml` is illustrative and marked
+the certificate template, the HTTP/2 persona and the NTLM persona named in the catalogue. A
+profile's fidelity gate records the TLS personas it was measured with: a surface that serves
+another one, or another version of the document, gets a warning, and is refused when
+`require_gate_pass` is set. The test persona `tests/fixtures/illustrative-persona-gw-edge-01.yaml` is illustrative and marked
 `UNVERIFIED`; the tests reference rsh-profile's, rsh-tls's and rsh-http2's illustrative
 fixtures in place.
 
@@ -455,7 +457,9 @@ they store alike: a captured statement (PostgreSQL, MySQL) or the statement of a
 handshake response (it holds the client's answer), and a SQL Server login record with a
 federated token (its passwords are zeroed; the token is not). Events say of that token only the
 feature's identifier, length and library: it is in its `fedauth` credential event, also when the
-decoy offers no federated authentication. **What the API has to do
+decoy offers no federated authentication. The input an SSH command read and data no program was
+given are marked, as `sudo -S` or `passwd` take a password there, unless the same bytes were
+stored as a file: those are one object, and a file is not marked. **What the API has to do
 with it:** serve a marked object in clear (the replay view included) only to who may read
 clear passwords (`credentials.cleartext`), and audit it as a reveal; keep it out of
 exports and disclosures otherwise. The mark is a lower bound (a secret nothing recognised is
@@ -746,8 +750,8 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   `request_truncated: false` (only `request_form: rebuilt` says it is not the client's bytes).
   An upload reset midway is not recorded: `rsh-http2` does not hand it over.
 - The `access=credential` mark is missing from uploads and mail that hold a persona password
-  and from data forwarded over SSH. The mark is a label: names a client chooses are escaped
-  (`access%3Dcredential`) on FTP, SMB, PostgreSQL and MySQL uploads, not in the SSH labels.
+  and from data forwarded over SSH. The mark is a label: names a client chooses are escaped in
+  it (`access%3Dcredential`).
 - A connection string is read for at most 64 passwords; later ones get neither a credential
   event nor the mark.
 - SMB: a manifest's `rules.max_depth` above 512 is refused at build, because `rsh-vfs` frees
