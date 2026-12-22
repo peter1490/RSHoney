@@ -151,6 +151,19 @@ text cells and the column type; a cell that does not fit its type is an anomaly 
 An empty response is the empty password. A client is never offered a weaker plugin than the
 matching rule names; a client without `PLUGIN_AUTH` cannot be switched and is refused.
 
+### Passwords written in statements
+
+`secrets::find` finds the passwords a statement sets (`IDENTIFIED …`, `…password = '…'`, and
+connection strings and URLs inside strings). The engine reports each one as a credential and
+cuts it from its events. Literals are decoded as the manuals describe: `E'…'` escapes, `U&'…'`
+with `UESCAPE`, character set introducers (`_utf8mb4'…'`) and hexadecimal. An unquoted value
+ends at a space in a libpq connection string, at `;` in an ODBC one and at `&` in a URL query.
+These rules were not compared with a server.
+
+A caller that takes other text from a statement (a target, a file name, an object name) cuts it
+with `Found::cut_value`. A password written another way, such as one built by concatenation, is
+not found.
+
 ## What is verified against real software, and what is not
 
 ### Captured persona: MySQL 8.4.13 LTS (`tests/fixtures/captured-mysql-8.4.13/`)

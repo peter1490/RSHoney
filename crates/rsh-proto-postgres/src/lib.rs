@@ -37,7 +37,7 @@ pub mod matcher;
 mod persona;
 pub mod responder;
 pub mod scram;
-mod secrets;
+pub mod secrets;
 mod session;
 pub mod sqltok;
 pub mod template;

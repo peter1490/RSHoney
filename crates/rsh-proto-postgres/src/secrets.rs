@@ -8,6 +8,10 @@
 //! `EXECUTE IMMEDIATE`, dollar-quoted bodies, `dblink`) need no list of their own. Nothing
 //! here changes what the engine answers. The same file is used by the MySQL and PostgreSQL
 //! engines.
+//!
+//! The engines cut their own events with this. A caller that takes other text from a statement
+//! (a target, a file name, an object name) cuts it the same way: [`find`] the statement's
+//! secrets, then [`Found::cut_value`] each text.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -21,11 +25,11 @@ const MAX_STEPS: usize = 16;
 /// Longest account name kept.
 const MAX_NAME: usize = 256;
 /// What replaces a secret in a text.
-pub(crate) const REDACTED: &str = "<redacted>";
+pub const REDACTED: &str = "<redacted>";
 
 /// One password (or stored hash) written in a statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Secret {
+pub struct Secret {
     /// Bytes of the text that hold it (the whole literal).
     pub span: Range<usize>,
     /// The literal as the tokenizer reads it.
@@ -42,7 +46,7 @@ pub(crate) struct Secret {
 
 /// The secrets of one text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Found {
+pub struct Found {
     /// In order of position.
     pub secrets: Vec<Secret>,
     /// The text was too long to tokenise and its rest mentions a password: nothing after
@@ -51,12 +55,13 @@ pub(crate) struct Found {
 }
 
 impl Found {
-    pub(crate) fn is_empty(&self) -> bool {
+    /// No secret, and nothing that must be left out.
+    pub fn is_empty(&self) -> bool {
         self.secrets.is_empty() && self.cut.is_none()
     }
 
     /// `text` with every literal that holds a secret replaced.
-    pub(crate) fn redact(&self, text: &[u8]) -> Vec<u8> {
+    pub fn redact(&self, text: &[u8]) -> Vec<u8> {
         let end = self.cut.unwrap_or(text.len()).min(text.len());
         let mut out = Vec::with_capacity(end);
         let mut done = 0;
@@ -80,13 +85,36 @@ impl Found {
     }
 
     /// Whether a value reported elsewhere (a classification target) is one of the literals.
-    pub(crate) fn hides(&self, value: &str) -> bool {
+    pub fn hides(&self, value: &str) -> bool {
         self.secrets.iter().any(|s| {
             s.param.is_none()
                 && !value.is_empty()
                 // Reported values may have been cut at a length limit.
                 && (s.literal == value || (value.len() >= 128 && s.literal.starts_with(value)))
         })
+    }
+
+    /// `value` — a text taken from the statement, such as a connection target, a file name or
+    /// an object name — with any password it holds cut; `None` when it holds none.
+    pub fn cut_value(&self, value: &str, dialect: &Dialect, max_tokens: usize) -> Option<String> {
+        let written = |pw: &[u8]| {
+            // A short password inside a longer text is most likely a coincidence.
+            !pw.is_empty()
+                && (value.as_bytes() == pw
+                    || (pw.len() >= 4 && value.as_bytes().windows(pw.len()).any(|w| w == pw)))
+        };
+        if value.is_empty() {
+            None
+        } else if self.hides(value)
+            || self.secrets.iter().any(|s| written(&s.value))
+            || !conninfo(value).is_empty()
+        {
+            Some(REDACTED.to_owned())
+        } else {
+            let own = find(value.as_bytes(), dialect, max_tokens);
+            (!own.is_empty())
+                .then(|| String::from_utf8_lossy(&own.redact(value.as_bytes())).into_owned())
+        }
     }
 }
 
@@ -105,8 +133,9 @@ fn mentions(text: &[u8]) -> bool {
         .any(|h| text.windows(h.len()).any(|w| w.eq_ignore_ascii_case(h)))
 }
 
-/// Finds the secrets of `text`.
-pub(crate) fn find(text: &[u8], dialect: &Dialect, max_tokens: usize) -> Found {
+/// Finds the secrets of `text`, read as SQL of `dialect`; at most `max_tokens` of it are
+/// tokenised.
+pub fn find(text: &[u8], dialect: &Dialect, max_tokens: usize) -> Found {
     find_at(text, dialect, max_tokens, 0)
 }
 
@@ -138,6 +167,36 @@ fn is_value(t: &Token) -> bool {
     )
 }
 
+/// No space between the tokens at `k` and `k + 1`.
+fn joined(t: &[Token], k: usize) -> bool {
+    matches!((t.get(k), t.get(k + 1)), (Some(a), Some(b)) if a.span.end == b.span.start)
+}
+
+/// The string at `at` is a Unicode string: `U&'…'`.
+fn unicode_string(t: &[Token], at: usize) -> bool {
+    at.checked_sub(2).is_some_and(|u| {
+        t.get(u).is_some_and(|p| p.is_word("u"))
+            && t.get(u + 1)
+                .is_some_and(|p| p.kind == TokenKind::Operator && p.value == "&")
+            && joined(t, u)
+            && joined(t, u + 1)
+    })
+}
+
+/// The index of the literal that starts at `j`, past what may stand before it: a character set
+/// introducer (`_utf8'x'`) or the `U&` of a Unicode string.
+fn literal_at(t: &[Token], j: usize) -> Option<usize> {
+    let tok = t.get(j)?;
+    if is_value(tok) {
+        return Some(j);
+    }
+    let string = |k: usize| t.get(k).is_some_and(|p| p.kind == TokenKind::String);
+    if tok.kind == TokenKind::Word && tok.value.starts_with('_') && joined(t, j) && string(j + 1) {
+        return Some(j + 1);
+    }
+    (string(j + 2) && unicode_string(t, j + 2) && joined(t, j)).then_some(j + 2)
+}
+
 /// Literals after `IDENTIFIED`: `BY …`, `WITH plugin BY|AS …`, `BY PASSWORD …`,
 /// `VIA plugin USING … OR plugin USING …`. The flag is the plugin of an `AS 'hash'`.
 fn identified(t: &[Token], from: usize, out: &mut Vec<(usize, Option<String>)>) {
@@ -158,7 +217,8 @@ fn identified(t: &[Token], from: usize, out: &mut Vec<(usize, Option<String>)>) 
         } else if tok.is_word("with") || tok.is_word("via") || tok.is_word("or") {
             plugin = name(j + 1);
             j += 2;
-        } else if is_value(tok) {
+        } else if let Some(at) = literal_at(t, j) {
+            j = at;
             out.push((j, stored.take()));
             let mut k = j + 1;
             while t.get(k).is_some_and(|p| p.is_punct(")")) && k < j + 4 {
@@ -191,7 +251,7 @@ fn password(t: &[Token], from: usize) -> Option<(usize, Option<usize>)> {
         if ["=", ":=", "(", ":"].iter().any(|p| tok.is_punct(p)) {
             j += 1;
         } else {
-            return is_value(tok).then_some((j, account));
+            return literal_at(t, j).map(|at| (at, account));
         }
     }
     None
@@ -258,12 +318,16 @@ fn literal_bytes(text: &[u8], tok: &Token, dialect: &Dialect) -> Vec<u8> {
         return tok.value.clone().into_bytes();
     };
     let quote = s.get(open).copied().unwrap_or(b'\'');
-    let escapes =
-        dialect.backslash_escapes || s.get(..open).is_some_and(|p| p.eq_ignore_ascii_case(b"e"));
+    let e_string = s.get(..open).is_some_and(|p| p.eq_ignore_ascii_case(b"e"));
+    let escapes = dialect.backslash_escapes || e_string;
     let mut out = Vec::new();
     let mut i = open + 1;
     while let Some(&c) = s.get(i) {
-        if escapes && c == b'\\' {
+        if e_string && c == b'\\' {
+            let (used, byte) = c_escape(s.get(i + 1..).unwrap_or_default(), &mut out);
+            out.extend(byte);
+            i += 1 + used;
+        } else if escapes && c == b'\\' {
             if let Some(&n) = s.get(i + 1) {
                 out.push(unescape_byte(n));
             }
@@ -280,6 +344,118 @@ fn literal_bytes(text: &[u8], tok: &Token, dialect: &Dialect) -> Vec<u8> {
         }
     }
     out
+}
+
+/// The number that the first digits of `s` (at most `max`) write in `radix`, and how many
+/// they are.
+fn digits(s: &[u8], radix: u32, max: usize) -> (u32, usize) {
+    let mut value = 0u32;
+    let mut used = 0;
+    for &b in s.iter().take(max) {
+        let Some(d) = char::from(b).to_digit(radix) else {
+            break;
+        };
+        value = value.saturating_mul(radix).saturating_add(d);
+        used += 1;
+    }
+    (value, used)
+}
+
+fn push_char(out: &mut Vec<u8>, code: u32) {
+    let c = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+}
+
+/// One escape of an `E'…'` string, the backslash consumed: the bytes used, and the byte it
+/// stands for when it is not a code point (which is appended to `out`).
+fn c_escape(s: &[u8], out: &mut Vec<u8>) -> (usize, Option<u8>) {
+    let low_byte = |v: u32| u8::try_from(v & 0xff).ok();
+    match s.first() {
+        None => (0, None),
+        Some(b'x') => match digits(s.get(1..).unwrap_or_default(), 16, 2) {
+            (_, 0) => (1, Some(b'x')),
+            (v, n) => (1 + n, low_byte(v)),
+        },
+        Some(&u @ (b'u' | b'U')) => {
+            let width = if u == b'u' { 4 } else { 8 };
+            let (v, n) = digits(s.get(1..).unwrap_or_default(), 16, width);
+            if n == width {
+                push_char(out, v);
+                (1 + n, None)
+            } else {
+                (1, Some(u))
+            }
+        }
+        Some(b'0'..=b'7') => {
+            let (v, n) = digits(s, 8, 3);
+            (n, low_byte(v))
+        }
+        Some(b'f') => (1, Some(0x0c)),
+        Some(&n) => (1, Some(unescape_byte(n))),
+    }
+}
+
+/// The text of a `U&'…'` string whose escapes start with `escape`: `\XXXX`, `\+XXXXXX` and
+/// the escape character doubled.
+fn unicode_escapes(s: &[u8], escape: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(&c) = s.get(i) {
+        let rest = s.get(i + 1..).unwrap_or_default();
+        let (skip, width) = match rest.first() {
+            _ if c != escape => (0, 0),
+            Some(&n) if n == escape => {
+                out.push(escape);
+                i += 2;
+                continue;
+            }
+            Some(b'+') => (1, 6),
+            _ => (0, 4),
+        };
+        let (v, n) = digits(rest.get(skip..).unwrap_or_default(), 16, width);
+        if width > 0 && n == width {
+            push_char(&mut out, v);
+            i += 1 + skip + n;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The value of the string at `at`, with the escapes of a Unicode string and its `UESCAPE`.
+fn value_of(text: &[u8], t: &[Token], at: usize, dialect: &Dialect) -> Vec<u8> {
+    let Some(tok) = t.get(at) else {
+        return Vec::new();
+    };
+    let bytes = literal_bytes(text, tok, dialect);
+    if !unicode_string(t, at) {
+        return bytes;
+    }
+    let escape = t
+        .get(at + 1)
+        .filter(|p| p.is_word("uescape"))
+        .and_then(|_| t.get(at + 2))
+        .and_then(|p| p.value.bytes().next())
+        .unwrap_or(b'\\');
+    unicode_escapes(&bytes, escape)
+}
+
+/// Whether the string is a list of `key=value` pairs separated by semicolons (ODBC, OLE DB,
+/// ADO) rather than by spaces (libpq).
+fn semicolon_separated(lower: &str) -> bool {
+    let libpq = ["host=", "hostaddr=", "dbname=", "sslmode=", "port="]
+        .iter()
+        .any(|k| {
+            lower.match_indices(k).any(|(i, _)| {
+                lower
+                    .get(..i)
+                    .and_then(|p| p.chars().next_back())
+                    .is_none_or(|c| c.is_ascii_whitespace())
+            })
+        });
+    !libpq && lower.contains(';')
 }
 
 /// Passwords in a connection string (`host=… password=…`) or a URL with user information.
@@ -299,27 +475,36 @@ fn conninfo(s: &str) -> Vec<(Vec<u8>, Option<String>)> {
             ));
         }
     }
-    // `key=value` pairs.
-    let value_of = |key: &str| -> Option<String> {
-        let lower = s.to_ascii_lowercase();
-        let at = lower.match_indices(key).find(|(i, _)| {
-            lower
-                .get(..*i)
-                .and_then(|p| p.chars().next_back())
+    // `key=value` pairs. What ends an unquoted value depends on the kind of string.
+    let lower = s.to_ascii_lowercase();
+    let pair = |key: &str| -> Option<String> {
+        let (at, before) = lower.match_indices(key).find_map(|(i, _)| {
+            let before = lower.get(..i).and_then(|p| p.chars().next_back());
+            before
                 .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, ';' | '&' | '?'))
+                .then_some((i, before))
         })?;
-        let rest = s.get(at.0 + key.len()..)?.trim_start();
+        let rest = s.get(at + key.len()..)?.trim_start();
         let rest = rest.strip_prefix('=')?.trim_start();
-        let v = match rest.strip_prefix('\'') {
-            Some(q) => q.split('\'').next(),
-            None => rest
-                .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '&'))
-                .next(),
+        let v = if let Some(q) = rest.strip_prefix('\'') {
+            q.split('\'').next()
+        } else if let Some(braced) = rest.strip_prefix('{') {
+            braced.split('}').next()
+        } else if matches!(before, Some('?' | '&')) {
+            // A URL query: `;` and spaces belong to the value only when encoded.
+            rest.split(|c: char| c.is_ascii_whitespace() || matches!(c, '&' | '#'))
+                .next()
+        } else if semicolon_separated(&lower) {
+            rest.split(';').next()
+        } else {
+            rest.split(|c: char| c.is_ascii_whitespace()).next()
         }?;
         (!v.is_empty() && !v.starts_with('%')).then(|| v.to_owned())
     };
-    if let Some(pw) = value_of("password").or_else(|| value_of("pwd")) {
-        let user = value_of("user").map(|u| truncate(&u, MAX_NAME));
+    if let Some(pw) = pair("password").or_else(|| pair("pwd")) {
+        let user = pair("user")
+            .or_else(|| pair("uid"))
+            .map(|u| truncate(&u, MAX_NAME));
         out.push((pw.into_bytes(), user));
     }
     out
@@ -480,7 +665,7 @@ fn find_at(text: &[u8], dialect: &Dialect, max_tokens: usize, depth: u8) -> Foun
             let value = if param.is_some() {
                 Vec::new()
             } else {
-                literal_bytes(text, tok, dialect)
+                value_of(text, t, i, dialect)
             };
             secrets.push(Secret {
                 span: tok.span.clone(),
@@ -494,7 +679,7 @@ fn find_at(text: &[u8], dialect: &Dialect, max_tokens: usize, depth: u8) -> Foun
             });
         } else if tok.kind == TokenKind::String && depth < MAX_DEPTH {
             // A statement or a connection string inside a string.
-            let inner = literal_bytes(text, tok, dialect);
+            let inner = value_of(text, t, i, dialect);
             if !mentions(&inner)
                 && !inner
                     .windows(8)
@@ -689,6 +874,48 @@ mod tests {
             MY,
             &[(Some("root"), "h", None)],
         ),
+        // Every escape of an `E'…'` string.
+        (
+            "SET password = E'\\x26a\\101\\u00e9\\q\\x2'",
+            PG,
+            &[(None, "&aA\u{e9}q\u{2}", None)],
+        ),
+        (
+            "ALTER ROLE u PASSWORD U&'d\\0061t\\+000061\\\\'",
+            PG,
+            &[(Some("u"), "data\\", None)],
+        ),
+        (
+            "CREATE USER u PASSWORD u&'d!0061t!!' UESCAPE '!'",
+            PG,
+            &[(Some("u"), "dat!", None)],
+        ),
+        (
+            "ALTER USER u IDENTIFIED BY _utf8mb4'intro'",
+            MY,
+            &[(Some("u"), "intro", None)],
+        ),
+        // `&` and `;` belong to a libpq value.
+        (
+            "SELECT dblink_connect('host=10.0.0.9 user=app password=a&b;c dbname=x')",
+            PG,
+            &[(Some("app"), "a&b;c", None)],
+        ),
+        (
+            "CREATE SUBSCRIPTION s CONNECTION 'postgres://h/db?user=r&password=q;1&x=2'",
+            PG,
+            &[(Some("r"), "q;1", None)],
+        ),
+        (
+            "CREATE TABLE t (i int) CONNECTION='Driver={x y};Server=h;Uid=u;Pwd=a&b c;'",
+            MY,
+            &[(Some("u"), "a&b c", None)],
+        ),
+        (
+            "SELECT * FROM OPENQUERY(x, 'Data Source=h;Password={p;w}d;User ID=u')",
+            MY,
+            &[(None, "p;w", None)],
+        ),
     ];
 
     #[test]
@@ -747,6 +974,26 @@ mod tests {
                 let found = find(sql.as_bytes(), dialect, 10_000);
                 assert!(found.is_empty(), "{sql}: {:?}", found.secrets);
             }
+        }
+    }
+
+    #[test]
+    fn texts_taken_from_a_statement_are_cut() {
+        let sql = "SELECT dblink('postgresql://u:s3cretpw@h/db', 'SELECT 1'), 's3cretpw-copy'";
+        let found = find(sql.as_bytes(), PG, 100);
+        let cut = |v: &str| found.cut_value(v, PG, 100);
+        assert_eq!(
+            cut("postgresql://u:s3cretpw@h/db").as_deref(),
+            Some(REDACTED)
+        );
+        assert_eq!(cut("s3cretpw-copy").as_deref(), Some(REDACTED));
+        assert_eq!(cut("host=h password=other").as_deref(), Some(REDACTED));
+        assert_eq!(
+            cut("ALTER USER x PASSWORD 'inner'").as_deref(),
+            Some("ALTER USER x PASSWORD '<redacted>'")
+        );
+        for plain in ["", "h", "/etc/passwd", "postgresql://h/db"] {
+            assert_eq!(cut(plain), None, "{plain}");
         }
     }
 
